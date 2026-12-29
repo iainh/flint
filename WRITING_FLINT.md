@@ -26,6 +26,10 @@ You’ll need a text editor and a terminal. You don’t need to know Flint. We�
 15. [Immutability](#immutability): undo a change to the seating chart.
 16. [Ownership](#ownership): see when Flint can reuse storage.
 17. [Borrowing](#borrowing): read a ticket without keeping it.
+18. [Callbacks](#callbacks): decide what to do with a valid seat number.
+19. [Use expressions](#use-expressions): write a callback as the rest of a block.
+20. [SQLite](#sqlite): look up a guest by seat number.
+21. [Resource management](#resource-management): return a name and close the database.
 
 ## Your first program
 
@@ -1155,3 +1159,229 @@ Add these lines just after `let ticket = Ticket("Mina", 2)` in `main`:
 Change the number on Mina’s ticket for each run. Only `1` and `4` from the four test cases should print `Front row`. The function passes the ticket to another borrower and returns only the answer to the comparison.
 
 </details>
+
+## Callbacks
+
+The ticket desk gets a seat number as text. Before we look up a booking, we need to know whether the text is a number and whether that number is in the front row. Let’s do those checks once and let the caller decide what happens next.
+
+Replace `src/main.fl` in `tickets` with this program:
+
+```flint
+import flint/int
+import flint/io
+
+fn with_seat(text: String, @noescape next: fn(Int) -> String) -> String {
+  case int.parse(text) {
+    Error(_) -> "Enter a number"
+    Ok(seat) -> case seat < 1 {
+      True -> "No such seat"
+      False -> case seat > 4 {
+        True -> "No such seat"
+        False -> next(seat)
+      }
+    }
+  }
+}
+
+fn booking(text: String) -> String {
+  with_seat(text, fn(seat) {
+    case seat {
+      2 -> "Mina"
+      _ -> "Available"
+    }
+  })
+}
+
+pub fn main() -> Nil {
+  io.println(booking("2"))
+  io.println(booking("3"))
+  io.println(booking("5"))
+  io.println(booking("two"))
+}
+```
+
+```console
+$ flint run
+Mina
+Available
+No such seat
+Enter a number
+```
+
+The function we pass to `with_seat` is a **callback**. We give it the name `next` in the parameter list. `with_seat` decides when to call it. For `"2"`, it calls `next(2)` and returns `"Mina"`. For `"two"`, parsing fails before the callback gets a turn.
+
+`@noescape` means `with_seat` can’t keep `next` for later. It says nothing about how many times the callback runs. Here, only one branch calls `next`, and it calls it once.
+
+### See which calls get through
+
+Add `io.println_int(seat)` just before `case seat` in `booking`. Predict where the numbers will appear, then run the program. You should see `2` before `Mina` and `3` before `Available`. Neither error message should have a number before it. Remove the extra print call.
+
+## Use expressions
+
+In `booking`, most of the work happens inside `fn(seat) { ... }`. Flint lets us write that callback as the rest of the function body. Replace just `booking` with this version:
+
+```flint
+fn booking(text: String) -> String {
+  use seat <- with_seat(text)
+  case seat {
+    2 -> "Mina"
+    _ -> "Available"
+  }
+}
+```
+
+Run `flint run` again. You should get the same four lines. Compare the two versions:
+
+| In the original call | In the `use` expression |
+| --- | --- |
+| `with_seat(text, …)` | `with_seat(text)` takes the callback as its last argument, supplied by `use`. |
+| `fn(seat)` | The name to the left of `<-` is the callback parameter. |
+| The code inside the callback’s braces | The rest of the block becomes the callback body. |
+
+It’s tempting to read `use seat <- with_seat(text)` as “put the answer from `with_seat` in `seat`”. Check the types. `with_seat` returns a `String`, but `seat` is an `Int`. It’s the number passed to `next`.
+
+### Try a different callback
+
+Write `index(text: String) -> String` using `with_seat`. For a valid seat, return its array index as text. For invalid input, keep the messages from `with_seat`. Try `"1"`, `"4"` and `"0"`.
+
+<details>
+<summary>Check your solution</summary>
+
+Add this function above `main`:
+
+```flint
+fn index(text: String) -> String {
+  use seat <- with_seat(text)
+  int.to_string(seat - 1)
+}
+```
+
+In `main`, try `io.println(index("1"))` and change the input for each run. You should see `0`, `3` and `No such seat`. For `"0"`, `with_seat` skips the subtraction entirely.
+
+</details>
+
+## SQLite
+
+So far we’ve written Mina’s seat number directly into a `case` expression. Let’s put the bookings in a table and ask SQLite for the name that goes with a seat.
+
+You’ll need Clang and the SQLite development files. On Debian, the packages are `clang` and `libsqlite3-dev`. Use `flint run` for these examples. The interpreter can’t call SQLite.
+
+Replace `tickets/flint.toml` with this file:
+
+```toml
+name = "tickets"
+
+[c.sqlite]
+headers = ["sqlite3.h"]
+link = ["sqlite3"]
+```
+
+The header tells Flint which C functions SQLite provides. The `link` line tells it which library to use. We’ll call those functions through Flint’s `sqlite` module.
+
+Replace `src/main.fl` with this program. We’ll start with a seat number we already know so we can concentrate on the query.
+
+```flint
+import flint/io
+import flint/result
+import sqlite
+
+@no_suspend
+fn booking(seat: Int) -> Result(String, sqlite.Error) {
+  use db <- sqlite.with_connection(":memory:")
+  let create = "CREATE TABLE bookings(seat INTEGER PRIMARY KEY, name TEXT)"
+  let fill = "INSERT INTO bookings VALUES (2, 'Mina'), (4, 'Sam')"
+  use _ <- result.try(sqlite.exec(db, create))
+  use _ <- result.try(sqlite.exec(db, fill))
+
+  let query = "SELECT name FROM bookings WHERE seat = ?"
+  use stmt <- sqlite.with_statement(db, query)
+  let bound = sqlite.bind_int(stmt, 1, seat)
+  use _ <- result.try(result.map_error(bound, sqlite.BindFailed))
+  sqlite.query_string(stmt)
+}
+
+@native_only @no_suspend
+pub fn main() -> Int {
+  case booking(2) {
+    Ok(name) -> { io.println(name) 0 }
+    Error(sqlite.NoRow) -> { io.println("Available") 0 }
+    Error(_) -> { io.eprintln("Could not check the booking") 1 }
+  }
+}
+```
+
+```console
+$ flint run
+Mina
+```
+
+`":memory:"` gives us a fresh database for this connection. `create` describes the two columns and `fill` adds two rows. The bookings disappear when the connection closes, so you can run the example again without clearing the table.
+
+`sqlite.exec` returns `Ok(Nil)` on success. As in [Pipelines](#pipelines), `result.try` calls the next function only on success. In `use _ <- result.try(...)`, the underscore ignores `Nil`. An error still stops the remaining steps.
+
+### Give the query a seat number
+
+`sqlite.with_statement` prepares the query for execution. The `?` marks a spot for a value. `sqlite.bind_int(stmt, 1, seat)` puts the seat number in the first spot. The `1` is the position of the question mark, even when the ticket says seat 2 or 4.
+
+If binding fails, `sqlite.bind_int` gives us an error string. `result.map_error` wraps it in `sqlite.BindFailed` so that `booking` can return the same error type at every step. Finally, `sqlite.query_string` reads the first column of the first row.
+
+Try `booking(4)` and `booking(3)`. You should see `Sam` and `Available`. What would `booking(5)` print? The table has no row for either 3 or 5. Only the seat check from the previous chapter knows that seat 5 doesn’t exist.
+
+### Why the annotations?
+
+`@native_only` tells Flint that `main` needs the native thread to call SQLite. Flint infers this restriction for the private `booking` function. `@no_suspend` says the function won’t pause to let another task run. A database call can still take time. While we’re using a connection or statement, SQLite’s callbacks require that we don’t suspend.
+
+## Resource management
+
+By the time `main` prints `Mina`, the database is already closed. How can we still use the name?
+
+`sqlite.query_string` copies the text into a Flint `String`. The string can outlive the statement that produced it. The statement itself is only valid inside the callback passed to `sqlite.with_statement`.
+
+### Follow the two callbacks
+
+Read `booking` again, starting at the first `use`. The connection callback includes the rest of `booking`. The statement callback starts later, inside the connection callback. When the query finishes, the callbacks return in reverse order:
+
+1. The statement callback returns the query result. `sqlite.with_statement` finalizes the statement, which releases the prepared query.
+2. The connection callback returns that result. `sqlite.with_connection` closes the database.
+3. `main` receives the result and decides what to print.
+
+`use` supplies the callbacks. The [SQLite module](src/sqlite.fl) does the cleanup. It also runs cleanup when a callback returns `Error`. If the operation succeeds but cleanup fails, the caller gets a cleanup error. If both fail, the caller gets the original error.
+
+### Make a binding fail
+
+Restore `booking(2)` in `main`. The query has one `?`. Change `sqlite.bind_int(stmt, 1, seat)` to `sqlite.bind_int(stmt, 2, seat)` and run the program.
+
+```console
+$ flint run
+Could not check the booking
+$ echo $?
+1
+```
+
+There’s no second spot to fill. `result.try` skips `sqlite.query_string`, but we’ve already opened the connection and prepared the statement. Both still need cleanup. Restore the `1` and check that you get `Mina` again.
+
+### Can we keep the statement?
+
+Add this function just before the `@native_only @no_suspend` line that belongs to `main`. You don’t need to call it.
+
+```flint
+@no_suspend
+fn keep_statement() -> Result(sqlite.Statement, sqlite.Error) {
+  use db <- sqlite.with_connection(":memory:")
+  use stmt <- sqlite.with_statement(db, "SELECT 'Mina'")
+  Ok(stmt)
+}
+```
+
+Run `flint build`. Flint rejects the function because the statement would escape the callback that lends it to us. Wrapping it in `Ok` doesn’t extend its lifetime.
+
+Fix the function so it returns the name instead. Which two lines need to change?
+
+<details>
+<summary>Check your solution</summary>
+
+Change the return type to `Result(String, sqlite.Error)` and replace `Ok(stmt)` with `sqlite.query_string(stmt)`. Rename the function `read_name` and try `case read_name() {` in place of `case booking(2) {` in `main`. The program prints `Mina` after both callbacks have returned.
+
+</details>
+
+For a version that reads a number from the terminal and opens a database file twice, see the [directory example](examples/directory/src/main.fl). Find the `use` expression that keeps the file around while both connections do their work.
