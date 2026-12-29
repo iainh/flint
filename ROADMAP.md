@@ -1,21 +1,21 @@
 # Flint roadmap
 
-**Flint 0.1 should compile a native receipt calculator.** In 0.2, changing its tax rate should rebuild just the calculation and relink the program. In 0.3, a second application should query SQLite safely on one thread.
+**Flint 0.1 compiles a native receipt calculator.** In 0.2, changing its tax rate should rebuild just the calculation and relink the program. In 0.3, a second application should query SQLite safely on one thread.
 
-These are **proposed release gates**, not shipped features or dates. Each version must compile and run its application from source and keep the earlier examples working. The commands, project names and expected results below specify what to provide with each release. They don't run in this design-only repository yet.
+Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
 Run each example from its directory under `examples/` on Linux x86-64 unless stated otherwise. `flint run` builds the current sources before launching the native executable. Test from an empty cache first. From 0.2 on, repeat after edits and a compiler restart. From 0.4 on, compare development and release builds wherever both are available.
 
 ## 0.1 · Calculate a receipt from standard input
 
-Build the [first compiler](DESIGN.md#13-compiler-architecture) in Zig. The `receipt` project puts `main` and `calculate_tax` in separate modules. It reads a signed amount in cents, computes 13% tax with integer arithmetic and prints the tax and total. This gives us a real caller to reuse in 0.2.
+Build the [first compiler](DESIGN.md#13-compiler-architecture) with [Zig 0.17.1](README.md). The `receipt` project puts `main` and `calculate_tax` in separate modules. It reads a signed amount in cents, computes 13% tax with integer arithmetic and prints the tax and total. This gives us a real caller to reuse in 0.2.
 
-1. Read `flint.toml`, resolve imports and reject cycles. Implement `flint build`, `flint run` and `flint build --timings`. A clean build needs no resident process.
-2. Parse functions, calls, `let`, `case`, patterns and custom types. Require complete public signatures, including `main`. Infer local types and diagnose type errors and missing cases at their source locations. Check unused declarations too.
-3. Supply `Int`, `Bool`, UTF-8 `String`, `Result` and enough standard I/O to read a line, parse a decimal integer, print values and report invalid input. Keep input errors distinct from arithmetic traps.
-4. Lower each function to [Core IR and Owned IR](DESIGN.md#14-intermediate-representation). Verify types and control flow, then verify transfers and drops on every exit. Start with conservative reference counting and iterative release. Add a deterministic IR printer and a small Core interpreter for comparison.
-5. Emit x86-64 instructions directly. Handle calls, spills, stack alignment, source lines and unwind information. Write ordinary ELF objects and use a conventional full link with the target runtime. Publish only a successful build. `flint run` must launch its own build or report failure, even if another build replaces the executable.
-6. Test the scalar calling convention from C. Compare native results and traps with the interpreter and check diagnostics on invalid programs. Benchmark `receipt` alongside the [two clean-build fixtures](DESIGN.md#clean-builds-include-linking-and-publication). Include publication in build time and measure execution separately.
+- [x] Read `flint.toml`, resolve imports and reject cycles. Implement `flint build`, `flint run` and `flint build --timings`. A clean build needs no resident process.
+- [x] Parse functions, calls, `let`, `case`, patterns and custom types. Require complete public signatures, including `main`. Infer local types and diagnose type errors and missing cases at their source locations. Check unused declarations too.
+- [x] Supply `Int`, `Bool`, UTF-8 `String`, `Result` and enough standard I/O to read a line, parse a decimal integer, print values and report invalid input. Keep input errors distinct from arithmetic traps.
+- [x] Lower each function to [Core IR and Owned IR](DESIGN.md#14-intermediate-representation). Verify types and control flow, then verify transfers and drops on every exit. Start with conservative reference counting and iterative release. Add a deterministic IR printer and a small Core interpreter for comparison.
+- [x] Emit x86-64 instructions directly. Handle calls, spills, stack alignment, source lines and unwind information. Write ordinary ELF objects and use a conventional full link with the target runtime. Publish only a successful build. `flint run` must launch its own build or report failure, even if another build replaces the executable.
+- [x] Test the scalar calling convention from C. Compare native results and traps with the interpreter and check diagnostics on invalid programs. Benchmark `receipt` alongside the [two clean-build fixtures](DESIGN.md#clean-builds-include-linking-and-publication). Include publication in build time and measure execution separately. See the [0.1.0 measurements](bench/README.md).
 
 ```sh
 printf '200\n' | flint run

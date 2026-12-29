@@ -962,7 +962,7 @@ Start with two single-module fixtures. Hello world prints `Hello, world!` and a 
 | Hello world | < 10 ms | 37.906 / 48.345 ms | 20.040 / 26.738 ms |
 | 1,000 lines | < 20 ms | 123.328 / 150.908 ms | 21.030 / 29.786 ms |
 
-These are C equivalents on a two-vCPU Linux x86-64 orb with GCC 14.2, `-O0 -g -ftrapv -fPIE -pie` and mold 2.37.1. Both columns include compiler driver startup and atomic rename. Neither isolates the linker. The earlier 18.444 ms result used a SQLite host. **Both Flint targets remain unmeasured.** Compare full-link paths on these fixtures before proposing a custom linker. Standby patching can't improve a first build.
+These are C equivalents on a two-vCPU Linux x86-64 orb with GCC 14.2, `-O0 -g -ftrapv -fPIE -pie` and mold 2.37.1. Both columns include compiler driver startup and atomic rename. Neither isolates the linker. The earlier 18.444 ms result used a SQLite host. See the [Flint 0.1.0 measurements](bench/README.md) for the native compiler with GNU ld. Compare full-link paths on these fixtures before proposing a custom linker. Standby patching can't improve a first build.
 
 ### What the prototype must demonstrate
 
