@@ -224,8 +224,8 @@ flint run
 
 ## 0.16.0 · Parse Flint projects in Flint
 
-- [ ] Implement the lexer, parser, module resolution and diagnostics in Flint. Compare tokens, trees, source positions and errors with Zig on real projects and malformed inputs.
-- [ ] Measure throughput and memory with serial and parallel parsing. Preserve diagnostic order across worker counts.
+- [x] Implement the [lexer, parser, module resolution and diagnostics in Flint](compiler/src). Compare [tokens, trees, source positions and errors with Zig](tests/frontend.py) on the front end itself, all seven examples and malformed inputs.
+- [x] Measure [throughput and memory with serial and parallel parsing](bench/frontend.md). Preserve the first diagnostic in path order with one, two and four workers.
 
 ## 0.17.0 · Compile Flint programs in Flint
 

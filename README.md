@@ -224,6 +224,21 @@ Every public function needs parameter and return types. Module functions such as
 
 Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(Tree(a), Tree(a)) }`. A `Tree(String)` has strings at its leaves. Each recursive branch keeps the same element type. Flint rejects definitions that require an unbounded set of types, such as `type Bad(a) { More(Bad(List(a))) }`.
 
+## Parse a project with the Flint front end
+
+The [front end written in Flint](compiler/src/main.fl) reads `flint.toml`, parses the `.fl` files under `src/` and resolves their imports. It can parse its own source. It stops before type checking and code generation. The `flint` command still uses the Zig compiler.
+
+From the root of the extracted Linux archive, run:
+
+```sh
+(cd compiler && ../front --parallel)
+(cd examples/receipt && ../../front --tree)
+```
+
+The first command prints `ok=10` for the ten source files. The second prints the receipt calculator's syntax tree after Flint rewrites pipes, lists and callbacks. Use `--tokens` for raw spelling and locations. A `+` before a token kind marks a preceding line break. Both dumps prefix values with their byte lengths so embedded newlines are unambiguous. Lines and columns start at one and count Unicode scalars. Synthetic flags with no source location use `0 0`.
+
+To build from a source checkout, run `zig build -Doptimize=fast`, then `(cd compiler && ../zig-out/bin/flint build --release)`. Run `compiler/build/front` from a project directory. The default is `--parallel`. Set `FLINT_WORKERS` to limit CPU workers or use `--serial` to bypass the worker pool. Both report the first parse error in path order. See [serial and parallel parsing results](bench/frontend.md).
+
 ## Validate the compiler
 
 The tests need Python 3, Clang, SQLite development files and GNU binutils (`ar`, `nm` and `objcopy`). The benchmark also needs GNU time at `/usr/bin/time`. Run these commands at the repository root:
