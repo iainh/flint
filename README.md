@@ -68,6 +68,8 @@ Expect `tax=26 total=226`. You can copy `receipt` to ARM64 Linux and run it dire
 
 ARM64 supports release executables and scalar C imports from local and musl headers. External link libraries, `--lib` and `flint run` remain host-only. Run `flint build` again to return to x86-64. The host output stays in `build/receipt` and both targets can share the cache directory.
 
+If the project itself is named `aarch64-linux-musl`, the host executable occupies `build/aarch64-linux-musl`. Flint puts the ARM64 executable in `build/.targets/aarch64-linux-musl/release/` instead. If an older cross-build already created a directory at the host path, move it aside before building for the host.
+
 ## Look up a user in SQLite
 
 Install Clang and the SQLite development files (`clang` and `libsqlite3-dev` on Debian). With `flint` on your path, run these commands from the repository root:

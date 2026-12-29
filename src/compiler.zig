@@ -198,7 +198,12 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     // Cross builds must never replace the executable used by host `run`.
     const dir: m.Str = switch (target) {
         .x86_64_linux_gnu => "build",
-        .aarch64_linux_musl => try std.fs.path.join(a, &.{ "build", target.name(), "release" }),
+        .aarch64_linux_musl => blk: {
+            // If build/<target> names the host executable, reserve a directory
+            // no project name can claim. Decide before either build exists.
+            const base = if (std.mem.eql(u8, name, target.name())) "build/.targets" else "build";
+            break :blk try std.fs.path.join(a, &.{ base, target.name(), "release" });
+        },
     };
     try cwd.createDirPath(io, dir);
     var nonce: [16]u8 = undefined;

@@ -140,6 +140,26 @@ def run(directory, runner):
             check('maths', stdin, '', 70, rf'(?:.*/)?main\.fl:{14 + op}:{column}: {expected}\n')
 
 
+def check_target_name(flint, root):
+    arm_flags = ('--release', '--target', TARGET)
+    for first, second in (((), arm_flags), (arm_flags, ())):
+        project = root / ('arm-first' if first else 'host-first')
+        (project / 'src').mkdir(parents=True)
+        (project / 'flint.toml').write_text(f'name="{TARGET}"\n')
+        (project / 'src/main.fl').write_text('''import flint/io
+pub fn main() -> Nil { io.println_int(42) }
+''')
+        for flags in (first, second):
+            subprocess.run([flint, 'build', *flags], cwd=project, check=True, timeout=180)
+        host = project / 'build' / TARGET
+        arm = project / 'build' / '.targets' / TARGET / 'release' / TARGET
+        check_elf(arm)
+        for command in ([host], ['qemu-aarch64', arm]):
+            output = subprocess.check_output(command, timeout=30)
+            if output != b'42\n':
+                raise AssertionError(f'{command}: unexpected output {output!r}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('flint', nargs='?', type=Path)
@@ -170,6 +190,7 @@ def main():
                 shutil.copy(SCRIPT, directory / SCRIPT.name)
                 shutil.copy(SCRIPT.with_name('arithmetic.py'), directory)
                 return
+            check_target_name(args.flint.resolve(), root)
             run(directory, ['qemu-aarch64'])
     print('ARM64 receipt and C ABI checks passed')
 
