@@ -2,6 +2,8 @@
 
 Flint runs on x86-64 Linux and builds native executables for x86-64 and ARM64 Linux. Development builds emit x86-64 ELF objects directly and reuse machine code across builds. Release builds optimize the same checked program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
 
+New to Flint? Follow [Writing Flint](WRITING_FLINT.md) to build a command-line program that converts minutes to hours and minutes.
+
 ## Run the receipt calculator
 
 Install [Zig 0.17.1](https://ziglang.org/download/), a system C compiler available as `cc` and the libc development files. Start at the repository root:
