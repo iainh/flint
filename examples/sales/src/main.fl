@@ -1,0 +1,36 @@
+import flint/int
+import flint/io
+import flint/list
+import flint/result
+import flint/string
+import sqlite
+
+@native_only @no_suspend
+fn amounts() -> Result(List(Int), sqlite.Error) {
+  use db <- sqlite.with_connection(":memory:")
+  use _ <- result.try(sqlite.exec(db, "CREATE TABLE sales(amount INTEGER); INSERT INTO sales VALUES (200), (-199), (100)"))
+  use stmt <- sqlite.with_statement(db, "SELECT amount FROM sales ORDER BY rowid")
+  sqlite.query_ints(stmt)
+}
+
+fn add(total: Int, amount: Int) -> Int { total + amount }
+
+fn report(rows: List(Int)) -> String {
+  // Tax belongs to each sale. Truncating after summing would change refunds.
+  let taxes = list.map(rows, fn(amount) { amount * 13 / 100 })
+  let count = list.fold(rows, 0, fn(n, _) { n + 1 })
+  let net = list.fold(rows, 0, add)
+  let tax = list.fold(taxes, 0, add)
+  let label = string.concat("rows=", int.to_string(count))
+  let subtotal = string.concat(" net=", int.to_string(net))
+  let charge = string.concat(" tax=", int.to_string(tax))
+  string.concat(label, string.concat(subtotal, charge))
+}
+
+@native_only @no_suspend
+pub fn main() -> Int {
+  case amounts() {
+    Ok(rows) -> { io.println(report(rows)) 0 }
+    Error(_) -> { io.eprintln("could not read sales") 1 }
+  }
+}

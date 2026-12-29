@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Directory(unittest.TestCase):
+    flags = ()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -23,6 +25,8 @@ class Directory(unittest.TestCase):
         self.main = self.project / 'src/main.fl'
 
     def invoke(self, *args, stdin='', status=0, **env):
+        if args[0] == FLINT and args[1] in ('run', 'build'):
+            args = (*args, *self.flags)
         p = subprocess.run(args, cwd=self.project, input=stdin, capture_output=True,
                            encoding='utf-8', timeout=30, env={**os.environ, **env})
         self.assertEqual(p.returncode, status, f'{args}: {p.stdout!r} {p.stderr!r}')
@@ -130,6 +134,12 @@ pub fn main() -> Nil {
 }''')
         for action in ('interpret', 'run'):
             self.assertEqual(self.invoke(FLINT, action), ('outer!\n42\n', ''))
+
+
+# ROADMAP 0.4: replay the same C imports and fault traces in a fresh project
+# so no development binary can satisfy the optimized cleanup checks.
+class ReleaseDirectory(Directory):
+    flags = ('--release',)
 
 
 if __name__ == '__main__':
