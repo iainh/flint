@@ -1,5 +1,25 @@
 # Front-end performance
 
+## After 0.16.3: the generated project takes 25.7% less time
+
+On 257 files, the Flint front end took 3.4× as long as Zig, down from 4.6× in the same run. Median peak resident memory fell 14.1%, just below Zig's. The dense block still took 9.2× as long as Zig. The two shortest inputs changed by less than 0.08 ms.
+
+| Input | Zig ms | 0.16.3 ms | Current ms | Zig KiB | 0.16.3 KiB | Current KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Receipt | 2.48 | 2.74 | 2.81 | 1,152 | 1,972 | 1,976 |
+| Front end | 5.04 | 20.34 | 16.39 | 2,688 | 3,848 | 3,554 |
+| Generated, 257 files | 42.21 | 193.85 | 143.98 | 27,438 | 31,184 | 26,786 |
+| Dense block | 28.89 | 336.71 | 267.11 | 28,296 | 33,228 | 25,406 |
+| Early failure | 3.40 | 3.59 | 3.58 | 2,686 | 2,914 | 2,908 |
+
+The [300 samples](frontend-gap.csv) and [summary](frontend-gap-summary.csv) use the two-worker setup below with 20 shuffled rounds and identical inputs, including 78,968 bytes of front-end source. Compare medians within this run: the machine also took longer to run Zig than in the original 0.16.3 comparison.
+
+The [lexer](../compiler/src/lexer.fl) builds cursors directly and shares punctuation literals. The [runtime](../src/runtime.c) fits constructor tags in the header, saving eight bytes per box. [Pattern matching](../src/sema.zig) skips reads of fields matched by `_`, avoiding a retain and release for managed values.
+
+On the generated project, [baseline](frontend-gap-baseline-alloc.csv) and [current](frontend-gap-current-alloc.csv) serial profiles show allocations falling from 2,955,082 to 2,118,163 and cumulative requested bytes from 155,776,084 to 95,265,355. On the dense block, `fl_make` still accounts for 1,800,262 of 2,100,362 allocations. Profiling which constructors dominate is the next experiment. Allocation counts alone don't tell us how much time they cost.
+
+To reproduce, build `front` in separate 0.16.3 and current checkouts using the commands below. Run `bench/frontend.py` in the current checkout with `--baseline` pointing to the 0.16.3 executable and `--reference` pointing to the optimized Zig reference. For allocation profiles, copy the current `compiler/src` into the disposable baseline checkout **after** building both executables. Run `python3 -B bench/frontend_alloc.py compiler/build/program.o` in each checkout without rebuilding. Each object needs its own runtime because the box layout changed.
+
 ## 0.16.3: typed trees reduce median time but use more memory on large projects
 
 On the 257-file project, median parsing and import resolution took 6.0% less time. Throughput rose from 3.66 to 3.89 MiB/s. The p95 time rose from 192.91 to 194.80 ms. Peak resident memory rose 4.7%, even though the parser made 4.8% fewer allocations. Seven serial runs also showed higher median peak memory, from 29,640 to 30,968 KiB.
