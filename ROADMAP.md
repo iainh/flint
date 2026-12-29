@@ -227,6 +227,17 @@ flint run
 - [x] Implement the [lexer, parser, module resolution and diagnostics in Flint](compiler/src). Compare [tokens, trees, source positions and errors with Zig](tests/frontend.py) on the front end itself, all seven examples and malformed inputs.
 - [x] Measure [throughput and memory with serial and parallel parsing](bench/frontend.md). Preserve the first diagnostic in path order with one, two and four workers.
 
+## 0.16.1 · Stream tokens and close front-end parity gaps
+
+- [ ] Replace whole-file token lists with bounded lookahead. Preserve token spelling, tree structure and diagnostic order. Measure early failures and dense valid input against 0.16.0.
+- [ ] Match Zig's diagnostic precedence, manifest size boundary and handling of unrelated non-UTF-8 filenames. Test serial and parallel parsing.
+- [ ] Profile allocations and publish a repeatable Zig versus Flint comparison of parsing and resolution without dump formatting. Investigate time above 3× or peak memory above 1.5× Zig, without treating the ratios as release gates.
+
+## 0.16.2 · Give the compiler typed syntax trees
+
+- [ ] Replace string tags and positional child lists with typed declarations, expressions, patterns and source locations. Preserve the Zig tree and diagnostic comparisons.
+- [ ] Retain project names, C headers and link libraries for code generation. Measure the effect of representation changes on allocations, throughput and peak memory.
+
 ## 0.17.0 · Compile Flint programs in Flint
 
 - [ ] Check types and contracts, specialize functions and verify Core against the Zig compiler.
