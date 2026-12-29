@@ -9,7 +9,6 @@ import flint/string
 @no_suspend
 fn user_id(index: Int) -> Int { index + 1 }
 
-@native_only
 fn check(replies: List(lookup.Reply), ok: Int, cancelled: Int, live: Int) -> Int {
   case replies {
     [] -> {

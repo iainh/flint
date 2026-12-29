@@ -23,37 +23,53 @@ fn qualified(owner: *const m.Module, name: Str) struct { Str, Str } {
     return .{ owner.name, name };
 }
 
-// DESIGN §19: private suspension is the least solution of OR equations.
+// DESIGN §19: solve placement and suspension as independent OR equations.
 // Only invocation contributes an edge. Merely naming a function (including
 // inside a lambda) carries its signal until a call or a bound consumes it.
 const Signal = struct {
     users: std.ArrayList(*Signal) = .empty,
     reached: bool = false,
-    restriction: ?struct { loc: m.Loc, name: Str } = null,
+    restriction: ?struct { loc: m.Loc, name: Str, conflict: Conflict } = null,
 
     fn create(a: std.mem.Allocator) !*Signal {
         const s = try a.create(Signal);
         s.* = .{};
         return s;
     }
+
+    fn join(a: std.mem.Allocator, left: ?*Signal, right: ?*Signal) !?*Signal {
+        if (left == null) return right;
+        if (right == null or left == right) return left;
+        // Values can be aliased. Never add a dependency to a shared operand.
+        const result = try create(a);
+        try left.?.users.append(a, result);
+        try right.?.users.append(a, result);
+        return result;
+    }
+
+    fn infer(s: *Signal, a: std.mem.Allocator, pending: *std.ArrayList(*Signal), known: bool, source: ?*Signal) !void {
+        if (known) {
+            s.reached = true;
+            try pending.append(a, s);
+        } else if (source) |dependency| try dependency.users.append(a, s);
+    }
+
+    fn restrict(s: *Signal, loc: m.Loc, name: Str, conflict: Conflict) void {
+        if (s.restriction == null) s.restriction = .{ .loc = loc, .name = name, .conflict = conflict };
+    }
 };
 
 const Effects = struct {
     native: bool = false,
     suspends: bool = false,
-    signal: ?*Signal = null,
+    placement: ?*Signal = null,
+    suspension: ?*Signal = null,
 
     fn include(self: *Effects, a: std.mem.Allocator, other: Effects) Error!void {
         self.native = self.native or other.native;
         self.suspends = self.suspends or other.suspends;
-        if (self.suspends or other.signal == null or self.signal == other.signal) return;
-        // Values can be aliased. Never add a dependency to a shared operand.
-        if (self.signal) |left| {
-            const join = try Signal.create(a);
-            try left.users.append(a, join);
-            try other.signal.?.users.append(a, join);
-            self.signal = join;
-        } else self.signal = other.signal;
+        if (!self.native) self.placement = try Signal.join(a, self.placement, other.placement);
+        if (!self.suspends) self.suspension = try Signal.join(a, self.suspension, other.suspension);
     }
 
     fn conflict(self: Effects, bound: Effects) ?Conflict {
@@ -64,9 +80,8 @@ const Effects = struct {
 
     fn fits(self: Effects, d: *m.Diagnostic, loc: m.Loc, name: Str, bound: Effects) Error!void {
         if (self.conflict(bound)) |bad| return bad.report(d, loc, name);
-        if (!bound.suspends) if (self.signal) |s| {
-            if (s.restriction == null) s.restriction = .{ .loc = loc, .name = name };
-        };
+        if (!bound.native) if (self.placement) |s| s.restrict(loc, name, .placement);
+        if (!bound.suspends) if (self.suspension) |s| s.restrict(loc, name, .suspension);
     }
 };
 
@@ -111,10 +126,12 @@ pub fn check(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.
     var globals: Globals = .empty;
     var sqlite_path: ?Str = null;
     for (modules) |*module| for (module.functions) |*f| {
+        const private = !f.public and f.export_name == null;
         try functions.append(a, .{ .module = module, .decl = f, .signature = try signature(a, f.loc, f.params, f.result, null), .effects = .{
             .native = f.native_only,
             .suspends = f.public and !f.no_suspend and f.export_name == null,
-            .signal = if (!f.public and !f.no_suspend and f.export_name == null) try Signal.create(a) else null,
+            .placement = if (private and !f.native_only) try Signal.create(a) else null,
+            .suspension = if (private and !f.no_suspend) try Signal.create(a) else null,
         } });
     };
     for (functions.items) |*f| {
@@ -139,19 +156,20 @@ pub fn check(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.
         }
         try frame.body(decl.body, decl.result);
         var bound = if (f.forwards()) row else f.effects;
-        if (bound.signal) |s| {
-            if (frame.effects.suspends) {
-                s.reached = true;
-                try pending.append(a, s);
-            } else if (frame.effects.signal) |source| try source.users.append(a, s);
+        if (bound.placement) |s| {
+            try s.infer(a, &pending, frame.effects.native, frame.effects.placement);
+            bound.native = true;
+        }
+        if (bound.suspension) |s| {
+            try s.infer(a, &pending, frame.effects.suspends, frame.effects.suspension);
             bound.suspends = true;
         }
         try frame.effects.fits(d, decl.loc, decl.name, bound);
     };
     // Mark before enqueueing: each reachable node and edge is visited once,
-    // and recursive groups without a path to a suspension stay synchronous.
+    // and cycles acquire only the effects reachable from their bodies.
     while (pending.pop()) |s| {
-        if (s.restriction) |r| return Conflict.suspension.report(d, r.loc, r.name);
+        if (s.restriction) |r| return r.conflict.report(d, r.loc, r.name);
         for (s.users.items) |user| {
             if (user.reached) continue;
             user.reached = true;
@@ -167,6 +185,8 @@ const Value = struct {
     loan: ?Str = null,
     local: bool = false,
     shareable: bool = false,
+    // Capturing a callback can restrict transfer even if it is never called.
+    capture: ?*Signal = null,
     effects: Effects = .{},
     function: ?*const Function = null,
     signature: ?m.TypeRef = null,
@@ -270,6 +290,7 @@ const Frame = struct {
     parent: ?*Frame = null,
     captured_loan: ?Str = null,
     shareable: bool = true,
+    capture: ?*Signal = null,
     effects: Effects = .{},
     locals: std.ArrayList(struct { name: Str, value: Value }) = .empty,
 
@@ -324,7 +345,7 @@ const Frame = struct {
         return v;
     }
 
-    fn resolve(self: *Frame, name: Str) Value {
+    fn resolve(self: *Frame, name: Str) Error!Value {
         var i = self.locals.items.len;
         while (i > 0) {
             i -= 1;
@@ -336,11 +357,15 @@ const Frame = struct {
             }
         }
         if (self.parent) |parent| {
-            const v = parent.resolve(name);
+            const v = try parent.resolve(name);
             // Match specialize.Body.find: every intervening lambda captures
             // a local, even a local alias of a top-level function.
             // Even a skipped callback can release its captures on a worker.
-            if (v.local and (!v.shareable or v.effects.native)) self.shareable = false;
+            if (v.local) {
+                if (!v.shareable or v.effects.native) self.shareable = false;
+                self.capture = try Signal.join(self.a, self.capture, v.capture);
+                self.capture = try Signal.join(self.a, self.capture, v.effects.placement);
+            }
             if (v.loan) |loan| self.captured_loan = loan;
             return v;
         }
@@ -365,9 +390,11 @@ const Frame = struct {
     fn body(self: *Frame, e: *const m.Expr, result: ?m.TypeRef) Error!void {
         const value = try self.expr(e, result);
         try value.independent(self.d, e.loc, "return");
-        if (value.effects.native and (result == null or !eq(result.?.name, "fn")))
-            return self.d.fail(e.loc, "returning a native-only callback requires an explicit @native_only function type", .{});
-        if (typed(result).signature == null) try value.erase(self.d, e.loc);
+        if (typed(result).signature == null) {
+            if (value.effects.native) return self.d.fail(e.loc, "returning a native-only callback requires an explicit @native_only function type", .{});
+            if (value.effects.placement) |s| s.restrict(e.loc, "returned callback", .placement);
+            try value.erase(self.d, e.loc);
+        }
     }
 
     fn expr(self: *Frame, e: *const m.Expr, expected: ?m.TypeRef) Error!Value {
@@ -385,7 +412,7 @@ const Frame = struct {
         switch (e.data) {
             .int, .string => return .{ .shareable = true },
             .name => |name| {
-                const v = self.resolve(name);
+                const v = try self.resolve(name);
                 // Ordinary function types cannot carry the storage restriction
                 // through a higher-order call. Check these at direct calls.
                 if (v.function) |f| if (f.keyConstructor() or f.launches())
@@ -426,6 +453,7 @@ const Frame = struct {
                         try joined.effects.include(self.a, branch.effects);
                         joined.signature = try merge(self.a, joined.signature, branch.signature, true);
                         joined.shareable = joined.shareable and branch.shareable;
+                        joined.capture = try Signal.join(self.a, joined.capture, branch.capture);
                         joined.accepts_loan = joined.accepts_loan and branch.accepts_loan;
                         joined.acquired = joined.acquired and branch.acquired;
                         if (joined.field_conflict orelse branch.field_conflict) |bad| return bad.report(self.d, e.loc, "nested callback");
@@ -450,17 +478,18 @@ const Frame = struct {
                     try child.bind(p.name, value);
                 }
                 try child.body(lambda.body, result);
-                return .{ .signature = sig, .loan = child.captured_loan, .shareable = child.shareable, .effects = child.effects, .accepts_loan = accepts };
+                return .{ .signature = sig, .loan = child.captured_loan, .shareable = child.shareable, .capture = child.capture, .effects = child.effects, .accepts_loan = accepts };
             },
             .call => |call| {
                 // As in specialize.Body.expr, a local wins over a constructor.
-                const callee = self.resolve(call.name);
+                const callee = try self.resolve(call.name);
                 if (!callee.local and constructor(call.name)) {
                     const fields = try self.a.alloc(Value, call.args.len);
                     var box: Value = .{ .fields = fields, .shareable = true };
                     for (call.args, fields) |arg, *field| {
                         field.* = try self.expr(arg, null);
                         box.shareable = box.shareable and field.shareable;
+                        box.capture = try Signal.join(self.a, box.capture, field.capture);
                         if (field.loan) |loan| box.loan = loan;
                         box.field_conflict = box.field_conflict orelse field.field_conflict orelse nested(field.signature, null);
                         try box.effects.include(self.a, field.effects);
@@ -482,6 +511,7 @@ const Frame = struct {
                     if (scope and slot != null) slot.?.native_only = true;
                     const v = try self.expr(arg, if (conditional) null else slot);
                     stored.shareable = stored.shareable and v.shareable;
+                    stored.capture = try Signal.join(self.a, stored.capture, v.capture);
                     // DESIGN §19, list.fl: reverse reorders cells without
                     // invoking their contents. Keep the union for subsequent
                     // patterns, not the original head/tail positions.
@@ -491,11 +521,14 @@ const Frame = struct {
                     const worker = f != null and f.?.launches() and typed(slot).signature != null;
                     if (key or worker) {
                         if (!v.shareable) return self.d.fail(arg.loc, "{s} requires a callback with proven shareable captures", .{call.name});
+                        if (v.capture) |s| s.restrict(arg.loc, "captured callback", .placement);
                         try v.effects.fits(self.d, arg.loc, call.name, .{ .suspends = worker });
                     }
                     if (conditional or scope) try self.effects.include(self.a, v.effects);
-                    if (!conditional and v.effects.native and (slot == null or !eq(slot.?.name, "fn")))
-                        return self.d.fail(arg.loc, "cannot erase @native_only placement through '{s}'", .{call.name});
+                    if (!conditional and typed(slot).signature == null) {
+                        if (v.effects.native) return self.d.fail(arg.loc, "cannot erase @native_only placement through '{s}'", .{call.name});
+                        if (v.effects.placement) |s| s.restrict(arg.loc, call.name, .placement);
+                    }
                     if (conditional or typed(slot).signature == null) try v.erase(self.d, arg.loc);
                     const lends = if (p) |param| param.borrowed or param.noescape else i == 0 and slot != null and self.handle(slot.?);
                     if (key or (!lends and !worker and !scope)) try v.independent(self.d, arg.loc, call.name);
@@ -633,7 +666,8 @@ test "worker captures follow nested closures, data and aliases through the join"
 test "worker placement includes indirect cleanup but scope runs on the caller" {
     const source = "import flint/task @native_only fn cleanup(x) { x } ";
     try expectContract(source ++ "@native_only fn run() { task.scope(fn(s) { cleanup(1) }) }", null);
-    try expectContract(source ++ "fn run() { task.scope(fn(s) { cleanup(1) }) }", "@native_only");
+    try expectContract(source ++ "fn run() { task.scope(fn(s) { cleanup(1) }) }", null);
+    try expectContract(source ++ "pub fn run() -> Int { task.scope(fn(s) { cleanup(1) }) }", "@native_only");
     try expectContract(source ++ "@native_only fn run() { task.map([1], cleanup) }", "@native_only");
     try expectContract(source ++ "@native_only fn run() { task.try_map_limit([1], fn(x) { let finish = cleanup let done = finish(x) Ok(x) }, concurrency: 1) }", "@native_only");
     try expectContract(source ++ "@native_only fn run() { let finish = fn() { cleanup(1) } task.scope(fn(s) { let h = task.start(s, fn() { let unused = finish 0 }) 0 }) }", "shareable");
@@ -690,6 +724,24 @@ test "nested placement reverses at inputs and preserves direction at results" {
     try expectContract("fn bad(g: fn(fn(fn() -> Int) -> Int) -> Int) -> fn(fn(@no_suspend fn() -> Int) -> Int) -> Int { g }", "may suspend");
 }
 
+test "private placement reaches worker boundaries through cycles, captures and returns" {
+    const source =
+        \\import flint/task
+        \\@native_only @no_suspend fn native(x: Int) -> Int { x }
+        \\@no_suspend fn first(x: Int) -> Int { let next = second next(x) }
+        \\fn second(x: Int) -> Int { case x { 0 -> first(1) _ -> native(x) } }
+        \\
+    ;
+    try expectContract(source ++ "@native_only @no_suspend pub fn api() -> Int { first(1) }", null);
+    try expectContract(source ++ "pub fn api() -> Int { let unused = first 1 }", null);
+    try expectContract(source ++ "pub fn api() -> Int { first(1) }", "'api' requires @native_only");
+    try expectContract(source ++ "fn run() { task.map([1], first) }", "@native_only");
+    try expectContract(source ++ "fn run() { let f = first let g = fn(x) { let unused = f x } task.map([1], g) }", "captured callback");
+    try expectContract(source ++ "fn make() { first }", "@native_only");
+    try expectContract(source ++ "fn make() -> @native_only @no_suspend fn(Int) -> Int { first }", null);
+    try expectContract(source ++ "fn store(x) { x } fn run() { store(first) }", "@native_only");
+}
+
 test "private cycles propagate only invoked effects through aliases and forwarding" {
     const source =
         \\import flint/list
@@ -722,7 +774,8 @@ test "only the embedded dictionary recovers the checked KeyPolicy fields" {
 
 test "list traversals forward callback effects without retaining the callback" {
     const source = "import flint/list @native_only @no_suspend fn native(x: Int) { x } ";
-    try expectContract(source ++ "fn run(xs) { list.map(xs, native) }", "@native_only");
+    try expectContract(source ++ "fn run(xs) { list.map(xs, native) }", null);
+    try expectContract(source ++ "fn run(xs) { list.map(xs, native) } pub fn api() -> List(Int) { run([]) }", "'api' requires @native_only");
     try expectContract(source ++ "@native_only @no_suspend fn run(xs) { list.map(xs, native) }", null);
     try expectContract(source ++ "fn run(@borrow x: Int) { list.map([1], fn(n) { n + x }) }", null);
 }
@@ -753,7 +806,8 @@ test "placement and suspension propagate independently through result callbacks"
         \\pub fn wait(x: Int) { Ok(x) }
         \\
     ;
-    try expectContract(source ++ "@no_suspend fn run(x) { result.map_error(x, native) }", "@native_only");
+    try expectContract(source ++ "@no_suspend fn run(x) { result.map_error(x, native) }", null);
+    try expectContract(source ++ "@no_suspend fn run(x) { result.map_error(x, native) } pub fn api() -> Int { run(1) }", "'api' requires @native_only");
     try expectContract(source ++ "@native_only @no_suspend fn run(x) { let f = wait result.try(x, f) }", "may suspend");
     try expectContract(source ++ "@no_suspend fn run(x) { result.try(x, fn(n) { Ok(n) }) }", null);
     try expectContract(source ++ "@no_suspend fn run(x) { first(x) } fn first(x) { second(x) } fn second(x) { wait(x) }", "'run' may suspend");

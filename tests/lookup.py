@@ -56,7 +56,6 @@ with tempfile.TemporaryDirectory() as tmp:
 }''')
             run('run', *flags)
     for before, after, message in (
-        ('@native_only\nfn check', 'fn check', '@native_only'),
         ('@native_only\npub fn main', 'pub fn main', '@native_only'),
         ('@no_suspend\nfn user_id', 'pub fn user_id', 'may suspend'),
         ('@no_suspend\nfn user_id', '@native_only @no_suspend\nfn user_id', '@native_only'),
