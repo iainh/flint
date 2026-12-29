@@ -2207,6 +2207,12 @@ Each column reports the median of 15 fresh processes per case on Linux x86-64 wi
 
 Start with synchronous release. Where the [suspension rules](#a-c-callback-is-a-suspension-boundary) permit a yield, keep the cursor and list with the task and resume cleanup on the same worker. Preallocate the cursor and wait state. Never yield through C, under a runtime lock or from a non-suspending function. Defer repeated cancellation during mandatory cleanup. Keep scoped handles, callback deregistration and [joins with borrowers](#cleanup-stops-at-the-frame-the-worker-still-borrows) on their explicit cleanup paths. A foreign finalizer can block or fail.
 
+### The loaded image owns immutable constants
+
+Both native backends store string literals and fieldless constructors in read-only memory. As in [PEP 683](https://peps.python.org/pep-0683/), a reserved reference count tells the runtime to skip writes. Flint reserves the largest unsigned 64-bit count. A heap object traps before an increment can reach it. A constant never owns a heap child, so dropping it requires no traversal.
+
+The check belongs in [release](src/runtime.c), including when the final owner is a list cell or an array slot. The [object layout](src/rt.h) keeps the string length separate from the trailing zero, so embedded zeros survive. A shared library owns its constants only until unload. The host must drain callbacks and release contexts before `dlclose`.
+
 ### Atomic decrements protect the header as well as the count
 
 Use non-atomic counts only for [proven thread confinement](#keep-ownership-checks-local-to-preserve-fast-builds). Publish transferable data with synchronization and start with atomic acquire-release decrements. Retain only through an existing owner, check for overflow before wrapping and forbid resurrection. [Rust's `Arc`](https://github.com/rust-lang/rust/blob/1.85.1/library/alloc/src/sync.rs#L2544-L2581) uses release decrements and acquires on the last drop, a possible later optimization. Weak references would need storage that outlives the payload. Leave weak upgrades and strong ownership cycles out of the first design.

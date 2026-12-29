@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "rt.h"
 #include <inttypes.h>
+#include <stddef.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,10 @@ typedef struct {
     char bytes[];
 } String;
 
+// Keep the read-only object layout in rt.h in step with both emitters.
+_Static_assert(offsetof(Box, tag) == 24 && offsetof(Box, fields) == 32, "constant box ABI");
+_Static_assert(offsetof(String, len) == 24 && offsetof(String, bytes) == 32, "literal ABI");
+
 _Noreturn void fl_trap(const char *path, Word line, Word column, const char *reason) {
     fprintf(stderr, "%s:%" PRId64 ":%" PRId64 ": %s\n", path, line, column, reason);
     exit(70);
@@ -51,8 +56,11 @@ static void *allocate(size_t size, uint64_t mask) {
 Word fl_copy(Word owner) {
     Header *h = (Header *)owner;
     uint64_t n = atomic_load_explicit(&h->refs, memory_order_relaxed);
+    // Like immortal objects in PEP 683, constants never need a write. Keep
+    // the sentinel unreachable by ordinary increments, including CAS retries.
+    if (n == UINT64_MAX) return owner;
     do {
-        if (!n || n == UINT64_MAX) fl_trap("runtime", 0, 0, "invalid reference count");
+        if (!n || n >= UINT64_MAX - 1) fl_trap("runtime", 0, 0, "invalid reference count");
     } while (!atomic_compare_exchange_weak_explicit(&h->refs, &n, n + 1,
                                                     memory_order_relaxed, memory_order_relaxed));
     return owner;
@@ -61,6 +69,9 @@ Word fl_copy(Word owner) {
 // DESIGN §22, after Lean 4.19 runtime/object.cpp. Only the last owner can
 // overwrite refs. Acquire the earlier releases before writing that same word.
 static void release(Header *h, Header **pending) {
+    // Check here rather than only in fl_drop: a heap object may own a
+    // constant child. The marker never changes during the object's lifetime.
+    if (atomic_load_explicit(&h->refs, memory_order_relaxed) == UINT64_MAX) return;
     if (atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) != 1) return;
     if (!h->mask && !h->managed_array) {
         free(h);

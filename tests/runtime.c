@@ -11,7 +11,16 @@
 #define TEXT(s) fl_literal(s, sizeof(s) - 1)
 
 static void check_release(void) {
-    Word chain = fl_make(7, 0, 0, NULL);
+    // rt.h: the final drop must stop at read-only leaves even when it
+    // reaches them through the pending list or a managed array slot.
+    static const uint64_t end[] = {UINT64_MAX, 0, 0, 7};
+    static const struct {
+        uint64_t header[4];
+        char bytes[4];
+    } text = {{UINT64_MAX, 0, 0, 3}, "a\0b"};
+    fl_drop(fl_array_new_managed(3, (Word)&text));
+    assert(fl_str_eq(fl_copy((Word)&text), TEXT("a\0b")));
+    Word chain = (Word)end;
     Word saved = 0;
     for (int i = 0; i < 200000; i++) {
         Word leaf = TEXT("leaf");
@@ -27,6 +36,7 @@ static void check_release(void) {
     assert(fl_tag(saved) == 3 && fl_field(saved, 1) == 99999);
     Word leaf = fl_field(saved, 3);
     fl_drop(saved);
+    assert(fl_tag((Word)end) == 7);
     assert(fl_str_eq(leaf, TEXT("leaf")));
 }
 
