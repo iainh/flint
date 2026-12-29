@@ -468,7 +468,8 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     if (eq(mod, "main") and eq(name, "main")) return "fl_main";
     // Keep simple module names readable. A digit cannot start an identifier;
     // encode other module paths so a_b.c and a.b_c never share a symbol.
-    const runtime = (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or (eq(mod, "str") and eq(name, "eq"));
+    const runtime = eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
+        (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or (eq(mod, "str") and eq(name, "eq"));
     if (runtime or std.mem.findAny(u8, mod, "_/") != null) return std.fmt.allocPrint(a, "fl_0{x}_{s}", .{ mod, name });
     return std.fmt.allocPrint(a, "fl_{s}_{s}", .{ mod, name });
 }

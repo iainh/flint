@@ -33,16 +33,25 @@ fn clang(a: Allocator, io: std.Io, d: *m.Diagnostic, section: project.CSection, 
     return run;
 }
 
-fn declarations(a: Allocator, d: *m.Diagnostic, cache: *Cache, section: project.CSection, editor: bool) ![]const Function {
-    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer scratch.deinit();
-    const tmp = scratch.allocator();
+// A header edit need not touch any .fl file. Watch uses the same probes as
+// a cold CLI invocation, including headers that did not exist last time.
+pub fn revision(a: Allocator, io: std.Io, manifest: Str) ![32]u8 {
+    var d = m.Diagnostic{ .allocator = a };
+    const sections = (try project.parseManifest(&d, manifest)).libraries;
+    var hash = std.crypto.hash.Blake3.init(.{});
+    for (sections) |section| hash.update(&try dependencyKey(a, io, &d, section));
+    var key: [32]u8 = undefined;
+    hash.final(&key);
+    return key;
+}
+
+fn dependencyKey(tmp: Allocator, io: std.Io, d: *m.Diagnostic, section: project.CSection) ![32]u8 {
     // Clang's -v reports the driver version, cc1 flags, target and search
     // order. Replaying -E also rechecks negative probes (__has_include and
     // shadowing). Rewrite includes rather than expanding tokens: keep macro
     // definitions and whitespace, since even columns are cached facts.
     // https://clang.llvm.org/docs/CommandGuide/clang.html
-    const pp = try clang(tmp, cache.io, d, section, &.{ "-E", "-v", "-frewrite-includes" });
+    const pp = try clang(tmp, io, d, section, &.{ "-E", "-v", "-frewrite-includes" });
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("flint-c-import-v1\x00");
     hash.update(pp.stderr);
@@ -50,6 +59,14 @@ fn declarations(a: Allocator, d: *m.Diagnostic, cache: *Cache, section: project.
     hash.update(pp.stdout);
     var key: [32]u8 = undefined;
     hash.final(&key);
+    return key;
+}
+
+fn declarations(a: Allocator, d: *m.Diagnostic, cache: *Cache, section: project.CSection, editor: bool) ![]const Function {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    const key = try dependencyKey(tmp, cache.io, d, section);
     if (cache.get(a, &key)) |bytes| return std.json.parseFromSliceLeaky([]const Function, a, bytes, .{});
     const run = try clang(tmp, cache.io, d, section, &.{ "-fsyntax-only", "-Xclang", "-ast-dump=json" });
     const tree = std.json.parseFromSliceLeaky(Tree, tmp, run.stdout, .{ .ignore_unknown_fields = true }) catch |err| return d.fail(section.loc, "cannot read clang AST: {s}", .{@errorName(err)});

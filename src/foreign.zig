@@ -43,9 +43,22 @@ const Import = struct {
             try w.writeAll(") { ");
             if (f.result != .void) try w.writeAll("return ");
             try w.print("{s}(", .{name});
-            for (params, 0..) |param, i| {
+            for (params, f.params, 0..) |param, ty, i| {
                 if (i != 0) try w.writeAll(", ");
-                try w.writeAll(param.name);
+                // Raw calls use C's explicit narrowing conversions. Do not
+                // accidentally pass an int64_t to a narrower builtin.
+                const cast: Str = switch (ty) {
+                    .i8 => "int8_t",
+                    .u8 => "uint8_t",
+                    .i16 => "int16_t",
+                    .u16 => "uint16_t",
+                    .i32 => "int32_t",
+                    .u32 => "uint32_t",
+                    .i64 => "int64_t",
+                    .boolean => "_Bool",
+                    else => unreachable, // scalar rejected unsupported parameters.
+                };
+                try w.print("({s}){s}", .{ cast, param.name });
             }
             try w.writeAll(");");
             if (f.result == .void) try w.writeAll(" return 0;");

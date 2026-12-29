@@ -11,6 +11,7 @@ const exports = @import("exports.zig");
 const Allocator = std.mem.Allocator;
 const Cache = @import("cache.zig").Cache;
 pub const Snapshot = project.Snapshot;
+pub const headerRevision = cimport.revision;
 pub const Overlay = project.Overlay;
 pub const Action = enum { build, run, interpret, core, owned, check };
 pub const Report = struct {

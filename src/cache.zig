@@ -19,7 +19,7 @@ const max_entries = 4096;
 // when the meaning of a cached calculation changes.
 fn identify(key: []const u8) Id {
     var h = Hash.init(.{});
-    h.update(magic ++ "flint-0.2\x00x86_64-linux-sysv-word-v1\x00" ++ builtin.zig_version_string ++ "\x00");
+    h.update(magic ++ "flint-0.3\x00x86_64-linux-sysv-word-v1\x00" ++ builtin.zig_version_string ++ "\x00");
     h.update(@embedFile("rt.h") ++ "\x00");
     h.update(key);
     var id: Id = undefined;

@@ -85,6 +85,7 @@ fn serve(session: *flint.Session) !void {
 // notifications and file removals all have the same recovery path.
 fn watch(session: *flint.Session) !void {
     var previous: ?flint.Snapshot = null;
+    var headers: ?[32]u8 = null;
     var saved = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer saved.deinit();
     var last_error: ?anyerror = null;
@@ -98,7 +99,9 @@ fn watch(session: *flint.Session) !void {
             continue;
         };
         last_error = null;
-        if (previous) |old| if (old.same(disk)) continue;
+        const current = flint.headerRevision(revision.allocator(), session.io, disk.manifest) catch null;
+        if (previous) |old| if (old.same(disk) and std.meta.eql(headers, current)) continue;
+        headers = current;
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         const result = try session.compile(scratch.allocator(), disk, .build, .{});
