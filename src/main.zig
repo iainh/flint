@@ -5,22 +5,79 @@ const eql = std.mem.eql;
 
 pub fn main(init: std.process.Init) u8 {
     return dispatch(init) catch |err| {
-        std.debug.print("{s}\n", .{@errorName(err)});
+        std.debug.print("{s}\n", .{diagnostic(err)});
         return 1;
     };
 }
 
-fn usage() u8 {
-    std.debug.print("usage: flint build [--release] [--target x86_64-linux-gnu|aarch64-linux-musl] [--lib [--header]] [--timings] | run [--release] [-- args...] | interpret | core | owned | watch [--stdio] [--lib [--header]] | editor [--lib]\n", .{});
+fn diagnostic(err: anyerror) Str {
+    return switch (err) {
+        error.MissingManifest => "No flint.toml in this directory. Run 'flint init' to start a project.",
+        error.MissingSourceDirectory => "Missing src/ directory. Add src/main.fl or src/api.fl.",
+        else => @errorName(err),
+    };
+}
+
+const overview =
+    \\usage: flint <command> [options]
+    \\
+    \\  new        Create a project in a new directory
+    \\  init       Initialize a project using existing sources
+    \\  check      Check the project without building it
+    \\  build      Build an executable or C library
+    \\  run        Build and run the program
+    \\  clean      Remove generated project files
+    \\  watch      Rebuild after source changes
+    \\  editor     Check unsaved edits over standard input
+    \\  interpret  Evaluate the checked program
+    \\  core       Print Core IR
+    \\  owned      Print Owned IR
+    \\
+    \\Use 'flint <command> --help' for usage or 'flint --version' for the compiler version.
+    \\
+;
+
+fn help(command: Str) Str {
+    const options = " [--bin|--lib] [--name <name>] [--vcs git|none]\n";
+    if (eql(u8, command, "new")) return "usage: flint new <path>" ++ options;
+    if (eql(u8, command, "init")) return "usage: flint init [path]" ++ options;
+    if (eql(u8, command, "build")) return "usage: flint build [--release] [--target x86_64-linux-gnu|aarch64-linux-musl] [--lib [--header]] [--timings]\n";
+    if (eql(u8, command, "run")) return "usage: flint run [--release] [-- args...]\n";
+    if (eql(u8, command, "watch")) return "usage: flint watch [--stdio] [--lib [--header]]\n";
+    inline for (.{ "editor", "check" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ " [--lib]\n";
+    inline for (.{ "clean", "interpret", "core", "owned" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ "\n";
+    return overview;
+}
+
+fn usage(command: Str) u8 {
+    std.debug.print("{s}", .{help(command)});
+    return 2;
+}
+
+fn unexpected(command: Str, arg: Str) u8 {
+    std.debug.print("{s}unexpected argument '{s}'\n", .{ help(command), arg });
     return 2;
 }
 
 fn dispatch(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
-    if (args.len < 2) return usage();
-    const editor = eql(u8, args[1], "editor");
-    var session = flint.Session.init(init.io, editor);
+    if (args.len < 2) return usage("");
+    const command = args[1];
+    if (args.len == 2 and eql(u8, command, "--version")) {
+        try std.Io.File.stdout().writeStreamingAll(init.io, "flint 0.10.0\n");
+        return 0;
+    }
+    if (args.len <= 3 and eql(u8, args[args.len - 1], "--help")) {
+        const text = help(command);
+        if (args.len == 3 and eql(u8, text, overview)) return usage("");
+        try std.Io.File.stdout().writeStreamingAll(init.io, text);
+        return 0;
+    }
+    const editor = eql(u8, command, "editor");
+    // A one-shot check shares the editor's read-only cache policy, but
+    // checks the on-disk snapshot without entering the JSON request loop.
+    var session = flint.Session.init(init.io, editor or eql(u8, command, "check"));
     defer session.deinit();
     if (editor or eql(u8, args[1], "watch")) {
         // Session.execute (compiler.zig) validates exports even for .check,
@@ -33,14 +90,13 @@ fn dispatch(init: std.process.Init) !u8 {
                 session.library = true;
             } else if (eql(u8, arg, "--header") and !editor and !session.header) {
                 session.header = true;
-            } else return usage();
+            } else return unexpected(command, arg);
         }
-        if (session.header and !session.library) return usage();
+        if (session.header and !session.library) return usage(command);
         if (stdio) try serve(&session) else try watch(&session);
         return 0;
     }
-    const cmd = std.meta.stringToEnum(flint.Action, args[1]) orelse return usage();
-    if (cmd == .check) return usage();
+    const cmd = std.meta.stringToEnum(flint.Action, command) orelse return usage(command);
     var timings = false;
     var target: ?flint.Target = null;
     var i: usize = 2;
@@ -54,31 +110,33 @@ fn dispatch(init: std.process.Init) !u8 {
             session.release = true;
             continue;
         }
-        if (cmd != .build) return usage();
+        if ((cmd == .build or cmd == .check) and eql(u8, arg, "--lib") and !session.library) {
+            session.library = true;
+            continue;
+        }
+        if (cmd != .build) return unexpected(command, arg);
         if (eql(u8, arg, "--target") and target == null) {
             i += 1;
-            if (i == args.len) return usage();
+            if (i == args.len) return usage(command);
             inline for (@typeInfo(flint.Target).@"enum".field_names) |field| {
                 const candidate = @field(flint.Target, field);
                 if (eql(u8, args[i], candidate.name())) target = candidate;
             }
             if (target == null) {
                 std.debug.print("unsupported --target '{s}'\n", .{args[i]});
-                return 2;
+                return usage(command);
             }
-        } else if (eql(u8, arg, "--lib") and !session.library) {
-            session.library = true;
         } else if (eql(u8, arg, "--header") and !session.header) {
             session.header = true;
         } else if (eql(u8, arg, "--timings") and !timings) {
             timings = true;
-        } else return usage();
+        } else return unexpected(command, arg);
     }
-    if (session.header and !session.library) return usage();
+    if (session.header and !session.library) return usage(command);
     if (target) |selected| {
         if (selected == .aarch64_linux_musl and (!session.release or session.library)) {
             std.debug.print("--target aarch64-linux-musl requires --release and does not support --lib\n", .{});
-            return 2;
+            return usage(command);
         }
         session.cache.target = selected;
     }
@@ -118,7 +176,7 @@ fn serve(session: *flint.Session) !void {
         var line = std.Io.Writer.Allocating.init(a);
         const n = try r.streamDelimiterEnding(&line.writer, '\n');
         if (r.bufferedLen() != 0) r.toss(1) else if (n == 0) return;
-        const result = request(session, a, line.written()) catch |err| flint.Report{ .ok = false, .status = 1, .diagnostic = @errorName(err) };
+        const result = request(session, a, line.written()) catch |err| flint.Report{ .ok = false, .status = 1, .diagnostic = diagnostic(err) };
         try std.json.Stringify.value(result, .{}, &output.interface);
         try output.interface.writeByte('\n');
         try output.interface.flush();
@@ -139,7 +197,7 @@ fn watch(session: *flint.Session) !void {
         var revision = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer revision.deinit();
         const disk = flint.Snapshot.read(revision.allocator(), session.io) catch |err| {
-            if (last_error == null or last_error.? != err) std.debug.print("{s}\n", .{@errorName(err)});
+            if (last_error == null or last_error.? != err) std.debug.print("{s}\n", .{diagnostic(err)});
             last_error = err;
             previous = null;
             continue;

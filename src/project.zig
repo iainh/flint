@@ -54,6 +54,13 @@ pub const Syntax = struct {
 
 pub const Overlay = struct { path: ?Str = null, text: ?Str = null };
 
+pub fn readManifest(a: Allocator, io: std.Io) !Str {
+    return std.Io.Dir.cwd().readFileAlloc(io, "flint.toml", a, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => error.MissingManifest,
+        else => err,
+    };
+}
+
 pub const Snapshot = struct {
     manifest: Str,
     files: []const Source,
@@ -62,8 +69,11 @@ pub const Snapshot = struct {
     // neither the printer nor the object depends on checkout creation order.
     pub fn read(a: Allocator, io: std.Io) !Snapshot {
         const cwd = std.Io.Dir.cwd();
-        const manifest = try cwd.readFileAlloc(io, "flint.toml", a, .limited(1024 * 1024));
-        var dir = try cwd.openDir(io, "src", .{ .iterate = true });
+        const manifest = try readManifest(a, io);
+        var dir = cwd.openDir(io, "src", .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return error.MissingSourceDirectory,
+            else => return err,
+        };
         defer dir.close(io);
         var walker = try dir.walk(a);
         defer walker.deinit();
@@ -186,6 +196,12 @@ fn strings(d: *m.Diagnostic, loc: m.Loc, input: Str, link: bool) ![]const Str {
     return values.items;
 }
 
+pub fn validProjectName(value: Str) bool {
+    if (value.len == 0 or !std.ascii.isAlphanumeric(value[0])) return false;
+    for (value) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    return true;
+}
+
 pub fn parseManifest(d: *m.Diagnostic, text: Str) !Manifest {
     var name: ?Str = null;
     var version = false;
@@ -227,8 +243,7 @@ pub fn parseManifest(d: *m.Diagnostic, text: Str) !Manifest {
         if (tail.len != 0 and tail[0] != '#') return d.fail(loc, "unexpected text after value", .{});
         const value = rest[1..end];
         if (eql(u8, key, "name") and name == null) {
-            if (value.len == 0 or !std.ascii.isAlphanumeric(value[0])) return d.fail(loc, "invalid project name", .{});
-            for (value) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return d.fail(loc, "invalid project name", .{});
+            if (!validProjectName(value)) return d.fail(loc, "invalid project name", .{});
             name = value;
         } else if (eql(u8, key, "version") and !version) {
             version = true;
