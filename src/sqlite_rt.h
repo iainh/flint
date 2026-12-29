@@ -10,4 +10,5 @@ Word fl_sql_exec(Word db, Word sql);
 Word fl_sql_prepare(Word db, Word sql);
 Word fl_sql_bind(Word stmt, Word index, Word id);
 Word fl_sql_query(Word stmt);
+Word fl_sql_query_ints(Word stmt);
 Word fl_sql_finalize(Word stmt);

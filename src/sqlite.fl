@@ -60,6 +60,12 @@ pub fn query_string(@borrow stmt: Statement) -> Result(String, Error) {
   sql_query(stmt)
 }
 
+// Copy column zero in row order. No rows yield an empty list.
+@native_only @no_suspend
+pub fn query_ints(@borrow stmt: Statement) -> Result(List(Int), Error) {
+  sql_query_ints(stmt)
+}
+
 @native_only @no_suspend
 pub fn exec(@borrow db: Connection, sql: String) -> Result(Nil, Error) {
   sql_exec(db, sql)
@@ -75,6 +81,8 @@ fn sql_prepare(@borrow db: Connection, sql: String) -> Result(Statement, Error) 
 fn sql_bind(@borrow stmt: Statement, index: Int, id: Int) -> Result(Nil, String) {}
 @native_only @no_suspend
 fn sql_query(@borrow stmt: Statement) -> Result(String, Error) {}
+@native_only @no_suspend
+fn sql_query_ints(@borrow stmt: Statement) -> Result(List(Int), Error) {}
 @native_only @no_suspend
 fn sql_exec(@borrow db: Connection, sql: String) -> Result(Nil, Error) {}
 @native_only @no_suspend

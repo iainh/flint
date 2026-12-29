@@ -5,6 +5,7 @@
 #endif
 #include <assert.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #define TEXT(s) fl_literal(s, sizeof(s) - 1)
@@ -27,6 +28,30 @@ static void check_release(void) {
     Word leaf = fl_field(saved, 3);
     fl_drop(saved);
     assert(fl_str_eq(leaf, TEXT("leaf")));
+}
+
+static void check_lists(void) {
+    // DESIGN §22: fl_drop threads pending work through dead boxes. A frame
+    // per tail would overflow this stack long before reaching the last cell.
+    struct rlimit stack;
+    assert(getrlimit(RLIMIT_STACK, &stack) == 0);
+    if (stack.rlim_cur > 256 * 1024) stack.rlim_cur = 256 * 1024;
+    assert(setrlimit(RLIMIT_STACK, &stack) == 0);
+    Word list = fl_make(0, 0, 0, NULL);
+    for (int i = 0; i < 1000000; i++)
+        list = fl_make(1, 2, 2, (Word[]){i, list});
+    fl_drop(list);
+
+    // List(String) owns both fields. Retain a head across the last tail drop.
+    Word tail = fl_make(1, 2, 3, (Word[]){TEXT("shared"), fl_make(0, 0, 0, NULL)});
+    Word left = fl_make(1, 2, 3, (Word[]){TEXT("left"), fl_copy(tail)});
+    Word right = fl_make(1, 2, 3, (Word[]){TEXT("right"), tail});
+    fl_drop(left);
+    Word saved = fl_field(right, 1);
+    fl_drop(right);
+    Word head = fl_field(saved, 0);
+    fl_drop(saved);
+    assert(fl_str_eq(head, TEXT("shared")));
 }
 
 static void check_decimal(void) {
@@ -70,6 +95,7 @@ static void check_lines(void) {
 
 int main(void) {
     check_release();
+    check_lists();
     check_decimal();
     check_lines();
     assert(fl_str_eq(fl_concat(TEXT("a\0"), TEXT("b")), TEXT("a\0b")));

@@ -196,10 +196,10 @@ static void check_faults(void) {
     faults = "";
 }
 
-static Word query(Word sql) {
+static Word run_query(Word sql, Word (*read_rows)(Word), int steps) {
     Word db = take(fl_sql_open(TEXT(":memory:")), 0);
     Word s = take(fl_sql_prepare(fl_copy(db), sql), 0);
-    Word result = fl_sql_query(fl_copy(s));
+    Word result = read_rows(fl_copy(s));
     Word cleanup = fl_sql_finalize(s);
     if (fl_tag(cleanup)) {
         // A real step failure (integer overflow) repeats on finalize.
@@ -207,12 +207,47 @@ static Word query(Word sql) {
         error(cleanup, 7);
     } else assert(!take(cleanup, 0));
     assert(!take(fl_sql_close(db), 0));
-    events("open prepare step finalize close ");
+    char expected[sizeof trace] = "open prepare ";
+    while (steps-- > 0) strcat(expected, "step ");
+    events(strcat(expected, "finalize close "));
     return result;
+}
+
+static Word query(Word sql) {
+    return run_query(sql, fl_sql_query, 1);
+}
+
+static void check_ints(void) {
+    Word empty = take(run_query(TEXT("SELECT 1 WHERE 0"), fl_sql_query_ints, 1), 0);
+    assert(fl_tag(empty) == 0);
+    fl_drop(empty);
+
+    // Read only after finalize and close. Cross a buffer growth boundary.
+    Word sql = TEXT("WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<17) "
+                    "SELECT 9223372036854775807, NULL UNION ALL SELECT -9223372036854775808, NULL "
+                    "UNION ALL SELECT n, NULL FROM t");
+    Word list = take(run_query(sql, fl_sql_query_ints, 20), 0);
+    for (int i = -1; i <= 17; i++) {
+        assert(fl_tag(list) == 1);
+        assert(fl_field(list, 0) == (i == -1 ? INT64_MAX : i == 0 ? INT64_MIN : i));
+        Word tail = fl_field(list, 1);
+        fl_drop(list);
+        list = tail;
+    }
+    assert(fl_tag(list) == 0);
+    fl_drop(list);
+
+    error(run_query(TEXT("VALUES (1),(NULL)"), fl_sql_query_ints, 2), 5);
+    error(run_query(TEXT("VALUES (1),('2')"), fl_sql_query_ints, 2), 3);
+    error(run_query(TEXT("VALUES (1),(2.0)"), fl_sql_query_ints, 2), 3);
+    error(run_query(TEXT("VALUES (1),(X'32')"), fl_sql_query_ints, 2), 3);
+    Word failed = run_query(TEXT("VALUES (1),(abs(-9223372036854775808))"), fl_sql_query_ints, 2);
+    assert(fl_str_eq(take(take(failed, 1), 3), TEXT("integer overflow")));
 }
 
 int main(void) {
     check_faults();
+    check_ints();
     faults = "text";
     error(query(TEXT("SELECT 42")), 3);
     assert(!conversion_failed);

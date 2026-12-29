@@ -13,7 +13,7 @@ enum { OpenFailed, PrepareFailed, BindFailed, StepFailed, NoRow, NullColumn,
        InvalidUtf8, CleanupFailed };
 
 static Word ok(Word payload) {
-    // Nil is the unowned scalar zero. All other successes own a box or String.
+    // Unit Nil is scalar zero. Even an empty List owns a box.
     return fl_make(0, 1, payload != 0, &payload);
 }
 
@@ -142,6 +142,43 @@ Word fl_sql_query(Word stmt) {
         return failure(StepFailed, sqlite3_errstr(SQLITE_NOMEM));
     if (!fl_valid_utf8(text, (size_t)len)) return failure(InvalidUtf8, NULL);
     return ok(fl_literal((const char *)text, len));
+}
+
+Word fl_sql_query_ints(Word stmt) {
+    sqlite3_stmt *s = (sqlite3_stmt *)fl_field(stmt, 0);
+    sqlite3 *db = sqlite3_db_handle(s);
+    fl_drop(stmt); // with_statement still owns the handle and must finalize it.
+    Word *rows = NULL;
+    size_t len = 0, capacity = 0;
+    int rc;
+    while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+        // sqlite.org/c3ref/column_blob.html: int64 coerces other storage
+        // classes. Check the original type and copy before the next step.
+        int type = sqlite3_column_type(s, 0);
+        if (type != SQLITE_INTEGER) {
+            free(rows);
+            return type == SQLITE_NULL ? failure(NullColumn, NULL)
+                : failure(StepFailed, "expected an integer in column 0");
+        }
+        if (len == capacity) {
+            if (capacity > SIZE_MAX / sizeof *rows / 2)
+                fl_trap("sqlite", 0, 0, "too many rows");
+            capacity = capacity ? capacity * 2 : 16;
+            rows = realloc(rows, capacity * sizeof *rows);
+            if (!rows) fl_trap("sqlite", 0, 0, "out of memory");
+        }
+        rows[len++] = sqlite3_column_int64(s, 0);
+    }
+    if (rc != SQLITE_DONE) {
+        free(rows);
+        return failure(StepFailed, sqlite3_errmsg(db));
+    }
+    // Prepend backwards so fl_make only sees complete cells. Per rt.h,
+    // only field 1 (the tail) owns a reference, even for the last Cons.
+    Word list = fl_make(0, 0, 0, NULL);
+    while (len) list = fl_make(1, 2, 2, (Word[]){rows[--len], list});
+    free(rows);
+    return ok(list);
 }
 
 Word fl_sql_finalize(Word stmt) {
