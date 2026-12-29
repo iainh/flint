@@ -1,16 +1,16 @@
-//! DESIGN §§13–14. Lower verified Owned IR to LLVM, leaving SysV AMD64
+//! DESIGN §§13–14. Lower verified Owned IR to LLVM, leaving target-specific
 //! argument placement and PIC relocations to clang. See rt.h for the ABI.
 const std = @import("std");
-const target = @import("target.zig");
+const Target = @import("target.zig").Target;
 const m = @import("model.zig");
 const Allocator = std.mem.Allocator;
 const Str = m.Str;
 
-pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program) !Str {
+pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Target) !Str {
     std.debug.assert(p.stage == .owned);
     var text = std.Io.Writer.Allocating.init(a);
     var e = Emitter{ .a = a, .w = &text.writer, .p = p };
-    try e.module();
+    try e.module(target);
 
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, "build");
@@ -22,7 +22,7 @@ pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program) !Str {
     defer file.close(io);
     try file.writeStreamingAll(io, text.written());
     const loc = m.Loc{ .path = "llvm", .line = 1, .column = 1 };
-    const run = std.process.run(a, io, .{ .argv = &.{ "clang", target.clang_target_arg, "-x", "ir", "-O2", "-fPIC", "-c", path, "-o", "-" } }) catch |err|
+    const run = std.process.run(a, io, .{ .argv = &.{ "clang", target.clangArg(), "-x", "ir", "-O2", "-fPIC", "-c", path, "-o", "-" } }) catch |err|
         return d.fail(loc, "cannot run clang: {s}", .{@errorName(err)});
     if (!run.term.success()) return d.fail(loc, "clang failed ({any}): {s}", .{ run.term, run.stderr });
     return run.stdout;
@@ -40,9 +40,9 @@ const Emitter = struct {
         return (try e.strings.getOrPut(e.a, bytes)).index;
     }
 
-    fn module(e: *Emitter) !void {
+    fn module(e: *Emitter, target: Target) !void {
         const w = e.w;
-        try w.writeAll("source_filename = \"flint\"\ntarget triple = \"" ++ target.llvm_triple ++ "\"\n");
+        try w.print("source_filename = \"flint\"\ntarget triple = \"{s}\"\n", .{target.triple()});
         try w.writeAll(
             \\declare {i64,i1} @llvm.sadd.with.overflow.i64(i64,i64)
             \\declare {i64,i1} @llvm.ssub.with.overflow.i64(i64,i64)
@@ -246,7 +246,13 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
     ;
     const mod = try @import("parser.zig").parse(a, &d, "main", "a\"b.fl", source);
     const core = try @import("sema.zig").lower(a, &d, &.{mod});
-    const object = try emit(a, t.io, &d, try @import("ir.zig").own(a, core));
+    const owned = try @import("ir.zig").own(a, core);
+    const object = try emit(a, t.io, &d, owned, .x86_64_linux_gnu);
+    const arm = try emit(a, t.io, &d, owned, .aarch64_linux_musl);
+    var x86_reader = std.Io.Reader.fixed(object);
+    var arm_reader = std.Io.Reader.fixed(arm);
+    try t.expectEqual(std.elf.EM.X86_64, (try std.elf.Header.read(&x86_reader)).machine);
+    try t.expectEqual(std.elf.EM.AARCH64, (try std.elf.Header.read(&arm_reader)).machine);
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "program.o", .data = object });

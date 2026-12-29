@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: flint build [--release] [--lib [--header]] [--timings] | run [--release] | interpret | core | owned | watch [--stdio] | editor\n", .{});
+    std.debug.print("usage: flint build [--release] [--target x86_64-linux-gnu|aarch64-linux-musl] [--lib [--header]] [--timings] | run [--release] | interpret | core | owned | watch [--stdio] | editor\n", .{});
     return 2;
 }
 
@@ -30,13 +30,27 @@ fn dispatch(init: std.process.Init) !u8 {
     const cmd = std.meta.stringToEnum(flint.Action, args[1]) orelse return usage();
     if (cmd == .check) return usage();
     var timings = false;
-    for (args[2..]) |arg| {
+    var target: ?flint.Target = null;
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
         if (eql(u8, arg, "--release") and !session.release and (cmd == .build or cmd == .run)) {
             session.release = true;
             continue;
         }
         if (cmd != .build) return usage();
-        if (eql(u8, arg, "--lib") and !session.library) {
+        if (eql(u8, arg, "--target") and target == null) {
+            i += 1;
+            if (i == args.len) return usage();
+            inline for (@typeInfo(flint.Target).@"enum".field_names) |field| {
+                const candidate = @field(flint.Target, field);
+                if (eql(u8, args[i], candidate.name())) target = candidate;
+            }
+            if (target == null) {
+                std.debug.print("unsupported --target '{s}'\n", .{args[i]});
+                return 2;
+            }
+        } else if (eql(u8, arg, "--lib") and !session.library) {
             session.library = true;
         } else if (eql(u8, arg, "--header") and !session.header) {
             session.header = true;
@@ -45,6 +59,13 @@ fn dispatch(init: std.process.Init) !u8 {
         } else return usage();
     }
     if (session.header and !session.library) return usage();
+    if (target) |selected| {
+        if (selected == .aarch64_linux_musl and (!session.release or session.library)) {
+            std.debug.print("--target aarch64-linux-musl requires --release and does not support --lib\n", .{});
+            return 2;
+        }
+        session.cache.target = selected;
+    }
     const result = try session.compile(a, try flint.Snapshot.read(a, init.io), cmd, .{});
     if (!result.ok) std.debug.print("{s}\n", .{result.diagnostic});
     if (timings) {

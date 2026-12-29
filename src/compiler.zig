@@ -13,6 +13,7 @@ const llvm = @import("llvm_backend.zig");
 const exports = @import("exports.zig");
 const Allocator = std.mem.Allocator;
 const Cache = @import("cache.zig").Cache;
+pub const Target = @import("target.zig").Target;
 pub const Snapshot = project.Snapshot;
 pub const headerRevision = cimport.revision;
 pub const Overlay = project.Overlay;
@@ -79,6 +80,7 @@ pub const Session = struct {
 
     pub fn compile(self: *Session, a: Allocator, snapshot: Snapshot, cmd: Action, edit: Overlay) !Report {
         if (self.editor != (cmd == .check) or (!self.editor and (edit.path != null or edit.text != null))) return error.InvalidSession;
+        if (self.cache.target == .aarch64_linux_musl and (cmd != .build or !self.release or self.library)) return error.InvalidTargetMode;
         self.cache.begin(a);
         self.syntax.parsed = 0;
         const start = now(self.io);
@@ -116,6 +118,10 @@ pub const Session = struct {
         }
         const snapshot = try disk.withOverlay(a, edit);
         const manifest = try project.parseManifest(d, snapshot.manifest);
+        const target = self.cache.target;
+        if (target == .aarch64_linux_musl) for (manifest.libraries) |lib| {
+            if (lib.link.len != 0) return d.fail(lib.loc, "external libraries are not supported for {s}", .{target.name()});
+        };
         const name = manifest.name;
         const sources = try snapshot.resolve(a, io, d, &self.syntax, manifest.libraries);
         timer.next(&report.import_ns);
@@ -154,7 +160,7 @@ pub const Session = struct {
         // the entire module rather than reusing development fragments whose
         // cache keys deliberately ignore the bodies of their callees.
         const object = if (self.release) blk: {
-            const bytes = try llvm.emit(a, io, d, owned);
+            const bytes = try llvm.emit(a, io, d, owned, target);
             for (owned.functions) |f| self.cache.generated(f.symbol, "whole-module LLVM optimization");
             break :blk bytes;
         } else try native.emitCached(a, owned, &self.cache);
@@ -164,9 +170,9 @@ pub const Session = struct {
             report.bytes_written = try exports.publish(a, io, snapshot, name, object, generated, self.header, bindings, &report.link_ns);
             return;
         }
-        const result = try publish(a, io, snapshot, name, object, bindings, &report.link_ns);
+        const result = try publish(a, io, snapshot, name, object, bindings, target, &report.link_ns);
         defer result.pin.close(io);
-        report.bytes_written = object.len + @embedFile("runtime.o").len + result.size;
+        report.bytes_written = result.size;
         if (cmd == .run) {
             // Linux resolves this through the open descriptor, even after unlink.
             // Never retry via build/<name>: it might now be someone else's build.
@@ -176,22 +182,41 @@ pub const Session = struct {
 };
 
 const Publication = struct { pin: std.Io.File, size: u64 };
-fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings, link_ns: *i96) !Publication {
+fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings, target: Target, link_ns: *i96) !Publication {
     const cwd = std.Io.Dir.cwd();
-    try cwd.createDirPath(io, "build");
+    // DESIGN §§13–14: keep the object, runtime and linker on the same ABI.
+    // Cross builds must never replace the executable used by host `run`.
+    const dir: m.Str = switch (target) {
+        .x86_64_linux_gnu => "build",
+        .aarch64_linux_musl => try std.fs.path.join(a, &.{ "build", target.name(), "release" }),
+    };
+    try cwd.createDirPath(io, dir);
     var nonce: [16]u8 = undefined;
     io.random(&nonce);
-    const stage = try std.fmt.allocPrint(a, "build/.flint-{x}", .{&nonce});
+    const stage = try std.fmt.allocPrint(a, "{s}/.flint-{x}", .{ dir, &nonce });
     try cwd.createDir(io, stage, .default_dir);
     defer cwd.deleteTree(io, stage) catch {};
     const obj = try std.fs.path.join(a, &.{ stage, "program.o" });
     const runtime = try std.fs.path.join(a, &.{ stage, "runtime.o" });
     const exe = try std.fs.path.join(a, &.{ stage, "exe" });
-    const output = try std.fs.path.join(a, &.{ "build", name });
+    const output = try std.fs.path.join(a, &.{ dir, name });
+    const runtime_bytes: m.Str = switch (target) {
+        .x86_64_linux_gnu => @embedFile("runtime.o"),
+        .aarch64_linux_musl => @embedFile("runtime-aarch64.o"),
+    };
     try cwd.writeFile(io, .{ .sub_path = obj, .data = object });
-    try cwd.writeFile(io, .{ .sub_path = runtime, .data = @embedFile("runtime.o") });
+    try cwd.writeFile(io, .{ .sub_path = runtime, .data = runtime_bytes });
     var argv: std.ArrayList(m.Str) = .empty;
-    try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-pie", obj, runtime, "-o", exe });
+    switch (target) {
+        .x86_64_linux_gnu => try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-pie" }),
+        // Zig supplies musl startup files and libc. A static link needs no
+        // target loader or sysroot on the machine running QEMU.
+        .aarch64_linux_musl => {
+            try argv.appendSlice(a, &@import("target.zig").musl_cc);
+            try argv.appendSlice(a, &.{ "-static", "-std=c17" });
+        },
+    }
+    try argv.appendSlice(a, &.{ obj, runtime, "-o", exe });
     try bindings.sources(a, io, stage, &argv);
     try bindings.libraries(a, &argv);
     try exports.runLinkTool(io, argv.items, link_ns);
@@ -206,9 +231,9 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     const pin = try cwd.openFile(io, exe, .{});
     errdefer pin.close(io);
     const size = (try pin.stat(io)).size;
-    try cwd.rename(obj, cwd, "build/program.o", io);
+    try cwd.rename(obj, cwd, try std.fs.path.join(a, &.{ dir, "program.o" }), io);
     try cwd.rename(exe, cwd, output, io);
-    return .{ .pin = pin, .size = size };
+    return .{ .pin = pin, .size = size + object.len + runtime_bytes.len };
 }
 
 test {

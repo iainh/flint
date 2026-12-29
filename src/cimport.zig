@@ -3,11 +3,13 @@ const std = @import("std");
 const m = @import("model.zig");
 const project = @import("project.zig");
 const Cache = @import("cache.zig").Cache;
+const Target = @import("target.zig").Target;
 const Allocator = std.mem.Allocator;
 const Str = m.Str;
 const eql = std.mem.eql;
 
 pub const Library = struct {
+    target: Target,
     name: Str,
     headers: []const Str,
     link: []const Str,
@@ -19,7 +21,7 @@ pub const Library = struct {
     // after the linker has finished reading adapter sources (DESIGN §13).
     pub fn validate(lib: Library, a: Allocator, io: std.Io) !void {
         var d = m.Diagnostic{ .allocator = a };
-        const current = try dependencyKey(a, io, &d, .{ .name = lib.name, .headers = lib.headers, .loc = lib.loc });
+        const current = try dependencyKey(a, io, &d, lib.target, .{ .name = lib.name, .headers = lib.headers, .loc = lib.loc });
         if (!eql(u8, &lib.key, &current)) return error.SourcesChangedDuringBuild;
     }
 };
@@ -34,13 +36,23 @@ pub fn load(a: Allocator, d: *m.Diagnostic, sections: []const project.CSection, 
     return libs;
 }
 
-fn clang(a: Allocator, io: std.Io, d: *m.Diagnostic, section: project.CSection, flags: []const Str) !std.process.RunResult {
+fn clang(a: Allocator, io: std.Io, d: *m.Diagnostic, target: Target, section: project.CSection, flags: []const Str) !std.process.RunResult {
     var argv: std.ArrayList(Str) = .empty;
-    try argv.appendSlice(a, &.{ "clang", @import("target.zig").clang_target_arg, "-std=c17", "-x", "c" });
+    switch (target) {
+        .x86_64_linux_gnu => try argv.appendSlice(a, &.{ "clang", target.clangArg() }),
+        .aarch64_linux_musl => {
+            try argv.appendSlice(a, &@import("target.zig").musl_cc);
+            // Zig 0.17.1: -c skips linking. Direct dependencies to /dev/null
+            // so -v doesn't hash a fresh .o.d filename on every invocation.
+            // https://clang.llvm.org/docs/ClangCommandLineReference.html#dependency-file-generation
+            try argv.appendSlice(a, &.{ "-c", "-MD", "-MF", "/dev/null" });
+        },
+    }
+    try argv.appendSlice(a, &.{ "-std=c17", "-x", "c" });
     for (section.headers) |header| try argv.appendSlice(a, &.{ "-include", header });
     try argv.appendSlice(a, flags);
     try argv.append(a, "/dev/null");
-    const run = std.process.run(a, io, .{ .argv = argv.items }) catch |err| return d.fail(section.loc, "cannot run clang: {s}", .{@errorName(err)});
+    const run = std.process.run(a, io, .{ .argv = argv.items }) catch |err| return d.fail(section.loc, "cannot run {s}: {s}", .{ argv.items[0], @errorName(err) });
     if (!run.term.success()) return d.fail(section.loc, "clang failed importing c/{s}: {s}", .{ section.name, std.mem.trimEnd(u8, run.stderr, "\r\n") });
     return run;
 }
@@ -51,19 +63,19 @@ pub fn revision(a: Allocator, io: std.Io, manifest: Str) ![32]u8 {
     var d = m.Diagnostic{ .allocator = a };
     const sections = (try project.parseManifest(&d, manifest)).libraries;
     var hash = std.crypto.hash.Blake3.init(.{});
-    for (sections) |section| hash.update(&try dependencyKey(a, io, &d, section));
+    for (sections) |section| hash.update(&try dependencyKey(a, io, &d, .x86_64_linux_gnu, section));
     var key: [32]u8 = undefined;
     hash.final(&key);
     return key;
 }
 
-fn dependencyKey(tmp: Allocator, io: std.Io, d: *m.Diagnostic, section: project.CSection) ![32]u8 {
+fn dependencyKey(tmp: Allocator, io: std.Io, d: *m.Diagnostic, target: Target, section: project.CSection) ![32]u8 {
     // Clang's -v reports the driver version, cc1 flags, target and search
     // order. Replaying -E also rechecks negative probes (__has_include and
     // shadowing). Rewrite includes rather than expanding tokens: keep macro
     // definitions and whitespace, since even columns are cached facts.
     // https://clang.llvm.org/docs/CommandGuide/clang.html
-    const pp = try clang(tmp, io, d, section, &.{ "-E", "-v", "-frewrite-includes" });
+    const pp = try clang(tmp, io, d, target, section, &.{ "-E", "-v", "-frewrite-includes" });
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("flint-c-import-v1\x00");
     hash.update(pp.stderr);
@@ -78,15 +90,15 @@ fn declarations(a: Allocator, d: *m.Diagnostic, cache: *Cache, section: project.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const key = try dependencyKey(tmp, cache.io, d, section);
-    var lib = Library{ .name = section.name, .headers = section.headers, .link = section.link, .loc = section.loc, .key = key, .functions = &.{} };
+    const key = try dependencyKey(tmp, cache.io, d, cache.target, section);
+    var lib = Library{ .target = cache.target, .name = section.name, .headers = section.headers, .link = section.link, .loc = section.loc, .key = key, .functions = &.{} };
     if (cache.get(a, &key)) |bytes| {
         lib.functions = try std.json.parseFromSliceLeaky([]const Function, a, bytes, .{});
         return lib;
     }
-    const run = try clang(tmp, cache.io, d, section, &.{ "-fsyntax-only", "-Xclang", "-ast-dump=json" });
+    const run = try clang(tmp, cache.io, d, cache.target, section, &.{ "-fsyntax-only", "-Xclang", "-ast-dump=json" });
     const tree = std.json.parseFromSliceLeaky(Tree, tmp, run.stdout, .{ .ignore_unknown_fields = true }) catch |err| return d.fail(section.loc, "cannot read clang AST: {s}", .{@errorName(err)});
-    lib.functions = try extract(a, tmp, tree, section.headers[0]);
+    lib.functions = try extract(a, tmp, tree, section.headers[0], cache.target);
     // Clang ran twice. Never store a newer AST under an older revision.
     try lib.validate(tmp, cache.io);
     cache.put(&key, try std.json.Stringify.valueAlloc(tmp, lib.functions, .{}));
@@ -109,8 +121,13 @@ const Tree = struct { inner: []const struct {
     inner: []const struct { kind: Str, type: CType = .{} } = &.{},
 } };
 
-fn extract(a: Allocator, tmp: Allocator, tree: Tree, header: Str) ![]const Function {
+fn extract(a: Allocator, tmp: Allocator, tree: Tree, header: Str, target: Target) ![]const Function {
     var aliases = std.StringHashMap(Scalar).init(tmp);
+    // AAPCS64 §10.1.1 maps plain char to an unsigned byte, unlike AMD64.
+    try aliases.put("char", switch (target) {
+        .x86_64_linux_gnu => .i8,
+        .aarch64_linux_musl => .u8,
+    });
     var ids = std.StringHashMap(usize).init(tmp);
     var functions: std.ArrayList(Function) = .empty;
     var loc = m.Loc{ .path = header, .line = 1, .column = 1 };
@@ -151,18 +168,61 @@ fn extract(a: Allocator, tmp: Allocator, tree: Tree, header: Str) ![]const Funct
     return functions.items;
 }
 
-// Match src/object.zig's x86-64 System V LP64 target. Clang canonicalizes
+// Both targets use LP64. Clang canonicalizes
 // signed int to int, and preserves typedef spellings in function results.
 fn scalar(aliases: *const std.StringHashMap(Scalar), spelling: Str) Scalar {
     var s = std.mem.trim(u8, spelling, " ");
     while (std.mem.startsWith(u8, s, "const ") or std.mem.startsWith(u8, s, "volatile ")) s = s[std.mem.findScalar(u8, s, ' ').? + 1 ..];
     if (std.mem.endsWith(u8, s, "*")) return .pointer;
     const scalars = std.StaticStringMap(Scalar).initComptime(.{
-        .{ "void", .void },         .{ "_Bool", .boolean },      .{ "char", .i8 },                .{ "signed char", .i8 },   .{ "unsigned char", .u8 },
-        .{ "short", .i16 },         .{ "unsigned short", .u16 }, .{ "int", .i32 },                .{ "unsigned int", .u32 }, .{ "long", .i64 },
-        .{ "unsigned long", .u64 }, .{ "long long", .i64 },      .{ "unsigned long long", .u64 }, .{ "float", .f32 },        .{ "double", .f64 },
+        .{ "void", .void }, .{ "_Bool", .boolean },      .{ "signed char", .i8 }, .{ "unsigned char", .u8 },
+        .{ "short", .i16 }, .{ "unsigned short", .u16 }, .{ "int", .i32 },        .{ "unsigned int", .u32 },
+        .{ "long", .i64 },  .{ "unsigned long", .u64 },  .{ "long long", .i64 },  .{ "unsigned long long", .u64 },
+        .{ "float", .f32 }, .{ "double", .f64 },
     });
     return scalars.get(s) orelse aliases.get(s) orelse .unsupported;
+}
+
+test "musl imports use target headers, survive target switches and reuse disk entries" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const api =
+        \\#include <features.h>
+        \\#if defined(__aarch64__) && !defined(__GLIBC__) && !__has_include(<sqlite3.h>)
+        \\char arm(char input);
+        \\#elif defined(__x86_64__) && defined(__GLIBC__)
+        \\char host(char input);
+        \\#else
+        \\#error unexpected target headers
+        \\#endif
+    ;
+    try dir.dir.writeFile(t.io, .{ .sub_path = "api.h", .data = api });
+    const path = try dir.dir.realPathFileAlloc(t.io, "api.h", a);
+    const section = project.CSection{ .name = "api", .headers = &.{path}, .loc = .{ .path = "flint.toml", .line = 2, .column = 1 } };
+    var cache = Cache.init(t.io, true);
+    cache.root = dir.dir;
+    defer cache.deinit();
+    const host = (try load(a, &d, &.{section}, &cache))[0];
+    try t.expectEqualStrings("host", host.functions[0].name);
+    try t.expectEqual(Scalar.i8, host.functions[0].result);
+    cache.target = .aarch64_linux_musl;
+    const arm = (try load(a, &d, &.{section}, &cache))[0];
+    try t.expectEqualStrings("arm", arm.functions[0].name);
+    try t.expectEqualSlices(Scalar, &.{.u8}, arm.functions[0].params);
+    try host.validate(a, t.io);
+    var warm = Cache.init(t.io, true);
+    warm.root = dir.dir;
+    warm.target = .aarch64_linux_musl;
+    defer warm.deinit();
+    const hit = (try load(a, &d, &.{section}, &warm))[0];
+    try t.expectEqual(Scalar.u8, hit.functions[0].result);
+    try t.expectEqual(0, warm.bytes_written);
+    try hit.validate(a, t.io);
 }
 
 test "Clang imports SQLite scalar results, handles and variadic exclusions" {

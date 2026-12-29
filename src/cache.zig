@@ -3,7 +3,7 @@
 //! across processes; a resident hit does not consult the filesystem.
 const std = @import("std");
 const builtin = @import("builtin");
-const target = @import("target.zig");
+const Target = @import("target.zig").Target;
 const Allocator = std.mem.Allocator;
 const Hash = std.crypto.hash.Blake3;
 const Id = [32]u8;
@@ -15,9 +15,11 @@ const max_bytes = 32 * 1024 * 1024;
 const max_entries = 4096;
 
 // Bump the compiler namespace when the meaning of a cached calculation changes.
-fn identify(key: []const u8) Id {
+fn identify(target: Target, key: []const u8) Id {
     var h = Hash.init(.{});
-    h.update(magic ++ "flint-0.5.1\x00" ++ target.abi_id ++ "\x00" ++ builtin.zig_version_string ++ "\x00");
+    h.update(magic ++ "flint-0.6\x00");
+    h.update(target.abiId());
+    h.update("\x00" ++ builtin.zig_version_string ++ "\x00");
     h.update(@embedFile("rt.h") ++ "\x00");
     h.update(key);
     var id: Id = undefined;
@@ -41,6 +43,8 @@ pub const Event = struct { symbol: []const u8, reason: []const u8 };
 pub const Cache = struct {
     io: std.Io,
     root: ?std.Io.Dir,
+    // ROADMAP §0.6: select before starting workers, for both memory and disk.
+    target: Target = .x86_64_linux_gnu,
     mutex: std.Io.Mutex = .init,
     resident: std.AutoHashMapUnmanaged(Id, []const u8) = .empty,
     size: usize = 0,
@@ -108,7 +112,7 @@ pub const Cache = struct {
     }
 
     pub fn get(self: *Cache, a: Allocator, key: []const u8) ?[]const u8 {
-        const id = identify(key);
+        const id = identify(self.target, key);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.resident.get(id)) |data| return a.dupe(u8, data) catch null;
@@ -125,7 +129,7 @@ pub const Cache = struct {
 
     pub fn put(self: *Cache, key: []const u8, data: []const u8) void {
         if (data.len > max_bytes) return;
-        const id = identify(key);
+        const id = identify(self.target, key);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.remember(id, data);
@@ -180,9 +184,13 @@ test "disk readers see complete replacements and reject damaged or misplaced rec
     reader.root = tmp.dir;
     defer reader.deinit();
     const key = "a/\x00\xff";
-    const path = directory.* ++ std.fmt.bytesToHex(identify(key), .lower);
+    const path = directory.* ++ std.fmt.bytesToHex(identify(writer.target, key), .lower);
     writer.put(key, "old");
     try t.expectEqual(header + 3, writer.bytes_written);
+    writer.target = .aarch64_linux_musl;
+    try t.expect(writer.get(t.allocator, key) == null);
+    writer.put(key, "arm");
+    writer.target = .x86_64_linux_gnu;
     const open = try tmp.dir.openFile(t.io, &path, .{});
     defer open.close(t.io);
     writer.put(key, "new\x00");
@@ -197,7 +205,7 @@ test "disk readers see complete replacements and reject damaged or misplaced rec
     var cold = Cache.init(t.io, true);
     cold.root = tmp.dir;
     defer cold.deinit();
-    const other = directory.* ++ std.fmt.bytesToHex(identify("b"), .lower);
+    const other = directory.* ++ std.fmt.bytesToHex(identify(cold.target, "b"), .lower);
     try tmp.dir.writeFile(t.io, .{ .sub_path = &other, .data = buf[0 .. header + 3] });
     try t.expect(cold.get(t.allocator, "b") == null);
     for ([_]usize{ magic.len - 1, header }) |i| {
