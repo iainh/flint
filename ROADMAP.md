@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint serves concurrent SQLite lookups.** Nine clients receive their replies while one query waits inside SQLite, even with one CPU permit.
+**C hosts can register a Flint clock with SQLite.** The host owns the runtime, and each registration keeps its record until SQLite calls the destructor.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -148,18 +148,17 @@ flint run -- --self-test
 
 ## 0.9 · Host a Flint extension in C
 
-Build `clock` as a Flint library with a generated header. Its C host owns a runtime instance and registers a SQLite `hour()` function backed by an owned clock record. Use a fixed provider so the result doesn't depend on the wall clock.
+- [x] Build [clock](examples/clock/src/api.fl) as a Flint library with a generated header. The [C host](examples/clock/host.c) owns a runtime instance and registers a SQLite `hour()` function backed by an owned, fixed clock record.
 
 ```sh
 flint build --lib --header
 make run
 ```
 
-The example's `Makefile` links the host with the library and SQLite, then runs it. Run `SELECT hour()` after each registration: hour 9, its replacement 17 and a rejected replacement with arity −2. Expect `hours=9,17,17 destroyed=3` after close. Count one destruction each for the replaced, rejected and final contexts, even when SQLite destroys a context before registration returns.
-
-**Retain callbacks only with [explicit runtime admission](DESIGN.md#a-c-callback-enters-the-runtime-that-registered-it).** Bind the owned context to its runtime and owner thread. The C host must keep the runtime, context and adapter code live from before dispatch until the adapter returns, even on refusal. Under the runtime lock, check admission and take an in-flight reference only if admitted. Then borrow or obtain a CPU permit immediately. If admission has closed or no permit is available, report `SQLITE_ABORT` without calling Flint. Never suspend through C.
-
-Pause the adapter before it takes the runtime lock. With zero admitted calls, close admission and stop new dispatches. Resume the adapter and verify that it reports `SQLITE_ABORT`. Wait for all adapters to return, admitted calls to finish and SQLite to release the registration before unloading the library.
+- [x] Link the host with the library and SQLite using [Make](examples/clock/Makefile). Run `SELECT hour()` after registering 9, replacing it with 17 and rejecting a replacement with arity −2. Verify `hours=9,17,17 destroyed=3` after close. Count each destruction separately, including the one before registration returns.
+- [x] Require [explicit runtime admission](DESIGN.md#a-c-callback-enters-the-runtime-that-registered-it). Bind the context to its runtime and owner thread. Under the [runtime lock](src/host.c), check admission and count admitted calls. [Test nested permit borrowing and saturation](tests/host.c). On closure or saturation, [report `SQLITE_ABORT`](examples/clock/clock_sqlite.h) without entering Flint. Reject suspending exports.
+- [x] [Pause the adapter before admission](tests/clock.c) and close at zero admitted calls. Keep the context, runtime and code live while it resumes and reports `SQLITE_ABORT`. Drain dispatches and admitted calls and release the registration before [unloading and reloading the library](tests/clock.py).
+- [x] Check library edits in watch and editor sessions. Publish [library, host and cleanup measurements](bench/clock.md).
 
 ## What measurements can change
 

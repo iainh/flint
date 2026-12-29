@@ -123,6 +123,25 @@ Clang checks header dependencies on each build. Raw calls support signed integer
 
 To call Flint from C, put a declaration such as `@export(c, "negative") pub fn below(n: Int) -> Bool { n < 0 }` in `src/api.fl`. Run `flint build --lib --header`. For a project named `probe`, this produces `build/probe.h`, `build/libprobe.a` and `build/libprobe.so`. No `main` is required. The [C caller test](tests/exports.py) shows how to link both forms. Parameters accept `Int` and `Bool` (`int64_t` and `_Bool`); a `Nil` result maps to `void`.
 
+## Host a Flint clock in SQLite
+
+Install GNU Make, a C compiler, binutils and the SQLite development files. From `examples/clock` on x86-64 Linux, run:
+
+```sh
+flint build --lib --header
+make run
+```
+
+The [C host](examples/clock/host.c) prints `hours=9,17,17 destroyed=3`. It registers a fixed clock showing 9, replaces it with one showing 17 and tries an invalid registration. SQLite destroys the rejected context before returning and keeps the second clock. Closing the database releases that clock. Each registration has its own destruction counter.
+
+The [Flint library](examples/clock/src/api.fl) exports a factory that takes an `Int` and a reader that borrows the resulting record and returns an `Int`. Both must be worker-safe and cannot suspend through C. This first managed interface supports one record type per library, with one constructor and one or more `Int` or `Bool` fields. Use a non-reserved C identifier for the project name. Flint uses it to prefix the runtime functions and opaque types in the generated header. Link with `-pthread`.
+
+The host creates a runtime with a positive CPU permit count. A checked call writes its output only on success. Nested calls on the same thread and runtime borrow the current permit. If admission has closed, the permit budget is full or the context belongs to another runtime or thread, the [SQLite adapter](examples/clock/clock_sqlite.h) reports `SQLITE_ABORT` without calling Flint. The adapter gives SQLite ownership on both successful and failed registration.
+
+**Keep the runtime, context and code live until every dispatch returns.** A zero active count excludes callbacks that haven't reached admission yet. Close admission, stop dispatching queries, let outstanding calls return and close SQLite on the owner thread. Its destructor can drop the context after admission closes. Free the runtime only after all contexts and calls have drained, then unload the library. See the [shutdown test](tests/clock.c) and [library measurements](bench/clock.md).
+
+Use `flint watch --lib --header` to rebuild the library after a save or `flint watch --stdio --lib --header` to request builds by line. `flint editor --lib` checks unsaved library edits without producing files. Run `make run` again to relink the host with a changed archive.
+
 ## Try an incremental build
 
 In `examples/receipt`, run `flint build --timings`, change `13` to `15` in `src/pricing.fl` and run the command again. On the first such edit, `checked` and `generated` should each list only `fl_pricing_calculate_tax`. Input `200` now gives `tax=30 total=230`. Restore `13` to reuse the earlier result.
