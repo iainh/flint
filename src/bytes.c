@@ -26,10 +26,18 @@ Word fl_bytes_length(Word bytes) {
 }
 
 Word fl_bytes_get(Word bytes, Word index) {
-    if (index < 0 || index >= fl_length(bytes)) return invalid(bytes);
-    Word value = (unsigned char)fl_bytes(bytes)[index];
-    fl_drop(bytes);
+    // get_or consumes the buffer on either path. No octet can equal -1.
+    Word value = fl_bytes_get_or(bytes, index, -1);
+    if (value == -1) return fl_make(1, 1, 0, (Word[]){0}); // Error(Nil)
     return fl_make(0, 1, 0, &value);
+}
+
+Word fl_bytes_get_or(Word bytes, Word index, Word fallback) {
+    Word value = fallback;
+    if (index >= 0 && index < fl_length(bytes))
+        value = (unsigned char)fl_bytes(bytes)[index];
+    fl_drop(bytes);
+    return value;
 }
 
 Word fl_bytes_slice(Word bytes, Word start, Word length) {

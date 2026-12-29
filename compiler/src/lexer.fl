@@ -42,11 +42,9 @@ fn read(s: bytes.Bytes, offset: Int, line: Int, col: Int) -> Cursor {
   }
 }
 
-// src/bytes.c: get returns one Result; decode also builds a Rune. Keep
-// ASCII on the cheaper path and copy only complete token ranges. -1 is
-// outside the octet range, so even a zero byte remains visible.
+// Avoid allocating a Result for each read. No byte can equal -1, even NUL.
 fn byte(s: bytes.Bytes, i: Int) -> Int {
-  case bytes.get(s, i) { Ok(b) -> b Error(_) -> -1 }
+  bytes.get_or(s, i, -1)
 }
 
 fn spelling(s: bytes.Bytes, i: Int, stop: Int) -> String {

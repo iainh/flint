@@ -32,6 +32,7 @@ Word fl_bytes_from_string(Word text);
 Word fl_bytes_to_string(Word bytes);
 Word fl_bytes_length(Word bytes);
 Word fl_bytes_get(Word bytes, Word index);
+Word fl_bytes_get_or(Word bytes, Word index, Word fallback);
 Word fl_bytes_slice(Word bytes, Word start, Word length);
 Word fl_bytes_decode(Word bytes, Word offset);
 Word fl_bytes_from_list(Word items);

@@ -66,6 +66,7 @@ int main(void) {
     Word list = fl_make(0, 0, 0, NULL);
     Word empty = ok(fl_bytes_from_list(fl_copy(list)));
     error_nil(fl_bytes_decode(fl_copy(empty), 0));
+    assert(fl_bytes_get_or(fl_copy(empty), 0, 42) == 42);
     assert(fl_str_eq(ok(fl_bytes_to_string(empty)), RAW("")));
     for (Word i = 255; i >= 0; i--) list = fl_make(1, 2, 2, (Word[]){i, list});
     Word outside[] = {INT64_MIN, -1, 256, INT64_MAX};
@@ -75,6 +76,12 @@ int main(void) {
     }
     bytes = ok(fl_bytes_from_list(list));
     assert(fl_bytes_length(fl_copy(bytes)) == 256);
-    for (Word i = 0; i < 256; i++) assert(ok(fl_bytes_get(fl_copy(bytes), i)) == i);
+    for (Word i = 0; i < 256; i++) {
+        assert(ok(fl_bytes_get(fl_copy(bytes), i)) == i);
+        assert(fl_bytes_get_or(fl_copy(bytes), i, -1) == i);
+    }
+    assert(fl_bytes_get_or(fl_copy(bytes), -1, INT64_MAX) == INT64_MAX);
+    assert(fl_bytes_get_or(fl_copy(bytes), 256, -1) == -1);
+    assert(fl_bytes_get_or(fl_copy(bytes), INT64_MAX, INT64_MIN) == INT64_MIN);
     fl_drop(bytes);
 }

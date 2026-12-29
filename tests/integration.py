@@ -41,6 +41,21 @@ class Integration(unittest.TestCase):
                 self.assertEqual(out, stdout)
                 self.assertRegex(err, rf'\A{stderr}\Z')
 
+    def test_byte_fallback(self):
+        # Byte offsets include embedded NULs and UTF-8 continuation bytes.
+        # The interpreter and both backends must preserve the full fallback.
+        self.main.write_text('''import flint/bytes
+import flint/io
+pub fn main() -> Nil {
+  let data = bytes.from_string("é\0")
+  io.println_int(bytes.get_or(data, 1, -1))
+  io.println_int(bytes.get_or(data, 2, -1))
+  io.println_int(bytes.get_or(data, 3, 512))
+  io.println_int(bytes.get_or(data, -1, -7))
+}
+''')
+        self.compare('169\n0\n512\n-7\n')
+
     def test_receipt(self):
         receipt = ROOT / 'examples/receipt'
         shutil.copy(receipt / 'flint.toml', self.project)

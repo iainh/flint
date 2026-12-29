@@ -12,6 +12,10 @@ pub fn length(bytes: Bytes) -> Int {}
 @no_suspend
 pub fn get(bytes: Bytes, index: Int) -> Result(Int, Nil) {}
 
+// Return the byte (0 through 255) or fallback unchanged if out of bounds.
+@no_suspend
+pub fn get_or(bytes: Bytes, index: Int, fallback: Int) -> Int {}
+
 // A slice can split a UTF-8 sequence. An empty slice at the end is valid.
 @no_suspend
 pub fn slice(bytes: Bytes, start: Int, length: Int) -> Result(Bytes, Nil) {}

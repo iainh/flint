@@ -58,7 +58,11 @@ import flint/path
 }
 ```
 
-This program prints its own size in bytes. [Bytes](src/bytes.fl) and [strings](src/string.fl) both use byte offsets and slice lengths. `bytes.slice` can split a character. `string.slice` rejects that range. `bytes.decode` returns one Unicode scalar and the next byte offset. Use `key.string()` for a dictionary of identifiers and a [writer](src/writer.fl) to build output one piece at a time. Each `writer.write` returns a new value, so you can reuse a saved prefix without changing it.
+This program prints its own size in bytes. [Bytes](src/bytes.fl) and [strings](src/string.fl) both use byte offsets and slice lengths. `bytes.slice` can split a character. `string.slice` rejects that range. `bytes.decode` returns one Unicode scalar and the next byte offset.
+
+Use `bytes.get(data, i)` for a `Result` or `bytes.get_or(data, i, -1)` to read without allocating one. The latter returns 0 through 255 for a valid offset and the supplied fallback otherwise. The Flint lexer uses −1 so it can distinguish the end of input from a zero byte.
+
+Use `key.string()` for a dictionary of identifiers and a [writer](src/writer.fl) to build output one piece at a time. Each `writer.write` returns a new value, so you can reuse a saved prefix without changing it.
 
 `process.run("cc", ["-c", "my file.c"])` passes the filename as one argument without a shell. It reads stdin from `/dev/null` and captures both output streams as bytes in memory. [The result](src/process.fl) distinguishes launch errors from exit codes and negative signal numbers. Use `flint run` for arguments, filesystem access and subprocesses. These operations require native execution and cannot run on CPU workers.
 
