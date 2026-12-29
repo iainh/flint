@@ -1,7 +1,9 @@
-//! Flint 0.1: check every declaration, including ones unreachable from main.
+//! Check every declaration, including ones unreachable from main.
 //! Syntax, constraints and Core share the build arena. No compiler-global IDs.
 const std = @import("std");
 const m = @import("model.zig");
+const Cache = @import("cache.zig").Cache;
+const core = @import("core_cache.zig");
 const Str = m.Str;
 const Ty = m.Ty;
 const V = m.Value;
@@ -48,7 +50,7 @@ const Check = struct {
     signatures: List(Signature) = .empty,
     results: std.AutoHashMapUnmanaged([2]Ty, Ty) = .empty,
 
-    fn node(c: *Check, n: Node) !Ty {
+    pub fn node(c: *Check, n: Node) !Ty {
         try c.nodes.append(c.a, n);
         return id(c.nodes.items.len - 1);
     }
@@ -463,7 +465,176 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     return std.fmt.allocPrint(a, "fl_{s}_{s}", .{ mod, name });
 }
 
+// DESIGN §13, following Zig's separation of names, types and values
+// (https://mlugg.co.uk/posts/incremental-compilation-internals/). There is
+// no conditional compilation: enumerate reads from today's syntax rather
+// than chasing yesterday's edges after a name disappears. Only successfully
+// checked groups get records. Failed lookups are always retried.
+const Query = struct {
+    parent: usize,
+    inputs: core.Writer,
+    locations: List(Loc) = .empty,
+    members: List(usize) = .empty,
+    key: List(u8) = .empty,
+    hit: bool = false,
+
+    fn root(queries: []Query, start: usize) usize {
+        var i = start;
+        while (queries[i].parent != i) {
+            queries[i].parent = queries[queries[i].parent].parent;
+            i = queries[i].parent;
+        }
+        return i;
+    }
+
+    fn contract(q: *Query, c: *Check, t: Ty) A.Error!void {
+        const n = c.nodes.items[t];
+        try q.inputs.write(std.meta.activeTag(n));
+        switch (n) {
+            .named => |i| try q.inputs.write(c.types.items[i].name),
+            .result => |pair| for (pair) |child| try q.contract(c, child),
+            .unknown => {},
+            .link => unreachable, // No body constraints yet.
+        }
+    }
+
+    fn signature(q: *Query, c: *Check, i: usize) !bool {
+        const sig = c.signatures.items[i];
+        try q.inputs.write(q.inputs.symbols[i]);
+        try q.inputs.write(id(sig.params.len));
+        var inferred = c.nodes.items[sig.result] == .unknown;
+        for (sig.params) |t| {
+            try q.contract(c, t);
+            inferred = inferred or c.nodes.items[t] == .unknown;
+        }
+        try q.contract(c, sig.result);
+        return inferred;
+    }
+
+    fn dependency(queries: []Query, i: usize, c: *Check, name: Str, pattern: bool) !void {
+        const q = &queries[i];
+        var scope: ?*Scope = c.scope;
+        var local = name;
+        if (std.mem.findScalar(u8, name, '.')) |dot| {
+            const mod = c.scope.imports.get(name[0..dot]);
+            try q.inputs.write(mod); // Includes absent aliases and standard modules.
+            scope = if (mod) |path| c.scopes.getPtr(path) else null;
+            local = name[dot + 1 ..];
+        }
+        const decl = if (scope) |s| s.values.get(local) else null;
+        try q.inputs.write(decl != null);
+        const d = decl orelse return;
+        try q.inputs.write(d.public);
+        try q.inputs.write(std.meta.activeTag(d.kind));
+        switch (d.kind) {
+            .function => |callee| {
+                // Monomorphic private unknowns can be constrained in either
+                // direction, even by a later caller. Reuse the entire connected
+                // component or none of it. Annotated calls stop propagation.
+                if (try q.signature(c, callee)) queries[root(queries, i)].parent = root(queries, callee);
+            },
+            .ctor => |k| {
+                const ty = c.types.items[k.ty];
+                try q.inputs.write(ty.name);
+                try q.inputs.write(k.tag);
+                if (pattern) try q.inputs.write(id(ty.variants.len)); // Coverage reads even unnamed alternatives.
+                const fields = ty.variants[k.tag];
+                try q.inputs.write(id(fields.len));
+                for (fields) |t| try q.contract(c, t);
+            },
+        }
+    }
+
+    // Encode the AST in preorder. Local bindings (including a miss before a
+    // function call) are fully determined by parameter names and this tree.
+    // Only expression and pattern tokens can supply Core source positions.
+    fn syntax(queries: []Query, i: usize, c: *Check, x: anytype) A.Error!void {
+        const T = @TypeOf(x);
+        const q = &queries[i];
+        if (T == Loc) return;
+        if (T == Str) return q.inputs.write(x);
+        if (T == m.Expr or T == m.Pattern) {
+            try q.locations.append(c.a, x.loc);
+            try syntax(queries, i, c, x.data);
+            if (T == m.Expr) switch (x.data) {
+                .call => |call| try dependency(queries, i, c, call.name, false),
+                .name => |name| if (isCtor(name)) try dependency(queries, i, c, name, false),
+                else => {},
+            } else switch (x.data) {
+                .constructor => |k| try dependency(queries, i, c, k.name, true),
+                .name => |name| if (isCtor(name)) try dependency(queries, i, c, name, true),
+                else => {},
+            }
+            return;
+        }
+        switch (@typeInfo(T)) {
+            .@"struct" => inline for (comptime std.meta.fieldNames(T)) |field| try syntax(queries, i, c, @field(x, field)),
+            .@"union" => {
+                try q.inputs.write(std.meta.activeTag(x));
+                switch (x) {
+                    inline else => |v| try syntax(queries, i, c, v),
+                }
+            },
+            .pointer => |p| {
+                if (p.size == .one) return syntax(queries, i, c, x.*);
+                try q.inputs.write(id(x.len));
+                for (x) |item| try syntax(queries, i, c, item);
+            },
+            else => try q.inputs.write(x),
+        }
+    }
+
+    fn load(c: *Check, cache: *Cache, modules: []const m.Module, symbols: []const Str, functions: []m.Function) ![]Query {
+        const a = c.a;
+        const queries = try a.alloc(Query, symbols.len);
+        var targets: Map(u32) = .empty;
+        var names: Map(Ty) = .empty;
+        for (c.types.items, 0..) |ty, t| try names.put(a, ty.name, id(t));
+        for (queries, symbols, 0..) |*q, sym, i| {
+            q.* = .{ .parent = i, .inputs = .{ .a = a, .symbols = symbols } };
+            try targets.put(a, sym, id(i));
+        }
+        var idx: usize = 0;
+        for (modules) |mod| {
+            c.scope = c.scopes.getPtr(mod.name).?;
+            for (mod.functions) |f| {
+                const q = &queries[idx];
+                _ = try q.signature(c, idx);
+                for (f.params) |param| try q.inputs.write(param.name);
+                try syntax(queries, idx, c, f.body);
+                idx += 1;
+            }
+        }
+        for (queries, 0..) |*q, i| {
+            const group = &queries[root(queries, i)];
+            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v1\x00");
+            try group.members.append(a, i);
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(q.inputs.bytes.items, &hash, .{});
+            try group.key.appendSlice(a, &hash);
+        }
+        groups: for (queries) |*group| {
+            if (group.members.items.len == 0) continue;
+            const data = cache.get(a, group.key.items) orelse continue;
+            var r = core.Reader{ .a = a, .bytes = data, .symbols = &targets, .names = &names };
+            for (group.members.items) |i| functions[i] = r.function(c, symbols[i], queries[i].locations.items) catch continue :groups;
+            if (r.bytes.len == 0) for (group.members.items) |i| {
+                queries[i].hit = true;
+            };
+        }
+        return queries;
+    }
+};
+
 pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) !m.Program {
+    return check(a, d, modules, null);
+}
+
+pub fn lowerCached(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: *Cache) !m.Program {
+    return check(a, d, modules, cache);
+}
+
+fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache) !m.Program {
     var c = Check{ .a = a, .d = d };
     for (primitives) |name| _ = try c.named(name);
     var main_loc = Loc{ .path = "src/main.fl", .line = 1, .column = 1 };
@@ -482,6 +653,7 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) !m.Program {
         try c.scopes.put(a, mod.name, scope);
     }
     const nominal_count = c.types.items.len;
+    var function_symbols: List(Str) = .empty;
     for (modules) |mod| {
         c.scope = c.scopes.getPtr(mod.name).?;
         for (mod.imports) |imp| {
@@ -513,15 +685,23 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) !m.Program {
                 if (!f.public or params.len != 0 or (result != m.int and result != m.nil)) return d.fail(f.loc, "expected pub fn main() -> Int or Nil", .{});
                 has_main = true;
             }
+            try function_symbols.append(a, try symbol(a, mod.name, f.name));
             try c.signatures.append(a, .{ .params = params, .result = result, .target = .{ .function = index } });
         }
     }
     if (!has_main) return d.fail(main_loc, "missing pub fn main() -> Int or Nil", .{});
     const functions = try a.alloc(m.Function, c.signatures.items.len);
+    const symbols = function_symbols.items;
+    const queries = if (cache) |store| try Query.load(&c, store, modules, symbols, functions) else null;
     var i: usize = 0;
     for (modules) |mod| {
         c.scope = c.scopes.getPtr(mod.name).?;
         for (mod.functions) |f| {
+            defer i += 1;
+            if (queries) |qs| {
+                if (qs[i].hit) continue;
+                cache.?.checked(symbols[i], "no matching Core for body and dependencies");
+            }
             const sig = c.signatures.items[i];
             var b = Body{ .a = a, .c = &c };
             const params = try a.alloc(V, f.params.len);
@@ -540,8 +720,7 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) !m.Program {
             }
             try c.unify(result_expr.loc, sig.result, b.ty(out));
             try b.finish(result_expr.loc, .{ .ret = out });
-            functions[i] = .{ .symbol = try symbol(a, mod.name, f.name), .values = b.values.items, .blocks = b.blocks.items, .result = sig.result };
-            i += 1;
+            functions[i] = .{ .symbol = symbols[i], .values = b.values.items, .blocks = b.blocks.items, .result = sig.result };
         }
     }
     // Freeze the arena-owned slices only after all callers have contributed
@@ -549,9 +728,10 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) !m.Program {
     for (0..nominal_count) |t| for (c.types.items[t].variants) |fields| {
         for (@constCast(fields)) |*field| field.* = try c.concrete(field.*);
     };
-    for (functions) |*f| {
+    for (functions, 0..) |*f, index| {
         f.result = try c.concrete(f.result);
         for (@constCast(f.values)) |*t| t.* = try c.concrete(t.*);
+        if (queries) |qs| if (qs[index].hit) continue; // Equality is already resolved.
         for (f.blocks) |block| for (@constCast(block.insts)) |*inst| {
             if (inst.op != .binary or inst.op.binary.op != .eq) continue;
             const x = inst.op.binary;
@@ -561,11 +741,87 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) !m.Program {
             } else if (m.managed(t)) return d.fail(inst.loc, "equality is not defined for {s}", .{c.types.items[t].name});
         };
     }
+    if (queries) |qs| for (qs) |group| {
+        if (group.hit or group.members.items.len == 0) continue;
+        var w = core.Writer{ .a = a, .symbols = symbols };
+        for (group.members.items) |member| try w.function(c.types.items, functions[member], qs[member].locations.items);
+        cache.?.put(group.key.items, w.bytes.items);
+    };
     return .{ .types = c.types.items, .functions = functions };
 }
 
 const parse = @import("parser.zig").parse;
 const testing = std.testing;
+
+test "reuse relocates symbols, nested types and source positions; matches read coverage and tags" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    var cache = Cache.init(testing.io, false);
+    defer cache.deinit();
+    const caller = "import price\npub fn main() -> Int { case price.get() { Ok(price.Cents(n)) -> n + 1 Ok(price.Free) -> 0 Error(_) -> -1 } }";
+    const get = "pub fn get() -> Result(Price, String) { Ok(Cents(13)) }";
+    const price = "pub type Price { Free Cents(Int) } ";
+    const initial = try parse(a, &d, "main", "main.fl", caller);
+    const moved = try parse(a, &d, "main", "other/main.fl", "\n\n" ++ caller);
+    const extra = try parse(a, &d, "extra", "extra.fl", "type T { A } fn another() -> Result(Int, Int) { Ok(1) }");
+    const original = try parse(a, &d, "price", "price.fl", price ++ get);
+    cache.begin(a);
+    _ = try lowerCached(a, &d, &.{ initial, original }, &cache);
+    const modules = &.{ extra, moved, original };
+    cache.begin(a);
+    try testing.expectEqualDeep(try lower(a, &d, modules), try lowerCached(a, &d, modules, &cache));
+    try testing.expectEqual(1, cache.checks.items.len);
+    try testing.expectEqualStrings("fl_extra_another", cache.checks.items[0].symbol);
+
+    const edit = try parse(a, &d, "price", "price.fl", price ++ "pub fn get() -> Result(Price, String) { Ok(Cents(15)) }");
+    cache.begin(a);
+    try testing.expectEqualDeep(try lower(a, &d, &.{ moved, edit }), try lowerCached(a, &d, &.{ moved, edit }, &cache));
+    try testing.expectEqual(1, cache.checks.items.len);
+    try testing.expectEqualStrings("fl_price_get", cache.checks.items[0].symbol);
+
+    const reordered = try parse(a, &d, "price", "price.fl", "pub type Price { Cents(Int) Free } " ++ get);
+    cache.begin(a);
+    try testing.expectEqualDeep(try lower(a, &d, &.{ moved, reordered }), try lowerCached(a, &d, &.{ moved, reordered }, &cache));
+    try testing.expectEqual(2, cache.checks.items.len);
+    for ([_]Str{
+        "pub type Price { Free Cents(Int) Gift } " ++ get,
+        price ++ "fn get() -> Result(Price, String) { Ok(Free) }",
+        price ++ "pub fn get() -> Int { 0 }",
+        price,
+    }) |source| {
+        const broken = try parse(a, &d, "price", "price.fl", source);
+        try testing.expectError(error.InvalidProgram, lower(a, &d, &.{ moved, broken }));
+        const expected = d.message;
+        cache.begin(a);
+        try testing.expectError(error.InvalidProgram, lowerCached(a, &d, &.{ moved, broken }, &cache));
+        try testing.expectEqualStrings(expected, d.message);
+        try testing.expectEqualStrings("fl_main", cache.checks.items[0].symbol);
+    }
+}
+
+test "private inference follows later callers, stopping at explicit signatures" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    var cache = Cache.init(testing.io, false);
+    defer cache.deinit();
+    const prefix = "fn same(x, y) { x == y } pub fn main() -> Int { case f() { True -> 1 False -> 0 } } ";
+    const text = prefix ++ "fn f() -> Bool { same(\"a\", \"b\") }";
+    const ints = prefix ++ "fn f() -> Bool { same(1, 2) }";
+    for ([_]Str{ text, ints, text }, [_]usize{ 3, 2, 0 }) |source, count| {
+        const mod = try parse(a, &d, "main", "main.fl", source);
+        cache.begin(a);
+        try testing.expectEqualDeep(try lower(a, &d, &.{mod}), try lowerCached(a, &d, &.{mod}, &cache));
+        try testing.expectEqual(count, cache.checks.items.len);
+    }
+    const removed = try parse(a, &d, "main", "main.fl", prefix ++ "fn f() -> Bool { True }");
+    cache.begin(a);
+    try testing.expectError(error.InvalidProgram, lowerCached(a, &d, &.{removed}, &cache));
+    try testing.expect(std.mem.find(u8, d.message, "cannot infer type") != null);
+}
 
 test "private signatures, forward calls and nested public patterns lower to guarded Core" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
