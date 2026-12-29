@@ -82,7 +82,10 @@ pub const Session = struct {
         const sources = try snapshot.resolve(a, io, d, &self.syntax);
         const libs = try cimport.load(a, io, d, snapshot.manifest, self.editor);
         const bindings = try foreign.resolve(a, d, sources, libs);
-        const modules = bindings.modules;
+        // Check promises before specializing: a particular caller can have
+        // fewer captures or effects than the public contract permits.
+        try @import("contracts.zig").check(a, d, bindings.modules);
+        const modules = try @import("specialize.zig").lower(a, d, bindings.modules);
         const core = try sema.lowerCached(a, d, modules, &self.cache);
         try ir.verify(a, core);
         const checked = now(io);
@@ -155,6 +158,8 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
 }
 
 test {
+    _ = @import("contracts.zig");
+    _ = @import("specialize.zig");
     _ = cimport;
     _ = Cache;
     _ = project;

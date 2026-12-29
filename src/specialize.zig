@@ -1,0 +1,610 @@
+//! DESIGN §15. Infer a module binding group before instantiating its uses
+//! (Damas and Milner, Principal type-schemes for functional programs, 1982).
+//! Local lets never generalize. An annotation variable is a distinct rigid
+//! constant while checking its definition and a fresh unknown at each use.
+//! The parsed trees may belong to a persistent snapshot; never mutate them.
+const std = @import("std");
+const m = @import("model.zig");
+const A = std.mem.Allocator;
+const List = std.ArrayList;
+const Str = m.Str;
+const Loc = m.Loc;
+const Expr = *const m.Expr;
+const Error = error{ OutOfMemory, InvalidProgram };
+const fmt = std.fmt.allocPrint;
+fn eq(x: Str, y: Str) bool {
+    return std.mem.eql(u8, x, y);
+}
+
+const Ty = *Type;
+const Sub = std.AutoHashMapUnmanaged(Ty, Ty);
+const Type = struct {
+    name: Str,
+    args: []const Ty,
+    link: ?Ty = null,
+    fixed_at: ?Loc = null,
+    rigid: bool = false,
+
+    fn root(t: Ty) Ty {
+        if (t.link) |u| t.link = u.root();
+        return t.link orelse t;
+    }
+    fn variable(t: Ty) bool {
+        return t.rigid or t.name.len == 0;
+    }
+    fn contains(t: Ty, v: Ty) bool {
+        const r = t.root();
+        if (r == v) return true;
+        for (r.args) |x| if (x.contains(v)) return true;
+        return false;
+    }
+    fn same(t: Ty, u: Ty) bool {
+        if (t == u) return true;
+        if (!eq(t.name, u.name) or t.args.len != u.args.len) return false;
+        for (t.args, u.args) |x, y| if (!x.same(y)) return false;
+        return true;
+    }
+    fn generic(t: Ty) bool {
+        const r = t.root();
+        if (r.variable()) return true;
+        for (r.args) |x| if (x.generic()) return true;
+        return false;
+    }
+    fn bind(t: Ty, a: A, sub: *Sub, u: Ty) !void {
+        const r = t.root();
+        if (r.variable()) return sub.put(a, r, u);
+        for (r.args, u.args) |x, y| try x.bind(a, sub, y);
+    }
+    fn result(t: Ty) Ty {
+        return t.args[t.args.len - 1];
+    }
+};
+const Binding = struct { name: Str, ty: Ty };
+const Lambda = struct { base: usize, captures: List(Binding) = .empty };
+const Use = struct { sig: Ty, target: ?*Function = null, local: bool = false, captures: []const Binding = &.{} };
+const Function = struct {
+    mod: usize,
+    decl: m.FnDecl,
+    sig: Ty,
+    vars: std.StringHashMapUnmanaged(Ty) = .empty,
+    uses: std.AutoHashMapUnmanaged(Expr, Use) = .empty,
+    index: usize = 0,
+    low: usize = 0,
+    done: bool = false,
+    instances: List(Instance) = .empty,
+};
+const Decl = struct { public: bool, sig: Ty, target: ?*Function = null };
+const Scope = struct {
+    values: std.StringHashMapUnmanaged(Decl) = .empty,
+    output: List(m.FnDecl) = .empty,
+};
+const Check = struct {
+    a: A,
+    d: *m.Diagnostic,
+    mods: []const m.Module,
+    scopes: []Scope,
+    stack: List(*Function) = .empty,
+    serial: usize = 0,
+    families: List(*Family) = .empty,
+    work: List(Instance) = .empty,
+
+    fn ty(c: *Check, name: Str, args: []const Ty) !Ty {
+        const t = try c.a.create(Type);
+        t.* = .{ .name = name, .args = try c.a.dupe(Ty, args) };
+        return t;
+    }
+    fn atom(c: *Check, name: Str) !Ty {
+        return c.ty(name, &.{});
+    }
+    fn unify(c: *Check, loc: Loc, x: Ty, y: Ty) Error!void {
+        const u = x.root();
+        const v = y.root();
+        if (u == v) return;
+        if (u.name.len == 0) {
+            if (v.contains(u)) return c.d.fail(loc, "infinite type (polymorphic recursion is unsupported)", .{});
+            u.link = v;
+            u.fixed_at = loc;
+            return;
+        }
+        if (v.name.len == 0) return c.unify(loc, v, u);
+        if (u.rigid or v.rigid) return c.d.fail(loc, "type mismatch: rigid type variable cannot unify '{s}' with '{s}'", .{ u.name, v.name });
+        if (!eq(u.name, v.name) or u.args.len != v.args.len) return c.d.fail(loc, "type mismatch: expected {s}, got {s}", .{ u.name, v.name });
+        for (u.args, v.args) |l, r| try c.unify(loc, l, r);
+    }
+    // During inference, copy only the quantified variables. During emission
+    // the signature fixes them; an unobserved variable can use Nil as witness.
+    fn substitute(c: *Check, t: Ty, sub: *Sub, concrete: bool) Error!Ty {
+        const r = t.root();
+        if (r.args.len == 0 and !r.variable()) return r;
+        if (r.variable()) {
+            const slot = try sub.getOrPut(c.a, r);
+            if (!slot.found_existing) slot.value_ptr.* = try c.atom(if (concrete) "Nil" else "");
+            return slot.value_ptr.*;
+        }
+        const args = try c.a.alloc(Ty, r.args.len);
+        for (args, r.args) |*arg, v| arg.* = try c.substitute(v, sub, concrete);
+        return c.ty(r.name, args);
+    }
+    fn resolve(c: *Check, mod: usize, loc: Loc, name: Str) !struct { mod: ?usize, name: Str, path: Str } {
+        const dot = std.mem.findScalar(u8, name, '.') orelse return .{ .mod = mod, .name = name, .path = c.mods[mod].name };
+        for (c.mods[mod].imports) |imp| if (eq(std.fs.path.basename(imp.name), name[0..dot])) {
+            for (c.mods, 0..) |other, i| if (eq(other.name, imp.name)) return .{ .mod = i, .name = name[dot + 1 ..], .path = imp.name };
+            return .{ .mod = null, .name = name[dot + 1 ..], .path = imp.name };
+        };
+        return c.d.fail(loc, "unknown module '{s}'", .{name[0..dot]});
+    }
+    fn annotation(c: *Check, mod: usize, f: ?*Function, r: m.TypeRef) Error!Ty {
+        if (eq(r.name, "fn") or eq(r.name, "Result")) {
+            if (if (eq(r.name, "fn")) r.args.len == 0 else r.args.len != 2) return c.d.fail(r.loc, "wrong number of type arguments for {s}", .{r.name});
+            const args = try c.a.alloc(Ty, r.args.len);
+            for (r.args, args) |arg, *t| t.* = try c.annotation(mod, f, arg);
+            return c.ty(r.name, args);
+        }
+        if (r.args.len != 0) return c.d.fail(r.loc, "'{s}' takes no type arguments", .{r.name});
+        for ([_]Str{ "Int", "String", "Bool", "Nil" }) |n| if (eq(n, r.name)) return c.atom(n);
+        if (std.ascii.isLower(r.name[0]) and std.mem.findScalar(u8, r.name, '.') == null) {
+            const owner = f orelse return c.d.fail(r.loc, "unbound type variable '{s}'", .{r.name});
+            const slot = try owner.vars.getOrPut(c.a, r.name);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = try c.atom(r.name);
+                slot.value_ptr.*.rigid = true;
+            }
+            return slot.value_ptr.*;
+        }
+        const q = try c.resolve(mod, r.loc, r.name);
+        if (q.mod) |i| for (c.mods[i].types) |t| if (eq(t.name, q.name)) {
+            if (i != mod and !t.public) return c.d.fail(r.loc, "private type '{s}'", .{r.name});
+            return c.atom(try fmt(c.a, "0:{s}.{s}", .{ q.path, t.name }));
+        };
+        return c.d.fail(r.loc, "unknown type '{s}'", .{r.name});
+    }
+    fn signature(c: *Check, f: *Function, params: []const m.Param, res: ?m.TypeRef, public: bool) !Ty {
+        const args = try c.a.alloc(Ty, params.len + 1);
+        for (args, 0..) |*t, i| {
+            const annotation_ref = if (i == params.len) res else params[i].ty;
+            if (public and annotation_ref == null) return c.d.fail(f.decl.loc, "public functions require complete signatures", .{});
+            t.* = if (annotation_ref) |r| try c.annotation(f.mod, f, r) else try c.atom("");
+        }
+        return c.ty("fn", args);
+    }
+    fn builtin(c: *Check, loc: Loc, path: Str, n: Str) !Ty {
+        const int = try c.atom("Int");
+        const str = try c.atom("String");
+        const nil = try c.atom("Nil");
+        if (eq(path, "flint/io")) {
+            if (eq(n, "read_line")) return c.ty("fn", &.{try c.ty("Result", &.{ str, str })});
+            if (eq(n, "println_int")) return c.ty("fn", &.{ int, nil });
+            if (eq(n, "println") or eq(n, "print") or eq(n, "eprintln")) return c.ty("fn", &.{ str, nil });
+        }
+        if (eq(path, "flint/int")) {
+            if (eq(n, "parse")) return c.ty("fn", &.{ str, try c.ty("Result", &.{ int, str }) });
+            if (eq(n, "to_string")) return c.ty("fn", &.{ int, str });
+        }
+        if (eq(path, "flint/string") and eq(n, "concat")) return c.ty("fn", &.{ str, str, str });
+        return c.d.fail(loc, "unknown function '{s}.{s}'", .{ path, n });
+    }
+    fn lookup(c: *Check, f: *Function, loc: Loc, name: Str) Error!Use {
+        if (eq(name, "Ok") or eq(name, "Error")) {
+            const res = try c.ty("Result", &.{ try c.atom(""), try c.atom("") });
+            return .{ .sig = try c.ty("fn", &.{ res.args[@intFromBool(eq(name, "Error"))], res }) };
+        }
+        if (eq(name, "True") or eq(name, "False") or eq(name, "Nil")) return .{ .sig = try c.ty("fn", &.{try c.atom(if (eq(name, "Nil")) "Nil" else "Bool")}) };
+        const q = try c.resolve(f.mod, loc, name);
+        const i = q.mod orelse return .{ .sig = try c.builtin(loc, q.path, q.name) };
+        const decl = c.scopes[i].values.get(q.name) orelse return c.d.fail(loc, "unknown name '{s}'", .{name});
+        if (i != f.mod and !decl.public) return c.d.fail(loc, "private declaration '{s}'", .{name});
+        const g = decl.target orelse return .{ .sig = decl.sig };
+        const fresh = g.index == 0;
+        if (fresh) try c.infer(g);
+        if (!g.done) {
+            f.low = @min(f.low, if (fresh) g.low else g.index);
+            return .{ .sig = g.sig, .target = g };
+        }
+        var sub: Sub = .empty;
+        return .{ .sig = try c.substitute(g.sig, &sub, false), .target = g };
+    }
+    // Tarjan's lowlink rule: a back edge sees the provisional monomorphic
+    // signature. Pop (and generalize) the entire group at its oldest member.
+    fn infer(c: *Check, f: *Function) Error!void {
+        if (f.decl.body.data == .block and f.decl.body.data.block.len == 0) {
+            const path = c.mods[f.mod].path;
+            if (!eq(path, "<clang>") and !(eq(path, "<sqlite>") and std.mem.startsWith(u8, f.decl.name, "sql_"))) return c.d.fail(f.decl.loc, "expected a final expression", .{});
+            f.done = true;
+            return;
+        }
+        c.serial += 1;
+        f.index = c.serial;
+        f.low = f.index;
+        try c.stack.append(c.a, f);
+        var b = Body{ .c = c, .f = f };
+        try b.params(f.decl.params, f.sig);
+        const actual = try b.expr(f.decl.body);
+        var last = f.decl.body;
+        while (last.data == .block and last.data.block.len > 0) last = last.data.block[last.data.block.len - 1].value;
+        try c.unify(last.loc, f.sig.result(), actual);
+        if (f.index == f.low) while (true) {
+            const g = c.stack.pop().?;
+            g.done = true;
+            if (g == f) break;
+        };
+    }
+    fn instance(c: *Check, f: *Function, sig: Ty) !Str {
+        for (f.instances.items) |inst| if (inst.sig.same(sig)) return inst.name;
+        const name = if (f.sig.generic()) try fmt(c.a, "0spec{d}_{s}", .{ f.instances.items.len, f.decl.name }) else f.decl.name;
+        const inst = Instance{ .f = f, .sig = sig, .name = name };
+        try f.instances.append(c.a, inst);
+        try c.work.append(c.a, inst);
+        return name;
+    }
+    fn family(c: *Check, loc: Loc, sig: Ty) !*Family {
+        for (c.families.items) |fam| if (fam.sig.same(sig)) return fam;
+        const fam = try c.a.create(Family);
+        const i = c.families.items.len;
+        fam.* = .{ .sig = sig, .loc = loc, .name = try fmt(c.a, "Closure{d}", .{i}), .apply = try fmt(c.a, "apply{d}", .{i}) };
+        try c.families.append(c.a, fam);
+        return fam;
+    }
+    fn ref(c: *Check, loc: Loc, t: Ty) Error!m.TypeRef {
+        if (eq(t.name, "fn")) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, t)).name}) };
+        const args = try c.a.alloc(m.TypeRef, t.args.len);
+        for (t.args, args) |v, *r| r.* = try c.ref(loc, v);
+        return .{ .name = t.name, .loc = loc, .args = args };
+    }
+    fn node(c: *Check, loc: Loc, data: @FieldType(m.Expr, "data")) !Expr {
+        const e = try c.a.create(m.Expr);
+        e.* = .{ .loc = loc, .data = data };
+        return e;
+    }
+};
+
+fn constructor(name: Str) bool {
+    const start = if (std.mem.findScalarLast(u8, name, '.')) |dot| dot + 1 else 0;
+    return std.ascii.isUpper(name[start]);
+}
+const Body = struct {
+    c: *Check,
+    f: *Function,
+    locals: List(Binding) = .empty,
+    lambdas: List(Lambda) = .empty,
+    fn bind(b: *Body, name: Str, t: Ty) !void {
+        if (!eq(name, "_")) try b.locals.append(b.c.a, .{ .name = name, .ty = t });
+    }
+    fn params(b: *Body, ps: []const m.Param, sig: Ty) !void {
+        for (ps, 0..) |p, i| try b.bind(p.name, sig.args[i]);
+    }
+    fn find(b: *Body, name: Str) !?Ty {
+        var i = b.locals.items.len;
+        while (i > 0) {
+            i -= 1;
+            const v = b.locals.items[i];
+            if (!eq(v.name, name)) continue;
+            // Every intervening closure must be able to build the next one.
+            for (b.lambdas.items) |*l| {
+                if (i >= l.base) continue;
+                for (l.captures.items) |old| {
+                    if (eq(old.name, name)) break;
+                } else try l.captures.append(b.c.a, v);
+            }
+            return v.ty;
+        }
+        return null;
+    }
+    fn pattern(b: *Body, p: m.Pattern, t: Ty) Error!void {
+        const c = b.c;
+        const name = switch (p.data) {
+            .int, .string => return c.unify(p.loc, t, try c.atom(if (p.data == .int) "Int" else "String")),
+            .name => |n| if (constructor(n)) n else return b.bind(n, t),
+            .constructor => |k| k.name,
+        };
+        const args: []const m.Pattern = if (p.data == .constructor) p.data.constructor.args else &.{};
+        const use = try c.lookup(b.f, p.loc, name);
+        if (use.sig.args.len != args.len + 1) return c.d.fail(p.loc, "pattern '{s}' expects {d} fields", .{ name, use.sig.args.len - 1 });
+        try c.unify(p.loc, t, use.sig.result());
+        for (args, 0..) |arg, i| try b.pattern(arg, use.sig.args[i]);
+    }
+    fn expr(b: *Body, e: Expr) Error!Ty {
+        const c = b.c;
+        const loc = e.loc;
+        const base = b.locals.items.len;
+        defer b.locals.shrinkRetainingCapacity(base);
+        switch (e.data) {
+            .unsafe_block => |x| return b.expr(x),
+            .int => return c.atom("Int"),
+            .string => return c.atom("String"),
+            .name => |n| {
+                if (try b.find(n)) |t| return t;
+                const use = try c.lookup(b.f, loc, n);
+                if (constructor(n) and use.sig.args.len == 1) return use.sig.result();
+                try b.f.uses.put(c.a, e, use);
+                return use.sig;
+            },
+            .call => |x| {
+                const use: Use = if (try b.find(x.name)) |t| .{ .sig = t, .local = true } else try c.lookup(b.f, loc, x.name);
+                if (use.sig.root().name.len == 0) {
+                    const args = try c.a.alloc(Ty, x.args.len + 1);
+                    for (args) |*t| t.* = try c.atom("");
+                    try c.unify(loc, use.sig, try c.ty("fn", args));
+                }
+                const sig = use.sig.root();
+                if (!eq(sig.name, "fn")) return c.d.fail(loc, "'{s}' is not callable", .{x.name});
+                if (sig.args.len != x.args.len + 1) return c.d.fail(loc, "'{s}' expects {d} arguments, got {d}", .{ x.name, sig.args.len - 1, x.args.len });
+                for (x.args, 0..) |arg, i| {
+                    const actual = try b.expr(arg);
+                    const expected = sig.args[i];
+                    const first = expected.fixed_at;
+                    c.unify(arg.loc, expected, actual) catch |err| {
+                        if (use.local and err == error.InvalidProgram and first != null) {
+                            c.d.message = try fmt(c.a, "{s}; local '{s}' is monomorphic (constrained at {s}:{d}:{d}); use the module function directly for different types", .{ c.d.message, x.name, first.?.path, first.?.line, first.?.column });
+                        }
+                        return err;
+                    };
+                }
+                try b.f.uses.put(c.a, e, use);
+                return sig.result();
+            },
+            .lambda => |l| {
+                const sig = try c.signature(b.f, l.params, l.result, false);
+                try b.lambdas.append(c.a, .{ .base = base });
+                try b.params(l.params, sig);
+                try c.unify(l.body.loc, sig.result(), try b.expr(l.body));
+                try b.f.uses.put(c.a, e, .{ .sig = sig, .captures = b.lambdas.pop().?.captures.items });
+                return sig;
+            },
+            .neg => |x| {
+                const t = try c.atom("Int");
+                try c.unify(x.loc, t, try b.expr(x));
+                return t;
+            },
+            .binary => |x| {
+                const left = try b.expr(x.lhs);
+                const right = try b.expr(x.rhs);
+                if (x.op == .eq or x.op == .ne) {
+                    try c.unify(loc, left, right);
+                    if (left.root().rigid) return c.d.fail(loc, "equality is not defined for a generic type variable", .{});
+                    return c.atom("Bool");
+                }
+                const int = try c.atom("Int");
+                try c.unify(x.lhs.loc, int, left);
+                try c.unify(x.rhs.loc, int, right);
+                return switch (x.op) {
+                    .lt, .gt, .le, .ge => c.atom("Bool"),
+                    else => int,
+                };
+            },
+            .block => |stmts| {
+                var last: ?Ty = null;
+                for (stmts) |s| {
+                    last = try b.expr(s.value);
+                    if (s.binding) |n| {
+                        try b.bind(n, last.?);
+                        last = null;
+                    }
+                }
+                return last orelse c.atom("Nil");
+            },
+            .match => |x| {
+                const t = try b.expr(x.value);
+                const result = try c.atom("");
+                for (x.arms) |arm| {
+                    try b.pattern(arm.pattern, t);
+                    try c.unify(arm.body.loc, result, try b.expr(arm.body));
+                    b.locals.shrinkRetainingCapacity(base);
+                }
+                return result;
+            },
+        }
+    }
+};
+
+// Reynolds, Definitional Interpreters for Higher-Order Programming Languages
+// (1972): one sum and one apply per concrete arrow. A variant's fields are
+// exactly the free locals of its lambda. Ordinary box ownership therefore
+// retains and releases even nested environments without a second runtime.
+const Family = struct {
+    loc: Loc,
+    sig: Ty,
+    name: Str,
+    apply: Str,
+    variants: List(m.Variant) = .empty,
+    arms: List(m.Arm) = .empty,
+
+    fn emit(f: *Family, c: *Check, types: *List(m.TypeDecl), functions: *List(m.FnDecl)) !void {
+        const loc = f.loc;
+        const params = try c.a.alloc(m.Param, f.sig.args.len);
+        params[0] = .{ .loc = loc, .name = "env", .ty = try c.ref(loc, f.sig) };
+        for (params[1..], 0..) |*p, i| p.* = .{ .loc = loc, .name = try fmt(c.a, "0arg{d}", .{i}), .ty = try c.ref(loc, f.sig.args[i]) };
+        const env = try c.node(loc, .{ .name = "env" });
+        // An unused higher-order definition can have no possible callers.
+        // Model the empty sum by an unconstructible recursive variant.
+        const body = if (f.variants.items.len == 0) blk: {
+            try f.variants.append(c.a, .{ .loc = loc, .name = try fmt(c.a, "Empty{s}", .{f.name}), .fields = try c.a.dupe(m.TypeRef, &.{params[0].ty.?}) });
+            const args = try c.a.alloc(Expr, params.len);
+            for (args, params) |*arg, p| arg.* = try c.node(loc, .{ .name = p.name });
+            break :blk try c.node(loc, .{ .call = .{ .name = f.apply, .args = args } });
+        } else try c.node(loc, .{ .match = .{ .value = env, .arms = f.arms.items } });
+        try types.append(c.a, .{ .loc = loc, .public = false, .name = f.name, .variants = f.variants.items });
+        try functions.append(c.a, .{ .loc = loc, .public = false, .name = f.apply, .params = params, .result = try c.ref(loc, f.sig.result()), .body = body });
+    }
+};
+const Instance = struct {
+    f: *Function,
+    sig: Ty,
+    name: Str,
+    sub: Sub = .empty,
+
+    fn emit(inst: *Instance, c: *Check) !void {
+        try inst.f.sig.bind(c.a, &inst.sub, inst.sig);
+        var out = inst.f.decl;
+        out.name = inst.name;
+        const params = try c.a.dupe(m.Param, out.params);
+        for (params, 0..) |*p, i| p.ty = try c.ref(p.loc, inst.sig.args[i]);
+        out.params = params;
+        out.result = try c.ref(out.loc, inst.sig.result());
+        out.body = try inst.expr(c, out.body);
+        try c.scopes[inst.f.mod].output.append(c.a, out);
+    }
+    fn callee(c: *Check, name: Str, use: Use, sig: Ty) !Str {
+        const target = use.target orelse return name;
+        const n = try c.instance(target, sig);
+        if (std.mem.findScalar(u8, name, '.')) |dot| return fmt(c.a, "{s}{s}", .{ name[0 .. dot + 1], n });
+        return n;
+    }
+    fn closure(inst: *Instance, c: *Check, e: Expr, use: Use) Error!Expr {
+        const loc = e.loc;
+        const sig = try c.substitute(use.sig, &inst.sub, true);
+        const fam = try c.family(loc, sig);
+        c.serial += 1;
+        const tag = try fmt(c.a, "Env{d}", .{c.serial});
+        const lifted = try fmt(c.a, "0lambda{d}", .{c.serial});
+        const n = use.captures.len;
+        const fields = try c.a.alloc(m.TypeRef, n);
+        const values = try c.a.alloc(Expr, n);
+        const patterns = try c.a.alloc(m.Pattern, n);
+        const params = try c.a.alloc(m.Param, n + sig.args.len - 1);
+        const args = try c.a.alloc(Expr, params.len);
+        for (use.captures, 0..) |v, i| {
+            fields[i] = try c.ref(loc, try c.substitute(v.ty, &inst.sub, true));
+            values[i] = try c.node(loc, .{ .name = v.name });
+            const field = try fmt(c.a, "field{d}", .{i});
+            patterns[i] = .{ .loc = loc, .data = .{ .name = field } };
+            params[i] = .{ .loc = loc, .name = v.name, .ty = fields[i] };
+            args[i] = try c.node(loc, .{ .name = field });
+        }
+        for (params[n..], 0..) |*p, i| {
+            const name = try fmt(c.a, "0arg{d}", .{i});
+            args[n + i] = try c.node(loc, .{ .name = name });
+            p.* = if (e.data == .lambda) e.data.lambda.params[i] else .{ .loc = loc, .name = name, .ty = null };
+            p.ty = try c.ref(loc, sig.args[i]);
+        }
+        // Keep the lifted body in its lexical module. In particular the
+        // original constructor reference still goes through sema's privacy
+        // checks. Only the dispatcher receives a privileged generated name.
+        const body = if (e.data == .lambda) try inst.expr(c, e.data.lambda.body) else try c.node(loc, .{ .call = .{ .name = try callee(c, e.data.name, use, sig), .args = args } });
+        try c.scopes[inst.f.mod].output.append(c.a, .{ .loc = loc, .public = false, .name = lifted, .params = params, .result = try c.ref(loc, sig.result()), .body = body });
+        const target = try fmt(c.a, "0:{s}.{s}", .{ c.mods[inst.f.mod].name, lifted });
+        try fam.variants.append(c.a, .{ .loc = loc, .name = tag, .fields = fields });
+        try fam.arms.append(c.a, .{ .pattern = .{ .loc = loc, .data = .{ .constructor = .{ .name = tag, .args = patterns } } }, .body = try c.node(loc, .{ .call = .{ .name = target, .args = args } }) });
+        return c.node(loc, .{ .call = .{ .name = try fmt(c.a, "0:0closures.{s}", .{tag}), .args = values } });
+    }
+    fn expr(inst: *Instance, c: *Check, e: Expr) Error!Expr {
+        const loc = e.loc;
+        switch (e.data) {
+            .unsafe_block => |x| return inst.expr(c, x),
+            .int, .string => return e,
+            .name, .lambda => return inst.closure(c, e, inst.f.uses.get(e) orelse return e),
+            .call => |x| {
+                const use = inst.f.uses.get(e).?;
+                const sig = try c.substitute(use.sig, &inst.sub, true);
+                const args = try c.a.alloc(Expr, x.args.len + @as(usize, @intFromBool(use.local)));
+                const name = if (use.local) blk: {
+                    args[0] = try c.node(loc, .{ .name = x.name });
+                    break :blk try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, sig)).apply});
+                } else try callee(c, x.name, use, sig);
+                for (x.args, args[args.len - x.args.len ..]) |v, *arg| arg.* = try inst.expr(c, v);
+                return c.node(loc, .{ .call = .{ .name = name, .args = args } });
+            },
+            .neg => |x| return c.node(loc, .{ .neg = try inst.expr(c, x) }),
+            .binary => |x| return c.node(loc, .{ .binary = .{ .op = x.op, .lhs = try inst.expr(c, x.lhs), .rhs = try inst.expr(c, x.rhs) } }),
+            .match => |x| {
+                const value = try inst.expr(c, x.value);
+                const arms = try c.a.dupe(m.Arm, x.arms);
+                for (arms) |*arm| arm.body = try inst.expr(c, arm.body);
+                return c.node(loc, .{ .match = .{ .value = value, .arms = arms } });
+            },
+            .block => |stmts| {
+                const out = try c.a.dupe(m.Statement, stmts);
+                for (out) |*s| s.value = try inst.expr(c, s.value);
+                return c.node(loc, .{ .block = out });
+            },
+        }
+    }
+};
+
+pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Module {
+    var c = Check{ .a = a, .d = d, .mods = modules, .scopes = try a.alloc(Scope, modules.len) };
+    const out = try a.alloc(m.Module, modules.len + 1);
+    var functions: List(*Function) = .empty;
+    for (modules, c.scopes, 0..) |mod, *scope, i| {
+        scope.* = .{};
+        out[i] = mod;
+        const types = try a.dupe(m.TypeDecl, mod.types);
+        out[i].types = types;
+        for (types) |*t| {
+            const variants = try a.dupe(m.Variant, t.variants);
+            t.variants = variants;
+            const result = try c.atom(try fmt(a, "0:{s}.{s}", .{ mod.name, t.name }));
+            for (variants) |*v| {
+                const args = try a.alloc(Ty, v.fields.len + 1);
+                const refs = try a.alloc(m.TypeRef, v.fields.len);
+                for (v.fields, 0..) |field, j| {
+                    args[j] = try c.annotation(i, null, field);
+                    refs[j] = try c.ref(field.loc, args[j]);
+                }
+                v.fields = refs;
+                args[v.fields.len] = result;
+                try scope.values.put(a, v.name, .{ .sig = try c.ty("fn", args), .public = t.public });
+            }
+        }
+        for (mod.functions) |decl| {
+            if (constructor(decl.name)) return d.fail(decl.loc, "function names cannot start with an uppercase letter", .{});
+            if (scope.values.contains(decl.name)) return d.fail(decl.loc, "duplicate declaration '{s}'", .{decl.name});
+            const f = try a.create(Function);
+            f.* = .{ .mod = i, .decl = decl, .sig = undefined };
+            f.sig = try c.signature(f, decl.params, decl.result, decl.public);
+            try scope.values.put(a, decl.name, .{ .sig = f.sig, .public = decl.public, .target = f });
+            try functions.append(a, f);
+        }
+    }
+    for (functions.items) |f| if (!f.done) try c.infer(f);
+    // Enqueue before expanding, so recursive calls reuse their own instance.
+    // Check otherwise unused definitions too (including match coverage).
+    var next: usize = 0;
+    for ([_]bool{ false, true }) |generic| {
+        for (functions.items) |f| if (f.instances.items.len == 0 and f.sig.generic() == generic) {
+            var sub: Sub = .empty;
+            _ = try c.instance(f, try c.substitute(f.sig, &sub, true));
+        };
+        while (next < c.work.items.len) : (next += 1) {
+            var inst = c.work.items[next];
+            try inst.emit(&c);
+        }
+    }
+    for (c.scopes, 0..) |scope, i| out[i].functions = scope.output.items;
+    if (c.families.items.len == 0) return out[0..modules.len];
+    var types: List(m.TypeDecl) = .empty;
+    var dispatch: List(m.FnDecl) = .empty;
+    var i: usize = 0;
+    while (i < c.families.items.len) : (i += 1) try c.families.items[i].emit(&c, &types, &dispatch);
+    out[modules.len] = .{ .name = "0closures", .path = "<closures>", .imports = &.{}, .types = types.items, .functions = dispatch.items };
+    return out;
+}
+
+test "fresh module instances, rigid signatures and monomorphic locals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const good = try parse(a, &d, "main", "main.fl",
+        \\fn id(x) { x }
+        \\fn apply(f, x) { f(x) }
+        \\fn make(x: Int) -> fn() -> fn(Int) -> Int { fn() { fn(y) { x + y } } }
+        \\pub fn main() -> Int {
+        \\  let f = make(9)
+        \\  apply(id, "hello")
+        \\  apply(f(), id(4))
+        \\}
+    );
+    _ = try @import("sema.zig").lower(a, &d, try lower(a, &d, &.{good}));
+    for ([_]Str{
+        "pub fn bad(x: a) -> a { x + 1 }",
+        "pub fn bad(x: a) -> b { x }",
+        "fn id(x) { x } fn bad() { let f = id f(1) f(\"s\") }",
+        "fn bad() { let f = fn(x) { x } f(1) f(\"s\") }",
+        "fn bad(x) { bad(Ok(x)) }",
+    }) |src| {
+        const bad = try parse(a, &d, "main", "main.fl", src);
+        try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{bad}));
+        if (std.mem.find(u8, src, "let f") != null) try std.testing.expect(std.mem.find(u8, d.message, "monomorphic") != null);
+    }
+}

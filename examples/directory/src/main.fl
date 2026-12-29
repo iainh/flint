@@ -1,0 +1,53 @@
+import flint/int
+import flint/io
+import flint/result
+import sqlite
+
+@native_only @no_suspend
+pub fn find_user(path: String, id: Int) -> Result(String, sqlite.Error) {
+  use db <- sqlite.with_connection(path)
+  use stmt <- sqlite.with_statement(db, "SELECT name FROM users WHERE id = ?")
+  use _ <- result.try(
+    sqlite.bind_int(stmt, 1, id) |> result.map_error(sqlite.BindFailed),
+  )
+  sqlite.query_string(stmt)
+}
+
+@native_only @no_suspend
+fn seed(path: String) -> Result(Nil, sqlite.Error) {
+  use db <- sqlite.with_connection(path)
+  sqlite.exec(db, "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES(7, 'Ada')")
+}
+
+@native_only @no_suspend
+fn lookup(id: Int) -> Result(String, sqlite.Error) {
+  use path <- sqlite.with_temp_file()
+  use _ <- result.try(seed(path))
+  find_user(path, id)
+}
+
+@native_only @no_suspend
+fn show(id: Int) -> Int {
+  case lookup(id) {
+    Ok(name) -> { io.println(name) 0 }
+    Error(sqlite.NoRow) -> { io.println("not found") 0 }
+    Error(sqlite.NullColumn) -> { io.eprintln("null name") 1 }
+    Error(sqlite.InvalidUtf8) -> { io.eprintln("invalid UTF-8") 1 }
+    Error(sqlite.OpenFailed(msg)) -> { io.eprintln(msg) 1 }
+    Error(sqlite.PrepareFailed(msg)) -> { io.eprintln(msg) 1 }
+    Error(sqlite.BindFailed(msg)) -> { io.eprintln(msg) 1 }
+    Error(sqlite.StepFailed(msg)) -> { io.eprintln(msg) 1 }
+    Error(sqlite.CleanupFailed(msg)) -> { io.eprintln(msg) 1 }
+  }
+}
+
+@native_only @no_suspend
+pub fn main() -> Int {
+  case io.read_line() {
+    Ok(line) -> case int.parse(line) {
+      Ok(id) -> show(id)
+      Error(_) -> { io.eprintln("invalid input") 1 }
+    }
+    Error(_) -> { io.eprintln("invalid input") 1 }
+  }
+}
