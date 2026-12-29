@@ -46,19 +46,16 @@ def prepare(project, name):
 def measure(compiler, project, name):
     stdin, expected, _ = CASES[name]
     exe = project / 'build' / name
-    # wait4(2) gives per-build peak RSS on Linux (largest process, not
-    # simultaneous total). A file avoids filling a pipe while we wait.
-    with tempfile.TemporaryFile() as log:
-        start = perf_counter_ns()
-        with subprocess.Popen([compiler, 'build', '--timings'], cwd=project, stderr=log) as p:
-            _, status, usage = os.wait4(p.pid, 0)
-            build_ns = perf_counter_ns() - start
-            p.returncode = os.waitstatus_to_exitcode(status)
-        log.seek(0)
-        timings = log.read().decode()
-        if p.returncode:
-            raise RuntimeError(f'{name}: build exited {p.returncode}: {timings}')
-        fields = dict(line.split('=', 1) for line in timings.splitlines() if '=' in line)
+    # A direct wait4 from Python includes the driver's pre-exec RSS on Linux.
+    # GNU time forks from a small process instead. Include its startup in wall
+    # time and report the largest process, not the sum of concurrent peaks.
+    start = perf_counter_ns()
+    build = subprocess.run(['/usr/bin/time', '-f', 'peak_KiB=%M', compiler, 'build', '--timings'],
+                           cwd=project, capture_output=True, text=True, timeout=30)
+    build_ns = perf_counter_ns() - start
+    if build.returncode:
+        raise RuntimeError(f'{name}: build exited {build.returncode}: {build.stderr}')
+    fields = dict(line.split('=', 1) for line in build.stderr.splitlines() if '=' in line)
 
     # Include process startup and cleanup, but keep both outside build time.
     start = perf_counter_ns()
@@ -70,7 +67,7 @@ def measure(compiler, project, name):
         'build_ms': build_ns / 1e6,
         'link_ms': int(fields['link_ns']) / 1e6,
         'run_ms': run_ns / 1e6,
-        'peak_KiB': usage.ru_maxrss,
+        'peak_KiB': int(fields['peak_KiB']),
         'functions': int(fields['functions']),
         'exe_bytes': exe.stat().st_size,
     }
