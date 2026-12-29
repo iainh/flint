@@ -265,7 +265,8 @@ const Parser = struct {
             .public = public,
             .params = try p.args(model.Param, param),
             .result = if (try p.take("->")) try p.typeRef() else null,
-            .body = try p.block(!public and attrs.native_only and attrs.no_suspend),
+            .body = try p.block(attrs.no_suspend and ((!public and attrs.native_only) or
+                eql(u8, name.loc.path, "<flint/array>") or eql(u8, name.loc.path, "<raylib>"))),
             .native_only = attrs.native_only,
             .no_suspend = attrs.no_suspend,
             .export_name = attrs.export_name,
@@ -281,7 +282,8 @@ const Parser = struct {
     fn block(p: *Parser, allow_stub: bool) Error!*const Expr {
         const loc = p.tok.loc;
         try p.expect("{");
-        // Private native runtime declarations in sqlite.fl have no Flint body.
+        // Runtime declarations have no Flint body. The importer rejects stubs
+        // from project sources before any trusted modules enter the program.
         if (allow_stub and try p.take("}")) return p.node(loc, .{ .block = &.{} });
         const body = try p.statements(loc);
         try p.expect("}");

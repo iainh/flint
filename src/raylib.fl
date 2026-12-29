@@ -1,0 +1,13 @@
+// Keep the window and its frame loop on the native main thread.
+@native_only @no_suspend
+pub fn ray_open() -> Bool {}
+
+// Poll once per frame: close (-3), undo (-2), idle (-1), or a row-major tile.
+@native_only @no_suspend
+pub fn ray_poll() -> Int {}
+
+@native_only @no_suspend
+pub fn ray_draw(pixels: Array(Int), depth: Int) -> Nil {}
+
+@native_only @no_suspend
+pub fn ray_close() -> Nil {}

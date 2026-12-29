@@ -726,7 +726,15 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             // Only compiler-owned modules can supply a bodyless declaration.
             // Every call still goes through its checked Flint signature.
             const out = if (f.body.data == .block and f.body.data.block.len == 0) blk: {
-                const target = if (eq(mod.path, "<sqlite>") and std.mem.startsWith(u8, f.name, "sql_"))
+                const target = if (eq(mod.path, "<flint/array>")) blk_array: {
+                    // Strip the generic instance prefix, e.g. 0spec2_array_new.
+                    // Only construction needs the specialized element layout:
+                    // the buffer carries it for subsequent reads and edits.
+                    const name = f.name[std.mem.find(u8, f.name, "array_").?..];
+                    if (eq(name, "array_new") and m.managed(sig.params[1])) break :blk_array "fl_array_new_managed";
+                    break :blk_array try std.fmt.allocPrint(a, "fl_{s}", .{name});
+                } else if ((eq(mod.path, "<sqlite>") and std.mem.startsWith(u8, f.name, "sql_")) or
+                    (eq(mod.path, "<raylib>") and std.mem.startsWith(u8, f.name, "ray_")))
                     try std.fmt.allocPrint(a, "fl_{s}", .{f.name})
                 else if (eq(mod.path, "<clang>"))
                     try std.fmt.allocPrint(a, "fl_c_{x}_{s}", .{ mod.name[2..], f.name })

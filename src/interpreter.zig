@@ -19,6 +19,11 @@ const rt = struct {
     extern fn fl_to_string(i64) i64;
     extern fn fl_concat(i64, i64) i64;
     extern fn fl_str_eq(i64, i64) i64;
+    extern fn fl_array_new(i64, i64) i64;
+    extern fn fl_array_new_managed(i64, i64) i64;
+    extern fn fl_array_length(i64) i64;
+    extern fn fl_array_get(i64, i64) i64;
+    extern fn fl_array_set(i64, i64, i64) i64;
 };
 const Allocator = std.mem.Allocator;
 
@@ -90,7 +95,20 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                     }
                     break :blk switch (call.target) {
                         .function => |callee| try eval(a, p, callee, words),
-                        .foreign => return error.ForeignCallRequiresNativeBuild,
+                        .foreign => |symbol| array: {
+                            // Array primitives live in the embedded runtime. Like
+                            // builtins they consume copies of Core's borrowed inputs.
+                            if (!std.mem.startsWith(u8, symbol, "fl_array_")) return error.ForeignCallRequiresNativeBuild;
+                            for (call.args, words) |v, word| {
+                                if (m.managed(f.values[v])) _ = rt.fl_copy(word);
+                            }
+                            if (std.mem.eql(u8, symbol, "fl_array_new")) break :array rt.fl_array_new(words[0], words[1]);
+                            if (std.mem.eql(u8, symbol, "fl_array_new_managed")) break :array rt.fl_array_new_managed(words[0], words[1]);
+                            if (std.mem.eql(u8, symbol, "fl_array_length")) break :array rt.fl_array_length(words[0]);
+                            if (std.mem.eql(u8, symbol, "fl_array_get")) break :array rt.fl_array_get(words[0], words[1]);
+                            std.debug.assert(std.mem.eql(u8, symbol, "fl_array_set"));
+                            break :array rt.fl_array_set(words[0], words[1], words[2]);
+                        },
                         .builtin => |b| switch (b) {
                             .read_line => rt.fl_read_line(),
                             .parse => rt.fl_parse(words[0]),

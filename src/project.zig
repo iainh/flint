@@ -128,12 +128,12 @@ pub const Snapshot = struct {
         }
         // External modules have no source edges. The compiler adds their
         // declarations after resolving the project's own modules.
-        for ([_]Str{ "flint/io", "flint/int", "flint/string", "flint/result", "flint/list" }) |name| try ids.put(name, modules.len);
+        for ([_]Str{ "flint/io", "flint/int", "flint/string", "flint/result", "flint/list", "flint/array", "flint/key", "flint/dict", "flint/set" }) |name| try ids.put(name, modules.len);
         for ((try parseManifest(d, s.manifest)).libraries) |lib| {
             try ids.put(try std.mem.concat(a, u8, &.{ "c/", lib.name }), modules.len);
-            if (eql(u8, lib.name, "sqlite")) {
-                if (ids.get("sqlite")) |id| return d.fail(.{ .path = modules[id].path, .line = 1, .column = 1 }, "module 'sqlite' conflicts with [c.sqlite]", .{});
-                try ids.put("sqlite", modules.len);
+            if (eql(u8, lib.name, "sqlite") or eql(u8, lib.name, "raylib")) {
+                if (ids.get(lib.name)) |id| return d.fail(.{ .path = modules[id].path, .line = 1, .column = 1 }, "module '{s}' conflicts with [c.{s}]", .{ lib.name, lib.name });
+                try ids.put(lib.name, modules.len);
             }
         }
         // The active DFS path distinguishes cycles from shared dependencies.

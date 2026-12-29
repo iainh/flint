@@ -123,14 +123,16 @@ pub const Bindings = struct {
     modules: []const m.Module,
     imports: []Import,
     sqlite: bool,
+    raylib: bool,
 
     pub fn sources(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str)) !void {
         const cwd = std.Io.Dir.cwd();
-        if (self.sqlite) {
-            inline for (.{ "sqlite.c", "sqlite_rt.h", "rt.h" }) |file| {
+        inline for (.{ .{ "sqlite.c", self.sqlite }, .{ "sqlite_rt.h", self.sqlite }, .{ "raylib.c", self.raylib }, .{ "rt.h", self.sqlite or self.raylib } }) |source| {
+            const file = source[0];
+            if (source[1]) {
                 const path = try std.fs.path.join(a, &.{ stage, file });
                 try cwd.writeFile(io, .{ .sub_path = path, .data = @embedFile(file) });
-                if (comptime eq(u8, file, "sqlite.c")) try argv.append(a, path);
+                if (comptime std.mem.endsWith(u8, file, ".c")) try argv.append(a, path);
             }
         }
         for (self.imports, 0..) |*imp, i| {
@@ -155,13 +157,21 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
     }
     var modules: std.ArrayList(m.Module) = .empty;
     var sqlite = false;
-    var result = false;
-    var list = false;
+    var raylib = false;
+    var needed: std.StringHashMapUnmanaged(void) = .empty;
     for (sources) |source| {
         var b = Boundary{ .a = a, .d = d };
         for (source.imports) |imp| {
-            if (eq(u8, imp.name, "flint/result")) result = true;
-            if (eq(u8, imp.name, "flint/list")) list = true;
+            try needed.put(a, imp.name, {});
+            if (eq(u8, imp.name, "raylib")) {
+                for (libs) |lib| {
+                    if (!eq(u8, lib.name, "raylib")) continue;
+                    for (lib.functions) |f| {
+                        if (eq(u8, f.name, "InitWindow")) break;
+                    } else return d.fail(imp.loc, "[c.raylib] must import raylib.h", .{});
+                    raylib = true;
+                }
+            }
             if (eq(u8, imp.name, "sqlite")) {
                 for (libs) |lib| {
                     if (!eq(u8, lib.name, "sqlite")) continue;
@@ -184,12 +194,19 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         mod.functions = functions;
         try modules.append(a, mod);
     }
-    if (result) try modules.append(a, try parse(a, d, "flint/result", "<flint/result>", @embedFile("result.fl")));
-    if (list) try modules.append(a, try parse(a, d, "flint/list", "<flint/list>", @embedFile("list.fl")));
+    // Visit dependants first so importing set also pulls in its dictionary.
+    inline for (.{ "result", "set", "dict", "key", "list", "array" }) |name| {
+        if (needed.contains("flint/" ++ name)) {
+            const mod = try parse(a, d, "flint/" ++ name, "<flint/" ++ name ++ ">", @embedFile(name ++ ".fl"));
+            for (mod.imports) |imp| try needed.put(a, imp.name, {});
+            try modules.append(a, mod);
+        }
+    }
+    if (raylib) try modules.append(a, try parse(a, d, "raylib", "<raylib>", @embedFile("raylib.fl")));
     if (sqlite) try modules.append(a, try parse(a, d, "sqlite", "<sqlite>", @embedFile("sqlite.fl")));
     for (imports) |imp| {
         const name = try std.fmt.allocPrint(a, "c/{s}", .{imp.lib.name});
         try modules.append(a, .{ .name = name, .path = "<clang>", .imports = &.{}, .types = &.{}, .functions = imp.decls.items });
     }
-    return .{ .modules = modules.items, .imports = imports, .sqlite = sqlite };
+    return .{ .modules = modules.items, .imports = imports, .sqlite = sqlite, .raylib = raylib };
 }
