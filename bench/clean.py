@@ -1,4 +1,4 @@
-"""DESIGN §13 clean builds: python3 bench/clean.py path/to/flint [--compare]"""
+"""DESIGN §13 clean builds: python3 bench/clean.py path/to/flint [--compare | --tiles]"""
 
 import hashlib
 import math
@@ -23,6 +23,7 @@ CASES = {
     'receipt': (b'200\n', b'tax=26 total=226\n', None),
     'directory': (b'7\n', b'Ada\n', None),
     'sales': (b'', b'rows=3 net=101 tax=14\n', None),
+    'tiles': (b'', b'', None),
 }
 
 
@@ -63,7 +64,23 @@ def measure(compiler, project, name, mode):
 
     # Include process startup and cleanup, but keep both outside build time.
     start = perf_counter_ns()
-    run = subprocess.run([exe], cwd=project, input=stdin, capture_output=True, timeout=30)
+    if name == 'tiles':
+        # Run under xvfb-run. Measure an entire window lifetime, including
+        # the external driver's wait for visibility, not per-frame latency.
+        with subprocess.Popen([exe], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as app:
+            try:
+                subprocess.run(['xdotool', 'search', '--sync', '--onlyvisible', '--all', '--pid', str(app.pid),
+                                '--name', 'Tile editor', 'windowfocus'], check=True, timeout=10)
+                # Use focused keyboard input. A targeted key-up would race
+                # window destruction if Escape closed it on key-down.
+                subprocess.run(['xdotool', 'key', 'Escape'], check=True, timeout=10)
+                stdout, stderr = app.communicate(timeout=10)
+                run = subprocess.CompletedProcess(app.args, app.returncode, stdout, stderr)
+            finally:
+                if app.poll() is None:
+                    app.kill()
+    else:
+        run = subprocess.run([exe], cwd=project, input=stdin, capture_output=True, timeout=30)
     run_ns = perf_counter_ns() - start
     if run.returncode or run.stdout != expected or run.stderr:
         raise RuntimeError(f'{name}: expected {expected!r} and status 0, got {run}')
@@ -77,7 +94,7 @@ def measure(compiler, project, name, mode):
     }
 
 
-def main(compiler, compare):
+def main(compiler, suite):
     print(platform.node(), platform.platform(), len(os.sched_getaffinity(0)), 'available CPUs')
     print(next(line for line in Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('model name')))
     print('Flint:', compiler, 'sha256:', hashlib.sha256(compiler.read_bytes()).hexdigest())
@@ -88,8 +105,8 @@ def main(compiler, compare):
     print('Fresh processes, empty projects before source copy, warm filesystem, full links.')
     print('5 warm-ups + 50 measured builds per case, shuffled each round (seed 13).')
     rng = random.Random(13)
-    names = ('receipt', 'directory', 'sales') if compare else ('hello', 'chain', 'receipt')
-    modes = ('development', 'release') if compare else ('development',)
+    names = {None: ('hello', 'chain', 'receipt'), '--compare': ('receipt', 'directory', 'sales'), '--tiles': ('tiles',)}[suite]
+    modes = ('development', 'release') if suite else ('development',)
     samples = {(name, mode): [] for name in names for mode in modes}
     order = list(samples)
     for i in range(55):
@@ -117,6 +134,6 @@ def main(compiler, compare):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--compare']):
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--compare'], ['--tiles']):
         sys.exit(__doc__)
-    main(Path(sys.argv[1]).resolve(), '--compare' in sys.argv[2:])
+    main(Path(sys.argv[1]).resolve(), sys.argv[2] if len(sys.argv) > 2 else None)
