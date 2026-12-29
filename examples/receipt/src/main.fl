@@ -1,0 +1,27 @@
+import flint/int
+import flint/io
+import flint/string
+import pricing
+
+fn invalid_input() -> Int {
+  io.eprintln("invalid input")
+  1
+}
+
+fn receipt(amount: Int) -> Int {
+  let tax = pricing.calculate_tax(amount)
+  let tax_text = string.concat("tax=", int.to_string(tax))
+  let total_text = string.concat(" total=", int.to_string(amount + tax))
+  io.println(string.concat(tax_text, total_text))
+  0
+}
+
+pub fn main() -> Int {
+  case io.read_line() {
+    Ok(line) -> case int.parse(line) {
+      Ok(amount) -> receipt(amount)
+      Error(_) -> invalid_input()
+    }
+    Error(_) -> invalid_input()
+  }
+}

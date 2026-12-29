@@ -1,0 +1,3 @@
+pub fn calculate_tax(amount: Int) -> Int {
+  amount * 13 / 100
+}
