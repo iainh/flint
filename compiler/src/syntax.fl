@@ -6,7 +6,10 @@ import lexer
 pub type Problem { Problem(Int, Int, String) }
 
 pub fn peek(ts: lexer.Cursor) -> lexer.Token {
-  case ts { lexer.Cursor(t, _, _, _, _) -> t }
+  case ts {
+    lexer.Cursor(t, _, _, _, _) -> t
+    lexer.Stopped(t) -> t
+  }
 }
 pub fn rest(ts: lexer.Cursor) -> lexer.Cursor {
   lexer.next(ts)

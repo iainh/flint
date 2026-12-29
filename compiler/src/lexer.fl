@@ -3,7 +3,7 @@ import flint/bytes
 // Like Lexer.next in src/parser.zig, keep one token and the position just
 // past it. A saved cursor shares the source bytes, never a chain of tokens.
 pub type Token { Token(String, String, Int, Int, Bool) }
-pub type Cursor { Cursor(Token, bytes.Bytes, Int, Int, Int) }
+pub type Cursor { Cursor(Token, bytes.Bytes, Int, Int, Int) Stopped(Token) }
 
 pub fn scan(source: bytes.Bytes) -> Cursor {
   read(source, 0, 1, 1)
@@ -11,8 +11,9 @@ pub fn scan(source: bytes.Bytes) -> Cursor {
 
 pub fn next(cursor: Cursor) -> Cursor {
   case cursor {
-    Cursor(Token("eof", _, _, _, _), _, _, _, _) -> cursor
-    Cursor(Token("error", _, _, _, _), _, _, _, _) -> cursor
+    // A terminal cursor has no source to advance. Matching its constructor
+    // also avoids allocating two string literals for every token.
+    Stopped(_) -> cursor
     Cursor(_, s, i, l, c) -> read(s, i, l, c)
   }
 }
@@ -27,9 +28,9 @@ fn read(s: bytes.Bytes, offset: Int, line: Int, col: Int) -> Cursor {
     Start(b, i, l, c) -> {
       let newline = l != line
       case b {
-        -1 -> Cursor(Token("eof", "", l, c, newline), s, i, l, c)
+        -1 -> Stopped(Token("eof", "", l, c, newline))
         _ -> case span(s, b, i, l, c) {
-          Bad(reason, row, column) -> Cursor(Token("error", reason, row, column, newline), s, i, l, c)
+          Bad(reason, row, column) -> Stopped(Token("error", reason, row, column, newline))
           End(kind, stop, row, column) -> {
             let raw = spelling(s, i, stop)
             let tag = case kind { "name" -> word_kind(raw) _ -> kind }
