@@ -18,7 +18,7 @@ fn edges(t: m.Term) [2]?m.Edge {
 
 // Kahn's algorithm, seeded only with the entry: reject disconnected blocks
 // as well as cycles. Block numbers need not follow execution order.
-fn order(a: Allocator, f: m.Function) ![]usize {
+pub fn order(a: Allocator, f: m.Function) ![]usize {
     const n = f.blocks.len;
     if (n == 0) return invalid;
     const pending = try a.alloc(usize, n);

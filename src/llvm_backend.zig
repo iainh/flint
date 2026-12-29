@@ -3,6 +3,7 @@
 const std = @import("std");
 const Target = @import("target.zig").Target;
 const m = @import("model.zig");
+const ranges = @import("ranges.zig");
 const Allocator = std.mem.Allocator;
 const Str = m.Str;
 
@@ -35,6 +36,7 @@ const Emitter = struct {
     strings: std.StringArrayHashMapUnmanaged(void) = .empty,
     imports: std.StringArrayHashMapUnmanaged(usize) = .empty,
     checks: usize = 0,
+    proofs: []const ranges.Proof = &.{},
 
     fn string(e: *Emitter, bytes: Str) !usize {
         return (try e.strings.getOrPut(e.a, bytes)).index;
@@ -56,7 +58,10 @@ const Emitter = struct {
             \\declare i64 @fl_tag(i64)
             \\
         );
-        for (e.p.functions, 0..) |f, id| try e.function(f, id);
+        for (e.p.functions, 0..) |f, id| {
+            e.proofs = try ranges.analyze(e.a, f, null);
+            try e.function(f, id);
+        }
         for (e.imports.keys(), e.imports.values()) |name, arity| {
             try w.print("declare i64 @{s}(", .{name});
             for (0..arity) |i| try w.writeAll(if (i == 0) "i64" else ",i64");
@@ -91,6 +96,11 @@ const Emitter = struct {
     // nsw would make overflow poison instead of reporting it.
     fn checked(e: *Emitter, inst: m.Inst, op: Str, lhs: ?m.Value, rhs: m.Value) !void {
         const v = inst.out.?;
+        if (e.proofs[v].safe) {
+            try e.w.print("%v{d} = {s} nsw i64 ", .{ v, op });
+            if (lhs) |x| try e.w.print("%v{d}", .{x}) else try e.w.writeAll("0");
+            return e.w.print(", %v{d}\n", .{rhs});
+        }
         try e.w.print("%pair{d} = call {{i64,i1}} @llvm.s{s}.with.overflow.i64(i64 ", .{ v, op });
         if (lhs) |x| try e.w.print("%v{d}", .{x}) else try e.w.writeAll("0");
         try e.w.print(", i64 %v{d})\n", .{rhs});
@@ -106,6 +116,12 @@ const Emitter = struct {
         switch (b.op) {
             .add, .sub, .mul => try e.checked(inst, @tagName(b.op), b.lhs, b.rhs),
             .div, .rem => {
+                // LLVM LangRef §udiv/urem: the bit patterns denote the same
+                // numbers only on the nonnegative side of the signed range.
+                const proof = e.proofs[v];
+                if (proof.safe) return w.print("%v{d} = {s}{s} i64 %v{d}, %v{d}\n", .{
+                    v, if (proof.unsigned) "u" else "s", @tagName(b.op), b.lhs, b.rhs,
+                });
                 const rem = b.op == .rem;
                 try w.print("%bad{d} = icmp eq i64 %v{d}, 0\n", .{ e.checks, b.rhs });
                 try e.guard(inst.loc, if (rem) "remainder by zero" else "division by zero");
