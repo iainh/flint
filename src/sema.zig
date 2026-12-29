@@ -116,8 +116,14 @@ const Check = struct {
             },
         }
     }
+    // Lifted lambdas can refer to declarations in their original module.
+    // The lexer cannot spell the 0: prefix. Record the same resolution in
+    // Query.dependency so a changed capture layout invalidates its users.
+    fn moduleFor(c: *Check, prefix: Str) ?Str {
+        return if (std.mem.startsWith(u8, prefix, "0:")) prefix[2..] else c.scope.imports.get(prefix);
+    }
     fn qualify(c: *Check, loc: Loc, name: Str) !struct { module: ?Str = null, name: Str } {
-        if (std.mem.findScalar(u8, name, '.')) |i| return .{ .module = c.scope.imports.get(name[0..i]) orelse return c.d.fail(loc, "unknown module '{s}'", .{name[0..i]}), .name = name[i + 1 ..] };
+        if (std.mem.findScalar(u8, name, '.')) |i| return .{ .module = c.moduleFor(name[0..i]) orelse return c.d.fail(loc, "unknown module '{s}'", .{name[0..i]}), .name = name[i + 1 ..] };
         return .{ .name = name };
     }
     fn typeRef(c: *Check, ref: m.TypeRef) Error!Ty {
@@ -132,7 +138,7 @@ const Check = struct {
         const q = try c.qualify(ref.loc, ref.name);
         const scope = if (q.module) |name| c.scopes.getPtr(name) else c.scope;
         if (scope) |s| if (s.types.get(q.name)) |decl| {
-            if (q.module != null and !decl.public) return c.d.fail(ref.loc, "private type '{s}'", .{ref.name});
+            if (q.module != null and !decl.public and !std.mem.startsWith(u8, ref.name, "0:")) return c.d.fail(ref.loc, "private type '{s}'", .{ref.name});
             return decl.ty;
         };
         return c.d.fail(ref.loc, "unknown type '{s}'", .{ref.name});
@@ -147,7 +153,7 @@ const Check = struct {
         const q = try c.qualify(loc, name);
         const scope = if (q.module) |mod| c.scopes.getPtr(mod) else c.scope;
         if (scope) |s| if (s.values.get(q.name)) |decl| {
-            if (q.module != null and !decl.public) return c.d.fail(loc, "private declaration '{s}'", .{name});
+            if (q.module != null and !decl.public and !std.mem.startsWith(u8, name, "0:")) return c.d.fail(loc, "private declaration '{s}'", .{name});
             return decl;
         };
         return c.d.fail(loc, "unknown name '{s}'", .{name});
@@ -298,6 +304,8 @@ const Body = struct {
                 return b.find(name) orelse b.c.d.fail(loc, "unknown variable '{s}'", .{name});
             },
             .call => |x| return b.call(loc, x.name, x.args),
+            .unsafe_block => |x| return b.expr(x),
+            .lambda => return b.c.d.fail(loc, "unresolved closure type", .{}),
             .neg => |x| {
                 const v = try b.expr(x);
                 try b.c.unify(x.loc, m.int, b.ty(v));
@@ -516,7 +524,7 @@ const Query = struct {
         var scope: ?*Scope = c.scope;
         var local = name;
         if (std.mem.findScalar(u8, name, '.')) |dot| {
-            const mod = c.scope.imports.get(name[0..dot]);
+            const mod = c.moduleFor(name[0..dot]);
             try q.inputs.write(mod); // Includes absent aliases and standard modules.
             scope = if (mod) |path| c.scopes.getPtr(path) else null;
             local = name[dot + 1 ..];
@@ -668,7 +676,8 @@ fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache) !m.P
             const variants = try a.alloc([]const Ty, t.variants.len);
             for (t.variants, variants, 0..) |variant, *fields, tag| {
                 if (variant.fields.len > 64) return d.fail(variant.loc, "at most 64 fields per variant", .{});
-                try c.declare(variant.loc, variant.name, .{ .public = t.public, .kind = .{ .ctor = .{ .ty = ty, .tag = id(tag) } } });
+                const handle = eq(mod.path, "<sqlite>") and (eq(t.name, "Connection") or eq(t.name, "Statement"));
+                try c.declare(variant.loc, variant.name, .{ .public = t.public and !handle, .kind = .{ .ctor = .{ .ty = ty, .tag = id(tag) } } });
                 const ts = try a.alloc(Ty, variant.fields.len);
                 for (variant.fields, ts) |ref, *field| field.* = try c.typeRef(ref);
                 fields.* = ts;
@@ -710,7 +719,17 @@ fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache) !m.P
                 try b.bind(p.loc, p.name, v.*, 0);
             }
             b.params = params;
-            const out = try b.expr(f.body);
+            // Only compiler-owned modules can supply a bodyless declaration.
+            // Every call still goes through its checked Flint signature.
+            const out = if (f.body.data == .block and f.body.data.block.len == 0) blk: {
+                const target = if (eq(mod.path, "<sqlite>") and std.mem.startsWith(u8, f.name, "sql_"))
+                    try std.fmt.allocPrint(a, "fl_{s}", .{f.name})
+                else if (eq(mod.path, "<clang>"))
+                    try std.fmt.allocPrint(a, "fl_c_{x}_{s}", .{ mod.name[2..], f.name })
+                else
+                    return d.fail(f.loc, "expected a final expression", .{});
+                break :blk try b.emit(f.body.loc, sig.result, .{ .call = .{ .target = .{ .foreign = target }, .args = params } });
+            } else try b.expr(f.body);
             // A block's own location is the opening brace. Point a bad return
             // type at the expression supplying the value instead.
             var result_expr = f.body;

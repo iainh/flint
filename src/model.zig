@@ -13,11 +13,28 @@ pub const Diagnostic = struct {
 };
 pub const Module = struct { name: Str, path: Str, imports: []const Import, types: []const TypeDecl, functions: []const FnDecl };
 pub const Import = struct { loc: Loc, name: Str };
-pub const TypeRef = struct { loc: Loc, name: Str, args: []const TypeRef = &.{} };
+// DESIGN §15: fn(a, b) -> c stores [a, b, c] under the name "fn".
+pub const TypeRef = struct {
+    loc: Loc,
+    name: Str,
+    args: []const TypeRef = &.{},
+    native_only: bool = false,
+    no_suspend: bool = false,
+};
 pub const TypeDecl = struct { loc: Loc, name: Str, public: bool, variants: []const Variant };
 pub const Variant = struct { loc: Loc, name: Str, fields: []const TypeRef };
-pub const Param = struct { loc: Loc, name: Str, ty: ?TypeRef };
-pub const FnDecl = struct { loc: Loc, name: Str, public: bool, params: []const Param, result: ?TypeRef, body: *const Expr };
+pub const Param = struct { loc: Loc, name: Str, ty: ?TypeRef, borrowed: bool = false, noescape: bool = false };
+pub const FnDecl = struct {
+    loc: Loc,
+    name: Str,
+    public: bool,
+    params: []const Param,
+    result: ?TypeRef,
+    body: *const Expr,
+    native_only: bool = false,
+    no_suspend: bool = false,
+    export_name: ?Str = null,
+};
 pub const Binary = enum { add, sub, mul, div, rem, eq, ne, lt, le, gt, ge };
 // Qualified names use dots; constructors without fields are names. Blocks
 // evaluate left to right. A null binding discards an intermediate result.
@@ -29,6 +46,8 @@ pub const Expr = struct { loc: Loc, data: union(enum) {
     neg: *const Expr,
     binary: struct { op: Binary, lhs: *const Expr, rhs: *const Expr },
     block: []const Statement,
+    unsafe_block: *const Expr,
+    lambda: struct { params: []const Param, body: *const Expr, result: ?TypeRef = null },
     match: struct { value: *const Expr, arms: []const Arm },
 } };
 pub const Statement = struct { loc: Loc, binding: ?Str, value: *const Expr };

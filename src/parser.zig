@@ -1,4 +1,4 @@
-//! Flint 0.1 syntax (DESIGN §§2, 14, 15). The caller owns the source and
+//! Flint syntax (DESIGN §§2, 14, 15). The caller owns the source and
 //! build arena. Tokens borrow source bytes; only escaped strings need decoding.
 const std = @import("std");
 const model = @import("model.zig");
@@ -50,7 +50,7 @@ const Lexer = struct {
             'a'...'z', 'A'...'Z', '_' => {
                 while (l.rest.len != 0 and (std.ascii.isAlphanumeric(l.rest[0]) or l.rest[0] == '_')) try l.skip();
                 t.kind = .name;
-                inline for (.{ "import", "pub", "type", "fn", "case", "let" }) |word| {
+                inline for (.{ "import", "pub", "type", "fn", "case", "let", "use", "unsafe" }) |word| {
                     if (eql(u8, start[0 .. start.len - l.rest.len], word)) t.kind = .symbol;
                 }
             },
@@ -74,12 +74,13 @@ const Lexer = struct {
                 if (l.rest.len == 0) return l.d.fail(t.loc, "unterminated string", .{});
                 try l.skip();
             },
-            '-', '=', '<', '>', '!' => {
-                const second: u8 = if (start[0] == '-') '>' else '=';
-                if (l.rest.len != 0 and l.rest[0] == second) try l.skip() else if (start[0] == '!')
-                    return l.d.fail(t.loc, "expected '!='", .{});
+            '-', '=', '<', '>', '!', '|' => {
+                const second: u8 = if (start[0] == '-' or start[0] == '|') '>' else '=';
+                if (l.rest.len != 0 and (l.rest[0] == second or (start[0] == '<' and l.rest[0] == '-'))) {
+                    try l.skip();
+                } else if (start[0] == '!' or start[0] == '|') return l.d.fail(t.loc, "expected '{c}{c}'", .{ start[0], second });
             },
-            '(', ')', '{', '}', ',', '.', ':', '+', '*', '/', '%' => {},
+            '@', '(', ')', '{', '}', ',', '.', ':', '+', '*', '/', '%' => {},
             else => return l.d.fail(t.loc, "unexpected character", .{}),
         }
         t.text = start[0 .. start.len - l.rest.len];
@@ -100,11 +101,13 @@ pub fn parse(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: Str, s
             try imports.append(a, .{ .loc = loc, .name = try p.qualified("/") });
             continue;
         }
+        const annotated = p.at("@");
+        const attrs = try p.attributes(true);
         const public = try p.take("pub");
-        if (try p.take("type")) {
+        if (!annotated and try p.take("type")) {
             try types.append(a, try p.typeDecl(public));
         } else if (try p.take("fn")) {
-            try functions.append(a, try p.function(public));
+            try functions.append(a, try p.function(public, attrs));
         } else return d.fail(p.tok.loc, "expected a declaration", .{});
     }
     return .{ .name = name, .path = path, .imports = imports.items, .types = types.items, .functions = functions.items };
@@ -170,10 +173,43 @@ const Parser = struct {
         return items.items;
     }
 
+    const Attributes = struct { native_only: bool = false, no_suspend: bool = false, export_name: ?Str = null };
+
+    // DESIGN §15 and the suspension and placement contracts apply to both
+    // functions and callback slots. Only declarations can name a C export.
+    fn attributes(p: *Parser, declaration: bool) Error!Attributes {
+        var attrs: Attributes = .{};
+        while (try p.take("@")) {
+            const attr = try p.identifier();
+            if (eql(u8, attr.text, "native_only") and !attrs.native_only) {
+                attrs.native_only = true;
+            } else if (eql(u8, attr.text, "no_suspend") and !attrs.no_suspend) {
+                attrs.no_suspend = true;
+            } else if (declaration and eql(u8, attr.text, "export") and attrs.export_name == null) {
+                try p.expect("(");
+                try p.expect("c");
+                try p.expect(",");
+                if (p.tok.kind != .string) return p.lexer.d.fail(p.tok.loc, "expected an export name string", .{});
+                attrs.export_name = try p.string();
+                _ = try p.take(",");
+                try p.expect(")");
+            } else return p.lexer.d.fail(attr.loc, "invalid or repeated function annotation '@{s}'", .{attr.text});
+        }
+        return attrs;
+    }
+
     fn typeRef(p: *Parser) Error!model.TypeRef {
         try p.enter();
         defer p.depth -= 1;
         const loc = p.tok.loc;
+        if (p.at("@") or p.at("fn")) {
+            const attrs = try p.attributes(false);
+            try p.expect("fn");
+            const params = try p.args(model.TypeRef, typeRef);
+            try p.expect("->");
+            const types = try std.mem.concat(p.a, model.TypeRef, &.{ params, &.{try p.typeRef()} });
+            return .{ .loc = loc, .name = "fn", .args = types, .native_only = attrs.native_only, .no_suspend = attrs.no_suspend };
+        }
         const name = try p.qualified(".");
         const params = if (p.at("(")) try p.args(model.TypeRef, typeRef) else &.{};
         return .{ .loc = loc, .name = name, .args = params };
@@ -205,17 +241,34 @@ const Parser = struct {
     }
 
     fn param(p: *Parser) Error!model.Param {
+        var borrowed = false;
+        var noescape = false;
+        while (try p.take("@")) {
+            const attr = try p.identifier();
+            if (eql(u8, attr.text, "borrow") and !borrowed) {
+                borrowed = true;
+            } else if (eql(u8, attr.text, "noescape") and !noescape) {
+                noescape = true;
+            } else return p.lexer.d.fail(attr.loc, "invalid or repeated parameter annotation '@{s}'", .{attr.text});
+        }
         const name = try p.identifier();
         const ty = if (try p.take(":")) try p.typeRef() else null;
-        return .{ .loc = name.loc, .name = name.text, .ty = ty };
+        return .{ .loc = name.loc, .name = name.text, .ty = ty, .borrowed = borrowed, .noescape = noescape };
     }
 
-    fn function(p: *Parser, public: bool) Error!model.FnDecl {
+    fn function(p: *Parser, public: bool, attrs: Attributes) Error!model.FnDecl {
         const name = try p.identifier();
-        const params = try p.args(model.Param, param);
-        const result = if (try p.take("->")) try p.typeRef() else null;
-        const body = try p.block();
-        return .{ .loc = name.loc, .name = name.text, .public = public, .params = params, .result = result, .body = body };
+        return .{
+            .loc = name.loc,
+            .name = name.text,
+            .public = public,
+            .params = try p.args(model.Param, param),
+            .result = if (try p.take("->")) try p.typeRef() else null,
+            .body = try p.block(!public and attrs.native_only and attrs.no_suspend),
+            .native_only = attrs.native_only,
+            .no_suspend = attrs.no_suspend,
+            .export_name = attrs.export_name,
+        };
     }
 
     fn node(p: *Parser, loc: Loc, data: @FieldType(Expr, "data")) Error!*const Expr {
@@ -224,12 +277,41 @@ const Parser = struct {
         return e;
     }
 
-    fn block(p: *Parser) Error!*const Expr {
+    fn block(p: *Parser, allow_stub: bool) Error!*const Expr {
         const loc = p.tok.loc;
         try p.expect("{");
+        // Private native runtime declarations in sqlite.fl have no Flint body.
+        if (allow_stub and try p.take("}")) return p.node(loc, .{ .block = &.{} });
+        const body = try p.statements(loc);
+        try p.expect("}");
+        return body;
+    }
+
+    fn statements(p: *Parser, loc: Loc) Error!*const Expr {
         var stmts: List(model.Statement) = .empty;
         while (!p.at("}")) {
             const start = p.tok.loc;
+            // DESIGN §§14–15: use adds a final callback containing everything
+            // up to the enclosing brace, including any subsequent use.
+            if (try p.take("use")) {
+                try p.enter();
+                defer p.depth -= 1;
+                var params: List(model.Param) = .empty;
+                if (!p.at("<-")) while (true) {
+                    try params.append(p.a, try p.param());
+                    if (!try p.take(",")) break;
+                };
+                try p.expect("<-");
+                const provider = try p.expression();
+                if (provider.data != .call) return p.lexer.d.fail(provider.loc, "expected a call after '<-'", .{});
+                const call = provider.data.call;
+                const body = try p.statements(p.tok.loc);
+                const callback = try p.node(start, .{ .lambda = .{ .params = params.items, .body = body } });
+                const values = try std.mem.concat(p.a, *const Expr, &.{ call.args, &.{callback} });
+                const value = try p.node(provider.loc, .{ .call = .{ .name = call.name, .args = values } });
+                try stmts.append(p.a, .{ .loc = start, .binding = null, .value = value });
+                break;
+            }
             var binding: ?Str = null;
             if (try p.take("let")) {
                 binding = (try p.identifier()).text;
@@ -240,7 +322,6 @@ const Parser = struct {
         }
         if (stmts.items.len == 0 or stmts.items[stmts.items.len - 1].binding != null)
             return p.lexer.d.fail(p.tok.loc, "expected a final expression", .{});
-        try p.advance();
         return p.node(loc, .{ .block = stmts.items });
     }
 
@@ -321,7 +402,13 @@ const Parser = struct {
             return p.node(loc, .{ .neg = child });
         }
         if (p.at("case")) return p.match();
-        if (p.at("{")) return p.block();
+        if (try p.take("unsafe")) return p.node(loc, .{ .unsafe_block = try p.block(false) });
+        if (try p.take("fn")) return p.node(loc, .{ .lambda = .{
+            .params = try p.args(model.Param, param),
+            .result = if (try p.take("->")) try p.typeRef() else null,
+            .body = try p.block(false),
+        } });
+        if (p.at("{")) return p.block(false);
         if (try p.take("(")) {
             const e = try p.expression();
             try p.expect(")");
@@ -341,7 +428,16 @@ const Parser = struct {
     }
 
     fn expression(p: *Parser) Error!*const Expr {
-        return p.binary(1);
+        // DESIGN §14: evaluate the pipe input once, before explicit arguments.
+        var value = try p.binary(1);
+        while (try p.take("|>")) {
+            const loc = p.tok.loc;
+            const name = try p.qualified(".");
+            const rest = if (p.at("(")) try p.args(*const Expr, expression) else &.{};
+            const values = try std.mem.concat(p.a, *const Expr, &.{ &.{value}, rest });
+            value = try p.node(loc, .{ .call = .{ .name = name, .args = values } });
+        }
+        return value;
     }
 
     // Precedence climbing (Norvell, "Parsing Expressions by Recursive
@@ -464,6 +560,74 @@ test "signed Int boundaries in patterns and expressions, including negating minI
     try testing.expectEqual(model.Binary.sub, arms[2].body.data.binary.op);
 }
 
+test "use scopes the remainder of the block and pipes prepend the input once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = model.Diagnostic{ .allocator = a };
+    const m = try parse(a, &d, "m", "m.fl",
+        \\fn run(path) {
+        \\  use db <- sqlite.with_connection(path,)
+        \\  let n = read(db)
+        \\  use <- scope()
+        \\  use _ <- result.try(n + 1 |> convert(2,) |> check,)
+        \\  fn(x: Int,) -> Int { unsafe { x + n } }
+        \\}
+    );
+    const outer = m.functions[0].body.data.block;
+    try testing.expectEqual(1, outer.len);
+    const call = outer[0].value.data.call;
+    try testing.expectEqualStrings("sqlite.with_connection", call.name);
+    try testing.expectEqualStrings("path", call.args[0].data.name);
+    const cb = call.args[1].data.lambda;
+    try testing.expectEqualStrings("db", cb.params[0].name);
+    try testing.expectEqualStrings("n", cb.body.data.block[0].binding.?);
+    const scope = cb.body.data.block[1].value.data.call.args[0].data.lambda;
+    try testing.expectEqual(0, scope.params.len);
+    const next = scope.body.data.block[0].value.data.call;
+    const check = next.args[0].data.call;
+    try testing.expectEqualStrings("check", check.name);
+    try testing.expectEqual(1, check.args.len);
+    const convert = check.args[0].data.call;
+    try testing.expectEqual(2, convert.args.len);
+    try testing.expectEqual(model.Binary.add, convert.args[0].data.binary.op);
+    try testing.expectEqual(2, convert.args[1].data.int);
+    const tail = next.args[1].data.lambda;
+    try testing.expectEqualStrings("_", tail.params[0].name);
+    const closure = tail.body.data.block[0].value.data.lambda;
+    try testing.expectEqualStrings("Int", closure.result.?.name);
+    try testing.expectEqual(6, closure.body.data.block[0].value.data.unsafe_block.loc.line);
+}
+
+test "declaration and callback contracts keep parameter and result types separate" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = model.Diagnostic{ .allocator = a };
+    const m = try parse(a, &d, "m", "m.fl",
+        \\@export(c, "invoke") @native_only @no_suspend
+        \\pub fn run(@borrow db: sqlite.Connection,
+        \\  @noescape cb: @no_suspend @native_only fn(a, Int,) -> fn() -> Result(a, sqlite.Error),
+        \\) { cb(db, 1) }
+        \\@native_only @no_suspend fn sql_temp() -> String {}
+    );
+    const f = m.functions[0];
+    try testing.expect(f.public and f.native_only and f.no_suspend);
+    try testing.expectEqualStrings("invoke", f.export_name.?);
+    try testing.expect(f.params[0].borrowed and !f.params[0].noescape);
+    try testing.expect(f.params[1].noescape and !f.params[1].borrowed);
+    const cb = f.params[1].ty.?;
+    try testing.expect(cb.no_suspend and cb.native_only);
+    try testing.expectEqualStrings("fn", cb.name);
+    try testing.expectEqualStrings("a", cb.args[0].name);
+    try testing.expectEqualStrings("Int", cb.args[1].name);
+    const inner = cb.args[2];
+    try testing.expect(!inner.no_suspend and !inner.native_only);
+    try testing.expectEqual(1, inner.args.len);
+    try testing.expectEqualStrings("sqlite.Error", inner.args[0].args[1].name);
+    try testing.expectEqual(0, m.functions[1].body.data.block.len);
+}
+
 test "invalid input reports the offending source location" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -476,6 +640,10 @@ test "invalid input reports the offending source location" {
         .{ "\n\"é\xff\"", "2:3: source is not valid UTF-8" },
         .{ "case x {\n  True 1", "2:8: expected '->'" },
         .{ "let x = 1", "1:20: expected a final expression" },
+        .{ "use x <- 1 x", "1:19: expected a call after '<-'" },
+        .{ "use x <- f()", "1:23: expected a final expression" },
+        .{ "fn(x: @no_suspend Int) { x }", "1:28: expected 'fn'" },
+        .{ "1 |> 2", "1:15: expected a name" },
         .{ &@as([260]u8, @splat('(')), "1:266: nesting too deep" },
     };
     inline for (cases) |case| {
