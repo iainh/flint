@@ -1,13 +1,16 @@
-"""ROADMAP 0.3: compile a C host against both forms of a Flint library."""
+"""Compile C hosts and exercise library publication and editor checks."""
 
+import json
+import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
 import unittest
 
 
-class Exports(unittest.TestCase):
+class LibraryProject(unittest.TestCase):
     flags = ()
 
     def setUp(self):
@@ -21,10 +24,13 @@ class Exports(unittest.TestCase):
     def invoke(self, *args, status=0):
         if args[0] == FLINT:
             args = (*args[:2], *self.flags, *args[2:])
-        result = subprocess.run(args, cwd=self.project, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(args, cwd=self.project, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, status, f'{args}: {result.stderr}')
         return result
 
+
+class Exports(LibraryProject):
     def test_c_host(self):
         self.api = self.api.with_name('café API.fl')
         self.api.write_text('''
@@ -97,6 +103,95 @@ int main(void) { return first() != 42 || second() != 42; }
 # ROADMAP 0.4: link the same C host against both optimized library forms.
 class ReleaseExports(Exports):
     flags = ('--release',)
+
+
+class ResidentExports(LibraryProject):
+    source = '@export(c, "first") pub fn value() -> Int { 42 }'
+
+    def test_watch_stdio(self):
+        self.api.write_text(self.source)
+        build = self.project / 'build'
+        header = build / 'probe.h'
+        outputs = [header, build / 'libprobe.a', build / 'libprobe.so']
+        env = dict(os.environ, PATH=f'{self.project}:{os.environ["PATH"]}')
+        with subprocess.Popen([FLINT, 'watch', '--stdio', '--lib', '--header'], cwd=self.project,
+                              env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+            def request(ok=True):
+                p.stdin.write('\n')
+                p.stdin.flush()
+                self.assertTrue(select.select([p.stdout], [], [], 30)[0], 'no reply')
+                report = json.loads(p.stdout.readline())
+                self.assertIs(report['ok'], ok, report)
+                return report
+
+            try:
+                request()
+                self.assertIn('first(void)', header.read_text())
+                self.api.write_text(self.source.replace('42', '43'))
+                self.assertTrue(request()['generated'])
+                before = [path.read_bytes() for path in outputs]
+
+                # Fail in exports.publish after staging the archive. The next
+                # request must retry the new C name even with a cached body.
+                self.api.write_text(self.api.read_text().replace('first', 'second'))
+                cc = self.project / 'cc'
+                cc.write_text('''#!/bin/sh
+if [ "$1" = -shared ]; then exit 1; fi
+PATH=${PATH#*:} exec cc "$@"
+''')
+                cc.chmod(0o755)
+                failure = request(False)
+                self.assertIn('LinkFailed', failure['diagnostic'])
+                self.assertTrue(failure['retry'])
+                self.assertEqual(before, [path.read_bytes() for path in outputs])
+                cc.unlink()
+                self.assertEqual(request()['generated'], [])
+                self.assertNotIn('first(void)', header.read_text())
+                self.assertIn('second(void)', header.read_text())
+                (self.project / 'host.c').write_text('#include "probe.h"\nint main(void) { return second() != 43; }')
+                for lib in outputs[1:]:
+                    self.invoke('cc', '-Ibuild', 'host.c', lib, '-o', 'host')
+                    self.invoke('./host')
+                p.stdin.close()
+                self.assertEqual(p.wait(timeout=10), 0)
+            finally:
+                if p.poll() is None:
+                    p.kill()
+
+    def test_watch_without_header(self):
+        self.api.write_text(self.source)
+        with subprocess.Popen([FLINT, 'watch', '--lib'], cwd=self.project,
+                              stderr=subprocess.PIPE, text=True) as p:
+            try:
+                self.assertTrue(select.select([p.stderr], [], [], 30)[0])
+                self.assertIn('built:', p.stderr.readline())
+                self.assertTrue((self.project / 'build/libprobe.so').exists())
+                self.assertFalse((self.project / 'build/probe.h').exists())
+            finally:
+                p.terminate()
+
+    def test_editor(self):
+        self.api.write_text(self.source)
+        edit = {'path': 'src/api.fl', 'text': self.source.replace('first', 'bad-name')}
+        messages = ''.join(json.dumps(m) + '\n' for m in ({}, edit, {}))
+        result = subprocess.run([FLINT, 'editor', '--lib'], cwd=self.project, input=messages,
+                                capture_output=True, text=True, timeout=30, check=True)
+        reports = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([r['ok'] for r in reports], [True, False, True], reports)
+        self.assertIn('C export name', reports[1]['diagnostic'])
+        for report in reports:
+            self.assertEqual(report['bytes_written'], 0)
+            self.assertEqual(report['generated'], [])
+            self.assertEqual(report['link_ns'], 0)
+        self.assertEqual(self.api.read_text(), self.source)
+        self.assertFalse((self.project / 'build').exists())
+
+    def test_invalid_options(self):
+        for args in ('watch --stdio --header', 'watch --stdio --stdio', 'watch --lib --lib',
+                     'watch --lib --header --header', 'watch --lib --release', 'editor --stdio',
+                     'editor --lib --header', 'editor --lib --lib', 'editor --timings'):
+            with self.subTest(args=args):
+                self.invoke(FLINT, *args.split(), status=2)
 
 
 if __name__ == '__main__':

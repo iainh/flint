@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: flint build [--release] [--target x86_64-linux-gnu|aarch64-linux-musl] [--lib [--header]] [--timings] | run [--release] [-- args...] | interpret | core | owned | watch [--stdio] | editor\n", .{});
+    std.debug.print("usage: flint build [--release] [--target x86_64-linux-gnu|aarch64-linux-musl] [--lib [--header]] [--timings] | run [--release] [-- args...] | interpret | core | owned | watch [--stdio] [--lib [--header]] | editor [--lib]\n", .{});
     return 2;
 }
 
@@ -23,8 +23,20 @@ fn dispatch(init: std.process.Init) !u8 {
     var session = flint.Session.init(init.io, editor);
     defer session.deinit();
     if (editor or eql(u8, args[1], "watch")) {
-        if (args.len > 3 or (args.len == 3 and (editor or !eql(u8, args[2], "--stdio")))) return usage();
-        if (editor or args.len == 3) try serve(&session) else try watch(&session);
+        // Session.execute (compiler.zig) validates exports even for .check,
+        // but only a watch build can publish a header via exports.publish.
+        var stdio = editor;
+        for (args[2..]) |arg| {
+            if (eql(u8, arg, "--stdio") and !stdio) {
+                stdio = true;
+            } else if (eql(u8, arg, "--lib") and !session.library) {
+                session.library = true;
+            } else if (eql(u8, arg, "--header") and !editor and !session.header) {
+                session.header = true;
+            } else return usage();
+        }
+        if (session.header and !session.library) return usage();
+        if (stdio) try serve(&session) else try watch(&session);
         return 0;
     }
     const cmd = std.meta.stringToEnum(flint.Action, args[1]) orelse return usage();
