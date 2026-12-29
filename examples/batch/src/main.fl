@@ -2,6 +2,7 @@ import flint/int
 import flint/io
 import flint/task
 
+@native_only
 fn print_taxes(taxes: List(Int), separator: String) -> Nil {
   case taxes {
     [] -> io.println("")

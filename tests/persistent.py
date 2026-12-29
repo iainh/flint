@@ -123,6 +123,12 @@ import flint/string
 @no_suspend fn equivalent(a: Int, b: Int) -> Bool { a % 32 == b % 32 }
 @no_suspend fn bucket(x: Int) -> Int { x % 32 }
 
+// DESIGN §16: the same closure code keeps distinct policy environments.
+fn modulo(n: Int) -> Key(Int) {
+  let reduce = fn(x) { x % n }
+  key.new(fn(a, b) { reduce(a) == reduce(b) }, reduce)
+}
+
 fn lookup(d: Dict(Int, String), k: Int) -> String {
   case dict.get(d, k) {
     Ok(s) -> s
@@ -163,25 +169,27 @@ pub fn main() -> Nil {
   history(key.int())
   history(key.new(same, constant))
   history(key.new(equivalent, bucket))
+  history(modulo(32))
+  history(modulo(64))
 }
 ''')
         exact = ('-d4c3NYY\na1-c3YNY\na1d4c3YYY\na1b2c3YYY\n'
                  'a1b2-YYN\na1-c3YNY\na1--YNN\n')
         modulo = ('--c3NNY\n--c3NNY\nd4d4c3YYY\nb2b2c3YYY\n'
                   'b2b2-YYN\na1a1c3YYY\na1a1-YYN\n')
-        self.compare(exact + exact + modulo)
+        self.compare(exact + exact + modulo + modulo + exact)
 
     def test_key_contracts(self):
-        # DESIGN §16 and ROADMAP 0.5: check each slot independently at
+        # DESIGN §16 and ROADMAP 0.7: check each slot independently at
         # construction, before any collection uses the policy.
         for slot in ('equal', 'hash'):
             for attrs, reason in [('@native_only @no_suspend', 'native|worker'),
                                   ('pub', 'suspend'),
-                                  ('capture', 'captur|top.level|closure|named')]:
+                                  ('borrow', 'borrow|escape')]:
                 with self.subTest(slot=slot, attrs=attrs):
                     declarations = {'equal': '@no_suspend', 'hash': '@no_suspend'}
                     callbacks = {'equal': 'same', 'hash': 'bucket'}
-                    if attrs == 'capture':
+                    if attrs == 'borrow':
                         callbacks[slot] = ('fn(a, b) { a % n == b % n }' if slot == 'equal'
                                            else 'fn(a) { a % n }')
                     else:
@@ -189,7 +197,7 @@ pub fn main() -> Nil {
                     self.main.write_text(f'''import flint/key
 {declarations['equal']} fn same(a: Int, b: Int) -> Bool {{ a == b }}
 {declarations['hash']} fn bucket(a: Int) -> Int {{ a }}
-fn policy(n: Int) -> Key(Int) {{
+fn policy(@borrow n: Int) -> Key(Int) {{
   key.new({callbacks['equal']}, {callbacks['hash']})
 }}
 pub fn main() -> Nil {{

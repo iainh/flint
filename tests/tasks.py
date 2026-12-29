@@ -44,6 +44,7 @@ import flint/task
 fn digits(xs: List(Int)) -> Int {
   list.fold(xs, 0, fn(acc, x) { acc * 10 + x })
 }
+@native_only
 pub fn main() -> Nil {
   let offsets = list.reverse([3, 1])
   let rows = task.map_limit([5, 0, 2, 1], fn(x) {
@@ -72,7 +73,7 @@ import flint/task
 @no_suspend pub fn checked(x: Int) -> Result(Int, Int) {
   case x < 0 { True -> Error(100 - x) False -> Ok(twice(x)) }
 }
-fn show(r: Result(List(Int), task.RuntimeFailure)) -> Nil {
+@native_only fn show(r: Result(List(Int), task.RuntimeFailure)) -> Nil {
   case r {
     Ok(xs) -> {
       io.println("ok")
@@ -83,11 +84,11 @@ fn show(r: Result(List(Int), task.RuntimeFailure)) -> Nil {
     Error(task.LaunchFailed) -> io.println("launch")
   }
 }
-fn probe(xs: List(Int), n: Int) -> Nil {
+@native_only fn probe(xs: List(Int), n: Int) -> Nil {
   show(task.map_limit(xs, twice, concurrency: n))
   show(task.try_map_limit(xs, checked, concurrency: n))
 }
-pub fn main() -> Nil {
+@native_only pub fn main() -> Nil {
   probe([], 0)
   probe([], -3)
   probe([-7], 0)
@@ -125,7 +126,7 @@ fn compute(seed: Int) -> Result(Int, task.RuntimeFailure) {
     }
   })
 }
-pub fn main() -> Nil {
+@native_only pub fn main() -> Nil {
   case compute(4) { Ok(n) -> io.println_int(n) Error(_) -> io.println("failed") }
 }
 ''')
@@ -136,6 +137,16 @@ pub fn main() -> Nil {
 @native_only @no_suspend fn local(x: Int) -> Int { x + 1 }
 @native_only pub fn main() -> Nil {
   let rows = task.map([1], local)
+  Nil
+}
+''')
+        self.compare(reject='native|worker|placement')
+
+        self.main.write_text('''import flint/task
+import flint/io
+fn read(x: Int) -> Int { let line = io.read_line() x }
+@native_only pub fn main() -> Nil {
+  let rows = task.map([1], fn(x) { read(x) })
   Nil
 }
 ''')
