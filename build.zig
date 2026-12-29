@@ -38,7 +38,16 @@ pub fn build(b: *std.Build) void {
     }) });
     runtime_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/runtime.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     tests.dependOn(&b.addRunArtifact(runtime_tests).step);
-    for ([_][]const u8{ "tests/integration.py", "tests/incremental.py", "tests/exports.py" }) |script| {
+    const sqlite_tests = b.addExecutable(.{ .name = "sqlite-tests", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    sqlite_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/sqlite.c", "src/runtime.c", "src/sqlite.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+    sqlite_tests.root_module.linkSystemLibrary("sqlite3", .{});
+    sqlite_tests.root_module.linkSystemLibrary("dl", .{});
+    tests.dependOn(&b.addRunArtifact(sqlite_tests).step);
+    for ([_][]const u8{ "tests/integration.py", "tests/incremental.py", "tests/exports.py", "tests/directory.py" }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);

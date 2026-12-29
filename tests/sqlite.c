@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define REAL(fn) ((__typeof__(&fn))dlsym(RTLD_NEXT, #fn))
 static int nested;
@@ -25,6 +26,9 @@ static char trace[256];
 
 static int inject(const char *op) {
 #ifdef FLINT_SQL_SHIM
+    // Linux gives the initial thread the process ID. Check every operation,
+    // including failure cleanup, rather than just checking the first open.
+    assert(gettid() == getpid());
     const char *faults = getenv("FLINT_SQL_FAULT");
     fprintf(stderr, "sqlite: %s\n", op);
 #else
