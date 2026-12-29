@@ -14,7 +14,10 @@ struct Header {
         Header *next;
     };
     uint64_t mask;
-    _Bool managed_array; // All 64 mask bits remain available to boxes.
+    // model.zig gives each constructor a u32 tag. Sharing the final word
+    // with the array flag saves one word per box without reducing the mask.
+    uint32_t tag;
+    _Bool managed_array;
 };
 
 typedef struct {
@@ -25,7 +28,6 @@ typedef struct {
 
 typedef struct {
     Header header;
-    Word tag;
     Word fields[];
 } Box;
 
@@ -36,7 +38,8 @@ typedef struct {
 } String;
 
 // Keep the read-only object layout in rt.h in step with both emitters.
-_Static_assert(offsetof(Box, tag) == 24 && offsetof(Box, fields) == 32, "constant box ABI");
+_Static_assert(offsetof(Header, tag) == 16 && offsetof(Header, managed_array) == 20, "tag and array flag ABI");
+_Static_assert(offsetof(Box, fields) == 24, "constant box ABI");
 _Static_assert(offsetof(String, len) == 24 && offsetof(String, bytes) == 32, "literal ABI");
 
 _Noreturn void fl_trap(const char *path, Word line, Word column, const char *reason) {
@@ -103,16 +106,16 @@ void fl_drop(Word owner) {
 }
 
 Word fl_make(Word tag, Word count, uint64_t mask, const Word *fields) {
-    if (count < 0 || count > 64 || (count < 64 && (mask >> count)))
+    if ((uint64_t)tag > UINT32_MAX || count < 0 || count > 64 || (count < 64 && (mask >> count)))
         fl_trap("runtime", 0, 0, "invalid box layout");
     size_t size = (size_t)count * sizeof(Word);
     Box *box = allocate(sizeof(Box) + size, mask);
-    box->tag = tag;
+    box->header.tag = (uint32_t)tag;
     if (size) memcpy(box->fields, fields, size);
     return (Word)box;
 }
 
-Word fl_tag(Word box) { return ((Box *)box)->tag; }
+Word fl_tag(Word box) { return ((Box *)box)->header.tag; }
 Word fl_field(Word box, Word index) {
     // A pattern binding can outlive the matched box. Keep the box borrowed
     // while giving the caller its own reference to a managed field.

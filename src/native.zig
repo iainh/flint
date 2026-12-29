@@ -591,10 +591,10 @@ test "packed functions share immutable strings and fieldless boxes by value" {
         \\typedef const uint64_t *Value;
         \\extern Value text1(void), text2(void), first(void), second(void), again(void);
         \\static int valid(Value v, uint64_t n) {
-        \\    return (uintptr_t)v % 8 == 0 && v[0] == UINT64_MAX && !v[1] && !v[2] && v[3] == n;
+        \\    return (uintptr_t)v % 8 == 0 && v[0] == UINT64_MAX && !v[1] && v[2] == n;
         \\}
         \\int main(void) {
-        \\    if (!valid(text1(), 3) || memcmp(text1() + 4, "a\0b", 4)) return 1;
+        \\    if (!valid(text1(), 0) || text1()[3] != 3 || memcmp(text1() + 4, "a\0b", 4)) return 1;
         \\    if (!valid(first(), 0) || !valid(second(), 1)) return 2;
         \\    return text1() != text2() || first() != again();
         \\}

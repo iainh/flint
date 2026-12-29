@@ -99,16 +99,16 @@ const Emitter = struct {
             try e.cString(bytes);
             try w.writeByte('\n');
         }
-        // runtime.c (Header, String, Box): immortal refs, mask, managed_array
-        // with padding, then length or tag. LLVM LangRef §Data Layout: both
-        // targets store i64 little-endian. Align the atomic refs word explicitly.
+        // rt.h and LLVM LangRef §Data Layout: both targets are little-endian.
+        // A zero-extended u32 tag leaves the managed-array flag clear. Only
+        // strings have a fourth word, their byte length.
         for (e.literals.keys(), 0..) |bytes, i| {
             try w.print("@.lit{d} = private constant {{ [4 x i64], [{d} x i8] }} {{ [4 x i64] [i64 -1, i64 0, i64 0, i64 {d}], ", .{ i, bytes.len + 1, bytes.len });
             try e.cString(bytes);
             try w.writeAll(" }, align 8\n");
         }
         for (e.tags.keys()) |tag| {
-            try w.print("@.box{0d} = private constant [4 x i64] [i64 -1, i64 0, i64 0, i64 {0d}], align 8\n", .{tag});
+            try w.print("@.box{0d} = private constant [3 x i64] [i64 -1, i64 0, i64 {0d}], align 8\n", .{tag});
         }
     }
 
@@ -364,7 +364,9 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
     try t.expectEqual(std.elf.EM.X86_64, (try std.elf.Header.read(&x86_reader)).machine);
     try t.expectEqual(std.elf.EM.AARCH64, (try std.elf.Header.read(&arm_reader)).machine);
     for ([_]Str{ object, arm }) |elf| {
-        inline for (.{ 1, 5, 4 }, .{ "", "again\x00", "a\x00é\x00" }) |word, bytes| {
+        const empty = std.mem.asBytes(&[3]u64{ std.math.maxInt(u64), 0, 1 });
+        try t.expectEqual(1, std.mem.count(u8, elf, empty));
+        inline for (.{ 5, 4 }, .{ "again\x00", "a\x00é\x00" }) |word, bytes| {
             const data = comptime std.mem.asBytes(&[4]u64{ std.math.maxInt(u64), 0, 0, word }) ++ bytes;
             try t.expectEqual(1, std.mem.count(u8, elf, data));
         }

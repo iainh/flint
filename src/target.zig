@@ -30,8 +30,8 @@ pub const Target = enum {
     // argument. Version ownership even when the C prototypes stay unchanged.
     pub fn abiId(self: Target) []const u8 {
         return switch (self) {
-            .x86_64_linux_gnu => comptime Target.x86_64_linux_gnu.name() ++ ":sysv-lp64-word-v2",
-            .aarch64_linux_musl => comptime Target.aarch64_linux_musl.name() ++ ":aapcs64-lp64-word-v2",
+            .x86_64_linux_gnu => comptime Target.x86_64_linux_gnu.name() ++ ":sysv-lp64-word-v3",
+            .aarch64_linux_musl => comptime Target.aarch64_linux_musl.name() ++ ":aapcs64-lp64-word-v3",
         };
     }
 };

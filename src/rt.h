@@ -1,10 +1,11 @@
 #include <stdint.h>
 // SysV AMD64 and AAPCS64: one word per value. A set mask bit marks an owned child.
 // Calls consume managed arguments, except tag, field, string accessors and array_data.
-// native.zig and llvm_backend.zig emit read-only strings and fieldless boxes
-// as four aligned words: UINT64_MAX, 0, 0, then byte length or constructor tag.
-// String bytes follow, with a trailing NUL outside the length. The containing
-// executable or library owns these objects until unload.
+// object.zig and llvm_backend.zig emit three aligned words for read-only
+// boxes: UINT64_MAX, 0, then a zero-extended u32 tag (little-endian).
+// Strings use tag zero followed by a length word and NUL-terminated bytes.
+// The length excludes the terminator. The executable or library owns
+// these objects until unload.
 typedef int64_t Word;
 // Non-positive lengths produce empty arrays. Use new_managed for owned slots.
 Word fl_array_new(Word len, Word initial);

@@ -212,8 +212,8 @@ pub fn append(o: *Object, name: m.Str, data: m.Str, rows: []const m.Loc) !void {
     try o.function(name, start);
 }
 
-// runtime.c: Header, then String.len or Box.tag. The immortal reference
-// count lets fl_copy and release leave this read-only storage untouched.
+// runtime.c: Header includes the tag. Only strings add a length word.
+// The immortal count keeps fl_copy and release from writing to .rodata.
 fn immutable(o: *Object, e: Event) !void {
     const literal = e.kind == .literal;
     const pool = if (literal) &o.strings else &o.singletons;
@@ -224,8 +224,9 @@ fn immutable(o: *Object, e: Event) !void {
         while (b.end % 8 != 0) try b.writeByte(0);
         entry.value_ptr.* = @intCast(b.end);
         try b.writeInt(u64, std.math.maxInt(u64), .little);
-        try b.splatByteAll(0, 16);
+        try b.writeInt(u64, 0, .little);
         if (literal) {
+            try b.writeInt(u64, 0, .little);
             try b.writeInt(u64, e.data.len, .little);
             try b.writeAll(e.data);
             try b.writeByte(0);

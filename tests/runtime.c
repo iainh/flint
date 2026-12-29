@@ -13,7 +13,7 @@
 static void check_release(void) {
     // rt.h: the final drop must stop at read-only leaves even when it
     // reaches them through the pending list or a managed array slot.
-    static const uint64_t end[] = {UINT64_MAX, 0, 0, 7};
+    static const uint64_t end[] = {UINT64_MAX, 0, 7};
     static const struct {
         uint64_t header[4];
         char bytes[4];
@@ -32,7 +32,9 @@ static void check_release(void) {
     // separately retained tail may survive the drop of the root.
     Word fields[64] = {chain, -1};
     fields[63] = fl_make(0, 1, 1, (Word[]){TEXT("right")});
-    fl_drop(fl_make(0, 64, (UINT64_C(1) << 63) | 1, fields));
+    Word root = fl_make(UINT32_MAX, 64, (UINT64_C(1) << 63) | 1, fields);
+    assert(fl_tag(root) == UINT32_MAX);
+    fl_drop(root);
     assert(fl_tag(saved) == 3 && fl_field(saved, 1) == 99999);
     Word leaf = fl_field(saved, 3);
     fl_drop(saved);
