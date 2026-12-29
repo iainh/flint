@@ -1,6 +1,6 @@
 # Flint
 
-Flint 0.2 compiles a small, typed language to native Linux x86-64 executables. It reuses checked declarations and machine code across builds, emits ELF objects directly and uses `cc` to link them with an embedded runtime. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
+Flint 0.3 compiles a small, typed language to native Linux x86-64 executables and C libraries. It emits ELF objects directly and reuses checked Core and machine code across builds. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
 
 ## Run the receipt calculator
 
@@ -17,11 +17,31 @@ Expect `tax=26 total=226`. The input is a signed decimal number of cents. Invali
 
 `flint build --timings` reports nanoseconds on stderr and writes `build/receipt` and `build/program.o`. `flint run` always rebuilds. If the sources change during linking, rerun the command. `flint interpret` evaluates the checked Core program without linking. `flint core` and `flint owned` print the two verified forms.
 
+## Look up a user in SQLite
+
+Install Clang and the SQLite development files (`clang` and `libsqlite3-dev` on Debian). With `flint` on your path, run these commands from the repository root:
+
+```sh
+cd examples/directory
+printf '7\n' | flint run
+printf '8\n' | flint run
+```
+
+Expect `Ada`, then `not found`. Each run seeds a temporary file, reopens it for a parameterized query and removes it before printing. The [query](examples/directory/src/main.fl) uses `use` to pass the rest of the block as a callback. `x |> f(y)` calls `f(x, y)`. The [providers](src/sqlite.fl) finalize the statement and close the connection on success and error. A closure can keep copied text but cannot keep the statement.
+
+`@borrow` parameters and `@noescape` callbacks cannot escape through the result or a retaining call. `@native_only` restricts where a function can run. `@no_suspend` rules out suspending calls. The two checks also apply to callbacks passed through `result.try` and `result.map_error`.
+
+## Call C or export a library
+
+Declare headers and libraries in `[c.name]` sections as in the [directory manifest](examples/directory/flint.toml). Import `sqlite` for scoped access or `c/sqlite` for raw calls such as `unsafe { sqlite.sqlite3_libversion_number() }` inside a `@native_only` function. Clang checks header dependencies on each build. Raw calls support signed integers up to 64 bits, unsigned integers up to 32 bits, booleans and `void` results. Narrowing uses C conversions. Pointers, floating-point values, variadic calls and retained callbacks are outside this interface. Use `flint run` for foreign calls; the Core interpreter cannot execute them.
+
+To call Flint from C, put a declaration such as `@export(c, "negative") pub fn below(n: Int) -> Bool { n < 0 }` in `src/api.fl`. Run `flint build --lib --header`. For a project named `probe`, this produces `build/probe.h`, `build/libprobe.a` and `build/libprobe.so`. No `main` is required. The [C caller test](tests/exports.py) shows how to link both forms. Parameters accept `Int` and `Bool` (`int64_t` and `_Bool`); a `Nil` result maps to `void`.
+
 ## Try an incremental build
 
 In `examples/receipt`, run `flint build --timings`, change `13` to `15` in `src/pricing.fl` and run the command again. On the first such edit, `checked` and `generated` should each list only `fl_pricing_calculate_tax`. Input `200` now gives `tax=30 total=230`. Restore `13` to reuse the earlier result.
 
-`checked` counts function bodies that needed type checking. `generated` counts functions that needed machine code. Each build still resolves headers, verifies IR, inserts ownership operations, assembles an object and runs a full link. Delete `build/.flint-cache` between processes to force a cold build. Treat that directory like other executable build products: only reuse it from trusted sources.
+`checked` counts functions that needed fresh Core checks and lowering. `generated` counts functions that needed machine code. Each build still checks capture contracts, infers and specializes types, verifies IR, inserts ownership operations, assembles an object and runs a full link. Delete `build/.flint-cache` between processes to force a cold build. Treat that directory like other executable build products: only reuse it from trusted sources.
 
 `flint watch` builds immediately and checks for changes every 100 ms. A failed build reports the error and leaves the previous executable intact. `flint watch --stdio` instead builds once per input line and writes one JSON report per build.
 
@@ -36,13 +56,13 @@ EOF
 
 ## Write a project
 
-Use a flat `flint.toml` with a quoted `name` and optional `version`, as in [receipt](examples/receipt/flint.toml). Put `pub fn main() -> Int` or `pub fn main() -> Nil` in `src/main.fl`. An `Int` sets the process exit status. `Nil` means success. Import `src/shop/price.fl` as `import shop/price` and call its public functions as `price.name(...)`.
+Use a `flint.toml` with a quoted `name` and optional `version`, as in [receipt](examples/receipt/flint.toml). Put `pub fn main() -> Int` or `pub fn main() -> Nil` in `src/main.fl`. An `Int` sets the process exit status. `Nil` means success. Import `src/shop/price.fl` as `import shop/price` and call its public functions as `price.name(...)`.
 
-Every public function needs parameter and return types. Private functions are monomorphic. Constructors take up to 64 positional fields. Match variants with `case`, including `Ok(value)` and `Error(reason)` for `Result`. The [receipt source](examples/receipt/src/main.fl) shows the I/O, integer and string modules.
+Every public function needs parameter and return types. Module functions such as `pub fn id(x: a) -> a { x }` can take a different type at each call. A local `let f = id` fixes one type for `f`. Constructors take up to 64 positional fields. Match variants with `case`, including `Ok(value)` and `Error(reason)` for `Result`. The [receipt source](examples/receipt/src/main.fl) shows the I/O, integer and string modules.
 
 ## Validate the compiler
 
-The tests need Python 3. The benchmark also needs GNU time at `/usr/bin/time`. Run these commands at the repository root:
+The tests need Python 3, Clang, SQLite development files and GNU binutils (`ar`, `nm` and `objcopy`). The benchmark also needs GNU time at `/usr/bin/time`. Run these commands at the repository root:
 
 ```sh
 zig build test

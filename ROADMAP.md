@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint 0.2 rebuilds just the tax calculation and relinks the receipt calculator when its rate changes.** In 0.3, a second application should query SQLite safely on one thread.
+**Flint 0.3 looks up a user in SQLite on one thread and returns owned text after closing the database.** The next application will run a sales report with both backends.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -46,17 +46,18 @@ printf '200\n' | flint run
 
 ## 0.3 · Look up a user in SQLite on one thread
 
-Build `directory` with the system SQLite headers and library. Import C declarations through Clang, cache their target and header dependencies and keep raw calls `unsafe`. Generate C headers and adapters for simple scalar exports. Test a C caller against the generated header. Defer callbacks that C keeps after a call.
-
-Add closures, pipelines, `use`, rank-1 module generics and [checked capture contracts](DESIGN.md#declare-what-a-function-may-keep). Implement the [serial query](DESIGN.md#a-serial-sqlite-query-returns-owned-text) with scoped connection and statement wrappers. Mark `main`, `find_user`, direct wrappers and their callback slots `@native_only` and `@no_suspend`. Check `result.try` and `result.map_error` against their callbacks' placement and suspension bounds. Run acquisition, binding, stepping and cleanup on one thread without starting a scheduler. Copy column text by byte length and validate UTF-8 before returning a `String`.
+- [x] Build [directory](examples/directory/src/main.fl) with the system SQLite headers and library. [Import C declarations through Clang](src/cimport.zig), cache their target and header dependencies and keep raw calls `unsafe`.
+- [x] Generate C headers and adapters for simple scalar exports. [Test a C caller](tests/exports.py) against the generated header and both library formats. Callbacks that C keeps after a call remain deferred.
+- [x] Add closures, pipelines, `use`, rank-1 module generics and [checked capture contracts](DESIGN.md#declare-what-a-function-may-keep). Reject returning a closure that captures a statement. Allow a closure over copied text.
+- [x] Implement the [serial query](DESIGN.md#a-serial-sqlite-query-returns-owned-text) with [scoped providers](src/sqlite.fl). Mark `main`, `find_user`, direct wrappers and their callback slots `@native_only` and `@no_suspend`. Check `result.try` and `result.map_error` against their callbacks' placement and suspension bounds.
+- [x] Run acquisition, binding, stepping and cleanup on the initial thread without a scheduler. Copy column text by byte length and validate UTF-8 before returning a `String`.
 
 ```sh
 printf '7\n' | flint run
 ```
 
-The app creates a temporary database containing user 7, binds the ID and prints `Ada` after closing the database. ID `8` prints `not found`. Distinguish a missing row from SQL `NULL`, empty text and invalid UTF-8. Reject returning a closure that captures the statement.
-
-Force SQLite to return an open error with a non-null handle. The wrapper must copy the error, skip the callback and close the handle once. Inject prepare, bind, step and cleanup errors too. Finalize each acquired statement once, close each connection once and preserve the first error even if finalization also fails.
+- [x] Create a temporary database containing user 7, bind the ID and print `Ada` after closing the database. ID `8` prints `not found`. [Distinguish a missing row](tests/directory.py) from SQL `NULL`, empty text and invalid UTF-8. Preserve embedded zero bytes.
+- [x] [Force an open error with a non-null handle](tests/sqlite.c). Copy the error, skip the callback and close the handle once. Inject prepare, bind, step and cleanup errors. Finalize each acquired statement once, close each connection once and preserve the first error even if finalization also fails.
 
 ## 0.4 · Run an optimized sales report
 
