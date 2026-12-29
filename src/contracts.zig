@@ -10,6 +10,11 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 
+fn constructor(name: Str) bool {
+    const start = if (std.mem.findScalarLast(u8, name, '.')) |dot| dot + 1 else 0;
+    return std.ascii.isUpper(name[start]);
+}
+
 const Effects = struct {
     native: bool = false,
     suspends: bool = false,
@@ -29,6 +34,10 @@ const Function = struct {
     module: *const m.Module,
     decl: *const m.FnDecl,
     effects: Effects,
+
+    fn keyConstructor(f: Function) bool {
+        return eq(f.module.name, "flint/key") and eq(f.module.path, "<flint/key>") and eq(f.decl.name, "new");
+    }
 
     // DESIGN §19: check all four rows so that even passing a callback to a
     // fixed worker-safe slot inside a forwarding helper is checked.
@@ -81,6 +90,8 @@ pub fn check(a: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module) 
 // A closure's effects describe invoking it, not evaluating its definition.
 const Value = struct {
     loan: ?Str = null,
+    local: bool = false,
+    capture_free: bool = false,
     effects: Effects = .{},
     function: ?*const Function = null,
     signature: ?m.TypeRef = null,
@@ -109,7 +120,8 @@ const Frame = struct {
     functions: []const Function,
     module: *const m.Module,
     parent: ?*Frame = null,
-    capture: ?Str = null,
+    captured_loan: ?Str = null,
+    captures: bool = false,
     effects: Effects = .{},
     locals: std.ArrayList(struct { name: Str, value: Value }) = .empty,
 
@@ -131,11 +143,18 @@ const Frame = struct {
         while (i > 0) {
             i -= 1;
             const local = self.locals.items[i];
-            if (eq(local.name, name)) return local.value;
+            if (eq(local.name, name)) {
+                var v = local.value;
+                v.local = true;
+                return v;
+            }
         }
         if (self.parent) |parent| {
             const v = parent.resolve(name);
-            if (v.loan) |loan| self.capture = loan;
+            // Match specialize.Body.find: every intervening lambda captures
+            // a local, even a local alias of a top-level function.
+            if (v.local) self.captures = true;
+            if (v.loan) |loan| self.captured_loan = loan;
             return v;
         }
         var module = self.module.name;
@@ -149,6 +168,7 @@ const Frame = struct {
         }
         for (self.functions) |*f| if (eq(f.decl.name, member) and eq(f.module.name, module)) return .{
             .function = f,
+            .capture_free = true,
             .effects = f.effects,
             .accepts_loan = f.decl.params.len == 1 and f.decl.params[0].borrowed,
         };
@@ -177,7 +197,14 @@ const Frame = struct {
     fn eval(self: *Frame, e: *const m.Expr, expected: ?m.TypeRef) Error!Value {
         switch (e.data) {
             .int, .string => return .{},
-            .name => |name| return self.resolve(name),
+            .name => |name| {
+                const v = self.resolve(name);
+                // Ordinary function types cannot carry the storage restriction
+                // through a higher-order call. Check new only at direct calls.
+                if (v.function) |f| if (f.keyConstructor())
+                    return self.d.fail(e.loc, "key.new must be called directly", .{});
+                return v;
+            },
             .unsafe_block => |inner| return self.expr(inner, expected),
             .neg => |inner| _ = try self.expr(inner, null),
             .binary => |b| {
@@ -210,6 +237,7 @@ const Frame = struct {
                     } else {
                         if (branch.loan) |loan| joined.loan = loan;
                         joined.effects.include(branch.effects);
+                        joined.capture_free = joined.capture_free and branch.capture_free;
                         joined.accepts_loan = joined.accepts_loan and branch.accepts_loan;
                         joined.acquired = joined.acquired and branch.acquired;
                         joined.fields = &.{};
@@ -223,8 +251,12 @@ const Frame = struct {
                 defer child.locals.deinit(self.a);
                 var accepts = false;
                 for (lambda.params, 0..) |p, i| {
-                    const ty = input(expected, i) orelse p.ty;
+                    const slot = input(expected, i);
+                    const ty = slot orelse p.ty;
                     var value = typed(ty);
+                    // A standalone lambda's annotation is not checked at its
+                    // indirect calls. Only a checked slot can promise no suspension.
+                    if (slot == null) value.effects.suspends = true;
                     const borrowed = p.borrowed or (ty != null and self.handle(ty.?));
                     if (borrowed or p.noescape) value.loan = p.name;
                     if (i == 0) accepts = borrowed;
@@ -232,11 +264,12 @@ const Frame = struct {
                 }
                 const result = if (expected != null and eq(expected.?.name, "fn")) expected.?.args[expected.?.args.len - 1] else lambda.result;
                 try child.body(lambda.body, result);
-                return .{ .loan = child.capture, .effects = child.effects, .accepts_loan = accepts };
+                return .{ .loan = child.captured_loan, .capture_free = !child.captures, .effects = child.effects, .accepts_loan = accepts };
             },
             .call => |call| {
-                const name = if (std.mem.findScalar(u8, call.name, '.')) |dot| call.name[dot + 1 ..] else call.name;
-                if (name.len != 0 and std.ascii.isUpper(name[0])) {
+                // As in specialize.Body.expr, a local wins over a constructor.
+                const callee = self.resolve(call.name);
+                if (!callee.local and constructor(call.name)) {
                     const fields = try self.a.alloc(Value, call.args.len);
                     var box: Value = .{ .fields = fields };
                     for (call.args, fields) |arg, *field| {
@@ -246,7 +279,6 @@ const Frame = struct {
                     }
                     return box;
                 }
-                const callee = self.resolve(call.name);
                 const f = callee.function;
                 const forwards = f != null and f.?.forwards();
                 if (!forwards) self.effects.include(callee.effects);
@@ -255,6 +287,13 @@ const Frame = struct {
                     const slot = if (p) |param| param.ty else input(callee.signature, i);
                     const conditional = forwards and p != null and p.?.noescape;
                     const v = try self.expr(arg, if (conditional) null else slot);
+                    // DESIGN §16, ROADMAP 0.5: Key stores both callbacks. Unlike
+                    // @noescape, they must be safe to invoke later on any worker.
+                    // Neither a parameter nor a call result proves no captures.
+                    if (f != null and f.?.keyConstructor()) {
+                        if (!v.capture_free) return self.d.fail(arg.loc, "Key callbacks must be checked, capture-free functions", .{});
+                        try v.effects.fits(self.d, arg.loc, "Key callback", .{});
+                    }
                     if (conditional) self.effects.include(v.effects);
                     if (!conditional and v.effects.native and (slot == null or !eq(slot.?.name, "fn")))
                         return self.d.fail(arg.loc, "cannot erase @native_only placement through '{s}'", .{call.name});
@@ -277,10 +316,19 @@ const Frame = struct {
 
     fn pattern(self: *Frame, p: m.Pattern, v: Value) Error!void {
         switch (p.data) {
-            .name => |name| try self.bind(name, v),
-            .constructor => |c| for (c.args, 0..) |arg, i| {
-                const field: Value = if (v.acquired) (if (eq(c.name, "Ok")) .{ .loan = v.loan } else .{}) else if (i < v.fields.len) v.fields[i] else v;
-                try self.pattern(arg, field);
+            .name => |name| if (!constructor(name)) try self.bind(name, v),
+            .constructor => |c| {
+                // DESIGN §16: the opaque policy preserves the promises checked
+                // at new, even after storage inside a dictionary parameter.
+                const policy = eq(c.name, "KeyPolicy") and eq(self.module.name, "flint/dict") and eq(self.module.path, "<flint/dict>");
+                for (c.args, 0..) |arg, i| {
+                    const field: Value = if (policy)
+                        .{ .capture_free = true }
+                    else if (v.acquired)
+                        (if (eq(c.name, "Ok")) .{ .loan = v.loan } else .{})
+                    else if (i < v.fields.len) v.fields[i] else v;
+                    try self.pattern(arg, field);
+                }
             },
             else => {},
         }
@@ -299,6 +347,10 @@ fn expectContract(source: Str, diagnostic: ?Str) !void {
         try parse(a, &d, "sqlite", "sqlite.fl", @embedFile("sqlite.fl")),
         try parse(a, &d, "flint/list", "list.fl", @embedFile("list.fl")),
         try parse(a, &d, "flint/result", "result.fl", @embedFile("result.fl")),
+        try parse(a, &d, "flint/key", "<flint/key>",
+            \\@no_suspend pub fn new(equal: @no_suspend fn(k, k) -> Bool, hash: @no_suspend fn(k) -> Int) -> Key(k) { KeyPolicy(equal, hash) }
+            \\@no_suspend pub fn int() -> Key(Int) { new(fn(a, b) { a == b }, fn(x) { x }) }
+        ),
     };
     if (diagnostic) |message| {
         try std.testing.expectError(error.InvalidProgram, check(a, &d, &modules));
@@ -328,6 +380,48 @@ test "check @noescape and @borrow where declared even without a caller" {
     try expectContract("fn save(@noescape cb: fn() -> Int) { let call = cb fn() { call() } }", "'cb' escapes");
     try expectContract("fn store(f) { f } fn bad(@borrow x: Int) { store(fn() { x + 1 }) 0 }", "escapes through store");
     try expectContract("type Pair { Pair(Int, Int) } fn read(@borrow x: Int) { case Pair(x, 7) { Pair(_, n) -> n } }", null);
+}
+
+test "Key stores only checked capture-free callbacks" {
+    const source = "import flint/key fn equal(a, b) { a == b } @no_suspend pub fn hash(x: Int) -> Int { x } ";
+    try expectContract(source ++ "fn run() { let h = hash key.new(equal, h) }", null);
+    try expectContract(source ++ "fn run() { key.new(fn(a, b) { equal(a, b) }, fn(x) { let y = x hash(y) }) }", null);
+    try expectContract(source ++ "fn run(n) { key.new(fn(a, b) { a + n == b }, hash) }", "capture-free");
+    try expectContract(source ++ "fn run(n) { let h = fn(x) { x + n } key.new(equal, case True { True -> hash False -> h }) }", "capture-free");
+    try expectContract(source ++ "fn run() { let h = hash key.new(equal, fn(x) { let g = fn(y) { h(y) } g(x) }) }", "capture-free");
+    try expectContract(source ++ "fn run() { let H = hash key.new(equal, fn(x) { H(x) }) }", "capture-free");
+    try expectContract(source ++ "fn run() { case True { True -> key.new(fn(a, b) { True }, hash) False -> key.int() } }", null);
+    try expectContract(source ++ "fn give(n) -> @no_suspend fn(Int) -> Int { fn(x) { x + n } } fn run() { key.new(equal, give(1)) }", "capture-free");
+    try expectContract(source ++ "fn run(@noescape h: @no_suspend fn(Int) -> Int) { key.new(equal, h) }", "capture-free");
+    try expectContract(source ++ "fn run() { let make = key.new make(equal, hash) }", "called directly");
+    try expectContract(source ++ "fn pass(f) { f(equal, hash) } fn run() { pass(key.new) }", "called directly");
+}
+
+test "Key callbacks are worker-safe and synchronous regardless of constructor caller" {
+    const source = "import flint/key fn equal(a, b) { a == b } @native_only @no_suspend fn native(x) { x } pub fn wait(x: Int) -> Int { x } ";
+    try expectContract(source ++ "@native_only fn run() { key.new(equal, native) }", "@native_only");
+    try expectContract(source ++ "fn run() { key.new(fn(a, b) { native(a) == b }, fn(x) { x }) }", "@native_only");
+    try expectContract(source ++ "fn run() { key.new(equal, wait) }", "may suspend");
+    try expectContract(source ++ "fn run() { key.new(equal, fn(x) { let apply = fn(f: @no_suspend fn(Int) -> Int) { f(x) } apply(wait) }) }", "may suspend");
+    try expectContract(source ++ "fn run() { key.new(equal, fn(x) { first(x) }) } fn first(x) { second(x) } fn second(x) { wait(x) }", "may suspend");
+}
+
+test "only the embedded dictionary recovers the checked KeyPolicy fields" {
+    const source =
+        \\@no_suspend fn lookup(x, h, equal: @no_suspend fn(Int, Int) -> Bool) { equal(x, h) }
+        \\@no_suspend fn get(d: Dict(Int, Int), x: Int) {
+        \\  case d { DictRoot(KeyPolicy(equal, hash), _) -> lookup(x, hash(x), equal) }
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: m.Diagnostic = .{ .allocator = a };
+    var dict = try @import("parser.zig").parse(a, &d, "flint/dict", "<flint/dict>", source);
+    try check(a, &d, &.{dict});
+    dict.path = "src/flint/dict.fl";
+    try std.testing.expectError(error.InvalidProgram, check(a, &d, &.{dict}));
+    try std.testing.expect(std.mem.find(u8, d.message, "may suspend") != null);
 }
 
 test "list traversals forward callback effects without retaining the callback" {

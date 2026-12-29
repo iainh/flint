@@ -61,14 +61,14 @@ const Type = struct {
 };
 const Binding = struct { name: Str, ty: Ty };
 const Lambda = struct { base: usize, captures: List(Binding) = .empty };
-const Use = struct { sig: Ty, target: ?*Function = null, local: bool = false, captures: []const Binding = &.{} };
+const Use = struct { sig: Ty, target: ?*Function = null, local: bool = false, collection_ctor: bool = false, captures: []const Binding = &.{} };
 const Function = struct {
     mod: usize,
     decl: m.FnDecl,
     sig: Ty,
     vars: std.StringHashMapUnmanaged(Ty) = .empty,
     uses: std.AutoHashMapUnmanaged(Expr, Use) = .empty,
-    list_patterns: std.AutoHashMapUnmanaged(*const m.Pattern, Ty) = .empty,
+    collection_patterns: std.AutoHashMapUnmanaged(*const m.Pattern, Ty) = .empty,
     index: usize = 0,
     low: usize = 0,
     done: bool = false,
@@ -87,7 +87,7 @@ const Check = struct {
     stack: List(*Function) = .empty,
     serial: usize = 0,
     families: List(*Family) = .empty,
-    lists: List(Ty) = .empty,
+    collections: List(Ty) = .empty,
     types: List(m.TypeDecl) = .empty,
     work: List(Instance) = .empty,
 
@@ -137,8 +137,10 @@ const Check = struct {
         return c.d.fail(loc, "unknown module '{s}'", .{name[0..dot]});
     }
     fn annotation(c: *Check, mod: usize, f: ?*Function, r: m.TypeRef) Error!Ty {
-        if (eq(r.name, "fn") or eq(r.name, "Result") or eq(r.name, "List")) {
-            const arity: usize = if (eq(r.name, "List")) 1 else 2;
+        const kind = collection(r.name);
+        if (kind == .Trie and !trusted(c.mods[mod].path)) return c.d.fail(r.loc, "private type 'Trie'", .{});
+        if (eq(r.name, "fn") or eq(r.name, "Result") or kind != null) {
+            const arity: usize = if (kind) |k| k.arity() else 2;
             if (if (eq(r.name, "fn")) r.args.len == 0 else r.args.len != arity) return c.d.fail(r.loc, "wrong number of type arguments for {s}", .{r.name});
             const args = try c.a.alloc(Ty, r.args.len);
             for (r.args, args) |arg, *t| t.* = try c.annotation(mod, f, arg);
@@ -187,13 +189,30 @@ const Check = struct {
         if (eq(path, "flint/string") and eq(n, "concat")) return c.ty("fn", &.{ str, str, str });
         return c.d.fail(loc, "unknown function '{s}.{s}'", .{ path, n });
     }
+    // DESIGN §§15–16: use the same scheme for fresh constructor uses and
+    // concrete fields. The policy callbacks and trie must agree on k.
+    fn ctorSig(c: *Check, name: Str, t: Ty) !Ty {
+        const k = t.args[0];
+        if (eq(name, "Cons")) return c.ty("fn", &.{ k, t, t });
+        if (eq(name, "KeyPolicy")) return c.ty("fn", &.{
+            try c.ty("fn", &.{ k, k, try c.atom("Bool") }),
+            try c.ty("fn", &.{ k, try c.atom("Int") }),
+            t,
+        });
+        if (eq(name, "DictRoot")) return c.ty("fn", &.{ try c.ty("Key", &.{k}), try c.ty("Trie", t.args), t });
+        if (eq(name, "Branch")) return c.ty("fn", &.{ t, t, t });
+        if (eq(name, "Entry")) return c.ty("fn", &.{ try c.atom("Int"), k, t.args[1], t, t });
+        if (eq(name, "SetRoot")) return c.ty("fn", &.{ try c.ty("Dict", &.{ k, try c.atom("Bool") }), t });
+        return c.ty("fn", &.{t}); // Nil, Empty or the opaque array box.
+    }
     fn lookup(c: *Check, f: *Function, loc: Loc, name: Str) Error!Use {
-        // DESIGN §15: instantiate each occurrence independently, sharing the
-        // same a across the head, tail and result of Cons(a, List(a)).
-        if (isListCtor(name)) {
-            const head = try c.atom("");
-            const list = try c.ty("List", &.{head});
-            return .{ .sig = try c.ty("fn", if (eq(name, "List$Nil")) &.{list} else &.{ head, list, list }) };
+        // Match only unqualified names in the caller's lexical module. Never
+        // install these constructors in scopes visible through imports.
+        if (collectionCtor(c.mods[f.mod].path, name)) |kind| {
+            const args = try c.a.alloc(Ty, kind.arity());
+            for (args) |*arg| arg.* = try c.atom("");
+            const t = try c.ty(@tagName(kind), args);
+            return .{ .sig = try c.ctorSig(variantName(name), t), .collection_ctor = true };
         }
         if (eq(name, "Ok") or eq(name, "Error")) {
             const res = try c.ty("Result", &.{ try c.atom(""), try c.atom("") });
@@ -219,7 +238,12 @@ const Check = struct {
     fn infer(c: *Check, f: *Function) Error!void {
         if (f.decl.body.data == .block and f.decl.body.data.block.len == 0) {
             const path = c.mods[f.mod].path;
-            if (!eq(path, "<clang>") and !(eq(path, "<sqlite>") and std.mem.startsWith(u8, f.decl.name, "sql_"))) return c.d.fail(f.decl.loc, "expected a final expression", .{});
+            const name = f.decl.name;
+            const external = eq(path, "<clang>") or
+                (eq(path, "<sqlite>") and std.mem.startsWith(u8, name, "sql_")) or
+                (eq(path, "<flint/array>") and std.mem.startsWith(u8, name, "array_")) or
+                (eq(path, "<raylib>") and std.mem.startsWith(u8, name, "ray_"));
+            if (!external) return c.d.fail(f.decl.loc, "expected a final expression", .{});
             f.done = true;
             return;
         }
@@ -255,31 +279,34 @@ const Check = struct {
         try c.families.append(c.a, fam);
         return fam;
     }
-    // Intern before resolving fields: the tail refers back to this sum,
-    // and the head may itself introduce another list or closure family.
-    fn listId(c: *Check, loc: Loc, t: Ty) Error!usize {
-        for (c.lists.items, 0..) |list, i| if (list.same(t)) return i;
-        const i = c.lists.items.len;
-        try c.lists.append(c.a, t);
-        const head = try c.ref(loc, t.args[0]);
-        const tail = try c.ref(loc, t);
+    // Intern before resolving fields: lists and tries refer back to their
+    // own sum, and keys introduce closure families for both callbacks.
+    fn collectionId(c: *Check, loc: Loc, t: Ty) Error!usize {
+        for (c.collections.items, 0..) |old, i| if (old.same(t)) return i;
+        const i = c.collections.items.len;
+        try c.collections.append(c.a, t);
+        const names = collection(t.name).?.variants();
+        const variants = try c.a.alloc(m.Variant, names.len);
+        for (names, variants) |name, *variant| {
+            const sig = try c.ctorSig(name, t);
+            const fields = try c.a.alloc(m.TypeRef, sig.args.len - 1);
+            for (fields, 0..) |*field, j| field.* = try c.ref(loc, sig.args[j]);
+            variant.* = .{ .loc = loc, .name = try fmt(c.a, "{s}{d}", .{ name, i }), .fields = fields };
+        }
         try c.types.append(c.a, .{
             .loc = loc,
             .public = false,
-            .name = try fmt(c.a, "List{d}", .{i}),
-            .variants = try c.a.dupe(m.Variant, &.{
-                .{ .loc = loc, .name = try fmt(c.a, "Nil{d}", .{i}), .fields = &.{} },
-                .{ .loc = loc, .name = try fmt(c.a, "Cons{d}", .{i}), .fields = try c.a.dupe(m.TypeRef, &.{ head, tail }) },
-            }),
+            .name = try fmt(c.a, "{s}{d}", .{ t.name, i }),
+            .variants = variants,
         });
         return i;
     }
-    fn listCtor(c: *Check, loc: Loc, name: Str, t: Ty) !Str {
-        return fmt(c.a, "0:0closures.{s}{d}", .{ if (eq(name, "List$Nil")) "Nil" else "Cons", try c.listId(loc, t) });
+    fn ctorRef(c: *Check, loc: Loc, name: Str, t: Ty) !Str {
+        return fmt(c.a, "0:0closures.{s}{d}", .{ variantName(name), try c.collectionId(loc, t) });
     }
     fn ref(c: *Check, loc: Loc, t: Ty) Error!m.TypeRef {
         if (eq(t.name, "fn")) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, t)).name}) };
-        if (eq(t.name, "List")) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.List{d}", .{try c.listId(loc, t)}) };
+        if (collection(t.name) != null) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.{s}{d}", .{ t.name, try c.collectionId(loc, t) }) };
         const args = try c.a.alloc(m.TypeRef, t.args.len);
         for (t.args, args) |v, *r| r.* = try c.ref(loc, v);
         return .{ .name = t.name, .loc = loc, .args = args };
@@ -291,8 +318,43 @@ const Check = struct {
     }
 };
 
-fn isListCtor(name: Str) bool {
-    return eq(name, "List$Nil") or eq(name, "List$Cons");
+const Collection = enum {
+    List,
+    Key,
+    Dict,
+    Trie,
+    Set,
+    Array,
+
+    fn arity(kind: Collection) usize {
+        return if (kind == .Dict or kind == .Trie) 2 else 1;
+    }
+    fn variants(kind: Collection) []const Str {
+        return switch (kind) {
+            .List => &.{ "Nil", "Cons" },
+            .Key => &.{"KeyPolicy"},
+            .Dict => &.{"DictRoot"},
+            .Trie => &.{ "Empty", "Branch", "Entry" },
+            .Set => &.{"SetRoot"},
+            .Array => &.{"ArrayBox"},
+        };
+    }
+};
+fn collection(name: Str) ?Collection {
+    return std.meta.stringToEnum(Collection, name);
+}
+fn trusted(path: Str) bool {
+    return eq(path, "<flint/key>") or eq(path, "<flint/dict>") or eq(path, "<flint/set>");
+}
+fn variantName(name: Str) Str {
+    return if (std.mem.startsWith(u8, name, "List$")) name[5..] else name;
+}
+fn collectionCtor(path: Str, name: Str) ?Collection {
+    if (eq(name, "List$Nil") or eq(name, "List$Cons")) return .List;
+    if (trusted(path)) for ([_]Collection{ .Key, .Dict, .Trie, .Set }) |kind| {
+        for (kind.variants()) |variant| if (eq(name, variant)) return kind;
+    };
+    return null;
 }
 fn constructor(name: Str) bool {
     const start = if (std.mem.findScalarLast(u8, name, '.')) |dot| dot + 1 else 0;
@@ -337,7 +399,7 @@ const Body = struct {
         const use = try c.lookup(b.f, p.loc, name);
         if (use.sig.args.len != args.len + 1) return c.d.fail(p.loc, "pattern '{s}' expects {d} fields", .{ name, use.sig.args.len - 1 });
         try c.unify(p.loc, t, use.sig.result());
-        if (isListCtor(name)) try b.f.list_patterns.put(c.a, p, use.sig.result());
+        if (use.collection_ctor) try b.f.collection_patterns.put(c.a, p, use.sig.result());
         for (args, 0..) |*arg, i| try b.pattern(arg, use.sig.args[i]);
     }
     fn expr(b: *Body, e: Expr) Error!Ty {
@@ -352,7 +414,10 @@ const Body = struct {
             .name => |n| {
                 if (try b.find(n)) |t| return t;
                 const use = try c.lookup(b.f, loc, n);
-                if (constructor(n) and use.sig.args.len == 1) return use.sig.result();
+                if (constructor(n) and use.sig.args.len == 1) {
+                    if (use.collection_ctor) try b.f.uses.put(c.a, e, use);
+                    return use.sig.result();
+                }
                 try b.f.uses.put(c.a, e, use);
                 return use.sig;
             },
@@ -481,7 +546,8 @@ const Instance = struct {
         out.body = try inst.expr(c, out.body);
         try c.scopes[inst.f.mod].output.append(c.a, out);
     }
-    fn callee(c: *Check, name: Str, use: Use, sig: Ty) !Str {
+    fn callee(c: *Check, loc: Loc, name: Str, use: Use, sig: Ty) !Str {
+        if (use.collection_ctor) return c.ctorRef(loc, name, sig.result());
         const target = use.target orelse return name;
         const n = try c.instance(target, sig);
         if (std.mem.findScalar(u8, name, '.')) |dot| return fmt(c.a, "{s}{s}", .{ name[0 .. dot + 1], n });
@@ -517,7 +583,7 @@ const Instance = struct {
         // Keep the lifted body in its lexical module. In particular the
         // original constructor reference still goes through sema's privacy
         // checks. Only the dispatcher receives a privileged generated name.
-        const body = if (e.data == .lambda) try inst.expr(c, e.data.lambda.body) else try c.node(loc, .{ .call = .{ .name = try callee(c, e.data.name, use, sig), .args = args } });
+        const body = if (e.data == .lambda) try inst.expr(c, e.data.lambda.body) else try c.node(loc, .{ .call = .{ .name = try callee(c, loc, e.data.name, use, sig), .args = args } });
         try c.scopes[inst.f.mod].output.append(c.a, .{ .loc = loc, .public = false, .name = lifted, .params = params, .result = try c.ref(loc, sig.result()), .body = body });
         const target = try fmt(c.a, "0:{s}.{s}", .{ c.mods[inst.f.mod].name, lifted });
         try fam.variants.append(c.a, .{ .loc = loc, .name = tag, .fields = fields });
@@ -525,11 +591,14 @@ const Instance = struct {
         return c.node(loc, .{ .call = .{ .name = try fmt(c.a, "0:0closures.{s}", .{tag}), .args = values } });
     }
     // Maranget (2007), as in sema.exhaustive: preserve each nested column
-    // of the pattern matrix. Only replace the list constructor identities.
+    // of the pattern matrix. Only replace collection constructor identities.
     fn pattern(inst: *Instance, c: *Check, p: *const m.Pattern) Error!m.Pattern {
-        if (p.data != .constructor or inst.f.list_patterns.count() == 0) return p.*;
+        if (inst.f.collection_patterns.count() == 0) return p.*;
+        const ty = inst.f.collection_patterns.get(p);
+        if (p.data == .name and ty != null) return .{ .loc = p.loc, .data = .{ .name = try c.ctorRef(p.loc, p.data.name, try c.substitute(ty.?, &inst.sub, true)) } };
+        if (p.data != .constructor) return p.*;
         const k = p.data.constructor;
-        const name = if (inst.f.list_patterns.get(p)) |t| try c.listCtor(p.loc, k.name, try c.substitute(t, &inst.sub, true)) else k.name;
+        const name = if (ty) |t| try c.ctorRef(p.loc, k.name, try c.substitute(t, &inst.sub, true)) else k.name;
         const args = try c.a.alloc(m.Pattern, k.args.len);
         for (k.args, args) |*arg, *out| out.* = try inst.pattern(c, arg);
         return .{ .loc = p.loc, .data = .{ .constructor = .{ .name = name, .args = args } } };
@@ -539,7 +608,14 @@ const Instance = struct {
         switch (e.data) {
             .unsafe_block => |x| return inst.expr(c, x),
             .int, .string => return e,
-            .name, .lambda => return inst.closure(c, e, inst.f.uses.get(e) orelse return e),
+            .name, .lambda => {
+                const use = inst.f.uses.get(e) orelse return e;
+                if (use.collection_ctor and use.sig.args.len == 1) {
+                    const t = try c.substitute(use.sig.result(), &inst.sub, true);
+                    return c.node(loc, .{ .name = try c.ctorRef(loc, e.data.name, t) });
+                }
+                return inst.closure(c, e, use);
+            },
             .call => |x| {
                 const use = inst.f.uses.get(e).?;
                 const sig = try c.substitute(use.sig, &inst.sub, true);
@@ -547,7 +623,7 @@ const Instance = struct {
                 const name = if (use.local) blk: {
                     args[0] = try c.node(loc, .{ .name = x.name });
                     break :blk try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, sig)).apply});
-                } else if (isListCtor(x.name)) try c.listCtor(loc, x.name, sig.result()) else try callee(c, x.name, use, sig);
+                } else try callee(c, loc, x.name, use, sig);
                 for (x.args, args[args.len - x.args.len ..]) |v, *arg| arg.* = try inst.expr(c, v);
                 return c.node(loc, .{ .call = .{ .name = name, .args = args } });
             },
@@ -581,7 +657,7 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Modul
         const types = try a.dupe(m.TypeDecl, mod.types);
         out[i].types = types;
         for (types) |*t| {
-            if (eq(t.name, "List")) return d.fail(t.loc, "duplicate type 'List'", .{});
+            if (collection(t.name) != null) return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
             const variants = try a.dupe(m.Variant, t.variants);
             t.variants = variants;
             const result = try c.atom(try fmt(a, "0:{s}.{s}", .{ mod.name, t.name }));
@@ -622,7 +698,7 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Modul
         }
     }
     for (c.scopes, 0..) |scope, i| out[i].functions = scope.output.items;
-    if (c.families.items.len == 0 and c.lists.items.len == 0) return out[0..modules.len];
+    if (c.families.items.len == 0 and c.collections.items.len == 0) return out[0..modules.len];
     var dispatch: List(m.FnDecl) = .empty;
     var i: usize = 0;
     while (i < c.families.items.len) : (i += 1) try c.families.items[i].emit(&c, &dispatch);
@@ -720,4 +796,77 @@ test "list constraints, element visibility and nested coverage" {
     );
     try std.testing.expectError(error.InvalidProgram, @import("sema.zig").lower(a, &d, try lower(a, &d, &.{partial})));
     try std.testing.expect(std.mem.find(u8, d.message, "non-exhaustive") != null);
+}
+
+test "collection helpers specialize nested trie patterns and policy callbacks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const key = try parse(a, &d, "flint/key", "<flint/key>",
+        \\pub fn make(equal: fn(k, k) -> Bool, hash: fn(k) -> Int) -> Key(k) { KeyPolicy(equal, hash) }
+    );
+    const dict = try parse(a, &d, "flint/dict", "<flint/dict>",
+        \\pub fn single(policy: Key(k), x: k, y: v) -> Dict(k, v) {
+        \\  case policy { KeyPolicy(_, hash) -> DictRoot(policy, Branch(Entry(hash(x), x, y, Empty), Empty)) }
+        \\}
+        \\pub fn first(d: Dict(k, v), fallback: v) -> v {
+        \\  case d {
+        \\    DictRoot(_, Branch(Entry(_, _, value, Empty), Empty)) -> value
+        \\    _ -> fallback
+        \\  }
+        \\}
+    );
+    const set = try parse(a, &d, "flint/set", "<flint/set>",
+        \\import flint/dict
+        \\pub fn single(policy: Key(k), x: k) -> Set(k) { SetRoot(dict.single(policy, x, True)) }
+    );
+    const main = try parse(a, &d, "main", "main.fl",
+        \\import flint/key
+        \\import flint/dict
+        \\import flint/set
+        \\pub fn main() -> Int {
+        \\  let policy = key.make(fn(x, y) { x == y }, fn(x) { x + 1 })
+        \\  set.single(policy, 2)
+        \\  dict.first(dict.single(policy, 3, ["value"]), [])
+        \\  dict.first(dict.single(policy, 4, 9), 0)
+        \\}
+    );
+    _ = try @import("sema.zig").lower(a, &d, try lower(a, &d, &.{ main, key, dict, set }));
+    for ([_]Str{
+        "fn bad(x: Trie(Int, Bool)) { x }",
+        "fn bad(x: Dict(Int)) { x }",
+        "fn bad(x) { case x { DictRoot(_, _) -> 1 } }",
+        "import flint/dict\nfn bad(x) { case x { dict.DictRoot(_, _) -> 1 } }",
+        "import flint/key\nfn bad() { key.KeyPolicy }",
+        "fn bad() { Empty }",
+        "fn bad() { ArrayBox }",
+    }) |source| {
+        const bad = try parse(a, &d, "main", "main.fl", source);
+        try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{ bad, key, dict }));
+    }
+}
+
+test "opaque array instances and bodyless declarations require trusted paths and prefixes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const array = try parse(a, &d, "flint/array", "<flint/array>",
+        \\@native_only @no_suspend fn array_one(x: a) -> Array(a) {}
+        \\fn examples() -> Int { array_one(1) array_one("s") 0 }
+    );
+    const ray = try parse(a, &d, "raylib", "<raylib>", "@native_only @no_suspend fn ray_end() -> Nil {}");
+    const out = try lower(a, &d, &.{ array, ray });
+    const instances = out[0].functions[1..];
+    try std.testing.expectEqual(2, instances.len);
+    try std.testing.expectEqualStrings("0spec0_array_one", instances[0].name);
+    try std.testing.expect(!eq(instances[0].result.?.name, instances[1].result.?.name));
+    try std.testing.expectEqualStrings("ray_end", out[1].functions[0].name);
+    for ([_]Str{ "main.fl", "<raylib>" }) |path| {
+        const bad = try parse(a, &d, "flint/array", path, "@native_only @no_suspend fn array_one() -> Nil {}");
+        try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{bad}));
+    }
 }

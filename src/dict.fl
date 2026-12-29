@@ -1,0 +1,159 @@
+// DESIGN §24 and Steindorfer & Vinju, https://ir.cwi.nl/pub/24029/24029B.pdf
+// Use one hash bit per branch instead of packed arrays. Every Entry chain
+// holds one full hash and at most one binding per equal key. Only the path
+// to an edit and the affected bucket prefix need new nodes.
+@no_suspend
+pub fn new(policy: Key(k)) -> Dict(k, v) {
+  DictRoot(policy, Empty)
+}
+
+// Read low bits first. Division truncates towards zero (DESIGN §14), so
+// complement negative hashes before dividing and invert the selected bit.
+// -1 - hash fits even for minInt. Zero denotes the sign bit, since 2^63
+// cannot be represented and distinct hashes must diverge by that point.
+fn right(hash: Int, bit: Int) -> Bool {
+  case bit {
+    0 -> hash < 0
+    _ -> case hash < 0 {
+      True -> (-1 - hash) / bit % 2 == 0
+      False -> hash / bit % 2 != 0
+    }
+  }
+}
+
+fn next(bit: Int) -> Int {
+  case bit {
+    4611686018427387904 -> 0
+    _ -> bit * 2
+  }
+}
+
+@no_suspend
+pub fn get(d: Dict(k, v), item: k) -> Result(v, Nil) {
+  case d {
+    DictRoot(KeyPolicy(equal, hash), root) -> lookup(root, item, hash(item), 1, equal)
+  }
+}
+
+fn lookup(node: Trie(k, v), item: k, hash: Int, bit: Int, equal: @no_suspend fn(k, k) -> Bool) -> Result(v, Nil) {
+  case node {
+    Empty -> Error(Nil)
+    Branch(low, high) -> case right(hash, bit) {
+      False -> lookup(low, item, hash, next(bit), equal)
+      True -> lookup(high, item, hash, next(bit), equal)
+    }
+    Entry(h, key, value, rest) -> case h == hash {
+      False -> Error(Nil)
+      True -> case equal(key, item) {
+        True -> Ok(value)
+        False -> lookup(rest, item, hash, bit, equal)
+      }
+    }
+  }
+}
+
+@no_suspend
+pub fn insert(d: Dict(k, v), item: k, value: v) -> Dict(k, v) {
+  update(d, item, Ok(value))
+}
+
+@no_suspend
+pub fn delete(d: Dict(k, v), item: k) -> Dict(k, v) {
+  update(d, item, Error(Nil))
+}
+
+fn update(d: Dict(k, v), item: k, change: Result(v, Nil)) -> Dict(k, v) {
+  case d {
+    DictRoot(policy, root) -> case policy {
+      KeyPolicy(equal, hash) -> DictRoot(policy, edit(root, item, hash(item), 1, equal, change))
+    }
+  }
+}
+
+fn edit(node: Trie(k, v), item: k, hash: Int, bit: Int, equal: @no_suspend fn(k, k) -> Bool, change: Result(v, Nil)) -> Trie(k, v) {
+  case node {
+    Empty -> case change {
+      Ok(value) -> Entry(hash, item, value, Empty)
+      Error(_) -> Empty
+    }
+    Branch(low, high) -> case right(hash, bit) {
+      False -> branch(edit(low, item, hash, next(bit), equal, change), high)
+      True -> branch(low, edit(high, item, hash, next(bit), equal, change))
+    }
+    Entry(h, _, _, _) -> case h == hash {
+      True -> bucket(node, item, hash, change, position(node, item, equal, 0), Empty)
+      False -> case change {
+        Error(_) -> node
+        Ok(value) -> split(node, h, Entry(hash, item, value, Empty), hash, bit)
+      }
+    }
+  }
+}
+
+// A bucket can move up because it retains the full hash. Promoting a
+// branch would change which bit it tests and strand its descendants.
+fn branch(low: Trie(k, v), high: Trie(k, v)) -> Trie(k, v) {
+  case low {
+    Empty -> case high {
+      Branch(_, _) -> Branch(low, high)
+      _ -> high
+    }
+    Entry(_, _, _, _) -> case high {
+      Empty -> low
+      _ -> Branch(low, high)
+    }
+    Branch(_, _) -> Branch(low, high)
+  }
+}
+
+fn split(a: Trie(k, v), ha: Int, b: Trie(k, v), hb: Int, bit: Int) -> Trie(k, v) {
+  case right(ha, bit) {
+    False -> case right(hb, bit) {
+      True -> Branch(a, b)
+      False -> Branch(split(a, ha, b, hb, next(bit)), Empty)
+    }
+    True -> case right(hb, bit) {
+      False -> Branch(b, a)
+      True -> Branch(Empty, split(a, ha, b, hb, next(bit)))
+    }
+  }
+}
+
+// Scan without allocating. A miss (-1) lets insertion share the entire
+// bucket. A hit copies only the prefix, using tail calls even when the
+// policy maps every key to the same hash. Bucket order is private.
+fn position(node: Trie(k, v), item: k, equal: @no_suspend fn(k, k) -> Bool, index: Int) -> Int {
+  case node {
+    Entry(_, key, _, rest) -> case equal(key, item) {
+      True -> index
+      False -> position(rest, item, equal, index + 1)
+    }
+    _ -> -1
+  }
+}
+
+fn bucket(node: Trie(k, v), item: k, hash: Int, change: Result(v, Nil), index: Int, prefix: Trie(k, v)) -> Trie(k, v) {
+  case index {
+    -1 -> case change {
+      Ok(value) -> Entry(hash, item, value, node)
+      Error(_) -> node
+    }
+    _ -> case node {
+      Entry(_, key, old, rest) -> case index {
+        0 -> case change {
+          Ok(value) -> restore(prefix, Entry(hash, item, value, rest))
+          Error(_) -> restore(prefix, rest)
+        }
+        _ -> bucket(rest, item, hash, change, index - 1, Entry(hash, key, old, prefix))
+      }
+      _ -> node
+    }
+  }
+}
+
+fn restore(prefix: Trie(k, v), suffix: Trie(k, v)) -> Trie(k, v) {
+  case prefix {
+    Entry(h, key, value, rest) -> restore(rest, Entry(h, key, value, suffix))
+    _ -> suffix
+  }
+}

@@ -1,0 +1,12 @@
+// DESIGN §16: equal keys must have the same hash. Both callbacks must
+// give stable answers for as long as any snapshot uses this policy.
+@no_suspend
+pub fn new(equal: @no_suspend fn(k, k) -> Bool, hash: @no_suspend fn(k) -> Int) -> Key(k) {
+  KeyPolicy(equal, hash)
+}
+
+// The trie consumes all 64 bits, so distinct integers never share a bucket.
+@no_suspend
+pub fn int() -> Key(Int) {
+  new(fn(a, b) { a == b }, fn(n) { n })
+}
