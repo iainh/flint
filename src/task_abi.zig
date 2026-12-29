@@ -1,0 +1,52 @@
+//! DESIGN §§13, 17–18. A closure is a tagged environment, not a code
+//! pointer. Pass the apply function for its concrete arrow alongside it.
+//! The scheduler also needs the payload layouts after stripping List/Result.
+const std = @import("std");
+const m = @import("model.zig");
+
+const Dispatch = struct {
+    name: m.Str,
+    apply: ?m.Str = null,
+    flags: [4]u64 = @splat(0),
+    count: usize = 0,
+    unlimited: bool = false,
+
+    pub fn arity(d: Dispatch, n: usize) usize {
+        return n + @as(usize, @intFromBool(d.unlimited)) + @as(usize, @intFromBool(d.apply != null)) + d.count;
+    }
+};
+
+pub fn dispatch(p: m.Program, f: m.Function, call: @FieldType(@FieldType(m.Inst, "op"), "call")) ?Dispatch {
+    if (call.target != .foreign) return null;
+    const name = call.target.foreign;
+    if (!std.mem.startsWith(u8, name, "fl_task_0spec")) return null;
+    if (std.mem.endsWith(u8, name, "_await")) return .{ .name = "fl_task_await_run" };
+    if (std.mem.endsWith(u8, name, "_discard")) return .{ .name = "fl_task_discard_run" };
+    const scope = std.mem.endsWith(u8, name, "_scope");
+    const closure = f.values[call.args[if (scope) 0 else 1]];
+    for (p.functions) |apply| {
+        const params = apply.blocks[0].params;
+        if (params.len == 0 or apply.values[params[0]] != closure or
+            !std.mem.startsWith(u8, apply.symbol, std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"}))) continue;
+        if (scope) return .{ .name = "fl_task_scope_run", .apply = apply.symbol };
+        if (std.mem.endsWith(u8, name, "_start")) return .{
+            .name = "fl_task_start_run",
+            .apply = apply.symbol,
+            .flags = .{ @intFromBool(m.managed(apply.result)), 0, 0, 0 },
+            .count = 1,
+        };
+        const fallible = std.mem.endsWith(u8, name, "_try_map") or std.mem.endsWith(u8, name, "_try_map_limit");
+        const variants = p.types[apply.result].variants;
+        return .{
+            .name = "fl_task_map_run",
+            .apply = apply.symbol,
+            .unlimited = call.args.len == 2,
+            .count = 4,
+            .flags = .{
+                @intFromBool(fallible),                                                  @intFromBool(m.managed(apply.values[params[1]])),
+                @intFromBool(m.managed(if (fallible) variants[0][0] else apply.result)), @intFromBool(fallible and m.managed(variants[1][0])),
+            },
+        };
+    }
+    unreachable; // specialize emits one dispatcher per concrete arrow.
+}

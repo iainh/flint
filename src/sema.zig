@@ -686,7 +686,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             for (t.variants, variants, 0..) |variant, *fields, tag| {
                 if (variant.fields.len > 64) return d.fail(variant.loc, "at most 64 fields per variant", .{});
                 const handle = (eq(mod.path, "<sqlite>") and (eq(t.name, "Connection") or eq(t.name, "Statement"))) or
-                    (eq(mod.path, "<flint/task>") and (eq(t.name, "Scope") or eq(t.name, "Handle")));
+                    (eq(mod.path, "<flint/task>") and (eq(t.name, "Scope") or std.mem.startsWith(u8, t.name, "Handle$")));
                 try c.declare(variant.loc, variant.name, .{ .public = t.public and !handle, .kind = .{ .ctor = .{ .ty = ty, .tag = id(tag) } } });
                 const ts = try a.alloc(Ty, variant.fields.len);
                 for (variant.fields, ts) |ref, *field| field.* = try c.typeRef(ref);

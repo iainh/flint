@@ -2,9 +2,6 @@
 #include "pool.h"
 #include <stdlib.h>
 
-extern Word fl_invoke_scope(Word body, Word owner);
-extern Word fl_invoke_child(Word work);
-
 // DESIGN §17, after Eio switches: the scope owns the join, while a handle
 // grants one read. Only the owning body touches the linked list. The group
 // lock publishes each record to a worker and its result back to the waiter.
@@ -12,8 +9,9 @@ typedef struct Child Child;
 struct Child {
     Child *next;
     FlGroup *group;
+    Word (*invoke)(Word);
     Word work, value;
-    int ready;
+    _Bool ready, consumed, managed;
 };
 
 typedef struct {
@@ -28,18 +26,18 @@ static Word refused(void) {
 
 static void run_child(void *ctx) {
     Child *child = ctx;
-    child->value = fl_invoke_child(child->work);
+    child->value = child->invoke(child->work);
     child->ready = 1;
 }
 
-Word fl_task_scope(Word body) {
+Word fl_task_scope_run(Word body, Word (*invoke)(Word, Word)) {
     Scope scope = {.group = fl_group_new()};
     if (!scope.group) {
         fl_drop(body);
         return refused();
     }
     Word owner = fl_make(0, 1, 0, (Word[]){(Word)&scope});
-    Word result = fl_invoke_scope(body, owner);
+    Word result = invoke(body, owner);
     int success = fl_group_join(scope.group);
     while (scope.children) {
         Child *child = scope.children;
@@ -47,6 +45,7 @@ Word fl_task_scope(Word body) {
         // A skipped callback never consumed its environment. No worker
         // can still be reading a borrowed capture after the group join.
         if (!child->ready) fl_drop(child->work);
+        else if (child->managed) fl_drop(child->value);
         free(child);
     }
     if (success) return result;
@@ -54,12 +53,14 @@ Word fl_task_scope(Word body) {
     return refused();
 }
 
-Word fl_task_start(Word owner, Word work) {
+Word fl_task_start_run(Word owner, Word work, Word (*invoke)(Word), Word managed) {
     Scope *scope = (Scope *)fl_field(owner, 0);
     fl_drop(owner);
     Child *child = calloc(1, sizeof *child);
     if (child) {
         child->group = scope->group;
+        child->invoke = invoke;
+        child->managed = managed;
         child->work = work;
         child->next = scope->children;
         scope->children = child;
@@ -73,16 +74,28 @@ Word fl_task_start(Word owner, Word work) {
     return fl_make(0, 1, 0, (Word[]){(Word)child});
 }
 
-Word fl_task_await(Word handle) {
+// DESIGN §17: discard consumes the right, but leaves ownership of any
+// eventual result with the scope. Only the body accesses consumed.
+static Child *consume(Word handle) {
     Child *child = (Child *)fl_field(handle, 0);
     fl_drop(handle);
+    if (!child || child->consumed) return NULL;
+    child->consumed = 1;
+    return child;
+}
+
+Word fl_task_await_run(Word handle) {
+    Child *child = consume(handle);
     if (!child) return refused();
     fl_group_wait(child->group, child);
     if (fl_group_cancelled(child->group) || !child->ready) return refused();
-    return fl_make(0, 1, 0, &child->value);
+    // rt.h: the Ok box takes the managed reference, if any.
+    Word result = fl_make(0, 1, child->managed, &child->value);
+    child->managed = 0;
+    return result;
 }
 
-Word fl_task_discard(Word handle) {
-    fl_drop(handle);
+Word fl_task_discard_run(Word handle) {
+    consume(handle);
     return 0; // Nil; the parent still drains the job.
 }

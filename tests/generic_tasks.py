@@ -1,0 +1,181 @@
+"""Flint 0.14: python3 tests/generic_tasks.py path/to/flint [--arm64]."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class GenericTasks(unittest.TestCase):
+    def compare(self, source, expected='', *, reject=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            manifest = 'name = "probe"\nversion = "0.1.0"\n'
+            if 'import sqlite' in source:
+                manifest += '[c.sqlite]\nheaders = ["sqlite3.h"]\nlink = ["sqlite3"]\n'
+            (project / 'flint.toml').write_text(manifest)
+            (project / 'src').mkdir()
+            (project / 'src/main.fl').write_text(source)
+            builds = ([], ['--release'])
+            command = [project / 'build/probe']
+            if ARM64:
+                target = 'aarch64-linux-musl'
+                builds = (['--release', '--target', target],)
+                command = ['qemu-aarch64', project / 'build' / target / 'release/probe']
+            for flags in builds:
+                with self.subTest(flags=flags):
+                    p = subprocess.run([FLINT, 'build', *flags], cwd=project,
+                                       capture_output=True, text=True, timeout=180 if ARM64 else 30)
+                    if reject is not None:
+                        self.assertEqual((p.returncode, p.stdout), (1, ''), p.stderr)
+                        self.assertRegex(p.stderr, rf'(?i)main\.fl:\d+:\d+: .*({reject})')
+                        continue
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    for workers in ('1', '2'):
+                        with self.subTest(workers=workers):
+                            p = subprocess.run(command, cwd=project,
+                                               env=dict(os.environ, FLINT_WORKERS=workers),
+                                               capture_output=True, text=True, timeout=20)
+                            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, expected, ''))
+
+    def test_mixed_signatures(self):
+        # DESIGN §§17–18: map and all retain every application error in order.
+        # Give each try_ group only one failing child: observation order can vary.
+        # Keep all signatures in one binary so dispatch cannot assume one layout.
+        self.compare('''import flint/array
+import flint/io
+import flint/list
+import flint/string
+import flint/task
+
+type Source { Source(String, Int) }
+type Module { Module(String) }
+type Diagnostic { Diagnostic(String, Int) }
+
+fn parse(src: Source) -> Result(Module, Diagnostic) {
+  case src {
+    Source(name, line) -> case line {
+      0 -> Ok(Module(string.concat("module:", name)))
+      _ -> Error(Diagnostic(string.concat("bad:", name), line))
+    }
+  }
+}
+@native_only fn show(rows: Result(List(Result(Module, Diagnostic)), task.RuntimeFailure)) -> Nil {
+  case rows {
+    Ok(xs) -> list.fold(xs, Nil, fn(_, x) {
+      case x {
+        Ok(Module(name)) -> io.println(name)
+        Error(Diagnostic(name, line)) -> { io.println(name) io.println_int(line) }
+      }
+    })
+    Error(_) -> io.println("runtime failure")
+  }
+}
+@native_only fn checked(rows: Result(List(Module), task.Failure(Diagnostic))) -> Nil {
+  case rows {
+    Ok(xs) -> list.fold(xs, Nil, fn(_, x) { case x { Module(name) -> io.println(name) } })
+    Error(task.ChildFailed(Diagnostic(name, line))) -> {
+      io.println(string.concat("child:", name))
+      io.println_int(line)
+    }
+    Error(task.InvalidConcurrency(n)) -> io.println_int(n)
+    Error(task.LaunchFailed) -> io.println("launch failed")
+  }
+}
+
+// RuntimeFailure must still unify with Failure(Int) for integer callers.
+fn numbers() -> Result(List(Int), task.Failure(Int)) {
+  task.map([7, 3], fn(n) { n * 2 })
+}
+// DESIGN §17: discard consumes the right, but the scope still joins the child.
+fn scoped(name: String) -> Result(Array(String), task.RuntimeFailure) {
+  task.scope(fn(s) {
+    let first = task.start(s, fn() { string.concat(name, "!") })
+    let unused = task.start(s, fn() { parse(Source(name, 42)) })
+    task.discard(unused)
+    case task.await(first) {
+      Error(e) -> Error(e)
+      Ok(label) -> {
+        let next = task.start(s, fn() { array.new(2, label) })
+        task.await(next)
+      }
+    }
+  })
+}
+@native_only pub fn main() -> Nil {
+  let name = string.concat("al", "pha")
+  let a = Source(name, 0)
+  let b = Source("beta", 9)
+  let c = Source("gamma", 0)
+  let d = Source("delta", 2)
+  show(task.map([b, a, d, c], parse))
+  show(task.all { parse(c), parse(d), parse(b) })
+  checked(task.try_map([a, b, c], parse))
+  checked(task.try_map_limit([c, a], parse, concurrency: 2))
+  checked(task.try_all { parse(a), parse(d) })
+  checked(task.try_all { parse(a), parse(c) })
+  case numbers() {
+    Ok(xs) -> list.fold(xs, Nil, fn(_, x) { io.println_int(x) })
+    Error(_) -> io.println("numbers failed")
+  }
+  case task.map_limit(["x", "yz"], fn(s) { string.concat(name, s) }, concurrency: 1) {
+    Ok(xs) -> list.fold(xs, Nil, fn(_, x) { io.println(x) })
+    Error(_) -> io.println("map failed")
+  }
+  case scoped(name) {
+    Ok(xs) -> case array.get(xs, 1) {
+      Ok(label) -> io.println(label)
+      Error(_) -> io.println("bounds")
+    }
+    Error(_) -> io.println("scope failed")
+  }
+  io.println(name)
+}
+''', 'bad:beta\n9\nmodule:alpha\nbad:delta\n2\nmodule:gamma\n'
+     'module:gamma\nbad:delta\n2\nbad:beta\n9\n'
+     'child:bad:beta\n9\nmodule:gamma\nmodule:alpha\n'
+     'child:bad:delta\n2\nmodule:alpha\nmodule:gamma\n'
+     '14\n6\nalphax\nalphayz\nalpha!\nalpha\n')
+
+    def test_unsafe_worker_data(self):
+        # DESIGN §§16–18: a function type cannot prove its hidden captures
+        # shareable. Test the data path, independent of the worker's captures.
+        self.compare('''import flint/task
+type Box { Box(fn(Int) -> Int) }
+fn identity(n: Int) -> Int { n }
+fn run(items: List(Box)) -> Nil {
+  let rows = task.map(items, fn(_) { 1 })
+  Nil
+}
+@native_only pub fn main() -> Nil { run([Box(identity)]) }
+''', reject='shareable|worker.safe|transfer|sendable')
+
+        for expr in ('task.map([1], fn(_) { Box(identity) })',
+                     'task.try_map([1], fn(_) { Error(Box(identity)) })',
+                     'task.scope(fn(s) { let h = task.start(s, fn() { identity }) task.await(h) })'):
+            with self.subTest(expr=expr):
+                self.compare('''import flint/task
+type Box(a) { Box(a) }
+fn identity(n: Int) -> Int { n }
+pub fn main() -> Nil { let rows = ''' + expr + ' Nil }', reject='shareable')
+
+    @unittest.skipIf('--arm64' in sys.argv, 'SQLite bindings require the host target')
+    def test_nested_statement(self):
+        self.compare('''import flint/task
+import sqlite
+type Box(a) { Box(a) }
+fn run(xs: List(Box(Array(sqlite.Statement)))) {
+  task.map(xs, fn(_) { 1 })
+}
+pub fn main() -> Nil { Nil }
+''', reject='shareable')
+
+
+if __name__ == '__main__':
+    FLINT = Path(sys.argv.pop(1)).resolve()
+    ARM64 = '--arm64' in sys.argv
+    if ARM64:
+        sys.argv.remove('--arm64')
+    unittest.main()

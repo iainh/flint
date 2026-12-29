@@ -197,6 +197,15 @@ const Emitter = struct {
                 try w.print("%v{d} = call i64 @fl_make(i64 {d}, i64 {d}, i64 {d}, ptr {s})\n", .{ v, box.tag, box.args.len, mask, if (box.args.len == 0) "null" else "%fields" });
             },
             .call => |c| {
+                if (@import("task_abi.zig").dispatch(e.p, f, c)) |d| {
+                    try e.imports.put(e.a, d.name, d.arity(c.args.len));
+                    try w.print("%v{d} = call i64 @{s}(", .{ v, d.name });
+                    try e.arguments(c.args);
+                    if (d.unlimited) try w.print(", i64 {d}", .{std.math.maxInt(i64)});
+                    if (d.apply) |symbol| try w.print(", i64 ptrtoint (ptr @{s} to i64)", .{symbol});
+                    for (d.flags[0..d.count]) |flag| try w.print(", i64 {d}", .{flag});
+                    return w.writeAll(")\n");
+                }
                 const name = switch (c.target) {
                     .function => |id| e.p.functions[id].symbol,
                     .foreign => |s| s,

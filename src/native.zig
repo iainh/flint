@@ -3,6 +3,7 @@
 const std = @import("std");
 const m = @import("model.zig");
 const tail = @import("tail.zig");
+const tasks = @import("task_abi.zig");
 const cpu = @import("target.zig");
 const Object = @import("object.zig");
 const Cache = @import("cache.zig").Cache;
@@ -31,7 +32,7 @@ fn calls(inst: m.Inst) bool {
     };
 }
 
-fn allocate(a: Allocator, f: m.Function, homes: []Home) !usize {
+fn allocate(a: Allocator, p: m.Program, f: m.Function, homes: []Home) !usize {
     const live = try a.alloc(Interval, homes.len);
     @memset(live, .{});
     var region: usize = 1;
@@ -48,7 +49,8 @@ fn allocate(a: Allocator, f: m.Function, homes: []Home) !usize {
                 },
                 .make, .call => {
                     const vs = if (inst.op == .make) inst.op.make.args else inst.op.call.args;
-                    outgoing = @max(outgoing, if (inst.op == .make) vs.len else vs.len -| args.len);
+                    const n = if (inst.op == .make) vs.len else if (tasks.dispatch(p, f, inst.op.call)) |d| d.arity(vs.len) -| args.len else vs.len -| args.len;
+                    outgoing = @max(outgoing, n);
                     for (vs) |v| live[v].use(region, i);
                 },
             }
@@ -248,7 +250,23 @@ const Encoder = struct {
             },
             .call => |c| {
                 try e.callArgs(c.args);
-                try e.obj.call(switch (c.target) {
+                if (tasks.dispatch(e.p, e.f, c)) |d| {
+                    if (d.unlimited) try e.imm(.dx, std.math.maxInt(i64));
+                    if (d.apply) |symbol| {
+                        const i = d.arity(c.args.len) - d.count;
+                        // SysV AMD64 §3.2.3: the code pointer is among the
+                        // first four arguments. Only layout bits spill.
+                        try e.bytes(&.{ 0x48, 0x8d, 0x05 | (@backingInt(args[i - 1]) << 3) });
+                        try e.obj.mark(.address, symbol);
+                        for (d.flags[0..d.count], i..) |flag, j| {
+                            if (j < args.len) try e.imm(args[j], flag) else {
+                                try e.bytes(&.{ 0x48, 0xc7, 0x44, 0x24, @intCast((j - args.len) * cpu.word_bytes) });
+                                try e.disp(@intCast(flag));
+                            }
+                        }
+                    }
+                    try e.obj.call(d.name);
+                } else try e.obj.call(switch (c.target) {
                     .function => |id| e.p.functions[id].symbol,
                     .foreign => |symbol| symbol,
                     .builtin => |id| switch (id) {
@@ -389,6 +407,7 @@ fn fragmentKey(a: Allocator, p: m.Program, f: m.Function) !m.Str {
                 continue;
             }
             try std.json.Stringify.value(inst.op, .{}, w);
+            if (inst.op == .call) if (tasks.dispatch(p, f, inst.op.call)) |d| try std.json.Stringify.value(d, .{}, w);
             switch (inst.op) {
                 .make => try layout(w, p.types[f.values[inst.out.?]]),
                 .tag => |v| try layout(w, p.types[f.values[v]]),
@@ -432,7 +451,7 @@ fn assemble(a: Allocator, p: m.Program, cache: ?*Cache) !m.Str {
         }
         var fragment = Object.Fragment.init(a);
         const homes = try a.alloc(Home, f.values.len);
-        const frame = try allocate(a, f, homes);
+        const frame = try allocate(a, p, f, homes);
         var e = Encoder{ .obj = &fragment, .p = p, .f = f, .homes = homes, .allocator = a };
         try e.function(index, frame);
         const data = try fragment.finish();

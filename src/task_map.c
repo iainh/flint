@@ -2,17 +2,17 @@
 #include "pool.h"
 #include <stdatomic.h>
 #include <stdlib.h>
-
-extern Word fl_invoke_map(Word callback, Word item);
-extern Word fl_invoke_try_map(Word callback, Word item);
+#include <string.h>
 
 enum { InvalidConcurrency, LaunchFailed, ChildFailed };
 
 typedef struct {
     FlGroup *group;
     Word callback;
-    int fallible;
+    Word (*invoke)(Word, Word);
+    int fallible, output_managed;
     Word *items;
+    unsigned char *owned;
     size_t count, runners;
     atomic_size_t next;
     atomic_int failed;
@@ -34,39 +34,43 @@ static void run(void *ctx) {
             // A claim reserves storage, not admission. Keep the runner slot
             // through callback cleanup and disposal of the Result wrapper.
             if (fl_group_cancelled(map->group) || atomic_load(&map->failed)) return;
-            Word callback = fl_copy(map->callback);
-            if (!map->fallible) {
-                map->items[i] = fl_invoke_map(callback, map->items[i]);
-                continue;
-            }
-            Word result = fl_invoke_try_map(callback, map->items[i]);
-            Word value = fl_field(result, 0);
-            if (fl_tag(result) == 1) {
-                // DESIGN §17: the first observed failure wins. Only its
-                // runner writes error, and the parent reads it after join.
-                if (!fl_group_cancelled(map->group) && !atomic_exchange(&map->failed, 1)) {
-                    map->error = value;
-                    fl_group_cancel(map->group);
+            // rt.h: invoke consumes both arguments. Only this runner touches
+            // the slot until join, even if cancellation races the call.
+            Word value = map->invoke(fl_copy(map->callback), map->items[i]);
+            if (map->fallible) {
+                Word result = value;
+                if (fl_tag(result) == 1) {
+                    if (map->owned) map->owned[i] = 0;
+                    // DESIGN §17: only the winner retains the payload via
+                    // fl_field (runtime.c). Losing errors die with the box.
+                    if (!fl_group_cancelled(map->group) && !atomic_exchange(&map->failed, 1)) {
+                        map->error = fl_field(result, 0);
+                        fl_group_cancel(map->group);
+                    }
+                    fl_drop(result);
+                    return;
                 }
+                value = fl_field(result, 0);
                 fl_drop(result);
-                return;
             }
-            fl_drop(result);
             map->items[i] = value;
+            if (map->owned) map->owned[i] = map->output_managed;
         }
     }
 }
 
-static Word map_limit(Word items, Word callback, Word limit, int fallible) {
-    Map map = {.callback = callback, .fallible = fallible};
+Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word, Word),
+                     Word fallible, Word input_managed, Word output_managed, Word error_managed) {
+    Map map = {.callback = callback, .invoke = invoke, .fallible = fallible,
+               .output_managed = output_managed};
     Word failure = LaunchFailed, detail = limit;
     if (limit <= 0) {
         failure = InvalidConcurrency;
         goto fail;
     }
 
-    // DESIGN §§17–18: traverse once. Each runner replaces its own Ints
-    // in place, so completion order never changes the returned list.
+    // DESIGN §§17–18: traverse once. fl_field gives each slot its own
+    // reference, even when another caller still owns the original list.
     size_t capacity = 0;
     while (fl_tag(items) == 1) {
         if (map.count == capacity) {
@@ -82,6 +86,13 @@ static Word map_limit(Word items, Word callback, Word limit, int fallible) {
         items = tail;
     }
     if (map.count) {
+        // pool.h: join can skip queued runners. Track ownership per slot,
+        // not per claim. Scalar maps need only the in-place word buffer.
+        if (input_managed || output_managed) {
+            map.owned = malloc(map.count);
+            if (!map.owned) goto fail;
+            memset(map.owned, input_managed, map.count);
+        }
         map.group = fl_group_new();
         if (!map.group) goto fail;
         map.runners = fl_workers();
@@ -99,31 +110,21 @@ static Word map_limit(Word items, Word callback, Word limit, int fallible) {
         }
     }
     while (map.count)
-        items = fl_make(1, 2, 2, (Word[]){map.items[--map.count], items});
+        items = fl_make(1, 2, 2 | output_managed, (Word[]){map.items[--map.count], items});
+    free(map.owned);
     free(map.items);
     fl_drop(callback);
     return fl_make(0, 1, 1, &items);
 
 fail:
+    // Before the ownership buffer exists, all extracted slots are inputs.
+    if (map.owned || input_managed)
+        for (size_t i = 0; i < map.count; i++)
+            if (!map.owned || map.owned[i]) fl_drop(map.items[i]);
+    free(map.owned);
     free(map.items);
     fl_drop(items);
     fl_drop(callback);
-    Word error = fl_make(failure, failure != LaunchFailed, 0, &detail);
+    Word error = fl_make(failure, failure != LaunchFailed, failure == ChildFailed && error_managed, &detail);
     return fl_make(1, 1, 1, &error);
-}
-
-Word fl_task_map_limit(Word items, Word callback, Word limit) {
-    return map_limit(items, callback, limit, 0);
-}
-
-Word fl_task_try_map_limit(Word items, Word callback, Word limit) {
-    return map_limit(items, callback, limit, 1);
-}
-
-Word fl_task_map(Word items, Word callback) {
-    return map_limit(items, callback, fl_workers(), 0);
-}
-
-Word fl_task_try_map(Word items, Word callback) {
-    return map_limit(items, callback, fl_workers(), 1);
 }

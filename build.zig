@@ -78,7 +78,7 @@ pub fn build(b: *std.Build) void {
     host_tests.root_module.addIncludePath(b.path("src"));
     host_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/host.c", "src/host.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     tests.dependOn(&b.addRunArtifact(host_tests).step);
-    inline for (.{ "pool", "task_map" }) |name| {
+    inline for (.{ "pool", "task_map", "task_scope" }) |name| {
         const suite = b.addExecutable(.{ .name = name ++ "-tests", .root_module = b.createModule(.{
             .target = target,
             .optimize = optimize,
@@ -86,8 +86,8 @@ pub fn build(b: *std.Build) void {
         }) });
         suite.root_module.addIncludePath(b.path("src"));
         suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "src/pool.c" } });
-        if (comptime std.mem.eql(u8, name, "task_map"))
-            suite.root_module.addCSourceFiles(.{ .files = &.{ "src/task_map.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+        if (comptime !std.mem.eql(u8, name, "pool"))
+            suite.root_module.addCSourceFiles(.{ .files = &.{ "src/" ++ name ++ ".c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
         const run = b.addRunArtifact(suite);
         run.setEnvironmentVariable("FLINT_WORKERS", "4");
         tests.dependOn(&run.step);
@@ -112,21 +112,23 @@ pub fn build(b: *std.Build) void {
     sqlite_tests.root_module.linkSystemLibrary("dl", .{});
     tests.dependOn(&b.addRunArtifact(sqlite_tests).step);
     for ([_][]const u8{
-        "tests/integration.py", "tests/incremental.py",   "tests/exports.py",
-        "tests/directory.py",   "tests/sales.py",         "tests/persistent.py",
-        "tests/identities.py",  "tests/parser_limits.py", "tests/batch.py",
-        "tests/tasks.py",       "tests/args.py",          "tests/lookup.py",
-        "tests/clock.py",       "tests/projects.py",      "tests/clean.py",
-        "tests/relink.py",      "tests/ranges.py",
+        "tests/integration.py",   "tests/incremental.py",   "tests/exports.py",
+        "tests/directory.py",     "tests/sales.py",         "tests/persistent.py",
+        "tests/identities.py",    "tests/parser_limits.py", "tests/batch.py",
+        "tests/tasks.py",         "tests/args.py",          "tests/lookup.py",
+        "tests/clock.py",         "tests/projects.py",      "tests/clean.py",
+        "tests/relink.py",        "tests/ranges.py",        "tests/generic_types.py",
+        "tests/generic_tasks.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);
     }
     const cross = b.step("test-arm64", "Check static ARM64 programs under QEMU and switch back to x86-64");
-    for ([_][]const u8{ "tests/arm64.py", "tests/target_switch.py" }) |script| {
+    for ([_][]const u8{ "tests/arm64.py", "tests/target_switch.py", "tests/generic_tasks.py" }) |script| {
         const check = b.addSystemCommand(&.{ "python3", script });
         check.addArtifactArg(exe);
+        if (std.mem.eql(u8, script, "tests/generic_tasks.py")) check.addArg("--arm64");
         cross.dependOn(&check.step);
     }
     // Keep display dependencies out of the compiler-only suite. The release

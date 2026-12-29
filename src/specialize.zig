@@ -183,6 +183,13 @@ const Check = struct {
                 return c.atom(n);
             };
             const q = try c.resolve(mod, r.loc, r.name);
+            // Before typed failures, ChildFailed always held an Int.
+            if (eq(q.path, "flint/task") and eq(q.name, "RuntimeFailure")) {
+                if (r.args.len != 0) return c.d.fail(r.loc, "RuntimeFailure takes no type arguments", .{});
+                const args = try c.a.alloc(Ty, 1);
+                args[0] = try c.atom("Int");
+                return c.ty("0:flint/task.Failure", args);
+            }
             name = try fmt(c.a, "0:{s}.{s}", .{ q.path, q.name });
             const data = c.data.get(name) orelse return c.d.fail(r.loc, "unknown type '{s}'", .{r.name});
             if (data.mod != mod and !data.decl.public) return c.d.fail(r.loc, "private type '{s}'", .{r.name});
@@ -307,6 +314,21 @@ const Check = struct {
             g.done = true;
             if (g == f) break;
         };
+    }
+    // DESIGN §18: inspect concrete arguments before Array erases its
+    // element type. Visit each declaration once, but check the arguments
+    // of every use, so Pair(Box(Int), Box(Statement)) cannot hide a handle.
+    fn transferable(c: *Check, loc: Loc, t: Ty, seen: *std.StringHashMapUnmanaged(void)) Error!void {
+        for ([_]Str{ "fn", "0:sqlite.Connection", "0:sqlite.Statement", "0:flint/task.Scope", "0:flint/task.Handle" }) |unsafe| {
+            if (eq(t.name, unsafe)) return c.d.fail(loc, "worker data must be shareable; found {s}", .{t.displayName()});
+        }
+        for (t.args) |arg| try c.transferable(loc, arg, seen);
+        const data = c.data.get(t.name) orelse return;
+        if ((try seen.getOrPut(c.a, t.name)).found_existing) return;
+        for (data.decl.variants) |v| {
+            const fields = c.scopes[data.mod].values.get(v.name).?.sig.args;
+            for (fields[0..v.fields.len]) |field| try c.transferable(loc, field, seen);
+        }
     }
     fn instance(c: *Check, f: *Function, sig: Ty) !Str {
         for (f.instances.items) |inst| if (inst.sig.same(sig)) return inst.name;
@@ -652,6 +674,11 @@ const Instance = struct {
     fn callee(c: *Check, loc: Loc, name: Str, use: Use, sig: Ty) !Str {
         if (use.generic_ctor) return c.ctorRef(loc, name, sig.result());
         const target = use.target orelse return name;
+        if (eq(c.mods[target.mod].path, "<flint/task>") and (eq(target.decl.name, "start") or std.mem.find(u8, target.decl.name, "map") != null)) {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(c.a);
+            for (sig.args[1].args) |payload| try c.transferable(loc, payload, &seen);
+        }
         const n = try c.instance(target, sig);
         if (std.mem.findScalar(u8, name, '.')) |dot| return fmt(c.a, "{s}{s}", .{ name[0 .. dot + 1], n });
         return n;
@@ -807,6 +834,9 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Modul
     var next: usize = 0;
     for ([_]bool{ false, true }) |generic| {
         for (functions.items) |f| if (f.instances.items.len == 0 and f.sig.generic() == generic) {
+            // Task primitives have no Flint body to check. Creating dummy
+            // Nil instances would emit an unused dispatcher per operation.
+            if (generic and eq(modules[f.mod].path, "<flint/task>")) continue;
             var sub: Sub = .empty;
             _ = try c.instance(f, try c.substitute(f.sig, &sub, true));
         };

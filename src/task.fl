@@ -1,26 +1,23 @@
-// DESIGN §§17–18. The integer prototype keeps runtime failures separate
-// from successful values, including when a child never reached its body.
-// task_scope.c and task_map.c use these tags in declaration order.
-pub type RuntimeFailure { InvalidConcurrency(Int) LaunchFailed ChildFailed(Int) }
+// DESIGN §§17–18. The runtime uses these tags in declaration order.
+// RuntimeFailure remains the original spelling for Failure(Int).
+pub type Failure(e) { InvalidConcurrency(Int) LaunchFailed ChildFailed(e) }
 pub type Scope { RawScope(Int) }
-pub type Handle { RawHandle(Int) }
+// The scope owns the slot. Its type parameter records what await can take
+// from that slot, without putting a second copy of the value in the handle.
+pub type Handle(a) { RawHandle(Int) }
 
 @native_only @no_suspend
 pub fn read_ints() -> Result(List(Int), Nil) {}
-pub fn map(items: List(Int), work: fn(Int) -> Int) -> Result(List(Int), RuntimeFailure) {}
-pub fn map_limit(items: List(Int), work: fn(Int) -> Int, concurrency: Int) -> Result(List(Int), RuntimeFailure) {}
-pub fn try_map(items: List(Int), work: fn(Int) -> Result(Int, Int)) -> Result(List(Int), RuntimeFailure) {}
-pub fn try_map_limit(items: List(Int), work: fn(Int) -> Result(Int, Int), concurrency: Int) -> Result(List(Int), RuntimeFailure) {}
+pub fn map(items: List(a), work: fn(a) -> b) -> Result(List(b), Failure(Int)) {}
+pub fn map_limit(items: List(a), work: fn(a) -> b, concurrency: Int) -> Result(List(b), Failure(Int)) {}
+pub fn try_map(items: List(a), work: fn(a) -> Result(b, e)) -> Result(List(b), Failure(e)) {}
+pub fn try_map_limit(items: List(a), work: fn(a) -> Result(b, e), concurrency: Int) -> Result(List(b), Failure(e)) {}
 
-pub fn scope(body: fn(Scope) -> Result(Int, RuntimeFailure)) -> Result(Int, RuntimeFailure) {}
-pub fn start(owner: Scope, work: fn() -> Int) -> Handle {}
-pub fn await(child: Handle) -> Result(Int, RuntimeFailure) {}
+pub fn scope(body: fn(Scope) -> Result(a, Failure(Int))) -> Result(a, Failure(Int)) {}
+pub fn start(owner: Scope, work: fn() -> a) -> Handle(a) {}
+pub fn await(child: Handle(a)) -> Result(a, Failure(Int)) {}
 @no_suspend
-pub fn discard(child: Handle) -> Nil {}
+pub fn discard(child: Handle(a)) -> Nil {}
 
-// Re-enter Flint through ordinary typed calls. Specialization picks the
-// closure dispatcher; C never inspects or guesses an environment layout.
+// The SQLite lookup driver still calls this fixed integer entry point.
 fn invoke_map(work: fn(Int) -> Int, item: Int) -> Int { work(item) }
-fn invoke_try_map(work: fn(Int) -> Result(Int, Int), item: Int) -> Result(Int, Int) { work(item) }
-fn invoke_scope(body: fn(Scope) -> Result(Int, RuntimeFailure), owner: Scope) -> Result(Int, RuntimeFailure) { body(owner) }
-fn invoke_child(work: fn() -> Int) -> Int { work() }

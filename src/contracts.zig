@@ -322,30 +322,39 @@ const Frame = struct {
     fn declaredValue(self: *Frame, ty: ?m.TypeRef) Error!Value {
         var v = typed(ty);
         if (ty == null or v.signature != null) return v;
-        var work: std.ArrayList(m.TypeRef) = .empty;
+        const Item = struct { ty: m.TypeRef, params: []const Str = &.{} };
+        var work: std.ArrayList(Item) = .empty;
         defer work.deinit(self.a);
         var seen: std.AutoHashMapUnmanaged(*const m.TypeDecl, void) = .empty;
         defer seen.deinit(self.a);
-        var current = ty;
-        next: while (current) |t| : (current = work.pop()) {
+        try work.append(self.a, .{ .ty = ty.? });
+        next: while (work.pop()) |item| {
+            const t = item.ty;
             if (t.name.len == 0 or eq(t.name, "fn") or self.handle(t)) return v;
+            // Check each actual argument at its use. Inside a declaration,
+            // the corresponding parameter can recur at any nesting depth.
+            for (item.params) |param| if (eq(t.name, param)) continue :next;
+            for (t.args) |arg| try work.append(self.a, .{ .ty = arg, .params = item.params });
             for ([_]Str{ "Int", "Bool", "Nil", "String", "List", "Array", "Dict", "Set", "Key", "Result" }) |name| {
                 if (!eq(name, t.name)) continue;
-                try work.appendSlice(self.a, t.args);
                 continue :next;
             }
             const owner = for (self.modules) |*mod| {
                 if (eq(mod.path, t.loc.path)) break mod;
             } else return v;
             const module, const member = qualified(owner, t.name);
-            if (eq(module, "flint/task") and !eq(member, "RuntimeFailure")) return v;
+            if (eq(module, "flint/task")) {
+                if (eq(member, "RuntimeFailure")) continue :next;
+                if (!eq(member, "Failure")) return v;
+            }
             if (std.mem.startsWith(u8, module, "c/")) return v;
             for (self.modules) |mod| {
                 if (!eq(mod.name, module)) continue;
                 for (mod.types) |*decl| {
                     if (!eq(decl.name, member)) continue;
                     if (!(try seen.getOrPut(self.a, decl)).found_existing)
-                        for (decl.variants) |variant| try work.appendSlice(self.a, variant.fields);
+                        for (decl.variants) |variant| for (variant.fields) |field|
+                            try work.append(self.a, .{ .ty = field, .params = decl.params });
                     continue :next;
                 }
             }
@@ -485,6 +494,9 @@ const Frame = struct {
                 for (lambda.params, 0..) |p, i| {
                     const ty = sig.args[i];
                     var value = try self.declaredValue(ty);
+                    // A nested worker may capture the outer map item. Its
+                    // concrete type is checked by specialize.transferable.
+                    if (eq(ty.loc.path, "<flint/task>") and eq(ty.name, "a")) value.shareable = true;
                     const borrowed = p.borrowed or self.handle(ty);
                     if (borrowed or p.noescape) value.loan = p.name;
                     if (i == 0) accepts = borrowed;
@@ -555,6 +567,10 @@ const Frame = struct {
                     // Don't propagate this proof through arbitrary callbacks:
                     // list.map, for example, can introduce a new environment.
                     if (key or reverse) return stored;
+                    // Only checked worker outputs cross these boundaries.
+                    // A scope body, by contrast, runs on the caller.
+                    if (target.task() and (eq(target.decl.name, "await") or (target.launches() and !eq(target.decl.name, "start"))))
+                        return .{ .shareable = true };
                     return self.declaredValue(target.decl.result);
                 }
                 if (callee.signature) |t| return self.declaredValue(t.args[t.args.len - 1]);
@@ -670,6 +686,9 @@ test "Key stores only independent callbacks with shareable captures" {
 
 test "worker captures follow nested closures, data and aliases through the join" {
     const source = "import flint/task import sqlite ";
+    const tree = source ++ "type Tree(a) { Leaf(List(a)) Branch(Tree(a), Tree(a)) } ";
+    try expectContract(tree ++ "fn run(t: Tree(String)) { task.map([1], fn(x) { let ignored = t x }) }", null);
+    try expectContract(tree ++ "fn run(t: Tree(sqlite.Statement)) { task.map([1], fn(x) { let ignored = t x }) }", "shareable");
     try expectContract(source ++ "type Tree { Leaf(List(String)) Branch(Tree, Tree) } fn run(@borrow tree: Tree) { let data = Ok(tree) let f = fn(x) { let ignored = data x } task.map_limit([1], fn(x) { f(x) }, concurrency: 1) }", null);
     try expectContract(source ++ "type Tree { Leaf(List(sqlite.Statement)) Branch(Tree, Tree) } fn run(tree: Tree) { let data = Ok(tree) let f = fn(x) { let ignored = data x } task.map_limit([1], fn(x) { f(x) }, concurrency: 1) }", "shareable");
     try expectContract(source ++ "fn run(@borrow s: sqlite.Statement) { task.try_map([1], fn(x) { let inner = fn() { let ignored = s x } Ok(inner()) }) }", "shareable");
