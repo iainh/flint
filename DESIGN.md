@@ -6,9 +6,9 @@ Sections 1–10 contain the [original proposal](https://ampcode.com/threads/T-01
 
 [Section 17](#17-structured-concurrency) proposes concurrent task groups, bounded collection processing and cancellation rules. [Section 18](#18-runtime-and-scheduler) describes how to schedule those tasks across CPU workers, blocking C calls and nonblocking I/O. [Section 19](#19-fibres-and-continuations) compares ways to suspend a task and resume it safely. [Section 20](#20-growing-and-segmented-stacks) compares ways to grow a fibre stack and reclaim unused pages. [Section 21](#21-stack-exhaustion-and-cleanup) examines when a task can clean up after a call runs out of stack space.
 
-[Section 22](#22-iterative-reference-counting) examines how to release shared data without recursion and how pausing cleanup affects latency and memory reuse. [Section 23](#23-allocation-and-memory-reuse) compares array layouts, allocator costs and the lifetimes of buffers passed to C.
+[Section 22](#22-iterative-reference-counting) examines how to release shared data without recursion and how pausing cleanup affects latency and memory reuse. [Section 23](#23-allocation-and-memory-reuse) compares array layouts, allocator costs and the lifetimes of buffers passed to C. [Section 24](#24-persistent-collections) examines how vectors and dictionaries share storage across versions and how to merge dictionaries that compare keys differently.
 
-The language rules, memory model, compiler architecture, runtime and milestones are proposals, not settled decisions. The code and commands illustrate how Flint could work. Section 1 reports results from other projects. Sections 6 and 11–23 record experiments with existing tools, libraries and small prototypes. Section 7 gives proposed targets and sample timing reports. **None of these figures measure Flint.**
+The language rules, memory model, compiler architecture, runtime and milestones are proposals, not settled decisions. The code and commands illustrate how Flint could work. Section 1 reports results from other projects. Sections 6 and 11–24 record experiments with existing tools, libraries and small prototypes. Section 7 gives proposed targets and sample timing reports. **None of these figures measure Flint.**
 
 ---
 
@@ -2067,3 +2067,92 @@ We bound a 32-byte view from each of 64 separate, fully touched 1 MiB buffers to
 Both modes returned the original bytes after reset. After [clearing the bindings](https://www.sqlite.org/c3ref/clear_bindings.html), the next query returned `NULL`. Default to copying inputs that C retains and borrowing for synchronous reads with a known lifetime. Let a small, long-lived result detach from a large backing buffer.
 
 **Decision test:** keep the system allocator as the baseline. Test real parser, SQLite and snapshot-heavy workloads before adding a custom heap or a persistent vector to the standard library. Track copied bytes, allocator calls, retained memory after idle, cross-worker frees, cleanup latency and compiler time separately.
+
+## 24. Persistent collections
+
+**Keep `Array` contiguous for C. Prototype `Dict` and `Set` first, then a separate `Vector` for indexed data with many live versions.** Keep the representations behind ordinary library APIs. Let the compiler transfer ownership at last use before considering a public mutable editor.
+
+Persistence means the caller can read or edit any saved version again. An undo history forms a chain. Two requests that start with the same configuration can branch independently. Each version owns a root and shares unchanged storage. It doesn't need a link to its predecessor.
+
+| Collection | Proposed representation | Where it fits |
+|---|---|---|
+| `List(a)` | Linked cells with shared tails | Prepend and match a head. An indexed edit rebuilds a prefix. |
+| `Array(a)` | Flat buffer with ownership-aware reuse | Fill, scan or lend a span to C. A shared write copies the buffer. |
+| `Dict(k, v)` and `Set(k)` | Compact hash trie | Branch a symbol table or membership set. Hash quality affects lookup costs. |
+| `Vector(a)` | Radix tree with a short tail | Keep indexed snapshots. An edit copies shared nodes on its path. |
+| `OrderedMap(k, v)` | Separate balanced search tree | Traverse in key order or query a range. |
+
+For example, let `user_id_key` compare and hash integer IDs:
+
+```gleam
+let base = dict.insert(dict.new(user_id_key), 7, "reader")
+let draft = dict.insert(base, 7, "editor")
+let other = dict.delete(base, 7)
+#(dict.get(base, 7), dict.get(draft, 7), dict.get(other, 7))
+// #(Ok("reader"), Ok("editor"), Error(Nil))
+```
+
+Both updates must preserve `base` because the final expression reads it. If we remove that read, `delete` can take ownership of `base` at its last use. It still can't overwrite a descendant that `draft` owns. Saving a collection preserves its bindings, not the state behind a mutable C handle. Require shareable elements for shared versions and keep scoped borrows out of escaping roots.
+
+### A vector copies only the shared path to an edit
+
+A [32-way radix vector](https://github.com/clojure/clojure/blob/master/src/jvm/clojure/lang/PersistentVector.java) reads five index bits at a time. In a three-level tree, index 1,037 selects root slot 1, branch slot 0 and leaf slot 13. An edit to a fully shared path copies those three nodes and shares their untouched children. A short tail accepts appends until it fills, then the tree takes that leaf. Scan leaves in order instead of descending from the root for every element.
+
+We repeated [section 23's experiment](#snapshots-and-c-calls-favour-different-layouts) with 256 scattered edits to 65,536 signed 64-bit integers. We saved each snapshot just before an edit. These figures count **bytes requested during edits**, including headers. Section 23 counted bytes copied.
+
+| Snapshots kept | Flat array | 32-way vector | Flat time | Vector time |
+|---|---:|---:|---:|---:|
+| None | 0 B | 0 B | 1.5 µs | 20.2 µs |
+| Original only | 524,296 B | 84,032 B | 193 µs | 90 µs |
+| One per 16 edits | 8,388,736 B | 147,472 B | 3.68 ms | 154 µs |
+| One per edit | 134,219,776 B | 284,672 B | 59.75 ms | 230 µs |
+
+The flat array won without snapshots even though neither layout allocated during edits. With all 256 snapshots, the vector requested 278 KiB for edits while the flat array requested just over 128 MiB.
+
+### Count the starting tree as well as the history
+
+We varied both the number of children per branch and the number of integers per leaf. The table shows total live node storage after the edits, including the starting tree where it remained reachable. Adjacent edits changed indices 0 through 255.
+
+| Width | No snapshots | 16 snapshots, scattered | 16 snapshots, adjacent | 256 snapshots, either pattern |
+|---|---:|---:|---:|---:|
+| 16 | 631,320 B | 734,000 B | 640,920 B | 784,920 B |
+| 32 | 575,816 B | 723,288 B | 593,608 B | 860,488 B |
+| 64 | 549,784 B | 782,504 B | 575,384 B | 959,384 B |
+
+With 16 snapshots, adjacent edits reduced the 32-way vector's extra storage from 147,472 to 17,792 bytes. Each batch could reuse paths it had already copied. Saving every version removed that advantage and favoured smaller nodes. Start with 32 slots as a baseline. Tune leaf capacity separately for larger elements and keep both choices private.
+
+For frequent joins and splits, [relaxed radix balanced trees](https://github.com/clojure/core.rrb-vector) track subtree sizes where branches are uneven. They rebalance boundaries and share interiors. Joining vectors of 32,761 and 32,775 integers in Immer's `flex_vector` requested 2,760 bytes in 10 allocations. An eight-element slice spanning the join retained 1,648 bytes after we dropped the other versions. Its payload was only 64 bytes. Let callers compact small, long-lived results. Defer relaxed nodes until workloads justify the extra bookkeeping.
+
+### Last-use updates can match a batch editor's allocations
+
+In the 32-way test, requiring each call to preserve its input allocated 1,024 nodes even when the caller discarded every old version. Transferring the last owner allocated none in that case. An explicit [batch editor](https://clojure.org/reference/transients) and last-use updates matched on allocation counts and bytes across all eight combinations of snapshot frequency and edit pattern. Their timings differed.
+
+1. Let [Owned IR](#insert-ownership-backwards-and-verify-it-forwards) transfer the root at last use or retain it for another version. An iterator must borrow a stable version or hold its own root.
+2. [Check the whole path](#check-the-whole-path-to-a-write) from the root down. Copy each shared node and retain the children the copy owns before checking the next node. Reuse storage only with exclusive access, no outstanding observer and a compatible layout.
+3. Finish callbacks and fallible preparation before overwriting reachable storage. Publish a complete root. On failure, drop temporary owners. Feed displaced references to the [iterative release loop](#the-last-owner-starts-the-release-loop). Never suspend or call C with a partially edited path.
+
+### The C signature can reverse the result
+
+With 16 snapshots and a C sum after every scattered edit, the flat array took **11.42 ms**. Packing the 32-way vector into a reusable buffer took **15.04 ms** including the sums. Summing each leaf separately took **7.25 ms** including 524,288 C calls. All three returned the same sums.
+
+The partial integer sums combined exactly within range. Chunking can change floating-point results and can't satisfy an API that requires one pointer. Make `vector.to_array` explicit. Allow scoped chunk access for synchronous consumers that can process separate spans. Never let C retain a borrowed leaf.
+
+### Hash collisions and changes of key policy need different rules
+
+A [compressed hash-array mapped prefix tree (CHAMP)](https://ir.cwi.nl/pub/24029/24029B.pdf) uses a fragment of the hash to select a slot. Separate bitmaps identify entries and child nodes. Counting set bits below the slot locates it in packed storage. When two unequal keys select the same slot, descend until their hashes diverge or run out of bits. Collapse redundant singleton paths on deletion. Use the same machinery for sets without storing a value per key.
+
+We made 64 independent one-key replacements from one 65,536-entry [Immer dictionary](https://github.com/arximboldi/immer/blob/v0.8.1/immer/detail/hamts/champ.hpp). Keeping all branches added **58.5 KiB** to a 2.54 MiB tree. After dropping the base and 63 branches, the remaining branch occupied exactly the original tree's bytes.
+
+**Unequal keys with identical hashes must coexist.** Compare keys inside a collision bucket. With 2,048 distinct integers and a deliberately constant hash, building the dictionary took 2,096,128 equality calls. Looking up one missing key took 2,048. With a multiplicative hash the counts were 1,056 and zero for the same miss. Both preserved earlier versions through replacements and deletions. Use seeded built-in hashing for untrusted inputs. A seed can't repair a custom constant hash. Don't promise constant worst-case lookup.
+
+**Keys that become equal during conversion need an explicit conflict rule.** Store [section 16's `Key(k)` policy](#a-collection-must-remember-how-it-compares-keys) with each dictionary. Follow [Gleam's unordered dictionary](https://hexdocs.pm/gleam_stdlib/gleam/dict.html) and let the right side win on merge when both sides share the same equality policy. Rehash if seeds differ. Share whole subtrees only when their routing rules also agree.
+
+For different policies, require a fallible `rekey` before merging. Keys 7 and 39 are distinct under integer equality but equal modulo 32. When we reinserted both and let the last entry win, changing only the source hash seed made each value win 16 of 32 runs. Checking for duplicates detected all 32 conflicts. Return an order-independent error or ask for explicitly ordered input. Use an [ordered map](https://ocaml.org/manual/5.3/api/Map.Make.html) or sort explicitly for reproducible compiler output.
+
+### Validate the layout on real workloads
+
+The native probes used [Immer 0.8.1](https://github.com/arximboldi/immer/tree/v0.8.1) with atomic reference counts and a counting heap, and section 23's C array with local counts. Timings are medians of 11 fresh processes per case after warmup, in shuffled order on one pinned Linux x86-64 CPU with GCC 14.2 `-O2`. They exclude setup, verification and final teardown. The implementations and reference-count policies differ, so the timings don't isolate layout alone. Storage figures exclude external version handles, allocator rounding and scratch buffers.
+
+We checked every retained vector element, all dictionary branches, the C sums and tracked storage after teardown. Clang 19 matched the collection counts.
+
+**Decision test:** compare a flat table and a hash trie on small compiler scopes, deep branching and repeated builds. Compare vectors with arrays on undo histories and C-heavy scans. Include reference-valued elements, cross-worker handoff, release latency and compiler cost before choosing defaults.
