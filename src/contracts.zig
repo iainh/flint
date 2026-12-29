@@ -389,7 +389,11 @@ const Frame = struct {
 
     fn body(self: *Frame, e: *const m.Expr, result: ?m.TypeRef) Error!void {
         const value = try self.expr(e, result);
-        try value.independent(self.d, e.loc, "return");
+        // DESIGN §§14–15: a checked scalar result copies the bits out of a
+        // borrowed record. It cannot keep its owner, unlike a returned closure.
+        // For inferred results we have no such proof before specialization.
+        if (result == null or (!eq(result.?.name, "Int") and !eq(result.?.name, "Bool")))
+            try value.independent(self.d, e.loc, "return");
         if (typed(result).signature == null) {
             if (value.effects.native) return self.d.fail(e.loc, "returning a native-only callback requires an explicit @native_only function type", .{});
             if (value.effects.placement) |s| s.restrict(e.loc, "returned callback", .placement);
@@ -631,6 +635,8 @@ test "SQLite continuations can keep a copy but not a loan or a closure over it" 
 }
 
 test "check @noescape and @borrow where declared even without a caller" {
+    try expectContract("type Box { Box(Int) } fn read(@borrow x: Box) -> Int { case x { Box(n) -> n } }", null);
+    try expectContract("type Box { Box(String) } fn read(@borrow x: Box) -> String { case x { Box(s) -> s } }", "escapes");
     try expectContract("fn save(@noescape cb: fn() -> Int) { let call = cb fn() { call() } }", "'cb' escapes");
     try expectContract("fn store(f) { f } fn bad(@borrow x: Int) { store(fn() { x + 1 }) 0 }", "escapes through store");
     try expectContract("type Pair { Pair(Int, Int) } fn read(@borrow x: Int) { case Pair(x, 7) { Pair(_, n) -> n } }", null);
