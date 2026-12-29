@@ -6,7 +6,7 @@ import source
 import syntax
 import types
 
-pub fn parse(file: source.Source) -> Result(syntax.Node, String) {
+pub fn parse(file: source.Source) -> Result(syntax.Module, String) {
   case file {
     source.Source(path, data) -> case string.slice(path, 4, string.byte_length(path) - 7) {
       Error(_) -> Error(string.concat("invalid source path: ", path))
@@ -24,82 +24,69 @@ pub fn parse(file: source.Source) -> Result(syntax.Node, String) {
   }
 }
 
-fn prepend(backwards: List(syntax.Node), tail: List(syntax.Node)) -> List(syntax.Node) {
-  list.fold(backwards, tail, fn(acc, n) { [n, ..acc] })
-}
-
 // Zig's model.Module groups imports, types and functions, but task syntax
 // only becomes available after the import in the original source order.
-fn declarations(ts: lexer.Cursor, name: String, tasks: Bool, imports: List(syntax.Node),
-                data: List(syntax.Node), functions: List(syntax.Node)) -> Result(syntax.Node, syntax.Problem) {
+fn declarations(ts: lexer.Cursor, name: String, tasks: Bool, imports: List(syntax.Import),
+                data: List(syntax.Data), functions: List(syntax.Function)) -> Result(syntax.Module, syntax.Problem) {
   case syntax.peek(ts) {
-    lexer.Token("eof", _, _, _, _) -> {
-      let children = prepend(imports, prepend(data, list.reverse(functions)))
-      Ok(syntax.Node("module", name, 1, 1, children))
-    }
-    lexer.Token(_, "import", _, _, _) -> case syntax.qualified(syntax.rest(ts), "/") {
-      Error(e) -> Error(e)
-      Ok(syntax.Parsed(syntax.Node(_, target, l, c, _), tail)) -> {
-        let enabled = case target { "flint/task" -> True _ -> tasks }
-        declarations(tail, name, enabled, [syntax.Node("import", target, l, c, []), ..imports], data, functions)
+    lexer.Token("eof", _, _, _, _) -> Ok(syntax.Module(name, list.reverse(imports), list.reverse(data), list.reverse(functions)))
+    lexer.Token(_, "import", _, _, _) -> {
+      let start = syntax.rest(ts)
+      case syntax.qualified(start, "/") {
+        Error(e) -> Error(e)
+        Ok(syntax.Parsed(target, tail)) -> {
+          let enabled = case target { "flint/task" -> True _ -> tasks }
+          let item = syntax.Import(syntax.loc(start), target)
+          declarations(tail, name, enabled, [item, ..imports], data, functions)
+        }
       }
     }
-    _ -> case declaration(ts, tasks) {
+    _ -> case types.attributes(ts, True) {
       Error(e) -> Error(e)
-      Ok(syntax.Parsed(item, tail)) -> case item {
-        syntax.Node("type", _, _, _, _) -> declarations(tail, name, tasks, imports, [item, ..data], functions)
-        _ -> declarations(tail, name, tasks, imports, data, [item, ..functions])
-      }
-    }
-  }
-}
-
-fn declaration(ts: lexer.Cursor, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
-  case types.attributes(ts, True) {
-    Error(e) -> Error(e)
-    Ok(syntax.Many(attrs, after)) -> {
-      let public = syntax.text(after) == "pub"
-      let start = case public { True -> syntax.rest(after) False -> after }
-      case syntax.text(start) {
-        "type" -> case attrs {
-          [] -> types.declaration(syntax.rest(start), public)
+      Ok(syntax.Parsed(attrs, after)) -> {
+        let public = syntax.text(after) == "pub"
+        let start = case public { True -> syntax.rest(after) False -> after }
+        case syntax.text(start) {
+          "type" -> case syntax.text(ts) {
+            "@" -> Error(syntax.problem(start, "expected a declaration"))
+            _ -> case types.declaration(syntax.rest(start), public) {
+              Error(e) -> Error(e)
+              Ok(syntax.Parsed(item, tail)) -> declarations(tail, name, tasks, imports, [item, ..data], functions)
+            }
+          }
+          "fn" -> case function(syntax.rest(start), tasks, public, attrs) {
+            Error(e) -> Error(e)
+            Ok(syntax.Parsed(item, tail)) -> declarations(tail, name, tasks, imports, data, [item, ..functions])
+          }
           _ -> Error(syntax.problem(start, "expected a declaration"))
         }
-        "fn" -> {
-          let flags = case public { True -> [syntax.Node("pub", "", 0, 0, []), ..attrs] False -> attrs }
-          function(syntax.rest(start), tasks, flags)
-        }
-        _ -> Error(syntax.problem(start, "expected a declaration"))
       }
     }
   }
 }
 
-fn function(ts: lexer.Cursor, tasks: Bool, flags: List(syntax.Node)) -> Result(syntax.Parsed, syntax.Problem) {
+fn function(ts: lexer.Cursor, tasks: Bool, public: Bool, attrs: syntax.Attributes) -> Result(syntax.Parsed(syntax.Function), syntax.Problem) {
   case syntax.kind(ts) {
     "name" -> case types.params(syntax.rest(ts), 0) {
       Error(e) -> Error(e)
-      Ok(syntax.Many(params, tail)) -> {
-        let header = prepend(params, list.reverse(flags))
-        case syntax.text(tail) {
-          "->" -> case types.ref(syntax.rest(tail), 0) {
-            Error(e) -> Error(e)
-            Ok(syntax.Parsed(ret, body)) -> finish(ts, tasks, flags, [ret, ..header], body)
-          }
-          _ -> finish(ts, tasks, flags, header, tail)
+      Ok(syntax.Many(params, tail)) -> case syntax.text(tail) {
+        "->" -> case types.ref(syntax.rest(tail), 0) {
+          Error(e) -> Error(e)
+          Ok(syntax.Parsed(ret, body)) -> finish(ts, tasks, public, attrs, params, syntax.Explicit(ret), body)
         }
+        _ -> finish(ts, tasks, public, attrs, params, syntax.Inferred, tail)
       }
     }
     _ -> Error(syntax.problem(ts, "expected a name"))
   }
 }
 
-fn finish(start: lexer.Cursor, tasks: Bool, flags: List(syntax.Node), header: List(syntax.Node),
-          body: lexer.Cursor) -> Result(syntax.Parsed, syntax.Problem) {
+fn finish(start: lexer.Cursor, tasks: Bool, public: Bool, attrs: syntax.Attributes, params: List(syntax.Param),
+          annotation: syntax.Annotation, body: lexer.Cursor) -> Result(syntax.Parsed(syntax.Function), syntax.Problem) {
   // src/parser.zig accepts a private native stub at the syntax stage.
   // The later foreign import pass checks which modules may supply one.
-  let stub = case flags {
-    [syntax.Node("native_only", _, _, _, _), syntax.Node("no_suspend", _, _, _, _), .._] -> True
+  let stub = case attrs {
+    syntax.Attributes(True, True, _) -> public == False
     _ -> False
   }
   case expr.block(body, 0, tasks, stub) {
@@ -107,31 +94,72 @@ fn finish(start: lexer.Cursor, tasks: Bool, flags: List(syntax.Node), header: Li
     // Parser.advance reads past the closing brace before checkDepth runs.
     Ok(syntax.Parsed(block, tail)) -> case syntax.peek(tail) {
       lexer.Token("error", reason, l, c, _) -> Error(syntax.Problem(l, c, reason))
-      _ -> case depth([block], 0) {
-        Error(e) -> Error(e)
-        Ok(_) -> Ok(syntax.Parsed(syntax.node(start, "fn", syntax.text(start), prepend(header, [block])), tail))
+      _ -> case depth(block, 0) {
+        TooDeep(syntax.Loc(l, c)) -> Error(syntax.Problem(l, c, "nesting too deep"))
+        WithinLimit -> Ok(syntax.Parsed(syntax.Function(syntax.loc(start), syntax.text(start), public, attrs, params, annotation, block), tail))
       }
     }
   }
 }
 
-// Like Parser.checkDepth, count expression edges after desugaring. A flat
-// chain of pipes can produce a deep tree without deep parser recursion.
-fn depth(nodes: List(syntax.Node), level: Int) -> Result(Nil, syntax.Problem) {
-  case nodes {
-    [] -> Ok(Nil)
-    [syntax.Node(tag, _, l, c, children), ..tail] -> {
-      let check = case tag {
-        "stmt" -> depth(children, level)
-        "arm" -> case children { [_, body] -> depth([body], level) _ -> Ok(Nil) }
-        "param" -> Ok(Nil)
-        "ref" -> Ok(Nil)
-        _ -> case level > 256 {
-          True -> Error(syntax.Problem(l, c, "nesting too deep"))
-          False -> depth(children, level + 1)
-        }
+// Parser.checkDepth counts expression edges after desugaring. A flat pipe
+// chain can exceed the limit without deep parser recursion. The common
+// result has no fields, so walking the tree needs no per-node allocation.
+type Depth { WithinLimit TooDeep(syntax.Loc) }
+
+fn depth(e: syntax.Expr, level: Int) -> Depth {
+  case level > 256 {
+    True -> TooDeep(syntax.expr_loc(e))
+    False -> case e {
+      syntax.Neg(_, child) -> depth(child, level + 1)
+      syntax.Unsafe(_, child) -> depth(child, level + 1)
+      syntax.Lambda(_, _, _, body) -> depth(body, level + 1)
+      syntax.Binary(_, _, left, right) -> case depth(left, level + 1) {
+        WithinLimit -> depth(right, level + 1)
+        problem -> problem
       }
-      case check { Error(e) -> Error(e) Ok(_) -> depth(tail, level) }
+      syntax.Call(_, _, args) -> arguments(args, level + 1)
+      syntax.Block(_, stmts) -> statements(stmts, level + 1)
+      syntax.Match(_, subject, arms) -> case depth(subject, level + 1) {
+        WithinLimit -> branches(arms, level + 1)
+        problem -> problem
+      }
+      syntax.Integer(_, _) -> WithinLimit
+      syntax.Text(_, _) -> WithinLimit
+      syntax.Name(_, _) -> WithinLimit
+    }
+  }
+}
+
+fn arguments(args: List(syntax.Expr), level: Int) -> Depth {
+  case args {
+    [] -> WithinLimit
+    [arg, ..rest] -> case depth(arg, level) {
+      WithinLimit -> arguments(rest, level)
+      problem -> problem
+    }
+  }
+}
+
+fn statements(stmts: List(syntax.Stmt), level: Int) -> Depth {
+  case stmts {
+    [] -> WithinLimit
+    [stmt, ..rest] -> {
+      let value = case stmt { syntax.Evaluate(_, e) -> e syntax.Bind(_, _, e) -> e }
+      case depth(value, level) {
+        WithinLimit -> statements(rest, level)
+        problem -> problem
+      }
+    }
+  }
+}
+
+fn branches(arms: List(syntax.Arm), level: Int) -> Depth {
+  case arms {
+    [] -> WithinLimit
+    [syntax.Arm(_, body), ..rest] -> case depth(body, level) {
+      WithinLimit -> branches(rest, level)
+      problem -> problem
     }
   }
 }

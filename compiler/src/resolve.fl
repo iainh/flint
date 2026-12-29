@@ -7,14 +7,14 @@ import flint/string
 import syntax
 
 // src/project.zig, Snapshot.resolve and visit. The caller supplies modules in
-// path order. A pending module holds its children until the first visit. Done
+// path order. A pending module holds its imports until the first visit. Done
 // also represents external modules, which have no source imports to follow.
-type State { Pending(List(syntax.Node)) Visiting Done }
-type Frame { Frame(String, List(syntax.Node)) }
+type State { Pending(List(syntax.Import)) Visiting Done }
+type Frame { Frame(String, List(syntax.Import)) }
 
-pub fn check(modules: List(syntax.Node), libs: List(Section)) -> Result(Nil, String) {
-  let sources = list.fold(modules, dict.new(key.string()), fn(index, node) {
-    case node { syntax.Node(_, name, _, _, children) -> dict.insert(index, name, Pending(children)) }
+pub fn check(modules: List(syntax.Module), manifest: Manifest) -> Result(Nil, String) {
+  let sources = list.fold(modules, dict.new(key.string()), fn(index, module) {
+    case module { syntax.Module(name, imports, _, _) -> dict.insert(index, name, Pending(imports)) }
   })
   // src/model.zig embedded_modules, plus the two intrinsic modules.
   let builtins = ["args", "lookup", "task", "result", "set", "dict", "key", "list", "array",
@@ -22,6 +22,7 @@ pub fn check(modules: List(syntax.Node), libs: List(Section)) -> Result(Nil, Str
   let index = list.fold(builtins, sources, fn(acc, name) {
     dict.insert(acc, string.concat("flint/", name), Done)
   })
+  let libs = case manifest { Manifest(_, libraries) -> libraries }
   use all <- result.try(externals(libs, index))
   visit(modules, [], all)
 }
@@ -30,10 +31,10 @@ fn source_error(name: String, line: Int, column: Int, message: String) -> String
   syntax.diagnostic(string.concat("src/", name) |> string.concat(".fl"), syntax.Problem(line, column, message))
 }
 
-fn externals(libs: List(Section), index: Dict(String, State)) -> Result(Dict(String, State), String) {
+fn externals(libs: List(Library), index: Dict(String, State)) -> Result(Dict(String, State), String) {
   case libs {
     [] -> Ok(index)
-    [Section(name, _, _, _), ..rest] -> {
+    [Library(name, _, _), ..rest] -> {
       let next = dict.insert(index, string.concat("c/", name), Done)
       let wrapper = case name { "sqlite" -> True "raylib" -> True _ -> False }
       case wrapper {
@@ -48,18 +49,18 @@ fn externals(libs: List(Section), index: Dict(String, State)) -> Result(Dict(Str
   }
 }
 
-// Each frame saves the unvisited siblings. Only the leading imports are
-// edges. Keep the whole stack for a back edge, even above the cycle itself.
-fn visit(roots: List(syntax.Node), stack: List(Frame), index: Dict(String, State)) -> Result(Nil, String) {
+// Each frame saves the unvisited imports. Keep the whole stack for a back
+// edge, even above the cycle itself.
+fn visit(roots: List(syntax.Module), stack: List(Frame), index: Dict(String, State)) -> Result(Nil, String) {
   case stack {
     [] -> case roots {
       [] -> Ok(Nil)
-      [syntax.Node(_, name, _, _, children), ..rest] -> case dict.get(index, name) {
+      [syntax.Module(name, imports, _, _), ..rest] -> case dict.get(index, name) {
         Ok(Done) -> visit(rest, [], index)
-        _ -> visit(rest, [Frame(name, children)], dict.insert(index, name, Visiting))
+        _ -> visit(rest, [Frame(name, imports)], dict.insert(index, name, Visiting))
       }
     }
-    [Frame(owner, [syntax.Node("import", name, line, col, _), ..tail]), ..parents] -> {
+    [Frame(owner, [syntax.Import(syntax.Loc(line, col), name), ..tail]), ..parents] -> {
       let resume = [Frame(owner, tail), ..parents]
       case dict.get(index, name) {
         Error(_) -> Error(source_error(owner, line, col, "unknown module '" |> string.concat(name) |> string.concat("'")))
@@ -70,38 +71,39 @@ fn visit(roots: List(syntax.Node), stack: List(Frame), index: Dict(String, State
           Error(source_error(owner, line, col, string.concat("import cycle: ", path)))
         }
         Ok(Done) -> visit(roots, resume, index)
-        Ok(Pending(children)) -> visit(roots, [Frame(name, children), ..resume], dict.insert(index, name, Visiting))
+        Ok(Pending(imports)) -> visit(roots, [Frame(name, imports), ..resume], dict.insert(index, name, Visiting))
       }
     }
-    [Frame(owner, _), ..parents] -> visit(roots, parents, dict.insert(index, owner, Done))
+    [Frame(owner, []), ..parents] -> visit(roots, parents, dict.insert(index, owner, Done))
   }
 }
 
-// src/project.zig, parseManifest. Only section names affect resolution.
-// Keep declaration lines for deferred missing-header errors and separate
-// presence bits because an empty link array still counts as a definition.
-pub type Section { Section(String, Int, Bool, Bool) }
-type Manifest { Manifest(Bool, Bool, List(Section)) }
+// src/project.zig, Manifest and CSection. Keep headers and links in source
+// order, including repeated libraries on the linker command line.
+pub type Manifest { Manifest(String, List(Library)) }
+pub type Library { Library(name: String, headers: List(String), link: List(String)) }
 
-pub fn manifest(text: String) -> Result(List(Section), String) {
-  parse(string.split(text, "\n"), 1, Manifest(False, False, []))
+// parseManifest rejects empty names and header lists, but link=[] counts
+// as a definition. Keep the declaration line for deferred header errors.
+type Section { Section(Int, Bool, Library) }
+type Draft { Draft(String, Bool, List(Section)) }
+
+pub fn manifest(text: String) -> Result(Manifest, String) {
+  parse(string.split(text, "\n"), 1, Draft("", False, []))
 }
 
 fn issue(line: Int, message: String) -> String {
   syntax.diagnostic("flint.toml", syntax.Problem(line, 1, message))
 }
 
-fn parse(lines: List(String), number: Int, state: Manifest) -> Result(List(Section), String) {
+fn parse(lines: List(String), number: Int, state: Draft) -> Result(Manifest, String) {
   case lines {
     [] -> case state {
-      Manifest(named, _, sections) -> {
-        let libs = list.reverse(sections)
-        case missing(libs) {
-          Error(message) -> Error(message)
-          Ok(_) -> case named {
-            True -> Ok(libs)
-            False -> Error(issue(number, "missing project name"))
-          }
+      Draft(name, _, sections) -> {
+        use libs <- result.try(libraries(sections))
+        case name {
+          "" -> Error(issue(number, "missing project name"))
+          _ -> Ok(Manifest(name, libs))
         }
       }
     }
@@ -115,34 +117,40 @@ fn parse(lines: List(String), number: Int, state: Manifest) -> Result(List(Secti
   }
 }
 
-fn missing(libs: List(Section)) -> Result(Nil, String) {
-  case libs {
-    [] -> Ok(Nil)
-    [Section(name, n, False, _), .._] -> Error(issue(n, "missing headers for [c." |> string.concat(name) |> string.concat("]")))
-    [_, ..rest] -> missing(rest)
-  }
+// Sections are newest first. Restore source order and let an earlier
+// missing header replace a later error, as in parseManifest's final pass.
+fn libraries(sections: List(Section)) -> Result(List(Library), String) {
+  list.fold(sections, Ok([]), fn(acc, section) {
+    case section {
+      Section(n, _, Library(name, [], _)) -> Error(issue(n, "missing headers for [c." |> string.concat(name) |> string.concat("]")))
+      Section(_, _, lib) -> case acc {
+        Ok(libs) -> Ok([lib, ..libs])
+        Error(_) -> acc
+      }
+    }
+  })
 }
 
 fn declared(libs: List(Section), name: String) -> Bool {
   case libs {
     [] -> False
-    [Section(id, _, _, _), ..rest] -> case id == name {
+    [Section(_, _, Library(id, _, _)), ..rest] -> case id == name {
       True -> True
       False -> declared(rest, name)
     }
   }
 }
 
-fn entry(line: String, n: Int, state: Manifest) -> Result(Manifest, String) {
+fn entry(line: String, n: Int, state: Draft) -> Result(Draft, String) {
   case at(line, 0) {
     -1 -> Ok(state)
     35 -> Ok(state)
     91 -> {
       use id <- result.try(section_name(line))
       case state {
-        Manifest(named, version, libs) -> case declared(libs, id) {
+        Draft(name, version, libs) -> case declared(libs, id) {
           True -> Error("duplicate [c." |> string.concat(id) |> string.concat("]"))
-          False -> Ok(Manifest(named, version, [Section(id, n, False, False), ..libs]))
+          False -> Ok(Draft(name, version, [Section(n, False, Library(id, [], [])), ..libs]))
         }
       }
     }
@@ -152,10 +160,10 @@ fn entry(line: String, n: Int, state: Manifest) -> Result(Manifest, String) {
         let field = trim(part(line, 0, eq), False)
         let value = part(line, skip(line, eq + 1, False), string.byte_length(line))
         case state {
-          Manifest(named, version, []) -> project(field, value, named, version)
-          Manifest(named, version, [lib, ..rest]) -> {
+          Draft(name, version, []) -> project(field, value, name, version)
+          Draft(name, version, [lib, ..rest]) -> {
             use updated <- result.try(dependency(field, value, lib))
-            Ok(Manifest(named, version, [updated, ..rest]))
+            Ok(Draft(name, version, [updated, ..rest]))
           }
         }
       }
@@ -189,7 +197,7 @@ fn duplicate(field: String) -> String {
   "unknown or duplicate key '" |> string.concat(field) |> string.concat("'")
 }
 
-fn project(field: String, value: String, named: Bool, version: Bool) -> Result(Manifest, String) {
+fn project(field: String, value: String, name: String, version: Bool) -> Result(Draft, String) {
   case string.byte_length(value) < 2 {
     True -> Error("expected quoted string")
     False -> {
@@ -197,16 +205,19 @@ fn project(field: String, value: String, named: Bool, version: Bool) -> Result(M
       case finished(value, end + 1) {
         False -> Error("unexpected text after value")
         True -> case field {
-          "name" -> case named {
-            True -> Error(duplicate(field))
-            False -> case allowed(part(value, 1, end), 0, Project) {
-              True -> Ok(Manifest(True, version, []))
-              False -> Error("invalid project name")
+          "name" -> case name {
+            "" -> {
+              let id = part(value, 1, end)
+              case allowed(id, 0, Project) {
+                True -> Ok(Draft(id, version, []))
+                False -> Error("invalid project name")
+              }
             }
+            _ -> Error(duplicate(field))
           }
           "version" -> case version {
             True -> Error(duplicate(field))
-            False -> Ok(Manifest(named, True, []))
+            False -> Ok(Draft(name, True, []))
           }
           _ -> Error(duplicate(field))
         }
@@ -217,22 +228,22 @@ fn project(field: String, value: String, named: Bool, version: Bool) -> Result(M
 
 fn dependency(field: String, value: String, lib: Section) -> Result(Section, String) {
   case lib {
-    Section(name, n, headers, linked) -> case field {
+    Section(n, linked, Library(name, headers, links)) -> case field {
       "headers" -> case headers {
-        True -> Error(duplicate(field))
-        False -> {
-          use any <- result.try(strings(value, Header))
-          case any {
-            False -> Error("expected at least one C header")
-            True -> Ok(Section(name, n, True, linked))
+        [] -> {
+          use values <- result.try(strings(value, Header))
+          case values {
+            [] -> Error("expected at least one C header")
+            _ -> Ok(Section(n, linked, Library(name, values, links)))
           }
         }
+        _ -> Error(duplicate(field))
       }
       "link" -> case linked {
         True -> Error(duplicate(field))
         False -> {
-          use _ <- result.try(strings(value, Link))
-          Ok(Section(name, n, headers, True))
+          use values <- result.try(strings(value, Link))
+          Ok(Section(n, True, Library(name, headers, values)))
         }
       }
       _ -> Error(duplicate(field))
@@ -242,18 +253,18 @@ fn dependency(field: String, value: String, lib: Section) -> Result(Section, Str
 
 // src/project.zig, strings. Scan by byte offset so long arrays don't copy
 // their remaining text at each comma. Quotes are literal, without escapes.
-fn strings(text: String, kind: Kind) -> Result(Bool, String) {
+fn strings(text: String, kind: Kind) -> Result(List(String), String) {
   case at(text, 0) {
-    91 -> items(text, skip(text, 1, False), kind, False)
+    91 -> items(text, skip(text, 1, False), kind, [])
     _ -> Error("expected array of strings")
   }
 }
 
-fn items(text: String, i: Int, kind: Kind, any: Bool) -> Result(Bool, String) {
+fn items(text: String, i: Int, kind: Kind, values: List(String)) -> Result(List(String), String) {
   case at(text, i) {
     -1 -> Error("expected ',' or ']'")
     93 -> case finished(text, i + 1) {
-      True -> Ok(any)
+      True -> Ok(list.reverse(values))
       False -> Error("unexpected text after array")
     }
     _ -> {
@@ -269,8 +280,8 @@ fn items(text: String, i: Int, kind: Kind, any: Bool) -> Result(Bool, String) {
               True -> {
                 let next = skip(text, last + 1, False)
                 case at(text, next) {
-                  44 -> items(text, skip(text, next + 1, False), kind, True)
-                  93 -> items(text, next, kind, True)
+                  44 -> items(text, skip(text, next + 1, False), kind, [value, ..values])
+                  93 -> items(text, next, kind, [value, ..values])
                   _ -> Error("expected ',' or ']'")
                 }
               }

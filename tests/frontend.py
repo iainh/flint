@@ -73,6 +73,44 @@ fn i() { 2\n-1 } fn j() { 2\n- 1 }''',
                 self.compare(self.project, '--tokens')
                 self.compare(self.project, '--tree')
 
+    def test_callback_types(self):
+        # src/frontend_reference.zig: ref emits each callback's own flags,
+        # then its parameters and result in order. Keep every slot distinct.
+        (self.src / 'main.fl').write_text('''type Handler(a) {
+  Handler(run: @native_only fn(a, @no_suspend fn(Int) -> String) -> fn() -> Result(a, io.Error))
+}
+@no_suspend @export(c, "invoke") @native_only pub fn apply(
+  @noescape @borrow k: fn(Bool) -> @native_only fn(Bytes) -> Int, flag: Bool
+) -> @native_only fn(Bytes) -> Int { k(flag) }''')
+        self.compare(self.project, '--tree')
+
+    def test_pattern_locations(self):
+        # src/parser.zig: list anchors the first cell at '[', subsequent
+        # cells at their heads and the implicit empty tail at ']'.
+        (self.src / 'main.fl').write_text(r'''fn read(xs) {
+  case xs {
+    [row.Tag("a\nb", -7),
+      Some([x, ..rest]),
+    ] -> x
+    _ -> 0
+  }
+}''')
+        self.compare(self.project, '--tree')
+
+    def test_piped_use(self):
+        # src/parser.zig: expression prepends the pipe input; statements
+        # appends the use callback after the provider's explicit arguments.
+        (self.src / 'main.fl').write_text('''import flint/task
+fn run(path) {
+  use @borrow db: store.Db, id: Int <- path |> store.open(42)
+  task.try_all {
+    fetch(db, id),
+    fetch(db, id + 1),
+    fallback(db),
+  }
+}''')
+        self.compare(self.project, '--tree')
+
     def test_errors(self):
         for data in [b'// \xc0\x80', b'fn f(){"\xf0\x9f"}', b'"unterminated', b'"\\z"', b'!', b'|', b'123x']:
             with self.subTest(data=data):
@@ -194,3 +232,18 @@ if __name__ == '__main__':
             FRONT = [stage / 'build/front']
             if not unittest.main(argv=[sys.argv[0]], exit=False).result.wasSuccessful():
                 sys.exit(1)
+
+        # The tree dump deliberately omits build metadata. Exercise the same
+        # manifest API a code generator consumes, including linker order.
+        (stage / 'src/main.fl').write_text(r'''import resolve
+pub fn main() -> Int {
+  let text = "name='test-app'\n[c.z]\nlink=['z','a','z']\nheaders=['z.h','dir/a.h']\n[c.a]\nheaders=['b.h']\nlink=[]"
+  case resolve.manifest(text) {
+    Ok(resolve.Manifest("test-app", [
+      resolve.Library("z", ["z.h", "dir/a.h"], ["z", "a", "z"]),
+      resolve.Library("a", ["b.h"], [])
+    ])) -> 0
+    _ -> 1
+  }
+}''')
+        subprocess.run([flint, 'run'], cwd=stage, check=True, timeout=60)

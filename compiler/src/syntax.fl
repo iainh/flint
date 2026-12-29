@@ -41,38 +41,91 @@ pub fn expect(ts: lexer.Cursor, s: String) -> Result(lexer.Cursor, Problem) {
   }
 }
 
-// Kind, value, line, column and ordered children mirror the source tree in
-// src/model.zig. Each module supplies the path once for all its nodes.
-pub type Node { Node(String, String, Int, Int, List(Node)) }
-pub type Parsed { Parsed(Node, lexer.Cursor) }
-pub type Many { Many(List(Node), lexer.Cursor) }
-pub fn node(ts: lexer.Cursor, tag: String, value: String, children: List(Node)) -> Node {
-  case peek(ts) { lexer.Token(_, _, l, c, _) -> Node(tag, value, l, c, children) }
+// Like src/model.zig, keep imports, data and functions in separate source
+// order. A location is relative to its module, so no node owns a path.
+pub type Loc { Loc(line: Int, column: Int) }
+pub type Module { Module(String, List(Import), List(Data), List(Function)) }
+pub type Import { Import(Loc, String) }
+pub type Data { Data(Loc, String, Bool, List(String), List(Variant)) }
+pub type Variant { Variant(Loc, String, List(Ref)) }
+pub type Function { Function(Loc, String, Bool, Attributes, List(Param), Annotation, Expr) }
+// Native placement and suspension are independent. An empty export name
+// is distinct from an absent annotation until the export checker runs.
+pub type Attributes { Attributes(native_only: Bool, no_suspend: Bool, symbol: Export) }
+pub type Export { PrivateSymbol Exported(String) }
+pub type Param { Param(Loc, String, borrowed: Bool, noescape: Bool, Annotation) }
+pub type Annotation { Inferred Explicit(Ref) }
+pub type Ref {
+  Named(Loc, String, List(Ref))
+  Callback(Loc, native_only: Bool, no_suspend: Bool, args: List(Ref), result: Ref)
 }
 
-// Parser.qualified keeps the first name's location. Most names have no
-// separator, so only allocate a writer when there is a second component.
-pub fn qualified(ts: lexer.Cursor, sep: String) -> Result(Parsed, Problem) {
+pub type Pattern {
+  PInt(Loc, Int)
+  PString(Loc, String)
+  PName(Loc, String)
+  Constructor(Loc, String, List(Pattern))
+}
+pub type Op { Eq Ne Lt Le Gt Ge Add Sub Mul Div Rem }
+pub type Expr {
+  Integer(Loc, Int)
+  Text(Loc, String)
+  Name(Loc, String)
+  Call(Loc, String, List(Expr))
+  Neg(Loc, Expr)
+  Unsafe(Loc, Expr)
+  Binary(Loc, Op, Expr, Expr)
+  Lambda(Loc, List(Param), Annotation, Expr)
+  Block(Loc, List(Stmt))
+  Match(Loc, Expr, List(Arm))
+}
+pub type Stmt { Evaluate(Loc, Expr) Bind(Loc, String, Expr) }
+pub type Arm { Arm(Pattern, Expr) }
+
+pub type Parsed(a) { Parsed(a, lexer.Cursor) }
+pub type Many(a) { Many(List(a), lexer.Cursor) }
+pub fn loc(ts: lexer.Cursor) -> Loc {
+  case peek(ts) { lexer.Token(_, _, l, c, _) -> Loc(l, c) }
+}
+
+pub fn expr_loc(e: Expr) -> Loc {
+  case e {
+    Integer(at, _) -> at
+    Text(at, _) -> at
+    Name(at, _) -> at
+    Call(at, _, _) -> at
+    Neg(at, _) -> at
+    Unsafe(at, _) -> at
+    Binary(at, _, _, _) -> at
+    Lambda(at, _, _, _) -> at
+    Block(at, _) -> at
+    Match(at, _, _) -> at
+  }
+}
+
+// Callers retain the first name's location. Most names have no separator,
+// so only allocate a writer when there is a second component.
+pub fn qualified(ts: lexer.Cursor, sep: String) -> Result(Parsed(String), Problem) {
   case kind(ts) {
     "name" -> {
       let tail = rest(ts)
       case text(tail) == sep {
-        False -> Ok(Parsed(node(ts, "name", text(ts), []), tail))
-        True -> parts(ts, rest(tail), sep, writer.write(writer.new(), text(ts)))
+        False -> Ok(Parsed(text(ts), tail))
+        True -> parts(rest(tail), sep, writer.write(writer.new(), text(ts)))
       }
     }
     _ -> Error(problem(ts, "expected a name"))
   }
 }
 
-fn parts(start: lexer.Cursor, ts: lexer.Cursor, sep: String, prefix: writer.Writer) -> Result(Parsed, Problem) {
+fn parts(ts: lexer.Cursor, sep: String, prefix: writer.Writer) -> Result(Parsed(String), Problem) {
   case kind(ts) {
     "name" -> {
       let name = prefix |> writer.write(sep) |> writer.write(text(ts))
       let tail = rest(ts)
       case text(tail) == sep {
-        True -> parts(start, rest(tail), sep, name)
-        False -> Ok(Parsed(node(start, "name", writer.finish(name), []), tail))
+        True -> parts(rest(tail), sep, name)
+        False -> Ok(Parsed(writer.finish(name), tail))
       }
     }
     _ -> Error(problem(ts, "expected a name"))

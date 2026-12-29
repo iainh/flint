@@ -17,7 +17,7 @@ import syntax
 
 // task.map keeps each parse error as a value. try_map would race to report
 // the fastest failure rather than the first path, unlike project.Snapshot.
-fn ordered(rows: List(Result(syntax.Node, String)), acc: List(syntax.Node)) -> Result(List(syntax.Node), String) {
+fn ordered(rows: List(Result(syntax.Module, String)), acc: List(syntax.Module)) -> Result(List(syntax.Module), String) {
   case rows {
     [] -> Ok(list.reverse(acc))
     [Error(e), .._] -> Error(e)
@@ -25,7 +25,7 @@ fn ordered(rows: List(Result(syntax.Node, String)), acc: List(syntax.Node)) -> R
   }
 }
 
-fn parse(files: List(source.Source), serial: Bool) -> Result(List(syntax.Node), String) {
+fn parse(files: List(source.Source), serial: Bool) -> Result(List(syntax.Module), String) {
   case serial {
     True -> ordered(list.map(files, parser.parse), [])
     False -> case task.map(files, parser.parse) {
@@ -45,15 +45,24 @@ fn tokens(files: List(source.Source), output: writer.Writer) -> Result(String, S
   }
 }
 
+// Keep the validated build inputs together. Import resolution needs only
+// section names, but code generation also needs the ordered headers and links.
+type Project { Project(resolve.Manifest, List(syntax.Module)) }
+
+fn load(files: List(source.Source), manifest: String, serial: Bool) -> Result(Project, String) {
+  // Match project.Snapshot: manifest errors take precedence over source errors.
+  use config <- result.try(resolve.manifest(manifest))
+  use modules <- result.try(parse(files, serial))
+  use _ <- result.try(resolve.check(modules, config))
+  Ok(Project(config, modules))
+}
+
 fn project(files: List(source.Source), manifest: String, mode: String) -> Result(String, String) {
   case mode {
     "--tokens" -> tokens(files, writer.new())
-    _ -> {
-      // Validate the manifest first, even if a source file is also invalid.
-      use libs <- result.try(resolve.manifest(manifest))
-      use modules <- result.try(parse(files, mode == "--serial"))
-      use _ <- result.try(resolve.check(modules, libs))
-      case mode {
+    _ -> case load(files, manifest, mode == "--serial") {
+      Error(e) -> Error(e)
+      Ok(Project(_, modules)) -> case mode {
         "--tree" -> Ok(writer.finish(dump.trees(writer.new(), modules)))
         _ -> {
           let count = list.fold(modules, 0, fn(n, _) { n + 1 })
