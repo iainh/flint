@@ -59,8 +59,33 @@ const Emitter = struct {
             \\
         );
         for (e.p.functions, 0..) |f, id| {
-            e.proofs = try ranges.analyze(e.a, f, null);
-            try e.function(f, id);
+            const general = try ranges.analyze(e.a, f, null);
+            if (@import("countdown.zig").counter(e.p, id)) |counter| {
+                const fast = try ranges.analyze(e.a, f, counter);
+                // A safe decrement alone rarely pays for a second body.
+                // Require a division or remainder that loses its sign work.
+                for (general, fast) |before, after| {
+                    if (!before.unsigned and after.unsigned) break;
+                } else {
+                    try e.function(f, id, general, "");
+                    continue;
+                }
+                // As in LLVM LoopVersioning, dispatch outside the loop. Both
+                // copies recurse directly, so neither repeats the sign test.
+                // Dots cannot occur in Flint identifiers or C import names.
+                const params = f.blocks[0].params;
+                try w.print("define i64 @{s}(", .{f.symbol});
+                try e.arguments(params);
+                try w.print(") {{\n%ok = icmp sge i64 %v{d}, 0\nbr i1 %ok, label %fast, label %slow\n", .{counter});
+                inline for (.{ "fast", "slow" }) |path| {
+                    try w.print(path ++ ":\n%result." ++ path ++ " = musttail call i64 @{s}." ++ path ++ "(", .{f.symbol});
+                    try e.arguments(params);
+                    try w.writeAll(")\nret i64 %result." ++ path ++ "\n");
+                }
+                try w.writeAll("}\n");
+                try e.function(f, id, fast, ".fast");
+                try e.function(f, id, general, ".slow");
+            } else try e.function(f, id, general, "");
         }
         for (e.imports.keys(), e.imports.values()) |name, arity| {
             try w.print("declare i64 @{s}(", .{name});
@@ -146,7 +171,11 @@ const Emitter = struct {
         }
     }
 
-    fn instruction(e: *Emitter, f: m.Function, inst: m.Inst, tail: bool) !void {
+    fn arguments(e: *Emitter, args: []const m.Value) !void {
+        for (args, 0..) |x, i| try e.w.print("{s}i64 %v{d}", .{ if (i == 0) "" else ",", x });
+    }
+
+    fn instruction(e: *Emitter, f: m.Function, inst: m.Inst, tail: ?Str) !void {
         const w = e.w;
         if (inst.op == .drop) return w.print("call void @fl_drop(i64 %v{d})\n", .{inst.op.drop});
         const v = inst.out.?;
@@ -176,8 +205,8 @@ const Emitter = struct {
                     },
                 };
                 if (c.target != .function) try e.imports.put(e.a, name, c.args.len);
-                try w.print("%v{d} = {s}call i64 @{s}(", .{ v, if (tail) "musttail " else "", name });
-                for (c.args, 0..) |x, i| try w.print("{s}i64 %v{d}", .{ if (i == 0) "" else ",", x });
+                try w.print("%v{d} = {s}call i64 @{s}{s}(", .{ v, if (tail != null) "musttail " else "", name, tail orelse "" });
+                try e.arguments(c.args);
                 try w.writeAll(")\n");
             },
         }
@@ -189,10 +218,11 @@ const Emitter = struct {
         try e.w.print("br label %b{d}\n", .{to.block});
     }
 
-    fn function(e: *Emitter, f: m.Function, id: usize) !void {
+    fn function(e: *Emitter, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str) !void {
+        e.proofs = proofs;
         const w = e.w;
-        try w.print("define i64 @{s}(", .{f.symbol});
-        for (f.blocks[0].params, 0..) |v, i| try w.print("{s}i64 %v{d}", .{ if (i == 0) "" else ",", v });
+        try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) "" else "internal ", f.symbol, suffix });
+        try e.arguments(f.blocks[0].params);
         try w.writeAll(") {\nb0:\n");
         // LLVM Kaleidoscope ch. 7: entry allocas with only loads and stores
         // become phis via mem2reg. Sources are SSA values, so edge moves are
@@ -214,7 +244,7 @@ const Emitter = struct {
                 // an immediate ret. It guarantees bounded stack even if the
                 // optimizer doesn't turn this self-call into a loop.
                 const tail = @import("tail.zig").isSelf(f, id, b, inst);
-                try e.instruction(f, inst, tail);
+                try e.instruction(f, inst, if (tail) suffix else null);
                 if (tail) {
                     try w.print("ret i64 %v{d}\n", .{inst.out.?});
                     continue :blocks;
@@ -236,6 +266,33 @@ const Emitter = struct {
         try w.writeAll("}\n");
     }
 };
+
+test "only a proved countdown earns unsigned remainder and a signed fallback" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const source =
+        \\fn count(n: Int, x: Int) -> Int {
+        \\  case n { 0 -> x _ -> count(n - 1, x + (n % 97) * 7 / 3) }
+        \\}
+        \\fn skip(n: Int, x: Int) -> Int { case n { 0 -> x _ -> skip(n - 2, n % 5) } }
+        \\fn bounded(n: Int) -> Int { case n < 0 { False -> n / 5 True -> 0 } }
+        \\fn plain(n: Int) -> Int { case n { 0 -> n _ -> plain(n - 1) } }
+        \\pub fn main() -> Int { count(4, 0) }
+    ;
+    const mod = try @import("parser.zig").parse(a, &d, "main", "main.fl", source);
+    const core = try @import("sema.zig").lower(a, &d, &.{mod});
+    var text = std.Io.Writer.Allocating.init(a);
+    var e = Emitter{ .a = a, .w = &text.writer, .p = try @import("ir.zig").own(a, core) };
+    try e.module(.x86_64_linux_gnu);
+    const ir = text.written();
+    try std.testing.expectEqual(1, std.mem.count(u8, ir, "urem i64"));
+    try std.testing.expectEqual(2, std.mem.count(u8, ir, "srem i64"));
+    try std.testing.expectEqual(2, std.mem.count(u8, ir, "udiv i64"));
+    try std.testing.expectEqual(2, std.mem.count(u8, ir, "call {i64,i1} @llvm.sadd.with.overflow"));
+    try std.testing.expectEqual(2, std.mem.count(u8, ir, "define internal"));
+}
 
 test "optimized object preserves match tail calls, embedded bytes and checked arithmetic" {
     const t = std.testing;
