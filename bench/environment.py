@@ -35,6 +35,10 @@ def report_environment(compiler):
 def phase_ms(fields):
     # --timings emits decimal strings; resident JSON reports use integers.
     # Older compilers may omit phases. A reported zero is still a sample.
-    return {phase + '_ms': int(fields[phase + '_ns']) / 1e6
-            for phase in ('check', 'parse', 'import', 'contracts', 'specialize', 'sema',
-                          'ownership', 'codegen', 'publish', 'link') if phase + '_ns' in fields}
+    phases = {phase + '_ms': int(fields[phase + '_ns']) / 1e6
+              for phase in ('check', 'parse', 'import', 'contracts', 'specialize', 'sema',
+                            'ownership', 'codegen', 'publish', 'link') if phase + '_ns' in fields}
+    # Link tools run inside publication. Subtract paired samples before ranking.
+    if 'publish_ns' in fields and 'link_ns' in fields:
+        phases['nonlink_ms'] = (int(fields['publish_ns']) - int(fields['link_ns'])) / 1e6
+    return phases

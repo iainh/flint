@@ -92,8 +92,9 @@ def measure(case, project, result, rate):
         return row
 
     expected = {'clean': ALL, 'warm': [], 'watch': TAX}[case]
+    hit = case == 'warm' and link == written == 0
     if (not fields.get('ok', True) or checked != expected or generated != expected or
-            link < 0 or written < 0 or (case != 'warm' and not (link and written))):
+            not (hit or (link > 0 and written > 0))):
         raise RuntimeError(f'unexpected {case} work: {fields}')
     if 'peak_KiB' in fields:
         row['peak_KiB'] = int(fields['peak_KiB'])
@@ -159,6 +160,7 @@ def main(compiler):
     report_environment(compiler)
     print('Receipt, warm filesystem. Fresh CLI: empty project cache vs unchanged disk restart.')
     print('Resident watch: save through publication. Editor: unsaved type error through diagnostic.')
+    print('nonlink_ms: publication excluding link tools.')
     print('5 warm-ups + 50 samples per case, shuffled each round (seed 13).')
     with tempfile.TemporaryDirectory() as tmp:
         samples = benchmark(compiler, Path(tmp))

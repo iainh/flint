@@ -12,19 +12,24 @@ import tempfile
 from time import perf_counter_ns
 
 from clean import EXAMPLES
-from environment import report_environment
+from environment import phase_ms, report_environment
 from incremental import check_disk, request, resident
 
 
 API = 'src/api.fl'
-EXPECTED = b'hours=9,17,17 destroyed=3\n'
 
 
 def prepare(project):
     # Never copy a local build, disk cache or extra source into a clean sample.
     (project / 'src').mkdir(parents=True)
-    for name in ('flint.toml', API, 'Makefile', 'host.c', 'clock_sqlite.h'):
+    for name in ('flint.toml', API, 'Makefile', 'clock_sqlite.h'):
         shutil.copy(EXAMPLES / 'clock' / name, project / name)
+    # Check the three results in Python so the C source stays fixed across
+    # edits. Keep every registration, query and destructor check in the host.
+    host = (EXAMPLES / 'clock/host.c').read_text()
+    for comparison in ('first != 9', 'second != 17', 'third != 17'):
+        host = host.replace(' || ' + comparison, '')
+    (project / 'host.c').write_text(host)
 
 
 def cli(compiler, project):
@@ -53,10 +58,10 @@ def timed(project, args, expected):
     return elapsed / 1e6
 
 
-def measure(case, project, result):
+def measure(case, project, result, offset=0):
     elapsed, fields = result
     # src/exports.zig: link_ns covers the library tools, not the host link.
-    row = dict(wall_ms=elapsed / 1e6, link_ms=int(fields['link_ns']) / 1e6,
+    row = dict(wall_ms=elapsed / 1e6, **phase_ms(fields),
                parsed=int(fields['parsed']), checked=len(fields['checked']),
                generated=len(fields['generated']), bytes_written=int(fields['bytes_written']))
     if case == 'editor':
@@ -65,8 +70,11 @@ def measure(case, project, result):
             raise RuntimeError(f'unexpected diagnostic or publication: {fields}')
         return row
 
-    if not fields.get('ok', True) or not row['bytes_written'] or not row['link_ms']:
-        raise RuntimeError(f'expected library publication: {fields}')
+    hit = case == 'warm' and row['link_ms'] == row['bytes_written'] == 0
+    expected_count = {'clean': 2, 'warm': 0, 'watch': 1}[case]
+    if (not fields.get('ok', True) or row['checked'] != expected_count or row['generated'] != expected_count
+            or not (hit or (row['link_ms'] > 0 and row['bytes_written'] > 0))):
+        raise RuntimeError(f'unexpected {case} work: {fields}')
     if 'peak_KiB' in fields:
         row['peak_KiB'] = int(fields['peak_KiB'])
     row['archive_bytes'] = (project / 'build/libclock.a').stat().st_size
@@ -77,21 +85,24 @@ def measure(case, project, result):
     # through close and exit. Silent Make suppresses recipe echoes only.
     host = project / 'build/host'
     previous = host.stat().st_mtime_ns if host.exists() else None
-    row['make_run_ms'] = timed(project, ['make', '-s', 'run'], EXPECTED)
+    expected = f'hours={9 + offset},{17 + offset},{17 + offset} destroyed=3\n'.encode()
+    row['make_run_ms'] = timed(project, ['make', '-s', 'run'], expected)
     published = host.stat()
-    if published.st_mtime_ns == previous:
-        raise RuntimeError('make run reused the previous host after library publication')
+    if (published.st_mtime_ns == previous) != hit:
+        raise RuntimeError(f'unexpected host rebuild state: {fields}')
     row['exe_bytes'] = published.st_size
-    row['run_ms'] = timed(project, ['./build/host'], EXPECTED)
+    row['run_ms'] = timed(project, ['./build/host'], expected)
 
     # GNU Make manual, “Instead of Executing Recipes”: -W treats just the
     # archive as new. This isolates host publication and tests its dependency
     # even when Flint also replaced the header. Measure idle Make separately
     # rather than subtracting independent timings from make run.
-    row['make_host_ms'] = timed(project, ['make', '-s', '-W', 'build/libclock.a', 'build/host'], b'')
-    rebuilt = host.stat().st_mtime_ns
-    if rebuilt == published.st_mtime_ns:
-        raise RuntimeError('build/host does not depend on build/libclock.a')
+    rebuilt = published.st_mtime_ns
+    if case != 'warm':
+        row['make_host_ms'] = timed(project, ['make', '-s', '-W', 'build/libclock.a', 'build/host'], b'')
+        rebuilt = host.stat().st_mtime_ns
+        if rebuilt == published.st_mtime_ns:
+            raise RuntimeError('build/host does not depend on build/libclock.a')
     row['make_idle_ms'] = timed(project, ['make', '-s', 'build/host'], b'')
     if host.stat().st_mtime_ns != rebuilt:
         raise RuntimeError('make rebuilt an up-to-date host')
@@ -118,7 +129,8 @@ def benchmark(compiler, root, count):
         check_disk(checker)
         for i in range(count + 1):
             rng.shuffle(order)
-            edit = source + ('\n' if i % 2 == 0 else '\n\n')
+            offset = i + 1
+            edit = source.replace('Fixed(n) -> n', f'Fixed(n) -> n + {offset}')
             for case in order:
                 if case == 'clean':
                     with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -130,7 +142,7 @@ def benchmark(compiler, root, count):
                 elif case == 'watch':
                     start = perf_counter_ns()
                     (watch / API).write_text(edit)
-                    row = measure(case, watch, request(builder, b'', start))
+                    row = measure(case, watch, request(builder, b'', start), offset)
                 else:
                     overlay = {'path': API, 'text': edit + 'fn bench_error() -> Int { False }\n'}
                     message = json.dumps(overlay).encode()
@@ -153,8 +165,9 @@ if __name__ == '__main__':
     print(subprocess.check_output(['make', '--version'], text=True).splitlines()[0])
     print('SQLite:', subprocess.check_output(['pkg-config', '--modversion', 'sqlite3'], text=True).strip())
     print('examples/clock, dev library + header, warm filesystem. Empty cache vs unchanged disk restart.')
-    print('Watch: trailing newline save through publication. Editor: unsaved type error through diagnostic.')
-    print('Peak compiler RSS in KiB (GNU time). Make: run including rebuild, host rebuild alone, idle host target.')
+    print('Watch: add a new hour offset on each save through publication. Editor: unsaved type error through diagnostic.')
+    print('nonlink_ms: publication excluding link tools.')
+    print('Peak compiler RSS in KiB (GNU time). Make: run, forced host rebuild (clean/watch), idle host target.')
     print('run_ms: build/host directly through exit, including cleanup.')
     print(f'1 warm-up + {args.samples} samples per case, shuffled each round (seed 13).')
     with tempfile.TemporaryDirectory() as tmp:
