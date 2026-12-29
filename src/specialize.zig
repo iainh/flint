@@ -44,6 +44,17 @@ const Type = struct {
         for (t.args, u.args) |x, y| if (!x.same(y)) return false;
         return true;
     }
+    // DESIGN §13: encode exactly the concrete tree compared by same. Hex
+    // keeps qualified names symbol-safe; arity delimits nested arrows.
+    fn identity(t: Ty, a: A) !Str {
+        var out: List(u8) = .empty;
+        try t.encode(a, &out);
+        return out.items;
+    }
+    fn encode(t: Ty, a: A, out: *List(u8)) !void {
+        try out.print(a, "{x}_{d}_", .{ t.name, t.args.len });
+        for (t.args) |arg| try arg.encode(a, out);
+    }
     fn generic(t: Ty) bool {
         const r = t.root();
         if (r.variable()) return true;
@@ -86,8 +97,9 @@ const Check = struct {
     scopes: []Scope,
     stack: List(*Function) = .empty,
     serial: usize = 0,
+    inference_depth: usize = 0,
     families: List(*Family) = .empty,
-    collections: List(Ty) = .empty,
+    collections: List(struct { ty: Ty, id: Str }) = .empty,
     types: List(m.TypeDecl) = .empty,
     work: List(Instance) = .empty,
 
@@ -225,6 +237,10 @@ const Check = struct {
         if (i != f.mod and !decl.public) return c.d.fail(loc, "private declaration '{s}'", .{name});
         const g = decl.target orelse return .{ .sig = decl.sig };
         const fresh = g.index == 0;
+        // A fully concrete signature has no variables to generalize. Check
+        // its body in lower's outer loop rather than growing the stack for
+        // every edge of an annotated caller-first chain.
+        if (fresh and !g.sig.generic()) return .{ .sig = g.sig, .target = g };
         if (fresh) try c.infer(g);
         if (!g.done) {
             f.low = @min(f.low, if (fresh) g.low else g.index);
@@ -265,7 +281,7 @@ const Check = struct {
     }
     fn instance(c: *Check, f: *Function, sig: Ty) !Str {
         for (f.instances.items) |inst| if (inst.sig.same(sig)) return inst.name;
-        const name = if (f.sig.generic()) try fmt(c.a, "0spec{d}_{s}", .{ f.instances.items.len, f.decl.name }) else f.decl.name;
+        const name = if (f.sig.generic()) try fmt(c.a, "0spec{s}{s}", .{ try sig.identity(c.a), f.decl.name }) else f.decl.name;
         const inst = Instance{ .f = f, .sig = sig, .name = name };
         try f.instances.append(c.a, inst);
         try c.work.append(c.a, inst);
@@ -274,39 +290,39 @@ const Check = struct {
     fn family(c: *Check, loc: Loc, sig: Ty) !*Family {
         for (c.families.items) |fam| if (fam.sig.same(sig)) return fam;
         const fam = try c.a.create(Family);
-        const i = c.families.items.len;
-        fam.* = .{ .sig = sig, .loc = loc, .name = try fmt(c.a, "Closure{d}", .{i}), .apply = try fmt(c.a, "apply{d}", .{i}) };
+        const id = try sig.identity(c.a);
+        fam.* = .{ .sig = sig, .loc = loc, .name = try fmt(c.a, "Closure{s}", .{id}), .apply = try fmt(c.a, "apply{s}", .{id}) };
         try c.families.append(c.a, fam);
         return fam;
     }
     // Intern before resolving fields: lists and tries refer back to their
     // own sum, and keys introduce closure families for both callbacks.
-    fn collectionId(c: *Check, loc: Loc, t: Ty) Error!usize {
-        for (c.collections.items, 0..) |old, i| if (old.same(t)) return i;
-        const i = c.collections.items.len;
-        try c.collections.append(c.a, t);
+    fn collectionId(c: *Check, loc: Loc, t: Ty) Error!Str {
+        for (c.collections.items) |old| if (old.ty.same(t)) return old.id;
+        const id = try t.identity(c.a);
+        try c.collections.append(c.a, .{ .ty = t, .id = id });
         const names = collection(t.name).?.variants();
         const variants = try c.a.alloc(m.Variant, names.len);
         for (names, variants) |name, *variant| {
             const sig = try c.ctorSig(name, t);
             const fields = try c.a.alloc(m.TypeRef, sig.args.len - 1);
             for (fields, 0..) |*field, j| field.* = try c.ref(loc, sig.args[j]);
-            variant.* = .{ .loc = loc, .name = try fmt(c.a, "{s}{d}", .{ name, i }), .fields = fields };
+            variant.* = .{ .loc = loc, .name = try fmt(c.a, "{s}{s}", .{ name, id }), .fields = fields };
         }
         try c.types.append(c.a, .{
             .loc = loc,
             .public = false,
-            .name = try fmt(c.a, "{s}{d}", .{ t.name, i }),
+            .name = try fmt(c.a, "{s}{s}", .{ t.name, id }),
             .variants = variants,
         });
-        return i;
+        return id;
     }
     fn ctorRef(c: *Check, loc: Loc, name: Str, t: Ty) !Str {
-        return fmt(c.a, "0:0closures.{s}{d}", .{ variantName(name), try c.collectionId(loc, t) });
+        return fmt(c.a, "0:0closures.{s}{s}", .{ variantName(name), try c.collectionId(loc, t) });
     }
     fn ref(c: *Check, loc: Loc, t: Ty) Error!m.TypeRef {
         if (eq(t.name, "fn")) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, t)).name}) };
-        if (collection(t.name) != null) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.{s}{d}", .{ t.name, try c.collectionId(loc, t) }) };
+        if (collection(t.name) != null) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.{s}{s}", .{ t.name, try c.collectionId(loc, t) }) };
         const args = try c.a.alloc(m.TypeRef, t.args.len);
         for (t.args, args) |v, *r| r.* = try c.ref(loc, v);
         return .{ .name = t.name, .loc = loc, .args = args };
@@ -405,6 +421,11 @@ const Body = struct {
     fn expr(b: *Body, e: Expr) Error!Ty {
         const c = b.c;
         const loc = e.loc;
+        // Like parser.enter, bound active frames. A lookup can enter a new
+        // body before this expression returns, even in acyclic programs.
+        if (c.inference_depth >= 512) return c.d.fail(loc, "type inference too deep", .{});
+        c.inference_depth += 1;
+        defer c.inference_depth -= 1;
         const base = b.locals.items.len;
         defer b.locals.shrinkRetainingCapacity(base);
         switch (e.data) {
@@ -534,6 +555,7 @@ const Instance = struct {
     sig: Ty,
     name: Str,
     sub: Sub = .empty,
+    next_closure: usize = 0,
 
     fn emit(inst: *Instance, c: *Check) !void {
         try inst.f.sig.bind(c.a, &inst.sub, inst.sig);
@@ -557,9 +579,11 @@ const Instance = struct {
         const loc = e.loc;
         const sig = try c.substitute(use.sig, &inst.sub, true);
         const fam = try c.family(loc, sig);
-        c.serial += 1;
-        const tag = try fmt(c.a, "Env{d}", .{c.serial});
-        const lifted = try fmt(c.a, "0lambda{d}", .{c.serial});
+        // DESIGN §13: number sites only within this concrete owner. Lifted
+        // functions stay in its module, but environment tags share a scope.
+        const lifted = try fmt(c.a, "0lambda{d}_{s}", .{ inst.next_closure, inst.name });
+        inst.next_closure += 1;
+        const tag = try fmt(c.a, "Env{x}_{s}", .{ c.mods[inst.f.mod].name, lifted });
         const n = use.captures.len;
         const fields = try c.a.alloc(m.TypeRef, n);
         const values = try c.a.alloc(Expr, n);
@@ -862,7 +886,8 @@ test "opaque array instances and bodyless declarations require trusted paths and
     const out = try lower(a, &d, &.{ array, ray });
     const instances = out[0].functions[1..];
     try std.testing.expectEqual(2, instances.len);
-    try std.testing.expectEqualStrings("0spec0_array_one", instances[0].name);
+    try std.testing.expect(std.mem.endsWith(u8, instances[0].name, "_array_one"));
+    try std.testing.expect(!eq(instances[0].name, instances[1].name));
     try std.testing.expect(!eq(instances[0].result.?.name, instances[1].result.?.name));
     try std.testing.expectEqualStrings("ray_end", out[1].functions[0].name);
     for ([_]Str{ "main.fl", "<raylib>" }) |path| {
