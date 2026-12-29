@@ -209,6 +209,34 @@ flint run
 - [x] Compare the interpreter and both backends on [boundaries, generated inputs, joins, argument swaps and deep recursion](tests/ranges.py). Inspect optimized code and run debug and optimized suites with Zig 0.17.1, [ARM64 under QEMU](tests/arm64.py) and tiles.
 - [x] Publish [raw samples, medians and p95](bench/ranges.md) for v0.12.0, local proofs and guarded loops across at least 20 shuffled rounds. Measure batch time, incremental cost per item, release build time, size, receipt and chain controls. Repeat matched Zig ReleaseSafe, Blood and Roc runs separately. Aim for 25% less batch time and investigate repeatable regressions above 5%.
 
+## 0.14.0 · Use generic data in structured tasks
+
+- [ ] Declare and match generic user types across modules, including recursive trees. Diagnose wrong arity, unbound variables and unbounded expansion.
+- [ ] Generalize ordered `map`, `map_limit`, `try_map`, `try_map_limit` and homogeneous `all` and `try_all` groups. Allow different input and output types and typed child failures. Preserve existing integer callers.
+- [ ] Return typed child results from `scope`, `start` and `await`. Keep handles private to their scope and require one await or discard on every path.
+- [ ] Check worker inputs, captures, results and errors for unsafe resources. Release owned values exactly once on success, refusal, cancellation, competing failures and discard.
+- [ ] Process source records concurrently and preserve source-order diagnostics. Test mixed task signatures in one executable, one and multiple workers, both backends, ARM64, SQLite lookup and sanitizer builds. Measure task overhead against 0.13.0.
+
+## 0.15.0 · Build the compiler's standard library
+
+- [ ] Add bytes, checked slices, UTF-8 decoding, string utilities, buffered writers and string keys. Measure allocation and throughput on compiler-sized inputs.
+- [ ] Support arguments, paths, file and directory operations and subprocesses. Keep blocking work off CPU workers and test failures and cleanup.
+
+## 0.16.0 · Parse Flint projects in Flint
+
+- [ ] Implement the lexer, parser, module resolution and diagnostics in Flint. Compare tokens, trees, source positions and errors with Zig on real projects and malformed inputs.
+- [ ] Measure throughput and memory with serial and parallel parsing. Preserve diagnostic order across worker counts.
+
+## 0.17.0 · Compile Flint programs in Flint
+
+- [ ] Check types and contracts, specialize functions and verify Core against the Zig compiler.
+- [ ] Lower ownership, emit LLVM and reuse Clang, the linker and the C runtime. Compile and run existing programs and the compiler's own source subset.
+
+## 0.18.0 · Bootstrap and compare both compilers
+
+- [ ] Build stage 1 with Zig's Flint compiler. Have Flint rebuild itself twice without invoking that compiler. Compare normalized stage 2 and 3 output and run the same conformance suite.
+- [ ] Publish matched compilation and generated-program benchmarks, including phase times, peak memory, medians and p95. List remaining dependencies and parity gaps before deciding whether to switch defaults.
+
 ## What measurements can change
 
 The [design experiments](DESIGN.md#what-the-prototype-must-demonstrate) use other tools and prototypes. They don't measure Flint. The [speed targets](DESIGN.md#7-what-counts-as-ultra-fast), including a private edit to a runnable executable in under 10 ms, are aspirations. **Publishing measurements is a gate. Hitting a particular time isn't.**
