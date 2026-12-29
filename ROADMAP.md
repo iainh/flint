@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint cross-compiles the receipt calculator for ARM64 Linux.** The same binaries passed under QEMU and on native ARM64 Linux.
+**Flint processes integer batches on bounded CPU workers.** The batch calculator returns taxes in input order, even when later calls finish first.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -115,15 +115,17 @@ A direct ARM64 development backend can follow independently.
 
 ## 0.7 · Process a batch on bounded CPU workers
 
-Build `batch` with [structured task groups](DESIGN.md#17-structured-concurrency), ordered `task.map_limit`, fallible groups and explicit scopes for dependent work. A native-only `main` reads standard input and joins the batch on its native stack. Use a bounded worker pool without fibres. At a join, run eligible children first. Before sleeping, register the wait and lend the CPU permit. Reacquire it before resuming.
-
-Check transfer, sharing and borrow permissions through every nested capture. Allow `Key` callbacks with captures only when the callbacks are shareable, worker-safe and non-suspending. Reject a hash function that captures an exclusive C handle. Reject native-only calls on CPU workers, including calls from finalizers. Use synchronized reference counts for shared owners.
+- [x] Build [batch](examples/batch/src/main.fl) with ordered `task.map_limit`. Read standard input and join the batch on the native stack of `@native_only main`.
+- [x] Support [structured task groups](DESIGN.md#17-structured-concurrency), fallible groups and explicit scopes for dependent work. The [integer prototype](src/task.fl) returns ordered lists for fixed groups. [Check each handle](src/task_rights.zig) for exactly one await or discard on every normal path.
+- [x] Use a [bounded worker pool](src/pool.c) without fibres. At a join, help eligible children first. Register the wait and lend the CPU permit before sleeping. Reacquire it before resuming.
+- [x] [Check transfer, sharing and borrow permissions](src/contracts.zig) through nested captures. Allow shareable, worker-safe, non-suspending `Key` callbacks to capture immutable values. Reject a hash function that captures an exclusive C handle and reject native-only work on CPU workers, including cleanup calls. Use [atomic reference counts](src/runtime.c) for shared owners.
 
 ```sh
 printf '200 100 -199 0\n' | flint run
 ```
 
-With `concurrency: 2`, expect `taxes=26,13,-25,0` even when the harness forces out-of-order completion. Count at most two active calls through cleanup. Reject a zero limit even on empty input. Run nested joins with one worker. Refuse a launch after another child starts: cancel and join the admitted child before releasing its borrowed input. Never read an uninitialized result or manufacture a value on cancellation.
+- [x] With `concurrency: 2`, get `taxes=26,13,-25,0` even when the [harness forces out-of-order completion](tests/task_map.c). Count at most two active calls through cleanup. Reject zero and negative limits even on empty input.
+- [x] Run [nested joins with one worker](tests/tasks.py). [Refuse a launch after another child starts](tests/pool.c). Cancel and join the admitted child before releasing its borrowed input. [Report failure](src/task_scope.c) without reading an uninitialized result or manufacturing a value.
 
 ## 0.8 · Serve concurrent SQLite lookups
 

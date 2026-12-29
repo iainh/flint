@@ -19,6 +19,23 @@ Expect `tax=26 total=226`. The input is a signed decimal number of cents. Invali
 
 In a block, `-1` at the start of a new line starts a separate expression. If `count()` returns 5, a line containing `count()` followed by a line containing `-1` now gives −1. Write `count() - 1` for subtraction. Inline `count()-1` and a continuation line starting with `- 1` or `-x` still subtract.
 
+## Process a batch on CPU workers
+
+From `examples/batch`, run:
+
+```sh
+printf '200 100 -199 0\n' | flint run
+printf '200 100 -199 0\n' | FLINT_WORKERS=1 flint run --release
+```
+
+Both commands print `taxes=26,13,-25,0`. The [driver](examples/batch/src/main.fl) reads signed integers separated by whitespace until EOF. It prints nothing until all the taxes are ready. `concurrency: 2` limits the batch to two active callbacks, including cleanup. `FLINT_WORKERS` sets the process-wide CPU budget (1–256). A worker waiting for a child can run that child itself, so nested calls work with one permit.
+
+Import `flint/task` in an executable. The [task API](src/task.fl) currently works with integers. Both `task.map(items, work)` and `task.all { first(), second() }` return `Result(List(Int), task.RuntimeFailure)` in input order. `task.map_limit(items, work, concurrency: n)` rejects a non-positive limit even for `[]`. The `try_map`, `try_map_limit` and `try_all` variants take work that returns `Result(Int, Int)`. The first observed child error stops admission. The group waits for running callbacks to finish before returning `Error(task.ChildFailed(code))`.
+
+For dependent work, use `task.scope(fn(s) { ... })`. Bind each `task.start(s, fn() { ... })` to a local name. Every branch must call `task.await` or `task.discard` exactly once per handle. Discarding a result still leaves the scope responsible for joining the child. Both `await` and the scope body return `Result(Int, task.RuntimeFailure)`. See the [dependent calculation](tests/tasks.py).
+
+In programs that import `flint/task`, mark functions that perform standard I/O with `@native_only`, including helpers in other modules. A blocking call could otherwise occupy the last CPU worker. The Core interpreter and `--lib` do not run tasks.
+
 ## Cross-compile the calculator for ARM64 Linux
 
 Keep Zig 0.17.1 and Clang 15 or later with AArch64 support on `PATH`. Install `qemu-user` to run ARM64 binaries on x86-64. From `examples/receipt`:
@@ -79,7 +96,7 @@ Import `flint/array` for `array.new(length, initial)`, `length`, `get` and `set`
 
 Use `array.set_or_keep(items, index, value)` when you want the updated array on success and the original array on a bounds error. If this call is the last use of an unshared array, native code can update one slot in place. Keeping `items` for a separate `Error` branch forces a copy even on success.
 
-Import `flint/key`, `flint/dict` and `flint/set` to create collections with `dict.new(key.int())` or `set.new(key.int())`. Both support `insert` and `delete`. Use `dict.get` for a `Result` or `set.contains` for a `Bool`. Each collection keeps its policy across edits. For custom keys, call `key.new(equal, hash)` directly with capture-free, worker-safe functions that cannot suspend. Equal keys must hash alike and callbacks must give stable answers. Flint checks the callback restrictions, but you must uphold those two laws. See the [collision and history tests](tests/persistent.py).
+Import `flint/key`, `flint/dict` and `flint/set` to create collections with `dict.new(key.int())` or `set.new(key.int())`. Both support `insert` and `delete`. Use `dict.get` for a `Result` or `set.contains` for a `Bool`. Each collection keeps its policy across edits. For custom keys, call `key.new(equal, hash)` directly with worker-safe functions that cannot suspend. They can capture shareable values such as an `Int` modulus, but cannot retain a borrow or a SQLite statement. Equal keys must hash alike and callbacks must give stable answers. Flint checks the callback restrictions, but you must uphold those two laws. See the [collision and history tests](tests/persistent.py).
 
 ## Call C or export a library
 
