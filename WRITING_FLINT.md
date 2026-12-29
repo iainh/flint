@@ -34,6 +34,10 @@ You’ll need a text editor and a terminal. You don’t need to know Flint. We�
 23. [Tasks](#tasks): wait for two results and add them together.
 24. [Parallel processing](#parallel-processing): process a list of screenings with a worker limit.
 25. [Cancellation](#cancellation): stop a batch when a count is invalid.
+26. [C interoperability](#c-interoperability): call a C pricing function from Flint.
+27. [Libraries](#libraries): call the same rule from a C program.
+28. [Builds](#builds): make and run a standalone executable.
+29. [Cross-compilation](#cross-compilation): build for ARM64 Linux on an x86-64 computer.
 
 ## Your first program
 
@@ -1615,3 +1619,237 @@ With one callback at a time, the worker reaches `-1` first. With two, the group 
 </details>
 
 For a batch that reads numbers from the terminal, see the [batch calculator](examples/batch/src/main.fl). Find where it reads the input, where it starts the work and where it prints the results. Which of those steps would you change to calculate ticket sales instead of tax?
+
+## C interoperability
+
+The cinema charges $8 for films that start before 5 p.m. and $12 for later shows. The ticket desk already has a C function that picks the price. Let’s call it from Flint.
+
+You’ll need Clang 15 or later for these chapters. Keep `flint` on your path. From `takings`, start a project alongside it:
+
+```sh
+cd ..
+mkdir -p prices/src
+cd prices
+```
+
+Create `flint.toml`:
+
+```toml
+name = "prices"
+
+[c.box_office]
+headers = ["rates.h"]
+```
+
+Create `rates.h` beside `flint.toml`. A C header usually tells us how to call a function. This one also contains the whole calculation, so we don’t need a separate library.
+
+```c
+int price_cents(int hour) {
+    if (hour < 17) {
+        return 800;
+    }
+    return 1200;
+}
+```
+
+We’ll use a 24-hour clock. A show at 4 p.m. starts at hour `16`. What will the function charge for a show at exactly `17`?
+
+Create `src/main.fl`:
+
+```flint
+import c/box_office
+import flint/io
+
+@native_only
+pub fn main() -> Nil {
+  io.println_int(unsafe { box_office.price_cents(16) })
+  io.println_int(unsafe { box_office.price_cents(17) })
+}
+```
+
+```console
+$ flint run
+800
+1200
+```
+
+`import c/box_office` gets its name from `[c.box_office]` in `flint.toml`. Flint uses Clang to read `rates.h`. The call in `main` uses the function’s C name, `price_cents`.
+
+### What does `unsafe` mean here?
+
+Remove `unsafe` and the surrounding braces from the first call so the line reads `io.println_int(box_office.price_cents(16))`. Run `flint build`. Flint rejects the direct C call outside an `unsafe` block. Restore the block before continuing.
+
+Flint can check the number of arguments against the header. It can’t check that the C code handles every value we might send it. For example, the C function accepts `25` and charges the evening price, even though there’s no hour 25. Try it, then put `16` back.
+
+Keep the `unsafe` block around just the C call. If the hour comes from a customer, check that it’s between `0` and `23` in Flint first. The C parameter is also narrower than Flint’s `Int` on this machine. All 24 valid hours fit in both types.
+
+## Libraries
+
+Now suppose the ticket desk runs a C program and we want to write the pricing rule in Flint. We’ll build a **library**: code another program can call. The C program will supply `main` this time.
+
+You’ll need a C compiler called `cc` and GNU binutils. Keep `prices` for the next chapter. From `prices`, run:
+
+```sh
+cd ..
+mkdir -p fares/src
+cd fares
+```
+
+Create `flint.toml`:
+
+```toml
+name = "fares"
+```
+
+Create `src/api.fl`:
+
+```flint
+@export(c, "price_cents")
+pub fn price(hour: Int) -> Int {
+  case hour < 17 {
+    True -> 800
+    False -> 1200
+  }
+}
+```
+
+`pub` lets other Flint modules call `price`. `@export` gives C callers the name `price_cents`. Build the library and ask Flint to write a C header:
+
+```sh
+flint build --lib --header
+```
+
+Look in `build` for three files:
+
+| File | What it’s for |
+| --- | --- |
+| `fares.h` | Declares the functions C can call. |
+| `libfares.a` | A static library. The linker copies the code our program needs into the executable. |
+| `libfares.so` | A shared library. The program loads it at run time. |
+
+### Call Flint from C
+
+Open `build/fares.h` and find `price_cents`. Both the hour and the price use `int64_t`, C’s signed 64-bit integer type. Include the generated header so the C compiler sees the right types.
+
+Create `desk.c` beside `flint.toml`:
+
+```c
+#include "fares.h"
+#include <inttypes.h>
+#include <stdio.h>
+
+int main(void) {
+    printf("%" PRId64 "\n", price_cents(16));
+    printf("%" PRId64 "\n", price_cents(17));
+    return 0;
+}
+```
+
+`PRId64` gives `printf` the right format for an `int64_t`. Compile the program and link it with the static library:
+
+```console
+$ cc -Ibuild desk.c build/libfares.a -o desk
+$ ./desk
+800
+1200
+```
+
+`-Ibuild` tells the C compiler where to find `fares.h`. Passing `build/libfares.a` by name selects the static library. `-o desk` names the executable.
+
+### Change the price
+
+Change `800` to `900` in `src/api.fl`. Run `flint build --lib --header` again, then run `./desk` without compiling it again. Which price does it print first?
+
+<details>
+<summary>Check your answer</summary>
+
+It still prints `800`. We rebuilt the library, but `desk` contains the code we linked earlier. Run the `cc` command again and then `./desk`. The first price should now be `900` and the second should still be `1200`.
+
+</details>
+
+## Builds
+
+Go back to the `prices` project. It still has the original $8 price in `rates.h`. This time we’ll build the program and run it as two separate steps.
+
+```console
+$ cd ../prices
+$ flint build
+$ ./build/prices
+800
+1200
+```
+
+`flint build` reads the project name from `flint.toml` and writes the executable to `build/prices`. Running `./build/prices` starts that file directly. It doesn’t check whether you’ve edited the source.
+
+### Which version am I running?
+
+Change `hour < 17` to `hour < 18` in `rates.h`. The cheaper price now applies until 6 p.m. Predict the second number in each run:
+
+```console
+$ ./build/prices
+800
+1200
+$ flint run
+800
+800
+```
+
+The first command runs the old executable. `flint run` builds before it runs, so it picks up the change to the C header. Restore `hour < 17` before you continue.
+
+### Make a release build
+
+```console
+$ flint build --release
+$ ./build/prices
+800
+1200
+```
+
+An ordinary development build can reuse machine code from earlier builds. A release build uses Clang to optimize the whole program. Both commands write the host executable to the same place. If you want to run a release build in one step, use `flint run --release`.
+
+Try `flint build` once more. Which file would you run to check the development build? It’s still `./build/prices`. The most recent successful build determines which version is there.
+
+## Cross-compilation
+
+The ticket desk uses an ARM64 Linux computer. We’re building on x86-64 Linux. Building a program on one system to run on another is called **cross-compilation**. The computer doing the build is the *host*. The system that will run the program is the *target*.
+
+Stay in `prices`. You’ll need Zig 0.17.1 and Clang 15 or later with AArch64 support on your path. To run the ARM64 program on the host, install `qemu-user`, which provides `qemu-aarch64` on Debian.
+
+```sh
+flint build --release --target aarch64-linux-musl
+```
+
+`aarch64` is another name for ARM64. `linux` names the operating system and `musl` names the C library. Flint links musl into the executable. The first build can take longer while Zig prepares the library.
+
+### Check the target
+
+Before running either file, use `file` to see which processor each one needs:
+
+```sh
+file build/prices
+file build/aarch64-linux-musl/release/prices
+```
+
+Look for `x86-64` in the first line and `ARM aarch64` in the second. The cross-build leaves the host program in place. Run both and compare their answers:
+
+```console
+$ ./build/prices
+800
+1200
+$ qemu-aarch64 build/aarch64-linux-musl/release/prices
+800
+1200
+```
+
+QEMU runs the ARM64 instructions on the host. On an ARM64 Linux computer, copy just the target executable and run it directly. You don’t need Flint or `rates.h` there.
+
+### Choose a project to cross-compile
+
+Could we use the same command for the SQLite booking program or the `fares` library? Check what each project needs before looking at the answer.
+
+<details>
+<summary>Check your answer</summary>
+
+Flint currently builds ARM64 release executables with C functions from local headers or musl. `prices` fits because `rates.h` contains the whole function. The booking program links an external SQLite library, and `fares` needs `--lib`. Both still require a host build.
+
+</details>
