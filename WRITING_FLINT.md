@@ -18,6 +18,10 @@ You’ll need a text editor and a terminal. You don’t need to know Flint. We�
 7. [Closures](#closures): choose the minimum running time.
 8. [Error handling](#error-handling): check a number from the terminal.
 9. [Pipelines](#pipelines): put the steps in the order they run.
+10. [Generics](#generics): use one function for seat numbers and names.
+11. [Recursion](#recursion): find the first seat that meets a condition.
+12. [Dictionaries](#dictionaries): look up a booking by seat number.
+13. [Sets](#sets): check whether someone has already arrived.
 
 ## Your first program
 
@@ -665,3 +669,271 @@ Both inputs now give `Enter a whole number of minutes.` With `result.map_error` 
 </details>
 
 Try changing the program to count films that run for **at most** the number of minutes you enter. Keep the same input checks. Test `79`, `80` and `95`. You should get `0`, `1` and `2`. Which part of the program can you leave alone when the rule changes?
+
+## Generics
+
+The films are booked. Now we need to seat the audience. We have a list of available seats and a waiting list of names. How do we get the first item from either list?
+
+Let’s start a second project so we can keep the film schedule. From the `duration` directory, run:
+
+```sh
+cd ..
+mkdir -p tickets/src
+cd tickets
+```
+
+Create `flint.toml` with one line:
+
+```toml
+name = "tickets"
+```
+
+In `src/main.fl`, write a function that takes a list and a value to use if the list is empty:
+
+```flint
+import flint/io
+
+fn first_or(items: List(a), fallback: a) -> a {
+  case items {
+    [] -> fallback
+    [first, .._] -> first
+  }
+}
+
+pub fn main() -> Nil {
+  let seats = [12, 7, 19]
+  let waiting = ["Mina", "Sam"]
+  io.println_int(first_or(seats, 0))
+  io.println(first_or(waiting, "No one waiting"))
+}
+```
+
+```console
+$ flint run
+12
+Mina
+```
+
+`first_or` is a **generic function**. The lowercase `a` stands for a type. It appears three times in the signature because the list elements, the fallback and the answer must all have the same type.
+
+| Call | What `a` stands for | Answer |
+| --- | --- | --- |
+| `first_or(seats, 0)` | `Int` | `12` |
+| `first_or(waiting, "No one waiting")` | `String` | `"Mina"` |
+
+Flint works out the type separately for each call. Try `first_or(seats, "None")`. Even though `seats` has three items, Flint rejects the call. The function promises to return an `Int` for this list, and `"None"` would break that promise if the list were empty.
+
+### What does zero mean?
+
+Change the first print call to `io.println_int(first_or([], 0))`. You get `0`. Now try `first_or([0], 42)`. You get `0` again, this time from the list itself. If seat zero is a real seat, how could we tell the two answers apart?
+
+## Recursion
+
+Someone wants the first available seat numbered 10 or higher. The seats are in the order we’d like to offer them, so `[7, 19, 12]` should give us `19`. We’ll use `Ok` for a seat and `Error(Nil)` when no seat qualifies. That leaves every integer available as a seat number.
+
+Keep `import flint/io` in `src/main.fl`. Replace everything below it with this code:
+
+```flint
+fn find_seat(seats: List(Int), minimum: Int) -> Result(Int, Nil) {
+  case seats {
+    [] -> Error(Nil)
+    [seat, ..rest] -> case seat >= minimum {
+      True -> Ok(seat)
+      False -> find_seat(rest, minimum)
+    }
+  }
+}
+
+pub fn main() -> Nil {
+  case find_seat([7, 19, 12], 10) {
+    Ok(seat) -> io.println_int(seat)
+    Error(_) -> io.println("No seat available")
+  }
+}
+```
+
+```console
+$ flint run
+19
+```
+
+We used recursion in [Pattern matching](#pattern-matching) to skip breaks. Here we skip seats. The first call checks `7`. It’s too low, so the next call gets `[19, 12]` and the same minimum, `10`. The second call returns `Ok(19)` without checking `12`.
+
+### When does the search stop?
+
+There are two ways to stop: find a suitable seat or run out of seats. The only branch that calls `find_seat` again passes `rest`. That list is one item shorter, so even a search that never finds a seat finishes.
+
+Try a minimum of `20`. Write down the list each call receives before you run the program. You should have four lists, including the empty one:
+
+```text
+[7, 19, 12]
+[19, 12]
+[12]
+[]
+```
+
+The program prints `No seat available`. Now compare `find_seat([0], 0)` with `find_seat([], 0)`. The first gives `Ok(0)` and the second gives `Error(Nil)`. We no longer need a special number to mean “no seat”.
+
+### Find the first match in any list
+
+Can you use the same search to find the first film that runs for at least 90 minutes? Write a function called `find` that takes a `List(a)` and a rule of type `fn(a) -> Bool`. Return `Result(a, Nil)`. Try it with seat numbers first, then with the running times `[80, 95, 100]`.
+
+<details>
+<summary>Check your solution</summary>
+
+Replace `find_seat` with this function:
+
+```flint
+fn find(items: List(a), matches: fn(a) -> Bool) -> Result(a, Nil) {
+  case items {
+    [] -> Error(Nil)
+    [first, ..rest] -> case matches(first) {
+      True -> Ok(first)
+      False -> find(rest, matches)
+    }
+  }
+}
+```
+
+In `main`, replace the call to `find_seat` with `find([7, 19, 12], fn(n) { n >= 10 })`. You should still see `19`. The call `find([80, 95, 100], fn(n) { n >= 90 })` gives `Ok(95)`. Only the list and the rule changed.
+
+</details>
+
+## Dictionaries
+
+Mina has booked seat 19. When someone shows us a ticket for that seat, we want the name on the booking. A **dictionary** lets us look up a value by a key. Here the key is the seat number and the value is the name.
+
+Replace `src/main.fl` in `tickets` with this file:
+
+```flint
+import flint/dict
+import flint/io
+import flint/key
+
+fn guest(bookings: Dict(Int, String), seat: Int) -> String {
+  case dict.get(bookings, seat) {
+    Ok(name) -> name
+    Error(_) -> "Available"
+  }
+}
+
+pub fn main() -> Nil {
+  let bookings = dict.new(key.int())
+    |> dict.insert(19, "Mina")
+    |> dict.insert(7, "Sam")
+  io.println(guest(bookings, 19))
+  io.println(guest(bookings, 12))
+}
+```
+
+```console
+$ flint run
+Mina
+Available
+```
+
+`dict.new(key.int())` creates an empty dictionary. `key.int()` tells Flint how to compare and look up integer keys. The first `dict.insert` associates seat `19` with `"Mina"`. The next one adds a booking for seat `7`.
+
+`dict.get` returns a `Result`. For seat `19`, we get `Ok("Mina")`. For seat `12`, we get `Error(Nil)`. The word `Available` comes from `guest`. We didn’t store it in the dictionary.
+
+### Change a booking
+
+Mina gives her ticket to Jo. Keep the lines that create `bookings` and replace the print calls with these lines:
+
+```flint
+  let updated = dict.insert(bookings, 19, "Jo")
+  io.println(guest(updated, 19))
+  io.println(guest(bookings, 19))
+  io.println(guest(updated, 7))
+```
+
+Predict all three names. A key can have only one value in a given dictionary. Inserting another name for seat `19` replaces the old name in `updated`. The original `bookings` still has Mina’s name. Seat `7` hasn’t changed. You should see `Jo`, `Mina` and `Sam`.
+
+Sam cancels. Add `let cancelled = dict.delete(updated, 7)` and look up seats `7` and `19` in `cancelled`. You should get `Available` and `Jo`. Which dictionary would you use to undo the cancellation?
+
+## Sets
+
+At the door, we need to know whether we’ve already scanned a ticket. We only need a yes or no for each seat number. A **set** keeps track of which values are present. Each value can appear only once.
+
+For now, assume every ticket has a booking. Replace `src/main.fl` with this program:
+
+```flint
+import flint/io
+import flint/key
+import flint/set
+
+fn status(arrivals: Set(Int), seat: Int) -> String {
+  case set.contains(arrivals, seat) {
+    True -> "Already scanned"
+    False -> "Welcome"
+  }
+}
+
+pub fn main() -> Nil {
+  let empty = set.new(key.int())
+  let arrivals = set.insert(empty, 19)
+  io.println(status(empty, 19))
+  io.println(status(arrivals, 19))
+  io.println(status(arrivals, 7))
+}
+```
+
+```console
+$ flint run
+Welcome
+Already scanned
+Welcome
+```
+
+`set.contains` returns a `Bool`. Checking a ticket doesn’t record an arrival. We have to keep the set that `set.insert` returns for the next check.
+
+### Scan the same ticket twice
+
+Add these lines before the closing brace of `main`:
+
+```flint
+  let twice = set.insert(arrivals, 19)
+  let left = set.delete(twice, 19)
+  io.println(status(left, 19))
+```
+
+What would you expect if the set kept two copies of `19`? Run the program. The last line says `Welcome`. Inserting `19` twice still leaves just one entry, so one deletion removes it.
+
+### Check a booking at the door
+
+Bring the dictionary and the set together. Write a function that takes the bookings, the arrivals and a seat number. If there’s no booking, return `No booking`. If the ticket has already been scanned, return `Already scanned`. Otherwise, return the guest’s name.
+
+Try it with Mina in seat 19 and Sam in seat 7. Only Mina has arrived. Check seats `19`, `7` and `12` before looking at the solution.
+
+<details>
+<summary>Check your solution</summary>
+
+Add `import flint/dict` to the imports. Replace `status` and `main` with these functions:
+
+```flint
+fn check(bookings: Dict(Int, String), arrivals: Set(Int), seat: Int) -> String {
+  case dict.get(bookings, seat) {
+    Error(_) -> "No booking"
+    Ok(name) -> case set.contains(arrivals, seat) {
+      True -> "Already scanned"
+      False -> name
+    }
+  }
+}
+
+pub fn main() -> Nil {
+  let bookings = dict.new(key.int())
+    |> dict.insert(19, "Mina")
+    |> dict.insert(7, "Sam")
+  let arrivals = set.insert(set.new(key.int()), 19)
+  io.println(check(bookings, arrivals, 19))
+  io.println(check(bookings, arrivals, 7))
+  io.println(check(bookings, arrivals, 12))
+}
+```
+
+You should see `Already scanned`, `Sam` and `No booking`. Checking the dictionary first means an unbooked seat can never get a welcome, even if its number is in `arrivals`.
+
+</details>
+
+Try the program again after Sam arrives. Keep the original set and make a new one that includes seat `7`. Check Sam’s ticket against both sets. Which one would you pass to the next person working at the door?
