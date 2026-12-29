@@ -139,6 +139,15 @@ pub fn build(b: *std.Build) void {
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);
     }
+    const reference = b.addExecutable(.{ .name = "frontend-reference", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/frontend_reference.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    const parity = b.addSystemCommand(&.{ "python3", "tests/frontend.py" });
+    parity.addArtifactArg(exe);
+    parity.addArtifactArg(reference);
+    tests.dependOn(&parity.step);
     const cross = b.step("test-arm64", "Check static ARM64 programs under QEMU and switch back to x86-64");
     for ([_][]const u8{ "tests/arm64.py", "tests/target_switch.py", "tests/generic_tasks.py", "tests/stdlib.py" }) |script| {
         const check = b.addSystemCommand(&.{ "python3", script });

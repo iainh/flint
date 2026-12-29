@@ -9,14 +9,14 @@ const Error = error{ InvalidProgram, OutOfMemory };
 const List = std.ArrayListUnmanaged;
 const eql = std.mem.eql;
 
-const Token = struct {
+pub const Token = struct {
     loc: Loc,
     text: Str,
     after_newline: bool,
     kind: enum { name, number, string, symbol, eof },
 };
 
-const Lexer = struct {
+pub const Lexer = struct {
     rest: Str,
     loc: Loc,
     d: *model.Diagnostic,
@@ -34,7 +34,7 @@ const Lexer = struct {
         l.rest = l.rest[width..];
     }
 
-    fn next(l: *Lexer) Error!Token {
+    pub fn next(l: *Lexer) Error!Token {
         const previous_line = l.loc.line;
         while (l.rest.len != 0) {
             if (std.mem.startsWith(u8, l.rest, "//")) {

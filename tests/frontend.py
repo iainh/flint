@@ -1,0 +1,131 @@
+"""Compare the Flint front end with the production Zig lexer and parser."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(command, project, mode, workers=2):
+    p = subprocess.run([*command, mode], cwd=project, capture_output=True,
+                       env=dict(os.environ, FLINT_WORKERS=str(workers)), timeout=60)
+    return p.returncode, p.stdout, p.stderr
+
+
+class FrontEnd(unittest.TestCase):
+    def compare(self, project, mode, valid=True):
+        expected = run([REFERENCE], project, mode)
+        self.assertEqual(expected[0], 0 if valid else 1, expected[2])
+        actual = run(FRONT, project, mode)
+        self.assertEqual((actual[0], actual[2]), (expected[0], expected[2]))
+        if actual[1] != expected[1]:
+            # A self-parse can produce megabytes of output. Show the first
+            # divergent record instead of diffing every subsequent line.
+            i = next((i for i, (x, y) in enumerate(zip(actual[1], expected[1])) if x != y),
+                     min(len(actual[1]), len(expected[1])))
+            context = slice(max(0, i - 60), i + 100)
+            self.fail(f'{mode} at byte {i}: Flint {actual[1][context]!r}, Zig {expected[1][context]!r}')
+        return expected
+
+    def test_projects(self):
+        for project in [ROOT / 'compiler', *sorted((ROOT / 'examples').glob('*/flint.toml'))]:
+            if project.is_file():
+                project = project.parent
+            with self.subTest(project=project.name):
+                self.compare(project, '--tokens')
+                self.compare(project, '--tree')
+                count = len(list((project / 'src').rglob('*.fl')))
+                self.assertEqual(run(FRONT, project, '--serial'), (0, f'ok={count}\n'.encode(), b''))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.project = Path(tmp.name)
+        self.src = self.project / 'src'
+        self.src.mkdir()
+        self.manifest = self.project / 'flint.toml'
+        self.manifest.write_text('name="probe"\n')
+
+    def test_syntax(self):
+        # Include constructs the compiler sources need not use themselves.
+        for text in [r'''// café 🙂
+pub type Pair(a, b) { Both(left: a, right: b) }
+@export(c, "test") @no_suspend pub fn f(@borrow x: Int, @noescape k: @no_suspend fn(Int) -> Int) -> Int {
+  let s = "é\n\"\\\r\t"
+  case x { 0 -> 1 -2 -> -9223372036854775808 _ -> 3 - 2 - 1 * 4 / 2 % 3 }
+}''', '''import flint/task
+fn f(x) { task.all { x, x + 1 } }
+fn g(xs) { xs |> task.map_limit(fn(n) { n }, concurrency: 2) }
+fn h(xs) { case xs { [x, ..rest] -> [x, x, ..rest] [] -> [] } }
+fn i() { 2\n-1 } fn j() { 2\n- 1 }''',
+                     'fn f() { "🙂\x00" }\r\nfn g() { use a <- f() use <- g() unsafe { a } }',
+                     'fn f() { 1' + ' + 1' * 255 + ' }']:
+            with self.subTest(source=text[:35]):
+                (self.src / 'main.fl').write_text(text)
+                self.compare(self.project, '--tokens')
+                self.compare(self.project, '--tree')
+
+    def test_errors(self):
+        for data in [b'// \xc0\x80', b'fn f(){"\xf0\x9f"}', b'"unterminated', b'"\\z"', b'!', b'|', b'123x']:
+            with self.subTest(data=data):
+                (self.src / 'main.fl').write_bytes(data)
+                self.compare(self.project, '--tokens', False)
+                self.compare(self.project, '--tree', False)
+        for text in ['import missing', 'import a/', 'fn f(){ "🙂" + }', 'fn f(){ 9223372036854775808 }',
+                     'type Box(a,a) { Box(a) }', 'type Box(X) {}', 'type Empty {}', '@bad fn f(){ 1 }',
+                     'fn f(@borrow @borrow x){ x }', 'fn f(){ use x <- y x }', 'fn f(){ let n = 1 }',
+                     'fn f(){ case 1 {} }', 'fn f(){ [1, ..x, y] }', 'fn f(){ 1 |> }', 'fn f( { !',
+                     '@ex🙂ort', 'fn f(@b!row n) { n }', 'fn f(){ use <- a ! }',
+                     'import flint/task fn f(){ task.all {} ! }',
+                     'fn f(){ 1' + ' + 1' * 256 + ' }', 'fn f(){ ' + '(' * 257 + '1' + ')' * 257 + ' }']:
+            with self.subTest(source=text[:35]):
+                (self.src / 'main.fl').write_text(text)
+                self.compare(self.project, '--tree', False)
+
+    def test_graph(self):
+        (self.src / 'a').mkdir()
+        (self.src / 'a/b.fl').write_text('import shared')
+        (self.src / 'a.fl').write_text('import shared\nimport a/b')
+        (self.src / 'shared.fl').write_text('')
+        (self.src / 'loop').symlink_to(self.src)
+        os.mkfifo(self.src / 'blocked.fl')
+        self.compare(self.project, '--tree')
+        (self.src / 'shared.fl').write_text('import a')
+        self.compare(self.project, '--tree', False)
+        (self.src / 'shared.fl').write_text('import c/math')
+        self.manifest.write_text('name="probe"\n[c.math]\nheaders=["math.h"]\n')
+        self.compare(self.project, '--tree')
+        self.manifest.write_text('name="probe"\n[c.math]\n')
+        self.compare(self.project, '--tree', False)
+        (self.src / 'shared.fl').write_text('!')
+        self.compare(self.project, '--tree', False)
+
+    def test_order(self):
+        # The later path fails immediately. Sorting just directory names
+        # instead of complete paths would also choose the wrong diagnostic.
+        (self.src / 'a').mkdir()
+        (self.src / 'a/b.fl').write_text('!')
+        (self.src / 'a.fl').write_text('// 🙂\n' * 4096 + 'fn f() { 1 + }')
+        expected = self.compare(self.project, '--tree', False)
+        self.assertIn(b'src/a.fl:4097:', expected[2])
+        for workers in (1, 2, 4):
+            for mode in ('--parallel', '--serial'):
+                self.assertEqual(run(FRONT, self.project, mode, workers), expected)
+
+
+if __name__ == '__main__':
+    flint, REFERENCE = map(lambda p: Path(p).resolve(), sys.argv[1:3])
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp) / 'compiler'
+        shutil.copytree(ROOT / 'compiler', stage, ignore=shutil.ignore_patterns('build'))
+        for flags in ([], ['--release']):
+            subprocess.run([flint, 'build', *flags], cwd=stage, check=True, timeout=180)
+            FRONT = [stage / 'build/front']
+            if not unittest.main(argv=[sys.argv[0]], exit=False).result.wasSuccessful():
+                sys.exit(1)
