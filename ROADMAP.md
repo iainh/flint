@@ -140,6 +140,12 @@ flint run -- --self-test
 - [x] [Send ten requests](tests/lookup.py) on an ephemeral port. Hold one query behind a barrier, cancel it after entry and let the other nine succeed on a separate connection. Release the barrier and verify `ok=9 cancelled=1 live_statements=0` on both backends.
 - [x] [Verify that cancellation waits for C and cleanup](tests/owner.c). Run with one CPU permit and a full blocking queue. Reserve completion capacity before accepting work. Publish [thread, stack, admission and cancellation measurements](bench/lookup.md).
 
+## 0.8.1 · Infer private function placement
+
+- [x] [Infer native-only placement](src/contracts.zig) independently of suspension through private calls, aliases, recursion and forwarded callbacks. Keep public functions, C exports and fixed callback slots worker-safe by default.
+- [x] Reject native-only work and captures at worker boundaries. Verify that watch and editor diagnostics follow an edit that introduces blocking I/O and clear when the edit is undone.
+- [x] Remove redundant private annotations from batch, directory, lookup, sales and tiles. Run the examples with both backends and keep explicit public contracts.
+
 ## 0.9 · Host a Flint extension in C
 
 Build `clock` as a Flint library with a generated header. Its C host owns a runtime instance and registers a SQLite `hour()` function backed by an owned clock record. Use a fixed provider so the result doesn't depend on the wall clock.
