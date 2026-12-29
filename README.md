@@ -234,6 +234,8 @@ Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(
 
 The [front end written in Flint](compiler/src/main.fl) reads `flint.toml`, parses the `.fl` files under `src/` and resolves their imports. It can parse its own source. It stops before type checking and code generation. The `flint` command still uses the Zig compiler.
 
+The parser builds [typed syntax trees](compiler/src/syntax.fl). For example, a `Match` contains a subject and a list of arms. Each arm pairs a pattern with an expression. These types describe the shape of the syntax. They don't yet tell you whether the arms return compatible values. The front end keeps the project name, C headers and link libraries alongside the modules, in manifest order.
+
 From the root of the extracted Linux archive, run:
 
 ```sh

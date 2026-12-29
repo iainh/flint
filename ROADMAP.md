@@ -242,8 +242,8 @@ flint run
 
 ## 0.16.3 · Give the compiler typed syntax trees
 
-- [ ] Replace string tags and positional child lists with typed declarations, expressions, patterns and source locations. Preserve the Zig tree and diagnostic comparisons.
-- [ ] Retain project names, C headers and link libraries for code generation. Measure the effect of representation changes on allocations, throughput and peak memory.
+- [x] Replace string tags and positional child lists with [typed declarations, expressions, patterns and source locations](compiler/src/syntax.fl). Preserve the Zig tree and diagnostic comparisons.
+- [x] Retain project names, C headers and link libraries for code generation. [Measure allocations, throughput and peak memory](bench/frontend.md). The generated project took 6.0% less time and used 4.7% more peak memory than 0.16.2.
 
 ## 0.17.0 · Compile Flint programs in Flint
 
