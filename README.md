@@ -209,6 +209,8 @@ python3 bench/incremental.py zig-out/bin/flint
 
 The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds.
 
+The [seven-language comparison](bench/compare/README.md) measures build times, startup and batch throughput against Zig, Rust, OCaml, Gleam, Blood and Roc. See the [tool versions and reproduction command](bench/compare/method.md) to repeat it. Those extra toolchains are optional for Flint development.
+
 Run `zig build test-arm64` with `qemu-aarch64` and `readelf` on `PATH`. To repeat the receipt, signed arithmetic and C calling convention tests on ARM64 hardware, run `python3 tests/arm64.py zig-out/bin/flint --prepare build/arm-checks`. Copy the entire `build/arm-checks` directory to ARM64 Linux, preserving execute permissions, then run `python3 arm-checks/arm64.py --native` there.
 
 The separate window tests need raylib, Xvfb, `xauth`, `xdotool`, ImageMagick's `import` and software OpenGL. Run them before releasing:

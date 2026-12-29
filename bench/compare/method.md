@@ -6,6 +6,8 @@ From the repository root, run this command after installing the tools below. It 
 zig build -Doptimize=fast && python3 bench/seven.py --output seven.csv
 ```
 
+From the extracted Linux release, run `python3 bench/seven.py --output seven.csv` to use the bundled compiler instead.
+
 To summarize existing data without installing any compilers, run `python3 bench/seven.py --summary bench/compare/samples.csv`. To test one installation, add `--languages roc --samples 1` to the benchmark command. A subset changes the shuffle order.
 
 ## Use the same tools and cache boundaries

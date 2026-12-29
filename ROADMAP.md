@@ -194,11 +194,11 @@ flint run
 
 ## 0.12.0 · Compare build speed and runtime across seven languages
 
-- [ ] Benchmark Flint against Zig 0.17.1, Rust, OCaml, Gleam, [Blood](https://github.com/anomalyco/blood) and [Roc](https://www.roc-lang.org/). Pin compiler, build tool, backend and runtime versions. Record flags, safety checks, CPU limits and cache policies on the same machine.
-- [ ] Implement equivalent receipt calculators, generated multi-module function chains and a batch tax calculation. Use the same inputs, dependency graph and edits. Check output and exit status against shared fixtures before accepting timings.
-- [ ] Time clean development and optimized builds, unchanged restarts, a private function edit and a public signature change through runnable output. Report check-only and resident workflows separately where supported. Exclude dependency downloads from timed builds.
-- [ ] Measure startup through exit separately from sustained batch throughput. Include cleanup, peak memory and deployed size. Distinguish application files from required runtimes such as the BEAM VM for Gleam.
-- [ ] Publish sources, one reproduction command, raw samples and median and p95 results per workload. Shuffle run order and document warm-ups and sample counts. Report failures, unsupported cases and regressions alongside wins. Use the results to prioritize the next performance work.
+- [x] Benchmark Flint against Zig 0.17.1, Rust, OCaml, Gleam, [Blood](https://github.com/anomalyco/blood) and [Roc](https://www.roc-lang.org/). [Pin compiler, build tool, backend and runtime versions](bench/compare/method.md). Record flags, safety checks, CPU limits and cache policies on the same machine.
+- [x] Implement equivalent receipt calculators, generated multi-module function chains and a batch tax calculation. Use the same inputs, dependency graph and edits. Check output and exit status against [shared fixtures](bench/seven.py) before accepting timings.
+- [x] Time clean development and optimized builds, unchanged restarts, a private function edit and a public signature change through runnable output. Report [check-only and resident workflows](bench/compare/summary.csv) separately where supported. Exclude dependency downloads from timed builds.
+- [x] Measure startup through exit separately from sustained batch throughput. Include cleanup, peak memory and deployed size. Distinguish application files from required runtimes such as the BEAM VM for Gleam.
+- [x] Publish sources, one reproduction command, [raw samples](bench/compare/samples.csv) and median and p95 results per workload. Shuffle run order and document warm-ups and sample counts. Report failures, unsupported cases and regressions alongside wins. Use the [results](bench/compare/README.md) to prioritize the next performance work.
 
 ## What measurements can change
 

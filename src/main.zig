@@ -73,7 +73,7 @@ fn dispatch(init: std.process.Init) !u8 {
     if (args.len < 2) return usage("");
     const command = args[1];
     if (args.len == 2 and eql(u8, command, "--version")) {
-        try std.Io.File.stdout().writeStreamingAll(init.io, "flint 0.11.0\n");
+        try std.Io.File.stdout().writeStreamingAll(init.io, "flint 0.12.0\n");
         return 0;
     }
     if (args.len <= 3 and eql(u8, args[args.len - 1], "--help")) {

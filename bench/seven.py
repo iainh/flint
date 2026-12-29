@@ -183,7 +183,8 @@ def main():
         return summarize(args.summary)
     if args.samples < 1:
         parser.error('samples must be positive')
-    compiler = Path(__file__).resolve().parents[1] / 'zig-out/bin/flint'
+    base = Path(__file__).resolve().parents[1]
+    compiler = base / ('zig-out/bin/flint' if (base / 'build.zig').exists() else 'flint')
     os.environ['PATH'] = f'{compiler.parent}:{os.environ["PATH"]}'
     report_environment(compiler)
     adapters = {name: import_module('compare.' + name) for name in args.languages}
