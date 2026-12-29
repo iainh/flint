@@ -468,7 +468,8 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     if (eq(mod, "main") and eq(name, "main")) return "fl_main";
     // rt.h and the C shims own these spellings. LLVM LangRef §Identifiers:
     // paths are arbitrary bytes, but we emit unquoted names and C identifiers.
-    const runtime = eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
+    if (eq(mod, "flint/task") and std.mem.startsWith(u8, name, "invoke_")) return std.fmt.allocPrint(a, "fl_{s}", .{name});
+    const runtime = eq(mod, "task") or eq(mod, "invoke") or eq(mod, "group") or eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
         (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or (eq(mod, "str") and eq(name, "eq"));
     // Reserve the leading 0 for hex paths and the first underscore for the
     // module boundary, so neither 0<hex>.f nor a_b.c can alias another path.
@@ -683,7 +684,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             const variants = try a.alloc([]const Ty, t.variants.len);
             for (t.variants, variants, 0..) |variant, *fields, tag| {
                 if (variant.fields.len > 64) return d.fail(variant.loc, "at most 64 fields per variant", .{});
-                const handle = eq(mod.path, "<sqlite>") and (eq(t.name, "Connection") or eq(t.name, "Statement"));
+                const handle = (eq(mod.path, "<sqlite>") and (eq(t.name, "Connection") or eq(t.name, "Statement"))) or
+                    (eq(mod.path, "<flint/task>") and (eq(t.name, "Scope") or eq(t.name, "Handle")));
                 try c.declare(variant.loc, variant.name, .{ .public = t.public and !handle, .kind = .{ .ctor = .{ .ty = ty, .tag = id(tag) } } });
                 const ts = try a.alloc(Ty, variant.fields.len);
                 for (variant.fields, ts) |ref, *field| field.* = try c.typeRef(ref);
@@ -739,7 +741,9 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     const name = f.name[std.mem.find(u8, f.name, "array_").?..];
                     if (eq(name, "array_new") and m.managed(sig.params[1])) break :blk_array "fl_array_new_managed";
                     break :blk_array try std.fmt.allocPrint(a, "fl_{s}", .{name});
-                } else if ((eq(mod.path, "<sqlite>") and std.mem.startsWith(u8, f.name, "sql_")) or
+                } else if (eq(mod.path, "<flint/task>"))
+                    try std.fmt.allocPrint(a, "fl_task_{s}", .{f.name})
+                else if ((eq(mod.path, "<sqlite>") and std.mem.startsWith(u8, f.name, "sql_")) or
                     (eq(mod.path, "<raylib>") and std.mem.startsWith(u8, f.name, "ray_")))
                     try std.fmt.allocPrint(a, "fl_{s}", .{f.name})
                 else if (eq(mod.path, "<clang>"))

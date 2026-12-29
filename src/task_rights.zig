@@ -1,0 +1,266 @@
+//! DESIGN §17, ROADMAP 0.7: check lexical task rights before specialization
+//! turns captures into fields. The task module signatures enforce result types.
+const std = @import("std");
+const m = @import("model.zig");
+const Str = m.Str;
+const Error = error{ InvalidProgram, OutOfMemory };
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+pub fn check(a: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module) !void {
+    var c: Check = .{ .a = a, .d = d };
+    defer c.rights.deinit(a);
+    for (modules) |mod| {
+        if (eq(mod.name, "flint/task")) {
+            if (!eq(mod.path, "<flint/task>")) return d.fail(.{ .path = mod.path, .line = 1, .column = 1 }, "flint/task is compiler-owned", .{});
+            continue;
+        }
+        for (mod.imports) |imp| {
+            if (eq(imp.name, "flint/task")) break;
+        } else continue;
+
+        for (mod.types) |ty| for (ty.variants) |variant| for (variant.fields) |field| try c.annotation(field);
+        for (mod.functions) |f| {
+            for (f.params) |p| if (p.ty) |ty| try c.annotation(ty);
+            if (f.result) |ty| try c.annotation(ty);
+            try c.expr(f.body);
+        }
+    }
+}
+
+const Right = struct {
+    name: Str,
+    loc: m.Loc,
+    state: enum { scope, live, taken },
+};
+
+const Check = struct {
+    a: std.mem.Allocator,
+    d: *m.Diagnostic,
+    rights: std.ArrayList(Right) = .empty,
+    // Earlier entries are visible for diagnostics but belong to outer bodies.
+    boundary: usize = 0,
+
+    fn annotation(c: *Check, ty: m.TypeRef) Error!void {
+        if (eq(ty.name, "task.Scope") or eq(ty.name, "task.Handle"))
+            return c.d.fail(ty.loc, "'{s}' is confined to the task.scope body", .{ty.name});
+        for (ty.args) |arg| try c.annotation(arg);
+    }
+
+    fn find(c: *Check, name: Str) ?usize {
+        for (c.rights.items, 0..) |r, i| if (eq(r.name, name)) return i;
+        return null;
+    }
+
+    fn binding(c: *Check, loc: m.Loc, name: Str) Error!void {
+        if (c.find(name) != null) return c.d.fail(loc, "cannot shadow task right '{s}'", .{name});
+    }
+
+    fn ordinary(c: *Check, loc: m.Loc, name: Str) Error!void {
+        if (eq(name, "task.RawScope") or eq(name, "task.RawHandle"))
+            return c.d.fail(loc, "opaque task constructor '{s}' is private", .{name});
+        if (eq(name, "task.scope") or eq(name, "task.start") or eq(name, "task.await") or eq(name, "task.discard"))
+            return c.d.fail(loc, "'{s}' must be called directly", .{name});
+        if (c.find(name)) |i| {
+            if (i < c.boundary) return c.d.fail(loc, "cannot capture task right '{s}'", .{name});
+            return c.d.fail(loc, "task right '{s}' cannot escape or be aliased; use it directly in task.start, task.await or task.discard", .{name});
+        }
+    }
+
+    fn pattern(c: *Check, p: m.Pattern) Error!void {
+        switch (p.data) {
+            .name => |name| {
+                try c.binding(p.loc, name);
+                try c.ordinary(p.loc, name);
+            },
+            .constructor => |k| {
+                try c.ordinary(p.loc, k.name);
+                for (k.args) |arg| try c.pattern(arg);
+            },
+            .int, .string => {},
+        }
+    }
+
+    fn callback(c: *Check, e: *const m.Expr, scope: bool) Error!void {
+        const prev = c.boundary;
+        c.boundary = c.rights.items.len;
+        defer {
+            c.rights.shrinkRetainingCapacity(c.boundary);
+            c.boundary = prev;
+        }
+        const l = e.data.lambda;
+        for (l.params) |p| {
+            try c.binding(p.loc, p.name);
+            if (p.ty) |ty| {
+                if (!scope or !eq(ty.name, "task.Scope") or ty.args.len != 0) try c.annotation(ty);
+            }
+            if (scope and !eq(p.name, "_")) try c.rights.append(c.a, .{ .name = p.name, .loc = p.loc, .state = .scope });
+        }
+        if (l.result) |ty| try c.annotation(ty);
+        try c.expr(l.body);
+    }
+
+    fn useRight(c: *Check, arg: *const m.Expr, start: bool) Error!void {
+        if (arg.data == .name) {
+            const name = arg.data.name;
+            if (c.find(name)) |i| {
+                if (i < c.boundary) return c.d.fail(arg.loc, "cannot capture task right '{s}'", .{name});
+                const r = &c.rights.items[i];
+                if (start and r.state == .scope) return;
+                if (!start and r.state != .scope) {
+                    if (r.state == .taken) return c.d.fail(arg.loc, "task handle '{s}' was already consumed", .{name});
+                    r.state = .taken;
+                    return;
+                }
+            }
+        }
+        if (start) return c.d.fail(arg.loc, "task.start requires the owning task.scope parameter", .{});
+        return c.d.fail(arg.loc, "expected a handle bound directly by let from task.start", .{});
+    }
+
+    fn block(c: *Check, stmts: []const m.Statement) Error!void {
+        const base = c.rights.items.len;
+        defer c.rights.shrinkRetainingCapacity(base);
+        for (stmts) |s| {
+            if (s.binding) |name| try c.binding(s.loc, name);
+            const e = s.value;
+            if (e.data == .call and eq(e.data.call.name, "task.start")) {
+                const args = e.data.call.args;
+                if (s.binding == null or eq(s.binding.?, "_") or args.len != 2 or args[1].data != .lambda or args[1].data.lambda.params.len != 0)
+                    return c.d.fail(e.loc, "expected let handle = task.start(scope, fn() {{ ... }})", .{});
+                try c.useRight(args[0], true);
+                try c.callback(args[1], false);
+                try c.rights.append(c.a, .{ .name = s.binding.?, .loc = s.loc, .state = .live });
+            } else try c.expr(e);
+        }
+        for (c.rights.items[base..]) |r| if (r.state == .live)
+            return c.d.fail(r.loc, "unused task handle '{s}'; await or discard it on every path", .{r.name});
+    }
+
+    fn expr(c: *Check, e: *const m.Expr) Error!void {
+        switch (e.data) {
+            .int, .string => {},
+            .name => |name| try c.ordinary(e.loc, name),
+            .neg, .unsafe_block => |inner| try c.expr(inner),
+            .binary => |b| {
+                try c.expr(b.lhs);
+                try c.expr(b.rhs);
+            },
+            .lambda => try c.callback(e, false),
+            .block => |stmts| try c.block(stmts),
+            .call => |call| {
+                const args = call.args;
+                if (eq(call.name, "task.scope")) {
+                    if (args.len != 1 or args[0].data != .lambda or args[0].data.lambda.params.len != 1)
+                        return c.d.fail(e.loc, "task.scope requires a direct fn(scope) callback", .{});
+                    return c.callback(args[0], true);
+                }
+                if (eq(call.name, "task.await") or eq(call.name, "task.discard")) {
+                    if (args.len != 1) return c.d.fail(e.loc, "'{s}' expects one task handle", .{call.name});
+                    return c.useRight(args[0], false);
+                }
+                if (eq(call.name, "task.start")) return c.d.fail(e.loc, "bind task.start directly with let", .{});
+                try c.ordinary(e.loc, call.name);
+                for (args) |arg| try c.expr(arg);
+            },
+            .match => |x| {
+                try c.expr(x.value);
+                // DESIGN §17: Error is a normal exit too. All arms start after
+                // the scrutinee and must leave the same rights for the suffix.
+                const before = try c.a.dupe(Right, c.rights.items);
+                defer c.a.free(before);
+                var after: []Right = &.{};
+                defer c.a.free(after);
+                for (x.arms, 0..) |arm, i| {
+                    if (i != 0) @memcpy(c.rights.items, before);
+                    try c.pattern(arm.pattern);
+                    try c.expr(arm.body);
+                    if (i == 0) {
+                        after = try c.a.dupe(Right, c.rights.items);
+                    } else for (after, c.rights.items) |r, actual| {
+                        if (r.state != actual.state) return c.d.fail(arm.body.loc, "task handle '{s}' must be awaited or discarded on every path", .{r.name});
+                    }
+                }
+            },
+        }
+    }
+};
+
+fn expectRights(source: Str, diagnostic: ?Str) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: m.Diagnostic = .{ .allocator = a };
+    errdefer std.debug.print("{s}\n{s}\n", .{ source, d.message });
+    const mod = try @import("parser.zig").parse(a, &d, "main", "main.fl", source);
+    const result = check(std.testing.allocator, &d, &.{mod});
+    if (diagnostic) |msg| {
+        try std.testing.expectError(error.InvalidProgram, result);
+        try std.testing.expect(std.mem.find(u8, d.message, msg) != null);
+    } else try result;
+}
+
+test "use, pipes and direct callbacks consume handles on each normal path" {
+    try expectRights(
+        \\import flint/task
+        \\fn run() {
+        \\  use s <- task.scope()
+        \\  let first = task.start(s, fn() { 42 })
+        \\  let second = s |> task.start(fn() { 1 })
+        \\  case task.await(first) {
+        \\    Ok(_) -> second |> task.await
+        \\    Error(e) -> { task.discard(second) Error(e) }
+        \\  }
+        \\}
+    , null);
+    try expectRights(
+        \\import flint/task
+        \\fn run(x) {
+        \\  task.scope(fn(s: task.Scope) {
+        \\    let h = task.start(s, fn() {
+        \\      let result = task.scope(fn(inner) {
+        \\        let child = task.start(inner, fn() { x })
+        \\        task.await(child)
+        \\      })
+        \\      case result { Ok(n) -> n Error(_) -> 0 }
+        \\    })
+        \\    task.await(h)
+        \\  })
+        \\}
+    , null);
+    try expectRights("import local/task fn f() { let run = task.start run(0) }", null);
+}
+
+test "a live handle cannot escape, be shadowed, cross a callback or be consumed twice" {
+    const prefix = "import flint/task fn f() { use s <- task.scope() let h = task.start(s, fn() { 1 }) ";
+    inline for ([_][2]Str{
+        .{ "Ok(0)", "unused task handle 'h'" },
+        .{ "task.discard(h) task.await(h)", "already consumed" },
+        .{ "case x { Ok(_) -> task.await(h) Error(e) -> Error(e) }", "every path" },
+        .{ "case x { True -> task.await(h) False -> task.await(h) } task.discard(h)", "already consumed" },
+        .{ "let alias = h task.await(alias)", "cannot escape" },
+        .{ "let t = s task.await(h)", "cannot escape" },
+        .{ "Ok(h)", "cannot escape" },
+        .{ "let h = 0 task.await(h)", "cannot shadow" },
+        .{ "case x { Ok(h) -> task.await(h) }", "cannot shadow" },
+        .{ "fn(s) { 1 } task.await(h)", "cannot shadow" },
+        .{ "use x <- result.try(y) task.await(h)", "cannot capture" },
+        .{ "let k = task.start(s, fn() { task.discard(h) 1 }) task.await(k)", "cannot capture" },
+        .{ "use inner <- task.scope() let k = task.start(s, fn() { 0 }) task.await(k)", "cannot capture" },
+    }) |case| try expectRights(prefix ++ case[0] ++ " }", case[1]);
+}
+
+test "only direct task operations can introduce scope and handle rights" {
+    inline for ([_][2]Str{
+        .{ "fn f(h: task.Handle) { task.await(h) }", "confined" },
+        .{ "type Box { Box(List(task.Scope)) }", "confined" },
+        .{ "fn f() { task.RawHandle(1) }", "private" },
+        .{ "fn f() { let start = task.start start(s, work) }", "called directly" },
+        .{ "fn f() { task.scope(body) }", "direct fn" },
+        .{ "fn f() { let h = task.start(fake, fn() { 1 }) task.await(h) }", "owning" },
+        .{ "fn f() { use s <- task.scope() let _ = task.start(s, fn() { 1 }) Ok(0) }", "let handle" },
+        .{ "fn f() { task.await(fake) }", "handle bound directly" },
+    }) |case| try expectRights("import flint/task " ++ case[0], case[1]);
+}

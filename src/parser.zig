@@ -101,7 +101,9 @@ pub fn parse(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: Str, s
     while (p.tok.kind != .eof) {
         if (try p.take("import")) {
             const loc = p.tok.loc;
-            try imports.append(a, .{ .loc = loc, .name = try p.qualified("/") });
+            const path_name = try p.qualified("/");
+            if (eql(u8, path_name, "flint/task")) p.tasks = true;
+            try imports.append(a, .{ .loc = loc, .name = path_name });
             continue;
         }
         const annotated = p.at("@");
@@ -123,6 +125,7 @@ const Parser = struct {
     lexer: Lexer,
     tok: Token,
     depth: usize = 0,
+    tasks: bool = false,
 
     const max_depth = 256;
 
@@ -292,7 +295,7 @@ const Parser = struct {
             .public = public,
             .params = try p.args(model.Param, param),
             .result = if (try p.take("->")) try p.typeRef() else null,
-            .body = try p.block(attrs.no_suspend and ((!public and attrs.native_only) or
+            .body = try p.block(eql(u8, name.loc.path, "<flint/task>") or attrs.no_suspend and ((!public and attrs.native_only) or
                 eql(u8, name.loc.path, "<flint/array>") or eql(u8, name.loc.path, "<raylib>"))),
             .native_only = attrs.native_only,
             .no_suspend = attrs.no_suspend,
@@ -444,6 +447,52 @@ const Parser = struct {
         return p.node(loc, .{ .match = .{ .value = value, .arms = arms.items } });
     }
 
+    fn callArgs(p: *Parser, name: Str, piped: bool) Error![]const *const Expr {
+        if (!p.tasks or !(eql(u8, name, "task.map_limit") or eql(u8, name, "task.try_map_limit")))
+            return p.args(*const Expr, expression);
+        // DESIGN §17 requires a labelled limit even when piping the list.
+        try p.expect("(");
+        const values = try p.a.alloc(*const Expr, if (piped) 2 else 3);
+        for (values[0 .. values.len - 1]) |*value| {
+            value.* = try p.expression();
+            try p.expect(",");
+        }
+        try p.expect("concurrency");
+        try p.expect(":");
+        values[values.len - 1] = try p.expression();
+        _ = try p.take(",");
+        try p.expect(")");
+        return values;
+    }
+
+    // DESIGN §17: defer each expression until a worker claims its index.
+    // The integer prototype returns an ordered list, so fixed groups can
+    // share map's admission, cancellation and capture checks without a
+    // second scheduler. The final arm covers the last generated index.
+    fn taskGroup(p: *Parser, loc: Loc, fallible: bool) Error!*const Expr {
+        var arms: List(model.Arm) = .empty;
+        while (!p.at("}")) {
+            const at_loc = p.tok.loc;
+            const index: i64 = @intCast(arms.items.len);
+            try arms.append(p.a, .{ .pattern = .{ .loc = at_loc, .data = .{ .int = index } }, .body = try p.expression() });
+            if (!try p.take(",")) break;
+        }
+        try p.expect("}");
+        if (arms.items.len == 0) return p.lexer.d.fail(loc, "expected a task expression", .{});
+        var indices = try p.node(loc, .{ .call = .{ .name = "List$Nil", .args = &.{} } });
+        var i = arms.items.len;
+        while (i != 0) {
+            i -= 1;
+            const index = try p.node(loc, .{ .int = @intCast(i) });
+            indices = try p.node(loc, .{ .call = .{ .name = "List$Cons", .args = try p.a.dupe(*const Expr, &.{ index, indices }) } });
+        }
+        arms.items[arms.items.len - 1].pattern.data = .{ .name = "_" };
+        const params = try p.a.dupe(model.Param, &.{.{ .loc = loc, .name = "0index", .ty = null }});
+        const body = try p.node(loc, .{ .match = .{ .value = try p.node(loc, .{ .name = "0index" }), .arms = arms.items } });
+        const work = try p.node(loc, .{ .lambda = .{ .params = params, .body = body } });
+        return p.node(loc, .{ .call = .{ .name = if (fallible) "task.try_map" else "task.map", .args = try p.a.dupe(*const Expr, &.{ indices, work }) } });
+    }
+
     fn primary(p: *Parser) Error!*const Expr {
         const loc = p.tok.loc;
         if (try p.take("[")) return p.list(loc, *const Expr, expression);
@@ -476,8 +525,10 @@ const Parser = struct {
             .string => return p.node(loc, .{ .string = try p.string() }),
             .name => {
                 const name = try p.qualified(".");
+                if (p.tasks and (eql(u8, name, "task.all") or eql(u8, name, "task.try_all")) and try p.take("{"))
+                    return p.taskGroup(loc, eql(u8, name, "task.try_all"));
                 if (!p.at("(")) return p.node(loc, .{ .name = name });
-                const values = try p.args(*const Expr, expression);
+                const values = try p.callArgs(name, false);
                 return p.node(loc, .{ .call = .{ .name = name, .args = values } });
             },
             else => return p.lexer.d.fail(loc, "expected an expression", .{}),
@@ -493,7 +544,7 @@ const Parser = struct {
             defer p.depth -= 1;
             const loc = p.tok.loc;
             const name = try p.qualified(".");
-            const rest = if (p.at("(")) try p.args(*const Expr, expression) else &.{};
+            const rest = if (p.at("(")) try p.callArgs(name, true) else &.{};
             const values = try std.mem.concat(p.a, *const Expr, &.{ &.{value}, rest });
             value = try p.node(loc, .{ .call = .{ .name = name, .args = values } });
         }

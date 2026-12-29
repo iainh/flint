@@ -1,0 +1,32 @@
+import flint/int
+import flint/io
+import flint/task
+
+fn print_taxes(taxes: List(Int), separator: String) -> Nil {
+  case taxes {
+    [] -> io.println("")
+    [tax, ..rest] -> {
+      io.print(separator)
+      io.print(int.to_string(tax))
+      print_taxes(rest, ",")
+    }
+  }
+}
+
+// DESIGN §17: keep I/O on the driver. Only print after the ordered join.
+@native_only
+pub fn main() -> Int {
+  case task.read_ints() {
+    Error(_) -> { io.eprintln("invalid input") 1 }
+    Ok(amounts) -> {
+      case task.map_limit(amounts, fn(x) { x * 13 / 100 }, concurrency: 2) {
+        Error(_) -> { io.eprintln("batch failed") 1 }
+        Ok(taxes) -> {
+          io.print("taxes=")
+          print_taxes(taxes, "")
+          0
+        }
+      }
+    }
+  }
+}

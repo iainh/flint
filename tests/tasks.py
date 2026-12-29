@@ -1,0 +1,176 @@
+"""ROADMAP 0.7: exercise structured tasks on both native backends."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class Tasks(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.project = Path(tmp.name)
+        (self.project / 'flint.toml').write_text('name = "probe"\nversion = "0.1.0"\n')
+        self.main = self.project / 'src/main.fl'
+        self.main.parent.mkdir()
+
+    def compare(self, expected='', *, reject=None):
+        for flags in ([], ['--release']):
+            with self.subTest(flags=flags):
+                p = subprocess.run([FLINT, 'build', *flags], cwd=self.project,
+                                   capture_output=True, text=True, timeout=30)
+                if reject is not None:
+                    self.assertEqual((p.returncode, p.stdout), (1, ''), p.stderr)
+                    self.assertRegex(p.stderr, rf'(?i)main\.fl:\d+:\d+: .*({reject})')
+                    continue
+                self.assertEqual(p.returncode, 0, p.stderr)
+                for workers in ('1', '2'):
+                    with self.subTest(workers=workers):
+                        p = subprocess.run([self.project / 'build/probe'], cwd=self.project,
+                                           env=dict(os.environ, FLINT_WORKERS=workers),
+                                           capture_output=True, text=True, timeout=10)
+                        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, expected, ''))
+
+    def test_nested_maps(self):
+        # DESIGN §§17–18: even the last worker must make progress at a join.
+        # Keep the shared list live after both levels have released their captures.
+        self.main.write_text('''import flint/io
+import flint/list
+import flint/task
+
+fn digits(xs: List(Int)) -> Int {
+  list.fold(xs, 0, fn(acc, x) { acc * 10 + x })
+}
+pub fn main() -> Nil {
+  let offsets = list.reverse([3, 1])
+  let rows = task.map_limit([5, 0, 2, 1], fn(x) {
+    case task.map(offsets, fn(y) { x + y }) {
+      Ok(values) -> digits(values)
+      Error(_) -> -1
+    }
+  }, concurrency: 2)
+  case rows {
+    Ok(values) -> list.fold(values, Nil, fn(_, n) { io.println_int(n) })
+    Error(_) -> io.println("failed")
+  }
+  io.println_int(digits(offsets))
+}
+''')
+        self.compare('68\n13\n35\n24\n13\n')
+
+    def test_limits_and_failures(self):
+        # DESIGN §17: validate the limit before the empty fast path. Only one
+        # child fails so the expected error does not depend on scheduling.
+        self.main.write_text('''import flint/io
+import flint/list
+import flint/task
+
+@no_suspend pub fn twice(x: Int) -> Int { x * 2 }
+@no_suspend pub fn checked(x: Int) -> Result(Int, Int) {
+  case x < 0 { True -> Error(100 - x) False -> Ok(twice(x)) }
+}
+fn show(r: Result(List(Int), task.RuntimeFailure)) -> Nil {
+  case r {
+    Ok(xs) -> {
+      io.println("ok")
+      list.fold(xs, Nil, fn(_, x) { io.println_int(x) })
+    }
+    Error(task.InvalidConcurrency(n)) -> { io.println("limit") io.println_int(n) }
+    Error(task.ChildFailed(n)) -> { io.println("child") io.println_int(n) }
+    Error(task.LaunchFailed) -> io.println("launch")
+  }
+}
+fn probe(xs: List(Int), n: Int) -> Nil {
+  show(task.map_limit(xs, twice, concurrency: n))
+  show(task.try_map_limit(xs, checked, concurrency: n))
+}
+pub fn main() -> Nil {
+  probe([], 0)
+  probe([], -3)
+  probe([-7], 0)
+  probe([-7], -3)
+  probe([], 1)
+  probe([4, 1], 1)
+  show(task.try_map([9, -7, 4], checked))
+  show(task.try_map_limit([3, -2, 1], checked, concurrency: 2))
+  show(task.try_map([5, 2, 8], checked))
+  show(task.all { twice(8), 3, 1, 4, 6, 8, 9, 0, 2, twice(7) })
+  show(task.try_all { checked(7), checked(-5) })
+  show([3, 4] |> task.map_limit(twice, concurrency: 1))
+}
+''')
+        self.compare('limit\n0\nlimit\n0\nlimit\n-3\nlimit\n-3\n' * 2 +
+                     'ok\nok\nok\n8\n2\nok\n8\n2\nchild\n107\nchild\n102\nok\n10\n4\n16\n'
+                     'ok\n16\n3\n1\n4\n6\n8\n9\n0\n2\n14\nchild\n105\nok\n6\n8\n')
+
+    def test_dependent_scope(self):
+        # DESIGN §17: consume the sibling right on both paths. Discarding a
+        # result leaves the scope responsible for joining that child.
+        self.main.write_text('''import flint/io
+import flint/task
+fn compute(seed: Int) -> Result(Int, task.RuntimeFailure) {
+  task.scope(fn(s) {
+    let first = task.start(s, fn() { seed + 3 })
+    let sibling = task.start(s, fn() { seed * 2 })
+    case task.await(first) {
+      Error(e) -> { task.discard(sibling) Error(e) }
+      Ok(n) -> {
+        let next = task.start(s, fn() { n * 5 })
+        task.discard(sibling)
+        task.await(next)
+      }
+    }
+  })
+}
+pub fn main() -> Nil {
+  case compute(4) { Ok(n) -> io.println_int(n) Error(_) -> io.println("failed") }
+}
+''')
+        self.compare('35\n')
+
+    def test_worker_placement(self):
+        self.main.write_text('''import flint/task
+@native_only @no_suspend fn local(x: Int) -> Int { x + 1 }
+@native_only pub fn main() -> Nil {
+  let rows = task.map([1], local)
+  Nil
+}
+''')
+        self.compare(reject='native|worker|placement')
+
+    def test_result_rights(self):
+        for name, body in [
+            ('double', 'task.discard(h) task.await(h)'),
+            ('missing', 'case flag { True -> task.await(h) False -> Ok(0) }'),
+            ('capture', '''let other = task.start(s, fn() { task.discard(h) 2 })
+    task.await(other)'''),
+            ('owner', '''let other = task.start(s, fn() {
+      let inner = task.start(s, fn() { 3 })
+      task.discard(inner)
+      2
+    })
+    task.discard(h)
+    task.await(other)'''),
+        ]:
+            with self.subTest(name=name):
+                self.main.write_text(f'''import flint/task
+fn compute(flag: Bool) -> Result(Int, task.RuntimeFailure) {{
+  task.scope(fn(s) {{
+    let h = task.start(s, fn() {{ 1 }})
+    {body}
+  }})
+}}
+pub fn main() -> Nil {{
+  let result = compute(True)
+  Nil
+}}
+''')
+                self.compare(reject='handle|right|consum|await|discard|scope|captur')
+
+
+if __name__ == '__main__':
+    FLINT = Path(sys.argv.pop(1)).resolve()
+    unittest.main()

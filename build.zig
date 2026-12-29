@@ -18,6 +18,16 @@ pub fn build(b: *std.Build) void {
         }) });
         runtime.root_module.addCSourceFile(.{ .file = b.path("src/runtime.c") });
         compiler.addAnonymousImport(name ++ ".o", .{ .root_source_file = runtime.getEmittedBin() });
+        // DESIGN §18: serial programs don't link a scheduler or need any
+        // of the typed callback entry points emitted for flint/task.
+        const tasks = b.addObject(.{ .name = name ++ "-tasks", .root_module = b.createModule(.{
+            .target = runtime_target,
+            .optimize = .ReleaseFast,
+            .pic = true,
+            .link_libc = true,
+        }) });
+        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c" } });
+        compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
         .target = target,
@@ -41,6 +51,20 @@ pub fn build(b: *std.Build) void {
     }) });
     runtime_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/runtime.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     tests.dependOn(&b.addRunArtifact(runtime_tests).step);
+    inline for (.{ "pool", "task_map" }) |name| {
+        const suite = b.addExecutable(.{ .name = name ++ "-tests", .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        suite.root_module.addIncludePath(b.path("src"));
+        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "src/pool.c" } });
+        if (comptime std.mem.eql(u8, name, "task_map"))
+            suite.root_module.addCSourceFiles(.{ .files = &.{ "src/task_map.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+        const run = b.addRunArtifact(suite);
+        run.setEnvironmentVariable("FLINT_WORKERS", "4");
+        tests.dependOn(&run.step);
+    }
     const sqlite_tests = b.addExecutable(.{ .name = "sqlite-tests", .root_module = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -53,7 +77,8 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{
         "tests/integration.py", "tests/incremental.py",   "tests/exports.py",
         "tests/directory.py",   "tests/sales.py",         "tests/persistent.py",
-        "tests/identities.py",  "tests/parser_limits.py",
+        "tests/identities.py",  "tests/parser_limits.py", "tests/batch.py",
+        "tests/tasks.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);

@@ -1,0 +1,26 @@
+// DESIGN §§17–18. The integer prototype keeps runtime failures separate
+// from successful values, including when a child never reached its body.
+// task_scope.c and task_map.c use these tags in declaration order.
+pub type RuntimeFailure { InvalidConcurrency(Int) LaunchFailed ChildFailed(Int) }
+pub type Scope { RawScope(Int) }
+pub type Handle { RawHandle(Int) }
+
+@native_only @no_suspend
+pub fn read_ints() -> Result(List(Int), Nil) {}
+pub fn map(items: List(Int), work: fn(Int) -> Int) -> Result(List(Int), RuntimeFailure) {}
+pub fn map_limit(items: List(Int), work: fn(Int) -> Int, concurrency: Int) -> Result(List(Int), RuntimeFailure) {}
+pub fn try_map(items: List(Int), work: fn(Int) -> Result(Int, Int)) -> Result(List(Int), RuntimeFailure) {}
+pub fn try_map_limit(items: List(Int), work: fn(Int) -> Result(Int, Int), concurrency: Int) -> Result(List(Int), RuntimeFailure) {}
+
+pub fn scope(body: fn(Scope) -> Result(Int, RuntimeFailure)) -> Result(Int, RuntimeFailure) {}
+pub fn start(owner: Scope, work: fn() -> Int) -> Handle {}
+pub fn await(child: Handle) -> Result(Int, RuntimeFailure) {}
+@no_suspend
+pub fn discard(child: Handle) -> Nil {}
+
+// Re-enter Flint through ordinary typed calls. Specialization picks the
+// closure dispatcher; C never inspects or guesses an environment layout.
+fn invoke_map(work: fn(Int) -> Int, item: Int) -> Int { work(item) }
+fn invoke_try_map(work: fn(Int) -> Result(Int, Int), item: Int) -> Result(Int, Int) { work(item) }
+fn invoke_scope(body: fn(Scope) -> Result(Int, RuntimeFailure), owner: Scope) -> Result(Int, RuntimeFailure) { body(owner) }
+fn invoke_child(work: fn() -> Int) -> Int { work() }

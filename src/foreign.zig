@@ -128,6 +128,7 @@ pub const Bindings = struct {
     imports: []Import,
     sqlite: bool,
     raylib: bool,
+    tasks: bool,
 
     pub fn sources(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str)) !void {
         const cwd = std.Io.Dir.cwd();
@@ -199,7 +200,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         try modules.append(a, mod);
     }
     // Visit dependants first so importing set also pulls in its dictionary.
-    inline for (.{ "result", "set", "dict", "key", "list", "array" }) |name| {
+    inline for (.{ "task", "result", "set", "dict", "key", "list", "array" }) |name| {
         if (needed.contains("flint/" ++ name)) {
             const mod = try parse(a, d, "flint/" ++ name, "<flint/" ++ name ++ ">", @embedFile(name ++ ".fl"));
             for (mod.imports) |imp| try needed.put(a, imp.name, {});
@@ -212,5 +213,5 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         const name = try std.fmt.allocPrint(a, "c/{s}", .{imp.lib.name});
         try modules.append(a, .{ .name = name, .path = "<clang>", .imports = &.{}, .types = &.{}, .functions = imp.decls.items });
     }
-    return .{ .modules = modules.items, .imports = imports, .sqlite = sqlite, .raylib = raylib };
+    return .{ .modules = modules.items, .imports = imports, .sqlite = sqlite, .raylib = raylib, .tasks = needed.contains("flint/task") };
 }

@@ -127,9 +127,13 @@ pub const Session = struct {
         timer.next(&report.import_ns);
         const libs = try cimport.load(a, d, manifest.libraries, &self.cache);
         const bindings = try foreign.resolve(a, d, sources, libs);
+        // A shared library can be unloaded while the process-wide workers
+        // are asleep in its code. Require a lifetime owner before embedding.
+        if (bindings.tasks and self.library) return d.fail(.{ .path = "flint.toml", .line = 1, .column = 1 }, "flint/task requires an executable", .{});
         timer.next(&report.contracts_ns);
         // Check promises before specializing: a particular caller can have
         // fewer captures or effects than the public contract permits.
+        if (bindings.tasks) try @import("task_rights.zig").check(a, d, bindings.modules);
         try @import("contracts.zig").check(a, d, bindings.modules);
         timer.next(&report.specialize_ns);
         const modules = try @import("specialize.zig").lower(a, d, bindings.modules);
@@ -217,6 +221,15 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
         },
     }
     try argv.appendSlice(a, &.{ obj, runtime, "-o", exe });
+    const tasks: m.Str = if (!bindings.tasks) "" else switch (target) {
+        .x86_64_linux_gnu => @embedFile("runtime-tasks.o"),
+        .aarch64_linux_musl => @embedFile("runtime-aarch64-tasks.o"),
+    };
+    if (bindings.tasks) {
+        const path = try std.fs.path.join(a, &.{ stage, "tasks.o" });
+        try cwd.writeFile(io, .{ .sub_path = path, .data = tasks });
+        try argv.appendSlice(a, &.{ path, "-pthread" });
+    }
     try bindings.sources(a, io, stage, &argv);
     try bindings.libraries(a, &argv);
     try exports.runLinkTool(io, argv.items, link_ns);
@@ -233,11 +246,12 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     const size = (try pin.stat(io)).size;
     try cwd.rename(obj, cwd, try std.fs.path.join(a, &.{ dir, "program.o" }), io);
     try cwd.rename(exe, cwd, output, io);
-    return .{ .pin = pin, .size = size + object.len + runtime_bytes.len };
+    return .{ .pin = pin, .size = size + object.len + runtime_bytes.len + tasks.len };
 }
 
 test {
     _ = @import("contracts.zig");
+    _ = @import("task_rights.zig");
     _ = @import("specialize.zig");
     _ = cimport;
     _ = Cache;
