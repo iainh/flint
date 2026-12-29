@@ -22,6 +22,10 @@ You’ll need a text editor and a terminal. You don’t need to know Flint. We�
 11. [Recursion](#recursion): find the first seat that meets a condition.
 12. [Dictionaries](#dictionaries): look up a booking by seat number.
 13. [Sets](#sets): check whether someone has already arrived.
+14. [Arrays](#arrays): lay out a row of seats.
+15. [Immutability](#immutability): undo a change to the seating chart.
+16. [Ownership](#ownership): see when Flint can reuse storage.
+17. [Borrowing](#borrowing): read a ticket without keeping it.
 
 ## Your first program
 
@@ -937,3 +941,217 @@ You should see `Already scanned`, `Sam` and `No booking`. Checking the dictionar
 </details>
 
 Try the program again after Sam arrives. Keep the original set and make a new one that includes seat `7`. Check Sam’s ticket against both sets. Which one would you pass to the next person working at the door?
+
+## Arrays
+
+The front row has four seats, numbered 1 to 4. We want to show every seat on a seating chart, including the empty ones. An **array** gives us a fixed number of positions, each holding a value of the same type.
+
+Replace `src/main.fl` in the `tickets` project with this file:
+
+```flint
+import flint/array
+import flint/io
+
+fn label(row: Array(String), seat: Int) -> String {
+  case array.get(row, seat - 1) {
+    Ok(name) -> name
+    Error(_) -> "No such seat"
+  }
+}
+
+pub fn main() -> Nil {
+  let row = array.new(4, "Available")
+  io.println_int(array.length(row))
+  io.println(label(row, 4))
+  io.println(label(row, 5))
+}
+```
+
+```console
+$ flint run
+4
+Available
+No such seat
+```
+
+`array.new(4, "Available")` puts the same string in all four positions. The number we use to look up a position is its **index**. Flint starts counting at zero, so `label` subtracts one from the number on the ticket.
+
+| Seat number | 1 | 2 | 3 | 4 |
+| --- | --- | --- | --- | --- |
+| Array index | 0 | 1 | 2 | 3 |
+
+`array.get` returns `Ok(value)` for a position in the array and `Error(Nil)` for an index outside it. Try seat `0`. Which index does `label` ask for? It asks for `-1`, so you should see `No such seat`.
+
+### Book a seat
+
+Mina wants seat 2. Keep the line that creates `row` and replace the three print calls with this `case` expression:
+
+```flint
+  case array.set(row, 1, "Mina") {
+    Ok(booked) -> io.println(label(booked, 2))
+    Error(_) -> io.println("Could not book that seat")
+  }
+```
+
+Run `flint run`. You should see `Mina`. `array.set` takes an index, just like `array.get`. On success, it gives us the updated array inside `Ok`. Try index `4`. You should see the error message because the last index is `3`.
+
+## Immutability
+
+Sam asks for seat 4, then changes his mind. How can we undo Sam’s booking without losing Mina’s?
+
+Keep the imports and `label` from [Arrays](#arrays). Replace `main` with this function:
+
+```flint
+pub fn main() -> Nil {
+  let empty = array.new(4, "Available")
+  let morning = array.set_or_keep(empty, 1, "Mina")
+  let afternoon = array.set_or_keep(morning, 3, "Sam")
+  io.println(label(afternoon, 4))
+  io.println(label(morning, 4))
+  io.println(label(morning, 2))
+}
+```
+
+Before you run it, write down the names you expect to see. Which version of the row includes both bookings?
+
+```console
+$ flint run
+Sam
+Available
+Mina
+```
+
+The row is **immutable**. Making `afternoon` leaves `morning` as it was. To undo the last booking, we can go back to using `morning`. We don’t need to remember what was in seat 4 or write it back ourselves.
+
+We used `array.set_or_keep` because we know the positions on this chart. It returns an array directly. If the index is outside the array, it returns the original array. Use `array.set` when you need to tell someone that a booking failed.
+
+### Make a different booking
+
+Jo wants seat 1. Start from the version where Mina has a seat and Sam doesn’t. Add a line to create `evening`, then print the labels for seats 1, 2 and 4.
+
+<details>
+<summary>Check your solution</summary>
+
+Add these lines at the end of `main`, before the closing brace:
+
+```flint
+  let evening = array.set_or_keep(morning, 0, "Jo")
+  io.println(label(evening, 1))
+  io.println(label(evening, 2))
+  io.println(label(evening, 4))
+```
+
+The last three lines should say `Jo`, `Mina` and `Available`. If you see `Sam`, check which row you passed to `array.set_or_keep`.
+
+</details>
+
+## Ownership
+
+Does Flint have to copy all four seats every time we change one booking? It depends on whether anything else still needs the old row.
+
+Keep `label` and the imports. This time we only want the finished chart. Replace `main` with this function:
+
+```flint
+pub fn main() -> Nil {
+  let empty = array.new(4, "Available")
+  let morning = array.set_or_keep(empty, 1, "Mina")
+  let afternoon = array.set_or_keep(morning, 3, "Sam")
+  io.println(label(afternoon, 4))
+}
+```
+
+Run the program. It prints `Sam`. Now find the last place we use `morning`. It’s the call that makes `afternoon`. We don’t need `morning` after that call.
+
+Flint keeps track of who still needs a value. An **owner** keeps the value alive. Several owners can share the same storage. Flint’s compiler arranges for the program to release each reference when it’s no longer needed. You don’t have to free the row yourself.
+
+When the native program updates an array, it checks how many references to the array remain. If the update has the only one, it can reuse the space and change just one position. If the old row is still shared, the program copies the array before changing the booking.
+
+### Keep the old row
+
+Add `io.println(label(morning, 4))` after the call that prints Sam’s name. Predict the second line, then run the program again.
+
+You should see `Sam` followed by `Available`. The call that makes `afternoon` is no longer the last use of `morning`. Flint has to preserve the old row for the second print call.
+
+The output tells us which values survived. It doesn’t tell us how many copies the program made. If you’re curious about the storage check, see [`try_array_set` in the runtime](src/runtime.c).
+
+Try moving the call that prints `morning` to just **before** the line that creates `afternoon`. Which call now uses `morning` for the last time? You should see `Available` and then `Sam`. The update can reuse the row again if no other owner needs it.
+
+## Borrowing
+
+An usher needs to read the seat number on a ticket. We want the function that reads it to promise that it won’t keep the ticket after the call. Flint lets us put that promise in the function’s signature with `@borrow`.
+
+Replace `src/main.fl` with this file:
+
+```flint
+import flint/io
+
+type Ticket {
+  Ticket(String, Int)
+}
+
+fn seat_number(@borrow ticket: Ticket) -> Int {
+  case ticket {
+    Ticket(_, seat) -> seat
+  }
+}
+
+fn guest_name(ticket: Ticket) -> String {
+  case ticket {
+    Ticket(name, _) -> name
+  }
+}
+
+pub fn main() -> Nil {
+  let ticket = Ticket("Mina", 2)
+  io.println_int(seat_number(ticket))
+  io.println(guest_name(ticket))
+}
+```
+
+```console
+$ flint run
+2
+Mina
+```
+
+The caller writes `seat_number(ticket)` as usual. Inside `seat_number`, the function can read the ticket for the duration of the call. It returns a copy of the integer `2`. That number doesn’t need the ticket to stay alive.
+
+### What can leave the function?
+
+The two functions look almost the same. Why doesn’t `guest_name` borrow the ticket too? Try adding `@borrow` before `ticket` in the `guest_name` parameter list. Save the file and run `flint run`.
+
+Flint reports that the borrowed value escapes. The name is a `String`, and returning the field directly would let the caller keep a reference to part of the borrowed ticket. Flint rejects that return even though `main` only wants to print the name.
+
+Remove `@borrow` from `guest_name` and run the program again. The ordinary parameter lets the function return the name. You don’t need to mark a parameter `@borrow` just to use the same value twice. The annotation limits what the function can keep or pass on.
+
+### Check the row
+
+Write a function called `in_front_row` that borrows a ticket and returns a `Bool`. Seats 1 through 4 are in the front row. Call `seat_number` rather than taking the ticket apart again. Try seats `0`, `1`, `4` and `5`.
+
+<details>
+<summary>Check your solution</summary>
+
+Add this function above `main`:
+
+```flint
+fn in_front_row(@borrow ticket: Ticket) -> Bool {
+  let seat = seat_number(ticket)
+  case seat < 1 {
+    True -> False
+    False -> seat <= 4
+  }
+}
+```
+
+Add these lines just after `let ticket = Ticket("Mina", 2)` in `main`:
+
+```flint
+  case in_front_row(ticket) {
+    True -> io.println("Front row")
+    False -> io.println("Check the seat number")
+  }
+```
+
+Change the number on Mina’s ticket for each run. Only `1` and `4` from the four test cases should print `Front row`. The function passes the ticket to another borrower and returns only the answer to the comparison.
+
+</details>
