@@ -470,7 +470,8 @@ const Frame = struct {
                 const forwards = f != null and f.?.forwards();
                 const scope = f != null and f.?.task() and eq(f.?.decl.name, "scope");
                 const key = f != null and f.?.keyConstructor();
-                var shareable = true;
+                const reverse = f != null and eq(f.?.module.name, "flint/list") and eq(f.?.decl.name, "reverse");
+                var stored: Value = .{ .shareable = true };
                 if (!forwards) try self.effects.include(self.a, callee.effects);
                 for (call.args, 0..) |arg, i| {
                     const p = if (f != null and i < f.?.decl.params.len) f.?.decl.params[i] else null;
@@ -479,7 +480,11 @@ const Frame = struct {
                     // The scope body runs here, so inherit its placement.
                     if (scope and slot != null) slot.?.native_only = true;
                     const v = try self.expr(arg, if (conditional) null else slot);
-                    shareable = shareable and v.shareable;
+                    stored.shareable = stored.shareable and v.shareable;
+                    // DESIGN §19, list.fl: reverse reorders cells without
+                    // invoking their contents. Keep the union for subsequent
+                    // patterns, not the original head/tail positions.
+                    if (reverse) stored.effects = v.effects;
                     // DESIGN §§16–18: only Key retains the callback after the
                     // call. Workers can join nested groups; Key cannot suspend.
                     const worker = f != null and f.?.launches() and typed(slot).signature != null;
@@ -502,8 +507,7 @@ const Frame = struct {
                     // These generic results contain only the checked inputs.
                     // Don't propagate this proof through arbitrary callbacks:
                     // list.map, for example, can introduce a new environment.
-                    if (key or (eq(target.module.name, "flint/list") and eq(target.decl.name, "reverse")))
-                        return .{ .shareable = shareable };
+                    if (key or reverse) return stored;
                     return self.declaredValue(target.decl.result);
                 }
                 if (callee.signature) |t| return self.declaredValue(t.args[t.args.len - 1]);
@@ -557,6 +561,21 @@ fn expectContract(source: Str, diagnostic: ?Str) !void {
         try std.testing.expectError(error.InvalidProgram, check(a, &d, &modules));
         try std.testing.expect(std.mem.find(u8, d.message, message) != null);
     } else try check(a, &d, &modules);
+}
+
+test "SQLite statement cleanup cannot suspend through a local alias" {
+    // DESIGN §§17–19: sqlite.fl evaluates both arguments to finish. Add a
+    // wait only on the cleanup path, leaving the provider's promise intact.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: m.Diagnostic = .{ .allocator = a };
+    const cleanup = "{ let cleanup = fn() { let park = wait park() sql_finalize(stmt) } cleanup() }";
+    const source = try std.mem.replaceOwned(u8, a, @embedFile("sqlite.fl") ++
+        "\n@native_only pub fn wait() -> Nil { Nil }", "sql_finalize(stmt)", cleanup);
+    const sqlite = try @import("parser.zig").parse(a, &d, "sqlite", "<sqlite>", source);
+    try std.testing.expectError(error.InvalidProgram, check(a, &d, &.{sqlite}));
+    try std.testing.expect(std.mem.find(u8, d.message, "'with_statement' may suspend") != null);
 }
 
 test "SQLite continuations can keep a copy but not a loan or a closure over it" {
@@ -705,6 +724,25 @@ test "list traversals forward callback effects without retaining the callback" {
     try expectContract(source ++ "fn run(xs) { list.map(xs, native) }", "@native_only");
     try expectContract(source ++ "@native_only @no_suspend fn run(xs) { list.map(xs, native) }", null);
     try expectContract(source ++ "fn run(@borrow x: Int) { list.map([1], fn(n) { n + x }) }", null);
+}
+
+test "reversing stored callbacks preserves their suspension bound without invoking them" {
+    const source =
+        \\import flint/list
+        \\pub fn wait(x: Int) -> Int { x }
+        \\fn later(x) { wait(x) }
+        \\fn now(x) { x + 1 }
+        \\@no_suspend fn run() {
+        \\  let reverse = list.reverse
+        \\  let map = list.map
+        \\
+    ;
+    try expectContract(source ++ "let unused = reverse([later]) 0 }", null);
+    const invoke = " case xs { [] -> [] [f, .._] -> map([], f) } }";
+    try expectContract(source ++ "let xs = reverse([now, now])" ++ invoke, null);
+    try expectContract(source ++ "let xs = reverse([now, later])" ++ invoke, "'run' may suspend");
+    try expectContract(source ++ "let xs = reverse([wait])" ++ invoke, "'run' may suspend");
+    try expectContract("import flint/list @no_suspend fn run(xs: List(fn(Int) -> Int)) { case list.reverse(xs) { [] -> 0 [f, .._] -> f(1) } }", "may suspend");
 }
 
 test "placement and suspension propagate independently through result callbacks" {
