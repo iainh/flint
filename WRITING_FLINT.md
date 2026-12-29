@@ -38,6 +38,14 @@ You’ll need a text editor and a terminal. You don’t need to know Flint. We�
 27. [Libraries](#libraries): call the same rule from a C program.
 28. [Builds](#builds): make and run a standalone executable.
 29. [Cross-compilation](#cross-compilation): build for ARM64 Linux on an x86-64 computer.
+30. [Testing your programs](#testing-your-programs): catch a mistake at the price change.
+31. [Compiler errors and runtime traps](#compiler-errors-and-runtime-traps): find out why a program stopped.
+32. [Organizing a project](#organizing-a-project): separate pricing from terminal input.
+33. [Command-line arguments](#command-line-arguments): add a `--rates` option.
+34. [The development workflow](#the-development-workflow): check, run and rebuild as you edit.
+35. [Graphics with raylib](#graphics-with-raylib): follow a click through a tile editor.
+36. [Hosting Flint in C](#hosting-flint-in-c): give SQLite a clock it can call.
+37. [A box office report](#a-box-office-report): turn a list of showtimes into a sales total.
 
 ## Your first program
 
@@ -1853,3 +1861,466 @@ Could we use the same command for the SQLite booking program or the `fares` libr
 Flint currently builds ARM64 release executables with C functions from local headers or musl. `prices` fits because `rates.h` contains the whole function. The booking program links an external SQLite library, and `fares` needs `--lib`. Both still require a host build.
 
 </details>
+
+## Testing your programs
+
+The price changes at 5 p.m. If we accidentally charge the cheaper price at 5, a test for a 3 p.m. show won’t catch it. We need a show just before the change and another right at the change.
+
+Let’s make a small ticket desk program in Flint. From the directory where you keep your projects, run:
+
+```sh
+flint new desk
+cd desk
+```
+
+Replace `src/main.fl` with this file. For now, assume the hour is between 0 and 23. We’ll check that assumption later.
+
+```flint
+import flint/int
+import flint/io
+
+fn price(hour: Int) -> Int {
+  case hour < 17 {
+    True -> 800
+    False -> 1200
+  }
+}
+
+pub fn main() -> Int {
+  case io.read_line() {
+    Error(_) -> { io.eprintln("Missing hour") 1 }
+    Ok(line) -> case int.parse(line) {
+      Error(_) -> { io.eprintln("Enter a number") 1 }
+      Ok(hour) -> { io.println_int(price(hour)) 0 }
+    }
+  }
+}
+```
+
+```console
+$ printf '16\n' | flint run
+800
+$ printf '17\n' | flint run
+1200
+```
+
+### Turn the examples into a test
+
+Flint doesn’t have a `flint test` command yet. We can test the program the same way a customer would use it: give it an hour and check the answer. Save this shell script as `test.sh` beside `flint.toml`:
+
+```sh
+set -eu
+flint build
+
+check_price() {
+  actual=$(printf '%s\n' "$1" | ./build/desk)
+  if [ "$actual" != "$2" ]; then
+    printf 'Hour %s: expected %s, got %s\n' "$1" "$2" "$actual" >&2
+    exit 1
+  fi
+}
+
+check_price 16 800
+check_price 17 1200
+echo 'Prices passed'
+```
+
+The shell gives `check_price` two arguments. `$1` is the hour and `$2` is the expected price in cents. `$(...)` collects the program’s output without the final newline. `set -e` stops the script if the build or the program fails. `set -u` catches a missing argument.
+
+```console
+$ sh test.sh
+Prices passed
+```
+
+### Make sure the test can fail
+
+Change `<` to `<=` in `price`. Which test should catch the mistake?
+
+```console
+$ sh test.sh
+Hour 17: expected 1200, got 800
+```
+
+Restore `<` and run the script again. Keep `test.sh` around. We’ll use it to check that moving code between files doesn’t change the prices.
+
+## Compiler errors and runtime traps
+
+A test can catch a program that gives the wrong answer. Sometimes we don’t get an answer at all. Let’s cause two different failures and see when Flint catches each one.
+
+### A mistake Flint can find before running
+
+In `src/main.fl`, change `True -> 800` to `True -> "800"`. Run `flint check`. Look for the file name, line and column at the start of the message, then find `Int` and `String`.
+
+```text
+src/main.fl:7:14: type mismatch: expected String, got Int
+```
+
+Why does Flint point to `1200` when we changed `800`? It checks that the two branches agree. The first branch now gives a `String`, so Flint expects the second to give a `String` too. Check the function’s return type before deciding which line to fix. We promised an `Int`, so remove the quotes around `800` and run `flint check` again.
+
+### A mistake that depends on the input
+
+Suppose we want to divide an $8 ticket between several people. Temporarily replace the whole `price` function with this version. We’ll use the number from the terminal as the group size instead of the hour.
+
+```flint
+fn price(people: Int) -> Int {
+  800 / people
+}
+```
+
+```console
+$ flint check
+$ printf '2\n' | flint run
+400
+```
+
+Now run `printf '0\n' | flint run`, then `echo $?`. Flint reports `division by zero` and the shell prints `70`. This is a **trap**. The program stops at the division. Both operands were integers, so checking their types couldn’t tell us that the divisor would be zero.
+
+Where could you reject a group size of zero and give the customer a useful message? Try replacing the `Ok(hour)` branch of `main` with this one:
+
+```flint
+      Ok(people) -> case people < 1 {
+        True -> { io.eprintln("Enter at least one person") 1 }
+        False -> { io.println_int(price(people)) 0 }
+      }
+```
+
+Try `0` and `2` again. Zero now gives `Enter at least one person` and status `1`. Two still gives `400`. We checked the value before dividing. A `case` around the answer would be too late.
+
+Restore the original `src/main.fl` from [Testing your programs](#testing-your-programs) and run `sh test.sh` before moving on.
+
+## Organizing a project
+
+The ticket desk needs to read a line. A sales report needs to read many prices. Both should use the same rule for deciding when the evening price starts.
+
+From `desk`, run `mkdir -p src/cinema`. Create `src/cinema/pricing.fl`:
+
+```flint
+pub fn price(hour: Int) -> Int {
+  case hour < 17 {
+    True -> 800
+    False -> 1200
+  }
+}
+```
+
+Replace `src/main.fl` with this file:
+
+```flint
+import cinema/pricing
+import flint/int
+import flint/io
+
+fn quote() -> Int {
+  case io.read_line() {
+    Error(_) -> { io.eprintln("Missing hour") 1 }
+    Ok(line) -> case int.parse(line) {
+      Error(_) -> { io.eprintln("Enter a number") 1 }
+      Ok(hour) -> { io.println_int(pricing.price(hour)) 0 }
+    }
+  }
+}
+
+pub fn main() -> Int {
+  quote()
+}
+```
+
+`import cinema/pricing` follows the path below `src` without the `.fl` ending. At the call site we use just the last part, `pricing`. The `pub` on `price` makes it available outside that file. Only `main` needs `quote`, so we kept it private.
+
+Run `sh test.sh`. The same two tests should pass without changes. They describe what the ticket desk does, so they still work after we move the calculation.
+
+### Where does a change belong?
+
+Suppose the evening price goes up to $13 and the desk should say `Enter an hour` for text it can’t parse. Which file would you edit for each change? Try both, then run `sh test.sh` and `printf 'noon\n' | flint run`.
+
+The price belongs in `cinema/pricing.fl`. The test for 17 should now report `got 1300`. The message belongs in `main.fl`. The two price tests don’t cover that message. Restore both changes and check the prices again.
+
+## Command-line arguments
+
+Customers sometimes want to see both rates before picking a show. Let’s add `--rates` so they don’t have to enter an hour.
+
+Add `import flint/args` to the imports in `src/main.fl`. Keep `quote` and replace `main` with this function:
+
+```flint
+@native_only
+pub fn main() -> Int {
+  case args.matches("--rates") {
+    True -> {
+      io.println_int(pricing.price(16))
+      io.println_int(pricing.price(17))
+      0
+    }
+    False -> quote()
+  }
+}
+```
+
+```console
+$ flint run -- --rates
+800
+1200
+$ printf '17\n' | flint run
+1200
+```
+
+The first `--` ends Flint’s options. Everything after it goes to the program. `args.matches` needs the native process arguments, so we mark the public caller `@native_only`.
+
+### What counts as a match?
+
+`args.matches("--rates")` is true only when the program receives exactly one argument and it’s `--rates`. The program’s own name doesn’t count. Predict what the extra word `today` will do:
+
+```console
+$ printf '16\n' | flint run -- --rates today
+800
+$ ./build/desk --rates
+800
+1200
+```
+
+With two arguments, we take the `False` branch and read the hour. The second command runs the executable directly, so we leave out the separator. Run `sh test.sh` to check that the original input still works.
+
+## The development workflow
+
+When you’re editing a program, choose the command that answers your question. We’ll try each one in `desk`.
+
+### Check an edit without building
+
+Run `flint check`. It checks the saved files without writing an executable. To see the difference, run these commands:
+
+```sh
+flint clean
+flint check
+test ! -e build/desk && echo 'No executable yet'
+```
+
+`flint clean` removes generated files and the build cache for this project. It leaves your sources and `test.sh` alone. The last command should print `No executable yet`. Run `sh test.sh` to build again and check the prices.
+
+### Rebuild when a file changes
+
+Open two terminals in `desk`. Make sure both can find `flint`. Run `flint watch` in the first. Wait for a line starting with `built:`. In the second, run `./build/desk --rates`.
+
+Change `800` to `900` in `src/cinema/pricing.fl` and save. Wait for the next `built:` line. Run the executable again in the second terminal. You should see `900` and `1200`. The watcher builds the program. You decide when to run it.
+
+Now put quotes around `900`. The watcher reports a type error. Run `./build/desk --rates` again. You’re still running the last successful build, so the first number is still `900`. Restore `800` without quotes, wait for the build and press Ctrl+C in the first terminal. Run `sh test.sh` in the second.
+
+### Try a calculation without linking
+
+`flint interpret` runs checked Flint code without making a native executable. Use it for a calculation that doesn’t need native calls. Let’s try the pricing module on its own. From `desk`, run:
+
+```sh
+flint new trial --vcs none
+cp src/cinema/pricing.fl trial/src/pricing.fl
+cd trial
+```
+
+Replace `trial`’s `src/main.fl` with this file:
+
+```flint
+import flint/io
+import pricing
+
+pub fn main() -> Nil {
+  io.println_int(pricing.price(17))
+}
+```
+
+```console
+$ flint interpret
+1200
+$ flint run
+1200
+$ cd ..
+```
+
+The two answers agree. The first run uses the interpreter and the second runs a native program. Use a native build for tasks, C calls and the next two chapters. Those chapters use the `examples` directory that comes with Flint. You can skip them and go straight to [the final project](#a-box-office-report) without changing `desk`.
+
+## Graphics with raylib
+
+In [Immutability](#immutability), we kept an earlier seating chart so we could undo a booking. The [tile editor](examples/tiles/src/main.fl) does the same thing with a picture. Let’s trace one click from the mouse to the screen.
+
+You’ll need an x86-64 Linux desktop with X11 and OpenGL, Clang and the [raylib 5.5 headers and shared library](https://github.com/raysan5/raylib/wiki/Working-on-GNU-Linux). Make sure Clang can find `raylib.h` and the system can load `libraylib.so`. From the root of the Flint checkout or unpacked release, run:
+
+```sh
+cd examples/tiles
+flint run
+```
+
+Click the top left tile, then the bottom right tile. Both should turn blue. Press **U**. Only the top left tile should stay blue. Press **Escape** to close the window.
+
+### Follow one frame
+
+Open `src/main.fl` and find `loop`. The program draws the current board, then calls `raylib.ray_poll()` to decide what to do next. Flint’s `raylib` module is a small adapter for this example. It gives us an eight-column grid with six rows.
+
+| Result from `ray_poll` | What `loop` does |
+| --- | --- |
+| `-3` | Returns `Nil` so `main` can close the window. |
+| `-2` | Restores the most recent board if there is one. |
+| `-1` | Draws another frame without changing the board. |
+| `0` through `47` | Changes the tile at that index and saves the old board. |
+
+Here’s the last branch of the `case` in `loop`:
+
+```flint
+index -> loop(edit(current, index), [current, ..history], depth + 1)
+```
+
+The next frame gets the edited board. The first item in `history` is the board **before** the click. `depth` counts the edits we can undo. When `edit` changes a tile, it updates a dictionary of colours, a set of selected positions and the array used for drawing.
+
+### Make a different edit after undoing
+
+Run `flint run` again. Paint the top left tile and a tile in the middle. Press **U**, then paint the bottom right tile. Which two tiles are blue? What should the undo depth be?
+
+The first and last tiles should be blue and the depth should be `2`. The middle tile belonged to the version you undid. Press **Escape**. Back in `main`, find the call to `raylib.ray_close()` that runs after `loop` returns.
+
+## Hosting Flint in C
+
+In [Libraries](#libraries), C passed an integer to Flint and got an integer back. What if C needs to keep a Flint value between calls? The [clock example](examples/clock) gives SQLite a function called `hour()` that reads a clock created in Flint.
+
+You’ll need GNU Make, `cc`, GNU binutils and the SQLite development files. Start at the root of the Flint checkout or unpacked release:
+
+```console
+$ cd examples/clock
+$ flint check --lib
+$ flint build --lib --header
+$ make run
+hours=9,17,17 destroyed=3
+```
+
+### Read the same clock twice
+
+Open `src/api.fl`. `fixed` makes a `Clock` containing an hour. `hour` borrows the clock and returns the integer inside it. The C host can ask for the hour more than once because reading the clock doesn’t use it up.
+
+Look at `build/clock.h`. The C program holds a `clock_context *`, a reference to a Flint value whose contents are private. It also needs a `clock_runtime *` to make calls into Flint. Find the call to `clock_hour` in `clock_sqlite.h`. The function returns a status and writes the hour through a separate output parameter. The caller reads that output only when the status is `clock_ok`.
+
+### Why does 17 appear twice?
+
+Follow the calls to `register_hour` in `host.c`. Each one asks SQLite to use a new clock for `SELECT hour()`.
+
+| Request | Hour returned by the next query | What SQLite releases |
+| --- | --- | --- |
+| Register a clock set to 9 | 9 | Nothing yet. |
+| Replace it with one set to 17 | 17 | The clock set to 9. |
+| Try to register 23 with an invalid argument count | 17 | The rejected clock set to 23. |
+
+The third request fails, so SQLite keeps the second clock. Closing the database releases that last clock. That’s where `destroyed=3` comes from. The host counts releases separately from successful queries.
+
+### Shut down in order
+
+Find `done:` in `host.c`. In this single-threaded example, all the queries have returned. `clock_runtime_close` stops new calls. `sqlite3_close` lets SQLite release its remaining registration. Only then does `clock_runtime_free` free the runtime. Look at `destroy_hour` in `clock_sqlite.h`. Why does the runtime have to stay alive until SQLite finishes closing?
+
+The destructor calls `clock_context_drop` with that runtime. Closing it to new calls still allows cleanup. Freeing it earlier would leave the destructor with a pointer it could no longer use.
+
+## A box office report
+
+At the end of the day we have one showtime for each ticket sold. We need a single total in cents. A ticket for 4 p.m. costs 800 cents. Two tickets for 5 p.m. cost 2400 cents together. Our first report should look like this:
+
+```console
+$ printf '16 17 17\n' | flint run
+3200
+```
+
+Go back to `desk`. We’ll build a second executable alongside it. From `desk`, run:
+
+```sh
+cd ..
+flint new report
+cd report
+mkdir -p src/cinema
+cp ../desk/src/cinema/pricing.fl src/cinema/pricing.fl
+```
+
+This copies the [pricing module](#organizing-a-project) as it stands today. Later changes to `desk` won’t change `report`. Check that the two prices are still `800` and `1200`.
+
+### Decide what a good report looks like
+
+Try writing the program before opening the solution. Use `task.read_ints()` to read whole numbers separated by spaces or newlines until the input ends. It returns `Ok(hours)` or `Error(Nil)`. Use `list.fold` to add the prices. The input is small, so we can do the arithmetic on one thread.
+
+| Input | Expected output | Exit status |
+| --- | --- | --- |
+| `16 17 17` | `3200` | 0 |
+| `0 23` | `2000` | 0 |
+| No tickets | `0` | 0 |
+| `16 noon` | `Enter whole hours` on standard error | 1 |
+| `16 24` or `-1` | `Hour outside 0 to 23` on standard error | 1 |
+
+If any item is invalid, leave standard output empty. In particular, `16 24` must never print a subtotal of `800`. Think about where the program should print its answer.
+
+<details>
+<summary>Build the report</summary>
+
+Replace `src/main.fl` with this file:
+
+```flint
+import cinema/pricing
+import flint/io
+import flint/list
+import flint/task
+
+fn valid(hour: Int) -> Bool {
+  case hour < 0 {
+    True -> False
+    False -> hour < 24
+  }
+}
+
+fn total(hours: List(Int)) -> Result(Int, Nil) {
+  let all_valid = list.fold(hours, True, fn(ok, hour) {
+    case ok {
+      False -> False
+      True -> valid(hour)
+    }
+  })
+  case all_valid {
+    False -> Error(Nil)
+    True -> Ok(list.fold(hours, 0, fn(sum, hour) {
+      sum + pricing.price(hour)
+    }))
+  }
+}
+
+@native_only
+pub fn main() -> Int {
+  case task.read_ints() {
+    Error(_) -> { io.eprintln("Enter whole hours") 1 }
+    Ok(hours) -> case total(hours) {
+      Error(_) -> { io.eprintln("Hour outside 0 to 23") 1 }
+      Ok(cents) -> { io.println_int(cents) 0 }
+    }
+  }
+}
+```
+
+The first fold answers one question: are all the hours valid? Once the answer is `False`, a later valid hour can’t change it back. The second fold runs only if all the hours passed. With no tickets, the folds keep their starting values, `True` and `0`.
+
+</details>
+
+### Check the whole program
+
+Run the first example, then try splitting the same input across two lines. Build once and run the executable directly for the remaining checks:
+
+```console
+$ flint build --release
+$ printf '16\n17 17\n' | ./build/report
+3200
+$ ./build/report < /dev/null
+0
+$ printf '16 24 17\n' | ./build/report
+Hour outside 0 to 23
+$ echo $?
+1
+```
+
+To check that an error never prints a subtotal, send the two streams to different files. Run these commands in a terminal in `report`:
+
+```sh
+printf '16 24\n' | ./build/report > build/total.txt 2> build/message.txt
+echo $?
+test ! -s build/total.txt && echo 'No partial total'
+cat build/message.txt
+```
+
+You should see `1`, `No partial total` and `Hour outside 0 to 23`. Try the same check with `16 noon`. Which message changes? Which two checks stay the same?
+
+### One last change
+
+The cinema wants to charge the afternoon price until 6 p.m. Write down the total for `16 17 18` under each rule before editing the code. Run the report, change the cut-off in `src/cinema/pricing.fl` and run it again with `flint run`. The total should fall from `3200` to `2800`. You changed the price of one ticket without touching the input, validation or printing code.
