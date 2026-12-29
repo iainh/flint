@@ -74,13 +74,133 @@ fn reloc(o: *Object, target: Section, kind: Rel, id: u32, addend: i64) !void {
     try b.splatByteAll(0, if (kind == .absolute) 8 else 4);
 }
 
-// Both call and RIP-relative LEA count from the end of the disp32.
-pub fn call(o: *Object, name: m.Str) !void {
-    try o.text().writeByte(0xe8);
-    try o.reloc(.text, .plt32, try o.global(name), -4);
+// DESIGN §13: resolve local jumps during encoding, but defer section offsets,
+// symbol IDs and source coordinates until packing. Each event marks a text
+// offset and (except for rows) reserves its operand in the instruction stream.
+pub const Fragment = struct {
+    code: Bytes,
+    events: Bytes,
+
+    pub const Kind = enum(u8) {
+        row,
+        call,
+        constant,
+        path,
+        line,
+        column,
+
+        fn width(k: Kind) usize {
+            return switch (k) {
+                .row => 0,
+                .call, .constant, .path => 4,
+                .line, .column => 8,
+            };
+        }
+    };
+
+    pub fn init(a: std.mem.Allocator) Fragment {
+        return .{ .code = Bytes.init(a), .events = Bytes.init(a) };
+    }
+
+    pub fn text(f: *Fragment) *std.Io.Writer {
+        return &f.code.writer;
+    }
+
+    pub fn mark(f: *Fragment, kind: Kind, data: m.Str) !void {
+        const w = &f.events.writer;
+        try w.writeInt(u32, @intCast(f.text().end), .little);
+        try w.writeByte(@backingInt(kind));
+        if (kind == .call or kind == .constant) {
+            try w.writeInt(u32, @intCast(data.len), .little);
+            try w.writeAll(data);
+        }
+        try f.text().splatByteAll(0, kind.width());
+    }
+
+    pub fn call(f: *Fragment, name: m.Str) !void {
+        try f.text().writeByte(0xe8);
+        try f.mark(.call, name);
+    }
+
+    pub fn finish(f: *Fragment) !m.Str {
+        const n = f.text().end;
+        try f.text().writeAll(f.events.written());
+        try f.text().writeInt(u32, @intCast(n), .little);
+        return f.code.written();
+    }
+};
+
+const Event = struct {
+    at: u32,
+    kind: Fragment.Kind,
+    data: m.Str,
+
+    fn read(r: *std.Io.Reader) !Event {
+        if (r.bufferedLen() < 5) return error.TruncatedEvent;
+        const at = try r.takeInt(u32, .little);
+        const kind = try r.takeEnum(Fragment.Kind, .little);
+        const data = switch (kind) {
+            .call, .constant => blk: {
+                if (r.bufferedLen() < 4) return error.TruncatedEvent;
+                const len = try r.takeInt(u32, .little);
+                if (len > r.bufferedLen()) return error.TruncatedEvent;
+                break :blk try r.take(len);
+            },
+            else => "",
+        };
+        return .{ .at = at, .kind = kind, .data = data };
+    }
+};
+
+// Validate the entire record before modifying any shared section. Storage
+// checks the digest; here we check framing, operand ranges and row count.
+pub fn valid(data: m.Str, rows: usize) bool {
+    if (data.len < 4) return false;
+    const end = data.len - 4;
+    const size = std.mem.readInt(u32, data[end..][0..4], .little);
+    if (size < 5 or size > end) return false;
+    var r = std.Io.Reader.fixed(data[size..end]);
+    var pos: usize = 0;
+    var count_rows: usize = 0;
+    while (r.bufferedLen() != 0) {
+        const e = Event.read(&r) catch return false;
+        if (e.kind == .row) count_rows += 1;
+        if (count_rows == 0 or e.at < pos) return false;
+        pos = e.at + e.kind.width();
+        if (pos > size) return false;
+    }
+    return count_rows == rows;
 }
 
-pub fn constant(o: *Object, bytes: m.Str) !void {
+pub fn append(o: *Object, name: m.Str, data: m.Str, rows: []const m.Loc) !void {
+    const start = o.text().end;
+    const end = data.len - 4;
+    const size = std.mem.readInt(u32, data[end..][0..4], .little);
+    var r = std.Io.Reader.fixed(data[size..end]);
+    var pos: usize = 0;
+    var row: usize = 0;
+    while (r.bufferedLen() != 0) {
+        const e = try Event.read(&r);
+        try o.text().writeAll(data[pos..e.at]);
+        // Both CALL and RIP-relative LEA count from the end of disp32.
+        switch (e.kind) {
+            .row => {
+                try o.location(rows[row]);
+                row += 1;
+            },
+            .call => try o.reloc(.text, .plt32, try o.global(e.data), -4),
+            .constant => try o.constant(e.data),
+            .path => try o.constant(rows[row - 1].path),
+            .line => try o.text().writeInt(u64, rows[row - 1].line, .little),
+            .column => try o.text().writeInt(u64, rows[row - 1].column, .little),
+        }
+        pos = e.at + e.kind.width();
+    }
+    try o.text().writeAll(data[pos..size]);
+    try o.function(name, start);
+}
+
+fn constant(o: *Object, bytes: m.Str) !void {
     const b = o.section(.rodata);
     try o.reloc(.text, .pc32, @backingInt(Section.rodata), @as(i64, @intCast(b.end)) - 4);
     try b.writeAll(bytes);
@@ -113,7 +233,7 @@ pub fn init(a: std.mem.Allocator) !Object {
     return o;
 }
 
-pub fn location(o: *Object, loc: m.Loc) !void {
+fn location(o: *Object, loc: m.Loc) !void {
     const w = o.section(.debug_line);
     const entry = try o.files.getOrPut(o.symbols.allocator, loc.path);
     if (!entry.found_existing) {
@@ -136,7 +256,7 @@ pub fn location(o: *Object, loc: m.Loc) !void {
     o.line = loc.line;
 }
 
-pub fn function(o: *Object, name: m.Str, start: usize) !void {
+fn function(o: *Object, name: m.Str, start: usize) !void {
     const id = try o.global(name);
     const size = o.text().end - start;
     const sym: *align(1) elf.Elf64_Sym = @ptrCast(o.section(.symtab).buffered()[id * @sizeOf(elf.Elf64_Sym) ..].ptr);

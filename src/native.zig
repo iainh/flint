@@ -3,6 +3,7 @@
 const std = @import("std");
 const m = @import("model.zig");
 const Object = @import("object.zig");
+const Cache = @import("cache.zig").Cache;
 const Allocator = std.mem.Allocator;
 const Reg = enum(u8) { ax = 0, cx = 1, dx = 2, si = 6, di = 7, r8, r9, r10, r11 };
 const args = [_]Reg{ .di, .si, .dx, .cx, .r8, .r9 };
@@ -96,7 +97,7 @@ fn allocate(a: Allocator, f: m.Function, homes: []Home) !usize {
 
 const Fixup = struct { at: usize, target: usize };
 const Encoder = struct {
-    obj: *Object,
+    obj: *Object.Fragment,
     p: m.Program,
     f: m.Function,
     homes: []Home,
@@ -161,32 +162,34 @@ const Encoder = struct {
         try e.jump(to.block);
     }
 
-    fn trap(e: Encoder, loc: m.Loc, reason: m.Str) !void {
+    fn trap(e: Encoder, reason: m.Str) !void {
         try e.bytes(&.{ 0x48, 0x8d, 0x3d }); // lea rdi,[rip+path]
-        try e.obj.constant(loc.path);
-        try e.imm(.si, loc.line);
-        try e.imm(.dx, loc.column);
+        try e.obj.mark(.path, "");
+        try e.bytes(&.{ 0x48, 0xbe }); // movabs rsi,line
+        try e.obj.mark(.line, "");
+        try e.bytes(&.{ 0x48, 0xba }); // movabs rdx,column
+        try e.obj.mark(.column, "");
         try e.bytes(&.{ 0x48, 0x8d, 0x0d }); // lea rcx,[rip+reason]
-        try e.obj.constant(reason);
+        try e.obj.mark(.constant, reason);
         try e.obj.call("fl_trap");
         try e.bytes(&.{ 0x0f, 0x0b }); // ud2: fl_trap cannot return
     }
-    fn checked(e: Encoder, op: m.Str, loc: m.Loc) !void {
+    fn checked(e: Encoder, op: m.Str) !void {
         try e.bytes(op);
         const ok = try e.branch(&.{ 0x0f, 0x81 }); // jno
-        try e.trap(loc, "integer overflow");
+        try e.trap("integer overflow");
         e.patch(ok, e.pos());
     }
-    fn divide(e: Encoder, rem: bool, loc: m.Loc) !void {
+    fn divide(e: Encoder, rem: bool) !void {
         try e.bytes(&.{ 0x48, 0x85, 0xc9 }); // test rcx,rcx
         const nonzero = try e.branch(&.{ 0x0f, 0x85 });
-        try e.trap(loc, if (rem) "remainder by zero" else "division by zero");
+        try e.trap(if (rem) "remainder by zero" else "division by zero");
         e.patch(nonzero, e.pos());
         // IDIV raises #DE for MIN/-1 even when only the remainder is
         // wanted. Reduce all divisions by -1 to checked negation or zero.
         try e.bytes(&.{ 0x48, 0x83, 0xf9, 0xff });
         const ordinary = try e.branch(&.{ 0x0f, 0x85 });
-        if (rem) try e.bytes(&.{ 0x31, 0xc0 }) else try e.checked(&.{ 0x48, 0xf7, 0xd8 }, loc);
+        if (rem) try e.bytes(&.{ 0x31, 0xc0 }) else try e.checked(&.{ 0x48, 0xf7, 0xd8 });
         const done = try e.branch(&.{0xe9});
         e.patch(ordinary, e.pos());
         try e.bytes(&.{ 0x48, 0x99, 0x48, 0xf7, 0xf9 }); // cqo; idiv rcx
@@ -202,21 +205,21 @@ const Encoder = struct {
         }
     }
     fn instruction(e: Encoder, inst: m.Inst) !void {
-        try e.obj.location(inst.loc);
+        try e.obj.mark(.row, "");
         switch (inst.op) {
             .constant => |n| try e.imm(.ax, @bitCast(n)),
             .neg => |v| {
                 try e.load(.ax, v);
-                try e.checked(&.{ 0x48, 0xf7, 0xd8 }, inst.loc);
+                try e.checked(&.{ 0x48, 0xf7, 0xd8 });
             },
             .binary => |bin| {
                 try e.load(.ax, bin.lhs);
                 try e.load(.cx, bin.rhs);
                 switch (bin.op) {
-                    .add => try e.checked(&.{ 0x48, 0x01, 0xc8 }, inst.loc),
-                    .sub => try e.checked(&.{ 0x48, 0x29, 0xc8 }, inst.loc),
-                    .mul => try e.checked(&.{ 0x48, 0x0f, 0xaf, 0xc1 }, inst.loc),
-                    .div, .rem => try e.divide(bin.op == .rem, inst.loc),
+                    .add => try e.checked(&.{ 0x48, 0x01, 0xc8 }),
+                    .sub => try e.checked(&.{ 0x48, 0x29, 0xc8 }),
+                    .mul => try e.checked(&.{ 0x48, 0x0f, 0xaf, 0xc1 }),
+                    .div, .rem => try e.divide(bin.op == .rem),
                     else => {
                         const cc: u8 = switch (bin.op) {
                             .eq => 0x94,
@@ -233,7 +236,7 @@ const Encoder = struct {
             },
             .literal => |s| {
                 try e.bytes(&.{ 0x48, 0x8d, 0x3d });
-                try e.obj.constant(s);
+                try e.obj.mark(.constant, s);
                 try e.imm(.si, s.len);
                 try e.obj.call("fl_literal");
             },
@@ -279,8 +282,7 @@ const Encoder = struct {
 
     fn function(e: *Encoder, frame: usize) !void {
         const labels = try e.allocator.alloc(usize, e.f.blocks.len + 1);
-        const start = e.pos();
-        try e.obj.location(e.f.blocks[0].loc);
+        try e.obj.mark(.row, "");
         // AMD64 psABI §3.2. After push rbp, rsp is 16-byte aligned. Reserve
         // outgoing stack arguments once, below spills, so it stays aligned.
         try e.bytes(&.{ 0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec });
@@ -294,7 +296,7 @@ const Encoder = struct {
         for (e.f.blocks, 0..) |b, i| {
             labels[i] = e.pos();
             for (b.insts) |inst| try e.instruction(inst);
-            try e.obj.location(b.loc);
+            try e.obj.mark(.row, "");
             switch (b.term) {
                 .ret => |v| {
                     try e.load(.ax, v);
@@ -309,26 +311,139 @@ const Encoder = struct {
                     e.patch(no, e.pos());
                     try e.edge(br.no);
                 },
-                .unreachable_case => try e.trap(b.loc, "unreachable case"),
+                .unreachable_case => try e.trap("unreachable case"),
             }
         }
         labels[e.f.blocks.len] = e.pos();
         try e.bytes(&.{ 0xc9, 0xc3 });
         for (e.jumps.items) |j| e.patch(j.at, labels[j.target]);
-        try e.obj.function(e.f.symbol, start);
     }
 };
 
+// DESIGN §13, “What makes a caller reusable”: the SysV entry contract
+// includes ownership, but a box crosses the boundary as one pointer. Only
+// code inspecting or constructing it depends on its tags and field layouts.
+fn shape(t: m.Ty) u8 {
+    return @intCast(@min(t, m.string + 1));
+}
+
+fn abi(w: *std.Io.Writer, f: m.Function) !void {
+    try w.writeInt(u32, @intCast(f.symbol.len), .little);
+    try w.writeAll(f.symbol);
+    try w.writeByte(shape(f.result));
+    const params = f.blocks[0].params;
+    try w.writeInt(u32, @intCast(params.len), .little);
+    for (params) |v| try w.writeByte(shape(f.values[v]));
+}
+
+fn layout(w: *std.Io.Writer, ty: m.Type) !void {
+    try w.writeInt(u32, @intCast(ty.variants.len), .little);
+    for (ty.variants) |fields| {
+        try w.writeInt(u32, @intCast(fields.len), .little);
+        for (fields) |t| try w.writeByte(shape(t));
+    }
+}
+
+// Local IR numbers are stable within this body. Never serialize program
+// indices: replace function IDs with symbolic ABI records and types with
+// representation facts. Bump the namespace for encoding or runtime changes.
+fn fragmentKey(a: Allocator, p: m.Program, f: m.Function) !m.Str {
+    var buf = std.Io.Writer.Allocating.init(a);
+    const w = &buf.writer;
+    try w.writeAll("native-v1:linux-x86_64:sysv:runtime-v1:");
+    try abi(w, f);
+    try w.writeInt(u32, @intCast(f.values.len), .little);
+    for (f.values) |t| try w.writeByte(shape(t));
+    for (f.blocks) |b| {
+        try std.json.Stringify.value(b.params, .{}, w);
+        try w.writeInt(u32, @intCast(b.insts.len), .little);
+        for (b.insts) |inst| {
+            try w.writeInt(u32, inst.out orelse std.math.maxInt(u32), .little);
+            if (inst.op == .call and inst.op.call.target == .function) {
+                try w.writeByte('F');
+                try abi(w, p.functions[inst.op.call.target.function]);
+                try std.json.Stringify.value(inst.op.call.args, .{}, w);
+                continue;
+            }
+            try std.json.Stringify.value(inst.op, .{}, w);
+            switch (inst.op) {
+                .make => try layout(w, p.types[f.values[inst.out.?]]),
+                .tag => |v| try layout(w, p.types[f.values[v]]),
+                .field => |field| try layout(w, p.types[f.values[field.base]]),
+                else => {},
+            }
+        }
+        try std.json.Stringify.value(b.term, .{}, w);
+    }
+    return buf.written();
+}
+
 pub fn emit(a: Allocator, p: m.Program) ![]const u8 {
+    return assemble(a, p, null);
+}
+
+pub fn emitCached(a: Allocator, p: m.Program, cache: *Cache) ![]const u8 {
+    return assemble(a, p, cache);
+}
+
+fn assemble(a: Allocator, p: m.Program, cache: ?*Cache) !m.Str {
     std.debug.assert(p.stage == .owned);
     var obj = try Object.init(a);
     for (p.functions) |f| {
+        // Bind each row to the current prologue, instruction or terminator.
+        // A comment can move all three without changing the fragment.
+        var rows: std.ArrayList(m.Loc) = .empty;
+        try rows.append(a, f.blocks[0].loc);
+        for (f.blocks) |b| {
+            for (b.insts) |inst| try rows.append(a, inst.loc);
+            try rows.append(a, b.loc);
+        }
+        const key = if (cache != null) try fragmentKey(a, p, f) else "";
+        if (cache) |c| {
+            if (c.get(a, key)) |data| {
+                if (Object.valid(data, rows.items.len)) {
+                    try obj.append(f.symbol, data, rows.items);
+                    continue;
+                }
+            }
+        }
+        var fragment = Object.Fragment.init(a);
         const homes = try a.alloc(Home, f.values.len);
         const frame = try allocate(a, f, homes);
-        var e = Encoder{ .obj = &obj, .p = p, .f = f, .homes = homes, .allocator = a };
+        var e = Encoder{ .obj = &fragment, .p = p, .f = f, .homes = homes, .allocator = a };
         try e.function(frame);
+        const data = try fragment.finish();
+        if (cache) |c| {
+            c.generated(f.symbol, "fragment missing or invalid");
+            c.put(key, data);
+        }
+        try obj.append(f.symbol, data, rows.items);
     }
     return obj.finish();
+}
+
+test "box layout belongs to its constructor, not the forwarding caller's ABI" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cache = Cache.init(std.testing.io, false);
+    defer cache.deinit();
+    const loc = m.Loc{ .path = "box.fl", .line = 1, .column = 1 };
+    var types = [_]m.Type{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Box", .variants = &.{&.{}} } };
+    const p = m.Program{ .stage = .owned, .types = &types, .functions = &.{
+        .{ .symbol = "box", .result = 4, .values = &.{4}, .blocks = &.{.{ .loc = loc, .insts = &.{
+            .{ .loc = loc, .out = 0, .op = .{ .make = .{ .tag = 0, .args = &.{} } } },
+        }, .term = .{ .ret = 0 } }} },
+        .{ .symbol = "forward", .result = 4, .values = &.{4}, .blocks = &.{.{ .loc = loc, .insts = &.{
+            .{ .loc = loc, .out = 0, .op = .{ .call = .{ .target = .{ .function = 0 }, .args = &.{} } } },
+        }, .term = .{ .ret = 0 } }} },
+    } };
+    _ = try emitCached(a, p, &cache);
+    types[4].variants = &.{ &.{}, &.{m.string} };
+    cache.begin(a);
+    try std.testing.expectEqualSlices(u8, try emit(a, p), try emitCached(a, p, &cache));
+    try std.testing.expectEqual(1, cache.generations.items.len);
+    try std.testing.expectEqualStrings("box", cache.generations.items[0].symbol);
 }
 
 test "C and Flint agree on register and stack arguments, spills and trap locations" {
@@ -337,24 +452,52 @@ test "C and Flint agree on register and stack arguments, spills and trap locatio
     const a = arena.allocator();
     const loc = m.Loc{ .path = "abi.fl", .line = 42, .column = 7 };
     const params = &[_]m.Value{ 0, 1, 2, 3, 4, 5, 6, 7 };
-    const functions = [_]m.Function{
-        .{ .symbol = "outer", .result = m.int, .values = &@as([11]m.Ty, @splat(m.int)), .blocks = &.{.{ .loc = loc, .params = params, .insts = &.{
-            .{ .loc = loc, .out = 8, .op = .{ .constant = 11 } },
-            .{ .loc = loc, .out = 9, .op = .{ .call = .{ .target = .{ .function = 1 }, .args = &.{ 7, 6, 5, 4, 3, 2, 1, 0 } } } },
-            .{ .loc = loc, .out = 10, .op = .{ .binary = .{ .op = .add, .lhs = 8, .rhs = 9 } } },
-        }, .term = .{ .ret = 10 } }} },
-        .{ .symbol = "inner", .result = m.int, .values = &@as([11]m.Ty, @splat(m.int)), .blocks = &.{.{ .loc = loc, .params = params, .insts = &.{
-            .{ .loc = loc, .out = 8, .op = .{ .binary = .{ .op = .sub, .lhs = 7, .rhs = 6 } } },
-            .{ .loc = loc, .out = 9, .op = .{ .binary = .{ .op = .sub, .lhs = 4, .rhs = 5 } } },
-            .{ .loc = loc, .out = 10, .op = .{ .binary = .{ .op = .div, .lhs = 8, .rhs = 9 } } },
-        }, .term = .{ .ret = 10 } }} },
+    var outer = [_]m.Inst{
+        .{ .loc = loc, .out = 8, .op = .{ .constant = 11 } },
+        .{ .loc = loc, .out = 9, .op = .{ .call = .{ .target = .{ .function = 1 }, .args = &.{ 7, 6, 5, 4, 3, 2, 1, 0 } } } },
+        .{ .loc = loc, .out = 10, .op = .{ .binary = .{ .op = .add, .lhs = 8, .rhs = 9 } } },
+    };
+    var inner = [_]m.Inst{
+        .{ .loc = loc, .out = 8, .op = .{ .binary = .{ .op = .sub, .lhs = 7, .rhs = 6 } } },
+        .{ .loc = loc, .out = 9, .op = .{ .binary = .{ .op = .sub, .lhs = 4, .rhs = 5 } } },
+        .{ .loc = loc, .out = 10, .op = .{ .binary = .{ .op = .div, .lhs = 8, .rhs = 9 } } },
+    };
+    var functions = [_]m.Function{
+        .{ .symbol = "outer", .result = m.int, .values = &@as([11]m.Ty, @splat(m.int)), .blocks = &.{.{ .loc = loc, .params = params, .insts = &outer, .term = .{ .ret = 10 } }} },
+        .{ .symbol = "inner", .result = m.int, .values = &@as([11]m.Ty, @splat(m.int)), .blocks = &.{.{ .loc = loc, .params = params, .insts = &inner, .term = .{ .ret = 10 } }} },
     };
     const p = m.Program{ .stage = .owned, .types = &.{.{ .name = "Int" }}, .functions = &functions };
-    const object = try emit(a, p);
-    try std.testing.expectEqualSlices(u8, object, try emit(a, p));
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
+    {
+        var cold = Cache.init(io, true);
+        cold.root = tmp.dir;
+        defer cold.deinit();
+        cold.begin(a);
+        try std.testing.expectEqualSlices(u8, try emit(a, p), try emitCached(a, p, &cold));
+        try std.testing.expectEqual(2, cold.generations.items.len);
+    }
+
+    // Move the trapping division and reorder definitions. Neither change
+    // requires instruction selection, even with an empty resident cache.
+    var cache = Cache.init(io, true);
+    cache.root = tmp.dir;
+    defer cache.deinit();
+    std.mem.swap(m.Function, &functions[0], &functions[1]);
+    outer[1].op.call.target.function = 0;
+    inner[2].loc = .{ .path = "moved.fl", .line = 83, .column = 11 };
+    cache.begin(a);
+    const object = try emitCached(a, p, &cache);
+    try std.testing.expectEqual(0, cache.generations.items.len);
+    try std.testing.expectEqualSlices(u8, try emit(a, p), object);
+
+    inner[2].op.binary.op = .rem;
+    cache.begin(a);
+    try std.testing.expectEqualSlices(u8, try emit(a, p), try emitCached(a, p, &cache));
+    try std.testing.expectEqual(1, cache.generations.items.len);
+    try std.testing.expectEqualStrings("inner", cache.generations.items[0].symbol);
+
     try tmp.dir.writeFile(io, .{ .sub_path = "abi.o", .data = object });
     const caller =
         \\#include <stdint.h>
@@ -363,7 +506,7 @@ test "C and Flint agree on register and stack arguments, spills and trap locatio
         \\extern int64_t outer(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);
         \\static int expect_overflow;
         \\void fl_trap(const char *path, int64_t line, int64_t col, const char *why) {
-        \\    exit(!expect_overflow || strcmp(path,"abi.fl") || line != 42 || col != 7 || strcmp(why,"integer overflow"));
+        \\    exit(!expect_overflow || strcmp(path,"moved.fl") || line != 83 || col != 11 || strcmp(why,"integer overflow"));
         \\}
         \\int main(void) {
         \\    if (outer(2,19,4,7,8,9,10,20) != 6) return 2;
