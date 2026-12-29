@@ -1,0 +1,134 @@
+# Flint roadmap
+
+**Flint 0.1 should compile a native receipt calculator.** In 0.2, changing its tax rate should rebuild just the calculation and relink the program. In 0.3, a second application should query SQLite safely on one thread.
+
+These are **proposed release gates**, not shipped features or dates. Each version must compile and run its application from source and keep the earlier examples working. The commands, project names and expected results below specify what to provide with each release. They don't run in this design-only repository yet.
+
+Run each example from its directory under `examples/` on Linux x86-64 unless stated otherwise. `flint run` builds the current sources before launching the native executable. Test from an empty cache first. From 0.2 on, repeat after edits and a compiler restart. From 0.4 on, compare development and release builds wherever both are available.
+
+## 0.1 · Calculate a receipt from standard input
+
+Build the [first compiler](DESIGN.md#13-compiler-architecture) in Zig. The `receipt` project puts `main` and `calculate_tax` in separate modules. It reads a signed amount in cents, computes 13% tax with integer arithmetic and prints the tax and total. This gives us a real caller to reuse in 0.2.
+
+1. Read `flint.toml`, resolve imports and reject cycles. Implement `flint build`, `flint run` and `flint build --timings`. A clean build needs no resident process.
+2. Parse functions, calls, `let`, `case`, patterns and custom types. Require complete public signatures, including `main`. Infer local types and diagnose type errors and missing cases at their source locations. Check unused declarations too.
+3. Supply `Int`, `Bool`, UTF-8 `String`, `Result` and enough standard I/O to read a line, parse a decimal integer, print values and report invalid input. Keep input errors distinct from arithmetic traps.
+4. Lower each function to [Core IR and Owned IR](DESIGN.md#14-intermediate-representation). Verify types and control flow, then verify transfers and drops on every exit. Start with conservative reference counting and iterative release. Add a deterministic IR printer and a small Core interpreter for comparison.
+5. Emit x86-64 instructions directly. Handle calls, spills, stack alignment, source lines and unwind information. Write ordinary ELF objects and use a conventional full link with the target runtime. Publish only a successful build. `flint run` must launch its own build or report failure, even if another build replaces the executable.
+6. Test the scalar calling convention from C. Compare native results and traps with the interpreter and check diagnostics on invalid programs. Benchmark `receipt` alongside the [two clean-build fixtures](DESIGN.md#clean-builds-include-linking-and-publication). Include publication in build time and measure execution separately.
+
+```sh
+printf '200\n' | flint run
+```
+
+Expect `tax=26 total=226`. Input `-199` gives `tax=-25 total=-224` because division truncates towards zero. Input `oops` reports invalid input and exits non-zero.
+
+**Signed 64-bit arithmetic checks are mandatory in development and release.** Test overflow in addition, subtraction, negation and multiplication, including an intermediate product whose quotient would fit. Division and remainder by zero must trap at the offending expression. Dividing the minimum `Int` by −1 must trap, but its remainder is zero. Check that −7 % 3 gives −1 and test the nearest valid inputs around each overflow.
+
+## 0.2 · Rebuild the calculator after a rate change
+
+Give the CLI, watch process and editor one compiler library. Cache [declaration checks and relocatable functions](DESIGN.md#incremental-checks-follow-the-facts-each-calculation-read) across builds. Track failed lookups, public contracts, layouts and calling conventions separately from bodies. Keep development calls independent of callee bodies. **Still perform a conventional full link when code changes.**
+
+In `receipt`, run this pair before and after changing `13` to `15` in `src/pricing.fl`:
+
+```sh
+flint build --timings
+printf '200\n' | flint run
+```
+
+Expect `tax=26 total=226`, then `tax=30 total=230`. The rate edit must regenerate `calculate_tax` without rechecking or regenerating `main`. Restore the original rate and check the first result again.
+
+Add a public variant and check that affected matches now fail coverage checks. Replay reversions, deletions, broken edits and cache loss against clean builds. Diagnostics, locations and program behaviour must agree. An unsaved editor edit must never enter the CLI build.
+
+## 0.3 · Look up a user in SQLite on one thread
+
+Build `directory` with the system SQLite headers and library. Import C declarations through Clang, cache their target and header dependencies and keep raw calls `unsafe`. Generate C headers and adapters for simple scalar exports. Test a C caller against the generated header. Defer callbacks that C keeps after a call.
+
+Add closures, pipelines, `use`, rank-1 module generics and [checked capture contracts](DESIGN.md#declare-what-a-function-may-keep). Implement the [serial query](DESIGN.md#a-serial-sqlite-query-returns-owned-text) with scoped connection and statement wrappers. Mark `main`, `find_user`, direct wrappers and their callback slots `@native_only` and `@no_suspend`. Check `result.try` and `result.map_error` against their callbacks' placement and suspension bounds. Run acquisition, binding, stepping and cleanup on one thread without starting a scheduler. Copy column text by byte length and validate UTF-8 before returning a `String`.
+
+```sh
+printf '7\n' | flint run
+```
+
+The app creates a temporary database containing user 7, binds the ID and prints `Ada` after closing the database. ID `8` prints `not found`. Distinguish a missing row from SQL `NULL`, empty text and invalid UTF-8. Reject returning a closure that captures the statement.
+
+Force SQLite to return an open error with a non-null handle. The wrapper must copy the error, skip the callback and close the handle once. Inject prepare, bind, step and cleanup errors too. Finalize each acquired statement once, close each connection once and preserve the first error even if finalization also fails.
+
+## 0.4 · Run an optimized sales report
+
+Build `sales` with both backends. Lower the same verified Owned IR to [LLVM](DESIGN.md#native-code-starts-with-relocatable-functions) for `--release`. Keep full links. Add lists, sequential `map` and folds to process rows copied from SQLite. Test shared tails and release a deep list without recursive destruction.
+
+```sh
+flint run
+flint run --release
+```
+
+The `sales` fixture contains amounts `200`, `-199` and `100`. Both binaries must print `rows=3 net=101 tax=14` using 13% tax **per row**. Tax on the net would be 13. Compare the earlier traps, C calls and cleanup counts in both modes before adding a target.
+
+## 0.5 · Undo an edit in a native window
+
+Build `tiles` against raylib with a display or virtual display. Poll input on the native main thread. Use a small C shim for unsupported aggregate calls. Add contiguous arrays for pixels and [persistent dictionaries and sets](DESIGN.md#24-persistent-collections) for saved tiles and selections. Carry the key comparison and hashing policy with each collection. Allow only built-in policies and checked, capture-free `Key` callbacks until 0.7.
+
+```sh
+flint run
+```
+
+Click two different blank tiles. Both turn blue. Press `U` once and only the first stays blue. Edit a third tile from that snapshot and verify the second stays blank. Repeat with a constant hash to force distinct keys into one bucket. Closing the window releases all snapshots. This gate requires correct history regardless of whether the implementation can reuse storage.
+
+## 0.6 · Run the calculator on ARM64 Linux
+
+Cross-compile `receipt` with LLVM, the AArch64 Linux musl toolchain and a matching precompiled runtime. Separate target layouts, C imports, objects and link inputs in the cache. Start with a static executable so this test needs no target libraries on the host.
+
+```sh
+flint build --release --target aarch64-linux-musl
+printf '200\n' | qemu-aarch64 build/aarch64-linux-musl/release/receipt
+```
+
+With the original 13% source, expect `tax=26 total=226` under QEMU and on an ARM64 Linux machine running the binary directly. Repeat the signed boundary and C calling convention checks there. Switch back to x86-64 without clearing the cache. A direct ARM64 development backend can follow independently.
+
+## 0.7 · Process a batch on bounded CPU workers
+
+Build `batch` with [structured task groups](DESIGN.md#17-structured-concurrency), ordered `task.map_limit`, fallible groups and explicit scopes for dependent work. A native-only `main` reads standard input and joins the batch on its native stack. Use a bounded worker pool without fibres. At a join, run eligible children first. Before sleeping, register the wait and lend the CPU permit. Reacquire it before resuming.
+
+Check transfer, sharing and borrow permissions through every nested capture. Allow `Key` callbacks with captures only when the callbacks are shareable, worker-safe and non-suspending. Reject a hash function that captures an exclusive C handle. Reject native-only calls on CPU workers, including calls from finalizers. Use synchronized reference counts for shared owners.
+
+```sh
+printf '200 100 -199 0\n' | flint run
+```
+
+With `concurrency: 2`, expect `taxes=26,13,-25,0` even when the harness forces out-of-order completion. Count at most two active calls through cleanup. Reject a zero limit even on empty input. Run nested joins with one worker. Refuse a launch after another child starts: cancel and join the admitted child before releasing its borrowed input. Never read an uninitialized result or manufacture a value on cancellation.
+
+## 0.8 · Serve concurrent SQLite lookups
+
+Build `lookup` with a loopback client, a server, a socket and timer event loop and a [separate blocking budget](DESIGN.md#moving-a-blocking-read-can-still-strand-the-caller). Reserve an owner thread for each thread-affine connection and its cleanup. Pass requests and owned results across the boundary. Keep live statements on their owner. Verify suspension bounds through indirect calls and finalizers.
+
+```sh
+flint run -- --self-test
+```
+
+The client sends ten requests to the server on an ephemeral port. Hold one query behind a barrier, cancel it after entry and let the other nine succeed on a separate connection. Release the barrier and expect `ok=9 cancelled=1 live_statements=0`. Verify that the cancelled request waits for C and cleanup before returning. Run with one CPU permit and a full blocking queue. Reserve completion capacity before accepting work.
+
+## 0.9 · Host a Flint extension in C
+
+Build `clock` as a Flint library with a generated header. Its C host owns a runtime instance and registers a SQLite `hour()` function backed by an owned clock record. Use a fixed provider so the result doesn't depend on the wall clock.
+
+```sh
+flint build --lib --header
+make run
+```
+
+The example's `Makefile` links the host with the library and SQLite, then runs it. Run `SELECT hour()` after each registration: hour 9, its replacement 17 and a rejected replacement with arity −2. Expect `hours=9,17,17 destroyed=3` after close. Count one destruction each for the replaced, rejected and final contexts, even when SQLite destroys a context before registration returns.
+
+**Retain callbacks only with [explicit runtime admission](DESIGN.md#a-c-callback-enters-the-runtime-that-registered-it).** Bind the owned context to its runtime and owner thread. The C host must keep the runtime, context and adapter code live from before dispatch until the adapter returns, even on refusal. Under the runtime lock, check admission and take an in-flight reference only if admitted. Then borrow or obtain a CPU permit immediately. If admission has closed or no permit is available, report `SQLITE_ABORT` without calling Flint. Never suspend through C.
+
+Pause the adapter before it takes the runtime lock. With zero admitted calls, close admission and stop new dispatches. Resume the adapter and verify that it reports `SQLITE_ABORT`. Wait for all adapters to return, admitted calls to finish and SQLite to release the registration before unloading the library.
+
+## What measurements can change
+
+The [design experiments](DESIGN.md#what-the-prototype-must-demonstrate) use other tools and prototypes. They don't measure Flint. The [speed targets](DESIGN.md#7-what-counts-as-ultra-fast), including a private edit to a runnable executable in under 10 ms, are aspirations. **Publishing measurements is a gate. Hitting a particular time isn't.**
+
+Record the machine, toolchain, corpus and cache state. Separate cold builds, warm disk-cache builds, resident edits through executable publication and editor diagnostics. Report median and p95 wall time, link time, repeated work, peak memory, executable size and application runtime including cleanup.
+
+- After 0.2, consider [executable patching](DESIGN.md#each-executable-needs-its-own-history) only if full links dominate representative edits and a prototype improves end-to-end times. Compare alternating edits, interrupted writes and concurrent readers with fresh links. Keep a full-link fallback. No release depends on patching.
+- After 0.5, compare arrays and vectors on undo histories and C calls. Require exclusive access along the entire path before reusing storage. Compare explicit service records with `needs` before adding syntax.
+- After 0.7, measure blocked threads, stack memory, admission failures and cancellation through final cleanup. Compare native waits, operation records and fibres before committing to a suspension mechanism. Keep stack exhaustion fatal where cleanup cannot be guaranteed.

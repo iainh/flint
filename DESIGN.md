@@ -10,6 +10,8 @@ Sections 1–10 contain the [original proposal](https://ampcode.com/threads/T-01
 
 The language rules, memory model, compiler architecture, runtime and milestones are proposals, not settled decisions. The code and commands illustrate how Flint could work. Section 1 reports results from other projects. Sections 6 and 11–24 record experiments with existing tools, libraries and small prototypes. Section 7 gives proposed targets and sample timing reports. **None of these figures measure Flint.**
 
+**For implementation, follow the [release roadmap](ROADMAP.md) and sections 11–24 where they differ from the original proposal.** Section 10's milestones are historical. Start with runnable native programs and ordinary links. Verify incremental compilation against clean builds before considering [executable patching](#each-executable-needs-its-own-history). It remains optional. [Integer checks](#compare-backends-at-arithmetic-boundaries) apply in both build modes. All public functions, including `main` and tests, need complete signatures. See the current [SQLite](#a-serial-sqlite-query-returns-owned-text) and [clock](#forward-services-when-the-callback-runs) examples.
+
 ---
 
 I think there's room for a language that feels like **Gleam to write, Zig to deploy, and a scripting language to iterate on.**
@@ -646,6 +648,10 @@ The transformation roughly halved allocation compared with reversing an accumula
 
 **Proposal for Flint:** apply the transformation automatically when the compiler can preserve evaluation order and keep unfinished cells private. It works even when the input is shared. Reusing uniquely owned input cells would be a separate optimization.
 
+Keep a single owner of the private prefix. Evaluate each transform first. Initialize the new cell with that value and `[]` before linking it into the prefix. Transfer ownership into the link without a cancellation point. The cursor into the last cell borrows from the prefix. If allocation fails, drop the unlinked value separately. On failure or cancellation, end the cursor borrow and [release the prefix iteratively](#the-last-owner-starts-the-release-loop). Publish only the complete list.
+
+Cancel during the third transform of five. Require two initialized cells released once each, no fourth call and no change to a shared input. A C model with address and undefined behaviour sanitizers freed prefixes of lengths zero through five in 50 runs per length. It tested initialized tails and traversal, not cancellation delivery.
+
 ### Passing native arguments and making a direct C call are separate decisions
 
 OCaml's [native C interface](https://ocaml.org/manual/5.5/intfc.html) distinguishes argument representation (`[@@unboxed]`) from permission to skip runtime bookkeeping (`[@@noalloc]`). We called the C equivalent of section 3's export from OCaml:
@@ -765,9 +771,13 @@ The same distinction matters for SQLite. Resetting a statement invalidates point
 | Operation | Proposed safe default for Flint |
 |---|---|
 | Open a connection and prepare a statement | `use` lends opaque handles. Finalize the statement before closing the connection on success, error or structured cancellation. Reject escaping closures that capture either handle. |
-| Read [`sqlite3_column_text`](https://www.sqlite.org/c3ref/column_blob.html) | Copy into an owned string. A future zero-copy view must prevent stepping, resetting, finalizing or incompatible conversions while the view is live. |
+| Read [`sqlite3_column_text`](https://www.sqlite.org/c3ref/column_blob.html) | Copy the byte count returned by `sqlite3_column_bytes` and validate UTF-8 before constructing a `String`. A future zero-copy view must prevent stepping, resetting, finalizing or incompatible conversions while the view is live. |
 | [Bind input text](https://www.sqlite.org/c3ref/bind_blob.html) | Start with `SQLITE_TRANSIENT`. `SQLITE_STATIC` requires stable storage until the parameter is rebound or the statement is finalized. [Reset keeps bindings](https://www.sqlite.org/c3ref/reset.html). |
 | Let C retain a callback | Require an owned registration, a matching release and a rule for calls already in flight. Reject scoped captures. Keep unknown contracts unsafe. |
+
+Read the SQL type before converting. Distinguish no row, SQL `NULL`, empty text and conversion failure. Check `sqlite3_errcode` immediately on a suspect conversion result. SQLite 3.46.1 returned byte `0x80` for `SELECT CAST(X'80' AS TEXT)`. The text API must return `InvalidUtf8` for that byte. A bytes API can preserve it.
+
+Reject interior zeros before calling a NUL-terminated API. For example, reject `safe\0.db` rather than opening `safe`. With `:memory:\0.db`, SQLite opened the in-memory database. Preserve interior zeros for APIs that honour explicit lengths: binding `A\0B` and selecting it back returned all three bytes. Use a blob for arbitrary binary data.
 
 A non-moving heap helps, but a reference count can't see a raw pointer kept by C. Conversely, [an OCaml root](https://ocaml.org/manual/5.5/intfc.html) lets the collector update a managed reference when the object moves. It can't repair a pointer previously extracted from that object. Either runtime needs an explicit contract for foreign ownership.
 
@@ -799,6 +809,8 @@ As the OCaml experiment in section 11 showed, a stable signature alone doesn't p
 | What a consumer reads | Example edit | What must change |
 |---|---|---|
 | Source contract: types, labels, constructors and scope promises | Add a constructor | Recheck affected matches for exhaustiveness, even if they never named the new case. |
+| [Suspension and placement](#public-functions-may-suspend-unless-they-promise-otherwise) | Remove `@no_suspend`, change a callback-dependent bound or require a native-only thread | Recheck affected callers, callback conversions, cleanup and child placement. An edit that violates an unchanged promise fails in the callee. |
+| [Worker access](#a-borrow-must-outlive-the-join-and-be-safe-on-the-worker) | Start invoking a callback concurrently | Require a shared-access contract in the declaration. Recheck callers against it even if the callback's machine type stays the same. |
 | Representation: tags, field offsets, alignment and cleanup operations | Reorder tags | Regenerate code that reads changed tags even if every match remains exhaustive. |
 | Calling convention and ownership transfer | Return a `Float` instead of an `Int` | Recheck callers. Even a caller that can print either type must now read XMM0 instead of RAX on Linux x86-64. A change from owned to borrowed also requires revisiting caller cleanup. |
 | Implementation: instructions, constants and references | Change `13` to `15` | Rebuild the function and update the executable. Keep the caller's instructions if the entry point and calling convention still match. |
@@ -858,7 +870,7 @@ failed():
   trap integer_overflow
 ```
 
-The divisor here is a non-zero constant. Define division by zero and the minimum signed integer divided by −1 before lowering general division. Both backends must agree on results and traps. The arithmetic rules remain proposals.
+The divisor here is a non-zero constant. For general division, both backends must implement the same [mandatory traps](#compare-backends-at-arithmetic-boundaries).
 
 Type-check generics once. Share code when layouts, calling conventions and required operations agree. Otherwise specialize by representation or pass a descriptor for operations such as equality and cleanup. Diagnose unbounded specialization if no uniform fallback exists.
 
@@ -915,6 +927,10 @@ Patch only a private staging file whose lifetime the compiler controls. Mark it 
 
 Use a fresh file if an older image is [still executing](https://man7.org/linux/man-pages/man2/open.2.html). A writable open doesn't rule out readers or mappings. Leave published files immutable when external readers, hard links or debuggers can outlive the build. Fall back to a full link for new imports, out-of-range branches, exhausted space or unsupported metadata changes. This updates future launches only.
 
+**`flint run` launches its own successful build.** Under the output's publication lock, pin that exact file before another build can replace the path. On Linux, open the executable and launch by descriptor. Exclude its file identity from every writer's staging pool until launch succeeds or fails. Use a fresh staging file if exclusivity is uncertain. Never retry a failed launch by opening the latest path. If a revision loses the publication race before it can be pinned, report that it was superseded.
+
+We held a descriptor for hello world, replaced the public path with a different executable and launched through the descriptor. Using a fresh staging file preserved hello world in 20 of 20 trials. Overwriting the retired file in place ran the other program in all 20 controls. The descriptor pins the file's identity, not its bytes.
+
 ### How mold, LLD and GNU ld compare
 
 **Mold had the lowest median of the three full linkers on both inputs.** Even the small program took 18.444 ms through GCC with mold, above the entire incremental build budget. Try mold first for full Linux links and compare real projects before choosing a default.
@@ -935,6 +951,19 @@ Each method and size had five warm-ups and 50 timed updates. Rates cycled throug
 
 The timer included function emission and file publication. It excluded source discovery, frontend work, cache validation, debug updates, execution and durable writes. The patcher knew the offset and rewrote one reserved region. Padding exercises copying cost without adding a large project's symbol graph. **The 0.057 ms median measures a bounded update, not a Flint build.**
 
+### Clean builds include linking and publication
+
+Time a fresh compiler process from launch to publication of a runnable development executable, with no project cache, local dependencies and warm filesystem caches. Include source discovery, checks, debug information, object emission and a full link. Run the executable outside the timer and verify stdout and exit status. Use five warm-ups and 50 measured builds per case in shuffled order. Report median and p95 separately. Compare the median with [section 7's targets](#7-what-counts-as-ultra-fast) on a named reference machine.
+
+Start with two single-module fixtures. Hello world prints `Hello, world!` and a newline. The 1,000-line fixture has one import, 249 four-line functions and a three-line `main`. Function 1 adds 1 to its input. Each subsequent function calls its predecessor, binds the result and adds its own index. Print function 249 applied to zero: `31125`. Keep all calls reachable. Add representative multi-module workloads before extrapolating from this chain.
+
+| Workload | Flint target | C compile, link and publish, median / p95 | Prebuilt C object, link and publish, median / p95 |
+|---|---:|---:|---:|
+| Hello world | < 10 ms | 37.906 / 48.345 ms | 20.040 / 26.738 ms |
+| 1,000 lines | < 20 ms | 123.328 / 150.908 ms | 21.030 / 29.786 ms |
+
+These are C equivalents on a two-vCPU Linux x86-64 orb with GCC 14.2, `-O0 -g -ftrapv -fPIE -pie` and mold 2.37.1. Both columns include compiler driver startup and atomic rename. Neither isolates the linker. The earlier 18.444 ms result used a SQLite host. **Both Flint targets remain unmeasured.** Compare full-link paths on these fixtures before proposing a custom linker. Standby patching can't improve a first build.
+
 ### What the prototype must demonstrate
 
 | Stage | Acceptance test |
@@ -942,7 +971,7 @@ The timer included function emission and file publication. It excluded source di
 | Clean compiler | Compile two modules to ordinary objects and call them from C. Check signed boundaries, spills, nested calls, stack alignment and backtraces. |
 | Incremental frontend with full links | Replay edits, reversions, errors, deletions, layout changes and restarts. Compare diagnostics, locations and behaviour with clean builds. A rate edit must leave the caller's checked result and code untouched. |
 | SQLite application | Import real headers and call both ways. Exercise closures, `Result` and failures during prepare, bind and step. Close each acquired handle once. |
-| Incremental executable | Alternate edits, grow bodies, remove symbols, interrupt writes and launch concurrent readers. Compare with fresh links and check debug locations and unwinding. |
+| Optional executable patching | Alternate edits, grow bodies, remove symbols, interrupt writes and launch concurrent readers. Compare with fresh links and check debug locations and unwinding. |
 | LLVM release | Compare results, traps, cleanup and C ABI behaviour with the development backend. Measure runtime and code size before adding specialization or another target. |
 
 Report cold CLI builds, warm disk-cache builds, resident edit-to-executable time and editor diagnostics separately. Record median and p95 wall time, critical path, peak memory, queries repeated, reasons for invalidation, functions regenerated, bytes written and full-link fallbacks. Start with correct clean links and reusable callers. Use those measurements to decide when executable patching justifies its complexity.
@@ -1002,8 +1031,8 @@ Adopt [MLIR's block argument convention](https://mlir.llvm.org/docs/LangRef/#blo
 |---|---|
 | `const`, `construct`, `project`, `make_closure` | Keep nominal types and field identities until layout selection. Projecting a field doesn't transfer ownership. |
 | `add_checked`, `mul_checked`, `div_trunc`, `compare` | Produce an explicit overflow flag for checked arithmetic. Guard exceptional division before executing it. |
-| `call`, `call_closure`, `call_c` | Record the signature and passing modes. Preserve the order of observable effects. |
-| `jump`, `branch`, `switch_variant`, `return`, `trap` | Check arguments on every edge. Only the matching edge may inspect a variant's payload. |
+| `call`, `call_closure`, `call_c` | Record the signature and passing modes. Preserve the order of observable effects. Internal calls distinguish [three outcomes](#only-the-immediate-caller-owns-a-refused-argument). |
+| `jump`, `branch`, `switch_variant`, `return`, `fail`, `trap` | Check arguments on every edge. Only the matching edge may inspect a variant's payload. `fail` propagates a runtime cause after cleanup. `trap` is fatal. |
 | `copy`, `borrow`, `end_borrow`, `drop`, `unpack`, `finish` | Make ownership actions explicit in Owned IR. A resource operation can consume an owner and still report an error. |
 
 Evaluate arguments once, left to right. Bind the input of a pipeline once. As in [Gleam's `use`](https://tour.gleam.run/advanced-features/use/), the rest of the block becomes a callback. A callback can run zero, one or many times even if it never escapes. Replace `result.try` with branches only when a known contract guarantees equivalent behaviour.
@@ -1051,11 +1080,23 @@ Use [Koka's backwards liveness analysis](https://github.com/koka-lang/koka/blob/
 3. Initially pass every live owner explicitly across block boundaries. Keep temporary loans local to a block. End and reborrow from a forwarded base only when valid. A scoped callback parameter borrows from its caller. If a view can't safely cross a boundary, copy it where the API permits or reject the program.
 4. Verify each block starting with its owned parameters. Track new owners and loans by their base. Consume only live owners without active loans. Check each successor independently against the same outgoing state. Each owner must be consumed or forwarded once, including on loop back edges. A normal return consumes the result and leaves no outstanding obligations.
 
+**A child running across a branch needs a durable loan.** On successful admission, record the borrowed base, access mode and responsible scope in the verifier's state. Forward that obligation through branches, loops, waits and failure edges. At a merge, protect every base that may still be on loan. Unlike a temporary loan, it can't end and restart at a block boundary while the child can still access the value.
+
+The scope carries these obligations independently of result handles. On either exit from the scope body, forward the outstanding loans to the scope's join block. Keep each loan until the [mandatory join](#a-borrow-must-outlive-the-join-and-be-safe-on-the-worker) proves all borrowers finished cleanup. Reject a drop, move, overwrite or conflicting access before then, including through aliases. A refused launch creates no child loan. The verifier needs no new source-level token or runtime allocation per branch.
+
 Measure argument counts and peak storage in wide functions before adding implicit cross-block ownership. Defer destructive reuse until the rules work without it. Only overwrite compatible storage after proving exclusivity for that node, and never expose a partially built value.
+
+### Cancellation leaves an entered function without a value
+
+Use the same [call outcomes](#only-the-immediate-caller-owns-a-refused-argument) on both backends from the first task prototype. A refusal before entry leaves prepared arguments with the caller. Once the callee accepts them, cancellation takes its **failed after entry** path. For example, a cancellation check in `total() -> Int` branches to cleanup and ends in `fail Cancelled`. It never fabricates an integer, returns an application `Error` or unwinds through C.
+
+Register each provider's cleanup as soon as acquisition succeeds, before the next cancellation check. On failure, run cleanup for initialized owners in reverse acquisition order, [waiting at a borrowed frame](#cleanup-stops-at-the-frame-the-worker-still-borrows) when necessary. Each entered caller skips the normal result, cleans up its remaining owners and propagates the cause to the [task boundary](#the-scope-reports-runtime-failure-after-joining). Verify that `fail` leaves no unpaid obligations. This path is mandatory for cancellation even when [stack exhaustion is fatal](#21-stack-exhaustion-and-cleanup).
 
 ### Cleanup can fail after consuming a handle
 
-In a SQLite wrapper, acquire a cleanup obligation only when preparation succeeds and yields a non-null statement. Route every subsequent success and recoverable error through a common block:
+For a statement, acquire a cleanup obligation only when preparation succeeds and yields a non-null statement. A connection follows a different rule. [SQLite can return a handle even on open failure](https://www.sqlite.org/c3ref/open.html). Register cleanup for every non-null connection immediately. On failure, copy the error, skip the callback and close the handle once. Opening `/dev/null/absent.db` with SQLite 3.46.1 returned `SQLITE_CANTOPEN` and a non-null handle. Closing it returned `SQLITE_OK`.
+
+Route every success and recoverable error after statement acquisition through a common block:
 
 ```text
 cleanup(stmt: own Statement, prior: own Result):
@@ -1078,6 +1119,10 @@ We ran a hand-written LLVM function and C helpers against SQLite 3.46.1 at `-O0`
 Read [column text and its byte length](https://www.sqlite.org/c3ref/column_blob.html), check conversion errors and copy before [finalization](https://www.sqlite.org/c3ref/finalize.html). The experiment tested copying. A zero-copy API would also have to prevent invalidation through aliases while a view is live.
 
 ### Compare backends at arithmetic boundaries
+
+Signed `Int` addition, subtraction, multiplication and negation trap on overflow. Division truncates towards zero and traps on zero or the minimum `Int` divided by −1. These semantics are mandatory in development and release, even when a later operation would bring the result back into range. The compiler may remove a check it proves redundant. Section 6's proposed switch to disable checks doesn't apply. Test both backends and modes at each boundary and its nearest valid neighbour, with optional diagnostics off as well as on.
+
+Remainder (`%`) follows truncating division: −7 % 3 is −1. A zero divisor traps. The minimum `Int` modulo −1 is zero. Handle that pair before emitting x86-64 `idiv` or LLVM `srem` so an unrepresentable quotient doesn't break a representable remainder.
 
 For `amount * 15 / 100`, check multiplication even if the final result would fit. The section 13 emitter used `imul`, `jo` and `idiv`. Separate LLVM IR used [`llvm.smul.with.overflow.i64`](https://llvm.org/docs/LangRef.html#arithmetic-with-overflow-intrinsics), a conditional trap and `sdiv`. At `-O2`, LLVM replaced division by 100 with multiplication and shifts but kept the overflow branch.
 
@@ -1221,16 +1266,47 @@ These are proposed **interface contracts**. The spelling in Flint source remains
 | Ordinary parameter | Supply a value that may escape. | The callee may retain it. |
 | Borrowed handle | Keep the handle live for the call. | Don't store, return or close it, or retain it through a closure. |
 | Non-escaping callback | The callback may capture a live outer borrow. | Don't retain or return it or pass it to a retaining function. It may still run multiple times. |
+| Scoped child body | Supply captures valid through the join. | `task.start` may keep the body until the scope joins. Invoke it at most once and release its captures even if it never starts. |
 | Scoped provider | The callback receives a fresh loan that must stay inside its scope. | Own cleanup and prevent the loan from leaving through a result or side effect. |
 | Independent result | The caller may keep the result after the resource closes. | Return a value with no hidden dependency on the borrowed input. |
+
+Check retention and invocation count independently. Reject a callback that consumes a captured owner if it can run twice. If it can be skipped, its contract must also say who discharges that owner. Ordinary closure destruction can release an owned buffer. It can't silently discard a [task result right](#each-normal-path-must-await-or-discard). Keep result handles in the owning scope body and out of nested closures in the first prototype.
+
+**Permission to retain a value doesn't grant permission to share it.** An ordinary parameter grants no [worker permissions](#a-borrow-must-outlive-the-join-and-be-safe-on-the-worker) beyond those guaranteed by its type. An `Int` can cross workers. An unconstrained generic value or plain callback can't. Declare any required transfer or sharing permission on public parameters. Check the body using only those guarantees and each argument using its entire capture graph. Preserve restrictions through storage, returns and function conversions. An opaque value without a published guarantee can't acquire one by passing through a generic helper.
+
+For example, reject `twice(f: fn() -> Int)` with body `task.all { f(), f() }` until its signature requires a callback safe to share across workers. Compile callers against that signature alone. Accept a closure over an immutable table, reject one over a movable but exclusive C context and allow the latter in a sequential helper that calls it twice on its owner. Concurrent invocation requires more than permission to call twice.
+
+Allow the same guarantees on function-typed fields, service requirements and results. Check them when constructing a record, supplying a provider or returning a value. For example, a function that uses one `Clock` in two concurrent children must require a shareable provider in its `needs` contract. A local clock that borrows an exclusive handle can still serve sequential callers.
 
 In section 3's `find_user`, `with_statement` borrows the outer connection. The continuation passed to `result.try` captures the statement, so `result.try` also needs a non-escaping callback contract. `query_string` must return an owned copy. The `use` syntax alone guarantees none of this. A wrapper that stores a callback it promised not to retain should fail in its own body.
 
 A SQLite column view can expire while its statement remains live. Start by copying text. A zero-copy API would need to prevent stepping, resetting, finalizing and incompatible conversions through every alias while a view survives. Keep raw C imports unsafe until a wrapper enforces reviewed contracts for lifetime, nullability, retention and invalidation.
 
+### A serial SQLite query returns owned text
+
+Use this proposed fixture in place of section 3's sketch. A fibre-free `main` can call it directly. The annotations describe [where the binding may run](#blocking-c-calls-require-a-separate-placement-check).
+
+```gleam
+import flint/result
+import sqlite
+
+@native_only
+@no_suspend
+pub fn find_user(path: String, id: Int) -> Result(String, sqlite.Error) {
+  use db <- sqlite.with_connection(path)
+  use stmt <- sqlite.with_statement(db, "SELECT name FROM users WHERE id = ?")
+  use _ <- result.try(
+    sqlite.bind_int(stmt, 1, id) |> result.map_error(sqlite.BindFailed),
+  )
+  sqlite.query_string(stmt)
+}
+```
+
+Both providers lend their handle to a non-escaping callback at most once. Each returns `Result(a, sqlite.Error)` and closes its own resource after the callback. `bind_int` takes a 64-bit `Int` and returns `Result(Nil, sqlite.BindError)`. `BindFailed` converts its error explicitly. `query_string` copies one column and returns `Result(String, sqlite.Error)`, distinguishing `NoRow`, `NullColumn` and `InvalidUtf8`. Verify the successful string after both handles close. Reject returning a closure over `stmt` instead.
+
 ### Export checked contracts and keep the solver local
 
-Publish type schemes, labels, visibility, constructor sets and checked lifetime contracts per declaration. Normalize type variables by binding position so renaming `a` to `item` doesn't invalidate callers. Store layout and ABI facts separately. Don't persist unification variables or scope identities from individual calls.
+Publish type schemes, labels, visibility, constructor sets and checked contracts per declaration. Include retention, invocation count, [worker access](#a-borrow-must-outlive-the-join-and-be-safe-on-the-worker), [suspension bounds and placement](#public-functions-may-suspend-unless-they-promise-otherwise), including dependencies on callback parameters. Normalize type variables by binding position so renaming `a` to `item` doesn't invalidate callers. Store layout and ABI facts separately. Don't persist unification variables or scope identities from individual calls.
 
 A private body edit that preserves its signature and contracts should stop locally. Adding a public variant requires revisiting coverage. Changing callback retention requires revisiting capture checks even if types and register layouts stay the same. Core IR carries the resolved facts. Owned IR independently verifies the resulting transfers and cleanup.
 
@@ -1275,15 +1351,19 @@ Gleam 1.19.2 returned `#(True, False)` for these comparisons. Both answers are u
 | Use | Proposed rule |
 |---|---|
 | One search or sort | Take an explicit predicate or comparison function. Two calls can choose differently. |
-| A hash table | Accept a `Key(a)` record containing `equal` and `hash` at construction. Keep it inside the opaque table for every operation. Equal keys must hash alike and both operations must stay stable. The types alone can't prove either law. |
-| Combining tables | Reinsert entries under the destination's policy and define which value wins if two keys become equal. `Table(User)` alone doesn't establish that two tables agree. Use distinct opaque wrappers if mixing must fail at compile time. |
+| A hash table | Accept an opaque `Key(a)` policy containing `equal` and `hash` at construction. Keep it inside the table for every operation. Equal keys must hash alike and both operations must stay stable. The types alone can't prove either law. |
+| Combining tables | Compare policy identities before merging. [Rekey explicitly](#hash-collisions-and-changes-of-key-policy-need-different-rules) when they differ. `Table(User)` alone doesn't establish that two tables agree. Use distinct opaque wrappers if mixing must fail at compile time. |
 | A canonical operation across libraries | Consider a trait when callers repeatedly pass the same implementation. Keep an explicit alternative for local policies. |
+
+Require both stored `Key` callbacks to be shareable, [worker-safe](#blocking-c-calls-require-a-separate-placement-check) and `@no_suspend`. Reject a `hash` closure over an exclusive C context at construction. Publish that an immutable `Dict(k, v)` is shareable when its keys and values are shareable. A separately compiled function taking `d: Dict(Int, String)` can then run `task.all { dict.get(d, 1), dict.get(d, 2) }` without seeing how the dictionary was built.
+
+Make `Key` opaque. Construction gives the policy a fresh identity. Copies and derived collections keep it. Built-in integer equality uses one canonical policy. Never infer compatibility from matching types, code addresses or sample comparisons. Require a stable, reflexive, symmetric and transitive equality relation. For a given hash implementation and seed, equal keys must hash alike for as long as any version can observe them. Reject mutable policy state in safe constructors and property-test custom implementations.
 
 In OCaml 5.3.0 we applied [`Set.Make`](https://ocaml.org/manual/5.3/api/Set.Make.html) to two ordering modules. The same users produced a set of size one by ID and two by name. The compiler rejected `Ids.union ids names` because `Set.Make(ById).t` and `Set.Make(ByName).t` are distinct types. A record of functions alone doesn't give that guarantee.
 
 ### Implementation choice and dispatch are separate decisions
 
-A trait bound such as `a: Eq` lets generic code demand an operation for a type. A record such as `Clock(hour: fn() -> Int)` carries a particular implementation and its state. A caller can pass two clocks of the same type. Any package can construct an adapter for a public record without adding methods to another package's type. [Go's structural interfaces](https://go.dev/ref/spec#Interface_types) also allow independent implementations, but Flint would need rules for matching method sets in a language built around module functions.
+A trait bound such as `a: Eq` lets generic code demand an operation for a type. A record such as `Clock(hour: @no_suspend fn() -> Int)` carries a particular implementation and its state. A caller can pass two clocks of the same type. Any package can construct an adapter for a public record without adding methods to another package's type. [Go's structural interfaces](https://go.dev/ref/spec#Interface_types) also allow independent implementations, but Flint would need rules for matching method sets in a language built around module functions.
 
 Rust 1.85.1 rejected a second `Same for User` implementation (E0119) and an implementation of `Display` for `Vec<User>` (E0117). Rust's [coherence rules](https://doc.rust-lang.org/reference/items/implementations.html#trait-implementation-coherence) prevent independent libraries from selecting conflicting implementations. If Flint adds traits, start with a narrower rule: allow one concrete implementation per trait and nominal type, declared with the type. Use local wrappers for foreign types. Resolve a qualified operation from the declared bound or that exact pair. Defer blanket implementations, overlapping rules and operator overloading.
 
@@ -1302,7 +1382,7 @@ Suppose a function is created under a clock showing 9 and called later under a c
 **Proposed rule:** `needs` belongs to the function being called. Creating a function doesn't silently bind the current provider. Capture a value explicitly to keep a particular clock.
 
 ```gleam
-pub type Clock { Clock(hour: fn() -> Int) }
+pub type Clock { Clock(hour: @no_suspend fn() -> Int) }
 
 pub fn read() -> Int needs Clock {
   clock.hour()
@@ -1319,9 +1399,27 @@ In [Blood 0.0.26](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/eff
 
 For Flint, check public requirements as explicit upper bounds. Infer private ones per recursive group. Combine requirements across calls and branches. A nested `provide` evaluates its provider once in the outer context, supplies that service to the body and restores the outer choice on exit. Keep the requirements of constructing the provider. If a provider itself needs another service to run, supply it explicitly or propagate that requirement. Koka inferred `source` for a clock handler that called `lookup()`. Supplying the source gave 11. Use explicit parameters when two clocks must be accessible at once.
 
+### Forward services when the callback runs
+
+In the proposed syntax, `needs Clock` binds the provider as `clock` inside the body. Require an explicit alias on an import that would collide with that name. `provide` selects a service by its nominal type. With section 16's `Clock` and section 8's `greeting`, the current test is:
+
+```gleam
+import flint/service.{provide}
+
+pub fn morning_test() -> Nil {
+  use <- provide(Clock(hour: fn() { 9 }))
+  let assert "Good morning" = greeting()
+  Nil
+}
+```
+
+Give `provide` and `result.try` a checked forwarding contract. At invocation, pass the active providers for the callback's requirements. `provide` supplies its own service and forwards the rest. `result.try` supplies none and calls its continuation only on `Ok`. Check requirements even on paths that may skip the call. A non-escaping continuation can borrow the providers for that invocation. An escaping function must keep its `needs` type or explicitly capture permitted values. Never erase requirements by capturing the providers in scope at creation.
+
+Test a delayed callback requiring `Clock` and `Zone`, created with values 9 and 11. Invoke it through `result.try` inside `provide` for clock 17: expect `(17, 11)`. Nest zone 23 and expect `(17, 23)`. On leaving each scope, expect `(17, 11)` then `(9, 11)`, including after an ordinary `Error`. A skipped continuation must perform no read. Cleanup on cancellation restores the outer bindings without resuming the cancelled body.
+
 ### `map` tests whether effect polymorphism is worth adding
 
-Initially, let `map` accept an ordinary callback with no hidden service arguments. For example, `list.map([1, 2], fn(x) { x + c.hour() })` captures a particular clock. If the callback captures a borrowed clock, `map` needs a non-escaping callback contract.
+Initially, let `list.map` invoke a non-escaping callback sequentially with no hidden service arguments. For example, `list.map([1, 2], fn(x) { x + c.hour() })` can borrow a particular clock. The call [inherits the callback's suspension bound](#public-functions-may-suspend-unless-they-promise-otherwise) independently of its service requirements. In contrast, `task.map` requires a callback safe to share across workers.
 
 If callers often write adapters just to forward services, try one shared requirement variable, `e`, before inferring arbitrary sets of effects:
 
@@ -1346,7 +1444,7 @@ Even [OCaml's one-shot handlers](https://ocaml.org/manual/5.3/effects.html) need
 | Discontinue with a cancellation exception | 1 | The suspended computation unwound. |
 | Try to resume twice | 1 | The runtime rejected the second attempt. |
 
-Keep service calls synchronous. Use `Result` for recoverable errors and [explicit cleanup paths](#cleanup-can-fail-after-consuming-a-handle) for structured cancellation. Don't suspend or unwind through arbitrary C frames. A task must receive providers it can safely use on its worker, even when its parent waits for it.
+Keep service operations such as `Clock.hour` [non-suspending](#public-functions-may-suspend-unless-they-promise-otherwise). A function that needs the service can still suspend for other reasons. Use `Result` for recoverable errors and [explicit cleanup paths](#cancellation-leaves-an-entered-function-without-a-value) for structured cancellation. Don't suspend or unwind through arbitrary C frames. A task must receive providers it can safely use on its worker, even when its parent waits for it.
 
 ### A retained C callback needs an owner even on failure
 
@@ -1424,21 +1522,23 @@ In [section 8's dashboard](#structured-concurrency), the parent awaits the profi
 | `task.all` | Let the profile finish. If it succeeds, return `Ok(#(Ok(profile), Error(Offline)))`. The UI can show the profile and offer to retry messages. |
 | `task.try_all` | Stop admitting work, request cancellation of unfinished siblings and wait for cleanup. Return a group failure with `Offline` as the child error. On success, return `Ok(#(profile, messages))`. |
 
-`all` accepts ordinary values, including `Result` values with unrelated error types. `try_all` unwraps exactly one `Result` per child. Require a common error type `e`, using `result.map_error` explicitly where needed. Both operations have an outer `Result` for runtime failures such as timeout, cancellation or inability to start work. `task.Failure(e)` can also report a child error of type `e`.
+`all` accepts ordinary values, including `Result` values with unrelated error types. `try_all` unwraps exactly one `Result` per child. Require a common error type `e`, using `result.map_error` explicitly where needed. The outer `Result` reports local failures such as a timeout or inability to start work. `all` uses `task.RuntimeFailure` and `try_all` uses `task.Failure(e)`, which can also report a child error of type `e`. For every group, [cancellation from outside the group propagates after the join](#the-scope-reports-runtime-failure-after-joining). The body can't catch it as a local `Error` and keep running.
 
-For a failed group, keep the first failure, deadline or parent cancellation the coordinator observes as the primary cause. Record independent secondary failures and cleanup errors in input order. Concurrent failures can have different primary causes across runs. Don't count a sibling stopping on request as a new fault. A cleanup failure turns an otherwise successful group into a failure.
+For a failed group, keep the first failure, deadline or external cancellation the coordinator observes as the primary cause. Record independent secondary failures and cleanup errors in input order. Concurrent failures can have different primary causes across runs. Don't count a sibling stopping on request as a new fault. A failure in mandatory runtime teardown turns an otherwise successful group into a failure.
 
 We held the profile behind a gate in Python 3.13.5 and let messages finish first. In 50 runs per case, [`TaskGroup`](https://docs.python.org/3.13/library/asyncio-task.html#task-groups) cancelled the profile and ran its cleanup before reporting a raised exception. Returning an error tuple left the profile waiting until we opened the gate. Default `gather` reported the exception while the profile was still running. Flint can offer both result policies while always waiting for cleanup.
 
 ### Bound the number of calls in flight for collections
 
 ```gleam
-let users = task.try_map(user_ids, fetch_user, concurrency: 10)
+let users = task.try_map_limit(user_ids, fetch_user, concurrency: 10)
 ```
 
-For 100,000 IDs, admit at most ten calls at a time. Start another as capacity becomes available. Don't allocate 100,000 tasks and have them wait for a slot. Preserve input order in the returned list. An empty input produces `Ok([])` without invoking the callback. Require a positive limit and use a bounded runtime default when the caller omits it.
+For 100,000 IDs, admit at most ten calls at a time. Start another as capacity becomes available. Don't allocate 100,000 tasks and have them wait for a slot. Preserve input order in the returned list.
 
-`task.map` keeps individual results. `task.try_map` requires a callback returning `Result`, stops admitting inputs on the first observed error and cancels and joins outstanding calls. Neither operation guarantees ten threads or simultaneous execution. The limit caps work in flight.
+Use two-argument `task.map` and `task.try_map` for the default, the runtime's configured CPU permit count (at least one). The distinct `map_limit` and `try_map_limit` functions require a labelled `Int`. This avoids overloading and optional arguments. Validate the limit before checking for empty input. Zero or a negative value gives `InvalidConcurrency(value)` as an outer runtime failure even for `[]`. Test both with dynamic limits and no callback invocations. With a valid or default limit, `[]` returns `Ok([])`.
+
+Both `map` forms keep individual results. Both `try_map` forms require a callback returning `Result`, stop admitting inputs on the first observed error and cancel and join outstanding calls. The limit caps work in flight. It doesn't guarantee simultaneous execution.
 
 ### Explicit scopes handle dependencies and own every join
 
@@ -1453,11 +1553,42 @@ let orders = task.start(scope, fn() { fetch_orders(user.account_id) })
 #(user, task.await(orders), task.await(notifications))
 ```
 
-Give each scope a fresh identity. Only its owning body can start children in it. A child can open a nested scope. Register each child before publishing it to a worker. Close admission under the same lock when the body exits or cancellation starts.
+Give each scope a fresh identity. Invoke its body at most once and release its captures if cancelled before invocation. Only its owning body can start children in it. A child can open a nested scope. Register each child before publishing it to a worker. Close admission under the same lock when the body exits or cancellation starts.
 
-- On normal exit, wait for outstanding work. Each `await` consumes the right to take one result. Reject escaping handles and double awaits. Require an explicit discard for an unwanted result. Discarding never detaches the child.
-- On cancellation, mark the subtree and wake blocked operations. Release queued captures once. A worker that already claimed a job owns its cleanup. Join descendants before releasing borrowed inputs, providers and scope-owned resources. [OCaml Eio's switches](https://github.com/ocaml-multicore/eio/blob/main/lib_eio/core/eio__core.mli) use this ordering.
-- For `task.with_timeout`, use the earlier of the parent and local monotonic deadlines. Expiry requests cancellation. It doesn't guarantee a return time. Preserve an outstanding parent cancellation even if a nested group reports an error.
+### The scope reports runtime failure after joining
+
+If the body produces `a`, the whole `task.scope` expression has type `Result(a, task.RuntimeFailure)`. In the example, the tuple is the body value. The caller receives `Ok(tuple)` only after the join. An application `Error` returned normally is still data, just as in `task.all`. Only the `try_` combinators promote a child `Error` to a group failure.
+
+| Event | Effect inside the scope |
+|---|---|
+| `start` succeeds | Transfer the prepared captures to the child record and return one result handle. |
+| Admission fails | The launching frame releases its prepared captures. Publish no child or handle. Stop the body on its [failure path](#cancellation-leaves-an-entered-function-without-a-value) and cancel admitted siblings. |
+| `await` succeeds | After the child finishes cleanup, move its initialized result to the caller exactly once. |
+| A child fails at runtime, even after discard | Close admission, cancel outstanding work and wake the body. A waiting `await` takes the failure path without reading an empty slot. A running body stops at its next cancellation check. |
+
+The scope owns every join on success and failure. Release queued captures once. A worker that already claimed a job owns its cleanup. Join descendants before releasing protected inputs, providers and scope-owned resources. [OCaml Eio's switches](https://github.com/ocaml-multicore/eio/blob/main/lib_eio/core/eio__core.mli) use this ordering. On abnormal exit, reclaim outstanding result rights and drop only initialized, untaken values, including a body result displaced by a late failure.
+
+After joining, check for cancellation from outside this scope before returning a value or a local `Error`. A parent task, an enclosing scope or an enclosing timeout can cancel the body. Propagate that request through cleanup to the boundary that issued it, even if a local failure arrived first. Keep the first cause for diagnostics separately from the decision to resume ordinary code.
+
+`task.with_timeout` uses the earlier monotonic deadline. Keep the identity of the boundary that set it. On a tie, inherit the outer deadline and its owner. Only that boundary may report its own timeout after cleanup, and an outstanding outer cancellation still propagates. Expiry can't guarantee a return time.
+
+Test an inner scope waiting on a child. Fail an outer sibling in one run and expire an outer timeout in another. Also let the inner timeout fire first and the outer one expire during cleanup. All three runs must drain the inner scope and skip a fallback write immediately after it. As a control, let only the inner timeout expire. Its caller can handle that local `Error` and perform the write.
+
+### Each normal path must await or discard
+
+The right to take a result is separate from the duty to join. Reject escaping handles, double consumption and unused rights on normal returns, including returns of `Error`. `task.discard` consumes the right without detaching or cancelling the child. The scope drops a discarded result exactly once at the join if the child produced one. A runtime failure still reaches the scope.
+
+Suppose `profile` returns a `Result` and `notifications` returns a plain value. Writing `use user <- result.try(task.await(profile))` followed by `task.await(notifications)` would capture the second handle in a callback that never runs on `Error`. Even an at-most-once guarantee permits zero calls. Require the explicit branches instead:
+
+```gleam
+case task.await(profile) {
+  Ok(user) -> Ok(#(user, task.await(notifications)))
+  Error(reason) -> {
+    task.discard(notifications)
+    Error(reason)
+  }
+}
+```
 
 Later, `task.race` could select the first completion and `task.race_ok` the first success. Cancel and join the losers in either case. Cancellation can't undo a write that already happened.
 
@@ -1465,7 +1596,17 @@ Later, `task.race` could select the first completion and `task.race_ok` the firs
 
 With [Rust 1.85.1 scoped threads](https://doc.rust-lang.org/std/thread/fn.scope.html), a worker borrowed `[3, 5, 11]`, returned 19 and the parent then appended 7. The compiler rejected mutation during the borrow, a handle returned from the scope, a borrow of a shorter-lived local and a non-atomic `Rc` crossing the worker boundary in either direction.
 
-Apply [section 15's capture checks](#a-capture-set-records-what-the-result-still-needs) to the entire closure, including providers passed by `needs`, and to values returned to the parent. Use thread-safe counts for shared graphs initially. Reject sending a thread-affine statement even inside a clock adapter. Open, use and finalize it on one worker and return an owned copy.
+Reject borrowing a local that dies when the scope body returns: the join can finish later. Move the value into the child, retain a shareable owner or put the owner outside the scope. A child result must be independent of the child's loans. Keep [each loan](#insert-ownership-backwards-and-verify-it-forwards) live through cleanup, even after `discard` or early failure notification.
+
+Apply [section 15's capture checks](#a-capture-set-records-what-the-result-still-needs) transitively through generic values, closures, `needs` providers and returned values. Check three separate permissions. Atomic reference counts protect lifetime only.
+
+| Permission | What it allows |
+|---|---|
+| Transfer | Move ownership, including cleanup, to another worker. A thread-affine statement stays on its owner even inside a clock adapter. |
+| Shared access | Overlap uses only when the type permits them. For example, `task.map` can share an immutable table but can't share a captured, exclusively usable C context. |
+| Exclusive loan | Lend a movable context to one child while excluding **all** other uses through any alias, including while that child is suspended. Restore access after the join. |
+
+Require reviewed bindings to grant foreign permissions explicitly. Reject overlapping uses of an exclusive resource even on one thread. With SQLite 3.46.1 and `FULLMUTEX`, we stepped `SELECT 11 UNION ALL SELECT 29` and read 11. After reset, inserting a second `step` between the first `step` and the column read yielded 29. Serializing individual calls didn't protect the pair. This probe simulated the interleaving without a scheduler.
 
 ### Cancelling a wait doesn't stop a foreign call
 
@@ -1502,6 +1643,10 @@ Check readiness and register under one lock. Let exactly one producer mark the w
 ### Verify the lifetime rule before optimizing scheduling
 
 Lower task groups to child closures, typed result slots and runtime calls in Core IR. Route normal returns, errors and cancellation through cleanup blocks in Owned IR. Verify that each join precedes the releases it protects. Publish capture, retention and transfer contracts so incremental checks revisit affected callers when those rules change.
+
+**Acceptance test for both backends:** use a suspending `with_statement_proxy` wrapper that sends SQLite work and finalization to a dedicated owner thread. The parent keeps the proxy. Inside the wrapper, open a scope and start a child borrowing an outer buffer. Use a scheduler-aware barrier so the parent can park until a worker has claimed the first child, registered its cleanup and parked it. Only then refuse the second launch. Cancellation must wake the first child and its cleanup must read the original buffer. In a separate run, cancel an `Int` helper three calls below the provider. Require one join per admitted child before the single finalization and no read of an empty slot.
+
+On either branch before the join, reject a physical overwrite of the borrowed storage. An immutable update may [allocate a replacement](#verify-reuse-before-overwriting-storage) while keeping the original live. Allow reuse after the join if the owner is exclusive.
 
 **First prototype:** test two and ten mixed result types, reversed completion order, a failed last child with a blocked first child, bounded mapping and cancellation before launch, during registration, inside C and during cleanup. Run with one worker and a saturated pool. Measure time from request to stop separately from time spent joining and releasing resources. Record peak queued jobs, retained bytes and edit-to-run cost before considering fibres or compiler-generated suspension.
 
@@ -1567,13 +1712,35 @@ Choose the execution rule in the binding. A C signature alone doesn't tell us wh
 |---|---|
 | Bounded computation | Call directly and keep the CPU permit. Count CPU-intensive C as CPU work too. |
 | Known blocking operation at a child boundary | Submit an owned job directly to a bounded blocking queue. Keep substantial Flint computation on the CPU side. |
-| Blocking call inside an ordinary function | Reserve blocking capacity and a replacement thread if needed. Lend the permit, call C on the current thread and reacquire a permit on that thread before resuming Flint. |
-| Thread-affine library | Open, use and close the resource on its owning thread. Never let a helper steal a live statement. |
+| Blocking call on a native thread that doesn't host fibres | Reserve blocking capacity and a replacement thread if needed. Lend the permit, call C and reacquire a permit on that thread before resuming Flint. |
+| Blocking operation requested by a fibre | Use a suspending wrapper. Send the operation and its transferable inputs to a blocking thread. Park the fibre and return control to its worker loop. Keep any loans until the job and its callbacks finish. |
+| Thread-affine library that can block | Reserve a dedicated owner thread before opening the resource. Send it requests. Open, use and close the resource there, including on cancellation. Never move a live statement. |
 | Unknown behaviour | Require a reviewed wrapper for scheduled use. |
 
-If the producer can wait safely, defer admission until capacity becomes available. If a synchronous caller can't reserve capacity without risking a cycle, fail **before entering C** through a fallible wrapper or group launch failure. Never invent a return value for an infallible binding. Reserve room for completion and cleanup at admission so a full submission queue can't block either.
+**A fibre worker must never block in C or wait passively for a child or an offloaded job.** Never hold a runtime lock across a suspension or wait on one that needs a parked fibre to release it. These rules cover native helpers and finalizers on that worker. If the inputs can't cross threads, place the whole operation on its owner from the start or refuse it before entering C. Use the [wait handoff](#a-wake-must-wait-for-the-original-worker-to-let-go) for completion and make a runnable pinned fibre wake its own worker.
 
-A synchronous callback needs a safe way back into Flint. Initially, allow only small native callbacks such as reading a cancellation flag while the thread has no permit. Reject a callback that would wait for a permit while C holds a lock needed by the permit holder. [Retained callbacks need an owned context](#a-retained-c-callback-needs-an-owner-even-on-failure) and an unregister or destructor protocol even when registration fails.
+Test with one worker. Park the writer on a controlled timer, then have another fibre request a blocking pipe read. Fire the timer once the blocking thread has started the read. Lending a permit to a replacement thread can't run the pinned writer. The original worker must resume it. Give the writer a nonblocking descriptor and have it write one byte to the empty pipe without using the blocking pool. Both children must finish.
+
+Repeat with the pool full of jobs waiting for the writer to signal a separate gate. This time fire the timer when the reader requests capacity, without waiting for C entry. Keep the writer outside the reader's cancellation group and the read end open. The writer must still run and open the gate even if the runtime refuses the read.
+
+If the producer can wait safely, defer admission until capacity becomes available. Otherwise refuse the operation **before entering C**. A wrapper that explicitly reports capacity errors may return one. A rejected child launch follows the [scope's admission rule](#the-scope-reports-runtime-failure-after-joining). Reserve room for completion and mandatory cleanup at admission so neither needs a fresh slot in a full queue.
+
+An already running task can also request an infallible binding. If the runtime refuses the request before accepting its inputs, the immediate caller releases the prepared arguments once and [fails after entry](#only-the-immediate-caller-owns-a-refused-argument). If a job already accepted the inputs, that job owns their cleanup even if C never runs. Test refusal two helpers deep with a binding returning `Int`: require no C entry, one release, no read of the result and propagation to the task boundary. There's no new launch to reject.
+
+A thread without a CPU permit may run a small native adapter, such as a cancellation flag check. It must obtain [permission to enter Flint](#a-c-callback-enters-the-runtime-that-registered-it) before running a Flint callback. Never wait for a permit inside a foreign library.
+
+### A C callback enters the runtime that registered it
+
+Keep the direct scalar ABI in section 3 for leaf exports that need no runtime and have no recoverable failure path. For managed exports, generate a checked entry point with an explicit, host-owned runtime handle, a status return and an output pointer. Write the output only on success. A refused entry returns `Busy`, `Closing` or `WrongRuntime` without consuming arguments. Distinguish a failure after entry in the status. Never invent a scalar or unwind through C.
+
+1. Bind each [owned callback context](#a-retained-c-callback-needs-an-owner-even-on-failure) to a live runtime and its permitted thread or thread class. Require the foreign owner to protect the runtime, context and adapter code from before dispatch until the adapter returns, including refusals. Under the runtime lock, check admission and acquire an in-flight reference before releasing the lock. Never run foreign code under that lock.
+2. Attach an unattached foreign thread for the duration of entry. Reject nested entry into a different runtime or on the wrong owner thread. Borrow an active permit from the same runtime on this thread, or try to acquire one immediately. Restore the previous attachment and release only newly acquired permits on exit. Entry never turns the thread into a fibre worker.
+3. During a blocking `sqlite3_step`, the owner has lent its CPU permit. A retained `hour()` callback uses its registered context on that owner thread. If the permit is unavailable or admission has closed, the native adapter reports `SQLITE_ABORT` through `sqlite3_result_error_code` without invoking Flint. Otherwise run the checked `@no_suspend` callback, return the result and relinquish the permit before returning to SQLite. Reject bindings without a safe refusal path.
+4. Close admission, request cancellation and stop new foreign dispatches. Unregister on the owner and wait for the foreign library to guarantee that all adapter invocations have returned, including those still approaching the runtime lock. For SQLite, serialize removal after `step` returns on the owner. Wait for admitted calls and the foreign destructor too. A destructor releases only the registration reference, without fresh user admission. Reserve cleanup at registration. Reject bindings that can't guarantee this lifetime. A callback requesting shutdown must hand it off rather than wait for itself.
+
+Pause an adapter before it takes the runtime lock and begin shutdown. The admitted count can be zero. Keep the context and code live until the adapter resumes, observes `Closing` and returns to C. Only then may shutdown reclaim them.
+
+In 50 SQLite 3.46.1 trials, two threads stepped separate connections concurrently. Each `hour()` returned its own value (9 or 17) and each destructor ran once on its owner. This tested C context routing only. For Flint, repeat with two runtimes, swapped nested entry, a saturated permit pool and shutdown racing entry. An admitted callback must finish before destruction. A refused one must leave the host's output untouched or report the library's defined error.
 
 ### I/O readiness doesn't resume a native stack
 
@@ -1587,6 +1754,10 @@ An event **already copied into a batch** can outlive its registration. We delete
 
 Put a slot and generation in the event token. Validate both and acquire a live reference under one lock before touching the operation. Invalidate the generation on retirement, prevent reuse on counter wraparound and keep buffers alive until all users release them. A generation check alone can't protect a dangling pointer.
 
+**One registration covers both directions of a socket.** Allow one waiting reader and one waiting writer, each with its own [wait generation](#a-wake-must-wait-for-the-original-worker-to-let-go). Under the registration lock, match the current arm token, claim the ready directions and rearm the union of remaining interests with a fresh token. Do this after every delivery, cancellation or replacement. Use [`EPOLL_CTL_MOD`](https://man7.org/linux/man-pages/man2/epoll_ctl.2.html) for a live registration and remove it when empty. An old batch must match neither a new arm nor a replacement waiter. On rearm failure, retire the registration and fail the remaining waits. Wake both sides on error or hangup to retry and drain buffered data. A peer write shutdown alone signals the reader.
+
+In 50 Linux socket-pair trials, we filled the send buffer, saved a read event, consumed its byte and replaced the reader. After the peer drained the buffer, rearming only the reader produced no write event in any control. Rearming both delivered all 50 write events. Test cancellation at that same point: ignore the saved event, resume the writer once and wake the new reader only for fresh data.
+
 How the runtime resumes work depends on where the unfinished computation lives:
 
 - An explicit runtime operation stores progress, owned buffers and a destination slot in a record. It can finish a child or enqueue its next step without keeping a thread per wait.
@@ -1596,13 +1767,17 @@ For many concurrent connections, compare compiler-generated one-shot state machi
 
 ### A failure can stop new work before cleanup finishes
 
-Track two milestones per child: **outcome observed** and **resources released**. The first lets `task.try_all` cancel siblings promptly. Only the second removes a child from the join count. A cleanup error can turn success into failure. An ordinary `Error` value in `task.all` remains data.
+Track two milestones per child: **outcome observed** and **resources released**. The first lets `task.try_all` cancel siblings promptly. Only the second removes a child from the join count. A failure in mandatory runtime teardown can turn success into failure. A wrapper that returns `Error` normally, even after `finish`, produces ordinary data in `task.all` and `task.scope`.
 
-For the dashboard, allocate ten typed slots in source order. On the first observed failure, deadline or parent cancellation, record the primary cause under the group lock, close admission and mark descendants. Remove unclaimed jobs under the lock, then drop their captures outside it. The worker that claimed a job owns its cleanup. Report independent secondary errors in input order and drop untaken results once.
+Keep application errors in their declared type. For `try_` groups, `task.Failure(e)` distinguishes child errors of type `e` from runtime causes. Give both `task.Failure(e)` and `task.RuntimeFailure` an ordered list of independent teardown reports with child index, resource, operation, error domain and code. Translate foreign cleanup errors into those owned reports at the binding boundary. Never require them to unify with `e`. If teardown alone fails, its first report is primary and appears only once.
+
+Deduplicate by cause, never by numeric code. A wrapper can attribute a repeated `finalize` status to the same failed `step` on that statement and evaluation. Record that cause once. In a `try_all` test, let the body fail with code 1, have finalization repeat it and make a cancelled sibling's independent close fail with code 1 in another domain. Expect the typed body error and one teardown report. A separate wrapper returning `Error(1)` from `finish` alone stays data in `task.all`.
+
+For the dashboard, allocate ten typed slots in source order. On the first observed failure, deadline or external cancellation, record the primary cause under the group lock, close admission and mark descendants. Keep incoming cancellation requests with their issuing scope even after admission closes. Check them under the same lock before committing the group result. Remove unclaimed jobs under the lock, then drop their captures outside it. The worker that claimed a job owns its cleanup. Report independent secondary errors in input order and drop untaken results once.
 
 Use the earlier of the local and inherited monotonic deadlines. Check cancellation at task entry, waits and bounded intervals in long Flint loops. Repeated requests can't skip a join. Defer cancellation during mandatory teardown. Keep an interrupt hook's target alive until the hook returns. If C can't be interrupted, wait for it. A hard termination deadline requires a separate process.
 
-Write the result slot before signalling completion under the mutex. The parent takes each initialized result once after synchronization. Keep borrowed inputs, providers and shared reference counts valid across worker handoffs. Restore the parent's cancellation context after helping a child. Pass `needs` providers explicitly so reusing a thread never changes service resolution.
+Publish the final status and result initialization flag under the mutex after cleanup. Only success makes the slot available to `await`. On failure, drop a staged value if initialized and leave the slot empty. Keep borrowed inputs, providers and shared reference counts valid across worker handoffs. Restore the parent's cancellation context after helping a child. Pass `needs` providers explicitly so reusing a thread never changes service resolution.
 
 ### Batch CPU work without admitting a batch of requests
 
@@ -1730,17 +1905,55 @@ Keep the task's cancellation context and providers with it. Initially resume eac
 
 We called native OCaml through a C stub using `caml_callback_exn`. In 500 runs per path, an outer handler caught the effect on a direct call and after C returned. Performing the effect inside the callback with only the outer handler produced `Effect.Unhandled` in all 500 attempts. A handler inside the callback succeeded while C was active. Each path ran cleanup once. [OCaml clears the stack parent at callback entry](https://github.com/ocaml/ocaml/blob/5.3/runtime/callback.c#L46-L74).
 
-For Flint, require ordinary C exports and callback bodies to be non-suspending. If a callback reaches a socket wait through a helper, show the call path in the diagnostic. An asynchronous C library can retain an owned context and post a completion to the runtime. Even a callback that fires synchronously during registration must obey the handoff rule.
+Treat ordinary C exports and callback bodies as implicitly `@no_suspend`. If a callback reaches a socket wait through a helper, show the call path in the diagnostic. Defer structured cancellation while C is active. A reviewed callback may report interruption through the library's own status code. Resume Flint's failure path only after C returns. An asynchronous C library can retain an owned context and post a completion to the runtime. Even a callback that fires synchronously during registration must obey the handoff rule.
 
 A blocking C call still occupies its OS thread. Keep [section 18's blocking pool and permit rules](#moving-a-blocking-read-can-still-strand-the-caller). Run foreign code of unknown stack depth on a suitable native stack. Review wrappers for short direct calls. Never capture, move or unwind through arbitrary C frames. [Go's C bridge](https://github.com/golang/go/blob/master/src/runtime/cgocall.go) illustrates the coordination needed to switch stacks and re-enter the scheduler.
 
 ### Choose the stack before entering the child
 
-A fibre lets `read_profile` call ordinary helpers without turning each caller into a state machine. Choose the fibre before entering a child that might suspend, even when its first read usually succeeds. By the time the second read stalls, the caller's frames already exist. A synchronous host can explicitly drive a task boundary and wait for its result. Don't run a nested event loop inside an arbitrary C callback.
-
-Keep a checked `may_suspend` fact separate from `needs` and from whether a C call may block. Infer it within private call groups. Publish a stable bound for public functions and callback positions. A synchronous callback can fill a slot that permits suspension. The reverse is unsafe. A helper that only invokes its argument can inherit that argument's bound. Treat unknown callbacks conservatively.
+A fibre lets `read_profile` call ordinary helpers without turning each caller into a state machine. On a worker that hosts fibres, choose the fibre before entering a child that might suspend, even when its first read usually succeeds. By the time the second read stalls, the caller's frames already exist. A synchronous host can explicitly drive a task boundary and wait for its result. Don't run a nested event loop inside an arbitrary C callback.
 
 Fibres move work from the compiler to the runtime. Each target needs stack switching, overflow checks, stack traces and [sanitizer hooks](https://github.com/llvm/llvm-project/blob/release/19.x/compiler-rt/include/sanitizer/common_interface_defs.h#L400-L440). A large frame can skip a guard page, so probe the stack or check capacity explicitly. Avoid copying stacks initially. [Go's stack growth code](https://github.com/golang/go/blob/master/src/runtime/stack.go) has to find and adjust internal pointers.
+
+### Public functions may suspend unless they promise otherwise
+
+Default public functions and unqualified function types to `may_suspend`. Infer private recursive groups together. Use `@no_suspend` on a declaration or function type to promise that neither the body nor its cleanup can park the task. With compatible placement, a non-suspending function can fill a slot that permits suspension. Reject the reverse, including unknown indirect calls. Check lambdas against the expected bound.
+
+```gleam
+@no_suspend
+pub fn read_now(hour: @no_suspend fn() -> Int) -> Int {
+  hour()
+}
+```
+
+Allow one conditional bound: a helper such as `list.map` can declare that it suspends only if its callback can suspend. Verify the helper with both callback bounds, including implicit drops and cleanup. Reject independent waits or yields on the non-suspending path. At each call, substitute the supplied callback's checked bound, even for an empty list. An unknown bound gives `may_suspend`. This rule needs no general effect inference or inspection of the helper's body by its callers.
+
+Use the same `list.map` from a C export with `fn(x) { x + 1 }` and from a fibre with a suspending `fetch`. Accept both. Reject `fetch` from the export. A helper that always joins a task can't claim this conditional bound just because it also invokes a callback.
+
+Test an edit that adds a socket wait to `read_now`. With its promise unchanged, reject the body. Removing the promise changes the [public contract](#what-makes-a-caller-reusable): recheck C callbacks and regenerate affected child placement. A body-only edit within the bound must leave those callers reusable in development.
+
+### Blocking C calls require a separate placement check
+
+Suspension describes whether the task can park. Placement describes where a call can execute. Neither follows from `needs`. Default Flint declarations and callback slots to **worker-safe**: they must never block the OS thread directly. Mark a direct call to potentially blocking C as **native-only**. Publish that restriction on public functions that require it. Initially, native-only jobs submitted to the blocking pool must also be non-suspending.
+
+| Published contract | Where the scheduler can start the child |
+|---|---|
+| Worker-safe, non-suspending | On a worker's ordinary stack. A fibre can also call it directly. |
+| Worker-safe, may suspend | On a fibre or a native worker that hosts no fibres. This includes nested joins. |
+| Native-only, non-suspending | On a thread that hosts no fibres, with [blocking capacity and any required affinity](#moving-a-blocking-read-can-still-strand-the-caller) reserved. Switching stacks on the same worker doesn't qualify. |
+| Native-only, may suspend | On a fibre-free driver thread, such as `main` reading stdin and then joining a batch. Never on a fibre worker or in a blocking-pool job. |
+
+The first scheduler needs no fibres. At a wait on a fibre-free thread, [help eligible children](#a-join-should-run-the-work-it-needs) before sleeping. Register the wait, lend the CPU permit and reacquire it before resuming. Never sleep if doing so would strand the last runnable dependency. This lets a one-worker nested join finish without a replacement thread. A thread hosting fibres must instead return to its scheduler loop.
+
+Check placement through direct and indirect calls, service providers and every cleanup path, including dropped captures of unstarted jobs. A native-only operation makes its caller native-only unless a checked submission boundary moves the operation and its cleanup to an eligible thread. Reserve that cleanup path before accepting ownership. On refusal the submitting frame must still be able to clean up its own arguments safely.
+
+Reject native-only callbacks in worker-safe slots such as `Clock.hour`. Require proof of compatible cleanup for generic arguments and hidden captures. Reject unknown foreign behaviour until a binding supplies a checked execution rule.
+
+A helper that invokes a callback on the current thread can publish placement that depends on the callback. `result.try` and `result.map_error` inherit both placement and suspension from their callbacks. The `sqlite.BindFailed` constructor is worker-safe and non-suspending. Verify the helper for each permitted row of the table, including the path that skips the callback and drops its captures. Substitute both bounds at the call site. Never infer this flexibility for a fixed worker-safe slot.
+
+For the [serial SQLite example](#a-serial-sqlite-query-returns-owned-text), declare `main`, `find_user`, the direct SQLite wrappers and their scoped callback slots native-only and `@no_suspend`. The `result.try` continuation that calls `query_string` can then run on the same fibre-free thread without starting a scheduler. Reject a direct call to this `find_user` from a fibre worker. A fibre can instead submit the entire operation, including acquisition and finalization, as one native-only job.
+
+Change `hour` to call a blocking `read_byte` directly. Even if both still satisfy `@no_suspend`, reject the edit under the old worker-safe contract. Publishing a native-only requirement must invalidate incompatible callers and callback conversions. Repeat with the blocking call reachable only from a finalizer. As a control, run `read_byte` as an offloaded job in the [pinned writer test](#moving-a-blocking-read-can-still-strand-the-caller). Only the wrapper may park.
 
 ### Generated frames would need one lowering for both backends
 
@@ -1815,6 +2028,20 @@ At 256 KiB per fibre, a helper touched four extra pages and returned before each
 
 Reclaim only whole dead pages below the saved context on a downward-growing stack. Claim the parked stack exclusively under [the handoff protocol](#a-wake-must-wait-for-the-original-worker-to-let-go). Record racing wakes and defer resumption until reclamation finishes. Preserve saved registers, any scratch space the calling convention requires and some room for recent usage. Discarding pages leaves the reservation and write permissions intact.
 
+### Signals need space on every fibre worker
+
+A signal can arrive between stack checks. On Linux, the kernel needs space for a signal frame before the handler runs. Making the entire reservation writable moves the hazard to the hard limit. A handler marked `SA_ONSTACK` still uses the current stack if the receiving thread lacks an [alternate signal stack](https://man7.org/linux/man-pages/man2/sigaltstack.2.html). A [new POSIX thread on Linux](https://man7.org/linux/man-pages/man3/pthread_create.3.html) doesn't inherit its creator's alternate stack.
+
+In a Linux x86-64 probe, a worker received `SIGUSR1` with 1 or 4 KiB left in a 16 KiB writable range. Its `SA_ONSTACK` handler used a 2 KiB local array. With a 64 KiB alternate stack on the main thread alone, the worker faulted at both depths. Giving the worker its own alternate stack let the handler return. A second probe failed in all five trials with 4 KiB left before a staged boundary. Making the remaining pages writable worked at that address, then failed in all five trials near the hard limit. These sizes aren't portable minimums.
+
+Require agreement with the C host before running fibres on Linux:
+
+1. The host must keep `SA_ONSTACK` on every process-wide handler that can run on a fibre worker. Agree on the maximum handler stack use and nesting. Don't silently replace host handlers or change their masks.
+2. On each worker, including an attached host thread, check the existing alternate stack. Reuse it with permission if it covers the platform's signal frames, handlers and allowed nesting. If none exists, install one with permission before the first switch. Keep it valid until the thread has drained its fibres and detached. Restore prior settings off the alternate stack before freeing runtime-owned storage.
+3. If the host can't guarantee this contract, exclude that thread from fibre work. Choose an eligible [native placement](#blocking-c-calls-require-a-separate-placement-check) before entry or [refuse admission](#the-scope-reports-runtime-failure-after-joining) before publishing the child. Never use a signal handler to resume a [faulted stack](#21-stack-exhaustion-and-cleanup).
+
+Test both worker creation and host attachment. Deliver a signal near each limit, verify the handler's local address lies on that thread's alternate stack and check the original host settings after detach. Reject an undersized host stack or an incompatible handler without changing either.
+
 ### Check capacity before the callee takes ownership
 
 Try a **256 KiB reservation plus a 4 KiB guard, with 16 KiB initially writable**. These are prototype settings, not language limits. Compare against making the entire range writable at creation. That avoids later protection changes while still letting the OS supply physical pages on demand.
@@ -1841,7 +2068,7 @@ Keep [mold available for full links](#how-mold-lld-and-gnu-ld-compare). Make the
 
 | Event | Proposed response |
 |---|---|
-| The runtime can't reserve a new fibre or its cleanup records. | Reject admission before publishing the child. Return or release its captures according to the admission contract. |
+| No eligible placement remains after [checking worker stacks](#signals-need-space-on-every-fibre-worker), or the runtime can't reserve the required cleanup records. | Reject admission before publishing the child. The launching frame releases the prepared captures once. No child, handle or loan exists for this attempt. |
 | A frame exceeds the cap or growth fails with the old stack intact. | Stop normal work. If cleanup has a verified path, run it and report failure at the task boundary. Otherwise terminate the process. |
 | A cleanup operation returns an ordinary error. | Record it and continue cleanup. [Never retry a consumed handle](#cleanup-can-fail-after-consuming-a-handle). |
 | A guard page faults, foreign code exhausts its native stack or mandatory cleanup itself runs out of space. | Terminate the process without a cleanup guarantee. Don't resume the continuation. |
@@ -2147,7 +2374,9 @@ We made 64 independent one-key replacements from one 65,536-entry [Immer diction
 
 **Keys that become equal during conversion need an explicit conflict rule.** Store [section 16's `Key(k)` policy](#a-collection-must-remember-how-it-compares-keys) with each dictionary. Follow [Gleam's unordered dictionary](https://hexdocs.pm/gleam_stdlib/gleam/dict.html) and let the right side win on merge when both sides share the same equality policy. Rehash if seeds differ. Share whole subtrees only when their routing rules also agree.
 
-For different policies, require a fallible `rekey` before merging. Keys 7 and 39 are distinct under integer equality but equal modulo 32. When we reinserted both and let the last entry win, changing only the source hash seed made each value win 16 of 32 runs. Checking for duplicates detected all 32 conflicts. Return an order-independent error or ask for explicitly ordered input. Use an [ordered map](https://ocaml.org/manual/5.3/api/Map.Make.html) or sort explicitly for reproducible compiler output.
+Compare [policy identities](#a-collection-must-remember-how-it-compares-keys) before merging. Different identities give `PolicyMismatch` even for two instances of the same closure code. Require explicit, fallible `rekey` into the destination policy. Return `DuplicateKey` without publishing a partial result if distinct source keys collapse. For matching identities but different seeds or routing layouts, rebuild under the destination's routing rules. A seed change alone never changes equality.
+
+Test the same comparison function capturing 32 and 64. Keys 7 and 39 are distinct under integer equality and modulo 64 but equal modulo 32. When we reinserted both and let the last entry win, changing only the source hash seed made each value win 16 of 32 runs. Checking for duplicates detected all 32 conflicts. Use an [ordered map](https://ocaml.org/manual/5.3/api/Map.Make.html) or sort explicitly for reproducible compiler output.
 
 ### Validate the layout on real workloads
 
