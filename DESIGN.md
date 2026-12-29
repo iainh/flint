@@ -4,7 +4,11 @@ Flint has four goals: **Gleam syntax, native binaries, excellent C interoperabil
 
 Sections 1–10 contain the [original proposal](https://ampcode.com/threads/T-01a2bf2e-eb34-759e-9f26-de2c5760bf26). [Section 11](#11-lessons-from-ocaml-and-oxcaml) adds findings from OCaml and OxCaml. [Section 12](#12-memory-management-for-flint) compares five memory models and recommends a first prototype. [Section 13](#13-compiler-architecture) describes incremental compilation, native code generation and [linker benchmarks](#how-mold-lld-and-gnu-ld-compare). [Section 14](#14-intermediate-representation) describes how to verify control flow and ownership before generating code. [Section 15](#15-type-system) proposes rules for type inference and scoped resources. [Section 16](#16-traits-interfaces-and-effects) compares traits, explicit interfaces and checked service requirements.
 
-The language rules, memory model, compiler architecture and milestones are proposals, not settled decisions. The code and commands illustrate how Flint could work. Section 1 reports results from other projects. Sections 6 and 11–16 record experiments with existing tools, libraries and small prototypes. Section 7 gives proposed targets and sample timing reports. **None of these figures measure Flint.**
+[Section 17](#17-structured-concurrency) proposes concurrent task groups, bounded collection processing and cancellation rules. [Section 18](#18-runtime-and-scheduler) describes how to schedule those tasks across CPU workers, blocking C calls and nonblocking I/O. [Section 19](#19-fibres-and-continuations) compares ways to suspend a task and resume it safely. [Section 20](#20-growing-and-segmented-stacks) compares ways to grow a fibre stack and reclaim unused pages. [Section 21](#21-stack-exhaustion-and-cleanup) examines when a task can clean up after a call runs out of stack space.
+
+[Section 22](#22-iterative-reference-counting) examines how to release shared data without recursion and how pausing cleanup affects latency and memory reuse. [Section 23](#23-allocation-and-memory-reuse) compares array layouts, allocator costs and the lifetimes of buffers passed to C.
+
+The language rules, memory model, compiler architecture, runtime and milestones are proposals, not settled decisions. The code and commands illustrate how Flint could work. Section 1 reports results from other projects. Sections 6 and 11–23 record experiments with existing tools, libraries and small prototypes. Section 7 gives proposed targets and sample timing reports. **None of these figures measure Flint.**
 
 ---
 
@@ -1363,3 +1367,703 @@ Build the same clock, collection and SQLite examples with explicit arguments and
 | Change a callback from non-escaping to retained | Recheck captures even if machine layouts match. |
 
 Keep `needs` only if it removes enough argument forwarding to justify the extra syntax while keeping provider choice clear. Revisit traits when libraries repeatedly need the same canonical operation. Revisit resumable handlers when ordinary calls and scoped tasks can't express a concrete control-flow requirement cleanly.
+
+## 17. Structured concurrency
+
+Use **`task.all` and `task.try_all` for a fixed group of independent expressions**, whether there are two or ten. Use `task.map` and `task.try_map` for a collection whose size may only be known at runtime. Keep `task.scope`, `task.start` and `task.await` for work with dependencies. The caller chooses what can overlap. Ordinary functions don't need an `async` declaration.
+
+Every group owns its children. It can request cancellation immediately, but **it can return only after every child has stopped using its resources**, including work running in C on another thread.
+
+### Ten independent calls can return ten different types
+
+Suppose a dashboard needs all ten requests to succeed. Each expression below returns a `Result` with its own success type and a common `DashboardError`.
+
+```gleam
+let dashboard = task.try_all {
+  fetch_profile(id),
+  fetch_messages(id),
+  fetch_notifications(id),
+  fetch_settings(id),
+  fetch_permissions(id),
+  fetch_orders(id),
+  fetch_invoices(id),
+  fetch_devices(id),
+  fetch_preferences(id),
+  fetch_activity(id),
+}
+```
+
+All ten expressions are eligible to run concurrently. The runtime observes completions as they arrive. The compiler assigns each expression a typed position in the result tuple, so the profile comes first even if it finishes last. A group of two works the same way. There's no need for `pair`, `try_pair` or a separate function for each tuple size.
+
+The proposed block works with Gleam's existing `use` and tuple patterns. For a smaller dashboard:
+
+```gleam
+pub fn load_dashboard(id: Int) -> Result(Dashboard, task.Failure(DashboardError)) {
+  use #(profile, messages, notifications) <- result.try(
+    task.try_all {
+      fetch_profile(id),
+      fetch_messages(id),
+      fetch_notifications(id),
+    },
+  )
+
+  Ok(Dashboard(profile, messages, notifications))
+}
+```
+
+Prefer a compiler-recognized block, similar to [Blood's `all`](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/concurrency.md). Each comma-separated expression becomes a separate child body. The parent prepares captures in source order without running the calls. Within a child, [ordinary evaluation order](#blocks-make-control-flow-and-effects-explicit) still applies. Don't rely on the order of effects between children.
+
+The alternative `task.all(#(fn() { fetch_profile(id) }, fn() { fetch_messages(id) }))` preserves Gleam syntax. It still needs compiler support to transform an arbitrary tuple of functions into a tuple of their results under section 15's type rules. The block avoids the explicit closures without introducing general variadic generics. Its spelling remains open.
+
+### The caller decides whether partial results are useful
+
+In [section 8's dashboard](#structured-concurrency), the parent awaits the profile first. If messages fail while the profile is blocked, the second `await` may never run. A group can observe that failure immediately. Whether to cancel the profile depends on what the caller wants to display.
+
+| Operation | If messages return `Error(Offline)` while the profile is running |
+|---|---|
+| `task.all` | Let the profile finish. If it succeeds, return `Ok(#(Ok(profile), Error(Offline)))`. The UI can show the profile and offer to retry messages. |
+| `task.try_all` | Stop admitting work, request cancellation of unfinished siblings and wait for cleanup. Return a group failure with `Offline` as the child error. On success, return `Ok(#(profile, messages))`. |
+
+`all` accepts ordinary values, including `Result` values with unrelated error types. `try_all` unwraps exactly one `Result` per child. Require a common error type `e`, using `result.map_error` explicitly where needed. Both operations have an outer `Result` for runtime failures such as timeout, cancellation or inability to start work. `task.Failure(e)` can also report a child error of type `e`.
+
+For a failed group, keep the first failure, deadline or parent cancellation the coordinator observes as the primary cause. Record independent secondary failures and cleanup errors in input order. Concurrent failures can have different primary causes across runs. Don't count a sibling stopping on request as a new fault. A cleanup failure turns an otherwise successful group into a failure.
+
+We held the profile behind a gate in Python 3.13.5 and let messages finish first. In 50 runs per case, [`TaskGroup`](https://docs.python.org/3.13/library/asyncio-task.html#task-groups) cancelled the profile and ran its cleanup before reporting a raised exception. Returning an error tuple left the profile waiting until we opened the gate. Default `gather` reported the exception while the profile was still running. Flint can offer both result policies while always waiting for cleanup.
+
+### Bound the number of calls in flight for collections
+
+```gleam
+let users = task.try_map(user_ids, fetch_user, concurrency: 10)
+```
+
+For 100,000 IDs, admit at most ten calls at a time. Start another as capacity becomes available. Don't allocate 100,000 tasks and have them wait for a slot. Preserve input order in the returned list. An empty input produces `Ok([])` without invoking the callback. Require a positive limit and use a bounded runtime default when the caller omits it.
+
+`task.map` keeps individual results. `task.try_map` requires a callback returning `Result`, stops admitting inputs on the first observed error and cancels and joins outstanding calls. Neither operation guarantees ten threads or simultaneous execution. The limit caps work in flight.
+
+### Explicit scopes handle dependencies and own every join
+
+If orders need an account ID from the profile, start the profile and notifications together. Await the profile, then start orders while notifications may still be running. The following scheduling example assumes the three fetches return plain values. A fallible fetch would need an explicit decision about its `Result` before starting dependent work.
+
+```gleam
+use scope <- task.scope()
+let profile = task.start(scope, fn() { fetch_profile(id) })
+let notifications = task.start(scope, fn() { fetch_notifications(id) })
+let user = task.await(profile)
+let orders = task.start(scope, fn() { fetch_orders(user.account_id) })
+#(user, task.await(orders), task.await(notifications))
+```
+
+Give each scope a fresh identity. Only its owning body can start children in it. A child can open a nested scope. Register each child before publishing it to a worker. Close admission under the same lock when the body exits or cancellation starts.
+
+- On normal exit, wait for outstanding work. Each `await` consumes the right to take one result. Reject escaping handles and double awaits. Require an explicit discard for an unwanted result. Discarding never detaches the child.
+- On cancellation, mark the subtree and wake blocked operations. Release queued captures once. A worker that already claimed a job owns its cleanup. Join descendants before releasing borrowed inputs, providers and scope-owned resources. [OCaml Eio's switches](https://github.com/ocaml-multicore/eio/blob/main/lib_eio/core/eio__core.mli) use this ordering.
+- For `task.with_timeout`, use the earlier of the parent and local monotonic deadlines. Expiry requests cancellation. It doesn't guarantee a return time. Preserve an outstanding parent cancellation even if a nested group reports an error.
+
+Later, `task.race` could select the first completion and `task.race_ok` the first success. Cancel and join the losers in either case. Cancellation can't undo a write that already happened.
+
+### A borrow must outlive the join and be safe on the worker
+
+With [Rust 1.85.1 scoped threads](https://doc.rust-lang.org/std/thread/fn.scope.html), a worker borrowed `[3, 5, 11]`, returned 19 and the parent then appended 7. The compiler rejected mutation during the borrow, a handle returned from the scope, a borrow of a shorter-lived local and a non-atomic `Rc` crossing the worker boundary in either direction.
+
+Apply [section 15's capture checks](#a-capture-set-records-what-the-result-still-needs) to the entire closure, including providers passed by `needs`, and to values returned to the parent. Use thread-safe counts for shared graphs initially. Reject sending a thread-affine statement even inside a clock adapter. Open, use and finalize it on one worker and return an owned copy.
+
+### Cancelling a wait doesn't stop a foreign call
+
+We cancelled a Python task awaiting a blocked executor job. In all 50 runs the group exited before the worker finished. Protecting the underlying future and explicitly waiting for it on cancellation reversed the order in all 50 controls. This tested one cancellation request. Give the Flint scope its own job record so repeated cancellation can't abandon the join.
+
+A C probe held a recursive SQLite 3.46.1 query inside a callback using two thread barriers. We ran each case 50 times with address and undefined behaviour sanitizers.
+
+| Request | `sqlite3_step` | `sqlite3_finalize` |
+|---|---|---|
+| None | Row, sum 50,005,000 | OK |
+| Interrupt before starting | Same row | OK |
+| Interrupt inside the callback | `SQLITE_INTERRUPT` after the callback returned | `SQLITE_INTERRUPT` |
+| Set a flag read by a progress callback | `SQLITE_INTERRUPT` after the callback returned | `SQLITE_INTERRUPT` |
+
+All 200 runs left no live statement and the connection handled another query. Keep a persistent cancellation flag. Check it before starting and use a [progress callback](https://www.sqlite.org/c3ref/progress_handler.html) when the wrapper owns that slot. [SQLite's interrupt](https://www.sqlite.org/c3ref/interrupt.html) targets the connection. Isolate cancellable operations, keep the connection live until every interrupt call returns and remove the hook before reuse. [Finalize once](#cleanup-can-fail-after-consuming-a-handle) even when finalization reports the same error. If a library offers no safe interrupt, wait for it. Work that must be forcibly terminated needs a separate process.
+
+### A bounded pool must make progress while parents wait
+
+Start with ordinary native functions and a bounded worker pool. A worker waiting for a child should help run ready work from that subtree rather than occupy the last slot doing nothing. Bound blocking foreign work separately. Don't hold a lock needed by a child across a join.
+
+In a [one-worker Python executor](https://docs.python.org/3.13/library/concurrent.futures.html#threadpoolexecutor), the nested job stayed queued until its parent timed out and freed the worker. Blood 0.0.26 completed a nested join with each scope limited to one concurrent job. That limit doesn't establish the pool's thread count. In ten deterministic VM cases, the immediate branch beat a delayed branch and both cleanup markers were present after `race`. Blood's native deterministic provider runs inline. Use the VM for scheduling tests and a real pool for parallel tests.
+
+We enumerated the possible orderings of one waiter, cancellation and completion in a sequentially consistent model. Each producer sets its flag, then notifies. The waiter checks the flags, registers and parks. Combining steps changes the number of possible orderings. These counts are counterexamples, not probabilities.
+
+| Wait protocol | Orderings | Missed wakes | Double wakes |
+|---|---:|---:|---:|
+| Check and register separately | 210 | 6 | 0 |
+| Register atomically but forget notifications before parking | 90 | 6 | 0 |
+| Remember notifications but let both producers wake the waiter | 90 | 0 | 30 |
+| Register atomically, remember the wake and allow one winner | 90 | 0 | 0 |
+
+Check readiness and register under one lock. Let exactly one producer mark the wait record ready. Recheck before sleeping and keep the record alive until both notification sources have released it. Waking lets the parent check progress. Only completed cleanup discharges the join. The model doesn't cover native memory ordering, reclamation or fairness.
+
+### Verify the lifetime rule before optimizing scheduling
+
+Lower task groups to child closures, typed result slots and runtime calls in Core IR. Route normal returns, errors and cancellation through cleanup blocks in Owned IR. Verify that each join precedes the releases it protects. Publish capture, retention and transfer contracts so incremental checks revisit affected callers when those rules change.
+
+**First prototype:** test two and ten mixed result types, reversed completion order, a failed last child with a blocked first child, bounded mapping and cancellation before launch, during registration, inside C and during cleanup. Run with one worker and a saturated pool. Measure time from request to stop separately from time spent joining and releasing resources. Record peak queued jobs, retained bytes and edit-to-run cost before considering fibres or compiler-generated suspension.
+
+## 18. Runtime and scheduler
+
+Start with native stacks, a bounded CPU worker pool, separate capacity for blocking calls and an event loop for sockets and timers. **A child keeps its resources until cleanup finishes. A worker gives up its right to execute Flint code before it sleeps.** These rules let a sibling run without invalidating a pointer that C still holds.
+
+Consider [the ten dashboard calls](#ten-independent-calls-can-return-ten-different-types). The profile request blocks in C, eight calls succeed and the activity request fails. `task.try_all` must notice the failure while the profile is still running. It can request cancellation immediately, but it can't return until the profile has stopped using its inputs.
+
+The experiments below used small C programs on Linux x86-64. They tested individual scheduling decisions, not a complete runtime.
+
+### Ten calls need four different limits
+
+| Resource | What uses it | When it becomes available again |
+|---|---|---|
+| Group slot | One invocation, including waits inside it | The child finishes cleanup. A map can then admit another input. |
+| CPU permit | One thread executing scheduled Flint code | The thread parks, enters a declared blocking region or finishes. |
+| Native thread and stack | A running call chain, including a synchronous wait | The call chain returns to the worker loop. Lending a permit doesn't free the stack. |
+| External capacity | A blocking job, connection, buffer or I/O registration | The operation and its outstanding callbacks stop using that resource. |
+
+Set the number of CPU permits from the host's effective CPU allowance. Let an embedding application override it. Count the calling thread if it participates. Cap runtime threads and blocking jobs separately, and bound retained bytes as well as queue length. A database pool with four connections can limit progress even when `task.map` allows ten calls in flight.
+
+[Go's scheduler](https://github.com/golang/go/blob/master/src/runtime/HACKING.md#gs-ms-ps) separates goroutines, OS threads and the right to execute Go. [Blood's task service](https://github.com/anomalyco/blood/blob/v0.0.26/std/tasks.blood#L519-L562) distinguishes execution width from the number of threads that can hold live jobs. Flint can use both distinctions without moving stacks.
+
+### A join should run the work it needs
+
+Start with a mutex, a ready queue and a condition variable. Give each child a stable record that its parent can unlink directly. Register the child, its captures and its result slot under the same lock that closes admission. A worker claims the record once and releases the lock before running user code. Never call a destructor or interrupt hook under the scheduler lock.
+
+1. For `task.await`, claim the requested child if it's ready and can run here. For a group, take an eligible child in that group. If another worker took the child, look for ready descendants before sleeping.
+2. If none can run here, register the wait, return the CPU permit and recheck the condition under the lock. [Remember a wake that arrives before sleep](#a-bounded-pool-must-make-progress-while-parents-wait). Wake for eligible work, completion or cancellation. A cancelled parent still joins its children.
+3. Give returning threads a fair turn to reacquire a permit before resuming Flint. Take ordinary jobs in arrival order in the outer worker loop. Avoid recursively entering an unrelated parent just because it's first in the queue.
+
+With one and two CPU workers, we forced every parent to wait passively with one leaf per worker still queued. Allowing parents to claim their leaves broke the stall. A second test queued independent parents on one worker. Each parent spawned one leaf and joined it. All 20 runs checked the returned values.
+
+| Parents queued | Deepest nesting when helping the oldest job | When helping the requested child |
+|---:|---:|---:|
+| 8 | 9 | 2 |
+| 64 | 65 | 2 |
+| 512 | 513 | 2 |
+| 4,096 | 4,097 | 2 |
+
+At 4,096 parents, the distance between the outermost and deepest worker frames was 655,360 bytes versus 160 bytes with GCC 14.2, `-O2` and frame pointers. This measures the span between two frames, not total stack use. Genuine recursive task trees still consume stack. Guard native stacks and stop expanding recursive work before exhausting them. A depth limit alone can't make a queued dependency run.
+
+[Rayon's join](https://github.com/rayon-rs/rayon/blob/main/rayon-core/src/join/mod.rs) runs one branch locally and lets other workers steal the second. Try per-worker queues if measurements show contention on the shared lock. Keep a global queue for external submissions and check it periodically for older work. Stealing can't help when all workers are blocked in C.
+
+### Moving a blocking read can still strand the caller
+
+We held pipe reads behind a gate, then submitted an independent CPU job with one and two CPU workers. The coordinator ran outside the CPU pool. Both pool sizes gave the same results.
+
+| Where the read ran | What the CPU worker did | Independent job |
+|---|---|---|
+| On the CPU worker | Blocked in `read` | Stayed queued throughout the 10 ms control interval. |
+| On a blocking thread | Submitted the read and waited passively for it | Stayed queued throughout the same interval. |
+| On a blocking thread that received the whole child directly | Remained available | Finished before the test opened the gate. |
+
+If the parent itself runs on a CPU worker, it must still give up its permit before sleeping. We forced a child to return from C and need the only permit for cleanup. When the waiting parent held that permit, the test detected the cycle and had to release it in all 500 controls. When the parent lent the permit before sleeping, all 500 runs finished unaided. Address, undefined behaviour and thread sanitizer runs reproduced the result.
+
+In a separate ten-child test, the first child lent its permit around a pipe read. A second thread ran the nine siblings, simulated refusal of an extra blocking request and signalled the pipe when the last child failed. In all 500 groups, each child recorded one cleanup. The pipe provided an explicit wake mechanism. [Some C libraries provide none](#cancelling-a-wait-doesnt-stop-a-foreign-call).
+
+Choose the execution rule in the binding. A C signature alone doesn't tell us whether a call blocks, calls back or needs a particular thread.
+
+| Call | Proposed execution rule |
+|---|---|
+| Bounded computation | Call directly and keep the CPU permit. Count CPU-intensive C as CPU work too. |
+| Known blocking operation at a child boundary | Submit an owned job directly to a bounded blocking queue. Keep substantial Flint computation on the CPU side. |
+| Blocking call inside an ordinary function | Reserve blocking capacity and a replacement thread if needed. Lend the permit, call C on the current thread and reacquire a permit on that thread before resuming Flint. |
+| Thread-affine library | Open, use and close the resource on its owning thread. Never let a helper steal a live statement. |
+| Unknown behaviour | Require a reviewed wrapper for scheduled use. |
+
+If the producer can wait safely, defer admission until capacity becomes available. If a synchronous caller can't reserve capacity without risking a cycle, fail **before entering C** through a fallible wrapper or group launch failure. Never invent a return value for an infallible binding. Reserve room for completion and cleanup at admission so a full submission queue can't block either.
+
+A synchronous callback needs a safe way back into Flint. Initially, allow only small native callbacks such as reading a cancellation flag while the thread has no permit. Reject a callback that would wait for a permit while C holds a lock needed by the permit holder. [Retained callbacks need an owned context](#a-retained-c-callback-needs-an-owner-even-on-failure) and an unregister or destructor protocol even when registration fails.
+
+### I/O readiness doesn't resume a native stack
+
+Start the event loop on demand. On Linux, use nonblocking descriptors, [level-triggered `epoll` with `EPOLLONESHOT`](https://man7.org/linux/man-pages/man7/epoll.7.html), a heap of monotonic deadlines and a wake descriptor for submissions and shutdown. Wake the poller when a new deadline precedes the one it's waiting for. Keep application code and heavy cleanup off the polling thread.
+
+Try the operation first. On `EAGAIN`, register the wait and arm interest, accounting for cancellation during registration. A notification lets the operation retry. It can still return `EAGAIN`. Preserve partial reads and writes, rearm if necessary and serialize competing readers of one stream.
+
+The poller serviced a third pipe while two reader threads were occupied. Among 1,024 nonblocking pipes it found the ready last pipe. After we read one byte, the second unread byte triggered another notification only after we rearmed the registration.
+
+An event **already copied into a batch** can outlive its registration. We deleted the registration, closed the descriptor and forced the OS to reuse its number before processing the event. A descriptor-only lookup matched the wrong operation in all 1,000 trials. Checking a generation rejected every stale event and accepted all 1,000 fresh notifications. We forced this ordering to test correctness, not to estimate its frequency.
+
+Put a slot and generation in the event token. Validate both and acquire a live reference under one lock before touching the operation. Invalidate the generation on retirement, prevent reuse on counter wraparound and keep buffers alive until all users release them. A generation check alone can't protect a dangling pointer.
+
+How the runtime resumes work depends on where the unfinished computation lives:
+
+- An explicit runtime operation stores progress, owned buffers and a destination slot in a record. It can finish a child or enqueue its next step without keeping a thread per wait.
+- An ordinary `fetch_profile` that reads, parses and reads again has live native frames. It must keep its thread and lend its permit unless the runtime or compiler can suspend that call chain.
+
+For many concurrent connections, compare compiler-generated one-shot state machines with stackful fibres. State machines store only live values but complicate indirect calls, cleanup and incremental interfaces. Fibres preserve nested calls but need stacks, debugger and sanitizer support and rules for C frames. [OCaml Domainslib](https://github.com/ocaml-multicore/domainslib/blob/master/lib/task.ml#L53-L75) can register a captured continuation on a pending promise. Flint's proposed direct native ABI has no equivalent. Never suspend or unwind through arbitrary C frames.
+
+### A failure can stop new work before cleanup finishes
+
+Track two milestones per child: **outcome observed** and **resources released**. The first lets `task.try_all` cancel siblings promptly. Only the second removes a child from the join count. A cleanup error can turn success into failure. An ordinary `Error` value in `task.all` remains data.
+
+For the dashboard, allocate ten typed slots in source order. On the first observed failure, deadline or parent cancellation, record the primary cause under the group lock, close admission and mark descendants. Remove unclaimed jobs under the lock, then drop their captures outside it. The worker that claimed a job owns its cleanup. Report independent secondary errors in input order and drop untaken results once.
+
+Use the earlier of the local and inherited monotonic deadlines. Check cancellation at task entry, waits and bounded intervals in long Flint loops. Repeated requests can't skip a join. Defer cancellation during mandatory teardown. Keep an interrupt hook's target alive until the hook returns. If C can't be interrupted, wait for it. A hard termination deadline requires a separate process.
+
+Write the result slot before signalling completion under the mutex. The parent takes each initialized result once after synchronization. Keep borrowed inputs, providers and shared reference counts valid across worker handoffs. Restore the parent's cancellation context after helping a child. Pass `needs` providers explicitly so reusing a thread never changes service resolution.
+
+### Batch CPU work without admitting a batch of requests
+
+We checked 100,000 integer results against serial execution on two logical CPUs. Two persistent workers either split the input in half or claimed ranges from a shared atomic cursor. Each cell gives the median time in milliseconds over 63 trials. We ran three sets of 21 timed trials per policy, rotating the order after three warmups.
+
+| Policy | Cheap | Uniform | Expensive first eighth |
+|---|---:|---:|---:|
+| Serial | 0.353 | 7.318 | 8.126 |
+| Fixed halves | 0.270 | 4.769 | 8.054 |
+| Claim 1 item | 9.813 | 11.710 | 15.861 |
+| Claim 16 | 0.585 | 4.387 | 4.909 |
+| Claim 128 | 0.342 | 4.004 | 4.670 |
+| Claim 1,024 | 0.272 | 3.739 | 4.240 |
+
+The cheap and uniform cases used four and 64 rounds per item. The uneven case used 484 rounds for the first eighth and four elsewhere. Fixed halves left most of the expensive work on one worker. Claiming individual items cost more than serial execution here. The cheap one-item medians ranged from 1.422 to 12.748 ms across runs. These results don't establish a universal chunk size.
+
+Use a bounded number of runners for [`task.map` and `task.try_map`](#bound-the-number-of-calls-in-flight-for-collections). For CPU work, let each reserve a range and shrink claims near the tail. Check admission and cancellation before each invocation. Reserving an index doesn't authorize starting it after cancellation. Traverse linked lists once to produce indexed chunks. The result still needs space proportional to the output.
+
+For I/O, admit one new call as another finishes. Claiming 1,024 indices for a CPU loop must never translate into starting 1,024 requests with `concurrency: 10`.
+
+### A serial program should start no scheduler threads
+
+Precompile a small runtime per target for allocation, reference counting and failure reporting. Link task scheduling, blocking workers and platform I/O separately and initialize each on first use. Let a C host own a runtime instance and configure its limits. At shutdown, close admission, cancel and drain scopes, retire callbacks and join runtime threads. Don't unload code while C can still call it.
+
+Have [both native backends](#both-backends-consume-the-same-checked-program) emit the same internal child entry points, capture destructors and typed slot operations. Record placement and transfer contracts in Core IR. Verify in Owned IR that every exit joins before releasing protected values. Hide queue layouts behind a versioned runtime ABI. Changing queue policy should require only relinking. Changing callback retention or thread affinity must [recheck affected callers](#export-checked-contracts-and-keep-the-solver-local). Keep hidden scheduler arguments out of the public C ABI.
+
+**Next prototype:** run the ten-call dashboard under a deterministic executor and a real pool with one and two permits. Force cancellation during registration, job claim, callback entry and cleanup. Exhaust each capacity independently. Compare a serial CLI, nested CPU work, SQLite and many idle sockets. Record cold start, binary size, edit-to-run time, peak threads, stack memory, queue delay and the intervals from cancellation to observation and from observation to final release. Use measured stack costs and admission failures to decide whether Flint needs fibres or compiler-generated suspension.
+
+## 19. Fibres and continuations
+
+**Prototype stackful fibres for nested Flint calls that can suspend. Give the scheduler one single-use continuation per wait.** Keep CPU-only children on the worker stack. When a timer or I/O operation is the whole job, use an operation record. Ordinary Flint code shouldn't need `async` declarations or access to continuation handles.
+
+### A continuation describes what remains. A fibre stores it
+
+Suppose the profile request in [the ten-call dashboard](#ten-independent-calls-can-return-ten-different-types) calls this helper. The group owns the socket and both reads return a `Result`.
+
+```gleam
+fn read_profile(socket) {
+  use header <- result.try(read_header(socket))
+  let size = content_length(header)
+  use body <- result.try(read_exactly(socket, size))
+  decode_profile(header, body)
+}
+```
+
+If the second read stalls halfway through the body, [the event loop](#io-readiness-doesnt-resume-a-native-stack) can tell us when to retry. To finish the call, we still need the header, the partially filled buffer, the socket borrow, the error path and any pending cleanup. The continuation covers that work up to a boundary called the **delimiter**. Here the delimiter is the child entry point. The scheduler and the other nine calls stay outside it.
+
+| Representation | What survives a wait | Main cost |
+|---|---|---|
+| Native thread | The call chain on its OS stack | Lending a CPU permit still leaves the thread occupied. |
+| Stackful fibre | A private stack and the registers needed to return to it | The thread can run another task, but each fibre needs stack space and each target needs switching code. |
+| Generated stackless frames | A resume position, live values and cleanup state for each suspending call | The compiler must transform the path from the wait to a resumable boundary, including indirect calls. |
+| Explicit operation record | Progress and ownership for a known operation | The record can't restore an arbitrary caller. |
+
+[OCaml implements continuations with fibres](https://ocaml.org/manual/5.3/effects.html). A handler delimits a chain of stack segments. Capturing detaches the chain and resuming links it back without copying every frame. [Growing a segment](https://github.com/ocaml/ocaml/blob/5.3/runtime/fiber.c#L507-L575) can still require copying it. Flint can use one-shot continuations internally without exposing general effect handlers.
+
+Each suspension creates a fresh right to resume. A task can wait a thousand times, but replaying any one continuation could consume a buffer or finalize a SQLite statement twice. Abandoning it could skip cleanup. The scheduler must prevent a second resume and keep an owner responsible for completing or cancelling every suspended computation.
+
+### Generated frames used less memory for shallow waits
+
+We parked 8,192 tasks on one Linux x86-64 thread. Each recursive level kept a value needed on success and a cleanup guard needed on both paths. The leaf accepted 128 synthetic events and suspended again after each one. At the final wake, every third task took the cancellation path. We checked results, suspension counts, inner-to-outer cleanup exactly once and matching coroutine allocations and frees.
+
+The table shows the increase in resident anonymous memory at the first wait, in MiB. We measured `Anonymous` in `/proc/self/smaps_rollup`, including task records and allocator overhead. Each C++20 configuration used `-O2`, one warmup and nine measured runs in fresh processes pinned to one CPU. We shuffled the order and report medians.
+
+| Live calls per task | GCC 14.2 frames | GCC 14.2 fibres | Clang 19.1 frames | Clang 19.1 fibres |
+|---|---:|---:|---:|---:|
+| 1 | 1.32 | 32.44 | 1.07 | 32.44 |
+| 16 | 14.44 | 32.44 | 10.44 | 32.44 |
+| 128 | 112.44 | 96.44 | 80.44 | 64.44 |
+| 1 after using a 16 KiB temporary | 1.33 | 160.44 | 1.08 | 160.44 |
+
+Each [Boost.Context 1.83 fibre](https://github.com/boostorg/context/blob/boost-1.83.0/src/asm/jump_x86_64_sysv_elf_gas.S) had a fixed 64 KiB stack and a 4 KiB guard page. Together these reserved 544 MiB of virtual address space. Untouched pages didn't count towards resident memory. The measurement excludes page tables and kernel bookkeeping.
+
+The coroutine version allocated one frame per non-inlined recursive call. GCC requested 104 bytes per frame and Clang 72. At depth 128 that meant 1,048,576 allocations. **Fibres used less resident memory at that depth under both compilers.** Inlining, pooling frames or keeping different values live could change the result. Don't use 128 as a switching threshold.
+
+In the last row, a helper touched four pages of a local buffer and returned before the first wait. We verified the page offsets in both compilers' machine code. The fibre stacks retained an extra 128 MiB across the group. On these downward-growing stacks, discarding whole unused pages below the saved context with [`MADV_DONTNEED`](https://man7.org/linux/man-pages/man2/madvise.2.html) brought usage back to 32.44 MiB without changing the reservation. Reusing those pages would fault them back in. Try reclamation on long idle waits before considering it on every yield.
+
+In a separate native OCaml 5.3 probe, we captured 8,192 continuations, forced a major collection and consumed them in reverse order. At depths 1, 16 and 128, median increases across nine processes per depth were 7.50, 26.13 and 118.35 MiB. In each run, 5,461 returned normally and 2,731 received `discontinue` with cancellation. Every level released once in reverse order. The code, allocator and garbage collector differ from the C++ experiment, so these figures describe a separate segmented-stack implementation.
+
+### Resuming a leaf and completing a chain have different costs
+
+The driver resumed the leaf directly without polling its callers. One round trip supplied a value, updated a sum and returned to the driver at the next wait. For each GCC 14.2 run, we divided creation and cleanup time by 8,192 tasks and round-trip time by 1,048,576 events. The table reports the median of those averages across nine runs. Cleanup includes unwinding and freeing coroutine frames but excludes unmapping the shared stack arena.
+
+| Live calls | Storage | Create to first wait | Resume and wait again | Final wake and cleanup |
+|---:|---|---:|---:|---:|
+| 1 | Generated frames | 95 ns | 5.3 ns | 13 ns |
+| 1 | Fibre | 5,281 ns | 31.0 ns | 74 ns |
+| 16 | Generated frames | 1,018 ns | 11.9 ns | 587 ns |
+| 16 | Fibre | 5,277 ns | 33.2 ns | 526 ns |
+| 128 | Generated frames | 7,908 ns | 13.4 ns | 3,301 ns |
+| 128 | Fibre | 8,807 ns | 31.0 ns | 2,080 ns |
+
+Repeatedly resuming a single shallow task took 4.5 ns per round trip for generated frames and 9.4 ns for a fibre with GCC. That understates the cost of rotating among stacks. With 8,192 shallow tasks, Clang measured 4.2 ns and 30.5 ns respectively. Fibre startup included setting up fresh guarded stacks rather than reusing a pool. These tests exclude sockets, scheduler contention, cross-thread wakes and application payloads. They don't predict request latency or build speed.
+
+### A wake must wait for the original worker to let go
+
+Suppose worker A registers a socket, readiness fires and worker B immediately resumes the task. A may still be saving registers onto the stack B is restoring. [Allowing only one wake](#a-bounded-pool-must-make-progress-while-parents-wait) doesn't prevent this overlap. Use the same handoff for fibres and generated frames:
+
+1. Try the operation while A owns execution. If it succeeds, return directly without allocating a wait record.
+2. Under the wait lock, assign a fresh generation and register interest. Check for prior cancellation. A notifier can record a pending wake but can't yet publish runnable work.
+3. Switch to the scheduler stack or return `Pending` from the generated step. Only then commit the handoff under the lock. Queue a pending wake once or mark the task parked. Return the CPU permit if the worker sleeps or hands it off.
+4. For a parked task, the first valid notifier queues one ticket. Validate the task and wait generation while holding a live reference. A late event from the header read mustn't wake the body read. Record cancellation independently even if readiness won.
+5. One eligible worker claims the ticket and a CPU permit, restores task context and checks cancellation. Retry the operation or enter cleanup. A retry that would block starts a new wait generation.
+
+We enumerated all 24 orders of four atomic actions after registration: readiness, cancellation, handoff completion and a second worker checking the queue. A final drain consumed remaining tickets. The model assumes sequential consistency. One ordering can exhibit more than one fault.
+
+| Policy | Orders with early execution | Orders with no wake | Orders with two tickets |
+|---|---:|---:|---:|
+| Queue both signals | 6 | 0 | 24 |
+| Queue the first signal immediately | 6 | 0 | 0 |
+| Ignore signals before handoff, then take the first | 0 | 8 | 0 |
+| Remember the first signal and publish only after handoff | 0 | 0 | 0 |
+
+These counts identify counterexamples. They don't estimate probabilities or prove the native implementation correct. Stress-test memory ordering, reclamation, deregistration and delayed callbacks before replacing the lock.
+
+### Cancellation can itself require another wait
+
+Resume a cancelled task on its checked cleanup path. Stop admission, signal children, retire I/O registrations and join outstanding users before releasing borrowed storage. Draining a nested group can itself suspend. Give that wait a fresh ticket, defer repeated cancellation during mandatory cleanup and preserve independent cleanup errors.
+
+A generated `destroy` entry point can't discharge a foreign job that still uses the frame. In [the OCaml cleanup probe](#a-clock-doesnt-need-to-suspend-its-caller), abandoning a continuation ran zero cleanups. Resuming or discontinuing it ran one. Reference counting alone can't decide when external work has finished.
+
+Keep the task's cancellation context and providers with it. Initially resume each fibre on its original worker. Other workers may take unstarted transferable jobs. Migration requires the [entire suspended state to be safe on another worker](#a-borrow-must-outlive-the-join-and-be-safe-on-the-worker), including providers, cleanup hooks, thread-local assumptions and live C handles. Keeping an address stable and keeping execution on one thread solve different problems. Neither guarantees exclusive access.
+
+### A C callback is a suspension boundary
+
+We called native OCaml through a C stub using `caml_callback_exn`. In 500 runs per path, an outer handler caught the effect on a direct call and after C returned. Performing the effect inside the callback with only the outer handler produced `Effect.Unhandled` in all 500 attempts. A handler inside the callback succeeded while C was active. Each path ran cleanup once. [OCaml clears the stack parent at callback entry](https://github.com/ocaml/ocaml/blob/5.3/runtime/callback.c#L46-L74).
+
+For Flint, require ordinary C exports and callback bodies to be non-suspending. If a callback reaches a socket wait through a helper, show the call path in the diagnostic. An asynchronous C library can retain an owned context and post a completion to the runtime. Even a callback that fires synchronously during registration must obey the handoff rule.
+
+A blocking C call still occupies its OS thread. Keep [section 18's blocking pool and permit rules](#moving-a-blocking-read-can-still-strand-the-caller). Run foreign code of unknown stack depth on a suitable native stack. Review wrappers for short direct calls. Never capture, move or unwind through arbitrary C frames. [Go's C bridge](https://github.com/golang/go/blob/master/src/runtime/cgocall.go) illustrates the coordination needed to switch stacks and re-enter the scheduler.
+
+### Choose the stack before entering the child
+
+A fibre lets `read_profile` call ordinary helpers without turning each caller into a state machine. Choose the fibre before entering a child that might suspend, even when its first read usually succeeds. By the time the second read stalls, the caller's frames already exist. A synchronous host can explicitly drive a task boundary and wait for its result. Don't run a nested event loop inside an arbitrary C callback.
+
+Keep a checked `may_suspend` fact separate from `needs` and from whether a C call may block. Infer it within private call groups. Publish a stable bound for public functions and callback positions. A synchronous callback can fill a slot that permits suspension. The reverse is unsafe. A helper that only invokes its argument can inherit that argument's bound. Treat unknown callbacks conservatively.
+
+Fibres move work from the compiler to the runtime. Each target needs stack switching, overflow checks, stack traces and [sanitizer hooks](https://github.com/llvm/llvm-project/blob/release/19.x/compiler-rt/include/sanitizer/common_interface_defs.h#L400-L440). A large frame can skip a guard page, so probe the stack or check capacity explicitly. Avoid copying stacks initially. [Go's stack growth code](https://github.com/golang/go/blob/master/src/runtime/stack.go) has to find and adjust internal pointers.
+
+### Generated frames would need one lowering for both backends
+
+For the stackless alternative, split checked IR at potential waits. Give each frame a state tag, caller link, live values and initialization flags for owned fields. At the body read, preserve the header and buffer owner, discard dead parser scratch and retain providers needed for cancellation. A borrow into a frame needs a stable address or an offset the runtime can reconstruct safely. [Rust's pinning rules](https://doc.rust-lang.org/std/pin/) explain the self-reference hazard.
+
+Emit start, resume and final disposal paths. A ready result continues directly. A pending child saves its caller's return position and hands control back to a loop. Resume the leaf and pass completed results towards the root iteratively, so deep completion doesn't rebuild the chain on the worker stack. [Verify each resume and cancellation edge in Owned IR](#insert-ownership-backwards-and-verify-it-forwards). Use [LLVM's coroutine lowering](https://llvm.org/docs/Coroutines.html#switched-resume-lowering) as a reference. The direct development backend must provide the same semantics without running LLVM.
+
+An opaque callee-owned frame keeps its size out of [callers' cache keys](#what-makes-a-caller-reusable) at the cost of allocation. Embedding it in a caller can save allocations but creates a layout dependency. Recursive cycles need indirection. Adding a live header field should invalidate only code that depends on the changed layout. Changing a public suspension bound must revisit callback checks and task placement under either design. **Faster incremental builds with fibres remain a hypothesis.**
+
+**Decision test:** implement the same two-read child on guarded fibres and generated frames. Run the ten-call dashboard, many idle connections, deep recursion and cancellation during a nested join. Measure resident and reserved memory, time to first wait, 99th-percentile wake-to-run and cleanup latency, binary size and edit-to-run time after both kinds of edit. Prefer generated frames if shallow connections dominate and fibre memory exceeds the workload budget. Prefer fibres if nested direct calls and localized rebuilds outweigh the stack cost. Choose one general suspension mechanism alongside explicit operation records.
+
+## 20. Growing and segmented stacks
+
+**Prototype a contiguous fibre stack that grows in place up to a hard limit.** Reserve a range of addresses when the fibre starts, make more of it writable as calls need space and reclaim unused pages on long idle waits. This keeps live frames at stable addresses. If ordinary recursion routinely exceeds the reservation, compare linked segments before increasing every fibre's allowance.
+
+[Section 19](#19-fibres-and-continuations) gives the scheduler one right to resume each wait. That rule applies however we store the stack. The experiments here ran on Linux x86-64 with 4 KiB pages.
+
+### Where the decoder returns determines what the next call costs
+
+Suppose a parser holds a pointer into its caller's buffer. Its inner loop calls a decoder that needs another 2 KiB. Only 1 KiB of writable stack remains.
+
+| Strategy | First call | Next iteration at the same depth |
+|---|---|---|
+| Fixed writable range | Refuse the call at the limit. | The same limit applies. |
+| Grow in place | Make more pages writable inside the reservation, if space remains. | Call normally while those pages stay writable. |
+| Copy and grow | Move live frames to a larger block and repair references. | Call normally until the stack shrinks or fills again. |
+| Link a segment | Save the return path and start the decoder on another block. | Cross again if the loop still runs on the old block. |
+
+A spare segment saves an allocation but leaves the loop on the old stack. Larger segments can shift the problem to a different depth. Moving the loop itself to a fresh segment once can help if the compiler can identify a safe entry point.
+
+We compiled a recursive caller and a leaf with GCC 14.2 at `-O2 -fsplit-stack`. GCC reported 304 bytes of stack per caller and 1,944 bytes for the leaf. After warming the chain, we varied the number of live callers from 1 to 160 and called the leaf 32,768 times at each depth. We compared libgcc's current segment in caller and leaf, checked a pointer into the caller and its value, and verified the sum on return.
+
+At 22–23 depths per run, every iteration crossed. At the other depths none did. With 32 callers the leaf stayed on the same segment in all nine runs per policy. With 34 it crossed in every run. With 40 it stayed on the same segment again. The exact boundaries varied between processes, so we grouped depths by observed crossing within each process. The table gives the median of nine process medians per policy on one pinned CPU.
+
+| Signal policy | Same segment | Cross and return |
+|---|---:|---:|
+| Default libgcc | 3.1 ns | 697.8 ns |
+| Signals blocked up front, libgcc masking disabled | 3.1 ns | 18.6 ns |
+
+[libgcc reuses segments that fit](https://github.com/gcc-mirror/gcc/blob/releases/gcc-14.2.0/libgcc/generic-morestack.c#L586-L676) and [changes the signal mask around stack switches](https://github.com/gcc-mirror/gcc/blob/releases/gcc-14.2.0/libgcc/config/i386/morestack.S#L327-L410). The control shows how much the signal policy matters. Blocking signals up front isn't a general solution for a runtime embedded in a C program. Neither timing predicts the cost of a Flint switch.
+
+For a segmented prototype, allocate a block large enough for the frame, stack arguments and switching space. Save the previous stack pointer, limit and return address in a link record. Preserve register arguments and transfer stack arguments without creating a second owner. On return, preserve the result and switch back before recycling the block. A tail call must reuse or replace the link so a tail-recursive loop doesn't accumulate blocks.
+
+If the decoder suspends, the continuation owns the whole chain. Stack traces must follow the links. Cancellation must run cleanup across them in order, even when cleanup suspends again. Count unused space in live blocks and limit the pool of spare blocks by bytes.
+
+### Copying a stack requires more than a lifetime proof
+
+[Go switched from segmented to contiguous stacks](https://go.dev/doc/go1.3#stacks) to avoid repeated crossings. Go 1.24.4 [doubles capacity as needed](https://github.com/golang/go/blob/go1.24.4/src/runtime/stack.go#L1077-L1116), then [copies live frames and adjusts pointers](https://github.com/golang/go/blob/go1.24.4/src/runtime/stack.go#L858-L955), including references in channel wait records. With repeated doubling and no shrinking, the total bytes copied stay below the final capacity. A single call can still copy nearly the whole live stack while both allocations exist.
+
+We ran 256 goroutines through 193 nested calls each, with a 1 KiB local array per call. Each goroutine kept a pointer to an element of an outer array. In all nine runs, **all 256 elements changed address during growth**, yet typed reads and writes through the pointers still worked. We compared address bits without converting them back to pointers. When we passed the element to a short cgo call before recursion, none changed address. Go's escape diagnostics showed that the compiler moved the exposed array to the heap. C retained nothing.
+
+With automatic collection disabled, `StackInuse` stayed 64 MiB above baseline after the first group unwound to a shallow wait. Seven forced collections reduced the difference to 32, 16, 8, 4, 2, 1 and 1 MiB. With stack shrinking disabled it stayed at 64 MiB. This measures allocator spans, not resident memory. [Go checks safety and utilization before halving a stack](https://github.com/golang/go/blob/go1.24.4/src/runtime/stack.go#L1145-L1237).
+
+Flint can [prove a parent's local outlives a child](#a-borrow-must-outlive-the-join-and-be-safe-on-the-worker) without knowing where the child stored its address. Reference counts supply neither a map of those pointers nor a collection cycle to trigger shrinking. Both backends would need precise relocation information at growth points and a way to handle external aliases, such as placing exposed values in stable storage. Moving a frame must transfer ownership without retaining or dropping its contents twice.
+
+[OCaml 5.3 combines linking and copying](https://github.com/ocaml/ocaml/blob/5.3/runtime/fiber.c#L507-L575). An effect handler links stacks to delimit a continuation. Running out of room can still require copying the current stack and repairing exception links, optional frame pointers and C stack records.
+
+### Wider reservations use more page tables even at the same live depth
+
+We parked 8,192 Boost.Context 1.83 fibres in one arena. Each had a 4 KiB inaccessible guard, a fully writable stack range and one touched stack page. We measured changes in `VmSize`, `Anonymous` from `/proc/self/smaps_rollup` and `VmPTE`. Unlike [the suspension experiment](#generated-frames-used-less-memory-for-shallow-waits), we allocated task records before the baseline. The table gives medians across nine fresh processes per size.
+
+| Writable range per fibre | Virtual space including guards | Resident anonymous memory | Page tables |
+|---|---:|---:|---:|
+| 64 KiB | 544 MiB | 32 MiB | 1.07 MiB |
+| 256 KiB | 2,080 MiB | 32 MiB | 4.07 MiB |
+| 1 MiB | 8,224 MiB | 32 MiB | 16.09 MiB |
+| 2 MiB | 16,416 MiB | 32 MiB | 32.06 MiB |
+
+Spacing the touched pages farther apart required more [page tables](https://docs.kernel.org/mm/page_tables.html). Alternating guards and writable ranges added 16,383–16,384 mappings even in one arena. Check the host's mapping limit, address space and [commit policy](https://docs.kernel.org/mm/overcommit-accounting.html) before admitting work. This host used heuristic overcommit. A private writable range can count against the commit limit before its pages become resident.
+
+At 256 KiB per fibre, a helper touched four extra pages and returned before each wait. Keeping the pages took 160 MiB of resident anonymous memory across the group and **139 ns** per resume, touch and park. Discarding them after every park with [`MADV_DONTNEED`](https://man7.org/linux/man-pages/man2/madvise.2.html) brought memory back to **32 MiB** but took **5.97 µs** per cycle, with four minor page faults instead of zero. Each figure is the median of nine runs averaging eight rounds over all fibres. The second timing includes the discard. We deliberately reused the pages immediately.
+
+Reclaim only whole dead pages below the saved context on a downward-growing stack. Claim the parked stack exclusively under [the handoff protocol](#a-wake-must-wait-for-the-original-worker-to-let-go). Record racing wakes and defer resumption until reclamation finishes. Preserve saved registers, any scratch space the calling convention requires and some room for recent usage. Discarding pages leaves the reservation and write permissions intact.
+
+### Check capacity before the callee takes ownership
+
+Try a **256 KiB reservation plus a 4 KiB guard, with 16 KiB initially writable**. These are prototype settings, not language limits. Compare against making the entire range writable at creation. That avoids later protection changes while still letting the OS supply physical pages on demand.
+
+1. After register allocation, account for spills, alignment, outgoing arguments, return addresses and space to switch stacks. Check the required space before adjusting the stack pointer or spilling into unchecked memory. A large frame can jump over a guard. Keep dynamically sized buffers off the fibre stack initially.
+2. If the frame won't fit, save incoming arguments in bounded space and switch to the scheduler stack. Double the writable range with [`mprotect`](https://man7.org/linux/man-pages/man2/mprotect.2.html) until the request fits or reaches the cap. Update the limit only on success. Retry entry without evaluating arguments again. Keep the worker's exclusive right to run the fibre throughout growth.
+3. Keep the check in the callee so a private frame-size edit changes only its own code and unwind records. If the compiler relies on a caller's spare space to remove a check, [track that dependency](#what-makes-a-caller-reusable). Both the direct emitter and LLVM must check the final machine frame. A check in the IR body can run after the machine prologue has already used the stack.
+
+A hand-written x86-64 prologue switched to a native driver for each extension. With 1 KiB per recursive call and 4 KiB set aside for switching, 193 calls required four extensions. **251 calls fit. The prologue refused the 252nd before entering its frame.** We requested 1–301 calls with normal growth and with refusal injected at each of the four extensions. All 1,505 cases checked caller references and return order. Of those, 471 completed, 50 hit the cap and 984 encountered an injected refusal.
+
+The probe returned a status through simple frames. It didn't have to join a child or run a C finalizer. [Section 21](#21-stack-exhaustion-and-cleanup) tests how a fibre can wait during cleanup after a checked refusal and explains why recovery from a guard fault remains unsafe.
+
+### The C bridge must work with every linker
+
+We linked a GCC split-stack caller to an ordinary C object. All three binaries returned the expected values. In the direct caller's prologue, LLD 19.1.7 routed execution through `__morestack_non_split`. GNU ld.bfd 2.44 and mold 2.37.1 kept `__morestack`. For the function-pointer call, all three kept the ordinary split check. The tiny C function didn't test exhaustion. [GCC documents the risk of mixing the two calling conventions](https://gcc.gnu.org/onlinedocs/gcc-14.2.0/gcc/Instrumentation-Options.html#index-fsplit-stack).
+
+Keep [mold available for full links](#how-mold-lld-and-gnu-ld-compare). Make the bridge switch to a suitable native stack for foreign code of unknown depth, including calls through function pointers. Blocking calls still need the blocking pool. [Callbacks can't suspend across C](#a-c-callback-is-a-suspension-boundary), and asynchronous libraries need an owned context. A stable address doesn't grant C permission to retain a borrow.
+
+**Decision test:** compare fully writable stacks, staged growth and pooled segments under the same memory limits. Run the two-read client, a recursive parser that repeatedly crosses a boundary and a cancelled nested group with a live C job. Track peak live depth, failed admissions, resident memory, page tables, mappings, 99th-percentile wake and cleanup latency, and edit-to-run time. Verify stack traces, sanitizer hooks and both backends' final prologues. If shallow idle clients dominate memory, revisit generated frames or operation records. Changing growth policy won't remove the first resident page.
+
+## 21. Stack exhaustion and cleanup
+
+**Start with a fatal fallback. Allow a task to recover from a checked refusal only when every remaining cleanup step can run within the available space.** The [entry check](#check-capacity-before-the-callee-takes-ownership) can refuse a call while the caller, its arguments and its return path are intact. A guard fault can happen halfway through a mutation or inside C, when the runtime can't tell which ownership transfers completed.
+
+| Event | Proposed response |
+|---|---|
+| The runtime can't reserve a new fibre or its cleanup records. | Reject admission before publishing the child. Return or release its captures according to the admission contract. |
+| A frame exceeds the cap or growth fails with the old stack intact. | Stop normal work. If cleanup has a verified path, run it and report failure at the task boundary. Otherwise terminate the process. |
+| A cleanup operation returns an ordinary error. | Record it and continue cleanup. [Never retry a consumed handle](#cleanup-can-fail-after-consuming-a-handle). |
+| A guard page faults, foreign code exhausts its native stack or mandatory cleanup itself runs out of space. | Terminate the process without a cleanup guarantee. Don't resume the continuation. |
+
+An [alternate signal stack](https://man7.org/linux/man-pages/man2/sigaltstack.2.html) gives a handler space for a minimal diagnostic. [Rust 1.85.1's Unix handler](https://github.com/rust-lang/rust/blob/1.85.1/library/std/src/sys/pal/unix/stack_overflow.rs#L97-L114) checks the fault address against a known guard before reporting overflow and aborting. When embedding Flint, coordinate with the host instead of replacing its handlers or treating every segmentation fault as stack exhaustion.
+
+### Only the immediate caller owns a refused argument
+
+Suppose a chain of decoders passes an owned buffer from one call to the next. The deepest caller prepares the buffer but the next frame won't fit. That caller still owns the buffer. Its own caller already handed the buffer over. If both see the same refusal and drop it, the second drop is invalid.
+
+Give [the ownership verifier](#insert-ownership-backwards-and-verify-it-forwards) three control-flow edges for an internal call. These don't change the source-level return type.
+
+| Outcome | Did ownership transfer? | What the caller does |
+|---|---|---|
+| Returned normally | Yes | Continue with the initialized result, including an ordinary `Error` value. |
+| Refused before entry | No | Drop the prepared argument once. Tell the next caller up that this call failed after entry. |
+| Failed after entry | Yes | Release only the caller's remaining owners. Don't read the result slot. |
+
+**Never forward a refusal unchanged through an entered frame.** A successful retry after growth must neither evaluate arguments again nor transfer them twice. Both native backends must preserve the distinction for indirect calls and hidden return buffers. A tail jump that removes the caller needs a forwarding stub or proof that the refusal path still discharges its obligations. Disable that optimization until the compiler can provide one.
+
+### Cleanup stops at the frame the worker still borrows
+
+We ran a SQLite 3.46.1 query on a worker thread. Its callback held a pointer to an integer in the first or deepest recursive fibre frame and waited at a barrier. In the interrupt case, we made the callback read the integer **after** the fibre ran out of room and the driver requested cancellation. The owner had to keep the integer alive until the worker finished.
+
+The Linux x86-64 probe used a guarded 64 KiB Boost.Context 1.83 fibre. A hand-written entry stub checked for a 1 KiB frame allowance plus 4 KiB of switching space. GCC 14.2 and Clang 19.1 at `-O2` both admitted 73 recursive bodies and refused the 74th. These limits belong to this probe. Each row covers 50 trials per compiler and owner position.
+
+| Worker outcome | Trials | Observation |
+|---|---:|---|
+| Finished before refusal | 200 | Cleanup didn't need to wait. |
+| Finished normally after refusal | 200 | The owner parked until the callback read its value and the worker finished. |
+| Interrupted after refusal | 200 | The callback still read its value. Step and finalize both returned `SQLITE_INTERRUPT`. |
+| Callback reported an independent error after refusal | 200 | Step and finalize returned `SQLITE_ERROR`. The stack failure remained primary. |
+| Last fitting call, no refusal | 200 | Normal return still waited for the borrower. |
+
+When frame 1 owned the integer, 72 inner frames could return before the wait. When frame 73 owned it, **all 73 frames had to stay live**. In the three delayed refusal cases the driver recorded three more cancellation requests while the fibre was parked. In the interrupt case it also repeated [`sqlite3_interrupt`](https://www.sqlite.org/c3ref/interrupt.html). No request discharged the join.
+
+All 1,000 cases checked the borrowed value, simulated ownership tokens, inner-to-outer release order, one [finalization](https://www.sqlite.org/c3ref/finalize.html), no live statement and connection reuse. The driver used barriers and a blocking thread join on its own stack. This tested lifetime and ordering. It didn't test scheduler progress, arbitrary races or a nonblocking join.
+
+For Flint, [record the first cause and close admission](#a-failure-can-stop-new-work-before-cleanup-finishes) before cleanup finishes. Run the generated cleanup blocks for initialized owners only. At a borrowed frame, register a mandatory join using [the one-shot handoff](#a-wake-must-wait-for-the-original-worker-to-let-go). Defer repeated cancellation, resume once on the appropriate worker and end the borrow before releasing the owner. Jumping straight to the task root would skip those obligations.
+
+Only completed cleanup lets the parent finish its join. Treat exhaustion as a runtime failure even in `task.all`, which keeps application errors as data. Preserve an earlier failure or cancellation and record independent errors separately. Don't count the same SQLite error twice when finalization repeats the step status. If [C never returns](#cancelling-a-wait-doesnt-stop-a-foreign-call), the join may never finish. Bounding stack use doesn't bound elapsed time.
+
+### A finalizer can start and still run out of stack
+
+In native OCaml 5.3, each recursive level installed `Fun.protect`. Its finalizer recorded entry, optionally called a non-tail-recursive helper and recorded completion. With `OCAMLRUNPARAM=l=8k`, all 1,163 finalizers started in reverse order. Ten fresh processes per setting gave the same counts.
+
+| Extra recursive steps per finalizer | Finished | Started but didn't finish |
+|---:|---:|---:|
+| 0 | 1,163 | 0 |
+| 8 | 1,162 | 1 |
+| 32 | 1,158 | 5 |
+| 128 | 1,145 | 18 |
+| 512 | 1,090 | 73 |
+
+At a depth of 50, every finalizer finished even with 512 extra steps. Increasing the limit to `l=32k` let ordinary recursion reach 4,676 levels, but 74 finalizers still failed to finish at 512 steps. The outer handler saw `Fun.Finally_raised Stack_overflow` when cleanup overflowed, consistent with [OCaml's documented limitation](https://github.com/ocaml/ocaml/blob/5.3/stdlib/fun.mli#L45-L62).
+
+[Go 1.24.4 terminates on stack overflow](https://github.com/golang/go/blob/go1.24.4/src/runtime/stack.go#L1097-L1108). With a 64 KiB limit, all ten shallow runs printed a marker from a deferred function that called `recover`. All ten deep runs terminated without printing it. [OpenJDK reserves extra space for selected critical sections](https://openjdk.org/jeps/270). Letting arbitrary application code use that reserve would defeat its purpose.
+
+### A single drop can exhaust a fresh stack
+
+We built an acyclic graph with a 500,000-node spine and one leaf per node. Recursive reference-count release hit the guard on a fresh 64 KiB fibre in all 40 large runs: ten per compiler with and without a second owner halfway down the spine. An alternate-stack handler verified the fault address and exited the test process. Both recursive and iterative release passed the 256-node controls.
+
+**Use iterative release for plain reference-counted data from the outset.** In all 40 large runs the loop processed each of the million nodes exactly once. When a count reached zero, the loop reused the dead object's count field as a link to pending work. It needed no separate allocation per link. The list peaked at 500,000 pending nodes without sharing. With a second owner it peaked at 250,000 and left half the graph intact until the second release.
+
+This bounds call stack use, but a final drop can still take substantial time. The probe marked arena nodes reclaimed. It didn't test concurrent decrements, allocator behaviour, cycles or user destructors. [CPython also defers deep deallocation chains](https://github.com/python/cpython/blob/v3.13.5/Include/cpython/object.h#L417-L460).
+
+### Reserve space for switching before accepting a cleanup obligation
+
+Preallocate failure storage, wait links and any release bookkeeping before accepting an obligation. Keep enough space to switch stacks. Run foreign finalizers on a suitable native stack with the required thread affinity. Never run arbitrary callbacks on the scheduler's emergency stack.
+
+Enable recovery only where the compiler and runtime can account for every live cleanup, including nested joins. Keep the fatal fallback if cleanup requires an unbounded callback, an allocation that can't safely fail or more emergency space than remains. A parser can enforce its own nesting limit earlier and return an ordinary `Result` independently of machine frame sizes.
+
+**Decision test:** implement the three call outcomes in both backends. Inject failures on both sides of ownership transfers, during nested joins and inside cleanup. Test a final release shared across workers, a callback that never returns and low memory with no spare allocation. Measure successful-call overhead, code size, cleanup latency and edit-to-run time. The probes support restricted recovery after a checked refusal. They don't justify a general catchable stack-overflow exception.
+
+## 22. Iterative reference counting
+
+**Release plain data eagerly in a loop.** If a long release would monopolize a worker, let the scheduler run another task where suspension is already legal. Finish the release before the original task continues. Otherwise, references held by dead objects can force the next update to allocate replacements for data it could have reused.
+
+### The last owner starts the release loop
+
+The [ownership verifier](#insert-ownership-backwards-and-verify-it-forwards) accounts for each `copy` and `drop` on every control-flow path. A borrow adds no reference and requires a live owner. At runtime, a `drop` can trigger a cascade. Keep a private list of dead objects and one cursor identifying the object being scanned and its next slot.
+
+1. Decrement the count. If the previous count exceeded one, stop touching the object. Only the worker that changes one to zero may reuse the count word as a link. Preserve the layout, length and allocation metadata.
+2. Free a plain leaf immediately. Otherwise push the object onto a last-in, first-out list. Pop the next object only when there's no active scan.
+3. Visit each initialized owning slot once. Two fields pointing at the same child require two decrements. Skip scalars, borrows and unused capacity. Apply the same decrement and enqueue rules to each child without calling the loop recursively.
+4. Pause only after finishing a slot and saving the next index. Never reread a consumed slot: the allocator may already have recycled the child's address. Free the parent after its last slot. **Cleanup finishes only when both the cursor and the list are empty.**
+
+Generate a layout descriptor per type and a bounded scanner for irregular layouts. An owned array slice holds one reference to its backing storage. The storage owns its initialized elements. Use the same loop for nested arrays. Call stack use stays constant with graph depth, but pending objects still occupy memory and the loop must inspect every owning slot in each dead object.
+
+[Lean 4.19 links dead objects through their headers](https://github.com/leanprover/lean4/blob/v4.19.0/src/runtime/object.cpp#L246-L282) and [processes them in a loop](https://github.com/leanprover/lean4/blob/v4.19.0/src/runtime/object.cpp#L374-L386). Reserve a pointer-sized word for Flint rather than assuming spare address bits. [Koka 3.2.9](https://github.com/koka-lang/koka/blob/v3.2.9/kklib/src/refcount.c#L312-L451) stores the return path and scan position inside visited objects. Its large-vector path can still recurse. A single active cursor avoids that exception.
+
+### Traversal order changes how many dead objects wait
+
+We repeated the [million-node spine experiment](#a-single-drop-can-exhaust-a-fresh-stack) with individual allocations and calls to `free`. Each of 500,000 spine nodes owned a leaf and all but the last owned a successor. We also tested a full binary tree with 20 levels and an array of a million distinct leaves. The table shows the peak number of objects waiting on the list, excluding the active scan.
+
+| Release order | Spine and leaves | Binary tree | Array |
+|---|---:|---:|---:|
+| Last in, process successor first | 500,000 | 20 | 1,000,000 |
+| Last in, process leaf first | 2 | 20 | 1,000,000 |
+| First in, process leaf first | 2 | 524,288 | 1,000,000 |
+| Last in, free leaves immediately | 1 | 19 | 1 |
+
+Processing the successor first left every leaf waiting until the loop reached the end of the spine. Freeing leaves immediately helped on all three shapes. It gives no general bound for a wide array of non-leaves. A second owner halfway down the spine kept exactly 500,000 objects alive until its own release.
+
+GCC 14.2 and Clang 19.1 builds completed all four policies under a 64 KiB process stack limit, including a chain of 12,000 arrays with 256 references each to the next object. A separate check recomputed reachability and live counts after each of 131,072 root drops across 1,024 generated acyclic graphs.
+
+### An empty list can hide references that prevent reuse
+
+Two arrays shared 100,000 distinct leaves. We dropped the old array, paused its scan and simulated an update of every leaf in the live array. The probe kept each exclusive leaf and allocated a replacement for each shared one. At every pause below, the pending list was empty and the old array itself still awaited `free`.
+
+| Old slots released | Leaves reused | Replacements allocated | Outstanding allocations after the update |
+|---:|---:|---:|---:|
+| 1,000 | 1,000 | 99,000 | 199,002 |
+| 50,000 | 50,000 | 50,000 | 150,002 |
+| 99,999 | 99,999 | 1 | 100,003 |
+| 100,000 | 100,000 | 0 | 100,002 |
+
+After 1,000 slots, the active scan still owned 99,000 references. The outstanding allocations included both arrays, all 100,000 original leaves and 99,000 replacements. These counts measure allocation decisions, not bytes copied or resident memory.
+
+Keep compiler-directed reuse separate. It consumes a live, exclusive owner, transfers or drops the old fields and rebuilds compatible storage. A queued object belongs to the release loop. A count of one alone doesn't rule out a live borrow, an alias held by C or a shared descendant.
+
+### Count slots to give other tasks a turn
+
+One array held a million references to the **same** externally owned leaf. A budget of 1,000 objects let one call scan all million slots. Instead, we charged one unit per slot, including any immediate leaf free, and one per finished queued object. A 1,000-unit budget split the scan into 1,000 calls plus one final call to free the array.
+
+| Probe | Total release | 99th percentile slice | Longest slice |
+|---|---:|---:|---:|
+| Repeated leaf, object budget | 2.70 ms | One slice | 2.70 ms |
+| Repeated leaf, slot budget | 2.77 ms | 3.08 µs | 237 µs |
+| Spine, immediate leaf frees, uninterrupted | 12.77 ms | One slice | 12.77 ms |
+| Spine, immediate leaf frees, slot budget | 12.85 ms | 28.00 µs | 65 µs |
+
+Each column reports the median of 15 fresh processes per case on Linux x86-64 with GCC 14.2 `-O2`, glibc 2.41, one pinned CPU, local counts and per-object checks. Slices ran back to back without scheduler switches. In all 15 sliced repeated-leaf runs, the slowest call **only freed the array**. A budget limits work, not elapsed time. The 1,000-unit setting was experimental.
+
+Start with synchronous release. Where the [suspension rules](#a-c-callback-is-a-suspension-boundary) permit a yield, keep the cursor and list with the task and resume cleanup on the same worker. Preallocate the cursor and wait state. Never yield through C, under a runtime lock or from a non-suspending function. Defer repeated cancellation during mandatory cleanup. Keep scoped handles, callback deregistration and [joins with borrowers](#cleanup-stops-at-the-frame-the-worker-still-borrows) on their explicit cleanup paths. A foreign finalizer can block or fail.
+
+### Atomic decrements protect the header as well as the count
+
+Use non-atomic counts only for [proven thread confinement](#keep-ownership-checks-local-to-preserve-fast-builds). Publish transferable data with synchronization and start with atomic acquire-release decrements. Retain only through an existing owner, check for overflow before wrapping and forbid resurrection. [Rust's `Arc`](https://github.com/rust-lang/rust/blob/1.85.1/library/alloc/src/sync.rs#L2544-L2581) uses release decrements and acquires on the last drop, a possible later optimization. Weak references would need storage that outlives the payload. Leave weak upgrades and strong ownership cycles out of the first design.
+
+Two pinned workers each dropped a parent with two references to the same child. The child owned the same leaf twice. Each worker wrote a separate marker before dropping its parent. Both workers took the final child release across the trials, and the last worker always saw both markers. Each compiler's build processed 1,048,576 graphs and freed all 4,194,304 objects exactly once.
+
+AddressSanitizer and UndefinedBehaviorSanitizer together covered another 131,072 graphs. ThreadSanitizer covered 65,536. When we changed only the decrement to relaxed ordering, **ThreadSanitizer reported a race** between one worker writing the list link and the other worker's atomic decrement in the same word. An atomic count alone doesn't order those accesses. The successful runs don't prove the memory model.
+
+**Decision test:** compare eager release with task-bound slices under contention. Measure time to the next runnable task, time to join, outstanding bytes, missed reuse and allocator stalls. Consider background release only if it improves tail latency without accumulating memory or losing too much reuse. Revisit tracing if cycles or shared workloads dominate.
+
+## 23. Allocation and memory reuse
+
+**Keep `Array` contiguous, reuse exclusive storage and start with the host allocator.** Prototype a separate persistent vector for programs that keep many versions. Ordinary arrays should be able to lend C a contiguous range of compatible elements without first copying them.
+
+The compiler can tell when a function makes its last use of a value on a particular path. The runtime may still need to check whether another owner can observe the storage. Neither tells us when the allocator will return pages to the operating system.
+
+### Check the whole path to a write
+
+Consider `let revised = array.set(prices, i, price)`. If the caller still needs `prices`, the update must preserve it. Even at its last use, another owner might hold a snapshot. For a flat array, check the backing allocation. For an array stored as a directory of pointers to blocks, either count alone can mislead us.
+
+| Directory count | Target block count | Why the update needs a copy |
+|---:|---:|---|
+| 2 | 1 | Two snapshots share one directory. Only one pointer from that directory contributes to the block's count. |
+| 1 | 2 | An earlier edit split the directories. They still share untouched blocks. |
+
+We tried a write in each of 256 blocks in each state. Checking only the block in the first case or only the directory in the second changed the saved version in **512 of 512 cases**. Copying a shared directory, retaining its children and then checking the target block preserved every saved version. All variants balanced their counts. A leak check alone would have missed the bug.
+
+### Snapshots and C calls favour different layouts
+
+We made 256 scattered edits to 65,536 signed 64-bit integers. Each snapshot kept the version just before an edit. The flat implementation copied its 512 KiB buffer only when shared. The blocked version shared 256 blocks of 256 elements behind a 2 KiB pointer directory. The counts below exclude initial construction and include directory copies.
+
+| Versions kept | Flat bytes copied | Blocked bytes copied | Flat allocations | Blocked allocations |
+|---|---:|---:|---:|---:|
+| None | 0 | 0 | 0 | 0 |
+| Original only | 512 KiB | 330 KiB | 1 | 165 |
+| One per 16 edits | 8 MiB | 534 KiB | 16 | 267 |
+| One per edit | 128 MiB | 1 MiB | 256 | 512 |
+
+Always copying the flat input moved 128 MiB even without snapshots. Keeping only the original forced one flat copy, then allowed 255 edits in place. Keeping every version made the blocked layout copy far fewer bytes, but it also required 65,536 child retains.
+
+With 16 snapshots, we varied how often a C function summed the current array through a single contiguous pointer. The flat version lent its buffer directly. The blocked version packed the blocks into the same scratch buffer before each call. A third version packed once and kept that private flat copy up to date after each edit.
+
+| C calls during 256 edits | Flat | Blocks, pack per call | Blocks with a flat mirror |
+|---|---:|---:|---:|
+| None | 3.45 ms | 0.17 ms | No mirror needed |
+| Every 16 edits | 4.12 ms | 1.08 ms | 0.79 ms |
+| Every edit | 11.03 ms | 12.41 ms | 7.99 ms |
+
+**Reusing a scratch buffer avoided repeated allocation but still copied 128 MiB** when C read every version. The mirror needed another 512 KiB alongside the blocks. It worked because the adapter saw every edit and C only read the latest version synchronously. Keep this as a specialized adapter. Don't silently change `Array` layout based on sharing.
+
+The native C probes ran on Linux x86-64 with GCC 14.2 `-O2` and glibc 2.41. Array timings are medians of 11 fresh processes per case after a warmup, in shuffled order on one pinned CPU. They include the edits and C calls but exclude setup, snapshot verification and final cleanup. We checked each C sum, every retained element and zero outstanding tracked bytes after teardown. Clang 19.1 matched the allocation and copy counts in all 35 cases.
+
+### Verify reuse before overwriting storage
+
+Start with the ordinary allocate-and-drop path in [Owned IR](#insert-ownership-backwards-and-verify-it-forwards). Then pair a last-use `drop` with a nearby construction in the same block, following [drop-guided reuse](https://www.microsoft.com/en-us/research/wp-content/uploads/2021/11/flreuse-tr.pdf) and [Lean's layout checks](https://github.com/leanprover/lean4/blob/f0762daa887268d43a6198ba4c4eed7f8e3ad59b/src/Lean/Compiler/LCNF/ResetReuse.lean#L70-L79). Keep the decision local to a function so callers don't depend on the optimization.
+
+1. Evaluate replacement values first. If a replacement refers to an old field, secure its owner before dropping anything. Transfer unchanged fields directly where possible to avoid a retain and release pair.
+2. Require exclusive access, no live borrow or foreign observer, and compatible layout, alignment, capacity and allocator. Start with same-layout, thread-confined data. An atomic count read doesn't grant exclusive access. Allocate if the proof or runtime check falls short.
+3. Keep the overwrite short and non-suspending. Transfer each old field once or save it for [iterative release](#the-last-owner-starts-the-release-loop). Publish only a complete value. Never reclaim storage from the pending release list for an update.
+
+Check byte arithmetic before growing a buffer. Reserve once when the length is known and grow geometrically otherwise. Track initialized length separately from capacity. [Roc distinguishes writing inside a slice from resizing its backing allocation](https://github.com/roc-lang/roc/blob/23ebd0ab79719f589a42fc73aca69155209100a3/src/builtins/list.zig#L487-L520). When appending from the same buffer, preserve the source or use a checked offset to find it again if growth moves the allocation.
+
+We injected allocation failures while copying a flat buffer, a directory, a block after copying the directory and a shared block under a unique directory. The probe preserved the input and released temporary owners in all four cases. Use this contract for fallible operations without promising general recovery from memory exhaustion.
+
+### Allocation costs depend on which worker releases the object
+
+Keep scalars and small records inline. Use bounded frame space for non-escaping temporaries and an arena for groups that die together, such as one parsed file. Don't put an escaping closure or child result in a worker's scratch arena. A suspended task still owns its live storage. Run required drops and close handles before resetting a region.
+
+For escaping data, give each runtime a stable contract for aligned allocation and matching release. Support release from another worker or route it to the owning allocator. Give C callers a matching release function for owned exports so they never have to guess which `free` to call.
+
+We allocated and wrote batches of 262,144 objects of 32 bytes each. Either the allocating thread or a second thread checked and freed each batch. Both threads were pinned. Barriers separated allocation from release, so the phases didn't overlap.
+
+| Allocator | Same worker | Other worker | Increase in anonymous resident memory at first fill |
+|---|---:|---:|---:|
+| [glibc 2.41](https://sourceware.org/glibc/wiki/MallocInternals) | 38.6 ns | 40.7 ns | 12.00 MiB |
+| [jemalloc 5.3.0](https://jemalloc.net/jemalloc.3.html) | 21.3 ns | 53.8 ns | 8.29 MiB |
+| [mimalloc 3.0.1](https://github.com/microsoft/mimalloc) | 15.4 ns | 45.9 ns | 8.02 MiB |
+
+Times cover the full cycle per object, including batch barriers and any handoff. We averaged seven measured batches per process and report medians across 11 processes. The ranking changed when the other worker checked and freed the objects. This experiment doesn't isolate `free` or measure scalability.
+
+One glibc allocation for the whole batch took 7.3 ns per object locally. Reusing individual slots across batches took 9.9 ns, excluding initial allocation and final release. Both rely on predictable lifetimes. Reducing requests from 32 to 24 bytes cut glibc's first-fill memory increase from 12 to 8 MiB, with little change for the other allocators. Measure actual size classes before packing headers. All three allocators still held resident pages immediately after the final individual frees.
+
+### Copying a small view can release a large buffer
+
+We bound a 32-byte view from each of 64 separate, fully touched 1 MiB buffers to SQLite 3.46.1 statements. [Static bindings](https://www.sqlite.org/c3ref/bind_blob.html) required keeping all 64 MiB alive. `SQLITE_TRANSIENT` copied 2 KiB of payload in total and let the caller release each source immediately. Across 11 trials per mode, anonymous resident memory after binding rose by 64.25 MiB with static bindings and 1 MiB with transient bindings.
+
+Both modes returned the original bytes after reset. After [clearing the bindings](https://www.sqlite.org/c3ref/clear_bindings.html), the next query returned `NULL`. Default to copying inputs that C retains and borrowing for synchronous reads with a known lifetime. Let a small, long-lived result detach from a large backing buffer.
+
+**Decision test:** keep the system allocator as the baseline. Test real parser, SQLite and snapshot-heavy workloads before adding a custom heap or a persistent vector to the standard library. Track copied bytes, allocator calls, retained memory after idle, cross-worker frees, cleanup latency and compiler time separately.
