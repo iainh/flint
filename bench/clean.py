@@ -1,4 +1,4 @@
-"""DESIGN §13 clean development builds: python3 bench/clean.py path/to/flint"""
+"""DESIGN §13 clean builds: python3 bench/clean.py path/to/flint [--compare]"""
 
 import hashlib
 import math
@@ -14,19 +14,22 @@ import tempfile
 from time import perf_counter_ns
 
 
-RECEIPT = Path(__file__).resolve().parents[1] / 'examples/receipt'
+EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
+RECEIPT = EXAMPLES / 'receipt'
 CASES = {
     # stdin, stdout, aspirational median build time in ms (DESIGN §7)
     'hello': (b'', b'Hello, world!\n', 10),
     'chain': (b'', b'31125\n', 20),
     'receipt': (b'200\n', b'tax=26 total=226\n', None),
+    'directory': (b'7\n', b'Ada\n', None),
+    'sales': (b'', b'rows=3 net=101 tax=14\n', None),
 }
 
 
 def prepare(project, name):
-    if name == 'receipt':
-        shutil.copy(RECEIPT / 'flint.toml', project)
-        shutil.copytree(RECEIPT / 'src', project / 'src')
+    if name not in ('hello', 'chain'):
+        shutil.copy(EXAMPLES / name / 'flint.toml', project)
+        shutil.copytree(EXAMPLES / name / 'src', project / 'src')
         return
 
     (project / 'flint.toml').write_text(f'name = "{name}"\nversion = "0.1.0"\n')
@@ -43,14 +46,15 @@ def prepare(project, name):
     (project / 'src/main.fl').write_text('\n'.join(lines) + '\n')
 
 
-def measure(compiler, project, name):
+def measure(compiler, project, name, mode):
     stdin, expected, _ = CASES[name]
     exe = project / 'build' / name
     # A direct wait4 from Python includes the driver's pre-exec RSS on Linux.
     # GNU time forks from a small process instead. Include its startup in wall
     # time and report the largest process, not the sum of concurrent peaks.
+    options = ['--release'] if mode == 'release' else []
     start = perf_counter_ns()
-    build = subprocess.run(['/usr/bin/time', '-f', 'peak_KiB=%M', compiler, 'build', '--timings'],
+    build = subprocess.run(['/usr/bin/time', '-f', 'peak_KiB=%M', compiler, 'build', '--timings', *options],
                            cwd=project, capture_output=True, text=True, timeout=30)
     build_ns = perf_counter_ns() - start
     if build.returncode:
@@ -61,44 +65,47 @@ def measure(compiler, project, name):
     start = perf_counter_ns()
     run = subprocess.run([exe], cwd=project, input=stdin, capture_output=True, timeout=30)
     run_ns = perf_counter_ns() - start
-    if run.returncode or run.stdout != expected:
+    if run.returncode or run.stdout != expected or run.stderr:
         raise RuntimeError(f'{name}: expected {expected!r} and status 0, got {run}')
     return {
         'build_ms': build_ns / 1e6,
         'link_ms': int(fields['link_ns']) / 1e6,
         'run_ms': run_ns / 1e6,
         'peak_KiB': int(fields['peak_KiB']),
-        'functions': int(fields['functions']),
+        'generated': len(fields['generated'].split(',')) if fields['generated'] else 0,
         'exe_bytes': exe.stat().st_size,
     }
 
 
-def main(compiler):
+def main(compiler, compare):
     print(platform.node(), platform.platform(), len(os.sched_getaffinity(0)), 'available CPUs')
     print(next(line for line in Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('model name')))
     print('Flint:', compiler, 'sha256:', hashlib.sha256(compiler.read_bytes()).hexdigest())
-    for tool in ('zig', 'cc', 'ld'):
+    for tool in ('zig', 'cc', 'ld', 'clang'):
         if shutil.which(tool):
             flag = 'version' if tool == 'zig' else '--version'
             print(tool, subprocess.check_output([tool, flag], text=True).splitlines()[0])
     print('Fresh processes, empty projects before source copy, warm filesystem, full links.')
     print('5 warm-ups + 50 measured builds per case, shuffled each round (seed 13).')
     rng = random.Random(13)
-    samples = {name: [] for name in CASES}
-    order = list(CASES)
+    names = ('receipt', 'directory', 'sales') if compare else ('hello', 'chain', 'receipt')
+    modes = ('development', 'release') if compare else ('development',)
+    samples = {(name, mode): [] for name in names for mode in modes}
+    order = list(samples)
     for i in range(55):
         rng.shuffle(order)
-        for name in order:
+        for name, mode in order:
             with tempfile.TemporaryDirectory() as tmp:
                 project = Path(tmp)
                 prepare(project, name)
-                sample = measure(compiler, project, name)
+                sample = measure(compiler, project, name, mode)
                 if i >= 5:
-                    samples[name].append(sample)
+                    samples[name, mode].append(sample)
 
     # Nearest-rank p95: the 48th smallest of 50 observations.
-    for name, rows in samples.items():
-        print(f'{name:12} {"median":>12} {"p95":>12}')
+    for (name, mode), rows in samples.items():
+        print(f'{name} ({mode})')
+        print(f'{"metric":12} {"median":>12} {"p95":>12}')
         for metric in rows[0]:
             values = sorted(row[metric] for row in rows)
             mid = median(values)
@@ -110,4 +117,6 @@ def main(compiler):
 
 
 if __name__ == '__main__':
-    main(Path(sys.argv[1]).resolve())
+    if len(sys.argv) < 2 or sys.argv[2:] not in ([], ['--compare']):
+        sys.exit(__doc__)
+    main(Path(sys.argv[1]).resolve(), '--compare' in sys.argv[2:])
