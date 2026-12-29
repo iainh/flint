@@ -187,10 +187,10 @@ flint run
 
 ## 0.11.0 · Shorten the time from edit to runnable output
 
-- [ ] Repeat the [receipt](bench/incremental.md) and [clock](bench/clock.md) measurements before and after each change. Separate checking, code generation, linking and publication. Measure unchanged restarts separately from edits that change behaviour.
-- [ ] Skip linking only when the inputs and published outputs still match. Test changed C dependencies, toolchain and target switches, missing or replaced outputs and concurrent builds. Verify that `flint run` executes its own revision.
-- [ ] Compare GNU ld, LLD and mold on identical inputs. Include process startup, publication and a correctness check of each result. Record which linkers are available and retain a working default without extra dependencies.
-- [ ] If linking still dominates, evaluate [executable patching](DESIGN.md#each-executable-needs-its-own-history) against the fastest correct full link. Publish the decision and evidence. Keep the full-link fallback even if patching wins.
+- [x] Repeat the [receipt and clock measurements](bench/linking.md) before and after each change. Separate checking, code generation, linking and publication. Measure unchanged restarts separately from edits that change behaviour.
+- [x] Skip linking only when the inputs and published outputs still match. Test [changed C dependencies, toolchain switches, missing or replaced outputs and concurrent builds](tests/relink.py) and [target switches](tests/target_switch.py). Verify that `flint run` executes its own revision.
+- [x] Compare [GNU ld, LLD and mold](bench/linkers.py) on identical inputs. Include process startup, publication and a correctness check of each result. Record which linkers are available and retain a working default without extra dependencies.
+- [x] If linking still dominates, evaluate [executable patching](DESIGN.md#each-executable-needs-its-own-history) against the fastest correct full link. Publish the [decision and evidence](bench/linking.md#keep-patching-experimental). Keep the full-link fallback even if patching wins.
 
 ## 0.12.0 · Compare build speed and runtime across seven languages
 

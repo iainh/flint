@@ -34,7 +34,7 @@ printf '200\n' | flint run
 
 Expect `tax=26 total=226`. The input is a signed decimal number of cents. Invalid input exits with status 1. Arithmetic traps print the source location and exit with status 70.
 
-`flint build --timings` reports nanoseconds on stderr and writes `build/receipt` and `build/program.o`. `flint run` always rebuilds. If the sources change during linking, rerun the command. `flint interpret` evaluates the checked Core program without linking. `flint core` and `flint owned` print the two verified forms.
+`flint build --timings` reports nanoseconds on stderr and writes `build/receipt` and `build/program.o`. `flint run` checks the current project and runs the executable it verified, even if another build replaces the file. If the sources change during linking, rerun the command. `flint interpret` evaluates the checked Core program without linking. `flint core` and `flint owned` print the two verified forms.
 
 In a block, `-1` at the start of a new line starts a separate expression. If `count()` returns 5, a line containing `count()` followed by a line containing `-1` now gives −1. Write `count() - 1` for subtraction. Inline `count()-1` and a continuation line starting with `- 1` or `-x` still subtract.
 
@@ -171,7 +171,9 @@ Use `flint watch --lib --header` to rebuild the library after a save or `flint w
 
 In `examples/receipt`, run `flint build --timings`, change `13` to `15` in `src/pricing.fl` and run the command again. On the first such edit, `checked` and `generated` should each list only `fl_pricing_calculate_tax`. Input `200` now gives `tax=30 total=230`. Restore `13` to reuse the earlier result.
 
-`checked` counts functions that needed fresh Core checks and lowering. `generated` counts functions that needed machine code. Each build still checks capture contracts, infers and specializes types, verifies IR, inserts ownership operations, assembles an object and runs a full link. Delete `build/.flint-cache` between processes to force a cold build. Treat that directory like other executable build products: only reuse it from trusted sources.
+`checked` counts functions that needed fresh Core checks and lowering. `generated` counts functions that needed machine code. Each build still checks capture contracts, infers and specializes types, verifies IR, inserts ownership operations and assembles an object. Delete `build/.flint-cache` between processes to force a cold build. Treat that directory like other executable build products: only reuse it from trusted sources.
+
+An unchanged development build can skip linking on x86-64 Linux with the [supported system GCC and GNU ld layout](src/link_cache.zig). Flint checks the source, object, tools, system dependencies and published files. A hit leaves output timestamps alone, so Make can reuse a C host too. Look for `link_ns=0` and `bytes_written=0`. Source edits, C imports, custom compiler wrappers, other toolchains and release builds still use a full link. See the [link measurements](bench/linking.md) for timings and limits.
 
 `check_ns` includes parsing and resolution, imports, callback contracts, specialization and semantic checks. `ownership_ns` includes IR verification on native builds. `publish_ns` includes `link_ns`, the time spent running external link tools. Don't add these subtotals to their parents.
 
