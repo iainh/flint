@@ -1,4 +1,4 @@
-//! Test-only projection of the production front end. Do not reparse syntax
+//! Test and benchmark projection of the production front end. Do not reparse syntax
 //! here: the independent Flint implementation must match the actual Zig tree.
 const std = @import("std");
 const m = @import("model.zig");
@@ -121,7 +121,11 @@ fn dump(init: std.process.Init, d: *m.Diagnostic, w: W) !void {
     var syntax: project.Syntax = .{};
     defer syntax.deinit();
     const manifest = try project.parseManifest(d, snap.manifest);
-    for (try snap.resolve(a, init.io, d, &syntax, manifest.libraries)) |mod| try module(w, mod);
+    const modules = try snap.resolve(a, init.io, d, &syntax, manifest.libraries);
+    // Match compiler/src/main.fl's --parallel boundary: resolve imports, then
+    // report the module count without paying for tree serialization.
+    if (std.mem.eql(u8, args[1], "--parallel")) return w.print("ok={d}\n", .{modules.len});
+    for (modules) |mod| try module(w, mod);
 }
 pub fn main(init: std.process.Init) !u8 {
     var d = m.Diagnostic{ .allocator = init.arena.allocator() };
