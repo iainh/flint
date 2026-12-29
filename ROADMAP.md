@@ -235,10 +235,10 @@ flint run
 
 ## 0.16.2 · Reduce allocation overhead
 
-- [ ] Emit immutable string literals and share fieldless constructors, including empty lists, in both native backends.
-- [ ] Read lexer bytes without allocating intermediate results. Preserve bounds checks and `bytes.get` behaviour.
-- [ ] Validate ownership, worker sharing and C library unloading. Check x86-64 and ARM64 output, run sanitizers and compare diagnostics and trees with Zig.
-- [ ] Publish allocation counts, throughput, peak memory and executable sizes against 0.16.1. Target 25% less parsing time and 30% less peak memory on the generated project.
+- [x] Emit immutable string literals and share fieldless constructors, including empty lists, in both native backends.
+- [x] Read lexer bytes without allocating intermediate results. Preserve bounds checks and `bytes.get` behaviour.
+- [x] Validate ownership, worker sharing and C library unloading. Check x86-64 and ARM64 output, run sanitizers and compare diagnostics and trees with Zig.
+- [x] Publish [allocation counts, throughput, peak memory and executable sizes](bench/frontend.md) against 0.16.1. The generated project took 30.4% less time and used 38.4% less peak memory, beating the 25% and 30% targets.
 
 ## 0.16.3 · Give the compiler typed syntax trees
 
