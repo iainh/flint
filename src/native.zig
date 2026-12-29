@@ -246,6 +246,7 @@ const Encoder = struct {
                 for (args[0..n], c.args[0..n]) |reg, v| try e.load(reg, v);
                 try e.obj.call(switch (c.target) {
                     .function => |id| e.p.functions[id].symbol,
+                    .foreign => |symbol| symbol,
                     .builtin => |id| switch (id) {
                         inline else => |builtin| "fl_" ++ @tagName(builtin),
                     },

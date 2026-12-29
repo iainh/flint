@@ -51,6 +51,7 @@ pub const Writer = struct {
             return switch (x) {
                 .function => |i| w.write(w.symbols[i]),
                 .builtin => |b| w.write(b),
+                .foreign => |symbol| w.write(symbol),
             };
         }
         switch (@typeInfo(T)) {
@@ -123,6 +124,7 @@ pub const Reader = struct {
         if (T == m.Target) return switch (try r.read(std.meta.Tag(T))) {
             .function => .{ .function = r.symbols.get(try r.read(Str)) orelse return error.InvalidRecord },
             .builtin => .{ .builtin = try r.read(m.Builtin) },
+            .foreign => .{ .foreign = try r.read(Str) },
         };
         switch (@typeInfo(T)) {
             .void => return {},

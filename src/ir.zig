@@ -217,6 +217,13 @@ const Check = struct {
                 if (ty != want) return invalid;
             },
             .call => |x| switch (x.target) {
+                // Only a typed import thunk can cross the C boundary. Its
+                // entry signature describes both sides of the word adapter.
+                .foreign => {
+                    const params = c.f.blocks[0].params;
+                    if (ty != c.f.result or x.args.len != params.len) return invalid;
+                    for (x.args, params) |arg, v| try c.expect(arg, c.f.values[v], true);
+                },
                 .function => |id| {
                     if (id >= c.p.functions.len) return invalid;
                     const f = c.p.functions[id];
@@ -448,6 +455,7 @@ pub fn print(p: m.Program, w: *std.Io.Writer) !void {
                     .call => |x| {
                         switch (x.target) {
                             .builtin => |builtin| try w.print(" {s}", .{@tagName(builtin)}),
+                            .foreign => |symbol| try w.print(" extern {s}", .{symbol}),
                             .function => |idx| try w.print(" @{s}", .{p.functions[idx].symbol}),
                         }
                         try operands(w, x.args, null);

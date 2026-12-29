@@ -61,7 +61,7 @@ pub const Block = struct { params: []const Value = &.{}, insts: []const Inst, lo
 pub const Edge = struct { block: u32, args: []const Value = &.{} };
 pub const Term = union(enum) { ret: Value, jump: Edge, branch: struct { cond: Value, yes: Edge, no: Edge }, unreachable_case };
 pub const Builtin = enum { read_line, parse, print, println, eprintln, to_string, concat, str_eq };
-pub const Target = union(enum) { function: u32, builtin: Builtin };
+pub const Target = union(enum) { function: u32, builtin: Builtin, foreign: Str };
 // Calls (including builtins), make, return and edges consume managed
 // arguments in Owned IR. tag and field borrow the box; field returns an
 // owned reference. copy retains, drop releases. Binary ops are scalar.

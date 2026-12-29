@@ -29,7 +29,7 @@ pub fn run(a: Allocator, p: m.Program) !u8 {
     return error.MissingMain;
 }
 
-fn eval(a: Allocator, p: m.Program, f: m.Function, args: []const i64) error{OutOfMemory}!i64 {
+fn eval(a: Allocator, p: m.Program, f: m.Function, args: []const i64) error{ OutOfMemory, ForeignCallRequiresNativeBuild }!i64 {
     const values = try a.alloc(i64, f.values.len);
     defer a.free(values);
     var owners: std.ArrayList(i64) = .empty;
@@ -73,6 +73,7 @@ fn eval(a: Allocator, p: m.Program, f: m.Function, args: []const i64) error{OutO
                     }
                     break :blk switch (call.target) {
                         .function => |index| try eval(a, p, p.functions[index], words),
+                        .foreign => return error.ForeignCallRequiresNativeBuild,
                         .builtin => |b| switch (b) {
                             .read_line => rt.fl_read_line(),
                             .parse => rt.fl_parse(words[0]),
