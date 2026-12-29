@@ -13,6 +13,46 @@ const Source = struct {
     }
 };
 
+// DESIGN §13: tokens, names and locations borrow a single file's arena.
+// Keep the last parse (even a failure) until that file changes. No node
+// borrows the short-lived request buffer, including an editor overlay.
+const Parsed = struct {
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    source: ?Source = null,
+    module: anyerror!m.Module = error.Unparsed,
+    message: Str = "",
+
+    fn parse(self: *Parsed, input: Source) void {
+        self.arena.deinit();
+        self.* = .{};
+        const a = self.arena.allocator();
+        var d = m.Diagnostic{ .allocator = a };
+        self.module = self.parseOwned(a, &d, input);
+        self.message = d.message;
+    }
+
+    fn parseOwned(self: *Parsed, a: Allocator, d: *m.Diagnostic, input: Source) !m.Module {
+        const path = try a.dupe(u8, input.path);
+        const text = try a.dupe(u8, input.text);
+        self.source = .{ .path = path, .text = text };
+        const name = path[4 .. path.len - 3];
+        if (std.mem.startsWith(u8, name, "flint/")) return d.fail(.{ .path = path, .line = 1, .column = 1 }, "reserved module prefix flint/", .{});
+        return parser.parse(a, d, name, path, text);
+    }
+};
+
+pub const Syntax = struct {
+    files: []Parsed = &.{},
+    parsed: usize = 0,
+
+    pub fn deinit(self: *Syntax) void {
+        for (self.files) |*file| file.arena.deinit();
+        std.heap.page_allocator.free(self.files);
+    }
+};
+
+pub const Overlay = struct { path: ?Str = null, text: ?Str = null };
+
 pub const Snapshot = struct {
     manifest: Str,
     files: []const Source,
@@ -41,14 +81,49 @@ pub const Snapshot = struct {
         return true;
     }
 
-    pub fn resolve(s: Snapshot, a: Allocator, d: *m.Diagnostic) ![]const m.Module {
+    pub fn withOverlay(s: Snapshot, a: Allocator, edit: Overlay) !Snapshot {
+        const path = edit.path orelse return if (edit.text == null) s else error.MissingPath;
+        const text = edit.text orelse return error.MissingText;
+        if (!std.mem.startsWith(u8, path, "src/") or !std.mem.endsWith(u8, path, ".fl")) return error.InvalidPath;
+        var parts = std.mem.splitScalar(u8, path, '/');
+        while (parts.next()) |part| if (part.len == 0 or eql(u8, part, ".") or eql(u8, part, "..")) return error.InvalidPath;
+        var files: std.ArrayList(Source) = .empty;
+        for (s.files) |file| if (!eql(u8, file.path, path)) try files.append(a, file);
+        try files.append(a, .{ .path = path, .text = text });
+        std.mem.sort(Source, files.items, {}, Source.less);
+        return .{ .manifest = s.manifest, .files = files.items };
+    }
+
+    pub fn resolve(s: Snapshot, a: Allocator, io: std.Io, d: *m.Diagnostic, syntax: *Syntax) ![]const m.Module {
         const modules = try a.alloc(m.Module, s.files.len);
         var ids = std.StringHashMap(usize).init(a);
-        for (s.files, 0..) |file, i| {
-            const name = file.path[4 .. file.path.len - 3];
-            if (std.mem.startsWith(u8, name, "flint/")) return d.fail(.{ .path = file.path, .line = 1, .column = 1 }, "reserved module prefix flint/", .{});
-            modules[i] = try parser.parse(a, d, name, file.path, file.text);
-            try ids.put(name, i);
+        // Match paths before moving arenas. An inserted module can change
+        // every subsequent index without invalidating a single syntax tree.
+        var old: std.StringHashMapUnmanaged(usize) = .empty;
+        for (syntax.files, 0..) |slot, i| if (slot.source) |source| try old.put(a, source.path, i);
+        const next = try std.heap.page_allocator.alloc(Parsed, s.files.len);
+        @memset(next, .{});
+        for (s.files, next) |file, *slot| if (old.get(file.path)) |index| {
+            std.mem.swap(Parsed, slot, &syntax.files[index]);
+        };
+        syntax.deinit();
+        syntax.files = next;
+        syntax.parsed = 0;
+        // Resolve in source order after joining so diagnostics never depend on scheduling.
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        for (s.files, syntax.files) |file, *slot| {
+            if (slot.source) |previous| if (eql(u8, previous.text, file.text)) continue;
+            syntax.parsed += 1;
+            group.async(io, Parsed.parse, .{ slot, file });
+        }
+        try group.await(io);
+        for (syntax.files, 0..) |slot, i| {
+            modules[i] = slot.module catch |err| {
+                d.message = try a.dupe(u8, slot.message);
+                return err;
+            };
+            try ids.put(modules[i].name, i);
         }
         if (!ids.contains("main")) return d.fail(.{ .path = "src/main.fl", .line = 1, .column = 1 }, "missing main module", .{});
         // The active DFS path distinguishes cycles from shared dependencies.
@@ -110,4 +185,25 @@ test "manifest names cannot escape the output directory" {
     var d = m.Diagnostic{ .allocator = arena.allocator() };
     try std.testing.expectEqualStrings("two-modules", try projectName(&d, "# project\nname='two-modules' # comment\nversion=\"0.1.0\""));
     for ([_]Str{ "name='../other'", "name=''", "name='a'\nname='b'", "name='x' extra" }) |bad| try std.testing.expectError(error.InvalidProgram, projectName(&d, bad));
+}
+
+test "an overlay can supply a missing module without changing the disk revision" {
+    var syntax: Syntax = .{};
+    defer syntax.deinit();
+    const disk = Snapshot{ .manifest = "name='demo'", .files = &.{.{ .path = "src/main.fl", .text = "import amount\npub fn main() -> Int { amount.get() }" }} };
+    for ([_]bool{ false, true, false }, [_]usize{ 1, 1, 0 }) |editing, count| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var d = m.Diagnostic{ .allocator = a };
+        const current = if (editing) try disk.withOverlay(a, .{ .path = "src/amount.fl", .text = "pub fn get() -> Int { 5 }" }) else disk;
+        const result = current.resolve(a, std.testing.io, &d, &syntax);
+        if (editing) {
+            try std.testing.expectEqual(2, (try result).len);
+        } else {
+            try std.testing.expectError(error.InvalidProgram, result);
+            try std.testing.expect(std.mem.endsWith(u8, d.message, "unknown module 'amount'"));
+        }
+        try std.testing.expectEqual(count, syntax.parsed);
+    }
 }
