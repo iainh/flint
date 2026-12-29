@@ -1,3 +1,4 @@
+import flint/int
 import flint/list
 import flint/result
 import lexer
@@ -33,27 +34,27 @@ fn statements(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, tasks: Bool, re
         }
       }
     }
-    _ -> {
-      let next = case syntax.text(ts) { "let" -> syntax.rest(ts) _ -> ts }
-      let input = case syntax.text(ts) {
-        "let" -> case syntax.kind(next) {
-          "name" -> syntax.expect(syntax.rest(next), "=")
-          _ -> Error(syntax.problem(next, "expected a name"))
-        }
-        _ -> Ok(ts)
-      }
-      case input {
-        Error(e) -> Error(e)
-        Ok(rhs) -> case expression(rhs, depth, tasks) {
+    "let" -> {
+      let next = syntax.rest(ts)
+      case syntax.kind(next) {
+        "name" -> case syntax.expect(syntax.rest(next), "=") {
           Error(e) -> Error(e)
-          Ok(syntax.Parsed(value, rest)) -> {
-            let stmt = case syntax.text(ts) {
-              "let" -> syntax.Bind(syntax.loc(ts), syntax.text(next), value)
-              _ -> syntax.Evaluate(syntax.loc(ts), value)
+          Ok(rhs) -> case expression(rhs, depth, tasks) {
+            Error(e) -> Error(e)
+            Ok(syntax.Parsed(value, rest)) -> {
+              let stmt = syntax.Bind(syntax.loc(ts), syntax.text(next), value)
+              statements(start, rest, depth, tasks, [stmt, ..rev])
             }
-            statements(start, rest, depth, tasks, [stmt, ..rev])
           }
         }
+        _ -> Error(syntax.problem(next, "expected a name"))
+      }
+    }
+    _ -> case expression(ts, depth, tasks) {
+      Error(e) -> Error(e)
+      Ok(syntax.Parsed(value, rest)) -> {
+        let stmt = syntax.Evaluate(syntax.loc(ts), value)
+        statements(start, rest, depth, tasks, [stmt, ..rev])
       }
     }
   }
@@ -352,9 +353,11 @@ fn primary(ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed(sy
       }
     }
     _ -> case syntax.kind(ts) {
-      "number" -> {
-        use parsed <- result.try(literal.integer(ts, False))
-        case parsed { syntax.Parsed(n, rest) -> Ok(syntax.Parsed(syntax.Integer(syntax.loc(ts), n), rest)) }
+      // The token is already known to be a number. Build the expression
+      // directly, leaving signed bounds and patterns to literal.integer.
+      "number" -> case int.parse(syntax.text(ts)) {
+        Ok(n) -> Ok(syntax.Parsed(syntax.Integer(syntax.loc(ts), n), syntax.rest(ts)))
+        Error(_) -> Error(syntax.problem(ts, "Int literal out of range"))
       }
       "string" -> {
         use parsed <- result.try(literal.string_value(ts))
@@ -369,20 +372,17 @@ fn primary(ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed(sy
 // DESIGN §14: a pipe evaluates its input once as the first argument. Only
 // the explicit arguments nest, so a chain reuses the same parser depth.
 fn expression(ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
-  case binary(ts, depth, tasks, 1) {
-    Error(e) -> Error(e)
-    Ok(parsed) -> pipes(parsed, depth, tasks)
-  }
+  pipes(binary(ts, depth, tasks, 1), depth, tasks)
 }
 
-fn pipes(parsed: syntax.Parsed(syntax.Expr), depth: Int, tasks: Bool) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
+// Both pipes and climb return the incoming result if they consume nothing.
+// Rebuilding Ok(Parsed(...)) would allocate two boxes for the same values.
+fn pipes(parsed: Result(syntax.Parsed(syntax.Expr), syntax.Problem), depth: Int, tasks: Bool) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
   case parsed {
-    syntax.Parsed(value, rest) -> case syntax.text(rest) {
-      "|>" -> case named(syntax.rest(rest), depth + 1, tasks, [value]) {
-        Error(e) -> Error(e)
-        Ok(next) -> pipes(next, depth, tasks)
-      }
-      _ -> Ok(parsed)
+    Error(_) -> parsed
+    Ok(syntax.Parsed(value, rest)) -> case syntax.text(rest) {
+      "|>" -> pipes(named(syntax.rest(rest), depth + 1, tasks, [value]), depth, tasks)
+      _ -> parsed
     }
   }
 }
@@ -433,29 +433,32 @@ fn operator(ts: lexer.Cursor) -> Operator {
 fn binary(ts: lexer.Cursor, depth: Int, tasks: Bool, minimum: Int) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
   case depth >= 256 {
     True -> Error(syntax.problem(ts, "nesting too deep"))
-    False -> case primary(ts, depth + 1, tasks) {
-      Error(e) -> Error(e)
-      Ok(syntax.Parsed(lhs, rest)) -> climb(lhs, rest, depth + 1, tasks, minimum)
-    }
+    False -> climb(primary(ts, depth + 1, tasks), depth + 1, tasks, minimum)
   }
 }
 
-fn climb(lhs: syntax.Expr, ts: lexer.Cursor, depth: Int, tasks: Bool, minimum: Int) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
-  case syntax.peek(ts) {
-    lexer.Token("error", message, l, c, _) -> Error(syntax.Problem(l, c, message))
-    _ -> case operator(ts) {
-      NotOperator -> Ok(syntax.Parsed(lhs, ts))
-      Op(op, level) -> case level < minimum {
-        True -> Ok(syntax.Parsed(lhs, ts))
-        False -> {
-          let next = syntax.rest(ts)
-          let boundary = case op { syntax.Sub -> minus_boundary(ts, next) _ -> Ok(False) }
-          case boundary {
-            Error(e) -> Error(e)
-            Ok(True) -> Ok(syntax.Parsed(lhs, ts))
-            Ok(False) -> case binary(next, depth, tasks, level + 1) {
+fn climb(parsed: Result(syntax.Parsed(syntax.Expr), syntax.Problem), depth: Int, tasks: Bool, minimum: Int) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
+  case parsed {
+    Error(_) -> parsed
+    Ok(syntax.Parsed(lhs, ts)) -> case syntax.peek(ts) {
+      lexer.Token("error", message, l, c, _) -> Error(syntax.Problem(l, c, message))
+      _ -> case operator(ts) {
+        NotOperator -> parsed
+        Op(op, level) -> case level < minimum {
+          True -> parsed
+          False -> {
+            let next = syntax.rest(ts)
+            let boundary = case op { syntax.Sub -> minus_boundary(ts, next) _ -> Ok(False) }
+            case boundary {
               Error(e) -> Error(e)
-              Ok(syntax.Parsed(rhs, rest)) -> climb(syntax.Binary(syntax.loc(ts), op, lhs, rhs), rest, depth, tasks, minimum)
+              Ok(True) -> parsed
+              Ok(False) -> case binary(next, depth, tasks, level + 1) {
+                Error(e) -> Error(e)
+                Ok(syntax.Parsed(rhs, rest)) -> {
+                  let value = syntax.Binary(syntax.loc(ts), op, lhs, rhs)
+                  climb(Ok(syntax.Parsed(value, rest)), depth, tasks, minimum)
+                }
+              }
             }
           }
         }
