@@ -36,6 +36,23 @@ For dependent work, use `task.scope(fn(s) { ... })`. Bind each `task.start(s, fn
 
 In programs that import `flint/task`, mark functions that perform standard I/O with `@native_only`, including helpers in other modules. A blocking call could otherwise occupy the last CPU worker. The Core interpreter and `--lib` do not run tasks.
 
+## Serve ten concurrent SQLite lookups
+
+Install Clang and the SQLite development package. From `examples/lookup` on x86-64 Linux, run:
+
+```sh
+FLINT_WORKERS=1 flint run -- --self-test
+FLINT_WORKERS=1 flint run --release -- --self-test
+```
+
+Both commands print `ok=9 cancelled=1 live_statements=0`. The first `--` ends Flint's options. The [driver](examples/lookup/src/main.fl) uses `args.matches` to check for exactly one program argument.
+
+The [lookup prototype](src/lookup.fl) opens a temporary TCP listener on loopback. Each of two owner threads creates its own in-memory SQLite fixture with IDs 1–10. A timer requests cancellation while one query waits inside SQLite. The other nine clients must receive the right names before the driver releases that query. The owner finalizes its statement before reporting cancellation.
+
+`lookup.exchange` accepts 1–64 integer keys and a zero-based cancellation index. It returns replies in input order, the live statement count, the number of full-queue retries and the time from cancellation to observed finalization in nanoseconds. Invalid indices, missing rows and runtime failures return `Error(Nil)`. This is a test fixture, not a general database server.
+
+The caller needs `@native_only` because it waits for socket events. The key conversion runs on a CPU worker, so it must be safe to share and cannot suspend. Importing `flint/lookup` also brings in `flint/task`, including its standard I/O restrictions. See the [measurements](bench/lookup.md) for thread counts and cancellation times.
+
 ## Cross-compile the calculator for ARM64 Linux
 
 Keep Zig 0.17.1 and Clang 15 or later with AArch64 support on `PATH`. Install `qemu-user` to run ARM64 binaries on x86-64. From `examples/receipt`:

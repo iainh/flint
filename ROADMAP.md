@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint processes integer batches on bounded CPU workers.** The batch calculator returns taxes in input order, even when later calls finish first.
+**Flint serves concurrent SQLite lookups.** Nine clients receive their replies while one query waits inside SQLite, even with one CPU permit.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -129,13 +129,16 @@ printf '200 100 -199 0\n' | flint run
 
 ## 0.8 · Serve concurrent SQLite lookups
 
-Build `lookup` with a loopback client, a server, a socket and timer event loop and a [separate blocking budget](DESIGN.md#moving-a-blocking-read-can-still-strand-the-caller). Reserve an owner thread for each thread-affine connection and its cleanup. Pass requests and owned results across the boundary. Keep live statements on their owner. Verify suspension bounds through indirect calls and finalizers.
+- [x] Build [lookup](examples/lookup/src/main.fl) with a [loopback TCP client and server](src/lookup.c), a [socket and timer event loop](src/reactor.c) and a [separate blocking budget](DESIGN.md#moving-a-blocking-read-can-still-strand-the-caller).
+- [x] Reserve an [owner thread](src/owner.c) for each connection and its cleanup. Pass requests and owned results across the boundary. Keep live statements on their owner.
+- [x] [Check suspension bounds](src/contracts.zig) through indirect calls, stored callbacks and statement finalizers.
 
 ```sh
 flint run -- --self-test
 ```
 
-The client sends ten requests to the server on an ephemeral port. Hold one query behind a barrier, cancel it after entry and let the other nine succeed on a separate connection. Release the barrier and expect `ok=9 cancelled=1 live_statements=0`. Verify that the cancelled request waits for C and cleanup before returning. Run with one CPU permit and a full blocking queue. Reserve completion capacity before accepting work.
+- [x] [Send ten requests](tests/lookup.py) on an ephemeral port. Hold one query behind a barrier, cancel it after entry and let the other nine succeed on a separate connection. Release the barrier and verify `ok=9 cancelled=1 live_statements=0` on both backends.
+- [x] [Verify that cancellation waits for C and cleanup](tests/owner.c). Run with one CPU permit and a full blocking queue. Reserve completion capacity before accepting work. Publish [thread, stack, admission and cancellation measurements](bench/lookup.md).
 
 ## 0.9 · Host a Flint extension in C
 
