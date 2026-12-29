@@ -1,0 +1,176 @@
+//! DESIGN §§3, 13: the importer understands C types. This boundary decides
+//! which of those types have a Flint representation and who may call them.
+const std = @import("std");
+const m = @import("model.zig");
+const c = @import("cimport.zig");
+const parse = @import("parser.zig").parse;
+const Str = m.Str;
+const A = std.mem.Allocator;
+const eq = std.mem.eql;
+
+fn scalar(d: *m.Diagnostic, loc: m.Loc, ty: c.Scalar) !m.TypeRef {
+    return .{ .loc = loc, .name = switch (ty) {
+        .void => "Nil",
+        .boolean => "Bool",
+        .i8, .i16, .i32, .i64, .u8, .u16, .u32 => "Int",
+        else => return d.fail(loc, "unsupported C type '{s}' in scalar import", .{@tagName(ty)}),
+    } };
+}
+
+const Import = struct {
+    lib: c.Library,
+    decls: std.ArrayList(m.FnDecl) = .empty,
+    adapters: std.Io.Writer.Allocating,
+
+    // Emit only referenced functions. Importing sqlite3.h must not introduce
+    // link dependencies on every optional extension in the header. Let Clang
+    // apply the prototype's integer conversions (notably signed int returns).
+    fn require(self: *Import, a: A, d: *m.Diagnostic, loc: m.Loc, name: Str) !void {
+        for (self.decls.items) |f| if (eq(u8, f.name, name)) return;
+        for (self.lib.functions) |f| {
+            if (!eq(u8, f.name, name)) continue;
+            const result = try scalar(d, loc, f.result);
+            const params = try a.alloc(m.Param, f.params.len);
+            const w = &self.adapters.writer;
+            try w.print("int64_t fl_c_{x}_{s}(", .{ self.lib.name, name });
+            for (params, f.params, 0..) |*param, ty, i| {
+                const key = try std.fmt.allocPrint(a, "p{d}", .{i});
+                param.* = .{ .name = key, .loc = f.loc, .ty = try scalar(d, loc, ty) };
+                if (i != 0) try w.writeAll(", ");
+                try w.print("int64_t {s}", .{key});
+            }
+            if (params.len == 0) try w.writeAll("void");
+            try w.writeAll(") { ");
+            if (f.result != .void) try w.writeAll("return ");
+            try w.print("{s}(", .{name});
+            for (params, 0..) |param, i| {
+                if (i != 0) try w.writeAll(", ");
+                try w.writeAll(param.name);
+            }
+            try w.writeAll(");");
+            if (f.result == .void) try w.writeAll(" return 0;");
+            try w.writeAll(" }\n");
+            const body = try a.create(m.Expr);
+            body.* = .{ .loc = f.loc, .data = .{ .block = &.{} } };
+            try self.decls.append(a, .{ .loc = f.loc, .name = name, .params = params, .result = result, .body = body, .public = true, .native_only = true, .no_suspend = true });
+            return;
+        }
+        return d.fail(loc, "unknown C function '{s}'", .{name});
+    }
+};
+
+const Boundary = struct {
+    a: A,
+    d: *m.Diagnostic,
+    imports: std.StringHashMapUnmanaged(*Import) = .empty,
+
+    // Never mutate the session's parsed nodes: the next editor request may
+    // resolve the very same call against a different manifest or header.
+    fn lower(b: *Boundary, e: *const m.Expr, allowed: bool) anyerror!*const m.Expr {
+        const out = try b.a.create(m.Expr);
+        out.* = e.*;
+        switch (out.data) {
+            .unsafe_block => |block| return b.lower(block, true),
+            .name, .call => {
+                const name = if (e.data == .call) e.data.call.name else e.data.name;
+                if (std.mem.findScalar(u8, name, '.')) |dot| if (b.imports.get(name[0..dot])) |lib| {
+                    if (!allowed or e.data != .call) return b.d.fail(e.loc, "raw C function '{s}' requires a direct call in unsafe {{ ... }}", .{name});
+                    try lib.require(b.a, b.d, e.loc, name[dot + 1 ..]);
+                };
+                if (e.data == .call) {
+                    const args = try b.a.dupe(*const m.Expr, e.data.call.args);
+                    for (args) |*arg| arg.* = try b.lower(arg.*, allowed);
+                    out.data.call.args = args;
+                }
+            },
+            .lambda => |*x| x.body = try b.lower(x.body, false),
+            .neg => |*x| x.* = try b.lower(x.*, allowed),
+            .binary => |*x| {
+                x.lhs = try b.lower(x.lhs, allowed);
+                x.rhs = try b.lower(x.rhs, allowed);
+            },
+            .block => |*x| {
+                const stmts = try b.a.dupe(m.Statement, x.*);
+                for (stmts) |*s| s.value = try b.lower(s.value, allowed);
+                x.* = stmts;
+            },
+            .match => |*x| {
+                x.value = try b.lower(x.value, allowed);
+                const arms = try b.a.dupe(m.Arm, x.arms);
+                for (arms) |*arm| arm.body = try b.lower(arm.body, allowed);
+                x.arms = arms;
+            },
+            .int, .string => return e,
+        }
+        return out;
+    }
+};
+
+pub const Bindings = struct {
+    modules: []const m.Module,
+    imports: []Import,
+    sqlite: bool,
+
+    pub fn linkArgs(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str)) !void {
+        const cwd = std.Io.Dir.cwd();
+        if (self.sqlite) {
+            inline for (.{ "sqlite.c", "sqlite_rt.h", "rt.h" }) |file| {
+                const path = try std.fs.path.join(a, &.{ stage, file });
+                try cwd.writeFile(io, .{ .sub_path = path, .data = @embedFile(file) });
+                if (comptime eq(u8, file, "sqlite.c")) try argv.append(a, path);
+            }
+        }
+        for (self.imports, 0..) |*imp, i| {
+            if (imp.decls.items.len == 0) continue;
+            const path = try std.fmt.allocPrint(a, "{s}/c{d}.c", .{ stage, i });
+            try cwd.writeFile(io, .{ .sub_path = path, .data = imp.adapters.written() });
+            try argv.appendSlice(a, &.{ "-I.", path });
+        }
+        for (self.imports) |imp| for (imp.lib.link) |lib| try argv.append(a, try std.fmt.allocPrint(a, "-l{s}", .{lib}));
+    }
+};
+
+pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const c.Library) !Bindings {
+    const imports = try a.alloc(Import, libs.len);
+    for (imports, libs) |*imp, lib| {
+        imp.* = .{ .lib = lib, .adapters = .init(a) };
+        try imp.adapters.writer.writeAll("#include <stdint.h>\n");
+        for (lib.headers) |header| try imp.adapters.writer.print("#include <{s}>\n", .{header});
+    }
+    var modules: std.ArrayList(m.Module) = .empty;
+    var sqlite = false;
+    var result = false;
+    for (sources) |source| {
+        var b = Boundary{ .a = a, .d = d };
+        for (source.imports) |imp| {
+            if (eq(u8, imp.name, "flint/result")) result = true;
+            if (eq(u8, imp.name, "sqlite")) {
+                for (libs) |lib| {
+                    if (!eq(u8, lib.name, "sqlite")) continue;
+                    for (lib.functions) |f| {
+                        if (eq(u8, f.name, "sqlite3_open")) break;
+                    } else return d.fail(imp.loc, "[c.sqlite] must import sqlite3.h", .{});
+                    sqlite = true;
+                }
+            }
+            if (std.mem.startsWith(u8, imp.name, "c/")) for (imports) |*item| {
+                if (eq(u8, item.lib.name, imp.name[2..])) try b.imports.put(a, item.lib.name, item);
+            };
+        }
+        var mod = source;
+        const functions = try a.dupe(m.FnDecl, source.functions);
+        for (functions) |*f| {
+            if (f.body.data == .block and f.body.data.block.len == 0) return d.fail(f.loc, "expected a final expression", .{});
+            if (b.imports.count() != 0) f.body = try b.lower(f.body, false);
+        }
+        mod.functions = functions;
+        try modules.append(a, mod);
+    }
+    if (result) try modules.append(a, try parse(a, d, "flint/result", "<flint/result>", @embedFile("result.fl")));
+    if (sqlite) try modules.append(a, try parse(a, d, "sqlite", "<sqlite>", @embedFile("sqlite.fl")));
+    for (imports) |imp| {
+        const name = try std.fmt.allocPrint(a, "c/{s}", .{imp.lib.name});
+        try modules.append(a, .{ .name = name, .path = "<clang>", .imports = &.{}, .types = &.{}, .functions = imp.decls.items });
+    }
+    return .{ .modules = modules.items, .imports = imports, .sqlite = sqlite };
+}

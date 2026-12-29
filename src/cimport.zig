@@ -1,0 +1,197 @@
+//! DESIGN §§3, 13: import prototypes, never infer safety or ownership from C.
+const std = @import("std");
+const m = @import("model.zig");
+const project = @import("project.zig");
+const Cache = @import("cache.zig").Cache;
+const Allocator = std.mem.Allocator;
+const Str = m.Str;
+const eql = std.mem.eql;
+
+pub const Library = struct { name: Str, headers: []const Str, link: []const Str, functions: []const Function };
+pub const Function = struct { name: Str, params: []const Scalar, result: Scalar, loc: m.Loc };
+pub const Scalar = enum { void, boolean, i8, u8, i16, u16, i32, u32, i64, u64, f32, f64, pointer, unsupported };
+
+pub fn load(a: Allocator, io: std.Io, d: *m.Diagnostic, manifest: Str, editor: bool) ![]const Library {
+    const sections = (try project.parseManifest(d, manifest)).libraries;
+    const libs = try a.alloc(Library, sections.len);
+    var cache = Cache.init(io, !editor);
+    defer cache.deinit();
+    for (sections, libs) |section, *lib| {
+        lib.* = .{ .name = section.name, .headers = section.headers, .link = section.link, .functions = try declarations(a, d, &cache, section, editor) };
+    }
+    return libs;
+}
+
+fn clang(a: Allocator, io: std.Io, d: *m.Diagnostic, section: project.CSection, flags: []const Str) !std.process.RunResult {
+    var argv: std.ArrayList(Str) = .empty;
+    try argv.appendSlice(a, &.{ "clang", "--target=x86_64-linux-gnu", "-std=c17", "-x", "c" });
+    for (section.headers) |header| try argv.appendSlice(a, &.{ "-include", header });
+    try argv.appendSlice(a, flags);
+    try argv.append(a, "/dev/null");
+    const run = std.process.run(a, io, .{ .argv = argv.items }) catch |err| return d.fail(section.loc, "cannot run clang: {s}", .{@errorName(err)});
+    if (!run.term.success()) return d.fail(section.loc, "clang failed importing c/{s}: {s}", .{ section.name, std.mem.trimEnd(u8, run.stderr, "\r\n") });
+    return run;
+}
+
+fn declarations(a: Allocator, d: *m.Diagnostic, cache: *Cache, section: project.CSection, editor: bool) ![]const Function {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+    // Clang's -v reports the driver version, cc1 flags, target and search
+    // order. Replaying -E also rechecks negative probes (__has_include and
+    // shadowing). Rewrite includes rather than expanding tokens: keep macro
+    // definitions and whitespace, since even columns are cached facts.
+    // https://clang.llvm.org/docs/CommandGuide/clang.html
+    const pp = try clang(tmp, cache.io, d, section, &.{ "-E", "-v", "-frewrite-includes" });
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("flint-c-import-v1\x00");
+    hash.update(pp.stderr);
+    hash.update("\x00");
+    hash.update(pp.stdout);
+    var key: [32]u8 = undefined;
+    hash.final(&key);
+    if (cache.get(a, &key)) |bytes| return std.json.parseFromSliceLeaky([]const Function, a, bytes, .{});
+    const run = try clang(tmp, cache.io, d, section, &.{ "-fsyntax-only", "-Xclang", "-ast-dump=json" });
+    const tree = std.json.parseFromSliceLeaky(Tree, tmp, run.stdout, .{ .ignore_unknown_fields = true }) catch |err| return d.fail(section.loc, "cannot read clang AST: {s}", .{@errorName(err)});
+    const functions = try extract(a, tmp, tree, section.headers[0]);
+    if (!editor) cache.put(&key, try std.json.Stringify.valueAlloc(tmp, functions, .{}));
+    return functions;
+}
+
+// Only inspect top-level declarations and direct ParmVarDecl children.
+// Clang elides unchanged files and line numbers in JSON source locations:
+// https://github.com/llvm/llvm-project/blob/main/clang/lib/AST/JSONNodeDumper.cpp
+const Position = struct { file: ?Str = null, line: ?u32 = null, col: u32 = 1 };
+const CType = struct { qualType: Str = "", desugaredQualType: ?Str = null };
+const Tree = struct { inner: []const struct {
+    kind: Str,
+    name: Str = "",
+    loc: struct { file: ?Str = null, line: ?u32 = null, col: u32 = 1, expansionLoc: ?Position = null } = .{},
+    type: CType = .{},
+    storageClass: Str = "",
+    variadic: bool = false,
+    isImplicit: bool = false,
+    inner: []const struct { kind: Str, type: CType = .{} } = &.{},
+} };
+
+fn extract(a: Allocator, tmp: Allocator, tree: Tree, header: Str) ![]const Function {
+    var aliases = std.StringHashMap(Scalar).init(tmp);
+    var ids = std.StringHashMap(usize).init(tmp);
+    var functions: std.ArrayList(Function) = .empty;
+    var loc = m.Loc{ .path = header, .line = 1, .column = 1 };
+    for (tree.inner) |decl| {
+        const pos = decl.loc.expansionLoc orelse Position{ .file = decl.loc.file, .line = decl.loc.line, .col = decl.loc.col };
+        if (pos.file) |file| loc.path = try a.dupe(u8, file);
+        loc.line = pos.line orelse loc.line;
+        loc.column = pos.col;
+        if (eql(u8, decl.kind, "TypedefDecl")) {
+            try aliases.put(decl.name, scalar(&aliases, decl.type.desugaredQualType orelse decl.type.qualType));
+            continue;
+        }
+        if (!eql(u8, decl.kind, "FunctionDecl") or decl.isImplicit or eql(u8, decl.storageClass, "static")) continue;
+        const signature = decl.type.qualType;
+        const end = std.mem.findScalar(u8, signature, '(') orelse continue;
+        var result = scalar(&aliases, signature[0..end]);
+        // C17 f() has no prototype. Reject callbacks and nonstandard
+        // calling conventions rather than approximating them with words.
+        if (decl.variadic or std.mem.startsWith(u8, signature[end..], "()") or std.mem.findScalar(u8, signature[end + 1 ..], '(') != null) result = .unsupported;
+        var params: std.ArrayList(Scalar) = .empty;
+        for (decl.inner) |child| {
+            if (!eql(u8, child.kind, "ParmVarDecl")) continue;
+            const param = scalar(&aliases, child.type.desugaredQualType orelse child.type.qualType);
+            if (param == .unsupported) result = .unsupported;
+            try params.append(a, param);
+        }
+        const entry = try ids.getOrPut(decl.name);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = functions.items.len;
+            try functions.append(a, .{ .name = try a.dupe(u8, decl.name), .params = params.items, .result = result, .loc = loc });
+        } else if (functions.items[entry.value_ptr.*].result == .unsupported) {
+            const f = &functions.items[entry.value_ptr.*];
+            f.result = result;
+            f.params = params.items;
+            f.loc = loc;
+        }
+    }
+    return functions.items;
+}
+
+// Match src/object.zig's x86-64 System V LP64 target. Clang canonicalizes
+// signed int to int, and preserves typedef spellings in function results.
+fn scalar(aliases: *const std.StringHashMap(Scalar), spelling: Str) Scalar {
+    var s = std.mem.trim(u8, spelling, " ");
+    while (std.mem.startsWith(u8, s, "const ") or std.mem.startsWith(u8, s, "volatile ")) s = s[std.mem.findScalar(u8, s, ' ').? + 1 ..];
+    if (std.mem.endsWith(u8, s, "*")) return .pointer;
+    const scalars = std.StaticStringMap(Scalar).initComptime(.{
+        .{ "void", .void },         .{ "_Bool", .boolean },      .{ "char", .i8 },                .{ "signed char", .i8 },   .{ "unsigned char", .u8 },
+        .{ "short", .i16 },         .{ "unsigned short", .u16 }, .{ "int", .i32 },                .{ "unsigned int", .u32 }, .{ "long", .i64 },
+        .{ "unsigned long", .u64 }, .{ "long long", .i64 },      .{ "unsigned long long", .u64 }, .{ "float", .f32 },        .{ "double", .f64 },
+    });
+    return scalars.get(s) orelse aliases.get(s) orelse .unsupported;
+}
+
+test "Clang imports SQLite scalar results, handles and variadic exclusions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const libs = try load(a, std.testing.io, &d, "name='test'\n[c.sqlite]\nheaders=['sqlite3.h']\nlink=['sqlite3']", true);
+    try std.testing.expectEqualStrings("sqlite3", libs[0].link[0]);
+    var functions = std.StringHashMap(Function).init(a);
+    for (libs[0].functions) |f| try functions.put(f.name, f);
+    const version = functions.get("sqlite3_libversion_number").?;
+    try std.testing.expectEqual(Scalar.i32, version.result);
+    try std.testing.expectEqual(0, version.params.len);
+    try std.testing.expect(std.mem.endsWith(u8, version.loc.path, "sqlite3.h") and version.loc.line > 1);
+    try std.testing.expectEqualSlices(Scalar, &.{ .pointer, .pointer }, functions.get("sqlite3_open").?.params);
+    try std.testing.expectEqual(Scalar.i64, functions.get("sqlite3_last_insert_rowid").?.result);
+    try std.testing.expectEqual(Scalar.unsupported, functions.get("sqlite3_config").?.result);
+}
+
+test "C cache rechecks transitive headers and negative include probes without editor writes" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const api =
+        \\#include "width.h"
+        \\#if __has_include("optional.h")
+        \\#include "optional.h"
+        \\#endif
+        \\Width measure(unsigned char input);
+    ;
+    try dir.dir.writeFile(t.io, .{ .sub_path = "api.h", .data = api });
+    try dir.dir.writeFile(t.io, .{ .sub_path = "width.h", .data = "typedef int Width;" });
+    const path = try dir.dir.realPathFileAlloc(t.io, "api.h", a);
+    const section = project.CSection{ .name = "api", .headers = &.{path}, .loc = .{ .path = "flint.toml", .line = 2, .column = 1 } };
+    var cold = Cache.init(t.io, true);
+    cold.root = dir.dir;
+    defer cold.deinit();
+    const first = try declarations(a, &d, &cold, section, false);
+    try t.expectEqual(Scalar.i32, first[0].result);
+    try t.expect(cold.bytes_written > 0);
+    var warm = Cache.init(t.io, true);
+    warm.root = dir.dir;
+    defer warm.deinit();
+    const hit = try declarations(a, &d, &warm, section, false);
+    try t.expectEqualSlices(Scalar, &.{.u8}, hit[0].params);
+    try t.expectEqual(0, warm.bytes_written);
+    try dir.dir.writeFile(t.io, .{ .sub_path = "api.h", .data = try std.mem.replaceOwned(u8, a, api, "Width measure", "Width   measure") });
+    const shifted = try declarations(a, &d, &warm, section, false);
+    try t.expectEqual(hit[0].loc.column + 2, shifted[0].loc.column);
+    const written = warm.bytes_written;
+    try dir.dir.writeFile(t.io, .{ .sub_path = "width.h", .data = "typedef long Width;" });
+    const edited = try declarations(a, &d, &warm, section, true);
+    try t.expectEqual(Scalar.i64, edited[0].result);
+    try t.expectEqual(written, warm.bytes_written);
+    _ = try declarations(a, &d, &warm, section, false);
+    try t.expect(warm.bytes_written > written);
+    try dir.dir.writeFile(t.io, .{ .sub_path = "optional.h", .data = "void reset(void);" });
+    const added = try declarations(a, &d, &warm, section, true);
+    try t.expectEqual(2, added.len);
+    try t.expectEqualStrings("reset", added[0].name);
+    try t.expectEqual(Scalar.void, added[0].result);
+}

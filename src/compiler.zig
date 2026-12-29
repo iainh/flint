@@ -1,6 +1,8 @@
 const std = @import("std");
 const m = @import("model.zig");
 const project = @import("project.zig");
+const foreign = @import("foreign.zig");
+const cimport = @import("cimport.zig");
 const sema = @import("sema.zig");
 const ir = @import("ir.zig");
 const interpreter = @import("interpreter.zig");
@@ -77,7 +79,10 @@ pub const Session = struct {
         const a = d.allocator;
         const snapshot = try disk.withOverlay(a, edit);
         const name = try project.projectName(d, snapshot.manifest);
-        const modules = try snapshot.resolve(a, io, d, &self.syntax);
+        const sources = try snapshot.resolve(a, io, d, &self.syntax);
+        const libs = try cimport.load(a, io, d, snapshot.manifest, self.editor);
+        const bindings = try foreign.resolve(a, d, sources, libs);
+        const modules = bindings.modules;
         const core = try sema.lowerCached(a, d, modules, &self.cache);
         try ir.verify(a, core);
         const checked = now(io);
@@ -99,7 +104,7 @@ pub const Session = struct {
         }
         const object = try native.emitCached(a, owned, &self.cache);
         report.codegen_ns = now(io) - checked;
-        const result = try publish(a, io, snapshot, name, object);
+        const result = try publish(a, io, snapshot, name, object, bindings);
         defer result.pin.close(io);
         report.link_ns = result.link_ns;
         report.bytes_written = object.len + @embedFile("runtime.o").len + result.size;
@@ -112,7 +117,7 @@ pub const Session = struct {
 };
 
 const Publication = struct { pin: std.Io.File, link_ns: i96, size: u64 };
-fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str) !Publication {
+fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings) !Publication {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, "build");
     var nonce: [16]u8 = undefined;
@@ -127,7 +132,10 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     try cwd.writeFile(io, .{ .sub_path = obj, .data = object });
     try cwd.writeFile(io, .{ .sub_path = runtime, .data = @embedFile("runtime.o") });
     const start = now(io);
-    var cc = try std.process.spawn(io, .{ .argv = &.{ "cc", "-pie", obj, runtime, "-o", exe } });
+    var argv: std.ArrayList(m.Str) = .empty;
+    try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-pie", obj, runtime, "-o", exe });
+    try bindings.linkArgs(a, io, stage, &argv);
+    var cc = try std.process.spawn(io, .{ .argv = argv.items });
     defer cc.kill(io);
     if (!(try cc.wait(io)).success()) return error.LinkFailed;
     const link_ns = now(io) - start;
@@ -147,6 +155,7 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
 }
 
 test {
+    _ = cimport;
     _ = Cache;
     _ = project;
     _ = @import("parser.zig");

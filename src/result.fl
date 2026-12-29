@@ -1,0 +1,15 @@
+// DESIGN §15: neither combinator stores the callback. Its placement and
+// suspension requirements therefore apply directly to the calling context.
+pub fn try(value: Result(a, e), @noescape next: fn(a) -> Result(b, e)) -> Result(b, e) {
+  case value {
+    Ok(x) -> next(x)
+    Error(err) -> Error(err)
+  }
+}
+
+pub fn map_error(value: Result(a, e), @noescape convert: fn(e) -> f) -> Result(a, f) {
+  case value {
+    Ok(x) -> Ok(x)
+    Error(err) -> Error(convert(err))
+  }
+}

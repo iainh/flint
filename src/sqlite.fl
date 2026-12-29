@@ -1,0 +1,87 @@
+// DESIGN §15. Only this module can construct or inspect a handle. The
+// runtime stores one pointer in its box; dropping the box never closes it.
+pub type Connection { RawConnection(Int) }
+pub type Statement { RawStatement(Int) }
+pub type Error {
+  OpenFailed(String)
+  PrepareFailed(String)
+  BindFailed(String)
+  StepFailed(String)
+  NoRow
+  NullColumn
+  InvalidUtf8
+  CleanupFailed(String)
+}
+
+// Left-to-right argument evaluation runs cleanup even on Error. SQLite
+// finalize can repeat the last step error (sqlite.org/c3ref/finalize.html).
+@native_only @no_suspend
+fn finish(first: Result(a, Error), cleanup: Result(Nil, Error)) -> Result(a, Error) {
+  case first {
+    Error(err) -> Error(err)
+    Ok(x) -> case cleanup {
+      Ok(_) -> Ok(x)
+      Error(err) -> Error(err)
+    }
+  }
+}
+
+@native_only @no_suspend
+pub fn with_connection(path: String, @noescape body: @native_only @no_suspend fn(Connection) -> Result(a, Error)) -> Result(a, Error) {
+  case sql_open(path) {
+    Error(err) -> Error(err)
+    Ok(db) -> finish(body(db), sql_close(db))
+  }
+}
+
+@native_only @no_suspend
+pub fn with_statement(@borrow db: Connection, sql: String, @noescape body: @native_only @no_suspend fn(Statement) -> Result(a, Error)) -> Result(a, Error) {
+  case sql_prepare(db, sql) {
+    Error(err) -> Error(err)
+    Ok(stmt) -> finish(body(stmt), sql_finalize(stmt))
+  }
+}
+
+@native_only @no_suspend
+pub fn with_temp_file(@noescape body: @native_only @no_suspend fn(String) -> Result(a, Error)) -> Result(a, Error) {
+  case sql_temp() {
+    Error(err) -> Error(err)
+    Ok(path) -> finish(body(path), sql_remove(path))
+  }
+}
+
+@native_only @no_suspend
+pub fn bind_int(@borrow stmt: Statement, index: Int, id: Int) -> Result(Nil, String) {
+  sql_bind(stmt, index, id)
+}
+
+@native_only @no_suspend
+pub fn query_string(@borrow stmt: Statement) -> Result(String, Error) {
+  sql_query(stmt)
+}
+
+@native_only @no_suspend
+pub fn exec(@borrow db: Connection, sql: String) -> Result(Nil, Error) {
+  sql_exec(db, sql)
+}
+
+// Private runtime declarations. The compiler supplies the body from the
+// matching fl_sql_* entry point in sqlite.c, before lowering to Core.
+@native_only @no_suspend
+fn sql_open(path: String) -> Result(Connection, Error) {}
+@native_only @no_suspend
+fn sql_prepare(@borrow db: Connection, sql: String) -> Result(Statement, Error) {}
+@native_only @no_suspend
+fn sql_bind(@borrow stmt: Statement, index: Int, id: Int) -> Result(Nil, String) {}
+@native_only @no_suspend
+fn sql_query(@borrow stmt: Statement) -> Result(String, Error) {}
+@native_only @no_suspend
+fn sql_exec(@borrow db: Connection, sql: String) -> Result(Nil, Error) {}
+@native_only @no_suspend
+fn sql_close(@borrow db: Connection) -> Result(Nil, Error) {}
+@native_only @no_suspend
+fn sql_finalize(@borrow stmt: Statement) -> Result(Nil, Error) {}
+@native_only @no_suspend
+fn sql_temp() -> Result(String, Error) {}
+@native_only @no_suspend
+fn sql_remove(path: String) -> Result(Nil, Error) {}

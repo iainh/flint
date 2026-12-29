@@ -37,6 +37,7 @@ const Parsed = struct {
         self.source = .{ .path = path, .text = text };
         const name = path[4 .. path.len - 3];
         if (std.mem.startsWith(u8, name, "flint/")) return d.fail(.{ .path = path, .line = 1, .column = 1 }, "reserved module prefix flint/", .{});
+        if (std.mem.startsWith(u8, name, "c/")) return d.fail(.{ .path = path, .line = 1, .column = 1 }, "reserved module prefix c/", .{});
         return parser.parse(a, d, name, path, text);
     }
 };
@@ -126,6 +127,16 @@ pub const Snapshot = struct {
             try ids.put(modules[i].name, i);
         }
         if (!ids.contains("main")) return d.fail(.{ .path = "src/main.fl", .line = 1, .column = 1 }, "missing main module", .{});
+        // External modules have no source edges. The compiler adds their
+        // declarations after resolving the project's own modules.
+        for ([_]Str{ "flint/io", "flint/int", "flint/string", "flint/result" }) |name| try ids.put(name, modules.len);
+        for ((try parseManifest(d, s.manifest)).libraries) |lib| {
+            try ids.put(try std.mem.concat(a, u8, &.{ "c/", lib.name }), modules.len);
+            if (eql(u8, lib.name, "sqlite")) {
+                if (ids.get("sqlite")) |id| return d.fail(.{ .path = modules[id].path, .line = 1, .column = 1 }, "module 'sqlite' conflicts with [c.sqlite]", .{});
+                try ids.put("sqlite", modules.len);
+            }
+        }
         // The active DFS path distinguishes cycles from shared dependencies.
         const states = try a.alloc(State, modules.len);
         @memset(states, .new);
@@ -142,27 +153,79 @@ fn visit(d: *m.Diagnostic, modules: []const m.Module, ids: *const std.StringHash
     try path.append(d.allocator, modules[i].name);
     defer _ = path.pop();
     for (modules[i].imports) |imp| {
-        if (eql(u8, imp.name, "flint/io") or eql(u8, imp.name, "flint/int") or eql(u8, imp.name, "flint/string")) continue;
         const id = ids.get(imp.name) orelse return d.fail(imp.loc, "unknown module '{s}'", .{imp.name});
+        if (id == modules.len) continue;
         if (states[id] == .visiting) return d.fail(imp.loc, "import cycle: {s} -> {s}", .{ try std.mem.join(d.allocator, " -> ", path.items), imp.name });
         try visit(d, modules, ids, states, path, id);
     }
     states[i] = .done;
 }
 
-// The 0.1 manifest is the flat string subset in DESIGN §3. Reject unsupported
-// keys rather than silently ignoring a dependency or build option.
+pub const CSection = struct { name: Str, loc: m.Loc, headers: []const Str = &.{}, link: []const Str = &.{} };
+const Manifest = struct { name: Str, libraries: []const CSection };
+
 pub fn projectName(d: *m.Diagnostic, text: Str) !Str {
+    return (try parseManifest(d, text)).name;
+}
+
+// DESIGN §3 uses single-line arrays of literal header and library names.
+// These values become compiler arguments, never driver flags or response files.
+fn strings(d: *m.Diagnostic, loc: m.Loc, input: Str, link: bool) ![]const Str {
+    if (input.len == 0 or input[0] != '[') return d.fail(loc, "expected array of strings", .{});
+    var rest = std.mem.trimStart(u8, input[1..], " \t");
+    var values: std.ArrayList(Str) = .empty;
+    while (rest.len != 0 and rest[0] != ']') {
+        if (rest[0] != '"' and rest[0] != '\'') return d.fail(loc, "expected quoted string", .{});
+        const end = std.mem.findScalarPos(u8, rest, 1, rest[0]) orelse return d.fail(loc, "unterminated string", .{});
+        const value = rest[1..end];
+        if (value.len == 0 or value[0] == '-' or value[0] == '@') return d.fail(loc, "invalid C dependency", .{});
+        for (value) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, if (link) "_+.-" else "_+.-/ ", c) == null) return d.fail(loc, "invalid C dependency '{s}'", .{value});
+        try values.append(d.allocator, value);
+        rest = std.mem.trimStart(u8, rest[end + 1 ..], " \t");
+        if (rest.len == 0 or rest[0] != ',') break;
+        rest = std.mem.trimStart(u8, rest[1..], " \t");
+    }
+    if (rest.len == 0 or rest[0] != ']') return d.fail(loc, "expected ',' or ']'", .{});
+    const tail = std.mem.trimStart(u8, rest[1..], " \t");
+    if (tail.len != 0 and tail[0] != '#') return d.fail(loc, "unexpected text after array", .{});
+    return values.items;
+}
+
+pub fn parseManifest(d: *m.Diagnostic, text: Str) !Manifest {
     var name: ?Str = null;
     var version = false;
+    var libs: std.ArrayList(CSection) = .empty;
+    var linked = false;
     var lines = std.mem.splitScalar(u8, text, '\n');
     var loc = m.Loc{ .path = "flint.toml", .line = 1, .column = 1 };
     while (lines.next()) |raw| : (loc.line += 1) {
         const line = std.mem.trim(u8, raw, " \r\t");
         if (line.len == 0 or line[0] == '#') continue;
+        if (line[0] == '[') {
+            const end = std.mem.findScalar(u8, line, ']') orelse return d.fail(loc, "unterminated section", .{});
+            const tail = std.mem.trimStart(u8, line[end + 1 ..], " \t");
+            if (!std.mem.startsWith(u8, line, "[c.") or end <= 3 or (tail.len != 0 and tail[0] != '#')) return d.fail(loc, "expected [c.name]", .{});
+            const id = line[3..end];
+            for (id, 0..) |c, i| if (c != '_' and !std.ascii.isAlphabetic(c) and !(i > 0 and std.ascii.isDigit(c))) return d.fail(loc, "invalid C module name", .{});
+            for (libs.items) |lib| if (eql(u8, lib.name, id)) return d.fail(loc, "duplicate [c.{s}]", .{id});
+            try libs.append(d.allocator, .{ .name = id, .loc = loc });
+            linked = false;
+            continue;
+        }
         const eq = std.mem.findScalar(u8, line, '=') orelse return d.fail(loc, "expected key = \"value\"", .{});
         const key = std.mem.trim(u8, line[0..eq], " \t");
         const rest = std.mem.trimStart(u8, line[eq + 1 ..], " \t");
+        if (libs.items.len != 0) {
+            const lib = &libs.items[libs.items.len - 1];
+            if (eql(u8, key, "headers") and lib.headers.len == 0) {
+                lib.headers = try strings(d, loc, rest, false);
+                if (lib.headers.len == 0) return d.fail(loc, "expected at least one C header", .{});
+            } else if (eql(u8, key, "link") and !linked) {
+                lib.link = try strings(d, loc, rest, true);
+                linked = true;
+            } else return d.fail(loc, "unknown or duplicate key '{s}'", .{key});
+            continue;
+        }
         if (rest.len < 2 or (rest[0] != '"' and rest[0] != '\'')) return d.fail(loc, "expected quoted string", .{});
         const end = std.mem.findScalarPos(u8, rest, 1, rest[0]) orelse return d.fail(loc, "unterminated string", .{});
         const tail = std.mem.trimStart(u8, rest[end + 1 ..], " \t");
@@ -176,7 +239,8 @@ pub fn projectName(d: *m.Diagnostic, text: Str) !Str {
             version = true;
         } else return d.fail(loc, "unknown or duplicate key '{s}'", .{key});
     }
-    return name orelse return d.fail(loc, "missing project name", .{});
+    for (libs.items) |lib| if (lib.headers.len == 0) return d.fail(lib.loc, "missing headers for [c.{s}]", .{lib.name});
+    return .{ .name = name orelse return d.fail(loc, "missing project name", .{}), .libraries = libs.items };
 }
 
 test "manifest names cannot escape the output directory" {
@@ -185,6 +249,23 @@ test "manifest names cannot escape the output directory" {
     var d = m.Diagnostic{ .allocator = arena.allocator() };
     try std.testing.expectEqualStrings("two-modules", try projectName(&d, "# project\nname='two-modules' # comment\nversion=\"0.1.0\""));
     for ([_]Str{ "name='../other'", "name=''", "name='a'\nname='b'", "name='x' extra" }) |bad| try std.testing.expectError(error.InvalidProgram, projectName(&d, bad));
+}
+
+test "only configured C modules and their wrappers resolve" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    var syntax: Syntax = .{};
+    defer syntax.deinit();
+    var s = Snapshot{ .manifest = "name='demo'\n[c.sqlite] # database\nheaders=['sqlite3.h']\nlink=['sqlite3']\n[c.math]\nheaders=['math.h', 'stdint.h',]\nlink=[]", .files = &.{.{ .path = "src/main.fl", .text = "import flint/result\nimport c/math\nimport sqlite\nimport c/sqlite\npub fn main() -> Int { 0 }" }} };
+    try std.testing.expectEqual(1, (try s.resolve(a, std.testing.io, &d, &syntax)).len);
+    s.manifest = "name='demo'";
+    try std.testing.expectError(error.InvalidProgram, s.resolve(a, std.testing.io, &d, &syntax));
+    try std.testing.expect(std.mem.endsWith(u8, d.message, "unknown module 'c/math'"));
+    for ([_]Str{ "headers=[]", "link=[]", "headers='math.h'", "headers=['@args']", "headers=['a']\n[c.math]\nheaders=['b']", "headers=['a']\nlink=[]\nlink=[]" }) |bad| {
+        try std.testing.expectError(error.InvalidProgram, projectName(&d, try std.mem.concat(a, u8, &.{ "name='x'\n[c.math]\n", bad })));
+    }
 }
 
 test "an overlay can supply a missing module without changing the disk revision" {
