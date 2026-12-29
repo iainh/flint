@@ -1,0 +1,141 @@
+// cc -std=c11 -pthread tests/reactor.c src/reactor.c -o test-reactor
+#define _POSIX_C_SOURCE 200809L
+#include "../src/reactor.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static FlLoop *loop;
+static int wake;
+
+static void expect(unsigned slot, uint32_t events) {
+    FlEvent ev;
+    assert(!fl_loop_wait(loop, &ev));
+    assert(ev.events == events && (events == FL_WAKE || ev.slot == slot));
+}
+
+static void *notify(void *unused) {
+    (void)unused;
+    assert(!eventfd_write(wake, 1));
+    return NULL;
+}
+
+static void partial_read(void) {
+    int p[2];
+    char byte;
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
+    assert(!fl_loop_arm(loop, 0, p[0], EPOLLIN | EPOLLOUT));
+    expect(0, EPOLLOUT);
+    assert(write(p[1], "ab", 2) == 2);
+    expect(0, EPOLLIN);
+    assert(read(p[0], &byte, 1) == 1 && byte == 'a');
+    assert(!eventfd_write(wake, 1));
+    assert(!eventfd_write(wake, 1));
+    expect(0, FL_WAKE);
+    eventfd_t value;
+    assert(eventfd_read(wake, &value) == -1 && errno == EAGAIN);
+    assert(!fl_loop_arm(loop, 0, p[0], EPOLLIN));
+    expect(0, EPOLLIN);
+    assert(read(p[0], &byte, 1) == 1 && byte == 'b');
+
+    // DESIGN §18: a half-close wakes the reader, not a blocked writer.
+    char buf[4096] = {0};
+    while (write(p[0], buf, sizeof buf) > 0) {}
+    assert(errno == EAGAIN);
+    assert(!fl_loop_arm(loop, 0, p[0], EPOLLIN | EPOLLOUT));
+    assert(!shutdown(p[1], SHUT_WR));
+    expect(0, EPOLLIN);
+    while (read(p[1], buf, sizeof buf) > 0) {}
+    assert(errno == EAGAIN);
+    expect(0, EPOLLOUT);
+    assert(!fl_loop_arm(loop, 0, p[0], EPOLLIN | EPOLLOUT));
+    close(p[1]);
+    expect(0, EPOLLIN | EPOLLOUT);
+    close(p[0]);
+}
+
+// DESIGN §18: make two descriptors ready before polling. Whichever comes
+// second has a saved read event. Replace its waiter before consuming it.
+static void stale(int reuse) {
+    int p[2][2];
+    for (unsigned i = 0; i < 2; i++) {
+        assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p[i]));
+        assert(!fl_loop_arm(loop, i, p[i][0], EPOLLIN));
+        assert(write(p[i][1], "x", 1) == 1);
+    }
+    FlEvent first;
+    assert(!fl_loop_wait(loop, &first) && first.events == EPOLLIN && first.slot < 2);
+    unsigned i = 1 - first.slot;
+    int fd = p[i][0];
+    if (reuse) {
+        assert(!fl_loop_remove(loop, i));
+        close(fd);
+        assert(dup2(p[first.slot][0], fd) == fd);
+    }
+    char byte;
+    assert(read(fd, &byte, 1) == 1 && byte == 'x');
+    assert(!fl_loop_arm(loop, i, fd, EPOLLIN | EPOLLOUT));
+    expect(i, EPOLLOUT);
+    assert(write(p[reuse ? first.slot : i][1], "y", 1) == 1);
+    expect(i, EPOLLIN);
+    assert(read(fd, &byte, 1) == 1 && byte == 'y');
+    for (int j = 0; j < 2; j++) {
+        close(p[j][0]);
+        close(p[j][1]);
+    }
+}
+
+static void timers(void) {
+    assert(!fl_loop_timer(loop, 0, 0));
+    assert(!fl_loop_timer(loop, 1, 0));
+    assert(!fl_loop_timer(loop, 2, 10000));
+    assert(!fl_loop_timer(loop, 0, 20000));
+    assert(!fl_loop_timer(loop, 1, -1));
+    struct timespec start, end;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+    assert(!fl_loop_timer(loop, 2, 5));
+    assert(!fl_loop_remove(loop, 2));
+    expect(2, FL_TIMER);
+    assert(!clock_gettime(CLOCK_MONOTONIC, &end));
+    assert((end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec >= 5000000);
+    assert(!fl_loop_timer(loop, 0, -1));
+
+    int p[2];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
+    // Keep both sources ready throughout. Neither can starve the other.
+    assert(!fl_loop_arm(loop, 1, p[0], EPOLLOUT));
+    for (int i = 0; i < 64; i++) {
+        assert(!fl_loop_timer(loop, 1, 0));
+        expect(1, EPOLLOUT);
+        assert(!fl_loop_arm(loop, 1, p[0], EPOLLOUT));
+        expect(1, FL_TIMER);
+    }
+    assert(!fl_loop_remove(loop, 1));
+    close(p[0]);
+    close(p[1]);
+}
+
+int main(void) {
+    alarm(10);
+    loop = fl_loop_new(3);
+    assert(loop);
+    wake = fl_loop_wake_fd(loop);
+    assert(fl_loop_arm(loop, 3, wake, EPOLLIN) == -1);
+    assert(fl_loop_timer(loop, 0, -2) == -1);
+    pthread_t worker;
+    assert(!pthread_create(&worker, NULL, notify, NULL));
+    expect(0, FL_WAKE);
+    assert(!pthread_join(worker, NULL));
+    partial_read();
+    stale(0);
+    stale(1);
+    timers();
+    fl_loop_free(loop);
+}
