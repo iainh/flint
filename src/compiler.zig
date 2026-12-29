@@ -135,7 +135,7 @@ pub const Session = struct {
         // Check promises before specializing: a particular caller can have
         // fewer captures or effects than the public contract permits.
         if (bindings.tasks) try @import("task_rights.zig").check(a, d, bindings.modules);
-        try @import("contracts.zig").check(a, d, bindings.modules);
+        try @import("contracts.zig").check(a, d, bindings.modules, self.library);
         timer.next(&report.specialize_ns);
         const modules = try @import("specialize.zig").lower(a, d, bindings.modules);
         timer.next(&report.sema_ns);

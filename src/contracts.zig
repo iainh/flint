@@ -116,14 +116,17 @@ const Function = struct {
     }
 };
 
-const Globals = std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(*const Function));
+const Globals = struct {
+    functions: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(*const Function)) = .empty,
+    uses_permits: bool = false,
+};
 
-pub fn check(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module) !void {
+pub fn check(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module, library: bool) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var functions: std.ArrayList(Function) = .empty;
-    var globals: Globals = .empty;
+    var globals: Globals = .{};
     var sqlite_path: ?Str = null;
     for (modules) |*module| for (module.functions) |*f| {
         const private = !f.public and f.export_name == null;
@@ -136,7 +139,14 @@ pub fn check(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.
     };
     for (functions.items) |*f| {
         if (eq(f.module.name, "sqlite")) sqlite_path = f.module.path;
-        const module = try globals.getOrPut(a, f.module.name);
+        if (f.task()) globals.uses_permits = true;
+        // exports.generate requires a record-returning factory in every
+        // managed library. host.c holds a permit across factory and reader
+        // calls even though compiler.zig forbids flint/task in libraries.
+        if (library and f.decl.export_name != null) if (f.decl.result) |result| {
+            if (!eq(result.name, "Int") and !eq(result.name, "Bool") and !eq(result.name, "Nil")) globals.uses_permits = true;
+        };
+        const module = try globals.functions.getOrPut(a, f.module.name);
         if (!module.found_existing) module.value_ptr.* = .empty;
         try module.value_ptr.put(a, f.decl.name, f);
     }
@@ -370,7 +380,7 @@ const Frame = struct {
             return v;
         }
         const module, const member = qualified(self.module, name);
-        if (self.globals.getPtr(module)) |members| if (members.get(member)) |f| return .{
+        if (self.globals.functions.getPtr(module)) |members| if (members.get(member)) |f| return .{
             .function = f,
             .signature = f.signature,
             .shareable = true,
@@ -378,9 +388,8 @@ const Frame = struct {
             .accepts_loan = f.decl.params.len == 1 and f.decl.params[0].borrowed,
         };
         // DESIGN §19: synchronous stdio can still block the last permit.
-        // Check the whole program when tasks are linked, including helpers
-        // in modules that never import task. Serial programs have no workers.
-        const blocking_io = eq(module, "flint/io") and self.globals.contains("flint/task");
+        // Infer placement through helpers regardless of @no_suspend.
+        const blocking_io = eq(module, "flint/io") and self.globals.uses_permits;
         return .{
             .shareable = constructor(name) or eq(module, "flint/int") or eq(module, "flint/string"),
             .effects = .{ .native = blocking_io or std.mem.startsWith(u8, module, "c/") },
@@ -596,9 +605,9 @@ fn expectContract(source: Str, diagnostic: ?Str) !void {
         ),
     };
     if (diagnostic) |message| {
-        try std.testing.expectError(error.InvalidProgram, check(a, &d, &modules));
+        try std.testing.expectError(error.InvalidProgram, check(a, &d, &modules, false));
         try std.testing.expect(std.mem.find(u8, d.message, message) != null);
-    } else try check(a, &d, &modules);
+    } else try check(a, &d, &modules, false);
 }
 
 test "SQLite statement cleanup cannot suspend through a local alias" {
@@ -612,7 +621,7 @@ test "SQLite statement cleanup cannot suspend through a local alias" {
     const source = try std.mem.replaceOwned(u8, a, @embedFile("sqlite.fl") ++
         "\n@native_only pub fn wait() -> Nil { Nil }", "sql_finalize(stmt)", cleanup);
     const sqlite = try @import("parser.zig").parse(a, &d, "sqlite", "<sqlite>", source);
-    try std.testing.expectError(error.InvalidProgram, check(a, &d, &.{sqlite}));
+    try std.testing.expectError(error.InvalidProgram, check(a, &d, &.{sqlite}, false));
     try std.testing.expect(std.mem.find(u8, d.message, "'with_statement' may suspend") != null);
 }
 
@@ -772,9 +781,9 @@ test "only the embedded dictionary recovers the checked KeyPolicy fields" {
     const a = arena.allocator();
     var d: m.Diagnostic = .{ .allocator = a };
     var dict = try @import("parser.zig").parse(a, &d, "flint/dict", "<flint/dict>", source);
-    try check(a, &d, &.{dict});
+    try check(a, &d, &.{dict}, false);
     dict.path = "src/flint/dict.fl";
-    try std.testing.expectError(error.InvalidProgram, check(a, &d, &.{dict}));
+    try std.testing.expectError(error.InvalidProgram, check(a, &d, &.{dict}, false));
     try std.testing.expect(std.mem.find(u8, d.message, "may suspend") != null);
 }
 

@@ -1,5 +1,7 @@
 """Exercise the generated record ABI, SQLite dispatch and library unload."""
+import json
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -19,6 +21,37 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copytree(tests.parent / 'examples/clock', project, ignore=shutil.ignore_patterns('build'))
     api = project / 'src/api.fl'
     original = api.read_text()
+    # host.c holds a permit across both calls. A synchronous read can
+    # strand it even though the reader satisfies @no_suspend.
+    direct = 'import flint/io\n' + original.replace('case clock', 'let line = io.read_line()\n  case clock')
+    indirect = direct.replace('io.read_line()', 'read()') + '\nfn read() { io.read_line() }\n'
+    placement = "'hour' requires @native_only"
+    # The same sources can also build a serial program without a host runtime.
+    main = project / 'src/main.fl'
+    main.write_text('import flint/io\npub fn main() -> Nil { io.println("serial") }')
+    assert run(compiler, 'run') == 'serial\n'
+    main.unlink()
+    for mode in (['watch', '--stdio'], ['editor']):
+        with subprocess.Popen([compiler, *mode, '--lib'], cwd=project, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as p:
+            try:
+                for source in (original, direct, original, indirect, original):
+                    if mode[0] == 'watch':
+                        api.write_text(source)
+                        request = ''
+                    else:
+                        request = json.dumps({'path': 'src/api.fl', 'text': source} if source != original else {})
+                    p.stdin.write(request + '\n')
+                    p.stdin.flush()
+                    assert select.select([p.stdout], [], [], 30)[0], mode
+                    report = json.loads(p.stdout.readline())
+                    assert report['ok'] == (source == original), report
+                    if source != original:
+                        assert placement in report['diagnostic'], report
+            finally:
+                p.stdin.close()
+                p.wait(timeout=5)
+
     # The plugin holds both the SQLite adapter and a dependency on libclock.
     # dlclose(3) doesn't guarantee unloading: check the actual loader state.
     (project / 'load.c').write_text('''#define _GNU_SOURCE
@@ -55,6 +88,10 @@ int main(void) {
         run('make', '-s', 'build/host')
         assert 'clock failed' in run('build/host', status=1)
         for change, diagnostic in (
+            ('import flint/io\n' + original.replace('Fixed(hour)', 'let line = io.read_line()\n  Fixed(hour)'), "'fixed' requires @native_only"),
+            (direct, placement),
+            (indirect, placement),
+            (indirect.replace('@no_suspend\n', ''), placement),
             (original.replace('@borrow ', ''), '@borrow'),
             (original.replace('clock_hour', 'clock_runtime_free'), 'clock_runtime_free'),
             (original.replace('clock_fixed', 'pthread_mutex_lock'), 'reserved'),
