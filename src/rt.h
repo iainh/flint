@@ -1,5 +1,5 @@
 #include <stdint.h>
-// SysV AMD64: one word per value. A set mask bit marks an owned child.
+// SysV AMD64 and AAPCS64: one word per value. A set mask bit marks an owned child.
 // Calls consume managed arguments, except tag, field, string accessors and array_data.
 typedef int64_t Word;
 // Non-positive lengths produce empty arrays. Use new_managed for owned slots.

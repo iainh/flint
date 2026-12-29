@@ -5,17 +5,20 @@ pub fn build(b: *std.Build) void {
         @panic("Flint requires the Zig version in .zigversion");
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    // Embed the matching target object so a copied CLI can't silently link
-    // against a different version of the value layout (DESIGN §13).
-    const runtime = b.addObject(.{ .name = "runtime", .root_module = b.createModule(.{
-        .target = target,
-        .optimize = .ReleaseFast,
-        .pic = true,
-        .link_libc = true,
-    }) });
-    runtime.root_module.addCSourceFile(.{ .file = b.path("src/runtime.c") });
     const compiler = b.addModule("flint", .{ .root_source_file = b.path("src/compiler.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    compiler.addAnonymousImport("runtime.o", .{ .root_source_file = runtime.getEmittedBin() });
+    // Embed matching objects so a copied CLI keeps its value layout (DESIGN §13).
+    // The static ARM64 link needs musl even on a glibc host (ROADMAP 0.6).
+    const arm64 = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl });
+    inline for (.{ "runtime", "runtime-aarch64" }, .{ target, arm64 }) |name, runtime_target| {
+        const runtime = b.addObject(.{ .name = name, .root_module = b.createModule(.{
+            .target = runtime_target,
+            .optimize = .ReleaseFast,
+            .pic = true,
+            .link_libc = true,
+        }) });
+        runtime.root_module.addCSourceFile(.{ .file = b.path("src/runtime.c") });
+        compiler.addAnonymousImport(name ++ ".o", .{ .root_source_file = runtime.getEmittedBin() });
+    }
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
         .target = target,
         .optimize = .ReleaseFast,
