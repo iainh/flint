@@ -1,0 +1,27 @@
+@no_suspend
+pub fn concat(a: String, b: String) -> String {}
+
+@no_suspend
+pub fn byte_length(text: String) -> Int {}
+
+// Both ends of the byte range must fall on UTF-8 boundaries.
+@no_suspend
+pub fn slice(text: String, start: Int, length: Int) -> Result(String, Nil) {}
+
+@no_suspend
+pub fn starts_with(text: String, prefix: String) -> Bool {}
+
+@no_suspend
+pub fn ends_with(text: String, suffix: String) -> Bool {}
+
+// Return the first byte offset. An empty needle matches at zero.
+@no_suspend
+pub fn find(text: String, needle: String) -> Result(Int, Nil) {}
+
+// Keep empty fields between and around matches. An empty separator
+// returns the original text as the only field.
+@no_suspend
+pub fn split(text: String, separator: String) -> List(String) {}
+
+@no_suspend
+pub fn hash(text: String) -> Int {}

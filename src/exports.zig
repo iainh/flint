@@ -65,6 +65,12 @@ pub fn generate(d: *m.Diagnostic, project: Str, modules: []const m.Module, core:
         const name = decl.export_name orelse continue;
         if (!decl.public) return d.fail(decl.loc, "C exports must be public", .{});
         if (!identifier(name)) return d.fail(decl.loc, "invalid or reserved C export name '{s}'", .{name});
+        inline for (m.runtime_modules) |part| {
+            for (modules) |other| {
+                if (std.mem.eql(u8, other.path, "<flint/" ++ part ++ ">") and imports(@import("foreign.zig").runtimeObject(part, .x86_64_linux_gnu), name))
+                    return d.fail(decl.loc, "reserved C export name '{s}' used by flint/{s}", .{ name, part });
+            }
+        }
         if ((try names.getOrPut(a, name)).found_existing) return d.fail(decl.loc, "duplicate C export '{s}'", .{name});
         const f = core.functions[i];
         // The internal spelling can include a module path from the filesystem.
@@ -214,7 +220,7 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, outputs: *c
         try cwd.writeFile(io, .{ .sub_path = host, .data = @embedFile("host.o") });
         try argv.append(a, host);
     }
-    try bindings.sources(a, io, stage, &argv);
+    const modules_size = try bindings.sources(a, io, stage, &argv, .x86_64_linux_gnu);
     const headers = try std.fs.path.join(a, &.{ stage, "headers.d" });
     if (link != null) try argv.appendSlice(a, &.{ "-MD", "-MF", headers });
     try runLinkTool(io, argv.items, link_ns);
@@ -231,7 +237,7 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, outputs: *c
     defer lock.close(io);
     for (bindings.imports) |imp| try imp.lib.validate(a, io);
     if (!snapshot.same(try Snapshot.read(a, io))) return error.SourcesChangedDuringBuild;
-    var size: u64 = object.len + @embedFile("library-runtime.o").len + api.adapters.len + (try cwd.statFile(io, combined, .{})).size;
+    var size: u64 = object.len + @embedFile("library-runtime.o").len + modules_size + api.adapters.len + (try cwd.statFile(io, combined, .{})).size;
     if (api.managed) size += @embedFile("host.o").len;
     // Decide under the publication lock: another builder may have just
     // published the first header. Recognize the preamble used since 0.3.

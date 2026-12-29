@@ -1,0 +1,25 @@
+// Bytes can hold arbitrary octets. Only to_string requires valid UTF-8.
+pub type Bytes { RawBytes(Int) }
+// Unicode scalar value and the byte offset immediately after it.
+pub type Rune { Rune(Int, Int) }
+
+@no_suspend
+pub fn from_string(text: String) -> Bytes {}
+@no_suspend
+pub fn to_string(bytes: Bytes) -> Result(String, Nil) {}
+@no_suspend
+pub fn length(bytes: Bytes) -> Int {}
+@no_suspend
+pub fn get(bytes: Bytes, index: Int) -> Result(Int, Nil) {}
+
+// A slice can split a UTF-8 sequence. An empty slice at the end is valid.
+@no_suspend
+pub fn slice(bytes: Bytes, start: Int, length: Int) -> Result(Bytes, Nil) {}
+
+// Decode one scalar starting at offset, without validating surrounding bytes.
+@no_suspend
+pub fn decode(bytes: Bytes, offset: Int) -> Result(Rune, Nil) {}
+
+// Reject any element outside 0 through 255.
+@no_suspend
+pub fn from_list(items: List(Int)) -> Result(Bytes, Nil) {}

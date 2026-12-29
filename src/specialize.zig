@@ -226,7 +226,6 @@ const Check = struct {
             if (eq(n, "parse")) return c.ty("fn", &.{ str, try c.ty("Result", &.{ int, str }) });
             if (eq(n, "to_string")) return c.ty("fn", &.{ int, str });
         }
-        if (eq(path, "flint/string") and eq(n, "concat")) return c.ty("fn", &.{ str, str, str });
         return c.d.fail(loc, "unknown function '{s}.{s}'", .{ path, n });
     }
     // DESIGN §§15–16: use the same scheme for fresh constructor uses and
@@ -291,7 +290,7 @@ const Check = struct {
             const name = f.decl.name;
             const external = eq(path, "<clang>") or eq(path, "<flint/task>") or
                 (eq(path, "<flint/lookup>") and eq(name, "exchange")) or
-                (eq(path, "<flint/args>") and eq(name, "matches")) or
+                m.runtimeModule(path) != null or
                 (eq(path, "<sqlite>") and std.mem.startsWith(u8, name, "sql_")) or
                 (eq(path, "<flint/array>") and std.mem.startsWith(u8, name, "array_")) or
                 (eq(path, "<raylib>") and std.mem.startsWith(u8, name, "ray_"));

@@ -70,6 +70,16 @@ pub fn main() -> Int {
                 self.check([*run, '--', *args], status)
                 self.check([self.project / 'build/probe', *args], status)
 
+    def test_non_utf8_argument(self):
+        self.main.write_text('''import flint/args
+@native_only pub fn main() -> Int {
+  case args.all() { Ok(_) -> 0 Error(_) -> 17 }
+}
+''')
+        for flags in ([], ['--release']):
+            self.check([FLINT, 'build', *flags], 0)
+            self.check([self.project / 'build/probe', b'\xff', 'valid'], 17)
+
     def test_options(self):
         for args in (['run', 'x'], ['run', '--release', '--release'],
                      ['build', '--'], ['interpret', '--', 'x']):

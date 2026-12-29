@@ -260,7 +260,7 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
         try cwd.writeFile(io, .{ .sub_path = path, .data = tasks });
         try argv.appendSlice(a, &.{ path, "-pthread" });
     }
-    try bindings.sources(a, io, stage, &argv);
+    const modules_size = try bindings.sources(a, io, stage, &argv, target);
     try bindings.libraries(a, &argv);
     const deps = try std.fs.path.join(a, &.{ stage, "link.d" });
     if (link != null) try argv.append(a, try std.fmt.allocPrint(a, "-Wl,--dependency-file,{s}", .{deps}));
@@ -279,7 +279,7 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     if (link) |l| l.remember(&.{ exe, obj }, &.{deps}) catch {};
     try cwd.rename(obj, cwd, try std.fs.path.join(a, &.{ dir, "program.o" }), io);
     try cwd.rename(exe, cwd, output, io);
-    return .{ .pin = pin, .size = size + object.len + runtime_bytes.len + tasks.len };
+    return .{ .pin = pin, .size = size + object.len + runtime_bytes.len + tasks.len + modules_size };
 }
 
 test {

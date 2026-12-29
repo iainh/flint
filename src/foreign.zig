@@ -123,6 +123,13 @@ const Boundary = struct {
     }
 };
 
+pub fn runtimeObject(comptime name: Str, target: @import("target.zig").Target) Str {
+    return switch (target) {
+        .x86_64_linux_gnu => @embedFile("runtime-" ++ name ++ ".o"),
+        .aarch64_linux_musl => @embedFile("runtime-aarch64-" ++ name ++ ".o"),
+    };
+}
+
 pub const Bindings = struct {
     modules: []const m.Module,
     imports: []Import,
@@ -131,8 +138,20 @@ pub const Bindings = struct {
     tasks: bool,
     lookup: bool,
 
-    pub fn sources(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str)) !void {
+    pub fn sources(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str), target: @import("target.zig").Target) !u64 {
         const cwd = std.Io.Dir.cwd();
+        var runtime_bytes: u64 = 0;
+        inline for (m.runtime_modules) |name| {
+            for (self.modules) |mod| {
+                if (!eq(u8, mod.path, "<flint/" ++ name ++ ">")) continue;
+                const bytes = runtimeObject(name, target);
+                const path = try std.fs.path.join(a, &.{ stage, name ++ ".o" });
+                try cwd.writeFile(io, .{ .sub_path = path, .data = bytes });
+                try argv.append(a, path);
+                runtime_bytes += bytes.len;
+                break;
+            }
+        }
         inline for (.{ .{ "sqlite.c", self.sqlite }, .{ "sqlite_rt.h", self.sqlite }, .{ "raylib.c", self.raylib }, .{ "rt.h", self.sqlite or self.raylib }, .{ "owner.c", self.lookup }, .{ "owner.h", self.lookup }, .{ "lookup.o", self.lookup } }) |source| {
             const file = source[0];
             if (source[1]) {
@@ -147,6 +166,7 @@ pub const Bindings = struct {
             try cwd.writeFile(io, .{ .sub_path = path, .data = imp.adapters.written() });
             try argv.appendSlice(a, &.{ "-I.", path });
         }
+        return runtime_bytes;
     }
 
     pub fn libraries(self: Bindings, a: A, argv: *std.ArrayList(Str)) !void {
@@ -207,7 +227,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         try modules.append(a, mod);
     }
     // Visit dependants first so importing set also pulls in its dictionary.
-    inline for (.{ "args", "lookup", "task", "result", "set", "dict", "key", "list", "array" }) |name| {
+    inline for (m.embedded_modules) |name| {
         if (needed.contains("flint/" ++ name)) {
             const mod = try parse(a, d, "flint/" ++ name, "<flint/" ++ name ++ ">", @embedFile(name ++ ".fl"));
             for (mod.imports) |imp| try needed.put(a, imp.name, {});

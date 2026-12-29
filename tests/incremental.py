@@ -85,9 +85,13 @@ class Incremental(unittest.TestCase):
 
     def test_restart(self):
         cold = self.timed()
+        # Receipt imports flint/string, now a checked module like flint/list.
+        prefix = 'fl_0' + b'flint/string'.hex() + '_'
+        strings = [prefix + name for name in ('concat', 'byte_length', 'slice', 'starts_with',
+                                               'ends_with', 'find', 'split', 'hash')]
         for key in ('checked', 'generated'):
             self.assertCountEqual(cold[key], ['fl_main', 'fl_main_receipt',
-                                              'fl_main_invalid_input', TAX])
+                                              'fl_main_invalid_input', TAX, *strings])
         self.assertGreater(cold['link_ns'], 0)
         self.compare(ORIGINAL)
         self.assertEqual(self.invoke(FLINT, 'run'), (ORIGINAL, ''))

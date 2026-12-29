@@ -2,3 +2,8 @@
 // The executable name does not count.
 @native_only @no_suspend
 pub fn matches(value: String) -> Bool {}
+
+// Linux permits arbitrary nonzero bytes in argv. Never silently replace
+// invalid UTF-8: two different paths could then name the same file.
+@native_only @no_suspend
+pub fn all() -> Result(List(String), String) {}

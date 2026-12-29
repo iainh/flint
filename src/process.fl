@@ -1,0 +1,9 @@
+import flint/bytes
+
+// Exit code or negative signal number, then standard output and standard error.
+pub type Output { Output(Int, bytes.Bytes, bytes.Bytes) }
+
+// Search PATH for a bare program name. Pass arguments literally, read stdin
+// from /dev/null and wait for both streams to close and the child to exit.
+@native_only @no_suspend
+pub fn run(program: String, args: List(String)) -> Result(Output, String) {}

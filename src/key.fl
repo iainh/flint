@@ -1,3 +1,5 @@
+import flint/string
+
 // DESIGN §16: equal keys must have the same hash. Both callbacks must
 // give stable answers for as long as any snapshot uses this policy.
 @no_suspend
@@ -9,4 +11,9 @@ pub fn new(equal: @no_suspend fn(k, k) -> Bool, hash: @no_suspend fn(k) -> Int) 
 @no_suspend
 pub fn int() -> Key(Int) {
   new(fn(a, b) { a == b }, fn(n) { n })
+}
+
+@no_suspend
+pub fn string() -> Key(String) {
+  new(fn(a, b) { a == b }, fn(text) { string.hash(text) })
 }

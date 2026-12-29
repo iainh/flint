@@ -10,14 +10,19 @@ pub fn build(b: *std.Build) void {
     // The static ARM64 link needs musl even on a glibc host (ROADMAP 0.6).
     const arm64 = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl });
     inline for (.{ "runtime", "runtime-aarch64" }, .{ target, arm64 }) |name, runtime_target| {
-        const runtime = b.addObject(.{ .name = name, .root_module = b.createModule(.{
-            .target = runtime_target,
-            .optimize = .ReleaseFast,
-            .pic = true,
-            .link_libc = true,
-        }) });
-        runtime.root_module.addCSourceFile(.{ .file = b.path("src/runtime.c") });
-        compiler.addAnonymousImport(name ++ ".o", .{ .root_source_file = runtime.getEmittedBin() });
+        // Separate objects keep filesystem and process dependencies out of
+        // programs that only need in-memory operations.
+        inline for (.{"runtime"} ++ @import("src/model.zig").runtime_modules) |part| {
+            const object = if (comptime std.mem.eql(u8, part, "runtime")) name else name ++ "-" ++ part;
+            const runtime = b.addObject(.{ .name = object, .root_module = b.createModule(.{
+                .target = runtime_target,
+                .optimize = .ReleaseFast,
+                .pic = true,
+                .link_libc = true,
+            }) });
+            runtime.root_module.addCSourceFile(.{ .file = b.path("src/" ++ part ++ ".c") });
+            compiler.addAnonymousImport(object ++ ".o", .{ .root_source_file = runtime.getEmittedBin() });
+        }
         // DESIGN §18: serial programs don't link a scheduler or need any
         // of the typed callback entry points emitted for flint/task.
         const tasks = b.addObject(.{ .name = name ++ "-tasks", .root_module = b.createModule(.{
@@ -56,7 +61,7 @@ pub fn build(b: *std.Build) void {
     }) });
     host.root_module.addCSourceFile(.{ .file = b.path("src/host.c") });
     compiler.addAnonymousImport("host.o", .{ .root_source_file = host.getEmittedBin() });
-    compiler.addCSourceFile(.{ .file = b.path("src/runtime.c"), .flags = &.{"-DFLINT_NO_MAIN"} });
+    compiler.addCSourceFiles(.{ .files = &.{ "src/runtime.c", "src/bytes.c", "src/string.c", "src/path.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     const cli = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     cli.addImport("flint", compiler);
     const exe = b.addExecutable(.{ .name = "flint", .root_module = cli });
@@ -70,6 +75,16 @@ pub fn build(b: *std.Build) void {
     }) });
     runtime_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/runtime.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     tests.dependOn(&b.addRunArtifact(runtime_tests).step);
+    inline for (.{ "bytes", "string", "fs", "process" }) |name| {
+        const suite = b.addExecutable(.{ .name = name ++ "-tests", .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "src/" ++ name ++ ".c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+        if (comptime std.mem.eql(u8, name, "fs")) suite.root_module.addCSourceFile(.{ .file = b.path("src/path.c") });
+        tests.dependOn(&b.addRunArtifact(suite).step);
+    }
     const host_tests = b.addExecutable(.{ .name = "host-tests", .root_module = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -118,17 +133,17 @@ pub fn build(b: *std.Build) void {
         "tests/tasks.py",         "tests/args.py",          "tests/lookup.py",
         "tests/clock.py",         "tests/projects.py",      "tests/clean.py",
         "tests/relink.py",        "tests/ranges.py",        "tests/generic_types.py",
-        "tests/generic_tasks.py",
+        "tests/generic_tasks.py", "tests/stdlib.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);
     }
     const cross = b.step("test-arm64", "Check static ARM64 programs under QEMU and switch back to x86-64");
-    for ([_][]const u8{ "tests/arm64.py", "tests/target_switch.py", "tests/generic_tasks.py" }) |script| {
+    for ([_][]const u8{ "tests/arm64.py", "tests/target_switch.py", "tests/generic_tasks.py", "tests/stdlib.py" }) |script| {
         const check = b.addSystemCommand(&.{ "python3", script });
         check.addArtifactArg(exe);
-        if (std.mem.eql(u8, script, "tests/generic_tasks.py")) check.addArg("--arm64");
+        if (std.mem.eql(u8, script, "tests/generic_tasks.py") or std.mem.eql(u8, script, "tests/stdlib.py")) check.addArg("--arm64");
         cross.dependOn(&check.step);
     }
     // Keep display dependencies out of the compiler-only suite. The release

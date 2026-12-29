@@ -22,6 +22,9 @@ PRICING = 'src/pricing.fl'
 SOURCE = (RECEIPT / PRICING).read_text()
 TAX = ['fl_pricing_calculate_tax']
 ALL = sorted(TAX + ['fl_main', 'fl_main_receipt', 'fl_main_invalid_input'])
+# Retain the pre-0.15 baseline: those compilers treated concat as a builtin.
+WITH_STRINGS = sorted(ALL + ['fl_0' + b'flint/string'.hex() + '_' + name for name in
+                             ('concat', 'byte_length', 'slice', 'starts_with', 'ends_with', 'find', 'split', 'hash')])
 
 
 def cli(compiler, project):
@@ -91,7 +94,7 @@ def measure(case, project, result, rate):
             raise RuntimeError(f'unexpected editor result: {fields}')
         return row
 
-    expected = {'clean': ALL, 'warm': [], 'watch': TAX}[case]
+    expected = {'clean': WITH_STRINGS if checked == WITH_STRINGS else ALL, 'warm': [], 'watch': TAX}[case]
     hit = case == 'warm' and link == written == 0
     if (not fields.get('ok', True) or checked != expected or generated != expected or
             not (hit or (link > 0 and written > 0))):

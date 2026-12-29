@@ -1,0 +1,12 @@
+// Lexical Unix paths. No filesystem access or resolution of "." or "..".
+// An absolute right operand replaces the left. Empty operands add nothing.
+@no_suspend
+pub fn join(left: String, right: String) -> String {}
+
+// Ignore trailing slashes. Both operations return "/" for a root and "."
+// for empty input. A single relative component has parent ".".
+@no_suspend
+pub fn basename(path: String) -> String {}
+
+@no_suspend
+pub fn dirname(path: String) -> String {}

@@ -1,0 +1,10 @@
+// DESIGN §§22–24: a writer is a value. Keeping a prefix and appending to
+// it twice yields independent results. A last-use write can reuse storage.
+pub type Writer { RawWriter(Int) }
+
+@no_suspend
+pub fn new() -> Writer {}
+@no_suspend
+pub fn write(buffer: Writer, text: String) -> Writer {}
+@no_suspend
+pub fn finish(buffer: Writer) -> String {}

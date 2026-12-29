@@ -2,6 +2,21 @@
 //! node storage live in the build arena, including decoded UTF-8 literals.
 const std = @import("std");
 pub const Str = []const u8;
+
+// Dependants precede dependencies so foreign.resolve can load the closure
+// of a project's imports in one pass. io and int are compiler intrinsics.
+pub const embedded_modules = .{ "args", "lookup", "task", "result", "set", "dict", "key", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };
+
+// Only compiler-provided files can declare these word-ABI entry points.
+// A project's src/bytes.fl must never acquire the runtime's privileges.
+pub const runtime_modules = .{ "bytes", "string", "fs", "path", "process" };
+pub fn runtimeModule(path: Str) ?Str {
+    inline for (runtime_modules ++ .{ "args", "writer" }) |name| {
+        if (std.mem.eql(u8, path, "<flint/" ++ name ++ ">")) return name;
+    }
+    return null;
+}
+
 pub const Loc = struct { path: Str, line: u32, column: u32 };
 pub const Diagnostic = struct {
     allocator: std.mem.Allocator,

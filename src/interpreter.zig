@@ -19,12 +19,6 @@ const rt = struct {
     extern fn fl_to_string(i64) i64;
     extern fn fl_concat(i64, i64) i64;
     extern fn fl_str_eq(i64, i64) i64;
-    extern fn fl_array_new(i64, i64) i64;
-    extern fn fl_array_new_managed(i64, i64) i64;
-    extern fn fl_array_length(i64) i64;
-    extern fn fl_array_get(i64, i64) i64;
-    extern fn fl_array_set(i64, i64, i64) i64;
-    extern fn fl_array_set_or_keep(i64, i64, i64) i64;
 };
 const Allocator = std.mem.Allocator;
 
@@ -96,20 +90,32 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                     }
                     break :blk switch (call.target) {
                         .function => |callee| try eval(a, p, callee, words),
-                        .foreign => |symbol| array: {
-                            // Array primitives live in the embedded runtime. Like
-                            // builtins they consume copies of Core's borrowed inputs.
-                            if (!std.mem.startsWith(u8, symbol, "fl_array_")) return error.ForeignCallRequiresNativeBuild;
-                            for (call.args, words) |v, word| {
-                                if (m.managed(f.values[v])) _ = rt.fl_copy(word);
+                        .foreign => |symbol| pure: {
+                            // Only in-memory primitives are linked into the evaluator.
+                            // Their ABI consumes copies of Core's borrowed inputs.
+                            inline for (.{
+                                .{"writer_new"},
+                                .{ "array_length", "bytes_from_string", "bytes_to_string", "bytes_from_list", "bytes_length", "string_byte_length", "string_hash", "writer_finish", "path_basename", "path_dirname" },
+                                .{ "array_new", "array_new_managed", "array_get", "bytes_get", "bytes_decode", "string_starts_with", "string_ends_with", "string_find", "string_split", "writer_write", "path_join" },
+                                .{ "array_set", "array_set_or_keep", "bytes_slice", "string_slice" },
+                            }, 0..) |names, arity| {
+                                const Fn = switch (arity) {
+                                    0 => fn () callconv(.c) i64,
+                                    1 => fn (i64) callconv(.c) i64,
+                                    2 => fn (i64, i64) callconv(.c) i64,
+                                    3 => fn (i64, i64, i64) callconv(.c) i64,
+                                    else => unreachable,
+                                };
+                                inline for (names) |name| {
+                                    if (words.len == arity and std.mem.eql(u8, symbol, "fl_" ++ name)) {
+                                        const invoke = @extern(*const Fn, .{ .name = "fl_" ++ name });
+                                        var inputs: std.meta.ArgsTuple(Fn) = undefined;
+                                        inline for (0..arity) |i| inputs[i] = if (m.managed(f.values[call.args[i]])) rt.fl_copy(words[i]) else words[i];
+                                        break :pure @call(.auto, invoke, inputs);
+                                    }
+                                }
                             }
-                            if (std.mem.eql(u8, symbol, "fl_array_new")) break :array rt.fl_array_new(words[0], words[1]);
-                            if (std.mem.eql(u8, symbol, "fl_array_new_managed")) break :array rt.fl_array_new_managed(words[0], words[1]);
-                            if (std.mem.eql(u8, symbol, "fl_array_length")) break :array rt.fl_array_length(words[0]);
-                            if (std.mem.eql(u8, symbol, "fl_array_get")) break :array rt.fl_array_get(words[0], words[1]);
-                            if (std.mem.eql(u8, symbol, "fl_array_set_or_keep")) break :array rt.fl_array_set_or_keep(words[0], words[1], words[2]);
-                            std.debug.assert(std.mem.eql(u8, symbol, "fl_array_set"));
-                            break :array rt.fl_array_set(words[0], words[1], words[2]);
+                            return error.ForeignCallRequiresNativeBuild;
                         },
                         .builtin => |b| switch (b) {
                             .read_line => rt.fl_read_line(),

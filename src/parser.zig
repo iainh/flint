@@ -309,7 +309,7 @@ const Parser = struct {
             .params = try p.args(model.Param, param),
             .result = if (try p.take("->")) try p.typeRef() else null,
             .body = try p.block(eql(u8, name.loc.path, "<flint/task>") or eql(u8, name.loc.path, "<flint/lookup>") or attrs.no_suspend and ((!public and attrs.native_only) or
-                eql(u8, name.loc.path, "<flint/args>") or eql(u8, name.loc.path, "<flint/array>") or eql(u8, name.loc.path, "<raylib>"))),
+                model.runtimeModule(name.loc.path) != null or eql(u8, name.loc.path, "<flint/array>") or eql(u8, name.loc.path, "<raylib>"))),
             .native_only = attrs.native_only,
             .no_suspend = attrs.no_suspend,
             .export_name = attrs.export_name,

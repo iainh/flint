@@ -1,0 +1,26 @@
+import flint/bytes
+
+// Blocking operations. Paths must be UTF-8 without NUL. File contents
+// are arbitrary bytes, including zeroes and invalid UTF-8.
+@native_only @no_suspend
+pub fn read(path: String) -> Result(bytes.Bytes, String) {}
+
+// Create or truncate the file. A failed write can leave partial contents.
+@native_only @no_suspend
+pub fn write(path: String, data: bytes.Bytes) -> Result(Nil, String) {}
+
+// Exclude "." and ".." and sort names in UTF-8 byte order. An invalid
+// name fails the whole listing rather than hiding an entry.
+@native_only @no_suspend
+pub fn list(path: String) -> Result(List(String), String) {}
+
+// Create one directory. Its parent must already exist.
+@native_only @no_suspend
+pub fn mkdir(path: String) -> Result(Nil, String) {}
+
+// Remove a file, a symbolic link or an empty directory.
+@native_only @no_suspend
+pub fn remove(path: String) -> Result(Nil, String) {}
+
+@native_only @no_suspend
+pub fn rename(source: String, destination: String) -> Result(Nil, String) {}

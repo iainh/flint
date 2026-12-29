@@ -182,8 +182,7 @@ const Check = struct {
         const b = std.meta.stringToEnum(m.Builtin, name) orelse return c.d.fail(loc, "unknown function '{s}.{s}'", .{ mod, name });
         const owner: Str = switch (b) {
             .parse, .to_string => "flint/int",
-            .concat => "flint/string",
-            .str_eq => "",
+            .concat, .str_eq => "",
             else => "flint/io",
         };
         if (!eq(owner, mod)) return c.d.fail(loc, "unknown function '{s}.{s}'", .{ mod, name });
@@ -203,7 +202,7 @@ fn isBuiltinName(name: Str) bool {
     return eq(name, "Ok") or eq(name, "Error") or eq(name, "True") or eq(name, "False") or eq(name, "Nil");
 }
 fn isStd(name: Str) bool {
-    return eq(name, "flint/io") or eq(name, "flint/int") or eq(name, "flint/string");
+    return eq(name, "flint/io") or eq(name, "flint/int");
 }
 fn isCtor(name: Str) bool {
     const start = if (std.mem.findScalarLast(u8, name, '.')) |i| i + 1 else 0;
@@ -469,9 +468,12 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // rt.h and the C shims own these spellings. LLVM LangRef §Identifiers:
     // paths are arbitrary bytes, but we emit unquoted names and C identifiers.
     if (eq(mod, "flint/task") and std.mem.startsWith(u8, name, "invoke_")) return std.fmt.allocPrint(a, "fl_{s}", .{name});
+    inline for (m.runtime_modules ++ .{ "args", "writer" }) |reserved| {
+        if (eq(mod, reserved)) return std.fmt.allocPrint(a, "fl_0{x}_{s}", .{ mod, name });
+    }
     const runtime = eq(mod, "task") or eq(mod, "invoke") or eq(mod, "group") or eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
         eq(mod, "host") or eq(mod, "lookup") or eq(mod, "owner") or eq(mod, "loop") or eq(mod, "frame") or
-        (eq(mod, "args") and eq(name, "matches")) or (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or (eq(mod, "str") and eq(name, "eq"));
+        (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or (eq(mod, "str") and eq(name, "eq"));
     // Reserve the leading 0 for hex paths and the first underscore for the
     // module boundary, so neither 0<hex>.f nor a_b.c can alias another path.
     if (!runtime and mod.len != 0 and mod[0] != '0') {
@@ -686,6 +688,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             for (t.variants, variants, 0..) |variant, *fields, tag| {
                 if (variant.fields.len > 64) return d.fail(variant.loc, "at most 64 fields per variant", .{});
                 const handle = (eq(mod.path, "<sqlite>") and (eq(t.name, "Connection") or eq(t.name, "Statement"))) or
+                    (eq(mod.path, "<flint/bytes>") and eq(t.name, "Bytes")) or eq(mod.path, "<flint/writer>") or
                     (eq(mod.path, "<flint/task>") and (eq(t.name, "Scope") or std.mem.startsWith(u8, t.name, "Handle$")));
                 try c.declare(variant.loc, variant.name, .{ .public = t.public and !handle, .kind = .{ .ctor = .{ .ty = ty, .tag = id(tag) } } });
                 const ts = try a.alloc(Ty, variant.fields.len);
@@ -735,6 +738,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             // Only compiler-owned modules can supply a bodyless declaration.
             // Every call still goes through its checked Flint signature.
             const out = if (f.body.data == .block and f.body.data.block.len == 0) blk: {
+                if (eq(mod.path, "<flint/string>") and eq(f.name, "concat"))
+                    break :blk try b.emit(f.body.loc, sig.result, .{ .call = .{ .target = .{ .builtin = .concat }, .args = params } });
                 const target = if (eq(mod.path, "<flint/array>")) blk_array: {
                     // Strip the generic instance prefix, e.g. 0spec2_array_new.
                     // Only construction needs the specialized element layout:
@@ -746,8 +751,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     try std.fmt.allocPrint(a, "fl_task_{s}", .{f.name})
                 else if (eq(mod.path, "<flint/lookup>") and eq(f.name, "exchange"))
                     "fl_lookup_exchange"
-                else if (eq(mod.path, "<flint/args>") and eq(f.name, "matches"))
-                    "fl_args_matches"
+                else if (m.runtimeModule(mod.path)) |prefix|
+                    try std.fmt.allocPrint(a, "fl_{s}_{s}", .{ prefix, f.name })
                 else if ((eq(mod.path, "<sqlite>") and std.mem.startsWith(u8, f.name, "sql_")) or
                     (eq(mod.path, "<raylib>") and std.mem.startsWith(u8, f.name, "ray_")))
                     try std.fmt.allocPrint(a, "fl_{s}", .{f.name})
