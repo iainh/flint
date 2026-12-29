@@ -7,7 +7,9 @@ const sema = @import("sema.zig");
 const ir = @import("ir.zig");
 const interpreter = @import("interpreter.zig");
 const native = @import("native.zig");
-const llvm = @import("llvm.zig");
+// Zig derives symbols from filenames. LLVM reserves the `llvm.` prefix
+// for intrinsics, so naming the file llvm.zig breaks optimized Zig builds.
+const llvm = @import("llvm_backend.zig");
 const exports = @import("exports.zig");
 const Allocator = std.mem.Allocator;
 const Cache = @import("cache.zig").Cache;
