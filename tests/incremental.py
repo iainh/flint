@@ -67,8 +67,8 @@ class Incremental(unittest.TestCase):
         self.assertEqual(self.invoke(FLINT, 'run', status=1), failure)
         self.assertEqual(self.exe.read_bytes(), previous)
 
-    def timed(self):
-        _, stderr = self.invoke(FLINT, 'build', '--timings')
+    def timed(self, *options):
+        _, stderr = self.invoke(FLINT, 'build', '--timings', *options)
         report = dict(line.split('=', 1) for line in stderr.splitlines() if '=' in line)
         for name in ('checked', 'generated'):
             report[name] = report[name].split(',') if report[name] else []
@@ -98,6 +98,25 @@ class Incremental(unittest.TestCase):
         self.pricing.write_text(self.rate13)
         self.invoke(FLINT, 'build')
         self.compare(ORIGINAL)
+
+    def test_switch_backends(self):
+        # A release build may inline a changed rate into its caller. It can
+        # reuse checked Core, but cannot replace a development fragment.
+        cold = self.timed()
+        release = self.timed('--release')
+        self.assertEqual(release['checked'], [])
+        self.assertCountEqual(release['generated'], cold['generated'])
+        self.assertEqual(self.invoke(self.exe), (ORIGINAL, ''))
+        self.pricing.write_text(self.rate15)
+        edit = self.timed('--release')
+        self.assertEqual(edit['checked'], [TAX])
+        self.assertEqual(self.invoke(self.exe), (EDITED, ''))
+        dev = self.timed()
+        self.assertEqual(dev['checked'], [])
+        self.assertEqual(dev['generated'], [TAX])
+        self.assertEqual(self.invoke(self.exe), (EDITED, ''))
+        self.pricing.write_text(self.rate13)
+        self.assertEqual(self.invoke(FLINT, 'run', '--release'), (ORIGINAL, ''))
 
     def test_locations(self):
         self.invoke(FLINT, 'build')

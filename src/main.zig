@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: flint build [--lib [--header]] [--timings] | run | interpret | core | owned | watch [--stdio] | editor\n", .{});
+    std.debug.print("usage: flint build [--release] [--lib [--header]] [--timings] | run [--release] | interpret | core | owned | watch [--stdio] | editor\n", .{});
     return 2;
 }
 
@@ -28,9 +28,14 @@ fn dispatch(init: std.process.Init) !u8 {
         return 0;
     }
     const cmd = std.meta.stringToEnum(flint.Action, args[1]) orelse return usage();
-    if (cmd == .check or (cmd != .build and args.len != 2)) return usage();
+    if (cmd == .check) return usage();
     var timings = false;
     for (args[2..]) |arg| {
+        if (eql(u8, arg, "--release") and !session.release and (cmd == .build or cmd == .run)) {
+            session.release = true;
+            continue;
+        }
+        if (cmd != .build) return usage();
         if (eql(u8, arg, "--lib") and !session.library) {
             session.library = true;
         } else if (eql(u8, arg, "--header") and !session.header) {

@@ -1,0 +1,278 @@
+//! DESIGN §§13–14. Lower verified Owned IR to LLVM, leaving SysV AMD64
+//! argument placement and PIC relocations to clang. See rt.h for the ABI.
+const std = @import("std");
+const m = @import("model.zig");
+const Allocator = std.mem.Allocator;
+const Str = m.Str;
+
+pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program) !Str {
+    std.debug.assert(p.stage == .owned);
+    var text = std.Io.Writer.Allocating.init(a);
+    var e = Emitter{ .a = a, .w = &text.writer, .p = p };
+    try e.module();
+
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, "build");
+    var nonce: [16]u8 = undefined;
+    io.random(&nonce);
+    const path = try std.fmt.allocPrint(a, "build/.flint-{x}.ll", .{&nonce});
+    const file = try cwd.createFile(io, path, .{ .exclusive = true });
+    defer cwd.deleteFile(io, path) catch {};
+    defer file.close(io);
+    try file.writeStreamingAll(io, text.written());
+    const loc = m.Loc{ .path = "llvm", .line = 1, .column = 1 };
+    const run = std.process.run(a, io, .{ .argv = &.{ "clang", "-x", "ir", "-O2", "-fPIC", "-c", path, "-o", "-" } }) catch |err|
+        return d.fail(loc, "cannot run clang: {s}", .{@errorName(err)});
+    if (!run.term.success()) return d.fail(loc, "clang failed ({any}): {s}", .{ run.term, run.stderr });
+    return run.stdout;
+}
+
+const Emitter = struct {
+    a: Allocator,
+    w: *std.Io.Writer,
+    p: m.Program,
+    strings: std.StringArrayHashMapUnmanaged(void) = .empty,
+    imports: std.StringArrayHashMapUnmanaged(usize) = .empty,
+    checks: usize = 0,
+
+    fn string(e: *Emitter, bytes: Str) !usize {
+        return (try e.strings.getOrPut(e.a, bytes)).index;
+    }
+
+    fn module(e: *Emitter) !void {
+        const w = e.w;
+        try w.writeAll(
+            \\source_filename = "flint"
+            \\target triple = "x86_64-unknown-linux-gnu"
+            \\declare {i64,i1} @llvm.sadd.with.overflow.i64(i64,i64)
+            \\declare {i64,i1} @llvm.ssub.with.overflow.i64(i64,i64)
+            \\declare {i64,i1} @llvm.smul.with.overflow.i64(i64,i64)
+            \\declare void @fl_trap(ptr,i64,i64,ptr) cold noreturn
+            \\declare i64 @fl_literal(ptr,i64)
+            \\declare i64 @fl_make(i64,i64,i64,ptr nocapture readonly)
+            \\declare i64 @fl_field(i64,i64)
+            \\declare i64 @fl_copy(i64)
+            \\declare void @fl_drop(i64)
+            \\declare i64 @fl_tag(i64)
+            \\
+        );
+        for (e.p.functions, 0..) |f, id| try e.function(f, id);
+        for (e.imports.keys(), e.imports.values()) |name, arity| {
+            try w.print("declare i64 @{s}(", .{name});
+            for (0..arity) |i| try w.writeAll(if (i == 0) "i64" else ",i64");
+            try w.writeAll(")\n");
+        }
+        // LangRef §String Constants: every byte can use a two-digit hex
+        // escape. The terminator is for trap messages, outside literal length.
+        for (e.strings.keys(), 0..) |bytes, i| {
+            try w.print("@.s{d} = private unnamed_addr constant [{d} x i8] c\"", .{ i, bytes.len + 1 });
+            for (bytes) |byte| try w.print("\\{x:0>2}", .{byte});
+            try w.writeAll("\\00\"\n");
+        }
+    }
+
+    fn trap(e: *Emitter, loc: m.Loc, reason: Str) !void {
+        try e.w.print("call void @fl_trap(ptr @.s{d}, i64 {d}, i64 {d}, ptr @.s{d})\nunreachable\n", .{
+            try e.string(loc.path), loc.line, loc.column, try e.string(reason),
+        });
+    }
+
+    // The preceding instruction produced %badN. Split the block here so
+    // even a dead arithmetic result retains its observable trap.
+    fn guard(e: *Emitter, loc: m.Loc, reason: Str) !void {
+        const n = e.checks;
+        e.checks += 1;
+        try e.w.print("br i1 %bad{0d}, label %trap{0d}, label %ok{0d}\ntrap{0d}:\n", .{n});
+        try e.trap(loc, reason);
+        try e.w.print("ok{d}:\n", .{n});
+    }
+
+    // https://llvm.org/docs/LangRef.html#arithmetic-with-overflow-intrinsics
+    // nsw would make overflow poison instead of reporting it.
+    fn checked(e: *Emitter, inst: m.Inst, op: Str, lhs: ?m.Value, rhs: m.Value) !void {
+        const v = inst.out.?;
+        try e.w.print("%pair{d} = call {{i64,i1}} @llvm.s{s}.with.overflow.i64(i64 ", .{ v, op });
+        if (lhs) |x| try e.w.print("%v{d}", .{x}) else try e.w.writeAll("0");
+        try e.w.print(", i64 %v{d})\n", .{rhs});
+        try e.w.print("%bad{d} = extractvalue {{i64,i1}} %pair{d}, 1\n", .{ e.checks, v });
+        try e.guard(inst.loc, "integer overflow");
+        try e.w.print("%v{0d} = extractvalue {{i64,i1}} %pair{0d}, 0\n", .{v});
+    }
+
+    fn binary(e: *Emitter, inst: m.Inst) !void {
+        const w = e.w;
+        const v = inst.out.?;
+        const b = inst.op.binary;
+        switch (b.op) {
+            .add, .sub, .mul => try e.checked(inst, @tagName(b.op), b.lhs, b.rhs),
+            .div, .rem => {
+                const rem = b.op == .rem;
+                try w.print("%bad{d} = icmp eq i64 %v{d}, 0\n", .{ e.checks, b.rhs });
+                try e.guard(inst.loc, if (rem) "remainder by zero" else "division by zero");
+                // LangRef §sdiv and §srem both exclude MIN/-1. Modulo
+                // either sign of one is zero, so select a safe divisor first.
+                try w.print("%minus{d} = icmp eq i64 %v{d}, -1\n", .{ v, b.rhs });
+                if (rem) {
+                    try w.print("%den{0d} = select i1 %minus{0d}, i64 1, i64 %v{1d}\n", .{ v, b.rhs });
+                    try w.print("%v{0d} = srem i64 %v{1d}, %den{0d}\n", .{ v, b.lhs });
+                } else {
+                    try w.print("%min{d} = icmp eq i64 %v{d}, -9223372036854775808\n", .{ v, b.lhs });
+                    try w.print("%bad{0d} = and i1 %min{1d}, %minus{1d}\n", .{ e.checks, v });
+                    try e.guard(inst.loc, "integer overflow");
+                    try w.print("%v{d} = sdiv i64 %v{d}, %v{d}\n", .{ v, b.lhs, b.rhs });
+                }
+            },
+            else => {
+                const prefix: Str = if (b.op == .eq or b.op == .ne) "" else "s";
+                try w.print("%cmp{d} = icmp {s}{s} i64 %v{d}, %v{d}\n", .{ v, prefix, @tagName(b.op), b.lhs, b.rhs });
+                try w.print("%v{0d} = zext i1 %cmp{0d} to i64\n", .{v});
+            },
+        }
+    }
+
+    fn instruction(e: *Emitter, f: m.Function, inst: m.Inst, tail: bool) !void {
+        const w = e.w;
+        if (inst.op == .drop) return w.print("call void @fl_drop(i64 %v{d})\n", .{inst.op.drop});
+        const v = inst.out.?;
+        switch (inst.op) {
+            .drop => unreachable,
+            .constant => |k| try w.print("%v{d} = add i64 0, {d}\n", .{ v, k }),
+            .neg => |x| try e.checked(inst, "sub", null, x),
+            .binary => try e.binary(inst),
+            .literal => |s| try w.print("%v{d} = call i64 @fl_literal(ptr @.s{d}, i64 {d})\n", .{ v, try e.string(s), s.len }),
+            .tag, .copy => |x| try w.print("%v{d} = call i64 @fl_{s}(i64 %v{d})\n", .{ v, @tagName(inst.op), x }),
+            .field => |x| try w.print("%v{d} = call i64 @fl_field(i64 %v{d}, i64 {d})\n", .{ v, x.base, x.index }),
+            .make => |box| {
+                var mask: u64 = 0;
+                for (box.args, 0..) |x, i| {
+                    if (m.managed(f.values[x])) mask |= @as(u64, 1) << @intCast(i);
+                    try w.print("%field{d}_{d} = getelementptr i64, ptr %fields, i64 {d}\n", .{ v, i, i });
+                    try w.print("store i64 %v{d}, ptr %field{d}_{d}\n", .{ x, v, i });
+                }
+                try w.print("%v{d} = call i64 @fl_make(i64 {d}, i64 {d}, i64 {d}, ptr {s})\n", .{ v, box.tag, box.args.len, mask, if (box.args.len == 0) "null" else "%fields" });
+            },
+            .call => |c| {
+                const name = switch (c.target) {
+                    .function => |id| e.p.functions[id].symbol,
+                    .foreign => |s| s,
+                    .builtin => |id| switch (id) {
+                        inline else => |builtin| "fl_" ++ @tagName(builtin),
+                    },
+                };
+                if (c.target != .function) try e.imports.put(e.a, name, c.args.len);
+                try w.print("%v{d} = {s}call i64 @{s}(", .{ v, if (tail) "musttail " else "", name });
+                for (c.args, 0..) |x, i| try w.print("{s}i64 %v{d}", .{ if (i == 0) "" else ",", x });
+                try w.writeAll(")\n");
+            },
+        }
+    }
+
+    // Follow empty match joins backwards from the return, substituting
+    // each parameter's incoming value. Never skip an ownership operation.
+    fn returned(f: m.Function, term: m.Term) ?m.Value {
+        switch (term) {
+            .ret => |v| return v,
+            .jump => |to| {
+                const next = f.blocks[to.block];
+                if (next.insts.len != 0) return null;
+                const v = returned(f, next.term) orelse return null;
+                for (next.params, to.args) |param, arg| if (param == v) return arg;
+                return v;
+            },
+            else => return null,
+        }
+    }
+
+    fn edge(e: *Emitter, f: m.Function, to: m.Edge) !void {
+        for (to.args, f.blocks[to.block].params) |src, dst|
+            try e.w.print("store i64 %v{d}, ptr %slot{d}\n", .{ src, dst });
+        try e.w.print("br label %b{d}\n", .{to.block});
+    }
+
+    fn function(e: *Emitter, f: m.Function, id: usize) !void {
+        const w = e.w;
+        try w.print("define i64 @{s}(", .{f.symbol});
+        for (f.blocks[0].params, 0..) |v, i| try w.print("{s}i64 %v{d}", .{ if (i == 0) "" else ",", v });
+        try w.writeAll(") {\nb0:\n");
+        // LLVM Kaleidoscope ch. 7: entry allocas with only loads and stores
+        // become phis via mem2reg. Sources are SSA values, so edge moves are
+        // simultaneous even when both arms enter the same block.
+        for (f.blocks[1..]) |b| for (b.params) |v| try w.print("%slot{d} = alloca i64\n", .{v});
+        // fl_make copies its input before returning (runtime.c).
+        var fields: usize = 0;
+        for (f.blocks) |b| for (b.insts) |inst| {
+            if (inst.op == .make) fields = @max(fields, inst.op.make.args.len);
+        };
+        if (fields != 0) try w.print("%fields = alloca i64, i64 {d}\n", .{fields});
+        blocks: for (f.blocks, 0..) |b, i| {
+            if (i != 0) {
+                try w.print("b{d}:\n", .{i});
+                for (b.params) |v| try w.print("%v{0d} = load i64, ptr %slot{0d}\n", .{v});
+            }
+            for (b.insts, 0..) |inst, j| {
+                // LangRef §call: musttail requires matching prototypes and
+                // an immediate ret. It guarantees bounded stack even if the
+                // optimizer doesn't turn this self-call into a loop.
+                const tail = j + 1 == b.insts.len and inst.op == .call and inst.op.call.target == .function and
+                    inst.op.call.target.function == id and returned(f, b.term) == inst.out;
+                try e.instruction(f, inst, tail);
+                if (tail) {
+                    try w.print("ret i64 %v{d}\n", .{inst.out.?});
+                    continue :blocks;
+                }
+            }
+            switch (b.term) {
+                .ret => |v| try w.print("ret i64 %v{d}\n", .{v}),
+                .unreachable_case => try e.trap(b.loc, "unreachable case"),
+                .jump => |to| try e.edge(f, to),
+                .branch => |br| {
+                    try w.print("%cond{d} = icmp ne i64 %v{d}, 0\n", .{ i, br.cond });
+                    try w.print("br i1 %cond{0d}, label %yes{0d}, label %no{0d}\nyes{0d}:\n", .{i});
+                    try e.edge(f, br.yes);
+                    try w.print("no{d}:\n", .{i});
+                    try e.edge(f, br.no);
+                },
+            }
+        }
+        try w.writeAll("}\n");
+    }
+};
+
+test "optimized object preserves match tail calls, embedded bytes and checked arithmetic" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    errdefer std.debug.print("{s}\n", .{d.message});
+    const source =
+        \\import flint/io
+        \\type Pair { Pair(Int, String) }
+        \\fn loop(n: Int, x: Int, y: Int) -> Int {
+        \\  case n { 0 -> x _ -> loop(n - 1, y, x) }
+        \\}
+        \\pub fn main() -> Int {
+        \\  let n = loop(2000001, 4, 7)
+        \\  io.println_int(n)
+        \\  io.println_int(-9223372036854775808 % -1)
+        \\  io.println_int(-7 % 3)
+        \\
+    ++ "  case Pair(n, \"a\x00é\") { Pair(_, s) -> io.println(s) }\n" ++
+        \\  (-9223372036854775808 / -1)
+        \\}
+    ;
+    const mod = try @import("parser.zig").parse(a, &d, "main", "a\"b.fl", source);
+    const core = try @import("sema.zig").lower(a, &d, &.{mod});
+    const object = try emit(a, t.io, &d, try @import("ir.zig").own(a, core));
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "program.o", .data = object });
+    const runtime = try std.Io.Dir.cwd().realPathFileAlloc(t.io, "src/runtime.c", a);
+    const link = try std.process.run(a, t.io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ "clang", "-pie", runtime, "program.o", "-o", "program" } });
+    if (!link.term.success()) std.debug.print("{s}\n", .{link.stderr});
+    try t.expect(link.term.success());
+    const run = try std.process.run(a, t.io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{"./program"} });
+    try t.expectEqualStrings("7\n0\n-1\na\x00é\n", run.stdout);
+    try t.expectEqualStrings("a\"b.fl:12:25: integer overflow\n", run.stderr);
+    try t.expect(run.term == .exited and run.term.exited == 70);
+}

@@ -8,6 +8,8 @@ import unittest
 
 
 class Exports(unittest.TestCase):
+    flags = ()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -17,6 +19,8 @@ class Exports(unittest.TestCase):
         self.api = self.project / 'src/api.fl'
 
     def invoke(self, *args, status=0):
+        if args[0] == FLINT:
+            args = (*args[:2], *self.flags, *args[2:])
         result = subprocess.run(args, cwd=self.project, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, status, f'{args}: {result.stderr}')
         return result
@@ -85,6 +89,11 @@ int main(void) { return first() != 42 || second() != 42; }
                 self.assertIn(message, error)
         self.invoke(FLINT, 'build', '--header', status=2)
         self.assertIn('missing main module', self.invoke(FLINT, 'build', status=1).stderr)
+
+
+# ROADMAP 0.4: link the same C host against both optimized library forms.
+class ReleaseExports(Exports):
+    flags = ('--release',)
 
 
 if __name__ == '__main__':

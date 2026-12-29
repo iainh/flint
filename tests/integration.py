@@ -14,6 +14,10 @@ MIN, MAX = -(2**63), 2**63 - 1
 
 
 class Integration(unittest.TestCase):
+    # ROADMAP 0.4: check optimized traps, branch results and owned strings
+    # against the same oracle. Run development last for the program.o ABI probe.
+    commands = (('interpret',), ('run', '--release'), ('run',))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -31,9 +35,9 @@ class Integration(unittest.TestCase):
 
     def compare(self, stdout, stderr='', status=0, stdin=''):
         # Agreement alone would let bugs in shared lowering pass both checks.
-        for command in ('interpret', 'run'):
+        for command in self.commands:
             with self.subTest(command=command):
-                out, err = self.invoke(FLINT, command, stdin=stdin, status=status)
+                out, err = self.invoke(FLINT, *command, stdin=stdin, status=status)
                 self.assertEqual(out, stdout)
                 self.assertRegex(err, rf'\A{stderr}\Z')
 

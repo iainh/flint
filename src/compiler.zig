@@ -7,6 +7,7 @@ const sema = @import("sema.zig");
 const ir = @import("ir.zig");
 const interpreter = @import("interpreter.zig");
 const native = @import("native.zig");
+const llvm = @import("llvm.zig");
 const exports = @import("exports.zig");
 const Allocator = std.mem.Allocator;
 const Cache = @import("cache.zig").Cache;
@@ -43,6 +44,7 @@ pub const Session = struct {
     editor: bool,
     library: bool = false,
     header: bool = false,
+    release: bool = false,
 
     pub fn init(io: std.Io, editor: bool) Session {
         return .{ .io = io, .editor = editor, .cache = Cache.init(io, !editor) };
@@ -110,7 +112,14 @@ pub const Session = struct {
             try out.interface.flush();
             return;
         }
-        const object = try native.emitCached(a, owned, &self.cache);
+        // DESIGN §13: LLVM can inline across function boundaries. Rebuild
+        // the entire module rather than reusing development fragments whose
+        // cache keys deliberately ignore the bodies of their callees.
+        const object = if (self.release) blk: {
+            const bytes = try llvm.emit(a, io, d, owned);
+            for (owned.functions) |f| self.cache.generated(f.symbol, "whole-module LLVM optimization");
+            break :blk bytes;
+        } else try native.emitCached(a, owned, &self.cache);
         report.codegen_ns = now(io) - checked;
         if (api) |generated| {
             const before = now(io);
@@ -179,4 +188,5 @@ test {
     _ = sema;
     _ = ir;
     _ = native;
+    _ = llvm;
 }
