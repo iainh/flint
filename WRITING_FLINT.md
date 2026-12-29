@@ -30,6 +30,10 @@ You’ll need a text editor and a terminal. You don’t need to know Flint. We�
 19. [Use expressions](#use-expressions): write a callback as the rest of a block.
 20. [SQLite](#sqlite): look up a guest by seat number.
 21. [Resource management](#resource-management): return a name and close the database.
+22. [Concurrency](#concurrency): calculate ticket and snack sales independently.
+23. [Tasks](#tasks): wait for two results and add them together.
+24. [Parallel processing](#parallel-processing): process a list of screenings with a worker limit.
+25. [Cancellation](#cancellation): stop a batch when a count is invalid.
 
 ## Your first program
 
@@ -1385,3 +1389,231 @@ Change the return type to `Result(String, sqlite.Error)` and replace `Ok(stmt)` 
 </details>
 
 For a version that reads a number from the terminal and opens a database file twice, see the [directory example](examples/directory/src/main.fl). Find the `use` expression that keeps the file around while both connections do their work.
+
+## Concurrency
+
+At closing time, the cinema has sold three tickets at $12 each and two bags of popcorn at $5 each. We can work out the ticket sales without knowing how much popcorn we sold. The two calculations are independent.
+
+Flint lets us group independent calculations with `task.all`. We’ll use cents because the [task module](src/task.fl) currently works with integers. These calculations are small enough to check by hand. In a real program, starting tasks for two multiplications would cost more than doing the arithmetic ourselves.
+
+Keep the booking program in `tickets` and start a new project alongside it. From the `tickets` directory, run:
+
+```sh
+cd ..
+mkdir -p takings/src
+cd takings
+```
+
+Create `flint.toml`:
+
+```toml
+name = "takings"
+```
+
+Create `src/main.fl`:
+
+```flint
+import flint/io
+import flint/list
+import flint/task
+
+fn tickets(count: Int) -> Int { count * 1200 }
+fn popcorn(count: Int) -> Int { count * 500 }
+
+@native_only
+pub fn main() -> Nil {
+  let sales = task.all { tickets(3), popcorn(2) }
+  case sales {
+    Ok(amounts) -> list.fold(amounts, Nil, fn(_, cents) { io.println_int(cents) })
+    Error(_) -> io.eprintln("Could not calculate sales")
+  }
+}
+```
+
+Use `flint run` for this project. The interpreter can’t run tasks. Try the same program with one worker and then with two:
+
+```console
+$ FLINT_WORKERS=1 flint run
+3600
+1000
+$ FLINT_WORKERS=2 flint run
+3600
+1000
+```
+
+**Concurrency** means the two calculations can make progress independently. **Parallelism** means they run at the same time. One worker can do both jobs in turn. Two workers can run them in parallel, but the output doesn’t tell us whether they did.
+
+### Which result comes first?
+
+`task.all` waits for the group and returns the amounts in the order we wrote the expressions. Even if the popcorn calculation finishes first, the ticket sales still come first in the list. `list.fold` visits the amounts in order and prints each one. We use `Nil` because we don’t need a running total here.
+
+Swap the two expressions inside `task.all` and run the program again. You should see `1000` followed by `3600`. Put the tickets first again.
+
+We print from `main` because terminal output can block a worker. In a program that imports `flint/task`, Flint requires public functions that print to declare `@native_only`. Keep the calculations that run on workers separate from the code that prints their results.
+
+## Tasks
+
+The manager wants a single total. We could add the amounts from `task.all`. Let’s try another way that lets us choose when to wait for each calculation.
+
+Keep `tickets` and `popcorn` in `src/main.fl`. Remove `import flint/list` and replace `main`, including its `@native_only` line, with these two functions:
+
+```flint
+fn total() -> Result(Int, task.RuntimeFailure) {
+  task.scope(fn(s) {
+    let sales = task.start(s, fn() { tickets(3) })
+    let snacks = task.start(s, fn() { popcorn(2) })
+    case task.await(sales) {
+      Error(reason) -> {
+        task.discard(snacks)
+        Error(reason)
+      }
+      Ok(a) -> case task.await(snacks) {
+        Ok(b) -> Ok(a + b)
+        Error(reason) -> Error(reason)
+      }
+    }
+  })
+}
+
+@native_only
+pub fn main() -> Nil {
+  case total() {
+    Ok(cents) -> io.println_int(cents)
+    Error(_) -> io.eprintln("Could not calculate sales")
+  }
+}
+```
+
+```console
+$ flint run
+4600
+```
+
+`task.scope` gives the two tasks a common lifetime. Both calls to `task.start` happen before the first wait. Each call returns a **handle**. Think of it as a claim ticket for one result. `sales` is the handle for the ticket calculation. We get the actual amount, `3600`, when `task.await(sales)` returns `Ok(3600)`.
+
+### Account for both handles
+
+Follow the two paths through the first `case`. If we get the ticket sales, we wait for the popcorn sales and add the two amounts. If we can’t get the ticket sales, we can’t give the manager a total. We call `task.discard(snacks)` because we no longer need that result.
+
+**Discarding a result doesn’t stop the task.** The scope still waits for its children before returning. Each path must use each handle exactly once, either with `task.await` or with `task.discard`.
+
+Remove `task.discard(snacks)` and run `flint build`. Which path leaves a handle unused? Flint checks the error path even when the example usually succeeds. Restore the line and try `FLINT_WORKERS=1 flint run`. You should still get `4600`.
+
+## Parallel processing
+
+Four screenings sold 3, 1, 4 and 2 tickets. We want a sales figure for each screening, in that order. Instead of writing four calls to `tickets`, we can pass a list of counts and one function to `task.map`.
+
+Replace `src/main.fl` with this file:
+
+```flint
+import flint/int
+import flint/io
+import flint/list
+import flint/task
+
+fn tickets(count: Int) -> Int { count * 1200 }
+
+@native_only
+fn report(sales: Result(List(Int), task.RuntimeFailure)) -> Int {
+  case sales {
+    Ok(amounts) -> {
+      list.fold(amounts, Nil, fn(_, cents) { io.println_int(cents) })
+      0
+    }
+    Error(task.InvalidConcurrency(_)) -> { io.eprintln("Choose a positive limit") 1 }
+    Error(task.LaunchFailed) -> { io.eprintln("Could not start the work") 1 }
+    Error(task.ChildFailed(n)) -> {
+      io.eprintln("Invalid ticket count")
+      io.eprintln(int.to_string(n))
+      1
+    }
+  }
+}
+
+@native_only
+pub fn main() -> Int {
+  let counts = [3, 1, 4, 2]
+  report(task.map(counts, tickets))
+}
+```
+
+```console
+$ flint run
+3600
+1200
+4800
+2400
+```
+
+Like `list.map`, `task.map` applies a function to each item and keeps the results in input order. Unlike `list.map`, it can run several calls at once and returns a `Result`. We’ve put the printing and error messages in `report` so we can try different ways of running the same batch.
+
+### Limit one batch
+
+Replace the call to `report` in `main` with this line:
+
+```flint
+  report(task.map_limit(counts, tickets, concurrency: 2))
+```
+
+`concurrency: 2` lets this batch run at most two callbacks at a time. `FLINT_WORKERS` sets the worker budget for the whole program. Which limit matters if you have only one worker?
+
+```sh
+FLINT_WORKERS=1 flint run
+FLINT_WORKERS=4 flint run
+```
+
+Both runs print the same four amounts. The first has only one worker. The second has four workers available, but the batch still allows only two active callbacks.
+
+Try `concurrency: 0`. You should see `Choose a positive limit`. Now replace the list with `[]` and try again. Flint checks the limit even when there’s no work. Restore `concurrency: 2` with the empty list. This time the batch succeeds and prints nothing.
+
+## Cancellation
+
+One screening reports a negative ticket count. We don’t want to publish a partial sales report. How can a worker tell the group to stop?
+
+Keep `tickets` and `report`. Add this function just below `tickets`:
+
+```flint
+fn checked_tickets(count: Int) -> Result(Int, Int) {
+  case count < 0 {
+    True -> Error(count)
+    False -> Ok(tickets(count))
+  }
+}
+```
+
+Both sides of this `Result` carry an integer. `Ok` holds sales in cents. `Error` holds the invalid ticket count. Replace `main`, including its annotation, with this version:
+
+```flint
+@native_only
+pub fn main() -> Int {
+  let counts = [3, -1, 4, 2]
+  report(task.try_map_limit(counts, checked_tickets, concurrency: 2))
+}
+```
+
+```console
+$ flint run
+Invalid ticket count
+-1
+```
+
+`task.try_map_limit` accepts a function that can fail. When a worker reports `Error(-1)`, the group stops taking on new work. Calls already under way can finish. The group waits for them before returning `Error(task.ChildFailed(-1))` to `report`.
+
+### What happened to the first screening?
+
+The first calculation may have finished, but `report` gets one error for the whole batch. It never gets a list of partial amounts. Cancellation doesn’t undo work that already ran. That’s why we wait for a successful batch before printing sales figures.
+
+Change `-1` to `0` and predict the second line. A screening can sell no tickets. You should get `3600`, `0`, `4800` and `2400`.
+
+### Which error wins?
+
+Try `[3, -1, -7, 2]` with `concurrency: 1`, then with `concurrency: 2`. Do you always get the error nearest the start of the list?
+
+<details>
+<summary>Check your answer</summary>
+
+With one callback at a time, the worker reaches `-1` first. With two, the group reports the first failure it observes. That could be `-1` or `-7`, even if you see the same answer every time you run it. Successful results follow input order. Competing errors depend on which worker reports a failure first.
+
+</details>
+
+For a batch that reads numbers from the terminal, see the [batch calculator](examples/batch/src/main.fl). Find where it reads the input, where it starts the work and where it prints the results. Which of those steps would you change to calculate ticket sales instead of tax?
