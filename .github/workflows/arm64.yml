@@ -1,0 +1,54 @@
+name: ARM64 release check
+
+on:
+  push:
+    branches: [validate-arm64]
+
+permissions:
+  contents: read
+
+jobs:
+  cross-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build Flint and prepare static executables
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/tools" "ziglang==$(cat .zigversion)"
+          export PATH="$RUNNER_TEMP/tools/ziglang:$PATH"
+          zig version
+          zig build -Doptimize=fast
+          python3 tests/arm64.py zig-out/bin/flint --prepare arm-checks
+      - name: Check the exact binaries that will run on ARM64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y qemu-user
+          PYTHONPATH=arm-checks python3 -B -c 'import arm64; arm64.run(arm64.SCRIPT.parent, ["qemu-aarch64"])'
+          sha256sum arm-checks/* | tee SHA256SUMS
+          # Tar preserves executable permissions across the artifact transfer.
+          tar czf checks.tar.gz arm-checks SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm64-checks
+          path: checks.tar.gz
+          retention-days: 1
+
+  native:
+    needs: cross-build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arm64-checks
+      - name: Run receipt, signed arithmetic and C ABI checks directly on ARM64 Linux
+        run: |
+          uname -sm
+          test "$(uname -m)" = aarch64
+          tar xzf checks.tar.gz
+          sha256sum -c SHA256SUMS
+          printf '200\n' | arm-checks/receipt
+          python3 arm-checks/arm64.py --native
