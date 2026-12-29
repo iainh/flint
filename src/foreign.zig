@@ -156,10 +156,12 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
     var modules: std.ArrayList(m.Module) = .empty;
     var sqlite = false;
     var result = false;
+    var list = false;
     for (sources) |source| {
         var b = Boundary{ .a = a, .d = d };
         for (source.imports) |imp| {
             if (eq(u8, imp.name, "flint/result")) result = true;
+            if (eq(u8, imp.name, "flint/list")) list = true;
             if (eq(u8, imp.name, "sqlite")) {
                 for (libs) |lib| {
                     if (!eq(u8, lib.name, "sqlite")) continue;
@@ -183,6 +185,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         try modules.append(a, mod);
     }
     if (result) try modules.append(a, try parse(a, d, "flint/result", "<flint/result>", @embedFile("result.fl")));
+    if (list) try modules.append(a, try parse(a, d, "flint/list", "<flint/list>", @embedFile("list.fl")));
     if (sqlite) try modules.append(a, try parse(a, d, "sqlite", "<sqlite>", @embedFile("sqlite.fl")));
     for (imports) |imp| {
         const name = try std.fmt.allocPrint(a, "c/{s}", .{imp.lib.name});

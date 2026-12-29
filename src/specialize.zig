@@ -68,6 +68,7 @@ const Function = struct {
     sig: Ty,
     vars: std.StringHashMapUnmanaged(Ty) = .empty,
     uses: std.AutoHashMapUnmanaged(Expr, Use) = .empty,
+    list_patterns: std.AutoHashMapUnmanaged(*const m.Pattern, Ty) = .empty,
     index: usize = 0,
     low: usize = 0,
     done: bool = false,
@@ -86,6 +87,8 @@ const Check = struct {
     stack: List(*Function) = .empty,
     serial: usize = 0,
     families: List(*Family) = .empty,
+    lists: List(Ty) = .empty,
+    types: List(m.TypeDecl) = .empty,
     work: List(Instance) = .empty,
 
     fn ty(c: *Check, name: Str, args: []const Ty) !Ty {
@@ -134,8 +137,9 @@ const Check = struct {
         return c.d.fail(loc, "unknown module '{s}'", .{name[0..dot]});
     }
     fn annotation(c: *Check, mod: usize, f: ?*Function, r: m.TypeRef) Error!Ty {
-        if (eq(r.name, "fn") or eq(r.name, "Result")) {
-            if (if (eq(r.name, "fn")) r.args.len == 0 else r.args.len != 2) return c.d.fail(r.loc, "wrong number of type arguments for {s}", .{r.name});
+        if (eq(r.name, "fn") or eq(r.name, "Result") or eq(r.name, "List")) {
+            const arity: usize = if (eq(r.name, "List")) 1 else 2;
+            if (if (eq(r.name, "fn")) r.args.len == 0 else r.args.len != arity) return c.d.fail(r.loc, "wrong number of type arguments for {s}", .{r.name});
             const args = try c.a.alloc(Ty, r.args.len);
             for (r.args, args) |arg, *t| t.* = try c.annotation(mod, f, arg);
             return c.ty(r.name, args);
@@ -184,6 +188,13 @@ const Check = struct {
         return c.d.fail(loc, "unknown function '{s}.{s}'", .{ path, n });
     }
     fn lookup(c: *Check, f: *Function, loc: Loc, name: Str) Error!Use {
+        // DESIGN §15: instantiate each occurrence independently, sharing the
+        // same a across the head, tail and result of Cons(a, List(a)).
+        if (isListCtor(name)) {
+            const head = try c.atom("");
+            const list = try c.ty("List", &.{head});
+            return .{ .sig = try c.ty("fn", if (eq(name, "List$Nil")) &.{list} else &.{ head, list, list }) };
+        }
         if (eq(name, "Ok") or eq(name, "Error")) {
             const res = try c.ty("Result", &.{ try c.atom(""), try c.atom("") });
             return .{ .sig = try c.ty("fn", &.{ res.args[@intFromBool(eq(name, "Error"))], res }) };
@@ -244,8 +255,31 @@ const Check = struct {
         try c.families.append(c.a, fam);
         return fam;
     }
+    // Intern before resolving fields: the tail refers back to this sum,
+    // and the head may itself introduce another list or closure family.
+    fn listId(c: *Check, loc: Loc, t: Ty) Error!usize {
+        for (c.lists.items, 0..) |list, i| if (list.same(t)) return i;
+        const i = c.lists.items.len;
+        try c.lists.append(c.a, t);
+        const head = try c.ref(loc, t.args[0]);
+        const tail = try c.ref(loc, t);
+        try c.types.append(c.a, .{
+            .loc = loc,
+            .public = false,
+            .name = try fmt(c.a, "List{d}", .{i}),
+            .variants = try c.a.dupe(m.Variant, &.{
+                .{ .loc = loc, .name = try fmt(c.a, "Nil{d}", .{i}), .fields = &.{} },
+                .{ .loc = loc, .name = try fmt(c.a, "Cons{d}", .{i}), .fields = try c.a.dupe(m.TypeRef, &.{ head, tail }) },
+            }),
+        });
+        return i;
+    }
+    fn listCtor(c: *Check, loc: Loc, name: Str, t: Ty) !Str {
+        return fmt(c.a, "0:0closures.{s}{d}", .{ if (eq(name, "List$Nil")) "Nil" else "Cons", try c.listId(loc, t) });
+    }
     fn ref(c: *Check, loc: Loc, t: Ty) Error!m.TypeRef {
         if (eq(t.name, "fn")) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, t)).name}) };
+        if (eq(t.name, "List")) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.List{d}", .{try c.listId(loc, t)}) };
         const args = try c.a.alloc(m.TypeRef, t.args.len);
         for (t.args, args) |v, *r| r.* = try c.ref(loc, v);
         return .{ .name = t.name, .loc = loc, .args = args };
@@ -257,6 +291,9 @@ const Check = struct {
     }
 };
 
+fn isListCtor(name: Str) bool {
+    return eq(name, "List$Nil") or eq(name, "List$Cons");
+}
 fn constructor(name: Str) bool {
     const start = if (std.mem.findScalarLast(u8, name, '.')) |dot| dot + 1 else 0;
     return std.ascii.isUpper(name[start]);
@@ -289,7 +326,7 @@ const Body = struct {
         }
         return null;
     }
-    fn pattern(b: *Body, p: m.Pattern, t: Ty) Error!void {
+    fn pattern(b: *Body, p: *const m.Pattern, t: Ty) Error!void {
         const c = b.c;
         const name = switch (p.data) {
             .int, .string => return c.unify(p.loc, t, try c.atom(if (p.data == .int) "Int" else "String")),
@@ -300,7 +337,8 @@ const Body = struct {
         const use = try c.lookup(b.f, p.loc, name);
         if (use.sig.args.len != args.len + 1) return c.d.fail(p.loc, "pattern '{s}' expects {d} fields", .{ name, use.sig.args.len - 1 });
         try c.unify(p.loc, t, use.sig.result());
-        for (args, 0..) |arg, i| try b.pattern(arg, use.sig.args[i]);
+        if (isListCtor(name)) try b.f.list_patterns.put(c.a, p, use.sig.result());
+        for (args, 0..) |*arg, i| try b.pattern(arg, use.sig.args[i]);
     }
     fn expr(b: *Body, e: Expr) Error!Ty {
         const c = b.c;
@@ -385,8 +423,8 @@ const Body = struct {
             .match => |x| {
                 const t = try b.expr(x.value);
                 const result = try c.atom("");
-                for (x.arms) |arm| {
-                    try b.pattern(arm.pattern, t);
+                for (x.arms) |*arm| {
+                    try b.pattern(&arm.pattern, t);
                     try c.unify(arm.body.loc, result, try b.expr(arm.body));
                     b.locals.shrinkRetainingCapacity(base);
                 }
@@ -408,7 +446,7 @@ const Family = struct {
     variants: List(m.Variant) = .empty,
     arms: List(m.Arm) = .empty,
 
-    fn emit(f: *Family, c: *Check, types: *List(m.TypeDecl), functions: *List(m.FnDecl)) !void {
+    fn emit(f: *Family, c: *Check, functions: *List(m.FnDecl)) !void {
         const loc = f.loc;
         const params = try c.a.alloc(m.Param, f.sig.args.len);
         params[0] = .{ .loc = loc, .name = "env", .ty = try c.ref(loc, f.sig) };
@@ -422,7 +460,7 @@ const Family = struct {
             for (args, params) |*arg, p| arg.* = try c.node(loc, .{ .name = p.name });
             break :blk try c.node(loc, .{ .call = .{ .name = f.apply, .args = args } });
         } else try c.node(loc, .{ .match = .{ .value = env, .arms = f.arms.items } });
-        try types.append(c.a, .{ .loc = loc, .public = false, .name = f.name, .variants = f.variants.items });
+        try c.types.append(c.a, .{ .loc = loc, .public = false, .name = f.name, .variants = f.variants.items });
         try functions.append(c.a, .{ .loc = loc, .public = false, .name = f.apply, .params = params, .result = try c.ref(loc, f.sig.result()), .body = body });
     }
 };
@@ -486,6 +524,16 @@ const Instance = struct {
         try fam.arms.append(c.a, .{ .pattern = .{ .loc = loc, .data = .{ .constructor = .{ .name = tag, .args = patterns } } }, .body = try c.node(loc, .{ .call = .{ .name = target, .args = args } }) });
         return c.node(loc, .{ .call = .{ .name = try fmt(c.a, "0:0closures.{s}", .{tag}), .args = values } });
     }
+    // Maranget (2007), as in sema.exhaustive: preserve each nested column
+    // of the pattern matrix. Only replace the list constructor identities.
+    fn pattern(inst: *Instance, c: *Check, p: *const m.Pattern) Error!m.Pattern {
+        if (p.data != .constructor or inst.f.list_patterns.count() == 0) return p.*;
+        const k = p.data.constructor;
+        const name = if (inst.f.list_patterns.get(p)) |t| try c.listCtor(p.loc, k.name, try c.substitute(t, &inst.sub, true)) else k.name;
+        const args = try c.a.alloc(m.Pattern, k.args.len);
+        for (k.args, args) |*arg, *out| out.* = try inst.pattern(c, arg);
+        return .{ .loc = p.loc, .data = .{ .constructor = .{ .name = name, .args = args } } };
+    }
     fn expr(inst: *Instance, c: *Check, e: Expr) Error!Expr {
         const loc = e.loc;
         switch (e.data) {
@@ -499,7 +547,7 @@ const Instance = struct {
                 const name = if (use.local) blk: {
                     args[0] = try c.node(loc, .{ .name = x.name });
                     break :blk try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, sig)).apply});
-                } else try callee(c, x.name, use, sig);
+                } else if (isListCtor(x.name)) try c.listCtor(loc, x.name, sig.result()) else try callee(c, x.name, use, sig);
                 for (x.args, args[args.len - x.args.len ..]) |v, *arg| arg.* = try inst.expr(c, v);
                 return c.node(loc, .{ .call = .{ .name = name, .args = args } });
             },
@@ -508,7 +556,10 @@ const Instance = struct {
             .match => |x| {
                 const value = try inst.expr(c, x.value);
                 const arms = try c.a.dupe(m.Arm, x.arms);
-                for (arms) |*arm| arm.body = try inst.expr(c, arm.body);
+                for (x.arms, arms) |*original, *arm| {
+                    arm.pattern = try inst.pattern(c, &original.pattern);
+                    arm.body = try inst.expr(c, arm.body);
+                }
                 return c.node(loc, .{ .match = .{ .value = value, .arms = arms } });
             },
             .block => |stmts| {
@@ -530,6 +581,7 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Modul
         const types = try a.dupe(m.TypeDecl, mod.types);
         out[i].types = types;
         for (types) |*t| {
+            if (eq(t.name, "List")) return d.fail(t.loc, "duplicate type 'List'", .{});
             const variants = try a.dupe(m.Variant, t.variants);
             t.variants = variants;
             const result = try c.atom(try fmt(a, "0:{s}.{s}", .{ mod.name, t.name }));
@@ -570,12 +622,11 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Modul
         }
     }
     for (c.scopes, 0..) |scope, i| out[i].functions = scope.output.items;
-    if (c.families.items.len == 0) return out[0..modules.len];
-    var types: List(m.TypeDecl) = .empty;
+    if (c.families.items.len == 0 and c.lists.items.len == 0) return out[0..modules.len];
     var dispatch: List(m.FnDecl) = .empty;
     var i: usize = 0;
-    while (i < c.families.items.len) : (i += 1) try c.families.items[i].emit(&c, &types, &dispatch);
-    out[modules.len] = .{ .name = "0closures", .path = "<closures>", .imports = &.{}, .types = types.items, .functions = dispatch.items };
+    while (i < c.families.items.len) : (i += 1) try c.families.items[i].emit(&c, &dispatch);
+    out[modules.len] = .{ .name = "0closures", .path = "<closures>", .imports = &.{}, .types = c.types.items, .functions = dispatch.items };
     return out;
 }
 
@@ -607,4 +658,66 @@ test "fresh module instances, rigid signatures and monomorphic locals" {
         try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{bad}));
         if (std.mem.find(u8, src, "let f") != null) try std.testing.expect(std.mem.find(u8, d.message, "monomorphic") != null);
     }
+}
+
+test "list patterns specialize per element type without changing cached syntax" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const sema = @import("sema.zig");
+    const lib = try parse(a, &d, "items", "items.fl",
+        \\pub fn first(xs: List(a), fallback: a) -> a {
+        \\  case xs { [] -> fallback [x, .._] -> x }
+        \\}
+    );
+    const main = try parse(a, &d, "main", "main.fl",
+        \\import items
+        \\pub fn main() -> Int {
+        \\  items.first([], "empty")
+        \\  case items.first([[1], []], []) { [] -> 0 [n, .._] -> n }
+        \\}
+    );
+    var cache = @import("cache.zig").Cache.init(std.testing.io, false);
+    defer cache.deinit();
+    cache.begin(a);
+    const p = try sema.lowerCached(a, &d, try lower(a, &d, &.{ main, lib }), &cache);
+    try std.testing.expectEqual(7, p.types.len); // Four primitives and three list families.
+    for (p.types[4..], 4..) |t, i| {
+        try std.testing.expectEqual(0, t.variants[0].len);
+        try std.testing.expectEqual(2, t.variants[1].len);
+        try std.testing.expectEqual(i, t.variants[1][1]);
+    }
+    // Shift every nominal ID without changing the functions' contracts.
+    const extra = try parse(a, &d, "extra", "extra.fl", "type Flag { Flag(Bool) }");
+    const moved = try lower(a, &d, &.{ extra, main, lib });
+    cache.begin(a);
+    try std.testing.expectEqualDeep(try sema.lower(a, &d, moved), try sema.lowerCached(a, &d, moved, &cache));
+    try std.testing.expectEqual(0, cache.checks.items.len);
+}
+
+test "list constraints, element visibility and nested coverage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const lib = try parse(a, &d, "items", "items.fl", "type Hidden { Hidden }");
+    for ([_]Str{
+        "fn bad(xs: List) { xs }",
+        "fn bad(xs: List(Int, String)) { xs }",
+        "fn bad() { [1, True] }",
+        "fn bad(x) { [x, ..x] }",
+        "import items\nfn bad(xs: List(items.Hidden)) { xs }",
+    }) |source| {
+        const bad = try parse(a, &d, "main", "main.fl", source);
+        try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{ bad, lib }));
+    }
+    const partial = try parse(a, &d, "main", "main.fl",
+        \\fn unused(xs) { case xs { [] -> 0 [_] -> 1 } }
+        \\pub fn main() -> Int { 0 }
+    );
+    try std.testing.expectError(error.InvalidProgram, @import("sema.zig").lower(a, &d, try lower(a, &d, &.{partial})));
+    try std.testing.expect(std.mem.find(u8, d.message, "non-exhaustive") != null);
 }

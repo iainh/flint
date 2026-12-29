@@ -33,7 +33,9 @@ const Function = struct {
     // DESIGN §19: check all four rows so that even passing a callback to a
     // fixed worker-safe slot inside a forwarding helper is checked.
     fn forwards(f: Function) bool {
-        return eq(f.module.name, "flint/result") and (eq(f.decl.name, "try") or eq(f.decl.name, "map_error"));
+        if (!eq(f.module.name, "flint/result") and !eq(f.module.name, "flint/list")) return false;
+        for (f.decl.params) |p| if (p.noescape) return true;
+        return false;
     }
 };
 
@@ -295,6 +297,7 @@ fn expectContract(source: Str, diagnostic: ?Str) !void {
     const modules = [_]m.Module{
         try parse(a, &d, "main", "main.fl", source),
         try parse(a, &d, "sqlite", "sqlite.fl", @embedFile("sqlite.fl")),
+        try parse(a, &d, "flint/list", "list.fl", @embedFile("list.fl")),
         try parse(a, &d, "flint/result", "result.fl", @embedFile("result.fl")),
     };
     if (diagnostic) |message| {
@@ -325,6 +328,13 @@ test "check @noescape and @borrow where declared even without a caller" {
     try expectContract("fn save(@noescape cb: fn() -> Int) { let call = cb fn() { call() } }", "'cb' escapes");
     try expectContract("fn store(f) { f } fn bad(@borrow x: Int) { store(fn() { x + 1 }) 0 }", "escapes through store");
     try expectContract("type Pair { Pair(Int, Int) } fn read(@borrow x: Int) { case Pair(x, 7) { Pair(_, n) -> n } }", null);
+}
+
+test "list traversals forward callback effects without retaining the callback" {
+    const source = "import flint/list @native_only @no_suspend fn native(x: Int) { x } ";
+    try expectContract(source ++ "fn run(xs) { list.map(xs, native) }", "@native_only");
+    try expectContract(source ++ "@native_only @no_suspend fn run(xs) { list.map(xs, native) }", null);
+    try expectContract(source ++ "fn run(@borrow x: Int) { list.map([1], fn(n) { n + x }) }", null);
 }
 
 test "placement and suspension propagate independently through result callbacks" {

@@ -1,0 +1,25 @@
+// DESIGN §11: keep input cells immutable, even when the head appears unique.
+// The tail call transfers the remaining list, accumulator and callback to
+// the next iteration. No traversal needs a stack frame per element.
+pub fn fold(items: List(a), initial: b, @noescape step: fn(b, a) -> b) -> b {
+  case items {
+    [] -> initial
+    [first, ..rest] -> fold(rest, step(initial, first), step)
+  }
+}
+
+@no_suspend
+pub fn reverse(items: List(a)) -> List(a) {
+  fold(items, [], fn(acc, item) { [item, ..acc] })
+}
+
+pub fn fold_right(items: List(a), initial: b, @noescape step: fn(b, a) -> b) -> b {
+  fold(reverse(items), initial, step)
+}
+
+// Transform left to right so effects and traps occur in source order. A
+// second pass restores order without exposing a partially initialized cell.
+pub fn map(items: List(a), @noescape transform: fn(a) -> b) -> List(b) {
+  let backwards = fold(items, [], fn(acc, item) { [transform(item), ..acc] })
+  reverse(backwards)
+}
