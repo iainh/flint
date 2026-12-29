@@ -19,17 +19,17 @@ pub const Snapshot = struct {
 
     // Directory iteration order isn't stable. Sort before assigning IDs so
     // neither the printer nor the object depends on checkout creation order.
-    pub fn read(a: Allocator) !Snapshot {
-        const cwd = std.fs.cwd();
-        const manifest = try cwd.readFileAlloc(a, "flint.toml", 1024 * 1024);
-        var dir = try cwd.openDir("src", .{ .iterate = true });
-        defer dir.close();
+    pub fn read(a: Allocator, io: std.Io) !Snapshot {
+        const cwd = std.Io.Dir.cwd();
+        const manifest = try cwd.readFileAlloc(io, "flint.toml", a, .limited(1024 * 1024));
+        var dir = try cwd.openDir(io, "src", .{ .iterate = true });
+        defer dir.close(io);
         var walker = try dir.walk(a);
         defer walker.deinit();
-        var files = std.ArrayList(Source).init(a);
-        while (try walker.next()) |e| {
+        var files: std.ArrayList(Source) = .empty;
+        while (try walker.next(io)) |e| {
             if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".fl")) continue;
-            try files.append(.{ .path = try std.fmt.allocPrint(a, "src/{s}", .{e.path}), .text = try dir.readFileAlloc(a, e.path, std.math.maxInt(u32)) });
+            try files.append(a, .{ .path = try std.fmt.allocPrint(a, "src/{s}", .{e.path}), .text = try dir.readFileAlloc(io, e.path, a, .limited(std.math.maxInt(u32))) });
         }
         std.mem.sort(Source, files.items, {}, Source.less);
         return .{ .manifest = manifest, .files = files.items };
@@ -54,7 +54,7 @@ pub const Snapshot = struct {
         // The active DFS path distinguishes cycles from shared dependencies.
         const states = try a.alloc(State, modules.len);
         @memset(states, .new);
-        var path = std.ArrayList(Str).init(a);
+        var path: std.ArrayList(Str) = .empty;
         for (modules, 0..) |_, i| try visit(d, modules, &ids, states, &path, i);
         return modules;
     }
@@ -64,7 +64,7 @@ const State = enum { new, visiting, done };
 fn visit(d: *m.Diagnostic, modules: []const m.Module, ids: *const std.StringHashMap(usize), states: []State, path: *std.ArrayList(Str), i: usize) !void {
     if (states[i] == .done) return;
     states[i] = .visiting;
-    try path.append(modules[i].name);
+    try path.append(d.allocator, modules[i].name);
     defer _ = path.pop();
     for (modules[i].imports) |imp| {
         if (eql(u8, imp.name, "flint/io") or eql(u8, imp.name, "flint/int") or eql(u8, imp.name, "flint/string")) continue;
@@ -85,12 +85,12 @@ pub fn projectName(d: *m.Diagnostic, text: Str) !Str {
     while (lines.next()) |raw| : (loc.line += 1) {
         const line = std.mem.trim(u8, raw, " \r\t");
         if (line.len == 0 or line[0] == '#') continue;
-        const eq = std.mem.indexOfScalar(u8, line, '=') orelse return d.fail(loc, "expected key = \"value\"", .{});
+        const eq = std.mem.findScalar(u8, line, '=') orelse return d.fail(loc, "expected key = \"value\"", .{});
         const key = std.mem.trim(u8, line[0..eq], " \t");
-        const rest = std.mem.trimLeft(u8, line[eq + 1 ..], " \t");
+        const rest = std.mem.trimStart(u8, line[eq + 1 ..], " \t");
         if (rest.len < 2 or (rest[0] != '"' and rest[0] != '\'')) return d.fail(loc, "expected quoted string", .{});
-        const end = std.mem.indexOfScalarPos(u8, rest, 1, rest[0]) orelse return d.fail(loc, "unterminated string", .{});
-        const tail = std.mem.trimLeft(u8, rest[end + 1 ..], " \t");
+        const end = std.mem.findScalarPos(u8, rest, 1, rest[0]) orelse return d.fail(loc, "unterminated string", .{});
+        const tail = std.mem.trimStart(u8, rest[end + 1 ..], " \t");
         if (tail.len != 0 and tail[0] != '#') return d.fail(loc, "unexpected text after value", .{});
         const value = rest[1..end];
         if (eql(u8, key, "name") and name == null) {

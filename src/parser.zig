@@ -247,7 +247,7 @@ const Parser = struct {
     fn string(p: *Parser) Error!Str {
         const raw = p.tok.text[1 .. p.tok.text.len - 1];
         try p.advance();
-        if (std.mem.indexOfScalar(u8, raw, '\\') == null) return raw;
+        if (std.mem.findScalar(u8, raw, '\\') == null) return raw;
         const buf = try p.a.alloc(u8, raw.len);
         var escaped = false;
         var n: usize = 0;
@@ -476,7 +476,7 @@ test "invalid input reports the offending source location" {
         .{ "\n\"é\xff\"", "2:3: source is not valid UTF-8" },
         .{ "case x {\n  True 1", "2:8: expected '->'" },
         .{ "let x = 1", "1:20: expected a final expression" },
-        .{ "(" ** 260, "1:266: nesting too deep" },
+        .{ &@as([260]u8, @splat('(')), "1:266: nesting too deep" },
     };
     inline for (cases) |case| {
         var d = model.Diagnostic{ .allocator = a };

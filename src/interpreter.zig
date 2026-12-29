@@ -2,9 +2,23 @@
 //! Owned lowering: a bad last-use decision must not affect both test oracles.
 const std = @import("std");
 const m = @import("model.zig");
-const rt = @cImport({
-    @cInclude("rt.h");
-});
+// Scalar bindings to rt.h. No C translator is needed to build the compiler.
+const rt = struct {
+    extern fn fl_literal([*]const u8, i64) i64;
+    extern fn fl_make(i64, i64, u64, [*]const i64) i64;
+    extern fn fl_tag(i64) i64;
+    extern fn fl_field(i64, i64) i64;
+    extern fn fl_copy(i64) i64;
+    extern fn fl_drop(i64) void;
+    extern fn fl_read_line() i64;
+    extern fn fl_parse(i64) i64;
+    extern fn fl_print(i64) i64;
+    extern fn fl_println(i64) i64;
+    extern fn fl_eprintln(i64) i64;
+    extern fn fl_to_string(i64) i64;
+    extern fn fl_concat(i64, i64) i64;
+    extern fn fl_str_eq(i64, i64) i64;
+};
 const Allocator = std.mem.Allocator;
 
 pub fn run(a: Allocator, p: m.Program) !u8 {
@@ -18,10 +32,10 @@ pub fn run(a: Allocator, p: m.Program) !u8 {
 fn eval(a: Allocator, p: m.Program, f: m.Function, args: []const i64) error{OutOfMemory}!i64 {
     const values = try a.alloc(i64, f.values.len);
     defer a.free(values);
-    var owners = std.ArrayList(i64).init(a);
+    var owners: std.ArrayList(i64) = .empty;
     defer {
         for (owners.items) |v| rt.fl_drop(v);
-        owners.deinit();
+        owners.deinit(a);
     }
     // Parameters (including join parameters) alias existing values. Keep all
     // managed instruction results alive through return, copying only when a
@@ -73,7 +87,7 @@ fn eval(a: Allocator, p: m.Program, f: m.Function, args: []const i64) error{OutO
                 },
                 .copy, .drop => unreachable,
             };
-            if (m.managed(f.values[id])) try owners.append(values[id]);
+            if (m.managed(f.values[id])) try owners.append(a, values[id]);
         }
         const edge = switch (block.term) {
             .ret => |id| return if (m.managed(f.result)) rt.fl_copy(values[id]) else values[id],
