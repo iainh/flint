@@ -25,9 +25,17 @@ pub const Report = struct {
     functions: usize = 0,
     checked: []const m.Str = &.{},
     generated: []const m.Str = &.{},
+    parse_ns: i96 = 0,
+    import_ns: i96 = 0,
+    contracts_ns: i96 = 0,
+    specialize_ns: i96 = 0,
+    sema_ns: i96 = 0,
     check_ns: i96 = 0,
+    ownership_ns: i96 = 0,
     codegen_ns: i96 = 0,
     link_ns: i96 = 0,
+    publish_ns: i96 = 0,
+    retry: bool = false,
     total_ns: i96 = 0,
     bytes_written: u64 = 0,
 };
@@ -35,6 +43,19 @@ pub const Report = struct {
 fn now(io: std.Io) i96 {
     return std.Io.Timestamp.now(io, .awake).toNanoseconds();
 }
+
+const Timer = struct {
+    io: std.Io,
+    since: i96,
+    phase: *i96,
+
+    fn next(t: *Timer, phase: *i96) void {
+        const end = now(t.io);
+        t.phase.* = end - t.since;
+        t.since = end;
+        t.phase = phase;
+    }
+};
 
 /// A session owns reusable state for one project. Each request gets a fresh
 /// arena. Its report stays valid until that arena is destroyed. Editor sessions
@@ -64,6 +85,7 @@ pub const Session = struct {
         var d = m.Diagnostic{ .allocator = a };
         var report: Report = .{};
         self.execute(&d, snapshot, cmd, edit, &report, start) catch |err| {
+            if (err == error.SourcesChangedDuringBuild) report.retry = true;
             report.ok = false;
             report.status = 1;
             report.diagnostic = if (d.message.len != 0) d.message else @errorName(err);
@@ -85,28 +107,42 @@ pub const Session = struct {
     fn execute(self: *Session, d: *m.Diagnostic, disk: Snapshot, cmd: Action, edit: Overlay, report: *Report, start: i96) !void {
         const io = self.io;
         const a = d.allocator;
+        // Keep the elapsed time of a failed phase too. check_ns retains
+        // its original meaning: the entire frontend, including imports.
+        var timer = Timer{ .io = io, .phase = &report.parse_ns, .since = start };
+        defer {
+            timer.phase.* = now(io) - timer.since;
+            if (report.check_ns == 0) report.check_ns = now(io) - start;
+        }
         const snapshot = try disk.withOverlay(a, edit);
-        const name = try project.projectName(d, snapshot.manifest);
-        const sources = try snapshot.resolve(a, io, d, &self.syntax);
-        const libs = try cimport.load(a, io, d, snapshot.manifest, self.editor);
+        const manifest = try project.parseManifest(d, snapshot.manifest);
+        const name = manifest.name;
+        const sources = try snapshot.resolve(a, io, d, &self.syntax, manifest.libraries);
+        timer.next(&report.import_ns);
+        const libs = try cimport.load(a, d, manifest.libraries, &self.cache);
         const bindings = try foreign.resolve(a, d, sources, libs);
+        timer.next(&report.contracts_ns);
         // Check promises before specializing: a particular caller can have
         // fewer captures or effects than the public contract permits.
         try @import("contracts.zig").check(a, d, bindings.modules);
+        timer.next(&report.specialize_ns);
         const modules = try @import("specialize.zig").lower(a, d, bindings.modules);
+        timer.next(&report.sema_ns);
         const core = try sema.check(a, d, modules, &self.cache, self.library);
-        try ir.verify(a, core);
+        // ir.own verifies both its input and output. Only paths that skip
+        // ownership need a separate core verifier (DESIGN §13).
+        if (cmd == .check or cmd == .interpret or cmd == .core) try ir.verify(a, core);
         const api = if (self.library) try exports.generate(d, modules, core) else null;
-        const checked = now(io);
-        report.check_ns = checked - start;
         report.functions = core.functions.len;
         if (cmd == .check) return;
+        timer.next(&report.ownership_ns);
+        report.check_ns = timer.since - start;
         if (cmd == .interpret) {
             report.status = try interpreter.run(std.heap.c_allocator, core);
             return;
         }
         const owned = if (cmd == .core) core else try ir.own(a, core);
-        if (cmd != .core) try ir.verify(a, owned);
+        timer.next(&report.codegen_ns);
         if (cmd == .owned or cmd == .core) {
             var buffer: [4096]u8 = undefined;
             var out = std.Io.File.stdout().writerStreaming(io, &buffer);
@@ -122,7 +158,8 @@ pub const Session = struct {
             for (owned.functions) |f| self.cache.generated(f.symbol, "whole-module LLVM optimization");
             break :blk bytes;
         } else try native.emitCached(a, owned, &self.cache);
-        report.codegen_ns = now(io) - checked;
+        timer.next(&report.publish_ns);
+        errdefer report.retry = true;
         if (api) |generated| {
             const before = now(io);
             report.bytes_written = try exports.publish(a, io, snapshot, name, object, generated, self.header, bindings);
@@ -171,6 +208,7 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     // the directory entry, but cannot write to our fresh staging inode.
     const lock = try cwd.createFile(io, "build/.lock", .{ .truncate = false, .lock = .exclusive });
     defer lock.close(io);
+    for (bindings.imports) |imp| try imp.lib.validate(a, io);
     if (!snapshot.same(try project.Snapshot.read(a, io))) return error.SourcesChangedDuringBuild;
     const pin = try cwd.openFile(io, exe, .{});
     errdefer pin.close(io);

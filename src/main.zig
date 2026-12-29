@@ -48,7 +48,9 @@ fn dispatch(init: std.process.Init) !u8 {
     const result = try session.compile(a, try flint.Snapshot.read(a, init.io), cmd, .{});
     if (!result.ok) std.debug.print("{s}\n", .{result.diagnostic});
     if (timings) {
-        std.debug.print("check_ns={d}\ncodegen_ns={d}\nlink_ns={d}\ntotal_ns={d}\n", .{ result.check_ns, result.codegen_ns, result.link_ns, result.total_ns });
+        inline for (@typeInfo(flint.Report).@"struct".field_names) |field| {
+            if (comptime std.mem.endsWith(u8, field, "_ns")) std.debug.print(field ++ "={d}\n", .{@field(result, field)});
+        }
         std.debug.print("functions={d}\nparsed={d}\nbytes_written={d}\n", .{ result.functions, result.parsed, result.bytes_written });
         std.debug.print("checked={s}\ngenerated={s}\n", .{ try std.mem.join(a, ",", result.checked), try std.mem.join(a, ",", result.generated) });
         for (session.cache.checks.items) |e| std.debug.print("check.{s}={s}\n", .{ e.symbol, e.reason });
@@ -94,6 +96,8 @@ fn watch(session: *flint.Session) !void {
     var saved = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer saved.deinit();
     var last_error: ?anyerror = null;
+    var retry = false;
+    var polls: u8 = 0;
     while (true) : (try session.io.sleep(.fromMilliseconds(100), .awake)) {
         var revision = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer revision.deinit();
@@ -104,12 +108,22 @@ fn watch(session: *flint.Session) !void {
             continue;
         };
         last_error = null;
+        // Keep editor saves responsive, but avoid launching Clang ten
+        // times a second per C library. Retry failed publications on the
+        // slower clock: a linker or library can recover without a save.
+        const unchanged = if (previous) |old| old.same(disk) else false;
+        if (unchanged) {
+            polls += 1;
+            if (polls < 10) continue;
+        }
+        polls = 0;
         const current = flint.headerRevision(revision.allocator(), session.io, disk.manifest) catch null;
-        if (previous) |old| if (old.same(disk) and std.meta.eql(headers, current)) continue;
+        if (unchanged and !retry and std.meta.eql(headers, current)) continue;
         headers = current;
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         const result = try session.compile(scratch.allocator(), disk, .build, .{});
+        retry = result.retry;
         if (result.ok) std.debug.print("built: {d} checked, {d} generated, {d} ns linking\n", .{ result.checked.len, result.generated.len, result.link_ns }) else std.debug.print("{s}\n", .{result.diagnostic});
         std.mem.swap(std.heap.ArenaAllocator, &saved, &revision);
         previous = disk;

@@ -110,6 +110,7 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
     try run(io, argv.items);
     const lock = try cwd.createFile(io, "build/.lock", .{ .truncate = false, .lock = .exclusive });
     defer lock.close(io);
+    for (bindings.imports) |imp| try imp.lib.validate(a, io);
     if (!snapshot.same(try Snapshot.read(a, io))) return error.SourcesChangedDuringBuild;
     var size: u64 = object.len + @embedFile("library-runtime.o").len + api.adapters.len + (try cwd.statFile(io, combined, .{})).size;
     for ([_]Str{ archive, shared, include }, [_]Str{ "lib", "lib", "" }, [_]Str{ ".a", ".so", ".h" }) |file, prefix, ext| {

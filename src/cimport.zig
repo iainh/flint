@@ -7,17 +7,29 @@ const Allocator = std.mem.Allocator;
 const Str = m.Str;
 const eql = std.mem.eql;
 
-pub const Library = struct { name: Str, headers: []const Str, link: []const Str, functions: []const Function };
+pub const Library = struct {
+    name: Str,
+    headers: []const Str,
+    link: []const Str,
+    functions: []const Function,
+    loc: m.Loc,
+    key: [32]u8,
+
+    // Recheck the same include search, including absent optional headers,
+    // after the linker has finished reading adapter sources (DESIGN §13).
+    pub fn validate(lib: Library, a: Allocator, io: std.Io) !void {
+        var d = m.Diagnostic{ .allocator = a };
+        const current = try dependencyKey(a, io, &d, .{ .name = lib.name, .headers = lib.headers, .loc = lib.loc });
+        if (!eql(u8, &lib.key, &current)) return error.SourcesChangedDuringBuild;
+    }
+};
 pub const Function = struct { name: Str, params: []const Scalar, result: Scalar, loc: m.Loc };
 pub const Scalar = enum { void, boolean, i8, u8, i16, u16, i32, u32, i64, u64, f32, f64, pointer, unsupported };
 
-pub fn load(a: Allocator, io: std.Io, d: *m.Diagnostic, manifest: Str, editor: bool) ![]const Library {
-    const sections = (try project.parseManifest(d, manifest)).libraries;
+pub fn load(a: Allocator, d: *m.Diagnostic, sections: []const project.CSection, cache: *Cache) ![]const Library {
     const libs = try a.alloc(Library, sections.len);
-    var cache = Cache.init(io, !editor);
-    defer cache.deinit();
     for (sections, libs) |section, *lib| {
-        lib.* = .{ .name = section.name, .headers = section.headers, .link = section.link, .functions = try declarations(a, d, &cache, section, editor) };
+        lib.* = try declarations(a, d, cache, section);
     }
     return libs;
 }
@@ -62,17 +74,23 @@ fn dependencyKey(tmp: Allocator, io: std.Io, d: *m.Diagnostic, section: project.
     return key;
 }
 
-fn declarations(a: Allocator, d: *m.Diagnostic, cache: *Cache, section: project.CSection, editor: bool) ![]const Function {
+fn declarations(a: Allocator, d: *m.Diagnostic, cache: *Cache, section: project.CSection) !Library {
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();
     const key = try dependencyKey(tmp, cache.io, d, section);
-    if (cache.get(a, &key)) |bytes| return std.json.parseFromSliceLeaky([]const Function, a, bytes, .{});
+    var lib = Library{ .name = section.name, .headers = section.headers, .link = section.link, .loc = section.loc, .key = key, .functions = &.{} };
+    if (cache.get(a, &key)) |bytes| {
+        lib.functions = try std.json.parseFromSliceLeaky([]const Function, a, bytes, .{});
+        return lib;
+    }
     const run = try clang(tmp, cache.io, d, section, &.{ "-fsyntax-only", "-Xclang", "-ast-dump=json" });
     const tree = std.json.parseFromSliceLeaky(Tree, tmp, run.stdout, .{ .ignore_unknown_fields = true }) catch |err| return d.fail(section.loc, "cannot read clang AST: {s}", .{@errorName(err)});
-    const functions = try extract(a, tmp, tree, section.headers[0]);
-    if (!editor) cache.put(&key, try std.json.Stringify.valueAlloc(tmp, functions, .{}));
-    return functions;
+    lib.functions = try extract(a, tmp, tree, section.headers[0]);
+    // Clang ran twice. Never store a newer AST under an older revision.
+    try lib.validate(tmp, cache.io);
+    cache.put(&key, try std.json.Stringify.valueAlloc(tmp, lib.functions, .{}));
+    return lib;
 }
 
 // Only inspect top-level declarations and direct ParmVarDecl children.
@@ -152,7 +170,10 @@ test "Clang imports SQLite scalar results, handles and variadic exclusions" {
     defer arena.deinit();
     const a = arena.allocator();
     var d = m.Diagnostic{ .allocator = a };
-    const libs = try load(a, std.testing.io, &d, "name='test'\n[c.sqlite]\nheaders=['sqlite3.h']\nlink=['sqlite3']", true);
+    var cache = Cache.init(std.testing.io, false);
+    defer cache.deinit();
+    const manifest = try project.parseManifest(&d, "name='test'\n[c.sqlite]\nheaders=['sqlite3.h']\nlink=['sqlite3']");
+    const libs = try load(a, &d, manifest.libraries, &cache);
     try std.testing.expectEqualStrings("sqlite3", libs[0].link[0]);
     var functions = std.StringHashMap(Function).init(a);
     for (libs[0].functions) |f| try functions.put(f.name, f);
@@ -187,27 +208,29 @@ test "C cache rechecks transitive headers and negative include probes without ed
     var cold = Cache.init(t.io, true);
     cold.root = dir.dir;
     defer cold.deinit();
-    const first = try declarations(a, &d, &cold, section, false);
+    const first = (try declarations(a, &d, &cold, section)).functions;
     try t.expectEqual(Scalar.i32, first[0].result);
     try t.expect(cold.bytes_written > 0);
     var warm = Cache.init(t.io, true);
     warm.root = dir.dir;
     defer warm.deinit();
-    const hit = try declarations(a, &d, &warm, section, false);
+    const hit = (try declarations(a, &d, &warm, section)).functions;
     try t.expectEqualSlices(Scalar, &.{.u8}, hit[0].params);
     try t.expectEqual(0, warm.bytes_written);
     try dir.dir.writeFile(t.io, .{ .sub_path = "api.h", .data = try std.mem.replaceOwned(u8, a, api, "Width measure", "Width   measure") });
-    const shifted = try declarations(a, &d, &warm, section, false);
+    const shifted = (try declarations(a, &d, &warm, section)).functions;
     try t.expectEqual(hit[0].loc.column + 2, shifted[0].loc.column);
     const written = warm.bytes_written;
     try dir.dir.writeFile(t.io, .{ .sub_path = "width.h", .data = "typedef long Width;" });
-    const edited = try declarations(a, &d, &warm, section, true);
+    var editor = Cache.init(t.io, false);
+    defer editor.deinit();
+    const edited = (try declarations(a, &d, &editor, section)).functions;
     try t.expectEqual(Scalar.i64, edited[0].result);
-    try t.expectEqual(written, warm.bytes_written);
-    _ = try declarations(a, &d, &warm, section, false);
+    try t.expectEqual(0, editor.bytes_written);
+    _ = try declarations(a, &d, &warm, section);
     try t.expect(warm.bytes_written > written);
     try dir.dir.writeFile(t.io, .{ .sub_path = "optional.h", .data = "void reset(void);" });
-    const added = try declarations(a, &d, &warm, section, true);
+    const added = (try declarations(a, &d, &editor, section)).functions;
     try t.expectEqual(2, added.len);
     try t.expectEqualStrings("reset", added[0].name);
     try t.expectEqual(Scalar.void, added[0].result);

@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import select
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 RECEIPT = Path(__file__).resolve().parents[1] / 'examples/receipt'
@@ -219,6 +221,55 @@ pub fn value() -> String { string.concat("a", "b") }
             finally:
                 if p.poll() is None:
                     p.kill()
+
+    def tool(self, name, script):
+        wrapper = self.project / name
+        wrapper.write_text(f'#!/bin/sh\nset -e\nreal={shutil.which(name)}\n{script}\n')
+        wrapper.chmod(0o755)
+        return patch.dict(os.environ, PATH=f'{self.project}:{os.environ["PATH"]}')
+
+    def test_header_revision(self):
+        (self.project / 'flint.toml').write_text('name="receipt"\n[c.lib]\nheaders=["api.h"]\n')
+        (self.project / 'api.h').write_text('#include "nested.h"\n')
+        nested = self.project / 'nested.h'
+        nested.write_text('int abs(int);\n')
+        with self.tool('clang', '''
+case "$*" in *-ast-dump=json*) echo ast >> imports;; esac
+exec "$real" "$@"'''), self.resident('editor') as check:
+            self.assertTrue(check({})['ok'])
+            self.assertTrue(check({})['ok'])
+            self.assertEqual((self.project / 'imports').read_text(), 'ast\n')
+            self.assertFalse(self.build.exists())
+
+        # Change a transitive include after the real driver succeeds, before
+        # Flint can rename any output. Check inode identity even if a rebuild
+        # happens to produce byte-identical files.
+        for args, outputs in [((), ['receipt', 'program.o']),
+                              (('--lib', '--header'), ['libreceipt.a', 'libreceipt.so', 'receipt.h'])]:
+            if args:
+                self.main.write_text('@export(c, "pick") pub fn pick(n: Int) -> Int { n }')
+            nested.write_text('int abs(int);\n')
+            self.invoke(FLINT, 'build', *args)
+            before = [(self.build / path).stat().st_ino for path in outputs]
+            with self.tool('clang', '''
+"$real" "$@"
+case " $* " in *" -pie "*|*" -r "*) echo 'long labs(long);' > nested.h;; esac'''):
+                _, err = self.invoke(FLINT, 'build', *args, status=1)
+                self.assertIn('SourcesChangedDuringBuild', err)
+            self.assertEqual(before, [(self.build / path).stat().st_ino for path in outputs])
+
+    def test_watch_retries_link_without_a_save(self):
+        with self.tool('cc', '''
+if [ ! -f tried ]; then touch tried; exit 1; fi
+exec "$real" "$@"'''), subprocess.Popen(
+                [FLINT, 'watch'], cwd=self.project, stderr=subprocess.PIPE, text=True) as p:
+            try:
+                for expected in ['LinkFailed', 'built:']:
+                    self.assertTrue(select.select([p.stderr], [], [], 10)[0], expected)
+                    self.assertIn(expected, p.stderr.readline())
+                self.assertEqual(self.invoke(self.exe)[0], ORIGINAL)
+            finally:
+                p.terminate()
 
     def test_watch(self):
         with self.resident('watch', '--stdio') as build:

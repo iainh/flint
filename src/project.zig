@@ -95,7 +95,7 @@ pub const Snapshot = struct {
         return .{ .manifest = s.manifest, .files = files.items };
     }
 
-    pub fn resolve(s: Snapshot, a: Allocator, io: std.Io, d: *m.Diagnostic, syntax: *Syntax) ![]const m.Module {
+    pub fn resolve(s: Snapshot, a: Allocator, io: std.Io, d: *m.Diagnostic, syntax: *Syntax, libraries: []const CSection) ![]const m.Module {
         const modules = try a.alloc(m.Module, s.files.len);
         var ids = std.StringHashMap(usize).init(a);
         // Match paths before moving arenas. An inserted module can change
@@ -129,7 +129,7 @@ pub const Snapshot = struct {
         // External modules have no source edges. The compiler adds their
         // declarations after resolving the project's own modules.
         for ([_]Str{ "flint/io", "flint/int", "flint/string", "flint/result", "flint/list", "flint/array", "flint/key", "flint/dict", "flint/set" }) |name| try ids.put(name, modules.len);
-        for ((try parseManifest(d, s.manifest)).libraries) |lib| {
+        for (libraries) |lib| {
             try ids.put(try std.mem.concat(a, u8, &.{ "c/", lib.name }), modules.len);
             if (eql(u8, lib.name, "sqlite") or eql(u8, lib.name, "raylib")) {
                 if (ids.get(lib.name)) |id| return d.fail(.{ .path = modules[id].path, .line = 1, .column = 1 }, "module '{s}' conflicts with [c.{s}]", .{ lib.name, lib.name });
@@ -162,10 +162,6 @@ fn visit(d: *m.Diagnostic, modules: []const m.Module, ids: *const std.StringHash
 
 pub const CSection = struct { name: Str, loc: m.Loc, headers: []const Str = &.{}, link: []const Str = &.{} };
 const Manifest = struct { name: Str, libraries: []const CSection };
-
-pub fn projectName(d: *m.Diagnostic, text: Str) !Str {
-    return (try parseManifest(d, text)).name;
-}
 
 // DESIGN §3 uses single-line arrays of literal header and library names.
 // These values become compiler arguments, never driver flags or response files.
@@ -246,8 +242,8 @@ test "manifest names cannot escape the output directory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var d = m.Diagnostic{ .allocator = arena.allocator() };
-    try std.testing.expectEqualStrings("two-modules", try projectName(&d, "# project\nname='two-modules' # comment\nversion=\"0.1.0\""));
-    for ([_]Str{ "name='../other'", "name=''", "name='a'\nname='b'", "name='x' extra" }) |bad| try std.testing.expectError(error.InvalidProgram, projectName(&d, bad));
+    try std.testing.expectEqualStrings("two-modules", (try parseManifest(&d, "# project\nname='two-modules' # comment\nversion=\"0.1.0\"")).name);
+    for ([_]Str{ "name='../other'", "name=''", "name='a'\nname='b'", "name='x' extra" }) |bad| try std.testing.expectError(error.InvalidProgram, parseManifest(&d, bad));
 }
 
 test "only configured C modules and their wrappers resolve" {
@@ -258,12 +254,12 @@ test "only configured C modules and their wrappers resolve" {
     var syntax: Syntax = .{};
     defer syntax.deinit();
     var s = Snapshot{ .manifest = "name='demo'\n[c.sqlite] # database\nheaders=['sqlite3.h']\nlink=['sqlite3']\n[c.math]\nheaders=['math.h', 'stdint.h',]\nlink=[]", .files = &.{.{ .path = "src/main.fl", .text = "import flint/result\nimport c/math\nimport sqlite\nimport c/sqlite\npub fn main() -> Int { 0 }" }} };
-    try std.testing.expectEqual(1, (try s.resolve(a, std.testing.io, &d, &syntax)).len);
+    try std.testing.expectEqual(1, (try s.resolve(a, std.testing.io, &d, &syntax, (try parseManifest(&d, s.manifest)).libraries)).len);
     s.manifest = "name='demo'";
-    try std.testing.expectError(error.InvalidProgram, s.resolve(a, std.testing.io, &d, &syntax));
+    try std.testing.expectError(error.InvalidProgram, s.resolve(a, std.testing.io, &d, &syntax, &.{}));
     try std.testing.expect(std.mem.endsWith(u8, d.message, "unknown module 'c/math'"));
     for ([_]Str{ "headers=[]", "link=[]", "headers='math.h'", "headers=['@args']", "headers=['a']\n[c.math]\nheaders=['b']", "headers=['a']\nlink=[]\nlink=[]" }) |bad| {
-        try std.testing.expectError(error.InvalidProgram, projectName(&d, try std.mem.concat(a, u8, &.{ "name='x'\n[c.math]\n", bad })));
+        try std.testing.expectError(error.InvalidProgram, parseManifest(&d, try std.mem.concat(a, u8, &.{ "name='x'\n[c.math]\n", bad })));
     }
 }
 
@@ -277,7 +273,7 @@ test "an overlay can supply a missing module without changing the disk revision"
         const a = arena.allocator();
         var d = m.Diagnostic{ .allocator = a };
         const current = if (editing) try disk.withOverlay(a, .{ .path = "src/amount.fl", .text = "pub fn get() -> Int { 5 }" }) else disk;
-        const result = current.resolve(a, std.testing.io, &d, &syntax);
+        const result = current.resolve(a, std.testing.io, &d, &syntax, &.{});
         if (editing) {
             try std.testing.expectEqual(2, (try result).len);
         } else {
