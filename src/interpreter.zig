@@ -1,0 +1,112 @@
+//! A reference evaluator for verified Core (DESIGN §14). Deliberately skip
+//! Owned lowering: a bad last-use decision must not affect both test oracles.
+const std = @import("std");
+const m = @import("model.zig");
+const rt = @cImport({
+    @cInclude("rt.h");
+});
+const Allocator = std.mem.Allocator;
+
+pub fn run(a: Allocator, p: m.Program) !u8 {
+    std.debug.assert(p.stage == .core);
+    for (p.functions) |f| {
+        if (std.mem.eql(u8, f.symbol, "fl_main")) return @truncate(@as(u64, @bitCast(try eval(a, p, f, &.{}))));
+    }
+    return error.MissingMain;
+}
+
+fn eval(a: Allocator, p: m.Program, f: m.Function, args: []const i64) error{OutOfMemory}!i64 {
+    const values = try a.alloc(i64, f.values.len);
+    defer a.free(values);
+    var owners = std.ArrayList(i64).init(a);
+    defer {
+        for (owners.items) |v| rt.fl_drop(v);
+        owners.deinit();
+    }
+    // Parameters (including join parameters) alias existing values. Keep all
+    // managed instruction results alive through return, copying only when a
+    // consuming runtime operation or a caller needs its own reference.
+    var block = f.blocks[0];
+    for (block.params, args) |id, v| values[id] = v;
+    while (true) {
+        for (block.insts) |inst| {
+            const id = inst.out.?;
+            values[id] = switch (inst.op) {
+                .constant => |v| v,
+                .literal => |s| rt.fl_literal(s.ptr, @intCast(s.len)),
+                .neg => |v| arithmetic(.sub, 0, values[v], inst.loc),
+                .binary => |b| arithmetic(b.op, values[b.lhs], values[b.rhs], inst.loc),
+                .tag => |v| rt.fl_tag(values[v]),
+                .field => |field| rt.fl_field(values[field.base], field.index),
+                .make => |box| blk: {
+                    var fields: [64]i64 = undefined;
+                    var mask: u64 = 0;
+                    for (box.args, 0..) |v, i| {
+                        fields[i] = values[v];
+                        if (m.managed(f.values[v])) {
+                            mask |= @as(u64, 1) << @intCast(i);
+                            _ = rt.fl_copy(values[v]);
+                        }
+                    }
+                    break :blk rt.fl_make(box.tag, @intCast(box.args.len), mask, &fields);
+                },
+                .call => |call| blk: {
+                    const words = try a.alloc(i64, call.args.len);
+                    defer a.free(words);
+                    for (call.args, words) |v, *w| {
+                        w.* = values[v];
+                        if (call.target == .builtin and m.managed(f.values[v])) _ = rt.fl_copy(w.*);
+                    }
+                    break :blk switch (call.target) {
+                        .function => |index| try eval(a, p, p.functions[index], words),
+                        .builtin => |b| switch (b) {
+                            .read_line => rt.fl_read_line(),
+                            .parse => rt.fl_parse(words[0]),
+                            .print => rt.fl_print(words[0]),
+                            .println => rt.fl_println(words[0]),
+                            .eprintln => rt.fl_eprintln(words[0]),
+                            .to_string => rt.fl_to_string(words[0]),
+                            .concat => rt.fl_concat(words[0], words[1]),
+                            .str_eq => rt.fl_str_eq(words[0], words[1]),
+                        },
+                    };
+                },
+                .copy, .drop => unreachable,
+            };
+            if (m.managed(f.values[id])) try owners.append(values[id]);
+        }
+        const edge = switch (block.term) {
+            .ret => |id| return if (m.managed(f.result)) rt.fl_copy(values[id]) else values[id],
+            .branch => |b| if (values[b.cond] != 0) b.yes else b.no,
+            .jump => |e| e,
+            .unreachable_case => trap(block.loc, "unreachable case"),
+        };
+        block = f.blocks[edge.block];
+        // SSA plus acyclic edges means destination IDs are still unassigned.
+        for (edge.args, block.params) |src, dst| values[dst] = values[src];
+    }
+}
+
+fn trap(loc: m.Loc, reason: m.Str) noreturn {
+    std.debug.print("{s}:{d}:{d}: {s}\n", .{ loc.path, loc.line, loc.column, reason });
+    std.c.exit(70);
+}
+
+// Widen first, then check each operation's result. Unlike x86 idiv, this
+// computes minInt % -1 without first overflowing a 64-bit quotient.
+fn arithmetic(op: m.Binary, x: i128, y: i128, loc: m.Loc) i64 {
+    const result: i128 = switch (op) {
+        .add => x + y,
+        .sub => x - y,
+        .mul => x * y,
+        .div => if (y == 0) trap(loc, "division by zero") else @divTrunc(x, y),
+        .rem => if (y == 0) trap(loc, "remainder by zero") else @rem(x, y),
+        .eq => @intFromBool(x == y),
+        .ne => @intFromBool(x != y),
+        .lt => @intFromBool(x < y),
+        .le => @intFromBool(x <= y),
+        .gt => @intFromBool(x > y),
+        .ge => @intFromBool(x >= y),
+    };
+    return std.math.cast(i64, result) orelse trap(loc, "integer overflow");
+}
