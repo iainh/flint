@@ -12,6 +12,7 @@ const eql = std.mem.eql;
 const Token = struct {
     loc: Loc,
     text: Str,
+    after_newline: bool,
     kind: enum { name, number, string, symbol, eof },
 };
 
@@ -34,13 +35,14 @@ const Lexer = struct {
     }
 
     fn next(l: *Lexer) Error!Token {
+        const previous_line = l.loc.line;
         while (l.rest.len != 0) {
             if (std.mem.startsWith(u8, l.rest, "//")) {
                 while (l.rest.len != 0 and l.rest[0] != '\n') try l.skip();
             } else if (std.ascii.isWhitespace(l.rest[0])) try l.skip() else break;
         }
         const start = l.rest;
-        var t = Token{ .loc = l.loc, .text = "", .kind = .symbol };
+        var t = Token{ .loc = l.loc, .text = "", .kind = .symbol, .after_newline = l.loc.line != previous_line };
         if (start.len == 0) {
             t.kind = .eof;
             return t;
@@ -108,7 +110,9 @@ pub fn parse(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: Str, s
         if (!annotated and try p.take("type")) {
             try types.append(a, try p.typeDecl(public));
         } else if (try p.take("fn")) {
-            try functions.append(a, try p.function(public, attrs));
+            const decl = try p.function(public, attrs);
+            try p.checkDepth(decl.body, 0);
+            try functions.append(a, decl);
         } else return d.fail(p.tok.loc, "expected a declaration", .{});
     }
     return .{ .name = name, .path = path, .imports = imports.items, .types = types.items, .functions = functions.items };
@@ -120,9 +124,32 @@ const Parser = struct {
     tok: Token,
     depth: usize = 0,
 
+    const max_depth = 256;
+
     fn enter(p: *Parser) Error!void {
-        if (p.depth >= 256) return p.lexer.d.fail(p.tok.loc, "nesting too deep", .{});
+        if (p.depth >= max_depth) return p.lexer.d.fail(p.tok.loc, "nesting too deep", .{});
         p.depth += 1;
+    }
+
+    // Parser recursion misses left folds (+ and |>) and implicit nodes from
+    // use. Bound the actual tree before handing it to recursive passes.
+    fn checkDepth(p: *Parser, e: *const Expr, depth: usize) Error!void {
+        if (depth > max_depth) return p.lexer.d.fail(e.loc, "nesting too deep", .{});
+        switch (e.data) {
+            .int, .string, .name => {},
+            .neg, .unsafe_block => |child| try p.checkDepth(child, depth + 1),
+            .lambda => |f| try p.checkDepth(f.body, depth + 1),
+            .call => |call| for (call.args) |arg| try p.checkDepth(arg, depth + 1),
+            .block => |stmts| for (stmts) |stmt| try p.checkDepth(stmt.value, depth + 1),
+            .binary => |op| {
+                try p.checkDepth(op.lhs, depth + 1);
+                try p.checkDepth(op.rhs, depth + 1);
+            },
+            .match => |m| {
+                try p.checkDepth(m.value, depth + 1);
+                for (m.arms) |arm| try p.checkDepth(arm.body, depth + 1);
+            },
+        }
     }
 
     fn advance(p: *Parser) Error!void {
@@ -461,6 +488,9 @@ const Parser = struct {
         // DESIGN §14: evaluate the pipe input once, before explicit arguments.
         var value = try p.binary(1);
         while (try p.take("|>")) {
+            // binary has returned, but explicit arguments can nest more pipes.
+            try p.enter();
+            defer p.depth -= 1;
             const loc = p.tok.loc;
             const name = try p.qualified(".");
             const rest = if (p.at("(")) try p.args(*const Expr, expression) else &.{};
@@ -485,9 +515,13 @@ const Parser = struct {
                 .mul, .div, .rem => 4,
             };
             if (level < minimum) break;
-            // A negative case pattern can follow an unbraced arm without
-            // a separator. The arrow distinguishes it from subtraction.
             if (op == .sub) {
+                // Gleam 1.19.2 compiler-core/src/parse/lexer.rs (consume_normal)
+                // lexes `-1` after whitespace as a number. Flint uses this
+                // boundary only across lines, preserving count()-1. Neither
+                // `- 1` nor `-x` starts a number, so both continue subtraction.
+                if (p.tok.after_newline and p.lexer.rest.len != 0 and std.ascii.isDigit(p.lexer.rest[0])) break;
+                // A negative pattern can also follow an arm on the same line.
                 var peek = p.lexer;
                 if ((try peek.next()).kind == .number and eql(u8, (try peek.next()).text, "->")) break;
             }
@@ -571,6 +605,40 @@ test "operator precedence, associativity and trap locations" {
     try testing.expectEqual(10, rem.lhs.loc.column);
 }
 
+test "only a new line followed by a tight negative literal separates expressions" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = model.Diagnostic{ .allocator = a };
+    const m = try parse(a, &d, "m", "m.fl",
+        \\fn f(x) {
+        \\  count() // previous expression
+        \\  -1
+        \\  count()
+        \\  - 1
+        \\  count()
+        \\  -x
+        \\  count()-1
+        \\  count
+        \\  ()-1
+        \\  + 2
+        \\  |> id
+        \\  let n = count()
+        \\  -9223372036854775808
+        \\}
+    );
+    const stmts = m.functions[0].body.data.block;
+    try testing.expectEqual(8, stmts.len);
+    try testing.expectEqualStrings("count", stmts[0].value.data.call.name);
+    try testing.expectEqual(1, stmts[1].value.data.neg.data.int);
+    for (stmts[2..5]) |stmt| try testing.expectEqual(model.Binary.sub, stmt.value.data.binary.op);
+    const sum = stmts[5].value.data.call.args[0].data.binary;
+    try testing.expectEqual(model.Binary.add, sum.op);
+    try testing.expectEqual(model.Binary.sub, sum.lhs.data.binary.op);
+    try testing.expectEqualStrings("count", sum.lhs.data.binary.lhs.data.call.name);
+    try testing.expectEqual(std.math.minInt(i64), stmts[7].value.data.int);
+}
+
 test "signed Int boundaries in patterns and expressions, including negating minInt" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -579,7 +647,7 @@ test "signed Int boundaries in patterns and expressions, including negating minI
     const m = try parse(a, &d, "m", "m.fl",
         \\fn f(x) { case x {
         \\  0 -> 9223372036854775807
-        \\  -9223372036854775808 -> -(-9223372036854775808)
+        \\  -9223372036854775808 -> -(-9223372036854775808) -1 -> 0
         \\  _ -> x - 1
         \\} }
     );
@@ -587,7 +655,8 @@ test "signed Int boundaries in patterns and expressions, including negating minI
     try testing.expectEqual(std.math.maxInt(i64), arms[0].body.data.int);
     try testing.expectEqual(std.math.minInt(i64), arms[1].pattern.data.int);
     try testing.expectEqual(std.math.minInt(i64), arms[1].body.data.neg.data.int);
-    try testing.expectEqual(model.Binary.sub, arms[2].body.data.binary.op);
+    try testing.expectEqual(-1, arms[2].pattern.data.int);
+    try testing.expectEqual(model.Binary.sub, arms[3].body.data.binary.op);
 }
 
 test "use scopes the remainder of the block and pipes prepend the input once" {

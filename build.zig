@@ -47,7 +47,11 @@ pub fn build(b: *std.Build) void {
     sqlite_tests.root_module.linkSystemLibrary("sqlite3", .{});
     sqlite_tests.root_module.linkSystemLibrary("dl", .{});
     tests.dependOn(&b.addRunArtifact(sqlite_tests).step);
-    for ([_][]const u8{ "tests/integration.py", "tests/incremental.py", "tests/exports.py", "tests/directory.py", "tests/sales.py", "tests/persistent.py", "tests/identities.py" }) |script| {
+    for ([_][]const u8{
+        "tests/integration.py", "tests/incremental.py",   "tests/exports.py",
+        "tests/directory.py",   "tests/sales.py",         "tests/persistent.py",
+        "tests/identities.py",  "tests/parser_limits.py",
+    }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);
