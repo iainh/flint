@@ -2,6 +2,7 @@
 //! Owned lowering: a bad last-use decision must not affect both test oracles.
 const std = @import("std");
 const m = @import("model.zig");
+const tail = @import("tail.zig");
 // Scalar bindings to rt.h. No C translator is needed to build the compiler.
 const rt = struct {
     extern fn fl_literal([*]const u8, i64) i64;
@@ -23,13 +24,14 @@ const Allocator = std.mem.Allocator;
 
 pub fn run(a: Allocator, p: m.Program) !u8 {
     std.debug.assert(p.stage == .core);
-    for (p.functions) |f| {
-        if (std.mem.eql(u8, f.symbol, "fl_main")) return @truncate(@as(u64, @bitCast(try eval(a, p, f, &.{}))));
+    for (p.functions, 0..) |f, index| {
+        if (std.mem.eql(u8, f.symbol, "fl_main")) return @truncate(@as(u64, @bitCast(try eval(a, p, index, &.{}))));
     }
     return error.MissingMain;
 }
 
-fn eval(a: Allocator, p: m.Program, f: m.Function, args: []const i64) error{ OutOfMemory, ForeignCallRequiresNativeBuild }!i64 {
+fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutOfMemory, ForeignCallRequiresNativeBuild }!i64 {
+    const f = p.functions[index];
     const values = try a.alloc(i64, f.values.len);
     defer a.free(values);
     var owners: std.ArrayList(i64) = .empty;
@@ -37,12 +39,11 @@ fn eval(a: Allocator, p: m.Program, f: m.Function, args: []const i64) error{ Out
         for (owners.items) |v| rt.fl_drop(v);
         owners.deinit(a);
     }
-    // Parameters (including join parameters) alias existing values. Keep all
-    // managed instruction results alive through return, copying only when a
-    // consuming runtime operation or a caller needs its own reference.
+    // The initial parameters borrow from the caller. Join parameters alias
+    // existing values. Keep managed results until return or frame replacement.
     var block = f.blocks[0];
     for (block.params, args) |id, v| values[id] = v;
-    while (true) {
+    dispatch: while (true) {
         for (block.insts) |inst| {
             const id = inst.out.?;
             values[id] = switch (inst.op) {
@@ -71,8 +72,24 @@ fn eval(a: Allocator, p: m.Program, f: m.Function, args: []const i64) error{ Out
                         w.* = values[v];
                         if (call.target == .builtin and m.managed(f.values[v])) _ = rt.fl_copy(w.*);
                     }
+                    if (tail.isSelf(f, index, block, inst)) {
+                        // Unlike the initial borrowed parameters, these can alias
+                        // this frame's results. Retain each occurrence before
+                        // releasing any owner (runtime.c, fl_copy/fl_drop).
+                        block = f.blocks[0];
+                        try owners.ensureTotalCapacity(a, words.len);
+                        for (block.params, words) |param, word| {
+                            values[param] = if (m.managed(f.values[param])) rt.fl_copy(word) else word;
+                        }
+                        for (owners.items) |v| rt.fl_drop(v);
+                        owners.clearRetainingCapacity();
+                        for (block.params) |param| {
+                            if (m.managed(f.values[param])) owners.appendAssumeCapacity(values[param]);
+                        }
+                        continue :dispatch;
+                    }
                     break :blk switch (call.target) {
-                        .function => |index| try eval(a, p, p.functions[index], words),
+                        .function => |callee| try eval(a, p, callee, words),
                         .foreign => return error.ForeignCallRequiresNativeBuild,
                         .builtin => |b| switch (b) {
                             .read_line => rt.fl_read_line(),

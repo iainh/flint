@@ -2,6 +2,7 @@
 //! Intel SDM vol. 2, ch. 2 (REX, ModR/M and SIB) and the opcode tables.
 const std = @import("std");
 const m = @import("model.zig");
+const tail = @import("tail.zig");
 const Object = @import("object.zig");
 const Cache = @import("cache.zig").Cache;
 const Allocator = std.mem.Allocator;
@@ -204,8 +205,12 @@ const Encoder = struct {
             try e.disp(@intCast(8 * i));
         }
     }
+    fn callArgs(e: Encoder, values: []const m.Value) !void {
+        const n = @min(args.len, values.len);
+        try e.stackArgs(values[n..]);
+        for (args[0..n], values[0..n]) |reg, v| try e.load(reg, v);
+    }
     fn instruction(e: Encoder, inst: m.Inst) !void {
-        try e.obj.mark(.row, "");
         switch (inst.op) {
             .constant => |n| try e.imm(.ax, @bitCast(n)),
             .neg => |v| {
@@ -241,9 +246,7 @@ const Encoder = struct {
                 try e.obj.call("fl_literal");
             },
             .call => |c| {
-                const n = @min(args.len, c.args.len);
-                try e.stackArgs(c.args[n..]);
-                for (args[0..n], c.args[0..n]) |reg, v| try e.load(reg, v);
+                try e.callArgs(c.args);
                 try e.obj.call(switch (c.target) {
                     .function => |id| e.p.functions[id].symbol,
                     .foreign => |symbol| symbol,
@@ -281,22 +284,40 @@ const Encoder = struct {
         if (inst.out) |v| try e.save(v, .ax);
     }
 
-    fn function(e: *Encoder, frame: usize) !void {
+    fn saveParams(e: Encoder, stack_base: i32) !void {
+        for (e.f.blocks[0].params, 0..) |v, i| {
+            if (i < args.len) try e.save(v, args[i]) else {
+                try e.mov(0x8b, .ax, .{ .slot = stack_base + @as(i32, @intCast(8 * (i - args.len))) });
+                try e.save(v, .ax);
+            }
+        }
+    }
+
+    fn function(e: *Encoder, index: usize, frame: usize) !void {
         const labels = try e.allocator.alloc(usize, e.f.blocks.len + 1);
         try e.obj.mark(.row, "");
         // AMD64 psABI §3.2. After push rbp, rsp is 16-byte aligned. Reserve
         // outgoing stack arguments once, below spills, so it stays aligned.
         try e.bytes(&.{ 0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec });
         try e.disp(@intCast(frame));
-        for (e.f.blocks[0].params, 0..) |v, i| {
-            if (i < args.len) try e.save(v, args[i]) else {
-                try e.mov(0x8b, .ax, .{ .slot = @intCast(16 + 8 * (i - args.len)) });
-                try e.save(v, .ax);
-            }
-        }
-        for (e.f.blocks, 0..) |b, i| {
+        try e.saveParams(16);
+        blocks: for (e.f.blocks, 0..) |b, i| {
             labels[i] = e.pos();
-            for (b.insts) |inst| try e.instruction(inst);
+            for (b.insts) |inst| {
+                try e.obj.mark(.row, "");
+                if (!tail.isSelf(e.f, index, b, inst)) {
+                    try e.instruction(inst);
+                    continue;
+                }
+                // Stage all operands before overwriting any parameter. The
+                // outgoing area starts at rbp-frame (AMD64 psABI §3.2.2).
+                // Owned calls transfer references just like edges (model.zig).
+                try e.callArgs(inst.op.call.args);
+                try e.saveParams(-@as(i32, @intCast(frame)));
+                try e.obj.mark(.row, "");
+                try e.jump(0);
+                continue :blocks;
+            }
             try e.obj.mark(.row, "");
             switch (b.term) {
                 .ret => |v| {
@@ -351,7 +372,7 @@ fn layout(w: *std.Io.Writer, ty: m.Type) !void {
 fn fragmentKey(a: Allocator, p: m.Program, f: m.Function) !m.Str {
     var buf = std.Io.Writer.Allocating.init(a);
     const w = &buf.writer;
-    try w.writeAll("native-v1:linux-x86_64:sysv:runtime-v1:");
+    try w.writeAll("native-v2:linux-x86_64:sysv:runtime-v1:");
     try abi(w, f);
     try w.writeInt(u32, @intCast(f.values.len), .little);
     for (f.values) |t| try w.writeByte(shape(t));
@@ -390,7 +411,7 @@ pub fn emitCached(a: Allocator, p: m.Program, cache: *Cache) ![]const u8 {
 fn assemble(a: Allocator, p: m.Program, cache: ?*Cache) !m.Str {
     std.debug.assert(p.stage == .owned);
     var obj = try Object.init(a);
-    for (p.functions) |f| {
+    for (p.functions, 0..) |f, index| {
         // Bind each row to the current prologue, instruction or terminator.
         // A comment can move all three without changing the fragment.
         var rows: std.ArrayList(m.Loc) = .empty;
@@ -412,7 +433,7 @@ fn assemble(a: Allocator, p: m.Program, cache: ?*Cache) !m.Str {
         const homes = try a.alloc(Home, f.values.len);
         const frame = try allocate(a, f, homes);
         var e = Encoder{ .obj = &fragment, .p = p, .f = f, .homes = homes, .allocator = a };
-        try e.function(frame);
+        try e.function(index, frame);
         const data = try fragment.finish();
         if (cache) |c| {
             c.generated(f.symbol, "fragment missing or invalid");
@@ -523,5 +544,39 @@ test "C and Flint agree on register and stack arguments, spills and trap locatio
             std.debug.print("{s}: {any} {s}\n", .{ argv[0], run.term, run.stderr });
             return error.NativeAbiFailure;
         }
+    }
+}
+
+test "self calls through nested joins swap register and stack arguments and retain aliases" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const main = try @import("parser.zig").parse(a, &d, "main", "main.fl",
+        \\fn loop(n: Int, a: Int, b: Int, x: String, y: String, z: String, c: Int, d: Int) -> Int {
+        \\  case n {
+        \\    0 -> case x == "live" { True -> a * 1000 + b * 100 + c * 10 + d False -> 0 }
+        \\    _ -> case n > 0 {
+        \\      True -> loop(n - 1, c, d, y, "live", y, a, b)
+        \\      False -> -1
+        \\    }
+        \\  }
+        \\}
+        \\fn count(n: Int) -> Int { case n { 0 -> 0 _ -> count(n - 1) + 1 } }
+        \\pub fn main() -> Int { loop(100001, 1, 2, "a", "b", "c", 3, 4) - 3412 + count(3) - 3 }
+    );
+    const core = try @import("sema.zig").lower(a, &d, &.{main});
+    const owned = try @import("ir.zig").own(a, core);
+    try @import("ir.zig").verify(a, owned);
+    try std.testing.expectEqual(0, try @import("interpreter.zig").run(std.heap.c_allocator, core));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "program.o", .data = try emit(a, owned) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "runtime.o", .data = @embedFile("runtime.o") });
+    for ([_][]const m.Str{ &.{ "cc", "program.o", "runtime.o", "-o", "loop" }, &.{ "sh", "-c", "ulimit -s 64 && exec ./loop" } }) |argv| {
+        const run = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = argv });
+        try std.testing.expect(run.term.success());
     }
 }

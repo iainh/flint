@@ -167,22 +167,6 @@ const Emitter = struct {
         }
     }
 
-    // Follow empty match joins backwards from the return, substituting
-    // each parameter's incoming value. Never skip an ownership operation.
-    fn returned(f: m.Function, term: m.Term) ?m.Value {
-        switch (term) {
-            .ret => |v| return v,
-            .jump => |to| {
-                const next = f.blocks[to.block];
-                if (next.insts.len != 0) return null;
-                const v = returned(f, next.term) orelse return null;
-                for (next.params, to.args) |param, arg| if (param == v) return arg;
-                return v;
-            },
-            else => return null,
-        }
-    }
-
     fn edge(e: *Emitter, f: m.Function, to: m.Edge) !void {
         for (to.args, f.blocks[to.block].params) |src, dst|
             try e.w.print("store i64 %v{d}, ptr %slot{d}\n", .{ src, dst });
@@ -209,12 +193,11 @@ const Emitter = struct {
                 try w.print("b{d}:\n", .{i});
                 for (b.params) |v| try w.print("%v{0d} = load i64, ptr %slot{0d}\n", .{v});
             }
-            for (b.insts, 0..) |inst, j| {
+            for (b.insts) |inst| {
                 // LangRef §call: musttail requires matching prototypes and
                 // an immediate ret. It guarantees bounded stack even if the
                 // optimizer doesn't turn this self-call into a loop.
-                const tail = j + 1 == b.insts.len and inst.op == .call and inst.op.call.target == .function and
-                    inst.op.call.target.function == id and returned(f, b.term) == inst.out;
+                const tail = @import("tail.zig").isSelf(f, id, b, inst);
                 try e.instruction(f, inst, tail);
                 if (tail) {
                     try w.print("ret i64 %v{d}\n", .{inst.out.?});
