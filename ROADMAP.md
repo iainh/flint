@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint 0.1 compiles a native receipt calculator.** In 0.2, changing its tax rate should rebuild just the calculation and relink the program. In 0.3, a second application should query SQLite safely on one thread.
+**Flint 0.2 rebuilds just the tax calculation and relinks the receipt calculator when its rate changes.** In 0.3, a second application should query SQLite safely on one thread.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -27,7 +27,9 @@ Expect `tax=26 total=226`. Input `-199` gives `tax=-25 total=-224` because divis
 
 ## 0.2 · Rebuild the calculator after a rate change
 
-Give the CLI, watch process and editor one compiler library. Cache [declaration checks and relocatable functions](DESIGN.md#incremental-checks-follow-the-facts-each-calculation-read) across builds. Track failed lookups, public contracts, layouts and calling conventions separately from bodies. Keep development calls independent of callee bodies. **Still perform a conventional full link when code changes.**
+- [x] Give the CLI, watch process and editor [one compiler library](src/compiler.zig).
+- [x] Cache [declaration checks and relocatable functions](DESIGN.md#incremental-checks-follow-the-facts-each-calculation-read) across builds. Track failed lookups, public contracts, layouts and calling conventions separately from bodies.
+- [x] Keep development calls independent of callee bodies. **Still perform a conventional full link when code changes.**
 
 In `receipt`, run this pair before and after changing `13` to `15` in `src/pricing.fl`:
 
@@ -36,9 +38,11 @@ flint build --timings
 printf '200\n' | flint run
 ```
 
-Expect `tax=26 total=226`, then `tax=30 total=230`. The rate edit must regenerate `calculate_tax` without rechecking or regenerating `main`. Restore the original rate and check the first result again.
-
-Add a public variant and check that affected matches now fail coverage checks. Replay reversions, deletions, broken edits and cache loss against clean builds. Diagnostics, locations and program behaviour must agree. An unsaved editor edit must never enter the CLI build.
+- [x] Expect `tax=26 total=226`, then `tax=30 total=230`. Regenerate `calculate_tax` without rechecking or regenerating `main`. Restore the original rate and check the first result again.
+- [x] Add a public variant and check that affected matches now fail coverage checks.
+- [x] [Replay reversions, deletions, broken edits and cache loss](tests/incremental.py) against clean builds. Diagnostics, locations and program behaviour must agree.
+- [x] Keep unsaved editor changes out of CLI builds.
+- [x] [Measure clean builds, warm restarts, resident edits and editor diagnostics](bench/incremental.md).
 
 ## 0.3 · Look up a user in SQLite on one thread
 
