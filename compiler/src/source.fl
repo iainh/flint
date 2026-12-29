@@ -7,8 +7,8 @@ import flint/string
 pub type Source { Source(String, bytes.Bytes) }
 
 // DESIGN §13: take one snapshot on the native thread. Workers receive owned
-// bytes, never a path they could reopen after an edit. fs.entries sorts a
-// directory as "a/", after "a.fl", just as sorting full paths would.
+// bytes, never a path they could reopen after an edit. Sorting a
+// directory as "a/" places it after "a.fl", as sorting full paths would.
 @native_only pub fn read() -> Result(List(Source), String) {
   case walk("src", []) {
     Ok(files) -> Ok(list.reverse(files))
@@ -17,7 +17,7 @@ pub type Source { Source(String, bytes.Bytes) }
 }
 
 fn walk(dir: String, files: List(Source)) -> Result(List(Source), String) {
-  case fs.entries(dir) {
+  case fs.entries_with_suffix(dir, ".fl") {
     Error(e) -> Error(string.concat(dir, string.concat(": ", e)))
     Ok(names) -> collect(dir, names, files)
   }
@@ -33,12 +33,9 @@ fn collect(dir: String, names: List(String), files: List(Source)) -> Result(List
           Error(e) -> Error(e)
           Ok(next) -> collect(dir, tail, next)
         }
-        False -> case string.ends_with(name, ".fl") {
-          True -> case fs.read(file) {
-            Error(e) -> Error(string.concat(file, string.concat(": ", e)))
-            Ok(data) -> collect(dir, tail, [Source(file, data), ..files])
-          }
-          False -> collect(dir, tail, files)
+        False -> case fs.read(file) {
+          Error(e) -> Error(string.concat(file, string.concat(": ", e)))
+          Ok(data) -> collect(dir, tail, [Source(file, data), ..files])
         }
       }
     }

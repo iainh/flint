@@ -93,7 +93,8 @@ static int compare_names(const void *a, const void *b) {
     return strcmp(fl_bytes(*(const Word *)a), fl_bytes(*(const Word *)b));
 }
 
-static Word list_entries(Word path, int classify) {
+static Word list_entries(Word path, int classify, Word suffix) {
+    size_t suffix_len = suffix ? fl_length(suffix) : 0;
     int error = check_path(path);
     DIR *dir = NULL;
     if (!error) {
@@ -127,6 +128,10 @@ static Word list_entries(Word path, int classify) {
             if (!directory && !S_ISREG(st.st_mode)) continue;
         }
         size_t n = strlen(s);
+        // Match src/project.zig Snapshot.read: filter regular files by raw
+        // bytes before converting any selected name to a Flint String.
+        if (!directory && suffix_len &&
+            (n < suffix_len || memcmp(s + n - suffix_len, fl_bytes(suffix), suffix_len))) continue;
         if (!fl_valid_utf8((const unsigned char *)s, n)) {
             error = EILSEQ;
             break;
@@ -147,6 +152,7 @@ static Word list_entries(Word path, int classify) {
         Word name = fl_literal(s, n);
         names[len++] = directory ? fl_concat(name, fl_literal("/", 1)) : name;
     }
+    if (suffix) fl_drop(suffix);
     if (dir && closedir(dir) && !error) error = errno;
     Word list = 0;
     if (error) {
@@ -160,8 +166,9 @@ static Word list_entries(Word path, int classify) {
     return result(error, list);
 }
 
-Word fl_fs_list(Word path) { return list_entries(path, 0); }
-Word fl_fs_entries(Word path) { return list_entries(path, 1); }
+Word fl_fs_list(Word path) { return list_entries(path, 0, 0); }
+Word fl_fs_entries(Word path) { return list_entries(path, 1, 0); }
+Word fl_fs_entries_with_suffix(Word path, Word suffix) { return list_entries(path, 1, suffix); }
 
 Word fl_fs_mkdir(Word path) {
     int error = check_path(path);

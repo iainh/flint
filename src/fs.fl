@@ -19,6 +19,11 @@ pub fn list(path: String) -> Result(List(String), String) {}
 @native_only @no_suspend
 pub fn entries(path: String) -> Result(List(String), String) {}
 
+// Like entries, but keep all directories and only regular files whose
+// names end with suffix. Check UTF-8 only for the names kept.
+@native_only @no_suspend
+pub fn entries_with_suffix(path: String, suffix: String) -> Result(List(String), String) {}
+
 // Create one directory. Its parent must already exist.
 @native_only @no_suspend
 pub fn mkdir(path: String) -> Result(Nil, String) {}
