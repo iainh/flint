@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint 0.9 lets C hosts register a clock with SQLite.** Next, stabilize callbacks and build outputs, make projects easier to start, shorten rebuilds and compare Flint with six other languages.
+**Flint 0.9.1 checks blocking I/O in managed callbacks and restores libraries after a failed publication.** Next, make projects easier to start, shorten rebuilds and compare Flint with six other languages.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -162,10 +162,10 @@ make run
 
 ## 0.9.1 · Keep callbacks worker-safe and build outputs consistent
 
-- [ ] Reject `io.read_line()` in a managed clock callback, directly or through a private helper, even without `flint/task`. Check placement independently of `@no_suspend`. Test both backends, watch and editor recovery. Keep ordinary serial I/O working.
-- [ ] Preserve the last successful archive, shared library and header if publication fails. Force a failure at the last rename and verify that C callers can still use both previous libraries. Retry successfully without another source edit.
-- [ ] Change an export and rebuild without `--header`. Refresh or invalidate the old generated header so it cannot advertise the previous interface. A fresh build without `--header` must still omit it.
-- [ ] Build a project named `aarch64-linux-musl` for the host and ARM64 in both orders. Run both outputs and verify that neither replaces the other.
+- [x] Reject `io.read_line()` in a [managed clock callback](tests/clock.py), directly or through a private helper, even without `flint/task`. Check placement independently of `@no_suspend`. Test both backends, watch and editor recovery. Keep ordinary serial I/O working.
+- [x] Preserve the last successful archive, shared library and header if [publication](src/exports.zig) fails. Force a failure at the last rename and verify that C callers can still use both previous libraries. Retry successfully without another source edit.
+- [x] Change an export and rebuild without `--header`. [Refresh the existing generated header](tests/exports.py) so it cannot advertise the previous interface. A fresh build without `--header` must still omit it.
+- [x] Build a project named `aarch64-linux-musl` for the host and ARM64 [in both orders](tests/arm64.py). Run both outputs and verify that neither replaces the other.
 
 ## 0.10.0 · Create and run a project with the installed compiler
 
