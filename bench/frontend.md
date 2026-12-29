@@ -1,5 +1,30 @@
 # Front-end performance
 
+## 0.16.3: typed trees reduce median time but use more memory on large projects
+
+On the 257-file project, median parsing and import resolution took 6.0% less time. Throughput rose from 3.66 to 3.89 MiB/s. The p95 time rose from 192.91 to 194.80 ms. Peak resident memory rose 4.7%, even though the parser made 4.8% fewer allocations. Seven serial runs also showed higher median peak memory, from 29,640 to 30,968 KiB.
+
+| Input | Zig ms | 0.16.2 ms | 0.16.3 ms | Zig KiB | 0.16.2 KiB | 0.16.3 KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Receipt | 2.24 | 2.55 | 2.73 | 1,156 | 1,944 | 1,970 |
+| Front end | 4.52 | 17.62 | 16.60 | 2,688 | 3,600 | 3,826 |
+| Generated, 257 files | 38.48 | 181.30 | 170.51 | 27,460 | 29,740 | 31,152 |
+| Dense block | 25.89 | 307.05 | 293.28 | 28,300 | 34,812 | 33,230 |
+| Early failure | 3.15 | 3.28 | 3.38 | 2,692 | 2,880 | 2,924 |
+
+The [300 samples](frontend-163.csv) and [summary](frontend-163-summary.csv) compare both release executables with Zig on identical inputs, including the 78,567 bytes of 0.16.3 front-end source. The table gives medians over 20 shuffled rounds after a warm-up. Each fresh process used the same two CPUs on Linux x86-64 (Intel Xeon at 2.60 GHz, glibc 2.41, Clang 19.1.7, Zig 0.17.1). Runs include startup and file reads with a warm filesystem cache. They exclude tree printing. The `front` executable grew from 318,448 to 381,048 bytes.
+
+| Serial input | 0.16.2 allocations | 0.16.3 allocations | 0.16.2 bytes requested | 0.16.3 bytes requested |
+|---|---:|---:|---:|---:|
+| Receipt | 2,401 | 2,331 | 149,956 | 144,665 |
+| Front end | 244,946 | 235,356 | 13,186,643 | 12,476,563 |
+| Generated | 3,102,540 | 2,955,082 | 165,970,408 | 155,776,084 |
+| Dense block | 2,300,384 | 2,300,387 | 113,942,166 | 110,542,302 |
+
+The [baseline](frontend-163-baseline-alloc.csv) and [current](frontend-163-current-alloc.csv) profiles measure cumulative allocation, not how many bytes remain live together. The [typed representation](../compiler/src/syntax.fl) stores integer values directly and gives locations their own records. On the dense block, `fl_make` accounted for 100,003 more allocations while the profiler counted 100,000 fewer outside its named operations. These counts don't isolate the cause of the peak memory increase on the generated project.
+
+To reproduce, follow the 0.16.2 instructions below with 0.16.2 as the baseline (`front162` and `old.o`) and 0.16.3 as the current checkout. Substitute `./front162` for `./front161` and `bench/frontend-163.csv` for the archived samples.
+
 ## 0.16.2: fewer allocations cut parsing time by 30.4%
 
 On the generated project, median throughput rose from 2.61 to 3.75 MiB/s and median peak memory fell 38.4%. The release `front` executable shrank from 321,560 to 318,448 bytes. Flint still took 4.8× as long as Zig on this project and 12× as long on the dense block. The two shortest runs changed by less than 0.03 ms each.
