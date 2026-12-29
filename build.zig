@@ -116,7 +116,7 @@ pub fn build(b: *std.Build) void {
         "tests/directory.py",   "tests/sales.py",         "tests/persistent.py",
         "tests/identities.py",  "tests/parser_limits.py", "tests/batch.py",
         "tests/tasks.py",       "tests/args.py",          "tests/lookup.py",
-        "tests/clock.py",
+        "tests/clock.py",       "tests/projects.py",      "tests/clean.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);

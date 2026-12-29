@@ -5,7 +5,7 @@ const m = @import("model.zig");
 const Snapshot = @import("project.zig").Snapshot;
 const Str = m.Str;
 const Sources = struct { header: Str, adapters: Str, managed: bool };
-const header_start = "#pragma once\n#include <stdint.h>\n\n";
+pub const header_start = "#pragma once\n#include <stdint.h>\n\n";
 
 fn identifier(name: Str) bool {
     if (name.len == 0 or !std.ascii.isAlphabetic(name[0]) or std.mem.startsWith(u8, name, "fl_")) return false;

@@ -14,6 +14,14 @@ fn diagnostic(err: anyerror) Str {
     return switch (err) {
         error.MissingManifest => "No flint.toml in this directory. Run 'flint init' to start a project.",
         error.MissingSourceDirectory => "Missing src/ directory. Add src/main.fl or src/api.fl.",
+        error.InvalidProjectName => "Invalid project name. Use --name with ASCII letters, digits, '_' or '-', starting with a letter or digit.",
+        error.DirectoryExists => "Destination already exists. Use 'flint init' in an existing directory.",
+        error.ProjectExists => "This directory already contains flint.toml.",
+        error.AmbiguousTarget => "Found both src/main.fl and src/api.fl. Choose --bin or --lib.",
+        error.InvalidSource => "The source path must be a regular file.",
+        error.UnsafeGitIgnore => "Refusing to modify a linked or non-regular .gitignore.",
+        error.GitNotFound => "Git was not found. Install Git or retry with 'flint init --vcs none' in this directory.",
+        error.GitInitFailed => "Git initialization failed. Retry with 'flint init' after correcting the Git configuration.",
         else => @errorName(err),
     };
 }
@@ -74,12 +82,56 @@ fn dispatch(init: std.process.Init) !u8 {
         try std.Io.File.stdout().writeStreamingAll(init.io, text);
         return 0;
     }
+    const new = eql(u8, command, "new");
+    if (new or eql(u8, command, "init")) {
+        var path: ?Str = null;
+        var name: ?Str = null;
+        var library: ?bool = null;
+        var vcs: @import("vcs.zig").Mode = .auto;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (eql(u8, arg, "--bin") or eql(u8, arg, "--lib")) {
+                if (library != null) return usage(command);
+                library = eql(u8, arg, "--lib");
+            } else if (eql(u8, arg, "--name") or eql(u8, arg, "--vcs")) {
+                i += 1;
+                if (i == args.len or std.mem.startsWith(u8, args[i], "-")) return usage(command);
+                if (eql(u8, arg, "--name") and name == null) {
+                    name = args[i];
+                } else if (eql(u8, arg, "--vcs") and vcs == .auto) {
+                    vcs = if (eql(u8, args[i], "git")) .git else if (eql(u8, args[i], "none")) .none else return usage(command);
+                } else return usage(command);
+            } else if (path == null and arg.len > 0 and arg[0] != '-') {
+                path = arg;
+            } else return usage(command);
+        }
+        const dest = path orelse if (new) return usage(command) else ".";
+        @import("scaffold.zig").create(a, init.io, dest, new, name, library, vcs) catch |err| {
+            std.debug.print("flint {s}: {s}: {s}\n", .{ command, dest, diagnostic(err) });
+            return 1;
+        };
+        std.debug.print("{s} Flint project in {s}\n", .{ if (new) "Created" else "Initialized", dest });
+        return 0;
+    }
+    if (eql(u8, command, "clean")) {
+        if (args.len != 2) return usage(command);
+        // Cleaning must still work when src/ is missing or cannot parse.
+        const text = try flint.readManifest(a, init.io);
+        var d = flint.Diagnostic{ .allocator = a };
+        const manifest = flint.parseManifest(&d, text) catch |err| {
+            std.debug.print("{s}\n", .{if (d.message.len > 0) d.message else diagnostic(err)});
+            return 1;
+        };
+        try @import("clean.zig").clean(a, init.io, manifest.name);
+        return 0;
+    }
     const editor = eql(u8, command, "editor");
     // A one-shot check shares the editor's read-only cache policy, but
     // checks the on-disk snapshot without entering the JSON request loop.
     var session = flint.Session.init(init.io, editor or eql(u8, command, "check"));
     defer session.deinit();
-    if (editor or eql(u8, args[1], "watch")) {
+    if (editor or eql(u8, command, "watch")) {
         // Session.execute (compiler.zig) validates exports even for .check,
         // but only a watch build can publish a header via exports.publish.
         var stdio = editor;
