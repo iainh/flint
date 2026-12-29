@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint 0.10.0 creates, checks, runs and cleans projects from the installed compiler.** Next, shorten rebuilds and compare Flint with six other languages.
+**Flint 0.14.0 supports generic data and structured tasks.** Next, build the standard library needed to write the compiler in Flint.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -211,11 +211,11 @@ flint run
 
 ## 0.14.0 · Use generic data in structured tasks
 
-- [ ] Declare and match generic user types across modules, including recursive trees. Diagnose wrong arity, unbound variables and unbounded expansion.
-- [ ] Generalize ordered `map`, `map_limit`, `try_map`, `try_map_limit` and homogeneous `all` and `try_all` groups. Allow different input and output types and typed child failures. Preserve existing integer callers.
-- [ ] Return typed child results from `scope`, `start` and `await`. Keep handles private to their scope and require one await or discard on every path.
-- [ ] Check worker inputs, captures, results and errors for unsafe resources. Release owned values exactly once on success, refusal, cancellation, competing failures and discard.
-- [ ] Process source records concurrently and preserve source-order diagnostics. Test mixed task signatures in one executable, one and multiple workers, both backends, ARM64, SQLite lookup and sanitizer builds. Measure task overhead against 0.13.0.
+- [x] Declare and match [generic user types](tests/generic_types.py) across modules, including recursive trees. Diagnose wrong arity, unbound variables and [unbounded expansion](src/specialize.zig).
+- [x] Generalize ordered `map`, `map_limit`, `try_map`, `try_map_limit` and homogeneous `all` and `try_all` groups. Allow different input and output types and [typed child failures](src/task.fl). Preserve existing integer callers.
+- [x] Return typed child results from `scope`, `start` and `await`. Keep [handles private to their scope](src/task_rights.zig) and require one await or discard on every path.
+- [x] Check worker inputs, captures, results and errors for unsafe resources. Release owned values exactly once on success, refusal, cancellation, [competing failures](tests/task_map.c) and [discard](tests/task_scope.c).
+- [x] Process [source records concurrently](tests/generic_tasks.py) and preserve source-order diagnostics. Test mixed task signatures in one executable, one and multiple workers, both backends, ARM64 under QEMU, SQLite lookup on x86-64 and sanitizer builds. Measure [task overhead against 0.13.0](bench/tasks.md).
 
 ## 0.15.0 · Build the compiler's standard library
 

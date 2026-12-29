@@ -1,0 +1,9 @@
+variant,items,metric,count,median,p95
+baseline,200003,app_1_worker_ms,20,49.337584,61.669867
+baseline,200003,app_2_workers_ms,20,67.801715,78.481544
+baseline,200003,app_bytes,20,98208.0,98208
+baseline,200003,build_ms,20,87.797349,96.589817
+candidate,200003,app_1_worker_ms,20,46.39874,61.24458
+candidate,200003,app_2_workers_ms,20,60.52948,81.944564
+candidate,200003,app_bytes,20,98864.0,98864
+candidate,200003,build_ms,20,82.199528,94.342372
