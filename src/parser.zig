@@ -259,6 +259,19 @@ const Parser = struct {
 
     fn typeDecl(p: *Parser, public: bool) Error!model.TypeDecl {
         const name = try p.identifier();
+        var params: std.StringArrayHashMapUnmanaged(void) = .empty;
+        if (try p.take("(")) {
+            while (true) {
+                const t = p.tok;
+                if (t.kind != .name or !std.ascii.isLower(t.text[0]))
+                    return p.lexer.d.fail(t.loc, "expected a lowercase type parameter", .{});
+                if ((try params.getOrPut(p.a, t.text)).found_existing)
+                    return p.lexer.d.fail(t.loc, "duplicate type parameter '{s}'", .{t.text});
+                try p.advance();
+                if (!try p.take(",") or p.at(")")) break;
+            }
+            try p.expect(")");
+        }
         try p.expect("{");
         var variants: List(model.Variant) = .empty;
         while (!p.at("}")) {
@@ -268,7 +281,7 @@ const Parser = struct {
         }
         if (variants.items.len == 0) return p.lexer.d.fail(p.tok.loc, "expected a variant", .{});
         try p.advance();
-        return .{ .loc = name.loc, .name = name.text, .public = public, .variants = variants.items };
+        return .{ .loc = name.loc, .name = name.text, .public = public, .params = params.keys(), .variants = variants.items };
     }
 
     fn param(p: *Parser) Error!model.Param {
@@ -466,7 +479,7 @@ const Parser = struct {
     }
 
     // DESIGN §17: defer each expression until a worker claims its index.
-    // The integer prototype returns an ordered list, so fixed groups can
+    // All arms return the same type, so fixed groups can
     // share map's admission, cancellation and capture checks without a
     // second scheduler. The final arm covers the last generated index.
     fn taskGroup(p: *Parser, loc: Loc, fallible: bool) Error!*const Expr {
@@ -602,6 +615,7 @@ test "module declarations, qualified names and braced case arms" {
         \\import flint/io
         \\import pricing // local module
         \\pub type Amount { Cents(value: Int) Unknown }
+        \\pub type Entry(value, key, tag,) { Entry(key, items: List(value)) }
         \\fn wrap(x) { Cents(x) }
         \\pub fn show(x: Result(Amount, String)) -> Nil {
         \\  case x {
@@ -617,7 +631,10 @@ test "module declarations, qualified names and braced case arms" {
     );
     try testing.expectEqualStrings("flint/io", m.imports[0].name);
     try testing.expectEqualStrings("pricing", m.imports[1].name);
+    try testing.expectEqual(0, m.types[0].params.len);
     try testing.expectEqualStrings("Int", m.types[0].variants[0].fields[0].name);
+    try testing.expectEqualDeep(@as([]const Str, &.{ "value", "key", "tag" }), m.types[1].params);
+    try testing.expectEqualStrings("value", m.types[1].variants[0].fields[1].args[0].name);
     try testing.expect(!m.functions[0].public and m.functions[0].params[0].ty == null);
     const f = m.functions[1];
     try testing.expect(f.public);
@@ -814,6 +831,26 @@ test "list patterns and expressions preserve head order and share an explicit ta
     const rest = call.args[1].data.call.args;
     try testing.expectEqualStrings("y", rest[0].data.name);
     try testing.expectEqualStrings("map", rest[1].data.call.name);
+}
+
+test "type parameters must be distinct lowercase names" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { Str, Str }{
+        .{ "", "1:10: expected a lowercase type parameter" },
+        .{ "Int", "1:10: expected a lowercase type parameter" },
+        .{ "_", "1:10: expected a lowercase type parameter" },
+        .{ "a, b, a", "1:16: duplicate type parameter 'a'" },
+        .{ "a,,b", "1:12: expected a lowercase type parameter" },
+        .{ "a b", "1:12: expected ')'" },
+        .{ "a.b", "1:11: expected ')'" },
+    };
+    inline for (cases) |case| {
+        var d = model.Diagnostic{ .allocator = a };
+        try testing.expectError(error.InvalidProgram, parse(a, &d, "m", "m.fl", "type Box(" ++ case[0] ++ ") { Box(a) }"));
+        try testing.expectEqualStrings("m.fl:" ++ case[1], d.message);
+    }
 }
 
 test "invalid input reports the offending source location" {

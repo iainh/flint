@@ -21,7 +21,15 @@ pub const TypeRef = struct {
     native_only: bool = false,
     no_suspend: bool = false,
 };
-pub const TypeDecl = struct { loc: Loc, name: Str, public: bool, variants: []const Variant };
+pub const TypeDecl = struct {
+    loc: Loc,
+    name: Str,
+    public: bool,
+    // DESIGN §15: binding position determines which argument replaces each
+    // variable, even when no constructor field mentions it.
+    params: []const Str = &.{},
+    variants: []const Variant,
+};
 pub const Variant = struct { loc: Loc, name: Str, fields: []const TypeRef };
 pub const Param = struct { loc: Loc, name: Str, ty: ?TypeRef, borrowed: bool = false, noescape: bool = false };
 pub const FnDecl = struct {
