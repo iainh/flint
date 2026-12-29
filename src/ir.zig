@@ -1,0 +1,613 @@
+//! Flint v0.1 (DESIGN §14). All storage belongs to the build arena.
+const std = @import("std");
+const m = @import("model.zig");
+const Allocator = std.mem.Allocator;
+const Set = std.DynamicBitSetUnmanaged;
+const Facts = std.array_hash_map.Auto(V, u32);
+const V = m.Value;
+const Ty = m.Ty;
+const invalid = error.InvalidIR;
+
+fn edges(t: m.Term) [2]?m.Edge {
+    return switch (t) {
+        .jump => |e| .{ e, null },
+        .branch => |b| .{ b.yes, b.no },
+        else => .{ null, null },
+    };
+}
+
+// Kahn's algorithm, seeded only with the entry: reject disconnected blocks
+// as well as cycles. Block numbers need not follow execution order.
+fn order(a: Allocator, f: m.Function) ![]usize {
+    const n = f.blocks.len;
+    if (n == 0) return invalid;
+    const pending = try a.alloc(usize, n);
+    @memset(pending, 0);
+    for (f.blocks) |b| for (edges(b.term)) |maybe| if (maybe) |e| {
+        if (e.block == 0 or e.block >= n) return invalid;
+        pending[e.block] += 1;
+    };
+    const ids = try a.alloc(usize, n);
+    ids[0] = 0;
+    var end: usize = 1;
+    for (0..n) |i| {
+        if (i == end) return invalid;
+        for (edges(f.blocks[ids[i]].term)) |maybe| if (maybe) |e| {
+            pending[e.block] -= 1;
+            if (pending[e.block] == 0) {
+                ids[end] = e.block;
+                end += 1;
+            }
+        };
+    }
+    return ids;
+}
+
+pub fn verify(a: Allocator, p: m.Program) !void {
+    if (p.types.len < 4) return invalid;
+    for (p.types, 0..) |t, i| {
+        if ((i <= m.string) != (t.variants.len == 0)) return invalid;
+        for (t.variants) |fields| {
+            if (fields.len > 64) return invalid;
+            for (fields) |ty| if (ty >= p.types.len) return invalid;
+        }
+    }
+    // Check all signatures before following even a forward or recursive call.
+    for (p.functions) |f| {
+        if (f.result >= p.types.len or f.blocks.len == 0) return invalid;
+        for (f.values) |ty| if (ty >= p.types.len) return invalid;
+        for (f.blocks[0].params) |v| if (v >= f.values.len) return invalid;
+    }
+    for (p.functions) |f| {
+        const incoming = try a.alloc(?Set, f.blocks.len);
+        @memset(incoming, null);
+        incoming[0] = try Set.initEmpty(a, f.values.len);
+        const defs = try a.alloc(?*const m.Inst, f.values.len);
+        @memset(defs, null);
+        const facts = try a.alloc(Facts, f.blocks.len);
+        facts[0] = .empty;
+        // A test may dominate the branch that uses it. Forwarding the box
+        // through a fresh parameter must not invalidate that test.
+        const origin = try a.alloc(V, f.values.len);
+        for (origin, 0..) |*v, i| v.* = @intCast(i);
+        var c = Check{ .p = p, .f = f, .defined = try Set.initEmpty(a, f.values.len), .available = undefined, .tags = undefined, .origin = origin };
+        for (try order(a, f)) |id| {
+            const b = f.blocks[id];
+            c.tags = facts[id];
+            c.available = incoming[id].?;
+            for (b.params) |v| try c.define(v);
+            for (b.insts) |*inst| {
+                try c.instruction(a, inst.*);
+                if (inst.out) |v| {
+                    try c.define(v);
+                    defs[v] = inst;
+                }
+            }
+            switch (b.term) {
+                .ret => |v| try c.expect(v, f.result, true),
+                .branch => |br| try c.expect(br.cond, m.boolean, false),
+                else => {},
+            }
+            const outgoing = c.available;
+            for (edges(b.term), 0..) |maybe, side| if (maybe) |e| {
+                c.available = try outgoing.clone(a);
+                const params = f.blocks[e.block].params;
+                if (params.len != e.args.len) return invalid;
+                const guard = switch (b.term) {
+                    .branch => |br| c.refine(defs, br.cond, side == 0),
+                    else => null,
+                };
+                var next: Facts = if (p.stage == .core) try c.tags.clone(a) else .empty;
+                if (guard) |g| try next.put(a, g.base, g.tag);
+                for (params, e.args) |v, arg| {
+                    if (v >= f.values.len) return invalid;
+                    try c.expect(arg, f.values[v], true);
+                    if (incoming[e.block] == null) origin[v] = origin[arg] else if (origin[v] != origin[arg]) {
+                        origin[v] = v;
+                    }
+                    const tag = if (guard != null and origin[guard.?.base] == origin[arg]) guard.?.tag else c.tags.get(arg);
+                    if (tag) |k| try next.put(a, v, k);
+                }
+                try c.finish();
+                // A dominating definition or tag proof must hold on every path.
+                if (incoming[e.block]) |*set| {
+                    set.setIntersection(c.available);
+                    var old = &facts[e.block];
+                    var i = old.count();
+                    while (i > 0) {
+                        i -= 1;
+                        if (next.get(old.keys()[i]) != old.values()[i]) old.swapRemoveAt(i);
+                    }
+                } else {
+                    incoming[e.block] = c.available;
+                    facts[e.block] = next;
+                }
+            };
+            if (b.term == .ret or b.term == .unreachable_case) try c.finish();
+        }
+        if (c.defined.count() != f.values.len) return invalid;
+    }
+}
+
+// Swift ownership SSA distinguishes observation from consumption. An Owned
+// block must discharge all references, even on edges with the same target.
+const Check = struct {
+    p: m.Program,
+    f: m.Function,
+    defined: Set,
+    available: Set,
+    tags: Facts,
+    origin: []V,
+
+    fn define(c: *Check, v: V) !void {
+        if (v >= c.f.values.len or c.defined.isSet(v)) return invalid;
+        c.defined.set(v);
+        c.available.set(v);
+    }
+    fn use(c: *Check, v: V, consume: bool) !Ty {
+        if (v >= c.f.values.len or !c.available.isSet(v)) return invalid;
+        const t = c.f.values[v];
+        if (consume and c.p.stage == .owned and m.managed(t)) c.available.unset(v);
+        return t;
+    }
+    fn expect(c: *Check, v: V, t: Ty, consume: bool) !void {
+        if (try c.use(v, consume) != t) return invalid;
+    }
+    fn finish(c: Check) !void {
+        if (c.p.stage == .owned) {
+            var it = c.available.iterator(.{});
+            while (it.next()) |v| if (m.managed(c.f.values[v])) return invalid;
+        }
+    }
+    fn args(c: *Check, vs: []const V, ts: []const Ty) !void {
+        if (vs.len != ts.len) return invalid;
+        for (vs, ts) |v, t| try c.expect(v, t, true);
+    }
+    fn fields(c: Check, t: Ty, tag: u32) ![]const Ty {
+        const variants = c.p.types[t].variants;
+        if (tag >= variants.len) return invalid;
+        return variants[tag];
+    }
+    const Guard = struct { base: V, tag: u32 };
+    fn refine(c: Check, defs: []const ?*const m.Inst, cond: V, yes: bool) ?Guard {
+        const cmp = defs[cond] orelse return null;
+        if (cmp.op != .binary) return null;
+        const x = cmp.op.binary;
+        if (x.op != .eq and x.op != .ne) return null;
+        const l = defs[x.lhs] orelse return null;
+        const r = defs[x.rhs] orelse return null;
+        const t = if (l.op == .tag) l else r;
+        const k = if (l.op == .tag) r else l;
+        if (t.op != .tag or k.op != .constant) return null;
+        const n = c.p.types[c.f.values[t.op.tag]].variants.len;
+        const tag = std.math.cast(u32, k.op.constant) orelse return null;
+        if (tag >= n) return null;
+        const equal = yes == (x.op == .eq);
+        if (!equal and n != 2) return null;
+        return .{ .base = t.op.tag, .tag = if (equal) tag else 1 - tag };
+    }
+    fn instruction(c: *Check, a: Allocator, i: m.Inst) !void {
+        if (i.op == .drop) {
+            if (i.out != null or c.p.stage != .owned or !m.managed(try c.use(i.op.drop, true))) return invalid;
+            return;
+        }
+        const out = i.out orelse return invalid;
+        if (out >= c.f.values.len) return invalid;
+        const ty = c.f.values[out];
+        switch (i.op) {
+            .constant => |k| switch (ty) {
+                m.int => {},
+                m.boolean => if (k != 0 and k != 1) return invalid,
+                m.nil => if (k != 0) return invalid,
+                else => return invalid,
+            },
+            .literal => |s| if (ty != m.string or !std.unicode.utf8ValidateSlice(s)) return invalid,
+            .neg => |v| {
+                if (ty != m.int) return invalid;
+                try c.expect(v, m.int, false);
+            },
+            .binary => |x| {
+                const t = try c.use(x.lhs, false);
+                try c.expect(x.rhs, t, false);
+                if (t != m.int and !(t <= m.nil and (x.op == .eq or x.op == .ne))) return invalid;
+                const want = switch (x.op) {
+                    .add, .sub, .mul, .div, .rem => m.int,
+                    else => m.boolean,
+                };
+                if (ty != want) return invalid;
+            },
+            .call => |x| switch (x.target) {
+                .function => |id| {
+                    if (id >= c.p.functions.len) return invalid;
+                    const f = c.p.functions[id];
+                    const params = f.blocks[0].params;
+                    if (ty != f.result or x.args.len != params.len) return invalid;
+                    for (x.args, params) |arg, v| try c.expect(arg, f.values[v], true);
+                },
+                .builtin => |b| {
+                    try c.args(x.args, switch (b) {
+                        .read_line => &.{},
+                        .parse, .print, .println, .eprintln => &.{m.string},
+                        .to_string => &.{m.int},
+                        .concat, .str_eq => &.{ m.string, m.string },
+                    });
+                    switch (b) {
+                        .read_line, .parse => {
+                            const t = c.p.types[ty];
+                            const ok: Ty = if (b == .parse) m.int else m.string;
+                            if (!std.mem.eql(u8, t.name, "Result") or t.variants.len != 2 or !std.mem.eql(Ty, t.variants[0], &.{ok}) or !std.mem.eql(Ty, t.variants[1], &.{m.string})) return invalid;
+                        },
+                        .print, .println, .eprintln => if (ty != m.nil) return invalid,
+                        .to_string, .concat => if (ty != m.string) return invalid,
+                        .str_eq => if (ty != m.boolean) return invalid,
+                    }
+                },
+            },
+            .make => |x| {
+                try c.args(x.args, try c.fields(ty, x.tag));
+                try c.tags.put(a, out, x.tag);
+            },
+            .tag => |v| if (try c.use(v, false) <= m.string or ty != m.int) return invalid,
+            .field => |x| {
+                const t = try c.use(x.base, false);
+                const ts = try c.fields(t, x.tag);
+                if (x.index >= ts.len or ts[x.index] != ty) return invalid;
+                if (c.p.types[t].variants.len > 1 and c.tags.get(x.base) != x.tag) return invalid;
+            },
+            .copy => |v| {
+                if (c.p.stage != .owned or !m.managed(ty)) return invalid;
+                try c.expect(v, ty, false);
+                c.origin[out] = c.origin[v];
+                if (c.tags.get(v)) |tag| try c.tags.put(a, out, tag);
+            },
+            .drop => unreachable,
+        }
+    }
+};
+
+pub fn own(a: Allocator, p: m.Program) !m.Program {
+    if (p.stage != .core) return invalid;
+    try verify(a, p);
+    const functions = try a.dupe(m.Function, p.functions);
+    for (functions) |*f| {
+        var pass = Pass{ .a = a, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(a, f.values.len) };
+        try pass.types.appendSlice(a, f.values);
+        try pass.blocks.appendSlice(a, f.blocks);
+        const ids = try order(a, f.*);
+        std.mem.reverse(usize, ids);
+        const extra = try a.alloc([]const V, ids.len);
+        for (ids) |id| {
+            var b = f.blocks[id];
+            // Koka's Parc pass (DESIGN §14) walks backwards. With no loop
+            // edges, all successor live-ins are final when we reach a block.
+            pass.live.unsetAll();
+            var rev: std.ArrayList(m.Inst) = .empty;
+            switch (b.term) {
+                .ret => |v| pass.observe(v),
+                .jump => |*e| e.args = try pass.move(&rev, b.loc, try std.mem.concat(a, V, &.{ e.args, extra[e.block] })),
+                .branch => |*br| {
+                    for ([_]*m.Edge{ &br.yes, &br.no }) |e| {
+                        e.args = try std.mem.concat(a, V, &.{ e.args, extra[e.block] });
+                        for (e.args) |arg| pass.observe(arg);
+                    }
+                    try pass.balance(&br.yes, b.loc);
+                    try pass.balance(&br.no, b.loc);
+                },
+                .unreachable_case => {},
+            }
+            var it = std.mem.reverseIterator(b.insts);
+            while (it.next()) |inst| {
+                try pass.define(&rev, inst.loc, inst.out.?);
+                const index = rev.items.len;
+                try rev.append(a, inst);
+                switch (inst.op) {
+                    inline .call, .make => |x| {
+                        const args = try pass.move(&rev, inst.loc, x.args);
+                        if (inst.op == .call) rev.items[index].op.call.args = args else rev.items[index].op.make.args = args;
+                    },
+                    // The last observation releases the box *after* the read.
+                    .tag, .field => {
+                        const v = if (inst.op == .tag) inst.op.tag else inst.op.field.base;
+                        if (!pass.live.isSet(v)) try rev.insert(a, index, drop(inst.loc, v));
+                        pass.observe(v);
+                    },
+                    else => {},
+                }
+            }
+            for (b.params) |v| try pass.define(&rev, b.loc, v);
+            std.mem.reverse(m.Inst, rev.items);
+            b.insts = rev.items;
+            // Free managed uses become explicit block arguments, ordered by
+            // original SSA number. Scalar definitions still dominate directly.
+            extra[id] = try pass.forward(&b);
+            pass.blocks.items[id] = b;
+        }
+        f.blocks = pass.blocks.items;
+        f.values = pass.types.items;
+    }
+    const result = m.Program{ .types = p.types, .functions = functions, .stage = .owned };
+    try verify(a, result);
+    return result;
+}
+
+fn drop(loc: m.Loc, v: V) m.Inst {
+    return .{ .loc = loc, .out = null, .op = .{ .drop = v } };
+}
+
+const Pass = struct {
+    a: Allocator,
+    types: std.ArrayList(Ty),
+    blocks: std.ArrayList(m.Block),
+    live: Set,
+
+    fn fresh(s: *Pass, v: V) !V {
+        const id: V = @intCast(s.types.items.len);
+        try s.types.append(s.a, s.types.items[v]);
+        return id;
+    }
+    fn observe(s: *Pass, v: V) void {
+        if (m.managed(s.types.items[v])) s.live.set(v);
+    }
+    fn define(s: *Pass, rev: *std.ArrayList(m.Inst), loc: m.Loc, v: V) !void {
+        if (m.managed(s.types.items[v]) and !s.live.isSet(v)) try rev.append(s.a, drop(loc, v));
+        s.live.unset(v);
+    }
+    fn move(s: *Pass, rev: *std.ArrayList(m.Inst), loc: m.Loc, args: []const V) ![]V {
+        const result = try s.a.dupe(V, args);
+        for (result) |*v| {
+            if (s.live.isSet(v.*)) {
+                const out = try s.fresh(v.*);
+                try rev.append(s.a, .{ .loc = loc, .out = out, .op = .{ .copy = v.* } });
+                v.* = out;
+            } else s.observe(v.*);
+        }
+        return result;
+    }
+    // Both edges start with the same owners. Only split an edge when it
+    // needs its own retains or releases, never for a mere permutation.
+    fn balance(s: *Pass, e: *m.Edge, loc: m.Loc) !void {
+        const union_live = s.live;
+        s.live = try Set.initEmpty(s.a, union_live.capacity());
+        defer s.live = union_live;
+        var rev: std.ArrayList(m.Inst) = .empty;
+        const args = try s.move(&rev, loc, e.args);
+        var it = union_live.iterator(.{});
+        while (it.next()) |v| if (!s.live.isSet(v)) {
+            try rev.append(s.a, drop(loc, @intCast(v)));
+        };
+        if (rev.items.len == 0) return;
+        std.mem.reverse(m.Inst, rev.items);
+        var bridge = m.Block{ .loc = loc, .insts = rev.items, .term = .{ .jump = .{ .block = e.block, .args = args } } };
+        s.live = union_live;
+        e.* = .{ .block = @intCast(s.blocks.items.len), .args = try s.forward(&bridge) };
+        try s.blocks.append(s.a, bridge);
+    }
+    fn forward(s: *Pass, b: *m.Block) ![]const V {
+        const count = s.live.count();
+        if (count == 0) return &.{};
+        const original = try s.a.alloc(V, count);
+        const params = try s.a.alloc(V, b.params.len + count);
+        @memcpy(params[0..b.params.len], b.params);
+        var map = std.AutoHashMap(V, V).init(s.a);
+        var it = s.live.iterator(.{});
+        for (original, params[b.params.len..]) |*v, *param| {
+            v.* = @intCast(it.next().?);
+            param.* = try s.fresh(v.*);
+            try map.put(v.*, param.*);
+        }
+        b.params = params;
+        // All instructions and operand arrays here are private copies made
+        // by move, balance or the reverse scan. Never mutate the Core graph.
+        for (@constCast(b.insts)) |*i| switch (i.op) {
+            inline .call, .make => |x| rename(map, x.args),
+            .tag, .copy, .drop => |*v| v.* = map.get(v.*) orelse v.*,
+            .field => |*x| x.base = map.get(x.base) orelse x.base,
+            else => {},
+        };
+        if (b.term == .ret) b.term.ret = map.get(b.term.ret) orelse b.term.ret;
+        for (edges(b.term)) |maybe| if (maybe) |e| rename(map, e.args);
+        return original;
+    }
+    fn rename(map: std.AutoHashMap(V, V), args: []const V) void {
+        for (@constCast(args)) |*v| v.* = map.get(v.*) orelse v.*;
+    }
+};
+
+// Keep source paths, line numbers and addresses out of the dump. Numeric
+// type IDs distinguish Result instantiations with the same display name.
+pub fn print(p: m.Program, w: *std.Io.Writer) !void {
+    try w.print("{s}\n", .{@tagName(p.stage)});
+    for (p.types, 0..) |t, id| {
+        try w.print("type t{d} {s}", .{ id, t.name });
+        for (t.variants, 0..) |fields, tag| {
+            try w.print(" {d}(", .{tag});
+            for (fields, 0..) |ty, j| {
+                if (j != 0) try w.writeAll(", ");
+                try w.print("t{d}", .{ty});
+            }
+            try w.writeAll(")");
+        }
+        try w.writeAll("\n");
+    }
+    for (p.functions) |f| {
+        try w.print("fn @{s} -> t{d}\n", .{ f.symbol, f.result });
+        for (f.blocks, 0..) |b, id| {
+            try w.print("  b{d}", .{id});
+            try operands(w, b.params, f.values);
+            try w.writeAll(":\n");
+            for (b.insts) |i| {
+                try w.writeAll("    ");
+                if (i.out) |v| try w.print("%{d}:t{d} = ", .{ v, f.values[v] });
+                try w.writeAll(@tagName(i.op));
+                switch (i.op) {
+                    .constant => |k| try w.print(" {d}", .{k}),
+                    .literal => |s| try w.print(" \"{f}\"", .{std.zig.fmtString(s)}),
+                    .neg, .tag, .copy, .drop => |v| try w.print(" %{d}", .{v}),
+                    .binary => |x| try w.print(" {s} %{d}, %{d}", .{ @tagName(x.op), x.lhs, x.rhs }),
+                    .field => |x| try w.print(" %{d} {d}.{d}", .{ x.base, x.tag, x.index }),
+                    .call => |x| {
+                        switch (x.target) {
+                            .builtin => |builtin| try w.print(" {s}", .{@tagName(builtin)}),
+                            .function => |idx| try w.print(" @{s}", .{p.functions[idx].symbol}),
+                        }
+                        try operands(w, x.args, null);
+                    },
+                    .make => |x| {
+                        try w.print(" {d}", .{x.tag});
+                        try operands(w, x.args, null);
+                    },
+                }
+                try w.writeAll("\n");
+            }
+            try w.print("    {s}", .{@tagName(b.term)});
+            switch (b.term) {
+                .ret => |v| try w.print(" %{d}", .{v}),
+                .branch => |br| try w.print(" %{d}", .{br.cond}),
+                else => {},
+            }
+            for (edges(b.term)) |maybe| if (maybe) |e| {
+                try w.print(" b{d}", .{e.block});
+                try operands(w, e.args, null);
+            };
+            try w.writeAll("\n");
+        }
+    }
+}
+
+fn operands(w: *std.Io.Writer, args: []const V, types: ?[]const Ty) !void {
+    try w.writeAll("(");
+    for (args, 0..) |v, j| {
+        if (j != 0) try w.writeAll(", ");
+        try w.print("%{d}", .{v});
+        if (types) |ts| try w.print(":t{d}", .{ts[v]});
+    }
+    try w.writeAll(")");
+}
+
+const loc0 = m.Loc{ .path = "test", .line = 1, .column = 1 };
+const types0 = [_]m.Type{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Result", .variants = &.{ &.{m.int}, &.{m.string} } } };
+
+test "DESIGN §14: four of sixteen branch pairs already transfer both owners" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pairs = [_][2]V{ .{ 1, 1 }, .{ 1, 2 }, .{ 2, 1 }, .{ 2, 2 } };
+    for (pairs) |yes| for (pairs) |no| {
+        const blocks = [_]m.Block{
+            .{ .loc = loc0, .params = &.{ 0, 1, 2 }, .insts = &.{}, .term = .{ .branch = .{ .cond = 0, .yes = .{ .block = 1, .args = &yes }, .no = .{ .block = 1, .args = &no } } } },
+            .{ .loc = loc0, .params = &.{ 3, 4 }, .insts = &.{.{ .loc = loc0, .out = 5, .op = .{ .call = .{ .target = .{ .builtin = .concat }, .args = &.{ 3, 4 } } } }}, .term = .{ .ret = 5 } },
+        };
+        var p = m.Program{ .types = &types0, .functions = &.{.{ .symbol = "pair", .result = m.string, .values = &.{ 1, 3, 3, 3, 3, 3 }, .blocks = &blocks }} };
+        const owned = try own(a, p);
+        p.stage = .owned;
+        if (yes[0] != yes[1] and no[0] != no[1]) {
+            try verify(a, p);
+            try std.testing.expectEqual(2, owned.functions[0].blocks.len);
+        } else try std.testing.expectError(invalid, verify(a, p));
+        // Recover argument identities across the inserted bridge, so a swap
+        // or a copy of the wrong owner cannot pass merely by balancing RC.
+        const bs = owned.functions[0].blocks;
+        for (edges(bs[0].term), [_][2]V{ yes, no }) |maybe, want| {
+            const e = maybe.?;
+            if (e.block == 1) {
+                try std.testing.expectEqualSlices(V, &want, e.args);
+            } else {
+                const bridge = bs[e.block];
+                const ids = try a.alloc(V, owned.functions[0].values.len);
+                for (bridge.params, e.args) |v, arg| ids[v] = arg;
+                for (bridge.insts) |i| if (i.op == .copy) {
+                    ids[i.out.?] = ids[i.op.copy];
+                };
+                for (bridge.term.jump.args, want) |v, arg| try std.testing.expectEqual(arg, ids[v]);
+            }
+        }
+    };
+}
+
+test "guarded projection forwards the owner only where needed and drops after borrowing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var blocks = [_]m.Block{
+        .{ .loc = loc0, .params = &.{0}, .insts = &.{
+            .{ .loc = loc0, .out = 1, .op = .{ .tag = 0 } },
+            .{ .loc = loc0, .out = 2, .op = .{ .constant = 0 } },
+            .{ .loc = loc0, .out = 3, .op = .{ .binary = .{ .op = .eq, .lhs = 1, .rhs = 2 } } },
+        }, .term = .{ .jump = .{ .block = 3 } } },
+        .{ .loc = loc0, .insts = &.{}, .term = .{ .ret = 2 } },
+        .{ .loc = loc0, .insts = &.{.{ .loc = loc0, .out = 4, .op = .{ .field = .{ .base = 0, .tag = 0, .index = 0 } } }}, .term = .{ .ret = 4 } },
+        .{ .loc = loc0, .insts = &.{}, .term = .{ .branch = .{ .cond = 3, .yes = .{ .block = 2 }, .no = .{ .block = 1 } } } },
+    };
+    const p = m.Program{ .types = &types0, .functions = &.{.{ .symbol = "unwrap", .values = &.{ 4, 0, 0, 1, 0 }, .result = 0, .blocks = &blocks }} };
+    const bs = (try own(a, p)).functions[0].blocks;
+    try std.testing.expectEqual(bs[2].params[0], bs[2].insts[1].op.drop);
+    try std.testing.expect(bs[bs[3].term.branch.no.block].insts[0].op == .drop);
+    std.mem.swap(m.Edge, &blocks[3].term.branch.yes, &blocks[3].term.branch.no);
+    try std.testing.expectError(invalid, verify(a, p));
+}
+
+test "a join rejects non-dominating definitions, mistyped arguments and cycles" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var blocks = [_]m.Block{
+        .{ .loc = loc0, .params = &.{ 0, 1 }, .insts = &.{}, .term = .{ .branch = .{ .cond = 0, .yes = .{ .block = 1 }, .no = .{ .block = 2, .args = &.{1} } } } },
+        .{ .loc = loc0, .insts = &.{.{ .loc = loc0, .out = 2, .op = .{ .neg = 1 } }}, .term = .{ .jump = .{ .block = 2, .args = &.{2} } } },
+        .{ .loc = loc0, .params = &.{3}, .insts = &.{}, .term = .{ .ret = 3 } },
+    };
+    const p = m.Program{ .types = &types0, .functions = &.{.{ .symbol = "sign", .values = &.{ 1, 0, 0, 0 }, .result = 0, .blocks = &blocks }} };
+    _ = try own(a, p);
+    blocks[2].term = .{ .ret = 2 };
+    try std.testing.expectError(invalid, verify(a, p));
+    blocks[2].term = .{ .ret = 3 };
+    blocks[1].term.jump.args = &.{0};
+    try std.testing.expectError(invalid, verify(a, p));
+    blocks[1].term = .{ .jump = .{ .block = 1 } };
+    try std.testing.expectError(invalid, verify(a, p));
+}
+
+test "a drop discharges exactly one obligation and cannot appear in Core" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var blocks = [_]m.Block{.{ .loc = loc0, .params = &.{ 0, 1 }, .insts = &.{drop(loc0, 0)}, .term = .{ .ret = 1 } }};
+    var p = m.Program{ .types = &types0, .functions = &.{.{ .symbol = "second", .values = &.{ 3, 3 }, .result = 3, .blocks = &blocks }} };
+    try std.testing.expectError(invalid, verify(a, p));
+    p.stage = .owned;
+    try verify(a, p);
+    blocks[0].insts = &.{};
+    try std.testing.expectError(invalid, verify(a, p));
+    blocks[0].insts = &.{ drop(loc0, 0), drop(loc0, 0) };
+    try std.testing.expectError(invalid, verify(a, p));
+    blocks[0].insts = &.{ drop(loc0, 0), drop(loc0, 1) };
+    try std.testing.expectError(invalid, verify(a, p));
+}
+
+test "print stable local IDs, escaped strings and last uses" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const blocks = [_]m.Block{.{ .loc = loc0, .insts = &.{
+        .{ .loc = loc0, .out = 0, .op = .{ .literal = "a\n\x00" } },
+        .{ .loc = loc0, .out = 1, .op = .{ .call = .{ .target = .{ .builtin = .concat }, .args = &.{ 0, 0 } } } },
+    }, .term = .{ .ret = 0 } }};
+    const p = m.Program{ .types = types0[0..4], .functions = &.{.{ .symbol = "twice", .values = &.{ 3, 3 }, .result = 3, .blocks = &blocks }} };
+    var out = std.Io.Writer.Allocating.init(a);
+    try print(try own(a, p), &out.writer);
+    try std.testing.expectEqualStrings(
+        \\owned
+        \\type t0 Int
+        \\type t1 Bool
+        \\type t2 Nil
+        \\type t3 String
+        \\fn @twice -> t3
+        \\  b0():
+        \\    %0:t3 = literal "a\n\x00"
+        \\    %3:t3 = copy %0
+        \\    %2:t3 = copy %0
+        \\    %1:t3 = call concat(%2, %3)
+        \\    drop %1
+        \\    ret %0
+        \\
+    , out.written());
+}
