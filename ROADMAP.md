@@ -200,6 +200,15 @@ flint run
 - [x] Measure startup through exit separately from sustained batch throughput. Include cleanup, peak memory and deployed size. Distinguish application files from required runtimes such as the BEAM VM for Gleam.
 - [x] Publish sources, one reproduction command, [raw samples](bench/compare/samples.csv) and median and p95 results per workload. Shuffle run order and document warm-ups and sample counts. Report failures, unsupported cases and regressions alongside wins. Use the [results](bench/compare/README.md) to prioritize the next performance work.
 
+## 0.13.0 · Optimize signed countdowns without changing arithmetic
+
+- [ ] Freeze the [batch source](bench/compare/flint.py) and v0.12.0 compiler as controls. Record a second countdown, an ascending loop, negative remainder and accumulator overflow, including the first failing location.
+- [ ] Track inclusive signed `Int` ranges through verified Owned IR. Narrow comparisons on each edge, transfer simultaneous arguments and enclose all incoming ranges at joins. Compute bounds in wider arithmetic.
+- [ ] In release LLVM output, omit only proven redundant checks. Use unsigned division or remainder only with a nonnegative dividend and positive divisor. Preserve evaluation order and checked fallbacks.
+- [ ] Guard small, pure, direct self-tail countdowns once at entry. Prove the decrement on every recursive edge, keep negative inputs on the original path and limit specialization to one profitable copy.
+- [ ] Compare the interpreter and both backends on boundaries, generated inputs, joins, argument swaps and deep recursion. Inspect optimized code and run debug and optimized suites with Zig 0.17.1, ARM64 under QEMU and tiles.
+- [ ] Publish raw samples, medians and p95 for v0.12.0, local proofs and guarded loops across at least 20 shuffled rounds. Measure batch time, incremental cost per item, release build time, size, receipt and chain controls. Repeat matched Zig ReleaseSafe, Blood and Roc runs separately. Aim for 25% less batch time and investigate repeatable regressions above 5%.
+
 ## What measurements can change
 
 The [design experiments](DESIGN.md#what-the-prototype-must-demonstrate) use other tools and prototypes. They don't measure Flint. The [speed targets](DESIGN.md#7-what-counts-as-ultra-fast), including a private edit to a runnable executable in under 10 ms, are aspirations. **Publishing measurements is a gate. Hitting a particular time isn't.**
