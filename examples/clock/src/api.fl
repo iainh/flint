@@ -1,0 +1,12 @@
+pub type Clock { Fixed(Int) }
+
+@export(c, "clock_fixed")
+@no_suspend
+pub fn fixed(hour: Int) -> Clock { Fixed(hour) }
+
+@export(c, "clock_hour")
+@no_suspend
+pub fn hour(@borrow clock: Clock) -> Int {
+  // The integer is a copy. SQLite keeps its clock for the next query.
+  case clock { Fixed(n) -> n }
+}

@@ -143,7 +143,7 @@ pub const Session = struct {
         // ir.own verifies both its input and output. Only paths that skip
         // ownership need a separate core verifier (DESIGN §13).
         if (cmd == .check or cmd == .interpret or cmd == .core) try ir.verify(a, core);
-        const api = if (self.library) try exports.generate(d, modules, core) else null;
+        const api = if (self.library) try exports.generate(d, name, modules, core) else null;
         report.functions = core.functions.len;
         if (cmd == .check) return;
         timer.next(&report.ownership_ns);

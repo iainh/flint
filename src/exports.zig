@@ -4,7 +4,7 @@ const std = @import("std");
 const m = @import("model.zig");
 const Snapshot = @import("project.zig").Snapshot;
 const Str = m.Str;
-const Sources = struct { header: Str, adapters: Str };
+const Sources = struct { header: Str, adapters: Str, managed: bool };
 
 fn identifier(name: Str) bool {
     if (name.len == 0 or !std.ascii.isAlphabetic(name[0]) or std.mem.startsWith(u8, name, "fl_")) return false;
@@ -16,8 +16,11 @@ fn identifier(name: Str) bool {
     // Read the trusted ELF64 object built alongside this compiler: optimizers
     // can introduce dependencies absent from runtime.c (e.g. bcmp for memcmp).
     // ELF gABI ch. 4: a symbol table's sh_link selects its string table.
+    return !imports(@embedFile("library-runtime.o"), name);
+}
+
+fn imports(object: Str, name: Str) bool {
     const elf = std.elf;
-    const object: Str = @embedFile("library-runtime.o");
     const hdr = std.mem.bytesAsValue(elf.Elf64_Ehdr, object[0..@sizeOf(elf.Elf64_Ehdr)]);
     const sections = std.mem.bytesAsSlice(elf.Elf64_Shdr, object[hdr.e_shoff..][0 .. hdr.e_shnum * @sizeOf(elf.Elf64_Shdr)]);
     for (sections) |section| {
@@ -25,13 +28,25 @@ fn identifier(name: Str) bool {
         const strings = object[sections[section.sh_link].sh_offset..];
         const symbols = std.mem.bytesAsSlice(elf.Elf64_Sym, object[section.sh_offset..][0..section.sh_size]);
         for (symbols) |sym| {
-            if (sym.st_shndx == elf.SHN_UNDEF and std.mem.eql(u8, name, std.mem.sliceTo(strings[sym.st_name..], 0))) return false;
+            if (sym.st_shndx == elf.SHN_UNDEF and std.mem.eql(u8, name, std.mem.sliceTo(strings[sym.st_name..], 0))) return true;
         }
     }
+    return false;
+}
+
+// DESIGN §18: the C owner can retain a record, never a Flint stack loan.
+// Restrict this first ABI to a single nominal record of scalar fields. In
+// particular, a specialized closure or a SQLite handle can also look like
+// a one-variant box. Neither is a user-defined record we can hand to C.
+fn contextRecord(t: m.Type) bool {
+    if (t.variants.len != 1 or t.variants[0].len == 0) return false;
+    if (std.mem.startsWith(u8, t.name, "0closures.") or std.mem.startsWith(u8, t.name, "flint/")) return false;
+    if (std.mem.eql(u8, t.name, "sqlite.Connection") or std.mem.eql(u8, t.name, "sqlite.Statement")) return false;
+    for (t.variants[0]) |field| if (field != m.int and field != m.boolean) return false;
     return true;
 }
 
-pub fn generate(d: *m.Diagnostic, modules: []const m.Module, core: m.Program) !Sources {
+pub fn generate(d: *m.Diagnostic, project: Str, modules: []const m.Module, core: m.Program) !Sources {
     const a = d.allocator;
     var names: std.StringHashMapUnmanaged(void) = .empty;
     var header = std.Io.Writer.Allocating.init(a);
@@ -40,6 +55,9 @@ pub fn generate(d: *m.Diagnostic, modules: []const m.Module, core: m.Program) !S
     const c = &adapters.writer;
     try h.writeAll("#pragma once\n#include <stdint.h>\n\n");
     try c.writeAll("#include <stdint.h>\n");
+    var context: ?m.Ty = null;
+    var factory = false;
+    var reader = false;
     var i: usize = 0;
     for (modules) |mod| for (mod.functions) |decl| {
         defer i += 1;
@@ -50,6 +68,68 @@ pub fn generate(d: *m.Diagnostic, modules: []const m.Module, core: m.Program) !S
         const f = core.functions[i];
         // The internal spelling can include a module path from the filesystem.
         for (f.symbol) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return d.fail(decl.loc, "invalid module name for C export", .{});
+        const args = f.blocks[0].params;
+        const input = if (args.len == 1) f.values[args[0]] else m.nil;
+        const creates = input == m.int and contextRecord(core.types[f.result]);
+        const reads = f.result == m.int and contextRecord(core.types[input]);
+        if (creates or reads) {
+            const record = if (creates) f.result else input;
+            if (context != null and context.? != record) return d.fail(decl.loc, "managed C exports must use the same context type", .{});
+            if (decl.native_only) return d.fail(decl.loc, "managed C exports must be worker-safe", .{});
+            if (decl.params[0].borrowed != reads or decl.params[0].noescape) return d.fail(decl.loc, "C context readers require @borrow and factories require an owned Int", .{});
+            if (context == null) {
+                // objcopy localizes fl_* after the partial link. A project
+                // named fl would silently lose every runtime entry point.
+                if (!identifier(project) or std.mem.eql(u8, project, "fl")) return d.fail(decl.loc, "managed C exports require a non-reserved C project name", .{});
+                // The generated names share C's ordinary identifier namespace
+                // with user exports, including those seen earlier in the file.
+                for ([_]Str{ "runtime", "context", "runtime_new", "runtime_close", "runtime_active", "runtime_free", "context_drop", "ok", "busy", "closing", "wrong_runtime", "wrong_thread", "failed" }) |suffix| {
+                    const reserved = try std.fmt.allocPrint(a, "{s}_{s}", .{ project, suffix });
+                    if ((try names.getOrPut(a, reserved)).found_existing) return d.fail(decl.loc, "reserved managed C name '{s}'", .{reserved});
+                }
+                context = record;
+                const start = header.written().len;
+                try h.print(
+                    \\typedef struct {0s}_runtime {0s}_runtime;
+                    \\typedef struct {0s}_context {0s}_context;
+                    \\enum {{ {0s}_ok, {0s}_busy, {0s}_closing, {0s}_wrong_runtime, {0s}_wrong_thread, {0s}_failed }};
+                    \\// Keep the runtime and code live through every dispatch, including refusals.
+                    \\// Close admission, stop dispatch, drain adapters and drop contexts before free.
+                    \\{0s}_runtime *{0s}_runtime_new(unsigned permits);
+                    \\void {0s}_runtime_close({0s}_runtime *);
+                    \\unsigned {0s}_runtime_active({0s}_runtime *);
+                    \\int {0s}_runtime_free({0s}_runtime *);
+                    \\// Drop once on the creating thread. A closed runtime still accepts cleanup.
+                    \\int {0s}_context_drop({0s}_runtime *, {0s}_context *);
+                    \\// Checked calls write the output only on success. Readers borrow the context.
+                    \\
+                , .{project});
+                try c.writeAll(@embedFile("host.h") ++ "\n");
+                try c.writeAll(header.written()[start..]);
+                try c.print(
+                    \\{0s}_runtime *{0s}_runtime_new(unsigned n) {{ return ({0s}_runtime *)fl_host_new(n); }}
+                    \\void {0s}_runtime_close({0s}_runtime *r) {{ fl_host_close((FlHost *)r); }}
+                    \\unsigned {0s}_runtime_active({0s}_runtime *r) {{ return fl_host_active((FlHost *)r); }}
+                    \\int {0s}_runtime_free({0s}_runtime *r) {{ return fl_host_free((FlHost *)r); }}
+                    \\int {0s}_context_drop({0s}_runtime *r, {0s}_context *v) {{ return fl_host_drop((FlHost *)r, (FlContext *)v); }}
+                    \\
+                , .{project});
+            }
+            const start = header.written().len;
+            try c.print("extern int64_t {s}(int64_t);\n", .{f.symbol});
+            if (creates) {
+                factory = true;
+                try h.print("int {0s}({1s}_runtime *r, int64_t value, {1s}_context **out)", .{ name, project });
+                // Use a local rather than aliasing the caller's pointer-to-pointer.
+                try c.print("{s} {{ FlContext *v; int rc = fl_host_create((FlHost *)r, value, out ? &v : 0, {s}); if (!rc) *out = ({s}_context *)v; return rc; }}\n", .{ header.written()[start..], f.symbol, project });
+            } else {
+                reader = true;
+                try h.print("int {0s}({1s}_runtime *r, {1s}_context *v, int64_t *out)", .{ name, project });
+                try c.print("{s} {{ return fl_host_call((FlHost *)r, (FlContext *)v, out, {s}); }}\n", .{ header.written()[start..], f.symbol });
+            }
+            try h.writeAll(";\n");
+            continue;
+        }
         const result: Str = switch (f.result) {
             m.int => "int64_t",
             m.boolean => "_Bool",
@@ -62,7 +142,6 @@ pub fn generate(d: *m.Diagnostic, modules: []const m.Module, core: m.Program) !S
         const start = header.written().len;
         try h.print("{s} {s}(", .{ result, name });
         try c.print("extern int64_t {s}(", .{f.symbol});
-        const args = f.blocks[0].params;
         if (args.len == 0) {
             try h.writeAll("void");
             try c.writeAll("void");
@@ -84,7 +163,16 @@ pub fn generate(d: *m.Diagnostic, modules: []const m.Module, core: m.Program) !S
         try h.writeAll(";\n");
     };
     if (names.count() == 0) return d.fail(.{ .path = "flint.toml", .line = 1, .column = 1 }, "library needs at least one @export(c, \"name\")", .{});
-    return .{ .header = header.written(), .adapters = adapters.written() };
+    if (context != null) {
+        const loc = m.Loc{ .path = "flint.toml", .line = 1, .column = 1 };
+        if (!factory or !reader) return d.fail(loc, "managed C exports need both a context factory and a reader", .{});
+        var it = names.keyIterator();
+        while (it.next()) |name| {
+            if (std.mem.eql(u8, name.*, "FlHost") or std.mem.eql(u8, name.*, "FlContext") or std.mem.startsWith(u8, name.*, "FL_HOST_") or imports(@embedFile("host.o"), name.*))
+                return d.fail(loc, "reserved host runtime symbol '{s}'", .{name.*});
+        }
+    }
+    return .{ .header = header.written(), .adapters = adapters.written(), .managed = context != null };
 }
 
 // Account for each external tool even on failure. Staging, waiting for
@@ -120,12 +208,18 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
     // and functions local, even when two static archives share module names.
     var argv: std.ArrayList(Str) = .empty;
     try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-std=c17", "-fPIC", "-r", adapters, obj, runtime, "-o", combined });
+    if (api.managed) {
+        const host = try std.fs.path.join(a, &.{ stage, "host.o" });
+        try cwd.writeFile(io, .{ .sub_path = host, .data = @embedFile("host.o") });
+        try argv.append(a, host);
+    }
     try bindings.sources(a, io, stage, &argv);
     try runLinkTool(io, argv.items, link_ns);
     try runLinkTool(io, &.{ "objcopy", "-w", "-L", "fl_*", combined }, link_ns);
     try runLinkTool(io, &.{ "ar", "rcs", archive, combined }, link_ns);
     argv.clearRetainingCapacity();
     try argv.appendSlice(a, &.{ "cc", "-shared", "-Wl,-z,defs", combined, "-o", shared });
+    if (api.managed) try argv.append(a, "-pthread");
     try bindings.libraries(a, &argv);
     try runLinkTool(io, argv.items, link_ns);
     const lock = try cwd.createFile(io, "build/.lock", .{ .truncate = false, .lock = .exclusive });
@@ -133,6 +227,7 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
     for (bindings.imports) |imp| try imp.lib.validate(a, io);
     if (!snapshot.same(try Snapshot.read(a, io))) return error.SourcesChangedDuringBuild;
     var size: u64 = object.len + @embedFile("library-runtime.o").len + api.adapters.len + (try cwd.statFile(io, combined, .{})).size;
+    if (api.managed) size += @embedFile("host.o").len;
     for ([_]Str{ archive, shared, include }, [_]Str{ "lib", "lib", "" }, [_]Str{ ".a", ".so", ".h" }) |file, prefix, ext| {
         if (!header and std.mem.eql(u8, ext, ".h")) continue;
         const output = try std.fmt.allocPrint(a, "build/{s}{s}{s}", .{ prefix, name, ext });

@@ -47,6 +47,15 @@ pub fn build(b: *std.Build) void {
     }) });
     library_runtime.root_module.addCSourceFile(.{ .file = b.path("src/runtime.c"), .flags = &.{"-DFLINT_NO_MAIN"} });
     compiler.addAnonymousImport("library-runtime.o", .{ .root_source_file = library_runtime.getEmittedBin() });
+    // Scalar-only libraries keep their existing ABI and need no thread state.
+    const host = b.addObject(.{ .name = "host", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseFast,
+        .pic = true,
+        .link_libc = true,
+    }) });
+    host.root_module.addCSourceFile(.{ .file = b.path("src/host.c") });
+    compiler.addAnonymousImport("host.o", .{ .root_source_file = host.getEmittedBin() });
     compiler.addCSourceFile(.{ .file = b.path("src/runtime.c"), .flags = &.{"-DFLINT_NO_MAIN"} });
     const cli = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     cli.addImport("flint", compiler);
@@ -61,6 +70,14 @@ pub fn build(b: *std.Build) void {
     }) });
     runtime_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/runtime.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     tests.dependOn(&b.addRunArtifact(runtime_tests).step);
+    const host_tests = b.addExecutable(.{ .name = "host-tests", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    host_tests.root_module.addIncludePath(b.path("src"));
+    host_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/host.c", "src/host.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+    tests.dependOn(&b.addRunArtifact(host_tests).step);
     inline for (.{ "pool", "task_map" }) |name| {
         const suite = b.addExecutable(.{ .name = name ++ "-tests", .root_module = b.createModule(.{
             .target = target,
@@ -99,6 +116,7 @@ pub fn build(b: *std.Build) void {
         "tests/directory.py",   "tests/sales.py",         "tests/persistent.py",
         "tests/identities.py",  "tests/parser_limits.py", "tests/batch.py",
         "tests/tasks.py",       "tests/args.py",          "tests/lookup.py",
+        "tests/clock.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);
