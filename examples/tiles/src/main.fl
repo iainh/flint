@@ -1,0 +1,58 @@
+import flint/array
+import flint/dict
+import flint/key
+import flint/set
+import raylib
+
+// DESIGN §24: each snapshot owns its roots. Popping the list drops the
+// discarded branch without changing any tiles reachable from the old root.
+type Board { Board(Dict(Int, Int), Set(Int), Array(Int)) }
+
+fn edit(board: Board, index: Int) -> Board {
+  case board {
+    Board(tiles, selected, pixels) -> {
+      let active = set.contains(selected, index)
+      let next = case active {
+        True -> dict.delete(tiles, index)
+        False -> dict.insert(tiles, index, 1)
+      }
+      let selection = case active {
+        True -> set.delete(selected, index)
+        False -> set.insert(selected, index)
+      }
+      let colour = case dict.get(next, index) { Ok(value) -> value Error(_) -> 0 }
+      case array.set(pixels, index, colour) {
+        Ok(frame) -> Board(next, selection, frame)
+        Error(_) -> board
+      }
+    }
+  }
+}
+
+@native_only
+fn loop(current: Board, history: List(Board), depth: Int) -> Nil {
+  case current { Board(_, _, pixels) -> raylib.ray_draw(pixels, depth) }
+  case raylib.ray_poll() {
+    -3 -> Nil
+    -2 -> case history {
+      [] -> loop(current, history, depth)
+      [saved, ..rest] -> loop(saved, rest, depth - 1)
+    }
+    -1 -> loop(current, history, depth)
+    index -> loop(edit(current, index), [current, ..history], depth + 1)
+  }
+}
+
+@native_only
+pub fn main() -> Int {
+  case raylib.ray_open() {
+    False -> 1
+    True -> {
+      let policy = key.int()
+      let board = Board(dict.new(policy), set.new(policy), array.new(48, 0))
+      loop(board, [], 0)
+      raylib.ray_close()
+      0
+    }
+  }
+}

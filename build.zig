@@ -47,9 +47,14 @@ pub fn build(b: *std.Build) void {
     sqlite_tests.root_module.linkSystemLibrary("sqlite3", .{});
     sqlite_tests.root_module.linkSystemLibrary("dl", .{});
     tests.dependOn(&b.addRunArtifact(sqlite_tests).step);
-    for ([_][]const u8{ "tests/integration.py", "tests/incremental.py", "tests/exports.py", "tests/directory.py", "tests/sales.py" }) |script| {
+    for ([_][]const u8{ "tests/integration.py", "tests/incremental.py", "tests/exports.py", "tests/directory.py", "tests/sales.py", "tests/persistent.py" }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);
     }
+    // Keep display dependencies out of the compiler-only suite. The release
+    // gate uses a real X11 window with software OpenGL, even on headless CI.
+    const tiles = b.addSystemCommand(&.{ "xvfb-run", "-a", "python3", "tests/tiles.py" });
+    tiles.addArtifactArg(exe);
+    b.step("test-tiles", "Exercise the native raylib window on Xvfb").dependOn(&tiles.step);
 }
