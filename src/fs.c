@@ -93,7 +93,7 @@ static int compare_names(const void *a, const void *b) {
     return strcmp(fl_bytes(*(const Word *)a), fl_bytes(*(const Word *)b));
 }
 
-Word fl_fs_list(Word path) {
+static Word list_entries(Word path, int classify) {
     int error = check_path(path);
     DIR *dir = NULL;
     if (!error) {
@@ -114,6 +114,18 @@ Word fl_fs_list(Word path) {
         }
         const char *s = entry->d_name;
         if (!strcmp(s, ".") || !strcmp(s, "..")) continue;
+        int directory = 0;
+        if (classify) {
+            // POSIX fstatat works even when readdir reports DT_UNKNOWN.
+            // Ignore links (including loops) and never open a FIFO as source.
+            struct stat st;
+            if (fstatat(dirfd(dir), s, &st, AT_SYMLINK_NOFOLLOW)) {
+                error = errno;
+                break;
+            }
+            directory = S_ISDIR(st.st_mode);
+            if (!directory && !S_ISREG(st.st_mode)) continue;
+        }
         size_t n = strlen(s);
         if (!fl_valid_utf8((const unsigned char *)s, n)) {
             error = EILSEQ;
@@ -132,7 +144,8 @@ Word fl_fs_list(Word path) {
             }
             names = next;
         }
-        names[len++] = fl_literal(s, n);
+        Word name = fl_literal(s, n);
+        names[len++] = directory ? fl_concat(name, fl_literal("/", 1)) : name;
     }
     if (dir && closedir(dir) && !error) error = errno;
     Word list = 0;
@@ -146,6 +159,9 @@ Word fl_fs_list(Word path) {
     free(names);
     return result(error, list);
 }
+
+Word fl_fs_list(Word path) { return list_entries(path, 0); }
+Word fl_fs_entries(Word path) { return list_entries(path, 1); }
 
 Word fl_fs_mkdir(Word path) {
     int error = check_path(path);

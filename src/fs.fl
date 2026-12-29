@@ -14,6 +14,11 @@ pub fn write(path: String, data: bytes.Bytes) -> Result(Nil, String) {}
 @native_only @no_suspend
 pub fn list(path: String) -> Result(List(String), String) {}
 
+// For recursive walks, include only regular files and directories. Append
+// '/' to directories before sorting so descent preserves full path order.
+@native_only @no_suspend
+pub fn entries(path: String) -> Result(List(String), String) {}
+
 // Create one directory. Its parent must already exist.
 @native_only @no_suspend
 pub fn mkdir(path: String) -> Result(Nil, String) {}
