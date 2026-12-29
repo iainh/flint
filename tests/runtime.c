@@ -72,6 +72,16 @@ static void check_arrays(void) {
     check_index_error(fl_array_get(fl_array_new(0, 1), 0));
     check_index_error(fl_array_set(fl_array_new_managed(-1, TEXT("a")), 0, TEXT("b")));
 
+    Word unique = fl_array_new_managed(2, TEXT("base"));
+    assert(fl_array_set_or_keep(unique, 1, TEXT("edit")) == unique);
+    Word snapshot = fl_copy(unique);
+    assert(fl_array_set_or_keep(unique, INT64_MIN, TEXT("unused")) == unique);
+    Word branch = fl_array_set_or_keep(unique, 0, TEXT("branch"));
+    assert(branch != snapshot);
+    assert(fl_str_eq(ok(fl_array_get(snapshot, 0)), TEXT("base")));
+    assert(fl_str_eq(ok(fl_array_get(fl_copy(branch), 0)), TEXT("branch")));
+    assert(fl_str_eq(ok(fl_array_get(branch, 1)), TEXT("edit")));
+
     Word original = fl_array_new(129, INT64_MIN);
     Word edited = ok(fl_array_set(fl_copy(original), 128, 42));
     edited = ok(fl_array_set(edited, 0, -7));

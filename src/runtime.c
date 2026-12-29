@@ -163,12 +163,13 @@ Word fl_array_get(Word array, Word index) {
     return fl_make(0, 1, managed, &value);
 }
 
-Word fl_array_set(Word array, Word index, Word value) {
+// On a miss consume only the value. The caller still owns the input array.
+static Word try_array_set(Word array, Word index, Word value) {
     Array *a = (Array *)array;
     _Bool managed = a->header.managed_array;
     if (index < 0 || index >= a->len) {
         if (managed) fl_drop(value);
-        return index_error(array);
+        return 0;
     }
     // DESIGN §§23–24: the owner covers the entire buffer, and its borrows
     // have ended. Only replace the slot; its child may still be shared.
@@ -185,8 +186,18 @@ Word fl_array_set(Word array, Word index, Word value) {
         a = copy;
     }
     a->data[index] = value;
-    Word updated = (Word)a;
+    return (Word)a;
+}
+
+Word fl_array_set(Word array, Word index, Word value) {
+    Word updated = try_array_set(array, index, value);
+    if (!updated) return index_error(array);
     return fl_make(0, 1, 1, &updated);
+}
+
+Word fl_array_set_or_keep(Word array, Word index, Word value) {
+    Word updated = try_array_set(array, index, value);
+    return updated ? updated : array;
 }
 
 static String *new_string(size_t len) {

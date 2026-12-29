@@ -10,6 +10,12 @@ pub fn get(items: Array(a), index: Int) -> Result(a, Nil) { array_get(items, ind
 pub fn set(items: Array(a), index: Int, value: a) -> Result(Array(a), Nil) {
   array_set(items, index, value)
 }
+// Return items unchanged outside its bounds. Unlike keeping items for an
+// Error branch, this lets a last-use edit reuse the buffer (DESIGN §23).
+@no_suspend
+pub fn set_or_keep(items: Array(a), index: Int, value: a) -> Array(a) {
+  array_set_or_keep(items, index, value)
+}
 
 @no_suspend
 fn array_new(length: Int, initial: a) -> Array(a) {}
@@ -19,3 +25,5 @@ fn array_length(items: Array(a)) -> Int {}
 fn array_get(items: Array(a), index: Int) -> Result(a, Nil) {}
 @no_suspend
 fn array_set(items: Array(a), index: Int, value: a) -> Result(Array(a), Nil) {}
+@no_suspend
+fn array_set_or_keep(items: Array(a), index: Int, value: a) -> Array(a) {}

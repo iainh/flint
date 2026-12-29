@@ -24,6 +24,7 @@ const rt = struct {
     extern fn fl_array_length(i64) i64;
     extern fn fl_array_get(i64, i64) i64;
     extern fn fl_array_set(i64, i64, i64) i64;
+    extern fn fl_array_set_or_keep(i64, i64, i64) i64;
 };
 const Allocator = std.mem.Allocator;
 
@@ -106,6 +107,7 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                             if (std.mem.eql(u8, symbol, "fl_array_new_managed")) break :array rt.fl_array_new_managed(words[0], words[1]);
                             if (std.mem.eql(u8, symbol, "fl_array_length")) break :array rt.fl_array_length(words[0]);
                             if (std.mem.eql(u8, symbol, "fl_array_get")) break :array rt.fl_array_get(words[0], words[1]);
+                            if (std.mem.eql(u8, symbol, "fl_array_set_or_keep")) break :array rt.fl_array_set_or_keep(words[0], words[1], words[2]);
                             std.debug.assert(std.mem.eql(u8, symbol, "fl_array_set"));
                             break :array rt.fl_array_set(words[0], words[1], words[2]);
                         },
