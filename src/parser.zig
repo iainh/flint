@@ -80,7 +80,8 @@ const Lexer = struct {
                     try l.skip();
                 } else if (start[0] == '!' or start[0] == '|') return l.d.fail(t.loc, "expected '{c}{c}'", .{ start[0], second });
             },
-            '@', '(', ')', '{', '}', ',', '.', ':', '+', '*', '/', '%' => {},
+            '.' => if (l.rest.len != 0 and l.rest[0] == '.') try l.skip(),
+            '@', '(', ')', '{', '}', '[', ']', ',', ':', '+', '*', '/', '%' => {},
             else => return l.d.fail(t.loc, "unexpected character", .{}),
         }
         t.text = start[0 .. start.len - l.rest.len];
@@ -359,10 +360,36 @@ const Parser = struct {
         return value;
     }
 
+    // DESIGN, “Build immutable lists in forward order with bounded stack use”:
+    // map matches and builds the same cells. Use names source can't spell,
+    // keeping the head before the shared tail in ordinary argument order.
+    fn list(p: *Parser, loc: Loc, comptime T: type, comptime item: fn (*Parser) Error!T) Error!T {
+        if (try p.take("]")) {
+            if (T == model.Pattern) return .{ .loc = loc, .data = .{ .constructor = .{ .name = "List$Nil", .args = &.{} } } };
+            return p.node(loc, .{ .call = .{ .name = "List$Nil", .args = &.{} } });
+        }
+        const fields = try p.a.alloc(T, 2);
+        fields[0] = try item(p);
+        if (!p.at("]")) try p.expect(",");
+        if (try p.take("..")) {
+            fields[1] = try item(p);
+            _ = try p.take(",");
+            try p.expect("]");
+        } else {
+            // Even a flat literal adds one AST level per cell to later passes.
+            try p.enter();
+            defer p.depth -= 1;
+            fields[1] = try p.list(p.tok.loc, T, item);
+        }
+        if (T == model.Pattern) return .{ .loc = loc, .data = .{ .constructor = .{ .name = "List$Cons", .args = fields } } };
+        return p.node(loc, .{ .call = .{ .name = "List$Cons", .args = fields } });
+    }
+
     fn pattern(p: *Parser) Error!model.Pattern {
         try p.enter();
         defer p.depth -= 1;
         const loc = p.tok.loc;
+        if (try p.take("[")) return p.list(loc, model.Pattern, pattern);
         if (p.tok.kind == .string) return .{ .loc = loc, .data = .{ .string = try p.string() } };
         const negative = try p.take("-");
         if (negative or p.tok.kind == .number) return .{ .loc = loc, .data = .{ .int = try p.integer(negative) } };
@@ -390,6 +417,7 @@ const Parser = struct {
 
     fn primary(p: *Parser) Error!*const Expr {
         const loc = p.tok.loc;
+        if (try p.take("[")) return p.list(loc, *const Expr, expression);
         if (try p.take("-")) {
             // DESIGN §14: negation may trap. Keep the operator except for
             // minInt, whose positive magnitude has no Int representation.
@@ -628,6 +656,44 @@ test "declaration and callback contracts keep parameter and result types separat
     try testing.expectEqual(0, m.functions[1].body.data.block.len);
 }
 
+test "list patterns and expressions preserve head order and share an explicit tail" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = model.Diagnostic{ .allocator = a };
+    const m = try parse(a, &d, "m", "m.fl",
+        \\fn f(xs) { case xs {
+        \\  [] -> []
+        \\  [[x,], y, ..rest] -> [[x,], y, ..map(rest, transform),]
+        \\} }
+    );
+    const arms = m.functions[0].body.data.block[0].value.data.match.arms;
+    try testing.expectEqualStrings("List$Nil", arms[0].pattern.data.constructor.name);
+    try testing.expectEqual(0, arms[0].pattern.data.constructor.args.len);
+    try testing.expectEqualStrings("List$Nil", arms[0].body.data.call.name);
+    try testing.expectEqual(0, arms[0].body.data.call.args.len);
+
+    const pat = arms[1].pattern.data.constructor;
+    try testing.expectEqualStrings("List$Cons", pat.name);
+    try testing.expectEqual(2, pat.args.len);
+    const inner = pat.args[0].data.constructor.args;
+    try testing.expectEqualStrings("x", inner[0].data.name);
+    try testing.expectEqualStrings("List$Nil", inner[1].data.constructor.name);
+    const tail = pat.args[1].data.constructor.args;
+    try testing.expectEqualStrings("y", tail[0].data.name);
+    try testing.expectEqualStrings("rest", tail[1].data.name);
+
+    const call = arms[1].body.data.call;
+    try testing.expectEqualStrings("List$Cons", call.name);
+    try testing.expectEqual(2, call.args.len);
+    const nested = call.args[0].data.call.args;
+    try testing.expectEqualStrings("x", nested[0].data.name);
+    try testing.expectEqualStrings("List$Nil", nested[1].data.call.name);
+    const rest = call.args[1].data.call.args;
+    try testing.expectEqualStrings("y", rest[0].data.name);
+    try testing.expectEqualStrings("map", rest[1].data.call.name);
+}
+
 test "invalid input reports the offending source location" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -644,6 +710,12 @@ test "invalid input reports the offending source location" {
         .{ "use x <- f()", "1:23: expected a final expression" },
         .{ "fn(x: @no_suspend Int) { x }", "1:28: expected 'fn'" },
         .{ "1 |> 2", "1:15: expected a name" },
+        .{ "[..xs]", "1:11: expected an expression" },
+        .{ "[x y]", "1:13: expected ','" },
+        .{ "[x, ..]", "1:16: expected an expression" },
+        .{ "[x, ..xs, y]", "1:20: expected ']'" },
+        .{ "case x { [a, ..b, ..c] -> a }", "1:28: expected ']'" },
+        .{ comptime "[" ++ std.mem.asBytes(&@as([260][2]u8, @splat("1,".*))) ++ "]", "1:521: nesting too deep" },
         .{ &@as([260]u8, @splat('(')), "1:266: nesting too deep" },
     };
     inline for (cases) |case| {
