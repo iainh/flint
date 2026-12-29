@@ -19,12 +19,12 @@ import subprocess
 import sys
 import tempfile
 
-from frontend import ROOT, generate
+from frontend import ROOT, dense, generate
 
 
 ALLOCATORS = ('malloc', 'calloc', 'realloc')
-DRIVERS = ('fl_literal', 'fl_make', 'fl_bytes_get', 'fl_bytes_slice', 'fl_bytes_decode',
-           'fl_copy', 'fl_drop', 'fl_str_eq')
+DRIVERS = ('fl_literal', 'fl_make', 'fl_bytes_get', 'fl_bytes_get_or', 'fl_bytes_slice',
+           'fl_bytes_decode', 'fl_copy', 'fl_drop', 'fl_str_eq')
 
 
 def profile(binary, name, project):
@@ -63,14 +63,17 @@ def main():
         generate(generated)
         binary = generated / 'front'
         # build.zig: the object includes the parallel branch even in a serial run.
+        # GNU ld --gc-sections (Options.html above) discards the unused get_or
+        # wrapper when both the object and runtime predate that operation.
         command = ['gcc', '-std=c11', '-O3', '-pthread', '-Isrc', 'bench/frontend_alloc.c',
+                   '-ffunction-sections', '-Wl,--gc-sections',
                    args.object.resolve(), 'src/runtime.c', 'src/bytes.c', 'src/string.c', 'src/fs.c',
                    'src/path.c', 'src/pool.c', 'src/task_map.c', 'src/task_scope.c', 'src/batch.c',
                    *(f'-Wl,--wrap={key}' for key in ('fl_main', *ALLOCATORS, *DRIVERS)), '-o', binary]
         subprocess.run(command, cwd=ROOT, check=True)
         rows = []
         for name, project in [('receipt', ROOT / 'examples/receipt'), ('compiler', ROOT / 'compiler'),
-                              ('generated', generated)]:
+                              ('generated', generated), dense(generated)]:
             rows.extend(profile(binary, name, project))
         writer = csv.writer(sys.stdout, lineterminator='\n')
         writer.writerow(('project', 'files', 'source_bytes', 'group', 'operation', 'driver_calls',

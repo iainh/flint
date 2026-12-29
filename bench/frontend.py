@@ -2,7 +2,7 @@
 
 For a matched comparison, build the reference with Zig 0.17.1:
 zig build-exe src/frontend_reference.zig -O ReleaseFast -femit-bin=frontend-reference
-Pass --reference ./frontend-reference --baseline path/to/v0.16.0/front with the
+Pass --reference ./frontend-reference --baseline path/to/v0.16.1/front with the
 current front. Build both Flint executables with --release (see bench/frontend.md).
 """
 
@@ -34,6 +34,19 @@ def generate(project):
     (src / 'main.fl').write_text(''.join(imports) + 'pub fn main() -> Int { part_0.add_0(0) }\n')
 
 
+def single_file(root, name, text):
+    project = root / name
+    (project / 'src').mkdir(parents=True)
+    (project / 'flint.toml').write_text(f'name = "{name}"\nversion = "0.1.0"\n')
+    (project / 'src/main.fl').write_text(text)
+    return name, project
+
+
+def dense(root):
+    # Retain 100,000 statements in one block (compiler/src/expr.fl).
+    return single_file(root, 'dense', 'fn f() { ' + '1 ' * 100_000 + '}\n')
+
+
 def summarize(path):
     groups = {}
     with path.open() as stream:
@@ -57,7 +70,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('front', type=Path, nargs='?')
     parser.add_argument('--reference', type=Path, help='Zig frontend-reference for matched runs')
-    parser.add_argument('--baseline', type=Path, help='v0.16.0 front for matched runs')
+    parser.add_argument('--baseline', type=Path, help='previous front for matched runs (e.g. v0.16.1)')
     parser.add_argument('--samples', type=int, default=20)
     parser.add_argument('--output', type=Path, default=Path('frontend.csv'))
     parser.add_argument('--summary', type=Path, help='summarize an existing raw CSV instead')
@@ -96,13 +109,8 @@ def main():
         if args.reference:
             # Separate the cost of retaining a large block from scanning past
             # an invalid function name (src/parser.zig and compiler/src/parser.fl).
-            for name, text in [('dense', 'fn f() { ' + '1 ' * 100_000 + '}\n'),
-                               ('early', 'fn ( ' + '()' * 400_000)]:
-                project = generated / name
-                (project / 'src').mkdir(parents=True)
-                (project / 'flint.toml').write_text(f'name = "{name}"\nversion = "0.1.0"\n')
-                (project / 'src/main.fl').write_text(text)
-                projects.append((name, project))
+            projects.append(dense(generated))
+            projects.append(single_file(generated, 'early', 'fn ( ' + '()' * 400_000))
         runs = []
         for name, project in projects:
             files = [p for p in (project / 'src').rglob('*.fl') if p.is_file()]

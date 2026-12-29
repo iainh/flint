@@ -1,5 +1,39 @@
 # Front-end performance
 
+## 0.16.2: fewer allocations cut parsing time by 30.4%
+
+On the generated project, median throughput rose from 2.61 to 3.75 MiB/s and median peak memory fell 38.4%. The release `front` executable shrank from 321,560 to 318,448 bytes. Flint still took 4.8× as long as Zig on this project and 12× as long on the dense block. The two shortest runs changed by less than 0.03 ms each.
+
+| Input | Zig ms | 0.16.1 ms | 0.16.2 ms | Zig KiB | 0.16.1 KiB | 0.16.2 KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Receipt | 2.18 | 2.52 | 2.54 | 1,156 | 1,964 | 1,984 |
+| Front end | 4.35 | 20.41 | 15.49 | 2,636 | 4,340 | 3,446 |
+| Generated, 257 files | 36.53 | 254.17 | 176.83 | 27,424 | 48,250 | 29,722 |
+| Dense block | 25.30 | 444.84 | 303.12 | 28,300 | 58,190 | 34,782 |
+| Early failure | 2.98 | 3.21 | 3.20 | 2,690 | 2,884 | 2,862 |
+
+The [300 samples](frontend-162.csv) cover 20 shuffled rounds after warm-up on the same two CPUs. Each process reads, parses and resolves imports without printing a tree. The [summary](frontend-162-summary.csv) reports medians and p95. Compare releases within this run: all three read the 0.16.2 sources and share the same host conditions.
+
+The [baseline](frontend-162-baseline-alloc.csv) and [current](frontend-162-current-alloc.csv) serial profiles link both objects against the 0.16.2 runtime. On the generated input, allocations fell from 7,955,630 to 3,102,540 and cumulative requested bytes fell from 343,277,236 to 165,970,408. Both backends now store literal strings and fieldless constructors in read-only memory. The lexer made 826,718 `bytes.get_or` calls without allocating a result. The dense block still required 2,300,384 allocations.
+
+### Reproduce the 0.16.2 run
+
+Build the 0.16.1 tag with the first two commands below. Save its `compiler/build/front` and `compiler/build/program.o` as `front161` and `old.o` in the 0.16.2 checkout. Run there with Zig 0.17.1, Clang, GCC, GNU ld, GNU time and Python 3 on Linux:
+
+```sh
+zig build -Doptimize=fast
+(cd compiler && ../zig-out/bin/flint build --release)
+zig build-exe src/frontend_reference.zig -O ReleaseFast -femit-bin=frontend-reference
+python3 bench/frontend.py compiler/build/front --reference ./frontend-reference \
+  --baseline ./front161 --output matched.csv > matched-summary.csv
+python3 bench/frontend.py --summary bench/frontend-162.csv
+python3 -B bench/frontend_alloc.py old.o > baseline-alloc.csv
+python3 -B bench/frontend_alloc.py compiler/build/program.o > current-alloc.csv
+stat -c '%s %n' front161 compiler/build/front
+```
+
+## 0.16.1: streaming cuts early failure memory by 98.5%
+
 Flint 0.16.1 cut median peak memory by 98.5% on an early syntax error and 28.7% on a valid block of 100,000 statements. It parsed the generated project 10% faster than 0.16.0 but still took 7.2× as long as Zig.
 
 | Input | Zig ms | 0.16.0 ms | 0.16.1 ms | Zig KiB | 0.16.0 KiB | 0.16.1 KiB |
@@ -14,13 +48,13 @@ Each cell shows median wall time or peak resident memory over 20 shuffled rounds
 
 The small timing differences need caution. In a separate 50-round check, parallel self-parse medians reversed order: 23.81 ms for 0.16.0 and 22.13 ms for 0.16.1. Serial medians were 35.18 and 34.39 ms. Even an empty source file took 1,924 KiB in Flint and 1,088 KiB in Zig. That 836 KiB gap already exceeds the 794 KiB gap on receipt. On larger inputs, retained trees and allocation volume warrant further work.
 
-## Streaming removes the token list, not the syntax tree
+### Streaming removes the token list, not the syntax tree
 
 The [lexer](../compiler/src/lexer.fl) shares a file snapshot between cursors. It only scans ahead when the parser asks. The early failure starts with `fn ( ` followed by 400,000 `()` pairs. All three programs read the file and report `src/main.fl:1:4: expected a name`. Flint 0.16.0 built the entire token list before rejecting `(`. The new parser stops there.
 
 On valid input, the [statement parser](../compiler/src/expr.fl) retains an expression node and a statement node for each `1`, plus list cells, tags and values. To separate that cost from file size, I kept the dense source at 200,011 bytes and replaced statements with spaces. Over five runs each, median peak RSS grew from 1,996 KiB for one statement to 16,100 KiB for 25,000, 30,124 KiB for 50,000 and 58,176 KiB for 100,000. Zig grew from 1,148 to 28,304 KiB. Both parsers read the same number of bytes at every size.
 
-## Most allocations still come from strings and boxed values
+### Most allocations came from strings and boxed values
 
 | Serial input | 0.16.0 allocations | 0.16.1 allocations | 0.16.0 bytes requested | 0.16.1 bytes requested |
 |---|---:|---:|---:|---:|
@@ -32,7 +66,7 @@ The [0.16.0](frontend-alloc-160.csv) and [0.16.1](frontend-alloc-161.csv) profil
 
 On the generated project, `fl_literal` and `fl_make` account for 84% of requested bytes. Another 826,769 `bytes.get` calls allocate 33 MB of boxed results. Streaming shortens token lifetimes but leaves most of this work intact. In a controlled self-parse, replacing two string comparisons per advance with a `Stopped` constructor cut allocations from 626,696 to 591,966. Typed trees can remove more string tags. The profile measures allocation volume, not the fraction of elapsed time spent allocating.
 
-## Reproduce the comparison
+### Reproduce the 0.16.1 comparison
 
 Use Linux with two available CPUs, Zig 0.17.1, Clang, GCC, GNU ld, GNU time and Python 3. From a 0.16.0 checkout, build `flint` and `front` with the first two commands below. Save `compiler/build/front` and `compiler/build/program.o` as `front160` and `old.o` in the 0.16.1 checkout. Run these commands there:
 
