@@ -1,6 +1,6 @@
 # Flint
 
-Flint 0.3 compiles a small, typed language to native Linux x86-64 executables and C libraries. It emits ELF objects directly and reuses checked Core and machine code across builds. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
+Flint 0.4 compiles a small, typed language to native Linux x86-64 executables and C libraries. Development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the same checked program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
 
 ## Run the receipt calculator
 
@@ -30,6 +30,22 @@ printf '8\n' | flint run
 Expect `Ada`, then `not found`. Each run seeds a temporary file, reopens it for a parameterized query and removes it before printing. The [query](examples/directory/src/main.fl) uses `use` to pass the rest of the block as a callback. `x |> f(y)` calls `f(x, y)`. The [providers](src/sqlite.fl) finalize the statement and close the connection on success and error. A closure can keep copied text but cannot keep the statement.
 
 `@borrow` parameters and `@noescape` callbacks cannot escape through the result or a retaining call. `@native_only` restricts where a function can run. `@no_suspend` rules out suspending calls. The two checks also apply to callbacks passed through `result.try` and `result.map_error`.
+
+## Run the sales report with both backends
+
+Use Clang 15 or later for `--release`. With the SQLite development files installed, start at the repository root:
+
+```sh
+cd examples/sales
+flint run
+flint run --release
+```
+
+Both commands print `rows=3 net=101 tax=14`. The [report](examples/sales/src/main.fl) copies the first column into a `List(Int)` with `sqlite.query_ints` and closes the database. It then calculates 13% on each sale, truncating towards zero. The three tax amounts are 26, −25 and 13. Taxing the net instead would give 13.
+
+Use `[first, ..rest]` to prepend an item or match a non-empty list. The new list shares its tail with `rest`. Import `flint/list` for `map`, `reverse`, `fold` and `fold_right`. `map` calls its function from left to right. Both folds pass the accumulator first. `fold_right` visits the last item first.
+
+`flint build --release` and `flint run --release` send the whole module to Clang at `-O2` and run a full link. Release builds can reuse checked Core, but always regenerate machine code. They leave development code in the cache for the next ordinary build.
 
 ## Call C or export a library
 
@@ -69,7 +85,8 @@ zig build test
 zig build test -Doptimize=fast
 zig build -Doptimize=fast
 python3 bench/clean.py zig-out/bin/flint
+python3 bench/clean.py zig-out/bin/flint --compare
 python3 bench/incremental.py zig-out/bin/flint
 ```
 
-The Zig optimization setting controls the compiler itself. Both builds emit the same checked Flint arithmetic. The separate LLVM backend is planned for 0.4. See the [0.2.0 measurements](bench/incremental.md) for timings and limitations.
+The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds. See the [0.4.0 measurements](bench/backends.md) for build times, program runtimes and executable sizes.

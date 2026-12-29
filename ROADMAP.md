@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint 0.3 looks up a user in SQLite on one thread and returns owned text after closing the database.** The next application will run a sales report with both backends.
+**Flint 0.4 runs a SQLite sales report with both the direct x86-64 and LLVM backends.** The next application will undo an edit in a native window.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -61,14 +61,18 @@ printf '7\n' | flint run
 
 ## 0.4 · Run an optimized sales report
 
-Build `sales` with both backends. Lower the same verified Owned IR to [LLVM](DESIGN.md#native-code-starts-with-relocatable-functions) for `--release`. Keep full links. Add lists, sequential `map` and folds to process rows copied from SQLite. Test shared tails and release a deep list without recursive destruction.
+- [x] Lower the same verified Owned IR to [LLVM](src/llvm_backend.zig) for `--release`. Keep full links and regenerate the optimized module after edits.
+- [x] Copy integer rows from SQLite into persistent lists. Run sequential [map and folds](src/list.fl) after closing the statement and connection.
+- [x] [Test shared tails and callback order](tests/sales.py). Traverse 100,000 items with bounded stack space and [release a million cells](tests/runtime.c) without recursive destruction.
+- [x] Compare [arithmetic traps](tests/integration.py), [C exports](tests/exports.py), [imports and cleanup counts](tests/directory.py) in both modes.
 
 ```sh
 flint run
 flint run --release
 ```
 
-The `sales` fixture contains amounts `200`, `-199` and `100`. Both binaries must print `rows=3 net=101 tax=14` using 13% tax **per row**. Tax on the net would be 13. Compare the earlier traps, C calls and cleanup counts in both modes before adding a target.
+- [x] Run [sales](examples/sales/src/main.fl) with amounts `200`, `-199` and `100`. Both binaries print `rows=3 net=101 tax=14` using 13% tax **per row**. Tax on the net would be 13.
+- [x] [Measure build time, runtime and executable size](bench/backends.md) for all three applications with both backends.
 
 ## 0.5 · Undo an edit in a native window
 
