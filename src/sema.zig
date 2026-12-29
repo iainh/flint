@@ -388,6 +388,13 @@ const Body = struct {
         try b.guard(loc, try b.equal(loc, tag, lit), miss);
         const children = try b.a.alloc(Pat, args.len);
         for (args, fields, children, 0..) |arg, t, *child, i| {
+            // Keep the wildcard column for exhaustive(), but don't project
+            // a value that bind() discards. For a managed field that would
+            // retain and immediately release the child (runtime.c: fl_field).
+            if (arg.data == .name and eq(arg.data.name, "_")) {
+                child.* = .{};
+                continue;
+            }
             const field = try b.emit(arg.loc, t, .{ .field = .{ .base = v, .tag = k.tag, .index = id(i) } });
             child.* = try b.pattern(arg, field, base, miss);
         }
@@ -626,7 +633,7 @@ const Query = struct {
         }
         for (queries, 0..) |*q, i| {
             const group = &queries[root(queries, i)];
-            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v1\x00");
+            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v2\x00");
             try group.members.append(a, i);
             var hash: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(q.inputs.bytes.items, &hash, .{});
@@ -908,6 +915,10 @@ test "private signatures, forward calls and nested public patterns lower to guar
     const ok = entry.blocks[first.yes.block];
     try testing.expectEqual(0, ok.insts[0].op.field.tag);
     try testing.expectEqual(first.no.block, ok.term.branch.no.block);
+    // Error(_) still tests the tag, but never reads the error string.
+    for (entry.blocks) |block| for (block.insts) |inst| {
+        if (inst.op == .field) try testing.expect(entry.values[inst.out.?] != m.string);
+    };
     const end = entry.blocks[entry.blocks.len - 1];
     try testing.expectEqual(m.int, entry.values[end.params[0]]);
     try testing.expectEqual(m.Builtin.to_string, end.insts[0].op.call.target.builtin);
