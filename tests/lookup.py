@@ -1,0 +1,65 @@
+"""Exercise the TCP exchange with real SQLite connections and one CPU permit."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+compiler = Path(sys.argv[1]).resolve()
+example = Path(__file__).resolve().parents[1] / 'examples/lookup'
+
+
+def run(*args, status=0, workers=1):
+    result = subprocess.run([compiler, *args], cwd=project, text=True, capture_output=True,
+                            env=dict(os.environ, FLINT_WORKERS=str(workers)), timeout=30)
+    assert result.returncode == status, result
+    return result.stderr if status else result.stdout
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    project = Path(tmp)
+    shutil.copy(example / 'flint.toml', project)
+    shutil.copytree(example / 'src', project / 'src')
+    main = project / 'src/main.fl'
+    original = main.read_text()
+    for flags in ([], ['--release']):
+        main.write_text(original)
+        for workers in (1, 4):
+            assert run('run', *flags, '--', '--self-test', workers=workers) == 'ok=9 cancelled=1 live_statements=0\n'
+        assert 'usage:' in run('run', *flags, status=2)
+        # Change the cancellation position and capture the offset on a worker.
+        # A missing row on either connection must unwind without a timer stall.
+        main.write_text('''import flint/lookup
+@native_only pub fn main() -> Int {
+  let offset = 1
+  let key = fn(x) { x + offset }
+  let result = lookup.exchange([6, 0, 2], 1, key)
+  case result {
+    Ok(lookup.Report([lookup.Found(a), lookup.Cancelled, lookup.Found(b)], 0, _, ns)) -> {
+      case a == "user-7" {
+        True -> case b == "user-3" { True -> case ns > 0 { True -> 0 False -> 1 } False -> 1 }
+        False -> 1
+      }
+    }
+    _ -> 2
+  }
+}''')
+        run('run', *flags)
+        for items in ('[6, 99, 2]', '[6, 0, 99]', '[6]'):
+            main.write_text('''import flint/lookup
+@native_only pub fn main() -> Int {
+  case lookup.exchange(''' + items + ''', 1, fn(x) { x + 1 }) {
+    Error(_) -> 0
+    _ -> 1
+  }
+}''')
+            run('run', *flags)
+    for before, after, message in (
+        ('@native_only\nfn check', 'fn check', '@native_only'),
+        ('@native_only\npub fn main', 'pub fn main', '@native_only'),
+        ('@no_suspend\nfn user_id', 'pub fn user_id', 'may suspend'),
+        ('@no_suspend\nfn user_id', '@native_only @no_suspend\nfn user_id', '@native_only'),
+    ):
+        main.write_text(original.replace(before, after))
+        assert message in run('core', status=1)

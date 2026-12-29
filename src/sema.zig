@@ -470,6 +470,7 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // paths are arbitrary bytes, but we emit unquoted names and C identifiers.
     if (eq(mod, "flint/task") and std.mem.startsWith(u8, name, "invoke_")) return std.fmt.allocPrint(a, "fl_{s}", .{name});
     const runtime = eq(mod, "task") or eq(mod, "invoke") or eq(mod, "group") or eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
+        eq(mod, "lookup") or eq(mod, "owner") or eq(mod, "loop") or eq(mod, "frame") or
         (eq(mod, "args") and eq(name, "matches")) or (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or (eq(mod, "str") and eq(name, "eq"));
     // Reserve the leading 0 for hex paths and the first underscore for the
     // module boundary, so neither 0<hex>.f nor a_b.c can alias another path.
@@ -743,6 +744,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     break :blk_array try std.fmt.allocPrint(a, "fl_{s}", .{name});
                 } else if (eq(mod.path, "<flint/task>"))
                     try std.fmt.allocPrint(a, "fl_task_{s}", .{f.name})
+                else if (eq(mod.path, "<flint/lookup>") and eq(f.name, "exchange"))
+                    "fl_lookup_exchange"
                 else if (eq(mod.path, "<flint/args>") and eq(f.name, "matches"))
                     "fl_args_matches"
                 else if ((eq(mod.path, "<sqlite>") and std.mem.startsWith(u8, f.name, "sql_")) or

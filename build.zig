@@ -29,6 +29,16 @@ pub fn build(b: *std.Build) void {
         tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c" } });
         compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
+    // Keep the Linux socket driver out of ordinary task programs. The owner
+    // itself compiles against the project's SQLite headers at link time.
+    const lookup = b.addObject(.{ .name = "lookup", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseFast,
+        .pic = true,
+        .link_libc = true,
+    }) });
+    lookup.root_module.addCSourceFiles(.{ .files = &.{ "src/lookup.c", "src/loopback.c", "src/reactor.c" } });
+    compiler.addAnonymousImport("lookup.o", .{ .root_source_file = lookup.getEmittedBin() });
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
         .target = target,
         .optimize = .ReleaseFast,
@@ -65,6 +75,16 @@ pub fn build(b: *std.Build) void {
         run.setEnvironmentVariable("FLINT_WORKERS", "4");
         tests.dependOn(&run.step);
     }
+    inline for (.{ "loopback", "reactor", "owner" }) |name| {
+        const suite = b.addExecutable(.{ .name = name ++ "-tests", .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "src/" ++ name ++ ".c" } });
+        if (comptime std.mem.eql(u8, name, "owner")) suite.root_module.linkSystemLibrary("sqlite3", .{});
+        tests.dependOn(&b.addRunArtifact(suite).step);
+    }
     const sqlite_tests = b.addExecutable(.{ .name = "sqlite-tests", .root_module = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -78,7 +98,7 @@ pub fn build(b: *std.Build) void {
         "tests/integration.py", "tests/incremental.py",   "tests/exports.py",
         "tests/directory.py",   "tests/sales.py",         "tests/persistent.py",
         "tests/identities.py",  "tests/parser_limits.py", "tests/batch.py",
-        "tests/tasks.py",       "tests/args.py",
+        "tests/tasks.py",       "tests/args.py",          "tests/lookup.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);

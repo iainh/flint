@@ -1,0 +1,12 @@
+import flint/task
+
+// DESIGN §§17–18: only owned text crosses back from a connection owner.
+// The last two fields count full-queue deferrals and nanoseconds from the
+// cancellation request through observation of the finalized statement.
+pub type Reply { Found(String) Cancelled }
+pub type Report { Report(List(Reply), Int, Int, Int) }
+
+// The driver waits on native sockets. Only the key conversion runs on a
+// CPU worker, where it must not suspend or call native-only code.
+@native_only
+pub fn exchange(requests: List(Int), cancel_index: Int, key: @no_suspend fn(Int) -> Int) -> Result(Report, Nil) {}

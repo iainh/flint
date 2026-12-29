@@ -85,6 +85,7 @@ const Function = struct {
     }
 
     fn launches(f: Function) bool {
+        if (eq(f.module.path, "<flint/lookup>") and eq(f.decl.name, "exchange")) return true;
         if (!f.task()) return false;
         for ([_]Str{ "map", "map_limit", "try_map", "try_map_limit", "start" }) |name|
             if (eq(f.decl.name, name)) return true;

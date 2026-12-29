@@ -129,15 +129,16 @@ pub const Bindings = struct {
     sqlite: bool,
     raylib: bool,
     tasks: bool,
+    lookup: bool,
 
     pub fn sources(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str)) !void {
         const cwd = std.Io.Dir.cwd();
-        inline for (.{ .{ "sqlite.c", self.sqlite }, .{ "sqlite_rt.h", self.sqlite }, .{ "raylib.c", self.raylib }, .{ "rt.h", self.sqlite or self.raylib } }) |source| {
+        inline for (.{ .{ "sqlite.c", self.sqlite }, .{ "sqlite_rt.h", self.sqlite }, .{ "raylib.c", self.raylib }, .{ "rt.h", self.sqlite or self.raylib }, .{ "owner.c", self.lookup }, .{ "owner.h", self.lookup }, .{ "lookup.o", self.lookup } }) |source| {
             const file = source[0];
             if (source[1]) {
                 const path = try std.fs.path.join(a, &.{ stage, file });
                 try cwd.writeFile(io, .{ .sub_path = path, .data = @embedFile(file) });
-                if (comptime std.mem.endsWith(u8, file, ".c")) try argv.append(a, path);
+                if (comptime !std.mem.endsWith(u8, file, ".h")) try argv.append(a, path);
             }
         }
         for (self.imports, 0..) |*imp, i| {
@@ -177,14 +178,20 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
                     raylib = true;
                 }
             }
-            if (eq(u8, imp.name, "sqlite")) {
+            const lookup = eq(u8, imp.name, "flint/lookup");
+            if (eq(u8, imp.name, "sqlite") or lookup) {
                 for (libs) |lib| {
                     if (!eq(u8, lib.name, "sqlite")) continue;
                     for (lib.functions) |f| {
                         if (eq(u8, f.name, "sqlite3_open")) break;
                     } else return d.fail(imp.loc, "[c.sqlite] must import sqlite3.h", .{});
-                    sqlite = true;
-                }
+                    if (lookup) {
+                        for (lib.link) |link| {
+                            if (eq(u8, link, "sqlite3")) break;
+                        } else return d.fail(imp.loc, "flint/lookup requires sqlite3 in [c.sqlite] link", .{});
+                    } else sqlite = true;
+                    break;
+                } else if (lookup) return d.fail(imp.loc, "flint/lookup requires [c.sqlite]", .{});
             }
             if (std.mem.startsWith(u8, imp.name, "c/")) for (imports) |*item| {
                 if (eq(u8, item.lib.name, imp.name[2..])) try b.imports.put(a, item.lib.name, item);
@@ -200,7 +207,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         try modules.append(a, mod);
     }
     // Visit dependants first so importing set also pulls in its dictionary.
-    inline for (.{ "args", "task", "result", "set", "dict", "key", "list", "array" }) |name| {
+    inline for (.{ "args", "lookup", "task", "result", "set", "dict", "key", "list", "array" }) |name| {
         if (needed.contains("flint/" ++ name)) {
             const mod = try parse(a, d, "flint/" ++ name, "<flint/" ++ name ++ ">", @embedFile(name ++ ".fl"));
             for (mod.imports) |imp| try needed.put(a, imp.name, {});
@@ -213,5 +220,5 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         const name = try std.fmt.allocPrint(a, "c/{s}", .{imp.lib.name});
         try modules.append(a, .{ .name = name, .path = "<clang>", .imports = &.{}, .types = &.{}, .functions = imp.decls.items });
     }
-    return .{ .modules = modules.items, .imports = imports, .sqlite = sqlite, .raylib = raylib, .tasks = needed.contains("flint/task") };
+    return .{ .modules = modules.items, .imports = imports, .sqlite = sqlite, .raylib = raylib, .tasks = needed.contains("flint/task"), .lookup = needed.contains("flint/lookup") };
 }
