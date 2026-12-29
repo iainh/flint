@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint 0.4 runs a SQLite sales report with both the direct x86-64 and LLVM backends.** The next application will undo an edit in a native window.
+**Flint 0.5 paints tiles and restores saved edits in a native raylib window.** The next release targets the receipt calculator on ARM64 Linux.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -76,13 +76,17 @@ flint run --release
 
 ## 0.5 · Undo an edit in a native window
 
-Build `tiles` against raylib with a display or virtual display. Poll input on the native main thread. Use a small C shim for unsupported aggregate calls. Add contiguous arrays for pixels and [persistent dictionaries and sets](DESIGN.md#24-persistent-collections) for saved tiles and selections. Carry the key comparison and hashing policy with each collection. Allow only built-in policies and checked, capture-free `Key` callbacks until 0.7.
+- [x] Build [tiles](examples/tiles/src/main.fl) against raylib. Poll input on the native main thread and use a [C shim](src/raylib.c) for aggregate calls.
+- [x] Store pixels in a [contiguous array](src/runtime.c), saved tiles in a [persistent dictionary](src/dict.fl) and selections in a [set](src/set.fl). Share unchanged branches and copy a shared buffer before editing it.
+- [x] Keep each collection's equality and hash policy across edits. Allow built-in policies and [checked, capture-free callbacks](src/contracts.zig) that are worker-safe and cannot suspend.
 
 ```sh
 flint run
 ```
 
-Click two different blank tiles. Both turn blue. Press `U` once and only the first stays blue. Edit a third tile from that snapshot and verify the second stays blank. Repeat with a constant hash to force distinct keys into one bucket. Closing the window releases all snapshots. This gate requires correct history regardless of whether the implementation can reuse storage.
+- [x] [Drive both backends under Xvfb](tests/tiles.py). Click two blank tiles. Both turn blue. Press `U` once and only the first stays blue. Paint a third tile and verify the second stays blank.
+- [x] Repeat with a constant hash to force distinct keys into one bucket. [Check branching histories](tests/persistent.py) with custom equality and verify that closing the window releases all snapshots.
+- [x] [Measure clean builds, window lifetime and incremental edits](bench/tiles.md).
 
 ## 0.6 · Run the calculator on ARM64 Linux
 

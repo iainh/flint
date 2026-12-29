@@ -1,6 +1,6 @@
 # Flint
 
-Flint 0.4 compiles a small, typed language to native Linux x86-64 executables and C libraries. Development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the same checked program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
+Flint 0.5 compiles a small, typed language to native Linux x86-64 executables and C libraries. Development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the same checked program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
 
 ## Run the receipt calculator
 
@@ -47,6 +47,23 @@ Use `[first, ..rest]` to prepend an item or match a non-empty list. The new list
 
 `flint build --release` and `flint run --release` send the whole module to Clang at `-O2` and run a full link. Release builds can reuse checked Core, but always regenerate machine code. They leave development code in the cache for the next ordinary build.
 
+## Undo a tile edit
+
+Install the [raylib 5.5](https://github.com/raysan5/raylib/wiki/Working-on-GNU-Linux) headers and shared library where Clang and the system loader can find them. With an X11 display and OpenGL available, run these commands from the repository root:
+
+```sh
+cd examples/tiles
+flint run
+```
+
+Click two blank tiles to paint them blue. Press **U** to undo the second click. Paint a third tile. The first and third tiles should now be blue, and the second should stay blank. Click a blue tile to clear it. Press **Escape** to close the window.
+
+The [editor](examples/tiles/src/main.fl) stores tile colours in `Dict(Int, Int)`, selected positions in `Set(Int)` and the frame in `Array(Int)`. Each edit saves all three roots. Undo restores the previous roots. The [raylib adapter](src/raylib.c) borrows the contiguous frame while drawing and polls input on the native main thread.
+
+Import `flint/array` for `array.new(length, initial)`, `length`, `get` and `set`. Non-positive lengths give an empty array. Indices start at zero. Reads return `Ok(value)` and edits return `Ok(updated_array)`. Both return `Error(Nil)` outside the array. An edit copies a shared buffer so older versions keep their values.
+
+Import `flint/key`, `flint/dict` and `flint/set` to create collections with `dict.new(key.int())` or `set.new(key.int())`. Both support `insert` and `delete`. Use `dict.get` for a `Result` or `set.contains` for a `Bool`. Each collection keeps its policy across edits. For custom keys, call `key.new(equal, hash)` directly with capture-free, worker-safe functions that cannot suspend. Equal keys must hash alike and callbacks must give stable answers. Flint checks the callback restrictions, but you must uphold those two laws. See the [collision and history tests](tests/persistent.py).
+
 ## Call C or export a library
 
 Declare headers and libraries in `[c.name]` sections as in the [directory manifest](examples/directory/flint.toml). Import `sqlite` for scoped access or `c/sqlite` for raw calls such as `unsafe { sqlite.sqlite3_libversion_number() }` inside a `@native_only` function. Clang checks header dependencies on each build. Raw calls support signed integers up to 64 bits, unsigned integers up to 32 bits, booleans and `void` results. Narrowing uses C conversions. Pointers, floating-point values, variadic calls and retained callbacks are outside this interface. Use `flint run` for foreign calls; the Core interpreter cannot execute them.
@@ -89,4 +106,12 @@ python3 bench/clean.py zig-out/bin/flint --compare
 python3 bench/incremental.py zig-out/bin/flint
 ```
 
-The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds. See the [0.4.0 measurements](bench/backends.md) for build times, program runtimes and executable sizes.
+The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds. The separate window tests need raylib, Xvfb, `xauth`, `xdotool`, ImageMagick's `import` and software OpenGL. Run them before releasing:
+
+```sh
+zig build test-tiles
+zig build test-tiles -Doptimize=fast
+xvfb-run -a python3 bench/clean.py zig-out/bin/flint --tiles
+```
+
+See the [tile measurements](bench/tiles.md) and [earlier backend comparison](bench/backends.md) for timings and executable sizes.
