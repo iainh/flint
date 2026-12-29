@@ -25,14 +25,17 @@ const Import = struct {
     // Emit only referenced functions. Importing sqlite3.h must not introduce
     // link dependencies on every optional extension in the header. Let Clang
     // apply the prototype's integer conversions (notably signed int returns).
-    fn require(self: *Import, a: A, d: *m.Diagnostic, loc: m.Loc, name: Str) !void {
-        for (self.decls.items) |f| if (eq(u8, f.name, name)) return;
+    fn require(self: *Import, a: A, d: *m.Diagnostic, loc: m.Loc, name: Str) !Str {
+        // Both specialization and sema recognize uppercase constructors.
+        // Like 0spec, a leading digit cannot collide with a source identifier.
+        const internal = if (std.ascii.isUpper(name[0])) try std.mem.concat(a, u8, &.{ "0", name }) else name;
+        for (self.decls.items) |f| if (eq(u8, f.name, internal)) return f.name;
         for (self.lib.functions) |f| {
             if (!eq(u8, f.name, name)) continue;
             const result = try scalar(d, loc, f.result);
             const params = try a.alloc(m.Param, f.params.len);
             const w = &self.adapters.writer;
-            try w.print("int64_t fl_c_{x}_{s}(", .{ self.lib.name, name });
+            try w.print("int64_t fl_c_{x}_{s}(", .{ self.lib.name, internal });
             for (params, f.params, 0..) |*param, ty, i| {
                 const key = try std.fmt.allocPrint(a, "p{d}", .{i});
                 param.* = .{ .name = key, .loc = f.loc, .ty = try scalar(d, loc, ty) };
@@ -65,8 +68,8 @@ const Import = struct {
             try w.writeAll(" }\n");
             const body = try a.create(m.Expr);
             body.* = .{ .loc = f.loc, .data = .{ .block = &.{} } };
-            try self.decls.append(a, .{ .loc = f.loc, .name = name, .params = params, .result = result, .body = body, .public = true, .native_only = true, .no_suspend = true });
-            return;
+            try self.decls.append(a, .{ .loc = f.loc, .name = internal, .params = params, .result = result, .body = body, .public = true, .native_only = true, .no_suspend = true });
+            return internal;
         }
         return d.fail(loc, "unknown C function '{s}'", .{name});
     }
@@ -88,7 +91,8 @@ const Boundary = struct {
                 const name = if (e.data == .call) e.data.call.name else e.data.name;
                 if (std.mem.findScalar(u8, name, '.')) |dot| if (b.imports.get(name[0..dot])) |lib| {
                     if (!allowed or e.data != .call) return b.d.fail(e.loc, "raw C function '{s}' requires a direct call in unsafe {{ ... }}", .{name});
-                    try lib.require(b.a, b.d, e.loc, name[dot + 1 ..]);
+                    const internal = try lib.require(b.a, b.d, e.loc, name[dot + 1 ..]);
+                    out.data.call.name = try std.mem.concat(b.a, u8, &.{ name[0 .. dot + 1], internal });
                 };
                 if (e.data == .call) {
                     const args = try b.a.dupe(*const m.Expr, e.data.call.args);

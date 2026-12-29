@@ -12,6 +12,22 @@ fn identifier(name: Str) bool {
     // C11 N1570 §§6.4.1, 7.1.3: keywords and file-scope reserved names.
     var words = std.mem.tokenizeScalar(u8, "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while main bool true false int64_t", ' ');
     while (words.next()) |word| if (std.mem.eql(u8, name, word)) return false;
+    // ld -r would bind runtime calls and data references to the adapter.
+    // Read the trusted ELF64 object built alongside this compiler: optimizers
+    // can introduce dependencies absent from runtime.c (e.g. bcmp for memcmp).
+    // ELF gABI ch. 4: a symbol table's sh_link selects its string table.
+    const elf = std.elf;
+    const object: Str = @embedFile("library-runtime.o");
+    const hdr = std.mem.bytesAsValue(elf.Elf64_Ehdr, object[0..@sizeOf(elf.Elf64_Ehdr)]);
+    const sections = std.mem.bytesAsSlice(elf.Elf64_Shdr, object[hdr.e_shoff..][0 .. hdr.e_shnum * @sizeOf(elf.Elf64_Shdr)]);
+    for (sections) |section| {
+        if (section.sh_type != elf.SHT_SYMTAB) continue;
+        const strings = object[sections[section.sh_link].sh_offset..];
+        const symbols = std.mem.bytesAsSlice(elf.Elf64_Sym, object[section.sh_offset..][0..section.sh_size]);
+        for (symbols) |sym| {
+            if (sym.st_shndx == elf.SHN_UNDEF and std.mem.eql(u8, name, std.mem.sliceTo(strings[sym.st_name..], 0))) return false;
+        }
+    }
     return true;
 }
 

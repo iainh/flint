@@ -106,6 +106,28 @@ pub fn main() -> Nil { io.println_int(unsafe { sqlite.sqlite3_libversion_number(
         self.main.write_text(source.replace('@native_only ', ''))
         self.assertIn('@native_only', self.invoke(FLINT, 'build', status=1)[1])
 
+    def test_runtime_names(self):
+        self.main.with_name('array.fl').write_text('pub fn get() -> Int { 17 }')
+        self.main.with_name('ray.fl').write_text('pub fn draw() -> Int { 25 }')
+        self.main.write_text('''import array
+import ray
+import flint/io
+pub fn main() -> Nil { io.println_int(array.get() + ray.draw()) }''')
+        self.assertEqual(self.invoke(FLINT, 'run'), ('42\n', ''))
+        self.assertNotIn(' fl_ray_draw\n', self.invoke('nm', 'build/directory')[0])
+
+    def test_uppercase_import(self):
+        (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
+        (self.project / 'api.h').write_text('int Convert(int) __asm__("tolower");\n'
+                                            'int convert(int) __asm__("toupper");\n')
+        self.main.write_text('''import c/lib
+import flint/io
+@native_only @no_suspend
+pub fn main() -> Nil { io.println_int(unsafe { lib.Convert(65) + lib.convert(98) + lib.Convert(67) }) }''')
+        self.assertEqual(self.invoke(FLINT, 'run'), ('262\n', ''))  # a + B + c
+        self.main.write_text('fn Abs() -> Int { 1 }\npub fn main() -> Int { 0 }')
+        self.assertIn('uppercase', self.invoke(FLINT, 'build', status=1)[1])
+
     def test_transitive_prototype_edit(self):
         (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
         (self.project / 'api.h').write_text('#include "nested.h"\n')

@@ -466,12 +466,18 @@ fn exhaustive(a: A, rows: []const Row) Error!bool {
 
 fn symbol(a: A, mod: Str, name: Str) !Str {
     if (eq(mod, "main") and eq(name, "main")) return "fl_main";
-    // Keep simple module names readable. A digit cannot start an identifier;
-    // encode other module paths so a_b.c and a.b_c never share a symbol.
-    const runtime = eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
+    // rt.h and the C shims own these spellings. LLVM LangRef §Identifiers:
+    // paths are arbitrary bytes, but we emit unquoted names and C identifiers.
+    const runtime = eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
         (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or (eq(mod, "str") and eq(name, "eq"));
-    if (runtime or std.mem.findAny(u8, mod, "_/") != null) return std.fmt.allocPrint(a, "fl_0{x}_{s}", .{ mod, name });
-    return std.fmt.allocPrint(a, "fl_{s}_{s}", .{ mod, name });
+    // Reserve the leading 0 for hex paths and the first underscore for the
+    // module boundary, so neither 0<hex>.f nor a_b.c can alias another path.
+    if (!runtime and mod.len != 0 and mod[0] != '0') {
+        for (mod) |ch| {
+            if (!std.ascii.isAlphanumeric(ch)) break;
+        } else return std.fmt.allocPrint(a, "fl_{s}_{s}", .{ mod, name });
+    }
+    return std.fmt.allocPrint(a, "fl_0{x}_{s}", .{ mod, name });
 }
 
 // DESIGN §13, following Zig's separation of names, types and values

@@ -26,6 +26,7 @@ class Exports(unittest.TestCase):
         return result
 
     def test_c_host(self):
+        self.api = self.api.with_name('café API.fl')
         self.api.write_text('''
 fn adjust(n: Int) -> Int { n - 3 }
 @export(c, "pick")
@@ -78,6 +79,8 @@ int main(void) { return first() != 42 || second() != 42; }
             ('@export(c, "bad-name") pub fn f() -> Int { 1 }', 'C export name'),
             ('@export(c, "while") pub fn f() -> Int { 1 }', 'C export name'),
             ('@export(c, "fl_main") pub fn f() -> Int { 1 }', 'C export name'),
+            ('@export(c, "exit") pub fn f() -> Int { 1 }', 'C export name'),
+            ('@export(c, "stdin") pub fn f() -> Int { 1 }', 'C export name'),
             ('@export(c, "f") fn f() -> Int { 1 }', 'public'),
             ('@export(c, "f") pub fn f(x: String) -> Int { 1 }', 'parameters'),
             ('@export(c, "f") pub fn f() -> String { "x" }', 'return'),
