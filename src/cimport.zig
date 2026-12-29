@@ -36,7 +36,7 @@ pub fn load(a: Allocator, d: *m.Diagnostic, sections: []const project.CSection, 
 
 fn clang(a: Allocator, io: std.Io, d: *m.Diagnostic, section: project.CSection, flags: []const Str) !std.process.RunResult {
     var argv: std.ArrayList(Str) = .empty;
-    try argv.appendSlice(a, &.{ "clang", "--target=x86_64-linux-gnu", "-std=c17", "-x", "c" });
+    try argv.appendSlice(a, &.{ "clang", @import("target.zig").clang_target_arg, "-std=c17", "-x", "c" });
     for (section.headers) |header| try argv.appendSlice(a, &.{ "-include", header });
     try argv.appendSlice(a, flags);
     try argv.append(a, "/dev/null");

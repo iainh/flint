@@ -1,15 +1,12 @@
 """DESIGN §13 receipt builds and diagnostics: python3 bench/incremental.py path/to/flint"""
 
 from contextlib import contextmanager
-import hashlib
 import json
 import math
 import os
 from pathlib import Path
-import platform
 import random
 from select import select
-import shutil
 import signal
 from statistics import median
 import subprocess
@@ -18,6 +15,7 @@ import tempfile
 from time import perf_counter_ns
 
 from clean import prepare, RECEIPT
+from environment import phase_ms, report_environment
 
 
 PRICING = 'src/pricing.fl'
@@ -83,7 +81,7 @@ def measure(case, project, result, rate):
     generated = sorted(fields['generated'])
     link = int(fields['link_ns'])
     written = int(fields['bytes_written'])
-    row = dict(wall_ms=elapsed / 1e6, link_ms=link / 1e6, checked=len(checked),
+    row = dict(wall_ms=elapsed / 1e6, **phase_ms(fields), checked=len(checked),
                generated=len(generated), bytes_written=written)
     if case == 'editor':
         # A failed check may not produce a completed query record.
@@ -158,13 +156,7 @@ def benchmark(compiler, root):
 
 
 def main(compiler):
-    print(platform.node(), platform.platform(), len(os.sched_getaffinity(0)), 'available CPUs')
-    print(next(line for line in Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('model name')))
-    print('Flint:', compiler, 'sha256:', hashlib.sha256(compiler.read_bytes()).hexdigest())
-    for tool in ('zig', 'cc', 'ld'):
-        if shutil.which(tool):
-            flag = 'version' if tool == 'zig' else '--version'
-            print(tool, subprocess.check_output([tool, flag], text=True).splitlines()[0])
+    report_environment(compiler)
     print('Receipt, warm filesystem. Fresh CLI: empty project cache vs unchanged disk restart.')
     print('Resident watch: save through publication. Editor: unsaved type error through diagnostic.')
     print('5 warm-ups + 50 samples per case, shuffled each round (seed 13).')

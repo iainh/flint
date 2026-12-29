@@ -14,6 +14,8 @@ import sys
 import tempfile
 from time import perf_counter_ns
 
+from environment import report_environment
+
 
 EDITS = {
     'fallback': 'case array.set(a, i, v) { Ok(b) -> b Error(_) -> a }',
@@ -54,6 +56,7 @@ pub fn main() -> Nil {{
 
 if __name__ == '__main__':
     compiler = Path(sys.argv[1]).resolve()
+    report_environment(compiler)
     with tempfile.TemporaryDirectory() as tmp:
         project = Path(tmp)
         (project / 'flint.toml').write_text('name = "arrays"\nversion = "0.1.0"\n')

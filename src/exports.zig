@@ -87,13 +87,17 @@ pub fn generate(d: *m.Diagnostic, modules: []const m.Module, core: m.Program) !S
     return .{ .header = header.written(), .adapters = adapters.written() };
 }
 
-fn run(io: std.Io, argv: []const Str) !void {
+// Account for each external tool even on failure. Staging, waiting for
+// the publication lock and rechecking inputs belong to publish_ns only.
+pub fn runLinkTool(io: std.Io, argv: []const Str, link_ns: *i96) !void {
+    const start = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    defer link_ns.* += std.Io.Timestamp.now(io, .awake).toNanoseconds() - start;
     var child = try std.process.spawn(io, .{ .argv = argv });
     defer child.kill(io);
     if (!(try child.wait(io)).success()) return error.LinkFailed;
 }
 
-pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, object: Str, api: Sources, header: bool, bindings: @import("foreign.zig").Bindings) !u64 {
+pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, object: Str, api: Sources, header: bool, bindings: @import("foreign.zig").Bindings, link_ns: *i96) !u64 {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, "build");
     var nonce: [16]u8 = undefined;
@@ -117,13 +121,13 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
     var argv: std.ArrayList(Str) = .empty;
     try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-std=c17", "-fPIC", "-r", adapters, obj, runtime, "-o", combined });
     try bindings.sources(a, io, stage, &argv);
-    try run(io, argv.items);
-    try run(io, &.{ "objcopy", "-w", "-L", "fl_*", combined });
-    try run(io, &.{ "ar", "rcs", archive, combined });
+    try runLinkTool(io, argv.items, link_ns);
+    try runLinkTool(io, &.{ "objcopy", "-w", "-L", "fl_*", combined }, link_ns);
+    try runLinkTool(io, &.{ "ar", "rcs", archive, combined }, link_ns);
     argv.clearRetainingCapacity();
     try argv.appendSlice(a, &.{ "cc", "-shared", "-Wl,-z,defs", combined, "-o", shared });
     try bindings.libraries(a, &argv);
-    try run(io, argv.items);
+    try runLinkTool(io, argv.items, link_ns);
     const lock = try cwd.createFile(io, "build/.lock", .{ .truncate = false, .lock = .exclusive });
     defer lock.close(io);
     for (bindings.imports) |imp| try imp.lib.validate(a, io);

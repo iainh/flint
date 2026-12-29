@@ -303,7 +303,7 @@ pub fn finish(o: *Object) !m.Str {
     var h = std.mem.zeroes(elf.Elf64_Ehdr);
     h.e_ident[0..7].* = "\x7fELF\x02\x01\x01".*;
     h.e_type = .REL;
-    h.e_machine = .X86_64;
+    h.e_machine = @import("target.zig").elf_machine;
     h.e_version = 1;
     h.e_ehsize = @sizeOf(elf.Elf64_Ehdr);
     h.e_shoff = h.e_ehsize;

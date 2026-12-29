@@ -3,6 +3,7 @@
 const std = @import("std");
 const m = @import("model.zig");
 const tail = @import("tail.zig");
+const cpu = @import("target.zig");
 const Object = @import("object.zig");
 const Cache = @import("cache.zig").Cache;
 const Allocator = std.mem.Allocator;
@@ -75,7 +76,7 @@ fn allocate(a: Allocator, f: m.Function, homes: []Home) !usize {
     for (f.blocks) |b| {
         for (b.params) |v| {
             slots += 1;
-            homes[v] = .{ .slot = -@as(i32, @intCast(slots * 8)) };
+            homes[v] = .{ .slot = -@as(i32, @intCast(slots * cpu.word_bytes)) };
         }
         var until = [_]usize{ 0, 0 };
         for (b.insts, 0..) |inst, i| {
@@ -88,12 +89,12 @@ fn allocate(a: Allocator, f: m.Function, homes: []Home) !usize {
                 break;
             } else {
                 slots += 1;
-                homes[v] = .{ .slot = -@as(i32, @intCast(slots * 8)) };
+                homes[v] = .{ .slot = -@as(i32, @intCast(slots * cpu.word_bytes)) };
             }
         }
         region += 1;
     }
-    return std.mem.alignForward(usize, (slots + outgoing) * 8, 16);
+    return std.mem.alignForward(usize, (slots + outgoing) * cpu.word_bytes, cpu.stack_alignment);
 }
 
 const Fixup = struct { at: usize, target: usize };
@@ -202,7 +203,7 @@ const Encoder = struct {
         for (values, 0..) |v, i| {
             try e.load(.ax, v);
             try e.bytes(&.{ 0x48, 0x89, 0x84, 0x24 }); // mov [rsp+8*i],rax
-            try e.disp(@intCast(8 * i));
+            try e.disp(@intCast(cpu.word_bytes * i));
         }
     }
     fn callArgs(e: Encoder, values: []const m.Value) !void {
@@ -287,7 +288,7 @@ const Encoder = struct {
     fn saveParams(e: Encoder, stack_base: i32) !void {
         for (e.f.blocks[0].params, 0..) |v, i| {
             if (i < args.len) try e.save(v, args[i]) else {
-                try e.mov(0x8b, .ax, .{ .slot = stack_base + @as(i32, @intCast(8 * (i - args.len))) });
+                try e.mov(0x8b, .ax, .{ .slot = stack_base + @as(i32, @intCast(cpu.word_bytes * (i - args.len))) });
                 try e.save(v, .ax);
             }
         }
@@ -300,7 +301,7 @@ const Encoder = struct {
         // outgoing stack arguments once, below spills, so it stays aligned.
         try e.bytes(&.{ 0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec });
         try e.disp(@intCast(frame));
-        try e.saveParams(16);
+        try e.saveParams(2 * cpu.word_bytes); // saved rbp and return address
         blocks: for (e.f.blocks, 0..) |b, i| {
             labels[i] = e.pos();
             for (b.insts) |inst| {
@@ -372,7 +373,7 @@ fn layout(w: *std.Io.Writer, ty: m.Type) !void {
 fn fragmentKey(a: Allocator, p: m.Program, f: m.Function) !m.Str {
     var buf = std.Io.Writer.Allocating.init(a);
     const w = &buf.writer;
-    try w.writeAll("native-v2:linux-x86_64:sysv:runtime-v1:");
+    try w.writeAll("native-v2:" ++ cpu.abi_id ++ ":runtime-v1:");
     try abi(w, f);
     try w.writeInt(u32, @intCast(f.values.len), .little);
     for (f.values) |t| try w.writeByte(shape(t));

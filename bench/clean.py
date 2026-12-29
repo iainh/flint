@@ -1,10 +1,7 @@
 """DESIGN §13 clean builds: python3 bench/clean.py path/to/flint [--compare | --tiles]"""
 
-import hashlib
 import math
-import os
 from pathlib import Path
-import platform
 import random
 import shutil
 from statistics import median
@@ -12,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 from time import perf_counter_ns
+
+from environment import phase_ms, report_environment
 
 
 EXAMPLES = Path(__file__).resolve().parents[1] / 'examples'
@@ -86,7 +85,7 @@ def measure(compiler, project, name, mode):
         raise RuntimeError(f'{name}: expected {expected!r} and status 0, got {run}')
     return {
         'build_ms': build_ns / 1e6,
-        'link_ms': int(fields['link_ns']) / 1e6,
+        **phase_ms(fields),
         'run_ms': run_ns / 1e6,
         'peak_KiB': int(fields['peak_KiB']),
         'generated': len(fields['generated'].split(',')) if fields['generated'] else 0,
@@ -95,13 +94,7 @@ def measure(compiler, project, name, mode):
 
 
 def main(compiler, suite):
-    print(platform.node(), platform.platform(), len(os.sched_getaffinity(0)), 'available CPUs')
-    print(next(line for line in Path('/proc/cpuinfo').read_text().splitlines() if line.startswith('model name')))
-    print('Flint:', compiler, 'sha256:', hashlib.sha256(compiler.read_bytes()).hexdigest())
-    for tool in ('zig', 'cc', 'ld', 'clang'):
-        if shutil.which(tool):
-            flag = 'version' if tool == 'zig' else '--version'
-            print(tool, subprocess.check_output([tool, flag], text=True).splitlines()[0])
+    report_environment(compiler)
     print('Fresh processes, empty projects before source copy, warm filesystem, full links.')
     print('5 warm-ups + 50 measured builds per case, shuffled each round (seed 13).')
     rng = random.Random(13)

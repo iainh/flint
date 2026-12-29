@@ -3,6 +3,7 @@
 //! across processes; a resident hit does not consult the filesystem.
 const std = @import("std");
 const builtin = @import("builtin");
+const target = @import("target.zig");
 const Allocator = std.mem.Allocator;
 const Hash = std.crypto.hash.Blake3;
 const Id = [32]u8;
@@ -13,13 +14,10 @@ const header = magic.len + @sizeOf(Id);
 const max_bytes = 32 * 1024 * 1024;
 const max_entries = 4096;
 
-// src/object.zig emits Linux x86-64 ELF. Include the SysV ownership
-// convention as well as rt.h: changing who consumes a Word breaks callers
-// even when the C prototypes stay identical. Bump the compiler namespace
-// when the meaning of a cached calculation changes.
+// Bump the compiler namespace when the meaning of a cached calculation changes.
 fn identify(key: []const u8) Id {
     var h = Hash.init(.{});
-    h.update(magic ++ "flint-0.5\x00x86_64-linux-sysv-word-v1\x00" ++ builtin.zig_version_string ++ "\x00");
+    h.update(magic ++ "flint-0.5.1\x00" ++ target.abi_id ++ "\x00" ++ builtin.zig_version_string ++ "\x00");
     h.update(@embedFile("rt.h") ++ "\x00");
     h.update(key);
     var id: Id = undefined;

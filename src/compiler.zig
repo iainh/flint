@@ -161,14 +161,11 @@ pub const Session = struct {
         timer.next(&report.publish_ns);
         errdefer report.retry = true;
         if (api) |generated| {
-            const before = now(io);
-            report.bytes_written = try exports.publish(a, io, snapshot, name, object, generated, self.header, bindings);
-            report.link_ns = now(io) - before;
+            report.bytes_written = try exports.publish(a, io, snapshot, name, object, generated, self.header, bindings, &report.link_ns);
             return;
         }
-        const result = try publish(a, io, snapshot, name, object, bindings);
+        const result = try publish(a, io, snapshot, name, object, bindings, &report.link_ns);
         defer result.pin.close(io);
-        report.link_ns = result.link_ns;
         report.bytes_written = object.len + @embedFile("runtime.o").len + result.size;
         if (cmd == .run) {
             // Linux resolves this through the open descriptor, even after unlink.
@@ -178,8 +175,8 @@ pub const Session = struct {
     }
 };
 
-const Publication = struct { pin: std.Io.File, link_ns: i96, size: u64 };
-fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings) !Publication {
+const Publication = struct { pin: std.Io.File, size: u64 };
+fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings, link_ns: *i96) !Publication {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, "build");
     var nonce: [16]u8 = undefined;
@@ -193,15 +190,11 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     const output = try std.fs.path.join(a, &.{ "build", name });
     try cwd.writeFile(io, .{ .sub_path = obj, .data = object });
     try cwd.writeFile(io, .{ .sub_path = runtime, .data = @embedFile("runtime.o") });
-    const start = now(io);
     var argv: std.ArrayList(m.Str) = .empty;
     try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-pie", obj, runtime, "-o", exe });
     try bindings.sources(a, io, stage, &argv);
     try bindings.libraries(a, &argv);
-    var cc = try std.process.spawn(io, .{ .argv = argv.items });
-    defer cc.kill(io);
-    if (!(try cc.wait(io)).success()) return error.LinkFailed;
-    const link_ns = now(io) - start;
+    try exports.runLinkTool(io, argv.items, link_ns);
 
     // DESIGN §13: only serialize the final revision check and publication.
     // Pin the private inode *before* renaming. A later publisher can replace
@@ -215,7 +208,7 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     const size = (try pin.stat(io)).size;
     try cwd.rename(obj, cwd, "build/program.o", io);
     try cwd.rename(exe, cwd, output, io);
-    return .{ .pin = pin, .link_ns = link_ns, .size = size };
+    return .{ .pin = pin, .size = size };
 }
 
 test {
