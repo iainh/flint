@@ -1,6 +1,7 @@
 import flint/int
 import flint/string
 import flint/writer
+import lexer
 import syntax
 
 // src/frontend_reference.zig uses this same byte framing. A newline or NUL
@@ -12,17 +13,20 @@ fn record(w: writer.Writer, tag: String, line: Int, col: Int, value: String) -> 
     |> writer.write(":") |> writer.write(value) |> writer.write("\n")
 }
 
-pub fn tokens(path: String, ts: List(syntax.Token)) -> Result(String, String) {
+pub fn tokens(path: String, ts: lexer.Cursor) -> Result(String, String) {
   write_tokens(path, ts, record(writer.new(), "file", 1, 1, path))
 }
 
-fn write_tokens(path: String, ts: List(syntax.Token), w: writer.Writer) -> Result(String, String) {
-  case ts {
-    [] -> Ok(writer.finish(w))
-    [syntax.Token("error", message, l, c, _), .._] -> Error(syntax.diagnostic(path, syntax.Problem(l, c, message)))
-    [syntax.Token(tag, value, l, c, newline), ..tail] -> {
+fn write_tokens(path: String, ts: lexer.Cursor, w: writer.Writer) -> Result(String, String) {
+  case syntax.peek(ts) {
+    lexer.Token("error", message, l, c, _) -> Error(syntax.diagnostic(path, syntax.Problem(l, c, message)))
+    lexer.Token(tag, value, l, c, newline) -> {
       let start = case newline { True -> writer.write(w, "+") False -> w }
-      write_tokens(path, tail, record(start, tag, l, c, value))
+      let out = record(start, tag, l, c, value)
+      case tag {
+        "eof" -> Ok(writer.finish(out))
+        _ -> write_tokens(path, syntax.rest(ts), out)
+      }
     }
   }
 }

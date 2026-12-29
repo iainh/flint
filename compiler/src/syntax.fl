@@ -1,41 +1,37 @@
 import flint/int
 import flint/string
 import flint/writer
+import lexer
 
-// src/parser.zig measures columns in Unicode scalars, starting at one.
-// Preserve raw spelling and the newline flag for subtraction and patterns.
-pub type Token { Token(String, String, Int, Int, Bool) }
 pub type Problem { Problem(Int, Int, String) }
 
-// A persistent suffix is the parser cursor. Lookahead doesn't consume it.
-// The lexer always ends the stream with eof or a deferred lexical error.
-pub fn peek(ts: List(Token)) -> Token {
-  case ts { [t, .._] -> t [] -> Token("eof", "", 1, 1, False) }
+pub fn peek(ts: lexer.Cursor) -> lexer.Token {
+  case ts { lexer.Cursor(t, _, _, _, _) -> t }
 }
-pub fn rest(ts: List(Token)) -> List(Token) {
-  case ts { [_, ..tail] -> tail [] -> [] }
+pub fn rest(ts: lexer.Cursor) -> lexer.Cursor {
+  lexer.next(ts)
 }
-pub fn text(ts: List(Token)) -> String {
-  case peek(ts) { Token(_, s, _, _, _) -> s }
+pub fn text(ts: lexer.Cursor) -> String {
+  case peek(ts) { lexer.Token(_, s, _, _, _) -> s }
 }
-pub fn kind(ts: List(Token)) -> String {
-  case peek(ts) { Token(k, _, _, _, _) -> k }
+pub fn kind(ts: lexer.Cursor) -> String {
+  case peek(ts) { lexer.Token(k, _, _, _, _) -> k }
 }
-pub fn problem(ts: List(Token), message: String) -> Problem {
+pub fn problem(ts: lexer.Cursor, message: String) -> Problem {
   case peek(ts) {
-    Token("error", reason, l, c, _) -> Problem(l, c, reason)
-    Token(_, _, l, c, _) -> Problem(l, c, message)
+    lexer.Token("error", reason, l, c, _) -> Problem(l, c, reason)
+    lexer.Token(_, _, l, c, _) -> Problem(l, c, message)
   }
 }
 // Zig's advance lexes the next token before the caller validates the one
 // just consumed. Only that immediate lexical error takes precedence.
-pub fn after(ts: List(Token), issue: Problem) -> Problem {
-  case rest(ts) {
-    [Token("error", message, l, c, _), .._] -> Problem(l, c, message)
+pub fn after(ts: lexer.Cursor, issue: Problem) -> Problem {
+  case peek(rest(ts)) {
+    lexer.Token("error", message, l, c, _) -> Problem(l, c, message)
     _ -> issue
   }
 }
-pub fn expect(ts: List(Token), s: String) -> Result(List(Token), Problem) {
+pub fn expect(ts: lexer.Cursor, s: String) -> Result(lexer.Cursor, Problem) {
   case text(ts) == s {
     True -> Ok(rest(ts))
     False -> Error(problem(ts, string.concat("expected '", string.concat(s, "'"))))
@@ -45,25 +41,28 @@ pub fn expect(ts: List(Token), s: String) -> Result(List(Token), Problem) {
 // Kind, value, line, column and ordered children mirror the source tree in
 // src/model.zig. Each module supplies the path once for all its nodes.
 pub type Node { Node(String, String, Int, Int, List(Node)) }
-pub type Parsed { Parsed(Node, List(Token)) }
-pub type Many { Many(List(Node), List(Token)) }
-pub fn node(ts: List(Token), tag: String, value: String, children: List(Node)) -> Node {
-  case peek(ts) { Token(_, _, l, c, _) -> Node(tag, value, l, c, children) }
+pub type Parsed { Parsed(Node, lexer.Cursor) }
+pub type Many { Many(List(Node), lexer.Cursor) }
+pub fn node(ts: lexer.Cursor, tag: String, value: String, children: List(Node)) -> Node {
+  case peek(ts) { lexer.Token(_, _, l, c, _) -> Node(tag, value, l, c, children) }
 }
 
 // Parser.qualified keeps the first name's location. Most names have no
 // separator, so only allocate a writer when there is a second component.
-pub fn qualified(ts: List(Token), sep: String) -> Result(Parsed, Problem) {
+pub fn qualified(ts: lexer.Cursor, sep: String) -> Result(Parsed, Problem) {
   case kind(ts) {
-    "name" -> case text(rest(ts)) == sep {
-      False -> Ok(Parsed(node(ts, "name", text(ts), []), rest(ts)))
-      True -> parts(ts, rest(rest(ts)), sep, writer.write(writer.new(), text(ts)))
+    "name" -> {
+      let tail = rest(ts)
+      case text(tail) == sep {
+        False -> Ok(Parsed(node(ts, "name", text(ts), []), tail))
+        True -> parts(ts, rest(tail), sep, writer.write(writer.new(), text(ts)))
+      }
     }
     _ -> Error(problem(ts, "expected a name"))
   }
 }
 
-fn parts(start: List(Token), ts: List(Token), sep: String, prefix: writer.Writer) -> Result(Parsed, Problem) {
+fn parts(start: lexer.Cursor, ts: lexer.Cursor, sep: String, prefix: writer.Writer) -> Result(Parsed, Problem) {
   case kind(ts) {
     "name" -> {
       let name = prefix |> writer.write(sep) |> writer.write(text(ts))

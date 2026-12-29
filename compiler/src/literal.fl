@@ -4,11 +4,12 @@ import flint/list
 import flint/result
 import flint/string
 import flint/writer
+import lexer
 import syntax
 
 // src/runtime.c's fl_parse accumulates below zero. Give it the sign up
 // front so -9223372036854775808 never needs to fit as a positive Int.
-pub fn integer(ts: List(syntax.Token), negative: Bool) -> Result(syntax.Parsed, syntax.Problem) {
+pub fn integer(ts: lexer.Cursor, negative: Bool) -> Result(syntax.Parsed, syntax.Problem) {
   case syntax.kind(ts) {
     "number" -> {
       let digits = syntax.text(ts)
@@ -24,7 +25,7 @@ pub fn integer(ts: List(syntax.Token), negative: Bool) -> Result(syntax.Parsed, 
 
 // Like Parser.string in src/parser.zig, rely on the lexer to validate
 // escapes. Only split at ASCII backslashes, never inside a UTF-8 scalar.
-pub fn string_value(ts: List(syntax.Token)) -> Result(syntax.Parsed, syntax.Problem) {
+pub fn string_value(ts: lexer.Cursor) -> Result(syntax.Parsed, syntax.Problem) {
   let raw = syntax.text(ts)
   use body <- result.try(result.map_error(string.slice(raw, 1, string.byte_length(raw) - 2),
     fn(_) { syntax.problem(ts, "unterminated string") }))
@@ -66,14 +67,14 @@ fn decode(body: String, data: bytes.Bytes, start: Int, i: Int, out: writer.Write
   }
 }
 
-pub fn pattern(ts: List(syntax.Token), depth: Int) -> Result(syntax.Parsed, syntax.Problem) {
+pub fn pattern(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed, syntax.Problem) {
   case depth >= 256 {
     True -> Error(syntax.problem(ts, "nesting too deep"))
     False -> case syntax.peek(ts) {
-      syntax.Token(_, "[", _, _, _) -> cells(ts, syntax.rest(ts), depth + 1)
-      syntax.Token("string", _, _, _, _) -> string_value(ts)
-      syntax.Token("number", _, _, _, _) -> integer(ts, False)
-      syntax.Token(_, "-", _, _, _) -> {
+      lexer.Token(_, "[", _, _, _) -> cells(ts, syntax.rest(ts), depth + 1)
+      lexer.Token("string", _, _, _, _) -> string_value(ts)
+      lexer.Token("number", _, _, _, _) -> integer(ts, False)
+      lexer.Token(_, "-", _, _, _) -> {
         // Errors point to the digits, but the pattern starts at the sign.
         use parsed <- result.try(integer(syntax.rest(ts), True))
         case parsed {
@@ -82,11 +83,14 @@ pub fn pattern(ts: List(syntax.Token), depth: Int) -> Result(syntax.Parsed, synt
       }
       _ -> case syntax.qualified(ts, ".") {
         Error(e) -> Error(e)
-        Ok(syntax.Parsed(syntax.Node(_, name, l, c, _), [syntax.Token(_, "(", _, _, _), ..tail])) -> {
-          use args <- result.try(fields(tail, depth + 1, []))
-          case args { syntax.Many(nodes, rest) -> Ok(syntax.Parsed(syntax.Node("constructor", name, l, c, nodes), rest)) }
+        Ok(syntax.Parsed(node, tail)) -> case syntax.text(tail) {
+          "(" -> {
+            use args <- result.try(fields(syntax.rest(tail), depth + 1, []))
+            let name = case node { syntax.Node(_, value, _, _, _) -> value }
+            case args { syntax.Many(nodes, rest) -> Ok(syntax.Parsed(syntax.node(ts, "constructor", name, nodes), rest)) }
+          }
+          _ -> Ok(syntax.Parsed(node, tail))
         }
-        Ok(parsed) -> Ok(parsed)
       }
     }
   }
@@ -94,7 +98,7 @@ pub fn pattern(ts: List(syntax.Token), depth: Int) -> Result(syntax.Parsed, synt
 
 // Parser.args permits a final comma. Siblings share a depth, so use a
 // tail call rather than growing the stack with the width of a constructor.
-fn fields(ts: List(syntax.Token), depth: Int, acc: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
+fn fields(ts: lexer.Cursor, depth: Int, acc: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
   case syntax.text(ts) {
     ")" -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
     _ -> case pattern(ts, depth) {
@@ -113,7 +117,7 @@ fn fields(ts: List(syntax.Token), depth: Int, acc: List(syntax.Node)) -> Result(
 // DESIGN §11 and Parser.list: each implicit Cons adds a level, even in
 // a flat list. Its location is '[' for the first cell and the next token
 // thereafter. An explicit tail replaces the remaining cells, including Nil.
-fn cells(start: List(syntax.Token), ts: List(syntax.Token), depth: Int) -> Result(syntax.Parsed, syntax.Problem) {
+fn cells(start: lexer.Cursor, ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed, syntax.Problem) {
   case syntax.text(ts) {
     "]" -> Ok(syntax.Parsed(syntax.node(start, "constructor", "List$Nil", []), syntax.rest(ts)))
     _ -> {

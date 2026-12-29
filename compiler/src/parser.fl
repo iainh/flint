@@ -30,14 +30,14 @@ fn prepend(backwards: List(syntax.Node), tail: List(syntax.Node)) -> List(syntax
 
 // Zig's model.Module groups imports, types and functions, but task syntax
 // only becomes available after the import in the original source order.
-fn declarations(ts: List(syntax.Token), name: String, tasks: Bool, imports: List(syntax.Node),
+fn declarations(ts: lexer.Cursor, name: String, tasks: Bool, imports: List(syntax.Node),
                 data: List(syntax.Node), functions: List(syntax.Node)) -> Result(syntax.Node, syntax.Problem) {
   case syntax.peek(ts) {
-    syntax.Token("eof", _, _, _, _) -> {
+    lexer.Token("eof", _, _, _, _) -> {
       let children = prepend(imports, prepend(data, list.reverse(functions)))
       Ok(syntax.Node("module", name, 1, 1, children))
     }
-    syntax.Token(_, "import", _, _, _) -> case syntax.qualified(syntax.rest(ts), "/") {
+    lexer.Token(_, "import", _, _, _) -> case syntax.qualified(syntax.rest(ts), "/") {
       Error(e) -> Error(e)
       Ok(syntax.Parsed(syntax.Node(_, target, l, c, _), tail)) -> {
         let enabled = case target { "flint/task" -> True _ -> tasks }
@@ -54,7 +54,7 @@ fn declarations(ts: List(syntax.Token), name: String, tasks: Bool, imports: List
   }
 }
 
-fn declaration(ts: List(syntax.Token), tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
+fn declaration(ts: lexer.Cursor, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
   case types.attributes(ts, True) {
     Error(e) -> Error(e)
     Ok(syntax.Many(attrs, after)) -> {
@@ -75,7 +75,7 @@ fn declaration(ts: List(syntax.Token), tasks: Bool) -> Result(syntax.Parsed, syn
   }
 }
 
-fn function(ts: List(syntax.Token), tasks: Bool, flags: List(syntax.Node)) -> Result(syntax.Parsed, syntax.Problem) {
+fn function(ts: lexer.Cursor, tasks: Bool, flags: List(syntax.Node)) -> Result(syntax.Parsed, syntax.Problem) {
   case syntax.kind(ts) {
     "name" -> case types.params(syntax.rest(ts), 0) {
       Error(e) -> Error(e)
@@ -94,8 +94,8 @@ fn function(ts: List(syntax.Token), tasks: Bool, flags: List(syntax.Node)) -> Re
   }
 }
 
-fn finish(start: List(syntax.Token), tasks: Bool, flags: List(syntax.Node), header: List(syntax.Node),
-          body: List(syntax.Token)) -> Result(syntax.Parsed, syntax.Problem) {
+fn finish(start: lexer.Cursor, tasks: Bool, flags: List(syntax.Node), header: List(syntax.Node),
+          body: lexer.Cursor) -> Result(syntax.Parsed, syntax.Problem) {
   // src/parser.zig accepts a private native stub at the syntax stage.
   // The later foreign import pass checks which modules may supply one.
   let stub = case flags {
@@ -104,9 +104,13 @@ fn finish(start: List(syntax.Token), tasks: Bool, flags: List(syntax.Node), head
   }
   case expr.block(body, 0, tasks, stub) {
     Error(e) -> Error(e)
-    Ok(syntax.Parsed(block, tail)) -> case depth([block], 0) {
-      Error(e) -> Error(e)
-      Ok(_) -> Ok(syntax.Parsed(syntax.node(start, "fn", syntax.text(start), prepend(header, [block])), tail))
+    // Parser.advance reads past the closing brace before checkDepth runs.
+    Ok(syntax.Parsed(block, tail)) -> case syntax.peek(tail) {
+      lexer.Token("error", reason, l, c, _) -> Error(syntax.Problem(l, c, reason))
+      _ -> case depth([block], 0) {
+        Error(e) -> Error(e)
+        Ok(_) -> Ok(syntax.Parsed(syntax.node(start, "fn", syntax.text(start), prepend(header, [block])), tail))
+      }
     }
   }
 }

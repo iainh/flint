@@ -2,13 +2,14 @@ import flint/int
 import flint/list
 import flint/result
 import flint/string
+import lexer
 import literal
 import syntax
 import types
 
 // src/parser.zig (block, statements): the outer block owns the closing
 // brace. A use callback shares that brace, but must still end in a value.
-pub fn block(ts: List(syntax.Token), depth: Int, tasks: Bool, allow_stub: Bool) -> Result(syntax.Parsed, syntax.Problem) {
+pub fn block(ts: lexer.Cursor, depth: Int, tasks: Bool, allow_stub: Bool) -> Result(syntax.Parsed, syntax.Problem) {
   use inside <- result.try(syntax.expect(ts, "{"))
   case allow_stub {
     True -> case syntax.text(inside) {
@@ -19,7 +20,7 @@ pub fn block(ts: List(syntax.Token), depth: Int, tasks: Bool, allow_stub: Bool) 
   }
 }
 
-fn statements(start: List(syntax.Token), ts: List(syntax.Token), depth: Int, tasks: Bool, rev: List(syntax.Node)) -> Result(syntax.Parsed, syntax.Problem) {
+fn statements(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, tasks: Bool, rev: List(syntax.Node)) -> Result(syntax.Parsed, syntax.Problem) {
   case syntax.text(ts) {
     "}" -> case rev {
       [syntax.Node("stmt", "", _, _, _), .._] -> Ok(syntax.Parsed(syntax.node(start, "block", "", list.reverse(rev)), syntax.rest(ts)))
@@ -35,7 +36,7 @@ fn statements(start: List(syntax.Token), ts: List(syntax.Token), depth: Int, tas
       }
     }
     _ -> {
-      let next = syntax.rest(ts)
+      let next = case syntax.text(ts) { "let" -> syntax.rest(ts) _ -> ts }
       let binding = case syntax.text(ts) { "let" -> syntax.text(next) _ -> "" }
       let input = case syntax.text(ts) {
         "let" -> case syntax.kind(next) {
@@ -61,7 +62,7 @@ fn append(nodes: List(syntax.Node), tail: List(syntax.Node)) -> List(syntax.Node
 
 // DESIGN §§14–15: append the rest of the block as the provider's last
 // argument. Nested use statements therefore close from the inside out.
-fn use_call(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
+fn use_call(ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
   let next = syntax.rest(ts)
   case depth >= 256 {
     True -> Error(syntax.problem(next, "nesting too deep"))
@@ -91,7 +92,7 @@ fn use_call(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Pa
 
 // src/parser.zig (list): each implicit cons tail takes one nesting level.
 // An explicit spread supplies the tail itself, with no terminating Nil.
-fn cells(start: List(syntax.Token), ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
+fn cells(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
   case syntax.text(ts) {
     "]" -> Ok(syntax.Parsed(syntax.node(start, "call", "List$Nil", []), syntax.rest(ts)))
     _ -> {
@@ -124,11 +125,11 @@ fn cells(start: List(syntax.Token), ts: List(syntax.Token), depth: Int, tasks: B
   }
 }
 
-fn optional_comma(ts: List(syntax.Token)) -> List(syntax.Token) {
+fn optional_comma(ts: lexer.Cursor) -> lexer.Cursor {
   case syntax.text(ts) { "," -> syntax.rest(ts) _ -> ts }
 }
 
-fn arms(ts: List(syntax.Token), depth: Int, tasks: Bool, rev: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
+fn arms(ts: lexer.Cursor, depth: Int, tasks: Bool, rev: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
   case syntax.text(ts) {
     "}" -> case rev {
       [] -> Error(syntax.problem(ts, "expected a case arm"))
@@ -147,7 +148,7 @@ fn arms(ts: List(syntax.Token), depth: Int, tasks: Bool, rev: List(syntax.Node))
   }
 }
 
-fn match(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
+fn match(ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
   use parsed <- result.try(expression(syntax.rest(ts), depth, tasks))
   case parsed {
     syntax.Parsed(subject, rest) -> {
@@ -160,7 +161,7 @@ fn match(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Parse
   }
 }
 
-fn args(ts: List(syntax.Token), depth: Int, tasks: Bool, rev: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
+fn args(ts: lexer.Cursor, depth: Int, tasks: Bool, rev: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
   case syntax.text(ts) {
     ")" -> Ok(syntax.Many(list.reverse(rev), syntax.rest(ts)))
     _ -> case expression(ts, depth, tasks) {
@@ -176,7 +177,7 @@ fn args(ts: List(syntax.Token), depth: Int, tasks: Bool, rev: List(syntax.Node))
 
 // DESIGN §17 and src/parser.zig (callArgs): the pipe input already fills
 // the list slot. Only an imported task module requires the labelled limit.
-fn call_args(ts: List(syntax.Token), depth: Int, tasks: Bool, name: String, prefix: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
+fn call_args(ts: lexer.Cursor, depth: Int, tasks: Bool, name: String, prefix: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
   let limited = case name { "task.map_limit" -> tasks "task.try_map_limit" -> tasks _ -> False }
   let inside = syntax.rest(ts)
   case limited {
@@ -185,7 +186,7 @@ fn call_args(ts: List(syntax.Token), depth: Int, tasks: Bool, name: String, pref
   }
 }
 
-fn limited_args(ts: List(syntax.Token), depth: Int, rev: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
+fn limited_args(ts: lexer.Cursor, depth: Int, rev: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
   case rev {
     [work, input] -> {
       use colon <- result.try(syntax.expect(ts, "concurrency"))
@@ -212,7 +213,7 @@ fn limited_args(ts: List(syntax.Token), depth: Int, rev: List(syntax.Node)) -> R
 
 // src/parser.zig (taskGroup), DESIGN §17: map over generated indices so
 // workers evaluate only their own arm. The wildcard covers the last index.
-fn indices(ts: List(syntax.Token), count: Int, tail: syntax.Node) -> syntax.Node {
+fn indices(ts: lexer.Cursor, count: Int, tail: syntax.Node) -> syntax.Node {
   case count {
     0 -> tail
     _ -> {
@@ -222,7 +223,7 @@ fn indices(ts: List(syntax.Token), count: Int, tail: syntax.Node) -> syntax.Node
   }
 }
 
-fn group(start: List(syntax.Token), ts: List(syntax.Token), depth: Int, name: String, index: Int, rev: List(syntax.Node)) -> Result(syntax.Parsed, syntax.Problem) {
+fn group(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, name: String, index: Int, rev: List(syntax.Node)) -> Result(syntax.Parsed, syntax.Problem) {
   case syntax.text(ts) {
     "}" -> Error(syntax.after(ts, syntax.problem(start, "expected a task expression")))
     _ -> case expression(ts, depth, True) {
@@ -251,7 +252,7 @@ fn group(start: List(syntax.Token), ts: List(syntax.Token), depth: Int, name: St
   }
 }
 
-fn named(ts: List(syntax.Token), depth: Int, tasks: Bool, prefix: List(syntax.Node)) -> Result(syntax.Parsed, syntax.Problem) {
+fn named(ts: lexer.Cursor, depth: Int, tasks: Bool, prefix: List(syntax.Node)) -> Result(syntax.Parsed, syntax.Problem) {
   use parsed <- result.try(syntax.qualified(ts, "."))
   case parsed {
     syntax.Parsed(syntax.Node(_, name, _, _, _), rest) -> {
@@ -280,7 +281,7 @@ fn named(ts: List(syntax.Token), depth: Int, tasks: Bool, prefix: List(syntax.No
   }
 }
 
-fn lambda(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
+fn lambda(ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
   use params <- result.try(types.params(syntax.rest(ts), depth))
   case params {
     syntax.Many(items, rest) -> {
@@ -306,7 +307,7 @@ fn lambda(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Pars
 
 // src/parser.zig (primary), DESIGN §14: keep negation at the minus sign
 // for trap diagnostics. Only minInt lacks a representable positive child.
-fn negative(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
+fn negative(ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
   let next = syntax.rest(ts)
   case syntax.kind(next) {
     "number" -> {
@@ -332,20 +333,19 @@ fn negative(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Pa
   }
 }
 
-fn primary(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
-  let next = syntax.rest(ts)
+fn primary(ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
   case syntax.text(ts) {
-    "[" -> cells(ts, next, depth, tasks)
+    "[" -> cells(ts, syntax.rest(ts), depth, tasks)
     "-" -> negative(ts, depth, tasks)
     "case" -> match(ts, depth, tasks)
     "unsafe" -> {
-      use parsed <- result.try(block(next, depth, tasks, False))
+      use parsed <- result.try(block(syntax.rest(ts), depth, tasks, False))
       case parsed { syntax.Parsed(body, rest) -> Ok(syntax.Parsed(syntax.node(ts, "unsafe_block", "", [body]), rest)) }
     }
     "fn" -> lambda(ts, depth, tasks)
     "{" -> block(ts, depth, tasks, False)
     "(" -> {
-      use parsed <- result.try(expression(next, depth, tasks))
+      use parsed <- result.try(expression(syntax.rest(ts), depth, tasks))
       case parsed {
         syntax.Parsed(value, rest) -> {
           use end <- result.try(syntax.expect(rest, ")"))
@@ -364,7 +364,7 @@ fn primary(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Par
 
 // DESIGN §14: a pipe evaluates its input once as the first argument. Only
 // the explicit arguments nest, so a chain reuses the same parser depth.
-fn expression(ts: List(syntax.Token), depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
+fn expression(ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed, syntax.Problem) {
   case binary(ts, depth, tasks, 1) {
     Error(e) -> Error(e)
     Ok(parsed) -> pipes(parsed, depth, tasks)
@@ -385,25 +385,29 @@ fn pipes(parsed: syntax.Parsed, depth: Int, tasks: Bool) -> Result(syntax.Parsed
 
 type Operator { Op(String, Int) }
 
-// src/parser.zig (binary): newline followed by -1 starts a new statement,
-// but - 1 continues subtraction. A negative pattern can share an arm's line.
-fn minus(ts: List(syntax.Token)) -> Operator {
-  case ts {
-    [syntax.Token(_, _, line, col, newline), syntax.Token("number", _, l, c, _), ..rest] -> case syntax.text(rest) {
-      "->" -> Op("", 0)
-      _ -> case newline {
-        True -> case l == line {
-          True -> case c == col + 1 { True -> Op("", 0) False -> Op("sub", 3) }
-          False -> Op("sub", 3)
+// src/parser.zig (binary): a tight -1 after a newline starts a statement.
+// Otherwise peek past the number for a negative arm before parsing the RHS:
+// a lexer error there takes precedence over integer overflow.
+fn minus_boundary(ts: lexer.Cursor, next: lexer.Cursor) -> Result(Bool, syntax.Problem) {
+  case syntax.peek(next) {
+    lexer.Token("number", _, l, c, _) -> {
+      let tight = case syntax.peek(ts) {
+        lexer.Token(_, _, line, col, True) -> case l == line { True -> c == col + 1 False -> False }
+        _ -> False
+      }
+      case tight {
+        True -> Ok(True)
+        False -> case syntax.peek(syntax.rest(next)) {
+          lexer.Token("error", message, row, column, _) -> Error(syntax.Problem(row, column, message))
+          lexer.Token(_, text, _, _, _) -> Ok(text == "->")
         }
-        False -> Op("sub", 3)
       }
     }
-    _ -> Op("sub", 3)
+    _ -> Ok(False)
   }
 }
 
-fn operator(ts: List(syntax.Token)) -> Operator {
+fn operator(ts: lexer.Cursor) -> Operator {
   case syntax.text(ts) {
     "==" -> Op("eq", 1)
     "!=" -> Op("ne", 1)
@@ -412,7 +416,7 @@ fn operator(ts: List(syntax.Token)) -> Operator {
     ">" -> Op("gt", 2)
     ">=" -> Op("ge", 2)
     "+" -> Op("add", 3)
-    "-" -> minus(ts)
+    "-" -> Op("sub", 3)
     "*" -> Op("mul", 4)
     "/" -> Op("div", 4)
     "%" -> Op("rem", 4)
@@ -422,7 +426,7 @@ fn operator(ts: List(syntax.Token)) -> Operator {
 
 // Norvell, Parsing Expressions by Recursive Descent (precedence climbing):
 // parse only tighter operators on the right. Ties stay in the left fold.
-fn binary(ts: List(syntax.Token), depth: Int, tasks: Bool, minimum: Int) -> Result(syntax.Parsed, syntax.Problem) {
+fn binary(ts: lexer.Cursor, depth: Int, tasks: Bool, minimum: Int) -> Result(syntax.Parsed, syntax.Problem) {
   case depth >= 256 {
     True -> Error(syntax.problem(ts, "nesting too deep"))
     False -> case primary(ts, depth + 1, tasks) {
@@ -432,15 +436,23 @@ fn binary(ts: List(syntax.Token), depth: Int, tasks: Bool, minimum: Int) -> Resu
   }
 }
 
-fn climb(lhs: syntax.Node, ts: List(syntax.Token), depth: Int, tasks: Bool, minimum: Int) -> Result(syntax.Parsed, syntax.Problem) {
+fn climb(lhs: syntax.Node, ts: lexer.Cursor, depth: Int, tasks: Bool, minimum: Int) -> Result(syntax.Parsed, syntax.Problem) {
   case syntax.peek(ts) {
-    syntax.Token("error", message, l, c, _) -> Error(syntax.Problem(l, c, message))
+    lexer.Token("error", message, l, c, _) -> Error(syntax.Problem(l, c, message))
     _ -> case operator(ts) {
       Op(name, level) -> case level < minimum {
         True -> Ok(syntax.Parsed(lhs, ts))
-        False -> case binary(syntax.rest(ts), depth, tasks, level + 1) {
-          Error(e) -> Error(e)
-          Ok(syntax.Parsed(rhs, rest)) -> climb(syntax.node(ts, "binary", name, [lhs, rhs]), rest, depth, tasks, minimum)
+        False -> {
+          let next = syntax.rest(ts)
+          let boundary = case name { "sub" -> minus_boundary(ts, next) _ -> Ok(False) }
+          case boundary {
+            Error(e) -> Error(e)
+            Ok(True) -> Ok(syntax.Parsed(lhs, ts))
+            Ok(False) -> case binary(next, depth, tasks, level + 1) {
+              Error(e) -> Error(e)
+              Ok(syntax.Parsed(rhs, rest)) -> climb(syntax.node(ts, "binary", name, [lhs, rhs]), rest, depth, tasks, minimum)
+            }
+          }
         }
       }
     }
