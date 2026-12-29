@@ -1,0 +1,78 @@
+// cc -DFLINT_NO_MAIN tests/runtime.c src/runtime.c -o test-runtime
+#include "../src/rt.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <assert.h>
+#include <string.h>
+#include <unistd.h>
+
+#define TEXT(s) fl_literal(s, sizeof(s) - 1)
+
+static void check_release(void) {
+    Word chain = fl_make(7, 0, 0, NULL);
+    Word saved = 0;
+    for (int i = 0; i < 200000; i++) {
+        Word leaf = TEXT("leaf");
+        Word fields[] = {leaf, i, chain, fl_copy(leaf)};
+        chain = fl_make(3, 4, 13, fields);
+        if (i == 99999) saved = fl_copy(chain);
+    }
+    // Both branches become pending before either is scanned. Only the
+    // separately retained tail may survive the drop of the root.
+    Word fields[64] = {chain, -1};
+    fields[63] = fl_make(0, 1, 1, (Word[]){TEXT("right")});
+    fl_drop(fl_make(0, 64, (UINT64_C(1) << 63) | 1, fields));
+    assert(fl_tag(saved) == 3 && fl_field(saved, 1) == 99999);
+    Word leaf = fl_field(saved, 3);
+    fl_drop(saved);
+    assert(fl_str_eq(leaf, TEXT("leaf")));
+}
+
+static void check_decimal(void) {
+    const Word values[] = {INT64_MIN, INT64_MAX, -199, 0, 200};
+    for (size_t i = 0; i < sizeof values / sizeof *values; i++) {
+        Word result = fl_parse(fl_to_string(values[i]));
+        assert(fl_tag(result) == 0 && fl_field(result, 0) == values[i]);
+        fl_drop(result);
+    }
+    Word result = fl_parse(TEXT("+002"));
+    assert(fl_tag(result) == 0 && fl_field(result, 0) == 2);
+    fl_drop(result);
+    Word bad[] = {TEXT(""), TEXT("-"), TEXT("+"), TEXT(" 1"), TEXT("2 "), TEXT("1\0x"),
+                  TEXT("9223372036854775808"), TEXT("-9223372036854775809")};
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
+        result = fl_parse(bad[i]);
+        assert(fl_tag(result) == 1);
+        fl_drop(result);
+    }
+}
+
+static void check_lines(void) {
+    const char input[] = "\n\xc2\x80\0\xe0\xa0\x80\xf4\x8f\xbf\xbf\r\n"
+                         "\xc0\x80\n\xe0\x80\x80\n\xed\xa0\x80\n\xf0\x80\x80\x80\n"
+                         "\xf4\x90\x80\x80\n\xc2\n\xe1x\x80\nlast";
+    int fds[2];
+    assert(pipe(fds) == 0);
+    assert(write(fds[1], input, sizeof input - 1) == sizeof input - 1);
+    close(fds[1]);
+    assert(dup2(fds[0], STDIN_FILENO) == STDIN_FILENO);
+    close(fds[0]);
+    Word expected[] = {TEXT(""), TEXT("\xc2\x80\0\xe0\xa0\x80\xf4\x8f\xbf\xbf"),
+                       0, 0, 0, 0, 0, 0, 0, TEXT("last"), 0};
+    for (size_t i = 0; i < sizeof expected / sizeof *expected; i++) {
+        Word result = fl_read_line();
+        assert(fl_tag(result) == !expected[i]);
+        if (expected[i]) assert(fl_str_eq(fl_field(result, 0), expected[i]));
+        fl_drop(result);
+    }
+}
+
+int main(void) {
+    check_release();
+    check_decimal();
+    check_lines();
+    assert(fl_str_eq(fl_concat(TEXT("a\0"), TEXT("b")), TEXT("a\0b")));
+    assert(!fl_str_eq(TEXT("a\0b"), TEXT("a\0c")));
+    return 0;
+}
