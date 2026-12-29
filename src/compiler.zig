@@ -69,6 +69,7 @@ pub const Session = struct {
     library: bool = false,
     header: bool = false,
     release: bool = false,
+    run_args: []const m.Str = &.{},
 
     pub fn init(io: std.Io, editor: bool) Session {
         return .{ .io = io, .editor = editor, .cache = Cache.init(io, !editor) };
@@ -178,9 +179,14 @@ pub const Session = struct {
         defer result.pin.close(io);
         report.bytes_written = result.size;
         if (cmd == .run) {
+            // execve(2): argv[0] names the program. Pass the remaining strings
+            // directly, without shell parsing or including Flint's options.
+            const argv = try a.alloc(m.Str, 1 + self.run_args.len);
+            argv[0] = name;
+            @memcpy(argv[1..], self.run_args);
             // Linux resolves this through the open descriptor, even after unlink.
             // Never retry via build/<name>: it might now be someone else's build.
-            return std.process.replace(io, .{ .exe = .{ .file = result.pin }, .argv = &.{name} });
+            return std.process.replace(io, .{ .exe = .{ .file = result.pin }, .argv = argv });
         }
     }
 };

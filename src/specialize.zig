@@ -261,6 +261,7 @@ const Check = struct {
             const path = c.mods[f.mod].path;
             const name = f.decl.name;
             const external = eq(path, "<clang>") or eq(path, "<flint/task>") or
+                (eq(path, "<flint/args>") and eq(name, "matches")) or
                 (eq(path, "<sqlite>") and std.mem.startsWith(u8, name, "sql_")) or
                 (eq(path, "<flint/array>") and std.mem.startsWith(u8, name, "array_")) or
                 (eq(path, "<raylib>") and std.mem.startsWith(u8, name, "ray_"));

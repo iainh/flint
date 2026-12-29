@@ -22,6 +22,7 @@ Word fl_field(Word box, Word index);
 Word fl_copy(Word owner);
 void fl_drop(Word owner);
 Word fl_read_line(void);
+Word fl_args_matches(Word value);
 Word fl_parse(Word string);
 Word fl_print(Word string);
 Word fl_println(Word string);

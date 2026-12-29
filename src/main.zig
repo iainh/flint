@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: flint build [--release] [--target x86_64-linux-gnu|aarch64-linux-musl] [--lib [--header]] [--timings] | run [--release] | interpret | core | owned | watch [--stdio] | editor\n", .{});
+    std.debug.print("usage: flint build [--release] [--target x86_64-linux-gnu|aarch64-linux-musl] [--lib [--header]] [--timings] | run [--release] [-- args...] | interpret | core | owned | watch [--stdio] | editor\n", .{});
     return 2;
 }
 
@@ -34,6 +34,10 @@ fn dispatch(init: std.process.Init) !u8 {
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
+        if (cmd == .run and eql(u8, arg, "--")) {
+            session.run_args = args[i + 1 ..];
+            break;
+        }
         if (eql(u8, arg, "--release") and !session.release and (cmd == .build or cmd == .run)) {
             session.release = true;
             continue;

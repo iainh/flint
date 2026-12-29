@@ -1,0 +1,4 @@
+// True only when the program received exactly one argument equal to value.
+// The executable name does not count.
+@native_only @no_suspend
+pub fn matches(value: String) -> Bool {}

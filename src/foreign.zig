@@ -200,7 +200,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         try modules.append(a, mod);
     }
     // Visit dependants first so importing set also pulls in its dictionary.
-    inline for (.{ "task", "result", "set", "dict", "key", "list", "array" }) |name| {
+    inline for (.{ "args", "task", "result", "set", "dict", "key", "list", "array" }) |name| {
         if (needed.contains("flint/" ++ name)) {
             const mod = try parse(a, d, "flint/" ++ name, "<flint/" ++ name ++ ">", @embedFile(name ++ ".fl"));
             for (mod.imports) |imp| try needed.put(a, imp.name, {});

@@ -322,6 +322,21 @@ Word fl_print(Word string) { return output(stdout, string, 0); }
 Word fl_println(Word string) { return output(stdout, string, 1); }
 Word fl_eprintln(Word string) { return output(stderr, string, 1); }
 
+// C17 §5.1.2.2.1: argv strings live until program termination. Borrow the
+// sole argument before starting Flint; a null pointer differs from "".
+static const char *sole_arg;
+
+Word fl_args_matches(Word value) {
+    String *s = (String *)value;
+    Word matches = sole_arg && strlen(sole_arg) == s->len &&
+                   memcmp(sole_arg, s->bytes, s->len) == 0;
+    fl_drop(value);
+    return matches;
+}
+
 #ifndef FLINT_NO_MAIN
-int main(void) { return (int)fl_main(); }
+int main(int argc, char **argv) {
+    if (argc == 2) sole_arg = argv[1];
+    return (int)fl_main();
+}
 #endif
