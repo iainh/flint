@@ -1,0 +1,29 @@
+#ifndef FLINT_POOL_H
+#define FLINT_POOL_H
+
+typedef struct FlGroup FlGroup;
+
+// Process-wide CPU permits. Set FLINT_WORKERS before the first pool call.
+int fl_workers(void);
+
+// Only the owner starts, waits and joins. Join every nested group before
+// returning from its enclosing callback. Creation returns NULL on failure.
+FlGroup *fl_group_new(void);
+
+// 1 admits a child; 0 publishes nothing and cancels the group. The owner
+// keeps contexts stable through join and disposes them even on
+// refusal. Cancellation can skip queued callbacks. Claimed callbacks run
+// through cleanup and can poll for cancellation (including from ancestors).
+int fl_group_start(FlGroup *group, void (*run)(void *), void *ctx);
+void fl_group_cancel(FlGroup *group);
+int fl_group_cancelled(FlGroup *group);
+
+// Wait for one admitted child to finish or be skipped. Only children waited
+// on individually need unique ctx values. Admission stays open unless
+// cancelled. Check cancellation before reading a result slot.
+void fl_group_wait(FlGroup *group, void *ctx);
+
+// Close admission, drain all children and free the group. 0 means cancelled.
+int fl_group_join(FlGroup *group);
+
+#endif
