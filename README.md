@@ -49,9 +49,13 @@ printf '200 100 -199 0\n' | FLINT_WORKERS=1 flint run --release
 
 Both commands print `taxes=26,13,-25,0`. The [driver](examples/batch/src/main.fl) reads signed integers separated by whitespace until EOF. It prints nothing until all the taxes are ready. `concurrency: 2` limits the batch to two active callbacks, including cleanup. `FLINT_WORKERS` sets the process-wide CPU budget (1–256). A worker waiting for a child can run that child itself, so nested calls work with one permit.
 
-Import `flint/task` in an executable. The [task API](src/task.fl) currently works with integers. Both `task.map(items, work)` and `task.all { first(), second() }` return `Result(List(Int), task.RuntimeFailure)` in input order. `task.map_limit(items, work, concurrency: n)` rejects a non-positive limit even for `[]`. The `try_map`, `try_map_limit` and `try_all` variants take work that returns `Result(Int, Int)`. The first observed child error stops admission. The group waits for running callbacks to finish before returning `Error(task.ChildFailed(code))`.
+Import `flint/task` in an executable. The [task API](src/task.fl) lets `task.map(items, work)` turn a `List(a)` into a `Result(List(b), task.RuntimeFailure)`. Results follow input order. `task.all { first(), second() }` preserves expression order and requires both expressions to return the same type. `task.map_limit(items, work, concurrency: n)` rejects a non-positive limit even for `[]`.
 
-For dependent work, use `task.scope(fn(s) { ... })`. Bind each `task.start(s, fn() { ... })` to a local name. Every branch must call `task.await` or `task.discard` exactly once per handle. Discarding a result still leaves the scope responsible for joining the child. Both `await` and the scope body return `Result(Int, task.RuntimeFailure)`. See the [dependent calculation](tests/tasks.py).
+Choose how to handle application errors. If `parse` returns `Result(Module, Diagnostic)`, `task.map(sources, parse)` keeps every result so you can [print diagnostics in source order](tests/generic_tasks.py). `task.try_map(sources, parse)` returns `Result(List(Module), task.Failure(Diagnostic))`. The first observed error stops new work. The group waits for running callbacks before returning `Error(task.ChildFailed(diagnostic))`. `try_map_limit` and `try_all` follow the same rule. `task.RuntimeFailure` still means `task.Failure(Int)`.
+
+For dependent work, use `task.scope(fn(s) { ... })`. Bind each `task.start(s, fn() { ... })` to a local name. Children in one scope can return different types. For a child returning `String`, `task.await` returns `Result(String, task.RuntimeFailure)`. Every branch must await or discard each handle exactly once. The scope still joins discarded children. See the [dependent calculation](tests/tasks.py).
+
+Workers can exchange strings, lists, arrays and user-defined data. Flint rejects SQLite handles, task rights and functions inside worker inputs, outputs and errors. Worker callbacks can capture values that Flint can prove safe to share.
 
 In programs that import `flint/task`, standard I/O can block the last CPU worker. Flint infers `@native_only` for private helpers such as `print_taxes` and for private functions that call them. Mark public callers such as `main` explicitly. Passing `print_taxes` to a worker-safe callback slot would still fail even inside a native-only function. The Core interpreter and `--lib` do not run tasks.
 
@@ -195,6 +199,8 @@ EOF
 Use a `flint.toml` with a quoted `name` and optional `version`, as in [receipt](examples/receipt/flint.toml). Put `pub fn main() -> Int` or `pub fn main() -> Nil` in `src/main.fl`. An `Int` sets the process exit status. `Nil` means success. Import `src/shop/price.fl` as `import shop/price` and call its public functions as `price.name(...)`.
 
 Every public function needs parameter and return types. Module functions such as `pub fn id(x: a) -> a { x }` can take a different type at each call. A local `let f = id` fixes one type for `f`. Constructors take up to 64 positional fields. Match variants with `case`, including `Ok(value)` and `Error(reason)` for `Result`. The [receipt source](examples/receipt/src/main.fl) shows the I/O, integer and string modules.
+
+Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(Tree(a), Tree(a)) }`. A `Tree(String)` has strings at its leaves. Each recursive branch keeps the same element type. Flint rejects definitions that require an unbounded set of types, such as `type Bad(a) { More(Bad(List(a))) }`.
 
 ## Validate the compiler
 

@@ -1404,7 +1404,7 @@ For a version that reads a number from the terminal and opens a database file tw
 
 At closing time, the cinema has sold three tickets at $12 each and two bags of popcorn at $5 each. We can work out the ticket sales without knowing how much popcorn we sold. The two calculations are independent.
 
-Flint lets us group independent calculations with `task.all`. We’ll use cents because the [task module](src/task.fl) currently works with integers. These calculations are small enough to check by hand. In a real program, starting tasks for two multiplications would cost more than doing the arithmetic ourselves.
+Flint lets us group independent calculations with `task.all`. Each expression in the group must return the same type. We’ll use whole cents so we can check the arithmetic by hand. In a real program, starting tasks for two multiplications would cost more than doing the arithmetic ourselves.
 
 Keep the booking program in `tickets` and start a new project alongside it. From the `tickets` directory, run:
 
@@ -1556,6 +1556,8 @@ $ flint run
 ```
 
 Like `list.map`, `task.map` applies a function to each item and keeps the results in input order. Unlike `list.map`, it can run several calls at once and returns a `Result`. We’ve put the printing and error messages in `report` so we can try different ways of running the same batch.
+
+The input and output types can differ. For example, if `format_sales` takes an `Int` and returns a `String`, `task.map(counts, format_sales)` gives us a `Result(List(String), task.RuntimeFailure)`. We’d change `report` to print those strings instead of integers.
 
 ### Limit one batch
 
