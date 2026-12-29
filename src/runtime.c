@@ -219,6 +219,54 @@ Word fl_literal(const char *bytes, Word len) {
     return (Word)s;
 }
 
+// DESIGN §§22–24: the header owns one flat allocation, with no child
+// references. As for Array, an exclusive owner may edit it in place.
+typedef struct {
+    Header header;
+    size_t len, capacity;
+    char bytes[];
+} Writer;
+
+Word fl_writer_new(void) {
+    Writer *w = allocate(sizeof(Writer), 0);
+    w->len = w->capacity = 0;
+    return (Word)w;
+}
+
+Word fl_writer_write(Word buffer, Word text) {
+    Writer *w = (Writer *)buffer;
+    String *s = (String *)text;
+    if (!s->len) {
+        fl_drop(text);
+        return buffer;
+    }
+    if (s->len > INT64_MAX - w->len) fl_trap("writer", 0, 0, "output too large");
+    size_t end = w->len + s->len;
+    if (end > w->capacity || atomic_load_explicit(&w->header.refs, memory_order_acquire) != 1) {
+        // Double on growth, not on a fork. Repeatedly extending the same
+        // saved prefix must not double the capacity of every new snapshot.
+        size_t capacity = w->capacity ? w->capacity : 64;
+        while (capacity < end) capacity *= 2;
+        Writer *next = allocate(sizeof(Writer) + capacity, 0);
+        next->capacity = capacity;
+        next->len = w->len;
+        if (w->len) memcpy(next->bytes, w->bytes, w->len);
+        fl_drop(buffer);
+        w = next;
+    }
+    memcpy(w->bytes + w->len, s->bytes, s->len);
+    w->len = end;
+    fl_drop(text);
+    return (Word)w;
+}
+
+Word fl_writer_finish(Word buffer) {
+    Writer *w = (Writer *)buffer;
+    Word result = fl_literal(w->len ? w->bytes : "", (Word)w->len);
+    fl_drop(buffer);
+    return result;
+}
+
 Word fl_concat(Word a, Word b) {
     String *x = (String *)a, *y = (String *)b;
     if (x->len > SIZE_MAX - y->len) fl_trap("runtime", 0, 0, "string too large");
@@ -322,21 +370,37 @@ Word fl_print(Word string) { return output(stdout, string, 0); }
 Word fl_println(Word string) { return output(stdout, string, 1); }
 Word fl_eprintln(Word string) { return output(stderr, string, 1); }
 
-// C17 §5.1.2.2.1: argv strings live until program termination. Borrow the
-// sole argument before starting Flint; a null pointer differs from "".
-static const char *sole_arg;
+// C17 §5.1.2.2.1: argv strings live until program termination. Keep the
+// vector read-only after startup and leave argv[0] out of both APIs.
+static int arg_count;
+static char **arguments;
+
+Word fl_args_all(void) {
+    Word list = fl_make(0, 0, 0, NULL);
+    for (int i = arg_count - 1; i > 0; --i) {
+        const char *s = arguments[i];
+        size_t n = strlen(s);
+        if (!fl_valid_utf8((const unsigned char *)s, n)) {
+            fl_drop(list);
+            return error_result("argument is not valid UTF-8");
+        }
+        list = fl_make(1, 2, 3, (Word[]){fl_literal(s, (Word)n), list});
+    }
+    return fl_make(0, 1, 1, &list);
+}
 
 Word fl_args_matches(Word value) {
     String *s = (String *)value;
-    Word matches = sole_arg && strlen(sole_arg) == s->len &&
-                   memcmp(sole_arg, s->bytes, s->len) == 0;
+    Word matches = arg_count == 2 && strlen(arguments[1]) == s->len &&
+                   memcmp(arguments[1], s->bytes, s->len) == 0;
     fl_drop(value);
     return matches;
 }
 
 #ifndef FLINT_NO_MAIN
 int main(int argc, char **argv) {
-    if (argc == 2) sole_arg = argv[1];
+    arg_count = argc;
+    arguments = argv;
     return (int)fl_main();
 }
 #endif

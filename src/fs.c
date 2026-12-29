@@ -1,0 +1,171 @@
+#define _POSIX_C_SOURCE 200809L
+#include "rt.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int check_path(Word path) {
+    const char *s = fl_bytes(path);
+    size_t len = fl_length(path);
+    if (memchr(s, 0, len)) return EINVAL;
+    return fl_valid_utf8((const unsigned char *)s, len) ? 0 : EILSEQ;
+}
+
+// Result owns its payload except for Ok(Nil). A localized system message
+// need not use UTF-8, even when all the caller's paths do.
+static Word result(int error, Word value) {
+    if (error) {
+        const char *message = strerror(error);
+        if (!fl_valid_utf8((const unsigned char *)message, strlen(message)))
+            message = "filesystem error";
+        value = fl_literal(message, strlen(message));
+    }
+    return fl_make(error != 0, 1, value != 0, &value);
+}
+
+Word fl_fs_read(Word path) {
+    int error = check_path(path);
+    char *data = NULL;
+    size_t len = 0, capacity = 0;
+    if (!error) {
+        int fd = open(fl_bytes(path), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) error = errno;
+        // POSIX read(3p): a short read is not EOF. Do not assume the file
+        // is seekable or that its reported size matches the available data.
+        while (!error) {
+            if (len == capacity) {
+                if (capacity > INT64_MAX / 2) {
+                    error = EFBIG;
+                    break;
+                }
+                capacity = capacity ? 2 * capacity : 8192;
+                char *next = realloc(data, capacity);
+                if (!next) {
+                    error = ENOMEM;
+                    break;
+                }
+                data = next;
+            }
+            ssize_t n = read(fd, data + len, capacity - len);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                error = errno;
+                break;
+            }
+            if (!n) break;
+            len += n;
+        }
+        if (fd >= 0 && close(fd) && !error) error = errno;
+    }
+    fl_drop(path);
+    Word bytes = error ? 0 : fl_literal(data, len);
+    free(data);
+    return result(error, bytes);
+}
+
+Word fl_fs_write(Word path, Word data) {
+    int error = check_path(path);
+    if (!error) {
+        int fd = open(fl_bytes(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+        if (fd < 0) error = errno;
+        size_t len = fl_length(data), offset = 0;
+        while (!error && offset < len) {
+            ssize_t n = write(fd, fl_bytes(data) + offset, len - offset);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) error = n ? errno : EIO;
+            else offset += n;
+        }
+        // Linux close(2): report delayed write errors, but never retry a
+        // close. Another thread may already have reused the descriptor.
+        if (fd >= 0 && close(fd) && !error) error = errno;
+    }
+    fl_drop(path);
+    fl_drop(data);
+    return result(error, 0);
+}
+
+static int compare_names(const void *a, const void *b) {
+    return strcmp(fl_bytes(*(const Word *)a), fl_bytes(*(const Word *)b));
+}
+
+Word fl_fs_list(Word path) {
+    int error = check_path(path);
+    DIR *dir = NULL;
+    if (!error) {
+        dir = opendir(fl_bytes(path));
+        if (!dir) error = errno;
+    }
+    fl_drop(path);
+    Word *names = NULL;
+    size_t len = 0, capacity = 0;
+    while (!error) {
+        // POSIX readdir(3p): NULL also means end of directory. Copy each
+        // name before the next call can overwrite the borrowed entry.
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            error = errno;
+            break;
+        }
+        const char *s = entry->d_name;
+        if (!strcmp(s, ".") || !strcmp(s, "..")) continue;
+        size_t n = strlen(s);
+        if (!fl_valid_utf8((const unsigned char *)s, n)) {
+            error = EILSEQ;
+            break;
+        }
+        if (len == capacity) {
+            if (capacity > SIZE_MAX / sizeof *names / 2) {
+                error = EOVERFLOW;
+                break;
+            }
+            capacity = capacity ? capacity * 2 : 16;
+            Word *next = realloc(names, capacity * sizeof *names);
+            if (!next) {
+                error = ENOMEM;
+                break;
+            }
+            names = next;
+        }
+        names[len++] = fl_literal(s, n);
+    }
+    if (dir && closedir(dir) && !error) error = errno;
+    Word list = 0;
+    if (error) {
+        while (len) fl_drop(names[--len]);
+    } else {
+        if (len > 1) qsort(names, len, sizeof *names, compare_names);
+        list = fl_make(0, 0, 0, NULL);
+        while (len) list = fl_make(1, 2, 3, (Word[]){names[--len], list});
+    }
+    free(names);
+    return result(error, list);
+}
+
+Word fl_fs_mkdir(Word path) {
+    int error = check_path(path);
+    if (!error && mkdir(fl_bytes(path), 0777)) error = errno;
+    fl_drop(path);
+    return result(error, 0);
+}
+
+Word fl_fs_remove(Word path) {
+    int error = check_path(path);
+    if (!error && remove(fl_bytes(path))) error = errno;
+    fl_drop(path);
+    return result(error, 0);
+}
+
+Word fl_fs_rename(Word source, Word destination) {
+    int error = check_path(source);
+    if (!error) error = check_path(destination);
+    if (!error && rename(fl_bytes(source), fl_bytes(destination))) error = errno;
+    fl_drop(source);
+    fl_drop(destination);
+    return result(error, 0);
+}

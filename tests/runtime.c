@@ -151,7 +151,22 @@ static void check_lines(void) {
     }
 }
 
+static void check_writer(void) {
+    Word prefix = fl_writer_write(fl_writer_new(), TEXT("a\0"));
+    Word left = fl_writer_write(fl_copy(prefix), TEXT("b"));
+    Word right = fl_writer_write(prefix, TEXT("c"));
+    assert(fl_str_eq(fl_writer_finish(left), TEXT("a\0b")));
+    assert(fl_str_eq(fl_writer_finish(right), TEXT("a\0c")));
+    Word w = fl_writer_new();
+    for (int i = 0; i < 100000; ++i) w = fl_writer_write(w, TEXT("xyz"));
+    Word text = fl_writer_finish(w);
+    assert(fl_length(text) == 300000);
+    for (int i = 0; i < 300000; ++i) assert(fl_bytes(text)[i] == "xyz"[i % 3]);
+    fl_drop(text);
+}
+
 int main(void) {
+    check_writer();
     check_release();
     check_lists();
     check_arrays();
