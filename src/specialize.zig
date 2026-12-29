@@ -32,6 +32,11 @@ const Type = struct {
     fn variable(t: Ty) bool {
         return t.rigid or t.name.len == 0;
     }
+    fn displayName(t: Ty) Str {
+        // The 0: marker bypasses import lookup for resolved types. Keep
+        // the module qualifier to distinguish same-named types in errors.
+        return if (std.mem.startsWith(u8, t.name, "0:")) t.name[2..] else t.name;
+    }
     fn contains(t: Ty, v: Ty) bool {
         const r = t.root();
         if (r == v) return true;
@@ -122,8 +127,8 @@ const Check = struct {
             return;
         }
         if (v.name.len == 0) return c.unify(loc, v, u);
-        if (u.rigid or v.rigid) return c.d.fail(loc, "type mismatch: rigid type variable cannot unify '{s}' with '{s}'", .{ u.name, v.name });
-        if (!eq(u.name, v.name) or u.args.len != v.args.len) return c.d.fail(loc, "type mismatch: expected {s}, got {s}", .{ u.name, v.name });
+        if (u.rigid or v.rigid) return c.d.fail(loc, "type mismatch: rigid type variable cannot unify '{s}' with '{s}'", .{ u.displayName(), v.displayName() });
+        if (!eq(u.name, v.name) or u.args.len != v.args.len) return c.d.fail(loc, "type mismatch: expected {s}, got {s}", .{ u.displayName(), v.displayName() });
         for (u.args, v.args) |l, r| try c.unify(loc, l, r);
     }
     // During inference, copy only the quantified variables. During emission
@@ -451,7 +456,13 @@ const Body = struct {
                 }
                 const sig = use.sig.root();
                 if (!eq(sig.name, "fn")) return c.d.fail(loc, "'{s}' is not callable", .{x.name});
-                if (sig.args.len != x.args.len + 1) return c.d.fail(loc, "'{s}' expects {d} arguments, got {d}", .{ x.name, sig.args.len - 1, x.args.len });
+                if (sig.args.len != x.args.len + 1) {
+                    // foreign.zig marks uppercase C names with an unspellable
+                    // leading digit so they aren't treated as constructors.
+                    const name = if (std.mem.find(u8, x.name, ".0")) |dot| try fmt(c.a, "{s}{s}", .{ x.name[0 .. dot + 1], x.name[dot + 2 ..] }) else x.name;
+                    const arity = sig.args.len - 1;
+                    return c.d.fail(loc, "'{s}' expects {d} argument{s}, got {d}", .{ name, arity, if (arity == 1) "" else "s", x.args.len });
+                }
                 for (x.args, 0..) |arg, i| {
                     const actual = try b.expr(arg);
                     const expected = sig.args[i];

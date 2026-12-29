@@ -125,6 +125,8 @@ import flint/io
 @native_only @no_suspend
 pub fn main() -> Nil { io.println_int(unsafe { lib.Convert(65) + lib.convert(98) + lib.Convert(67) }) }''')
         self.assertEqual(self.invoke(FLINT, 'run'), ('262\n', ''))  # a + B + c
+        self.main.write_text(self.main.read_text().replace('Convert(65)', 'Convert()'))
+        self.assertIn("'lib.Convert' expects 1 argument, got 0", self.invoke(FLINT, 'build', status=1)[1])
         self.main.write_text('fn Abs() -> Int { 1 }\npub fn main() -> Int { 0 }')
         self.assertIn('uppercase', self.invoke(FLINT, 'build', status=1)[1])
 
