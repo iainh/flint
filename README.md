@@ -1,6 +1,6 @@
 # Flint
 
-Flint 0.5.1 compiles a small, typed language to native Linux x86-64 executables and C libraries. Development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the same checked program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
+Flint runs on x86-64 Linux and builds native executables for x86-64 and ARM64 Linux. Development builds emit x86-64 ELF objects directly and reuse machine code across builds. Release builds optimize the same checked program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
 
 ## Run the receipt calculator
 
@@ -18,6 +18,19 @@ Expect `tax=26 total=226`. The input is a signed decimal number of cents. Invali
 `flint build --timings` reports nanoseconds on stderr and writes `build/receipt` and `build/program.o`. `flint run` always rebuilds. If the sources change during linking, rerun the command. `flint interpret` evaluates the checked Core program without linking. `flint core` and `flint owned` print the two verified forms.
 
 In a block, `-1` at the start of a new line starts a separate expression. If `count()` returns 5, a line containing `count()` followed by a line containing `-1` now gives −1. Write `count() - 1` for subtraction. Inline `count()-1` and a continuation line starting with `- 1` or `-x` still subtract.
+
+## Cross-compile the calculator for ARM64 Linux
+
+Keep Zig 0.17.1 and Clang 15 or later with AArch64 support on `PATH`. Install `qemu-user` to run ARM64 binaries on x86-64. From `examples/receipt`:
+
+```sh
+flint build --release --target aarch64-linux-musl
+printf '200\n' | qemu-aarch64 build/aarch64-linux-musl/release/receipt
+```
+
+Expect `tax=26 total=226`. You can copy `receipt` to ARM64 Linux and run it directly. Flint embeds the ARM64 runtime and uses `zig cc` to link musl statically. The first link can take longer while Zig builds its libc cache. The target machine needs neither Flint nor a dynamic loader.
+
+ARM64 supports release executables and scalar C imports from local and musl headers. External link libraries, `--lib` and `flint run` remain host-only. Run `flint build` again to return to x86-64. The host output stays in `build/receipt` and both targets can share the cache directory.
 
 ## Look up a user in SQLite
 
@@ -112,7 +125,11 @@ python3 bench/clean.py zig-out/bin/flint --compare
 python3 bench/incremental.py zig-out/bin/flint
 ```
 
-The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds. The separate window tests need raylib, Xvfb, `xauth`, `xdotool`, ImageMagick's `import` and software OpenGL. Run them before releasing:
+The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds.
+
+Run `zig build test-arm64` with `qemu-aarch64` and `readelf` on `PATH`. To repeat the receipt, signed arithmetic and C calling convention tests on ARM64 hardware, run `python3 tests/arm64.py zig-out/bin/flint --prepare build/arm-checks`. Copy the entire `build/arm-checks` directory to ARM64 Linux, preserving execute permissions, then run `python3 arm-checks/arm64.py --native` there.
+
+The separate window tests need raylib, Xvfb, `xauth`, `xdotool`, ImageMagick's `import` and software OpenGL. Run them before releasing:
 
 ```sh
 zig build test-tiles

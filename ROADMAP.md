@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint 0.5 paints tiles and restores saved edits in a native raylib window.** The next release targets the receipt calculator on ARM64 Linux.
+**Flint cross-compiles the receipt calculator for ARM64 Linux.** The remaining 0.6 release check is to run the test binaries directly on ARM64 Linux.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -100,14 +100,18 @@ flint run
 
 ## 0.6 · Run the calculator on ARM64 Linux
 
-Cross-compile `receipt` with LLVM, the AArch64 Linux musl toolchain and a matching precompiled runtime. Separate target layouts, C imports, objects and link inputs in the cache. Start with a static executable so this test needs no target libraries on the host.
+- [x] Cross-compile `receipt` with LLVM, the AArch64 Linux musl toolchain and a matching precompiled runtime. Verify that the executable needs no target loader or shared libraries.
+- [x] [Separate target layouts, C imports, objects and link inputs](tests/target_switch.py). Switch back to x86-64 without clearing the cache. Preserve the previous outputs if the cross-link fails.
 
 ```sh
 flint build --release --target aarch64-linux-musl
 printf '200\n' | qemu-aarch64 build/aarch64-linux-musl/release/receipt
 ```
 
-With the original 13% source, expect `tax=26 total=226` under QEMU and on an ARM64 Linux machine running the binary directly. Repeat the signed boundary and C calling convention checks there. Switch back to x86-64 without clearing the cache. A direct ARM64 development backend can follow independently.
+- [x] With the original 13% source, get `tax=26 total=226` under QEMU. Run the [signed boundary and C calling convention checks](tests/arm64.py) there.
+- [ ] Run the same binaries directly on ARM64 Linux. Check the receipt output, signed boundaries and C calling convention in both directions.
+
+A direct ARM64 development backend can follow independently.
 
 ## 0.7 · Process a batch on bounded CPU workers
 
