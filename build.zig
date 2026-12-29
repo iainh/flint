@@ -1,0 +1,34 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    if (!std.mem.eql(u8, @import("builtin").zig_version_string, std.mem.trim(u8, @embedFile(".zigversion"), "\r\n")))
+        @panic("Flint requires the Zig version in .zigversion");
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    // Embed the matching target object so a copied CLI can't silently link
+    // against a different version of the value layout (DESIGN §13).
+    const runtime = b.addObject(.{ .name = "runtime", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseFast,
+        .pic = true,
+        .link_libc = true,
+    }) });
+    runtime.root_module.addCSourceFile(.{ .file = b.path("src/runtime.c") });
+    const compiler = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    compiler.addAnonymousImport("runtime.o", .{ .root_source_file = runtime.getEmittedBin() });
+    compiler.addCSourceFile(.{ .file = b.path("src/runtime.c"), .flags = &.{"-DFLINT_NO_MAIN"} });
+    const exe = b.addExecutable(.{ .name = "flint", .root_module = compiler });
+    b.installArtifact(exe);
+    const tests = b.step("test", "Run compiler, runtime and integration tests");
+    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = compiler })).step);
+    const runtime_tests = b.addExecutable(.{ .name = "runtime-tests", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    runtime_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/runtime.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+    tests.dependOn(&b.addRunArtifact(runtime_tests).step);
+    const integration = b.addSystemCommand(&.{ "python3", "tests/integration.py" });
+    integration.addArtifactArg(exe);
+    tests.dependOn(&integration.step);
+}
