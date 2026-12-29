@@ -219,8 +219,8 @@ flint run
 
 ## 0.15.0 · Build the compiler's standard library
 
-- [ ] Add bytes, checked slices, UTF-8 decoding, string utilities, buffered writers and string keys. Measure allocation and throughput on compiler-sized inputs.
-- [ ] Support arguments, paths, file and directory operations and subprocesses. Keep blocking work off CPU workers and test failures and cleanup.
+- [x] Add bytes, checked slices, UTF-8 decoding, string utilities, buffered writers and string keys. Measure [allocation and throughput on compiler-sized inputs](bench/stdlib.md).
+- [x] Support arguments, paths, file and directory operations and subprocesses. [Keep blocking work off CPU workers](tests/stdlib.py) and test [filesystem failures](tests/fs.c) and [subprocess cleanup](tests/process.c).
 
 ## 0.16.0 · Parse Flint projects in Flint
 

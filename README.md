@@ -38,6 +38,28 @@ Expect `tax=26 total=226`. The input is a signed decimal number of cents. Invali
 
 In a block, `-1` at the start of a new line starts a separate expression. If `count()` returns 5, a line containing `count()` followed by a line containing `-1` now gives −1. Write `count() - 1` for subtraction. Inline `count()-1` and a continuation line starting with `- 1` or `-x` still subtract.
 
+## Read source files and run tools
+
+Use `flint/args` to get the program arguments after `--`. `args.all()` omits the executable name and returns an error for invalid UTF-8. The [path functions](src/path.fl) work on names without touching the filesystem. [File operations](src/fs.fl) read and write arbitrary bytes. `fs.list` sorts names by byte value so a directory walk can report diagnostics in a predictable order.
+
+```flint
+import flint/bytes
+import flint/fs
+import flint/io
+import flint/path
+
+@native_only pub fn main() -> Nil {
+  case fs.read(path.join("src", "main.fl")) {
+    Ok(source) -> io.println_int(bytes.length(source))
+    Error(message) -> io.println(message)
+  }
+}
+```
+
+This program prints its own size in bytes. [Bytes](src/bytes.fl) and [strings](src/string.fl) both use byte offsets and slice lengths. `bytes.slice` can split a character. `string.slice` rejects that range. `bytes.decode` returns one Unicode scalar and the next byte offset. Use `key.string()` for a dictionary of identifiers and a [writer](src/writer.fl) to build output one piece at a time. Each `writer.write` returns a new value, so you can reuse a saved prefix without changing it.
+
+`process.run("cc", ["-c", "my file.c"])` passes the filename as one argument without a shell. It reads stdin from `/dev/null` and captures both output streams as bytes in memory. [The result](src/process.fl) distinguishes launch errors from exit codes and negative signal numbers. Use `flint run` for arguments, filesystem access and subprocesses. These operations require native execution and cannot run on CPU workers.
+
 ## Process a batch on CPU workers
 
 From `examples/batch`, run:
