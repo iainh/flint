@@ -54,6 +54,14 @@ class FrontEnd(unittest.TestCase):
         self.manifest = self.project / 'flint.toml'
         self.manifest.write_text('name="probe"\n')
 
+    def test_symbol_spelling(self):
+        # Exercise both widths of each operator and distinguish the newline
+        # inside a string from the gap after a comment (src/parser.zig).
+        (self.src / 'main.fl').write_text('''@(){}[],:+*% / // 🙂
+- -> |> . .. = == < <= <- > >= != "a
+b" 001 /name''')
+        self.compare(self.project, '--tokens')
+
     def test_syntax(self):
         # Include constructs the compiler sources need not use themselves.
         for text in [r'''// café 🙂
