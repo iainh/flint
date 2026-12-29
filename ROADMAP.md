@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint 0.9.1 checks blocking I/O in managed callbacks and restores libraries after a failed publication.** Next, make projects easier to start, shorten rebuilds and compare Flint with six other languages.
+**Flint 0.10.0 creates, checks, runs and cleans projects from the installed compiler.** Next, shorten rebuilds and compare Flint with six other languages.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -178,12 +178,12 @@ flint check
 flint run
 ```
 
-- [ ] Require a new directory for `flint new <path>`. Write `flint.toml` with the directory name and version `0.1.0`, plus `src/main.fl`. Verify that the sequence above prints `Hello, world!` and exits successfully.
-- [ ] Let `flint init [path]` default to the current directory. Reuse existing `src/main.fl` or `src/api.fl`. Ask for an explicit target when ambiguous. Refuse an existing manifest and never overwrite source files or unrelated content.
-- [ ] Support `--bin` (default for empty projects), `--lib` and `--name` on both commands. Share name validation with the compiler and diagnose invalid names before writing files. Build the library template with `flint build --lib --header` and call its export from C.
-- [ ] Ignore `build/` without discarding existing ignore rules. Initialize Git outside existing repositories by default. Test `--vcs git`, `--vcs none` and creation inside a parent repository.
-- [ ] Reuse editor checks for `flint check` and `flint check --lib` without linking or publishing. Make `flint clean` remove only generated project outputs and succeed when repeated. Verify a clean rebuild.
-- [ ] Return success for `--help` and `--version`. Show command-specific usage on errors. When the manifest is missing, name `flint.toml` and suggest `flint init`.
+- [x] Require a new directory for [`flint new <path>`](src/scaffold.zig). Write `flint.toml` with the directory name and version `0.1.0`, plus `src/main.fl`. Verify that the sequence above prints `Hello, world!` and exits successfully.
+- [x] Let `flint init [path]` default to the current directory. Reuse existing `src/main.fl` or `src/api.fl`. Ask for an explicit target when ambiguous. Refuse an existing manifest and never overwrite source files or unrelated content.
+- [x] Support `--bin` (default for empty projects), `--lib` and `--name` on both commands. Share name validation with the compiler and diagnose invalid names before writing files. Build the library template with `flint build --lib --header` and [call its export from C](tests/projects.py).
+- [x] Ignore `build/` without discarding existing ignore rules. [Initialize Git](src/vcs.zig) outside existing repositories by default. Test `--vcs git`, `--vcs none` and creation inside a parent repository.
+- [x] Reuse editor checks for `flint check` and `flint check --lib` without linking or publishing. Make `flint clean` remove only generated project outputs and succeed when repeated. [Verify a clean rebuild](tests/clean.py).
+- [x] Return success for `--help` and `--version`. Show [command-specific usage](src/main.zig) on errors. When the manifest is missing, name `flint.toml` and suggest `flint init`.
 
 ## 0.11.0 · Shorten the time from edit to runnable output
 
