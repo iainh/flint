@@ -15,24 +15,57 @@ fn constructor(name: Str) bool {
     return std.ascii.isUpper(name[start]);
 }
 
+// DESIGN §19: private suspension is the least solution of OR equations.
+// Only invocation contributes an edge. Merely naming a function (including
+// inside a lambda) carries its signal until a call or a bound consumes it.
+const Signal = struct {
+    users: std.ArrayList(*Signal) = .empty,
+    reached: bool = false,
+    restriction: ?struct { loc: m.Loc, name: Str } = null,
+
+    fn create(a: std.mem.Allocator) !*Signal {
+        const s = try a.create(Signal);
+        s.* = .{};
+        return s;
+    }
+};
+
 const Effects = struct {
     native: bool = false,
     suspends: bool = false,
+    signal: ?*Signal = null,
 
-    fn include(self: *Effects, other: Effects) void {
+    fn include(self: *Effects, a: std.mem.Allocator, other: Effects) Error!void {
         self.native = self.native or other.native;
         self.suspends = self.suspends or other.suspends;
+        if (self.suspends or other.signal == null or self.signal == other.signal) return;
+        // Values can be aliased. Never add a dependency to a shared operand.
+        if (self.signal) |left| {
+            const join = try Signal.create(a);
+            try left.users.append(a, join);
+            try other.signal.?.users.append(a, join);
+            self.signal = join;
+        } else self.signal = other.signal;
+    }
+
+    fn conflict(self: Effects, bound: Effects) ?Conflict {
+        if (self.native and !bound.native) return .placement;
+        if (self.suspends and !bound.suspends) return .suspension;
+        return null;
     }
 
     fn fits(self: Effects, d: *m.Diagnostic, loc: m.Loc, name: Str, bound: Effects) Error!void {
-        if (self.native and !bound.native) return d.fail(loc, "'{s}' requires @native_only placement in a worker-safe context", .{name});
-        if (self.suspends and !bound.suspends) return d.fail(loc, "'{s}' may suspend in a @no_suspend context", .{name});
+        if (self.conflict(bound)) |bad| return bad.report(d, loc, name);
+        if (!bound.suspends) if (self.signal) |s| {
+            if (s.restriction == null) s.restriction = .{ .loc = loc, .name = name };
+        };
     }
 };
 
 const Function = struct {
     module: *const m.Module,
     decl: *const m.FnDecl,
+    signature: m.TypeRef,
     effects: Effects,
 
     fn keyConstructor(f: Function) bool {
@@ -48,40 +81,61 @@ const Function = struct {
     }
 };
 
-pub fn check(a: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module) !void {
+const Globals = std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(*const Function));
+
+pub fn check(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     var functions: std.ArrayList(Function) = .empty;
-    defer functions.deinit(a);
+    var globals: Globals = .empty;
+    var sqlite_path: ?Str = null;
     for (modules) |*module| for (module.functions) |*f| {
-        try functions.append(a, .{ .module = module, .decl = f, .effects = .{
+        try functions.append(a, .{ .module = module, .decl = f, .signature = try signature(a, f.loc, f.params, f.result, null), .effects = .{
             .native = f.native_only,
             .suspends = f.public and !f.no_suspend and f.export_name == null,
+            .signal = if (!f.public and !f.no_suspend and f.export_name == null) try Signal.create(a) else null,
         } });
     };
-
-    // Infer the least suspension bound for private recursive groups. A public
-    // function without a promise may suspend even if today's body does not.
-    var changed = true;
-    while (changed) {
-        changed = false;
-        const rows = [_]Effects{ .{}, .{ .native = true }, .{ .suspends = true }, .{ .native = true, .suspends = true } };
-        for (functions.items) |*f| for (if (f.forwards()) &rows else rows[0..1]) |row| {
-            var frame: Frame = .{ .a = a, .d = d, .functions = functions.items, .module = f.module };
-            defer frame.locals.deinit(a);
-            const decl = f.decl;
-            for (decl.params) |p| {
-                var value = typed(p.ty);
-                if (input(p.ty, 0)) |arg| value.accepts_loan = frame.handle(arg);
-                if (p.borrowed or p.noescape) value.loan = p.name;
-                if (f.forwards() and p.noescape) value.effects = row;
-                try frame.bind(p.name, value);
-            }
-            try frame.body(decl.body, decl.result);
-            if (!decl.public and !decl.no_suspend and decl.export_name == null and frame.effects.suspends and !f.effects.suspends) {
-                f.effects.suspends = true;
-                changed = true;
-            }
-            try frame.effects.fits(d, decl.loc, decl.name, if (f.forwards()) row else f.effects);
-        };
+    for (functions.items) |*f| {
+        if (eq(f.module.name, "sqlite")) sqlite_path = f.module.path;
+        const module = try globals.getOrPut(a, f.module.name);
+        if (!module.found_existing) module.value_ptr.* = .empty;
+        try module.value_ptr.put(a, f.decl.name, f);
+    }
+    var pending: std.ArrayList(*Signal) = .empty;
+    const rows = [_]Effects{ .{}, .{ .native = true }, .{ .suspends = true }, .{ .native = true, .suspends = true } };
+    for (functions.items) |*f| for (if (f.forwards()) &rows else rows[0..1]) |row| {
+        var frame: Frame = .{ .a = a, .d = d, .globals = &globals, .sqlite_path = sqlite_path, .module = f.module };
+        defer frame.locals.deinit(a);
+        const decl = f.decl;
+        for (decl.params) |p| {
+            var value = typed(p.ty);
+            if (input(p.ty, 0)) |arg| value.accepts_loan = frame.handle(arg);
+            if (p.borrowed or p.noescape) value.loan = p.name;
+            if (f.forwards() and p.noescape) value.effects = row;
+            try frame.bind(p.name, value);
+        }
+        try frame.body(decl.body, decl.result);
+        var bound = if (f.forwards()) row else f.effects;
+        if (bound.signal) |s| {
+            if (frame.effects.suspends) {
+                s.reached = true;
+                try pending.append(a, s);
+            } else if (frame.effects.signal) |source| try source.users.append(a, s);
+            bound.suspends = true;
+        }
+        try frame.effects.fits(d, decl.loc, decl.name, bound);
+    };
+    // Mark before enqueueing: each reachable node and edge is visited once,
+    // and recursive groups without a path to a suspension stay synchronous.
+    while (pending.pop()) |s| {
+        if (s.restriction) |r| return Conflict.suspension.report(d, r.loc, r.name);
+        for (s.users.items) |user| {
+            if (user.reached) continue;
+            user.reached = true;
+            try pending.append(a, user);
+        }
     }
 }
 
@@ -98,6 +152,13 @@ const Value = struct {
     accepts_loan: bool = false,
     acquired: bool = false,
     fields: []const Value = &.{},
+    // Local patterns recover exact fields. Before dropping those fields at
+    // a join or call boundary, check one witness of an unsafe erasure.
+    field_conflict: ?Conflict = null,
+
+    fn erase(v: Value, d: *m.Diagnostic, loc: m.Loc) Error!void {
+        if (v.field_conflict orelse nested(v.signature, null)) |bad| return bad.report(d, loc, "nested callback");
+    }
 
     fn independent(v: Value, d: *m.Diagnostic, loc: m.Loc, destination: Str) Error!void {
         if (v.loan) |name| return d.fail(loc, "borrowed or @noescape value '{s}' escapes through {s} (possibly captured by a closure)", .{ name, destination });
@@ -114,10 +175,75 @@ fn input(ty: ?m.TypeRef, i: usize) ?m.TypeRef {
     return null;
 }
 
+// model.TypeRef stores inputs followed by the result. Keep that shape for
+// named functions and lambdas too; their outer effects live on Value because
+// they can still depend on private functions. Missing annotations carry no
+// stronger promise than a worker-safe, possibly suspending callback.
+fn signature(a: std.mem.Allocator, loc: m.Loc, params: []const m.Param, result: ?m.TypeRef, expected: ?m.TypeRef) !m.TypeRef {
+    const args = try a.alloc(m.TypeRef, params.len + 1);
+    const unknown: m.TypeRef = .{ .loc = loc, .name = "" };
+    for (params, 0..) |p, i| args[i] = p.ty orelse input(expected, i) orelse unknown;
+    args[params.len] = result orelse unknown;
+    return .{ .loc = loc, .name = "fn", .args = args };
+}
+
+const Conflict = enum {
+    placement,
+    suspension,
+
+    fn report(self: Conflict, d: *m.Diagnostic, loc: m.Loc, name: Str) Error {
+        return switch (self) {
+            .placement => d.fail(loc, "'{s}' requires @native_only placement in a worker-safe context", .{name}),
+            .suspension => d.fail(loc, "'{s}' may suspend in a @no_suspend context", .{name}),
+        };
+    }
+};
+
+// DESIGN §19 and https://doc.rust-lang.org/reference/subtyping.html#variance:
+// callers can supply every input the slot permits, and rely on every result
+// it promises. Reverse the comparison at EACH input, never at a result.
+fn nested(actual: ?m.TypeRef, expected: ?m.TypeRef) ?Conflict {
+    const left = if (actual) |t| t.args else &.{};
+    const right = if (expected) |t| t.args else &.{};
+    if (left.len != 0 and right.len != 0 and left.len != right.len) return null; // Arity belongs to specialization.
+    const n = @max(left.len, right.len);
+    for (0..n) |i| {
+        const x = typed(if (i < left.len) left[i] else null);
+        const y = typed(if (i < right.len) right[i] else null);
+        if (x.signature == null and y.signature == null) continue;
+        const from, const to = if (i + 1 == n) .{ x, y } else .{ y, x };
+        if (from.effects.conflict(to.effects)) |bad| return bad;
+        if (nested(from.signature, to.signature)) |bad| return bad;
+    }
+    return null;
+}
+
+// A case can select either function: intersect accepted inputs and union
+// possible results. Keep the same variance rule at every nested function.
+fn merge(a: std.mem.Allocator, x: ?m.TypeRef, y: ?m.TypeRef, union_effects: bool) Error!?m.TypeRef {
+    var t = x orelse y orelse return null;
+    const left = if (x) |s| s.args else &.{};
+    const right = if (y) |s| s.args else &.{};
+    if (left.len != 0 and right.len != 0 and left.len != right.len) return null;
+    const l = typed(x).effects;
+    const r = typed(y).effects;
+    t.native_only = if (union_effects) l.native or r.native else l.native and r.native;
+    t.no_suspend = !(if (union_effects) l.suspends or r.suspends else l.suspends and r.suspends);
+    const args = try a.dupe(m.TypeRef, t.args);
+    for (args, 0..) |*arg, i| {
+        const lhs = if (i < left.len) typed(left[i]).signature else null;
+        const rhs = if (i < right.len) typed(right[i]).signature else null;
+        if (try merge(a, lhs, rhs, if (i + 1 == args.len) union_effects else !union_effects)) |child| arg.* = child;
+    }
+    t.args = args;
+    return t;
+}
+
 const Frame = struct {
     a: std.mem.Allocator,
     d: *m.Diagnostic,
-    functions: []const Function,
+    globals: *const Globals,
+    sqlite_path: ?Str,
     module: *const m.Module,
     parent: ?*Frame = null,
     captured_loan: ?Str = null,
@@ -134,8 +260,7 @@ const Frame = struct {
     fn handle(self: *Frame, t: m.TypeRef) bool {
         if (eq(t.name, "sqlite.Connection") or eq(t.name, "sqlite.Statement")) return true;
         if (!eq(t.name, "Connection") and !eq(t.name, "Statement")) return false;
-        for (self.functions) |f| if (eq(f.module.name, "sqlite") and eq(f.module.path, t.loc.path)) return true;
-        return false;
+        return self.sqlite_path != null and eq(self.sqlite_path.?, t.loc.path);
     }
 
     fn resolve(self: *Frame, name: Str) Value {
@@ -166,8 +291,9 @@ const Frame = struct {
                 break;
             };
         }
-        for (self.functions) |*f| if (eq(f.decl.name, member) and eq(f.module.name, module)) return .{
+        if (self.globals.getPtr(module)) |members| if (members.get(member)) |f| return .{
             .function = f,
+            .signature = f.signature,
             .capture_free = true,
             .effects = f.effects,
             .accepts_loan = f.decl.params.len == 1 and f.decl.params[0].borrowed,
@@ -182,12 +308,14 @@ const Frame = struct {
         try value.independent(self.d, e.loc, "return");
         if (value.effects.native and (result == null or !eq(result.?.name, "fn")))
             return self.d.fail(e.loc, "returning a native-only callback requires an explicit @native_only function type", .{});
+        if (typed(result).signature == null) try value.erase(self.d, e.loc);
     }
 
     fn expr(self: *Frame, e: *const m.Expr, expected: ?m.TypeRef) Error!Value {
         const v = try self.eval(e, expected);
         if (expected) |t| if (eq(t.name, "fn")) {
             try v.effects.fits(self.d, e.loc, "callback", typed(t).effects);
+            if (nested(v.signature, t)) |bad| return bad.report(self.d, e.loc, "nested callback");
             if (input(t, 0)) |arg| if (self.handle(arg) and !v.accepts_loan)
                 return self.d.fail(e.loc, "scoped callback must @borrow its SQLite handle", .{});
         };
@@ -236,10 +364,12 @@ const Frame = struct {
                         joined = branch;
                     } else {
                         if (branch.loan) |loan| joined.loan = loan;
-                        joined.effects.include(branch.effects);
+                        try joined.effects.include(self.a, branch.effects);
+                        joined.signature = try merge(self.a, joined.signature, branch.signature, true);
                         joined.capture_free = joined.capture_free and branch.capture_free;
                         joined.accepts_loan = joined.accepts_loan and branch.accepts_loan;
                         joined.acquired = joined.acquired and branch.acquired;
+                        if (joined.field_conflict orelse branch.field_conflict) |bad| return bad.report(self.d, e.loc, "nested callback");
                         joined.fields = &.{};
                         if (joined.function != branch.function) joined.function = null;
                     }
@@ -247,24 +377,21 @@ const Frame = struct {
                 return joined;
             },
             .lambda => |lambda| {
-                var child: Frame = .{ .a = self.a, .d = self.d, .functions = self.functions, .module = self.module, .parent = self };
+                var child: Frame = .{ .a = self.a, .d = self.d, .globals = self.globals, .sqlite_path = self.sqlite_path, .module = self.module, .parent = self };
                 defer child.locals.deinit(self.a);
                 var accepts = false;
+                const result = lambda.result orelse if (typed(expected).signature) |t| t.args[t.args.len - 1] else null;
+                const sig = try signature(self.a, e.loc, lambda.params, result, expected);
                 for (lambda.params, 0..) |p, i| {
-                    const slot = input(expected, i);
-                    const ty = slot orelse p.ty;
+                    const ty = sig.args[i];
                     var value = typed(ty);
-                    // A standalone lambda's annotation is not checked at its
-                    // indirect calls. Only a checked slot can promise no suspension.
-                    if (slot == null) value.effects.suspends = true;
-                    const borrowed = p.borrowed or (ty != null and self.handle(ty.?));
+                    const borrowed = p.borrowed or self.handle(ty);
                     if (borrowed or p.noescape) value.loan = p.name;
                     if (i == 0) accepts = borrowed;
                     try child.bind(p.name, value);
                 }
-                const result = if (expected != null and eq(expected.?.name, "fn")) expected.?.args[expected.?.args.len - 1] else lambda.result;
                 try child.body(lambda.body, result);
-                return .{ .loan = child.captured_loan, .capture_free = !child.captures, .effects = child.effects, .accepts_loan = accepts };
+                return .{ .signature = sig, .loan = child.captured_loan, .capture_free = !child.captures, .effects = child.effects, .accepts_loan = accepts };
             },
             .call => |call| {
                 // As in specialize.Body.expr, a local wins over a constructor.
@@ -275,13 +402,14 @@ const Frame = struct {
                     for (call.args, fields) |arg, *field| {
                         field.* = try self.expr(arg, null);
                         if (field.loan) |loan| box.loan = loan;
-                        box.effects.include(field.effects);
+                        box.field_conflict = box.field_conflict orelse field.field_conflict orelse nested(field.signature, null);
+                        try box.effects.include(self.a, field.effects);
                     }
                     return box;
                 }
                 const f = callee.function;
                 const forwards = f != null and f.?.forwards();
-                if (!forwards) self.effects.include(callee.effects);
+                if (!forwards) try self.effects.include(self.a, callee.effects);
                 for (call.args, 0..) |arg, i| {
                     const p = if (f != null and i < f.?.decl.params.len) f.?.decl.params[i] else null;
                     const slot = if (p) |param| param.ty else input(callee.signature, i);
@@ -294,9 +422,10 @@ const Frame = struct {
                         if (!v.capture_free) return self.d.fail(arg.loc, "Key callbacks must be checked, capture-free functions", .{});
                         try v.effects.fits(self.d, arg.loc, "Key callback", .{});
                     }
-                    if (conditional) self.effects.include(v.effects);
+                    if (conditional) try self.effects.include(self.a, v.effects);
                     if (!conditional and v.effects.native and (slot == null or !eq(slot.?.name, "fn")))
                         return self.d.fail(arg.loc, "cannot erase @native_only placement through '{s}'", .{call.name});
+                    if (conditional or typed(slot).signature == null) try v.erase(self.d, arg.loc);
                     const lends = if (p) |param| param.borrowed or param.noescape else i == 0 and slot != null and self.handle(slot.?);
                     if (!lends) try v.independent(self.d, arg.loc, call.name);
                 }
@@ -404,6 +533,59 @@ test "Key callbacks are worker-safe and synchronous regardless of constructor ca
     try expectContract(source ++ "fn run() { key.new(equal, wait) }", "may suspend");
     try expectContract(source ++ "fn run() { key.new(equal, fn(x) { let apply = fn(f: @no_suspend fn(Int) -> Int) { f(x) } apply(wait) }) }", "may suspend");
     try expectContract(source ++ "fn run() { key.new(equal, fn(x) { first(x) }) } fn first(x) { second(x) } fn second(x) { wait(x) }", "may suspend");
+}
+
+test "higher-order inputs accept every callback allowed by the caller" {
+    const source =
+        \\import flint/key
+        \\pub fn wait(x: Int) -> Int { x }
+        \\@no_suspend fn apply(f: @no_suspend fn(Int) -> Int, x: Int) -> Int { f(x) }
+        \\@no_suspend fn ignore(f: fn(Int) -> Int, x: Int) -> Int { x }
+        \\@no_suspend fn via(f: @no_suspend fn(fn(Int) -> Int, Int) -> Int, x: Int) -> Int { f(wait, x) }
+        \\fn policy() { key.new(fn(a, b) { a == b }, hash) }
+        \\@no_suspend fn hash(x: Int) -> Int {
+    ;
+    try expectContract(source ++ "apply(wait, x) }", "may suspend");
+    try expectContract(source ++ "via(apply, x) }", "nested callback");
+    try expectContract(source ++ "let g = case True { True -> ignore False -> apply } via(g, x) }", "nested callback");
+    try expectContract(source ++ "let g = case True { True -> Ok(apply) False -> Error(0) } case g { Ok(h) -> h(wait, x) Error(_) -> 0 } }", "nested callback");
+    try expectContract(source ++ "case Ok(apply) { Ok(h) -> h(hash, x) Error(_) -> 0 } }", null);
+    try expectContract(source ++ "let g = fn(f: @no_suspend fn(Int) -> Int, y: Int) { f(y) } via(g, x) }", "nested callback");
+    try expectContract(source ++ "via(ignore, x) }", null);
+    try expectContract(source ++ "via(fn(f, y) { y }, x) }", null);
+    try expectContract(source ++ "via(ignore, x) } fn narrower(g: @no_suspend fn(@no_suspend fn(Int) -> Int, Int) -> Int) { g(hash, 1) } fn run() { narrower(ignore) }", null);
+}
+
+test "nested placement reverses at inputs and preserves direction at results" {
+    const source =
+        \\@native_only @no_suspend fn native(x: Int) -> Int { x }
+        \\@no_suspend fn safe(x: Int) -> Int { x }
+        \\fn worker(f: @no_suspend fn(Int) -> Int) -> Int { f(1) }
+        \\fn wide(f: @native_only @no_suspend fn(Int) -> Int) -> Int { 1 }
+        \\fn via(g: fn(@native_only @no_suspend fn(Int) -> Int) -> Int) { g(native) }
+        \\fn factory(g: fn() -> @no_suspend fn(Int) -> Int) { let f = g() f(1) }
+    ;
+    try expectContract(source ++ "fn run() { via(worker) }", "@native_only");
+    try expectContract(source ++ "fn run() { via(wide) }", null);
+    try expectContract(source ++ "fn make() -> @native_only @no_suspend fn(Int) -> Int { native } fn run() { factory(make) }", "@native_only");
+    try expectContract(source ++ "fn make() -> fn(Int) -> Int { safe } fn run() { factory(make) }", "may suspend");
+    try expectContract(source ++ "fn make() -> @no_suspend fn(Int) -> Int { safe } fn run() { factory(make) }", null);
+    try expectContract(source ++ "fn good(g: fn(fn(Int) -> Int) -> Int) -> fn(@no_suspend fn(Int) -> Int) -> Int { g }", null);
+    try expectContract(source ++ "fn bad(g: fn(@no_suspend fn(Int) -> Int) -> Int) -> fn(fn(Int) -> Int) -> Int { g }", "may suspend");
+    try expectContract("fn good(g: fn(fn(@no_suspend fn() -> Int) -> Int) -> Int) -> fn(fn(fn() -> Int) -> Int) -> Int { g }", null);
+    try expectContract("fn bad(g: fn(fn(fn() -> Int) -> Int) -> Int) -> fn(fn(@no_suspend fn() -> Int) -> Int) -> Int { g }", "may suspend");
+}
+
+test "private cycles propagate only invoked effects through aliases and forwarding" {
+    const source =
+        \\import flint/list
+        \\pub fn wait(x: Int) -> Int { x }
+        \\@no_suspend fn run() { list.map([1], fn(x) { first(x) }) }
+        \\fn first(x) { let g = second g(x) }
+        \\fn second(x) { case x { 0 -> first(1) _ ->
+    ;
+    try expectContract(source ++ "{ let unused = fn() { wait(x) } x } } }", null);
+    try expectContract(source ++ "third(x) } } fn third(x) { wait(x) }", "'run' may suspend");
 }
 
 test "only the embedded dictionary recovers the checked KeyPolicy fields" {
