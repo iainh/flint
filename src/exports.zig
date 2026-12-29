@@ -186,7 +186,7 @@ pub fn runLinkTool(io: std.Io, argv: []const Str, link_ns: *i96) !void {
     if (!(try child.wait(io)).success()) return error.LinkFailed;
 }
 
-pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, object: Str, api: Sources, header: bool, bindings: @import("foreign.zig").Bindings, link_ns: *i96) !u64 {
+pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, outputs: *const [3]Str, object: Str, api: Sources, header: bool, bindings: @import("foreign.zig").Bindings, link: ?@import("link_cache.zig").Link, link_ns: *i96) !u64 {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, "build");
     var nonce: [16]u8 = undefined;
@@ -215,6 +215,8 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
         try argv.append(a, host);
     }
     try bindings.sources(a, io, stage, &argv);
+    const headers = try std.fs.path.join(a, &.{ stage, "headers.d" });
+    if (link != null) try argv.appendSlice(a, &.{ "-MD", "-MF", headers });
     try runLinkTool(io, argv.items, link_ns);
     try runLinkTool(io, &.{ "objcopy", "-w", "-L", "fl_*", combined }, link_ns);
     try runLinkTool(io, &.{ "ar", "rcs", archive, combined }, link_ns);
@@ -222,6 +224,8 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
     try argv.appendSlice(a, &.{ "cc", "-shared", "-Wl,-z,defs", combined, "-o", shared });
     if (api.managed) try argv.append(a, "-pthread");
     try bindings.libraries(a, &argv);
+    const deps = try std.fs.path.join(a, &.{ stage, "link.d" });
+    if (link != null) try argv.append(a, try std.fmt.allocPrint(a, "-Wl,--dependency-file,{s}", .{deps}));
     try runLinkTool(io, argv.items, link_ns);
     const lock = try cwd.createFile(io, "build/.lock", .{ .truncate = false, .lock = .exclusive });
     defer lock.close(io);
@@ -231,7 +235,7 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
     if (api.managed) size += @embedFile("host.o").len;
     // Decide under the publication lock: another builder may have just
     // published the first header. Recognize the preamble used since 0.3.
-    const header_path = try std.fmt.allocPrint(a, "build/{s}.h", .{name});
+    const header_path = outputs[2];
     const emit_header = header or blk: {
         const stat = cwd.statFile(io, header_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => break :blk false,
@@ -259,8 +263,8 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
             std.debug.print("cannot restore {s}: {s}; kept staging directory {s}\n", .{ old.path, @errorName(err), stage });
         };
     };
-    for ([_]Str{ archive, shared }, [_]Str{ ".a", ".so" }) |file, ext| {
-        const output = try std.fmt.allocPrint(a, "build/lib{s}{s}", .{ name, ext });
+    if (link) |l| l.remember(if (emit_header) &.{ archive, shared, include } else &.{ archive, shared }, &.{ deps, headers }) catch {};
+    for ([_]Str{ archive, shared }, outputs[0..2]) |file, output| {
         size += (try cwd.statFile(io, file, .{})).size;
         const backup = try std.fmt.allocPrint(a, "{s}.old", .{file});
         replaced[count] = .{ .path = output, .backup = backup };

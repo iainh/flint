@@ -177,11 +177,23 @@ pub const Session = struct {
         } else try native.emitCached(a, owned, &self.cache);
         timer.next(&report.publish_ns);
         errdefer report.retry = true;
+        const Link = @import("link_cache.zig").Link;
+        const eligible = !self.release and target == .x86_64_linux_gnu and bindings.imports.len == 0 and !bindings.sqlite and !bindings.raylib;
         if (api) |generated| {
-            report.bytes_written = try exports.publish(a, io, snapshot, name, object, generated, self.header, bindings, &report.link_ns);
+            // Without --header, publication depends on whether another build
+            // installed a generated header. Keep that decision under the lock.
+            const outputs = [_]m.Str{ try std.fmt.allocPrint(a, "build/lib{s}.a", .{name}), try std.fmt.allocPrint(a, "build/lib{s}.so", .{name}), try std.fmt.allocPrint(a, "build/{s}.h", .{name}) };
+            const link = if (eligible) Link.init(a, &self.cache, snapshot, &.{ object, generated.adapters, generated.header }, &outputs, true) catch null else null;
+            if (link) |l| if (l.reuse(snapshot, !self.header) catch null) |pin| {
+                pin.close(io);
+                return;
+            };
+            report.bytes_written = try exports.publish(a, io, snapshot, &outputs, object, generated, self.header, bindings, link, &report.link_ns);
             return;
         }
-        const result = try publish(a, io, snapshot, name, object, bindings, target, &report.link_ns);
+        const outputs = [_]m.Str{ try std.fs.path.join(a, &.{ "build", name }), "build/program.o" };
+        const link = if (eligible) Link.init(a, &self.cache, snapshot, &.{object}, &outputs, false) catch null else null;
+        const result = try publish(a, io, snapshot, name, object, bindings, target, link, &report.link_ns);
         defer result.pin.close(io);
         report.bytes_written = result.size;
         if (cmd == .run) {
@@ -198,7 +210,8 @@ pub const Session = struct {
 };
 
 const Publication = struct { pin: std.Io.File, size: u64 };
-fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings, target: Target, link_ns: *i96) !Publication {
+fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings, target: Target, link: ?@import("link_cache.zig").Link, link_ns: *i96) !Publication {
+    if (link) |l| if (l.reuse(snapshot, false) catch null) |pin| return .{ .pin = pin, .size = 0 };
     const cwd = std.Io.Dir.cwd();
     // DESIGN §§13–14: keep the object, runtime and linker on the same ABI.
     // Cross builds must never replace the executable used by host `run`.
@@ -249,6 +262,8 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     }
     try bindings.sources(a, io, stage, &argv);
     try bindings.libraries(a, &argv);
+    const deps = try std.fs.path.join(a, &.{ stage, "link.d" });
+    if (link != null) try argv.append(a, try std.fmt.allocPrint(a, "-Wl,--dependency-file,{s}", .{deps}));
     try exports.runLinkTool(io, argv.items, link_ns);
 
     // DESIGN §13: only serialize the final revision check and publication.
@@ -261,6 +276,7 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     const pin = try cwd.openFile(io, exe, .{});
     errdefer pin.close(io);
     const size = (try pin.stat(io)).size;
+    if (link) |l| l.remember(&.{ exe, obj }, &.{deps}) catch {};
     try cwd.rename(obj, cwd, try std.fs.path.join(a, &.{ dir, "program.o" }), io);
     try cwd.rename(exe, cwd, output, io);
     return .{ .pin = pin, .size = size + object.len + runtime_bytes.len + tasks.len };
