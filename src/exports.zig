@@ -5,6 +5,7 @@ const m = @import("model.zig");
 const Snapshot = @import("project.zig").Snapshot;
 const Str = m.Str;
 const Sources = struct { header: Str, adapters: Str, managed: bool };
+const header_start = "#pragma once\n#include <stdint.h>\n\n";
 
 fn identifier(name: Str) bool {
     if (name.len == 0 or !std.ascii.isAlphabetic(name[0]) or std.mem.startsWith(u8, name, "fl_")) return false;
@@ -53,7 +54,7 @@ pub fn generate(d: *m.Diagnostic, project: Str, modules: []const m.Module, core:
     var adapters = std.Io.Writer.Allocating.init(a);
     const h = &header.writer;
     const c = &adapters.writer;
-    try h.writeAll("#pragma once\n#include <stdint.h>\n\n");
+    try h.writeAll(header_start);
     try c.writeAll("#include <stdint.h>\n");
     var context: ?m.Ty = null;
     var factory = false;
@@ -192,7 +193,8 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
     io.random(&nonce);
     const stage = try std.fmt.allocPrint(a, "build/.flint-{x}", .{&nonce});
     try cwd.createDir(io, stage, .default_dir);
-    defer cwd.deleteTree(io, stage) catch {};
+    var keep_backups = false;
+    defer if (!keep_backups) cwd.deleteTree(io, stage) catch {};
     const obj = try std.fs.path.join(a, &.{ stage, "program.o" });
     const runtime = try std.fs.path.join(a, &.{ stage, "runtime.o" });
     const adapters = try std.fs.path.join(a, &.{ stage, "adapters.c" });
@@ -203,7 +205,6 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
     try cwd.writeFile(io, .{ .sub_path = obj, .data = object });
     try cwd.writeFile(io, .{ .sub_path = runtime, .data = @embedFile("library-runtime.o") });
     try cwd.writeFile(io, .{ .sub_path = adapters, .data = api.adapters });
-    if (header) try cwd.writeFile(io, .{ .sub_path = include, .data = api.header });
     // GNU ld -r resolves references before objcopy -L makes Flint's runtime
     // and functions local, even when two static archives share module names.
     var argv: std.ArrayList(Str) = .empty;
@@ -228,11 +229,48 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, name: Str, 
     if (!snapshot.same(try Snapshot.read(a, io))) return error.SourcesChangedDuringBuild;
     var size: u64 = object.len + @embedFile("library-runtime.o").len + api.adapters.len + (try cwd.statFile(io, combined, .{})).size;
     if (api.managed) size += @embedFile("host.o").len;
-    for ([_]Str{ archive, shared, include }, [_]Str{ "lib", "lib", "" }, [_]Str{ ".a", ".so", ".h" }) |file, prefix, ext| {
-        if (!header and std.mem.eql(u8, ext, ".h")) continue;
-        const output = try std.fmt.allocPrint(a, "build/{s}{s}{s}", .{ prefix, name, ext });
-        size += (try cwd.statFile(io, file, .{})).size;
-        try cwd.rename(file, cwd, output, io);
+    // Decide under the publication lock: another builder may have just
+    // published the first header. Recognize the preamble used since 0.3.
+    const header_path = try std.fmt.allocPrint(a, "build/{s}.h", .{name});
+    const emit_header = header or blk: {
+        const stat = cwd.statFile(io, header_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => break :blk false,
+            else => return err,
+        };
+        var prefix: [header_start.len]u8 = undefined;
+        break :blk stat.kind == .file and std.mem.eql(u8, try cwd.readFile(io, header_path, &prefix), header_start);
+    };
+    if (emit_header) {
+        try cwd.writeFile(io, .{ .sub_path = include, .data = api.header });
+        size += api.header.len;
     }
+
+    // rename(2) replaces one name atomically, not the entire set. Keep
+    // the old inodes reachable via link(2) until the last rename succeeds.
+    // Readers never see a missing library while a replacement is staged.
+    var replaced: [2]struct { path: Str, backup: ?Str } = undefined;
+    var count: usize = 0;
+    errdefer while (count > 0) {
+        count -= 1;
+        const old = replaced[count];
+        const restore = if (old.backup) |backup| cwd.rename(backup, cwd, old.path, io) else cwd.deleteFile(io, old.path);
+        restore catch |err| {
+            keep_backups = true;
+            std.debug.print("cannot restore {s}: {s}; kept staging directory {s}\n", .{ old.path, @errorName(err), stage });
+        };
+    };
+    for ([_]Str{ archive, shared }, [_]Str{ ".a", ".so" }) |file, ext| {
+        const output = try std.fmt.allocPrint(a, "build/lib{s}{s}", .{ name, ext });
+        size += (try cwd.statFile(io, file, .{})).size;
+        const backup = try std.fmt.allocPrint(a, "{s}.old", .{file});
+        replaced[count] = .{ .path = output, .backup = backup };
+        cwd.hardLink(output, cwd, backup, io, .{}) catch |err| switch (err) {
+            error.FileNotFound => replaced[count].backup = null,
+            else => return err,
+        };
+        try cwd.rename(file, cwd, output, io);
+        count += 1;
+    }
+    if (emit_header) try cwd.rename(include, cwd, header_path, io);
     return size;
 }

@@ -79,6 +79,43 @@ int main(void) { return first() != 42 || second() != 42; }
         self.invoke('cc', '-Ibuild', 'host.c', 'first.a', 'second.a', '-o', 'host')
         self.invoke('./host')
 
+    def test_failed_header_publication(self):
+        header = self.project / 'build/probe.h'
+        self.api.write_text('@export(c, "first") pub fn value() -> Int { 42 }')
+        self.invoke(FLINT, 'build', '--lib', '--header')
+
+        # Block only the final rename, leaving both library paths writable.
+        saved = header.rename(self.project / 'saved.h')
+        header.mkdir()
+        self.api.write_text('@export(c, "second") pub fn value() -> Int { 73 }')
+        self.invoke(FLINT, 'build', '--lib', '--header', status=1)
+        header.rmdir()
+        saved.rename(header)
+
+        def check_pair(name, expected):
+            (self.project / 'host.c').write_text(f'''
+#include "probe.h"
+int main(void) {{ return {name}() != {expected}; }}
+''')
+            for lib in ('build/libprobe.a', 'build/libprobe.so'):
+                with self.subTest(name=name, lib=lib):
+                    self.invoke('cc', '-Werror', '-Ibuild', 'host.c', lib, '-o', 'host')
+                    self.invoke('./host')
+
+        check_pair('first', 42)
+        self.invoke(FLINT, 'build', '--lib', '--header')
+        check_pair('second', 73)
+
+    def test_lib_refreshes_existing_header(self):
+        header = self.project / 'build/probe.h'
+        self.api.write_text('@export(c, "first") pub fn value() -> Int { 42 }')
+        self.invoke(FLINT, 'build', '--lib', '--header')
+        self.assertIn('first(void)', header.read_text())
+        self.api.write_text('@export(c, "second") pub fn value() -> Int { 42 }')
+        self.invoke(FLINT, 'build', '--lib')
+        self.assertIn('second(void)', header.read_text())
+        self.assertNotIn('first(void)', header.read_text())
+
     def test_diagnostics(self):
         for source, message in [
             ('pub fn f() -> Int { 1 }', 'at least one @export'),

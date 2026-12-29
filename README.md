@@ -125,6 +125,8 @@ Clang checks header dependencies on each build. Raw calls support signed integer
 
 To call Flint from C, put a declaration such as `@export(c, "negative") pub fn below(n: Int) -> Bool { n < 0 }` in `src/api.fl`. Run `flint build --lib --header`. For a project named `probe`, this produces `build/probe.h`, `build/libprobe.a` and `build/libprobe.so`. No `main` is required. The [C caller test](tests/exports.py) shows how to link both forms. Parameters accept `Int` and `Bool` (`int64_t` and `_Bool`); a `Nil` result maps to `void`.
 
+Use `--header` to create the header. Later library builds refresh it even if you omit the flag. Keep hand-written headers outside `build/`. Flint restores the previous libraries if a replacement fails. Wait for the build to finish before linking a host because the three files change one at a time.
+
 ## Host a Flint clock in SQLite
 
 Install GNU Make, a C compiler, binutils and the SQLite development files. From `examples/clock` on x86-64 Linux, run:
