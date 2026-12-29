@@ -233,7 +233,14 @@ flint run
 - [x] Match Zig's diagnostic precedence, manifest size boundary and handling of unrelated non-UTF-8 filenames. [Test serial and parallel parsing](tests/frontend.py).
 - [x] [Profile allocations](bench/frontend_alloc.py) and publish a repeatable [Zig versus Flint comparison](bench/frontend.md) of parsing and resolution without dump formatting. Investigate time above 3× or peak memory above 1.5× Zig, without treating the ratios as release gates.
 
-## 0.16.2 · Give the compiler typed syntax trees
+## 0.16.2 · Reduce allocation overhead
+
+- [ ] Emit immutable string literals and share fieldless constructors, including empty lists, in both native backends.
+- [ ] Read lexer bytes without allocating intermediate results. Preserve bounds checks and `bytes.get` behaviour.
+- [ ] Validate ownership, worker sharing and C library unloading. Check x86-64 and ARM64 output, run sanitizers and compare diagnostics and trees with Zig.
+- [ ] Publish allocation counts, throughput, peak memory and executable sizes against 0.16.1. Target 25% less parsing time and 30% less peak memory on the generated project.
+
+## 0.16.3 · Give the compiler typed syntax trees
 
 - [ ] Replace string tags and positional child lists with typed declarations, expressions, patterns and source locations. Preserve the Zig tree and diagnostic comparisons.
 - [ ] Retain project names, C headers and link libraries for code generation. Measure the effect of representation changes on allocations, throughput and peak memory.
