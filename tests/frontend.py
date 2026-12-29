@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import resource
 import shutil
 import subprocess
 import sys
@@ -12,9 +13,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(command, project, mode, workers=2):
+def run(command, project, mode, workers=2, preexec_fn=None):
     p = subprocess.run([*command, mode], cwd=project, capture_output=True,
-                       env=dict(os.environ, FLINT_WORKERS=str(workers)), timeout=60)
+                       env=dict(os.environ, FLINT_WORKERS=str(workers)), timeout=60,
+                       preexec_fn=preexec_fn)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -87,6 +89,69 @@ fn i() { 2\n-1 } fn j() { 2\n- 1 }''',
             with self.subTest(source=text[:35]):
                 (self.src / 'main.fl').write_text(text)
                 self.compare(self.project, '--tree', False)
+
+    def test_first_diagnostic(self):
+        # src/parser.zig: binary peeks past the number for '-' but not '+'.
+        # parse calls checkDepth only after function advances past the brace.
+        deep = 'fn f(){ 1' + ' + 1' * 256 + ' }'
+        for text, message in [('fn f(){ 1 - 9223372036854775808 ! }', b"expected '!='"),
+                              ('fn f(){ 1 + 9223372036854775808 ! }', b'Int literal out of range'),
+                              (deep, b'nesting too deep'), (deep + ' !', b"expected '!='")]:
+            (self.src / 'main.fl').write_text(text)
+            expected = run([REFERENCE], self.project, '--tree')
+            self.assertEqual(expected[0], 1)
+            self.assertIn(message, expected[2])
+            for mode in ('--serial', '--parallel'):
+                with self.subTest(source=text[-32:], mode=mode):
+                    self.assertEqual(run(FRONT, self.project, mode), expected)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux address-space limits')
+    def test_early_error_memory(self):
+        # src/parser.zig: identifier rejects '(' without scanning the suffix.
+        # Run serially so worker stack reservations do not count against the cap.
+        def limit_memory():
+            resource.setrlimit(resource.RLIMIT_AS, (128 << 20, 128 << 20))
+
+        (self.src / 'main.fl').write_text('fn ( ' + '()' * 400_000)
+        expected = run([REFERENCE], self.project, '--tree')
+        self.assertEqual(expected[0], 1)
+        self.assertIn(b'expected a name', expected[2])
+        self.assertEqual(run(FRONT, self.project, '--serial', preexec_fn=limit_memory), expected)
+
+    def test_unrelated_filename(self):
+        # src/project.zig: Snapshot.read filters regular files by byte suffix.
+        (self.src / os.fsdecode(b'\xff.txt')).write_text('!')
+        (self.src / 'main.fl').write_text('fn f(){ 1 }')
+        self.compare(self.project, '--tree')
+        for mode in ('--serial', '--parallel'):
+            self.assertEqual(run(FRONT, self.project, mode), (0, b'ok=1\n', b''))
+
+    def test_manifest_comments(self):
+        # A quoted hash belongs to the value. Ignore only comment bytes and
+        # keep the next line's location if it contains a diagnostic.
+        (self.src / 'main.fl').write_text('fn f(){ 1 }')
+        manifest = b"#\xff\nname='probe'\nversion='a#b' #\xfe\n"
+        self.manifest.write_bytes(manifest)
+        self.compare(self.project, '--tree')
+        self.manifest.write_bytes(manifest + b'bad')
+        self.compare(self.project, '--tree', False)
+
+    def test_manifest_limit(self):
+        # src/project.zig readManifest uses Zig 0.17.1 Io.Dir.readFileAlloc:
+        # reaching the limit already fails. src/main.zig prints the error name.
+        (self.src / 'main.fl').write_text('pub fn main() -> Int { 0 }')
+        limit = 1 << 20
+        for size in (limit - 1, limit, limit + 1):
+            self.manifest.write_bytes(b'name="probe"\n#'.ljust(size, b'x'))
+            expected = run([flint], self.project, 'check')
+            if size < limit:
+                self.assertEqual(expected[0], 0, expected[2])
+                expected = (0, b'ok=1\n', b'')
+            else:
+                self.assertEqual(expected, (1, b'', b'StreamTooLong\n'))
+            for mode in ('--serial', '--parallel'):
+                with self.subTest(size=size, mode=mode):
+                    self.assertEqual(run(FRONT, self.project, mode), expected)
 
     def test_graph(self):
         (self.src / 'a').mkdir()
