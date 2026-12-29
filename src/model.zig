@@ -1,0 +1,79 @@
+//! Shared syntax and function-local IR. See DESIGN §§13–15. Source slices and
+//! node storage live in the build arena, including decoded UTF-8 literals.
+const std = @import("std");
+pub const Str = []const u8;
+pub const Loc = struct { path: Str, line: u32, column: u32 };
+pub const Diagnostic = struct {
+    allocator: std.mem.Allocator,
+    message: Str = "",
+    pub fn fail(d: *Diagnostic, loc: Loc, comptime fmt: Str, args: anytype) error{ InvalidProgram, OutOfMemory } {
+        d.message = std.fmt.allocPrint(d.allocator, "{s}:{d}:{d}: " ++ fmt, .{ loc.path, loc.line, loc.column } ++ args) catch return error.OutOfMemory;
+        return error.InvalidProgram;
+    }
+};
+pub const Module = struct { name: Str, path: Str, imports: []const Import, types: []const TypeDecl, functions: []const FnDecl };
+pub const Import = struct { loc: Loc, name: Str };
+pub const TypeRef = struct { loc: Loc, name: Str, args: []const TypeRef = &.{} };
+pub const TypeDecl = struct { loc: Loc, name: Str, public: bool, variants: []const Variant };
+pub const Variant = struct { loc: Loc, name: Str, fields: []const TypeRef };
+pub const Param = struct { loc: Loc, name: Str, ty: ?TypeRef };
+pub const FnDecl = struct { loc: Loc, name: Str, public: bool, params: []const Param, result: ?TypeRef, body: *const Expr };
+pub const Binary = enum { add, sub, mul, div, rem, eq, ne, lt, le, gt, ge };
+// Qualified names use dots; constructors without fields are names. Blocks
+// evaluate left to right. A null binding discards an intermediate result.
+pub const Expr = struct { loc: Loc, data: union(enum) {
+    int: i64,
+    string: Str,
+    name: Str,
+    call: struct { name: Str, args: []const *const Expr },
+    neg: *const Expr,
+    binary: struct { op: Binary, lhs: *const Expr, rhs: *const Expr },
+    block: []const Statement,
+    match: struct { value: *const Expr, arms: []const Arm },
+} };
+pub const Statement = struct { loc: Loc, binding: ?Str, value: *const Expr };
+pub const Arm = struct { pattern: Pattern, body: *const Expr };
+pub const Pattern = struct { loc: Loc, data: union(enum) {
+    int: i64,
+    string: Str,
+    name: Str,
+    constructor: struct { name: Str, args: []const Pattern },
+} };
+
+// Each Ty indexes Program.types. The first four indices are fixed. All
+// subsequent entries describe boxes, including Result (Ok=0, Error=1).
+pub const Ty = u32;
+pub const int: Ty = 0;
+pub const boolean: Ty = 1;
+pub const nil: Ty = 2;
+pub const string: Ty = 3;
+pub fn managed(t: Ty) bool {
+    return t >= string;
+}
+pub const Type = struct { name: Str, variants: []const []const Ty = &.{} };
+pub const Program = struct { types: []const Type, functions: []const Function, stage: enum { core, owned } = .core };
+pub const Value = u32;
+pub const Function = struct { symbol: Str, result: Ty, values: []const Ty, blocks: []const Block };
+// Block 0 parameters are the function arguments. IDs are unique within a
+// function. Dominating definitions are visible in successors. No CFG loops
+// yet: recursion uses calls. Edge arguments move simultaneously.
+pub const Block = struct { params: []const Value = &.{}, insts: []const Inst, loc: Loc, term: Term };
+pub const Edge = struct { block: u32, args: []const Value = &.{} };
+pub const Term = union(enum) { ret: Value, jump: Edge, branch: struct { cond: Value, yes: Edge, no: Edge }, unreachable_case };
+pub const Builtin = enum { read_line, parse, print, println, eprintln, to_string, concat, str_eq };
+pub const Target = union(enum) { function: u32, builtin: Builtin };
+// Calls (including builtins), make, return and edges consume managed
+// arguments in Owned IR. tag and field borrow the box; field returns an
+// owned reference. copy retains, drop releases. Binary ops are scalar.
+pub const Inst = struct { loc: Loc, out: ?Value, op: union(enum) {
+    constant: i64,
+    literal: Str,
+    neg: Value,
+    binary: struct { op: Binary, lhs: Value, rhs: Value },
+    call: struct { target: Target, args: []const Value },
+    make: struct { tag: u32, args: []const Value },
+    tag: Value,
+    field: struct { base: Value, tag: u32, index: u32 },
+    copy: Value,
+    drop: Value,
+} };
