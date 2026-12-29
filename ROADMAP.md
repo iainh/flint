@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**C hosts can register a Flint clock with SQLite.** The host owns the runtime, and each registration keeps its record until SQLite calls the destructor.
+**Flint 0.9 lets C hosts register a clock with SQLite.** Next, stabilize callbacks and build outputs, make projects easier to start, shorten rebuilds and compare Flint with six other languages.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -159,6 +159,46 @@ make run
 - [x] Require [explicit runtime admission](DESIGN.md#a-c-callback-enters-the-runtime-that-registered-it). Bind the context to its runtime and owner thread. Under the [runtime lock](src/host.c), check admission and count admitted calls. [Test nested permit borrowing and saturation](tests/host.c). On closure or saturation, [report `SQLITE_ABORT`](examples/clock/clock_sqlite.h) without entering Flint. Reject suspending exports.
 - [x] [Pause the adapter before admission](tests/clock.c) and close at zero admitted calls. Keep the context, runtime and code live while it resumes and reports `SQLITE_ABORT`. Drain dispatches and admitted calls and release the registration before [unloading and reloading the library](tests/clock.py).
 - [x] Check library edits in watch and editor sessions. Publish [library, host and cleanup measurements](bench/clock.md).
+
+## 0.9.1 · Keep callbacks worker-safe and build outputs consistent
+
+- [ ] Reject `io.read_line()` in a managed clock callback, directly or through a private helper, even without `flint/task`. Check placement independently of `@no_suspend`. Test both backends, watch and editor recovery. Keep ordinary serial I/O working.
+- [ ] Preserve the last successful archive, shared library and header if publication fails. Force a failure at the last rename and verify that C callers can still use both previous libraries. Retry successfully without another source edit.
+- [ ] Change an export and rebuild without `--header`. Refresh or invalidate the old generated header so it cannot advertise the previous interface. A fresh build without `--header` must still omit it.
+- [ ] Build a project named `aarch64-linux-musl` for the host and ARM64 in both orders. Run both outputs and verify that neither replaces the other.
+
+## 0.10.0 · Create and run a project with the installed compiler
+
+Start outside the Flint checkout with only the released compiler and its documented prerequisites. Follow [Cargo new](https://doc.rust-lang.org/cargo/commands/cargo-new.html) and [Cargo init](https://doc.rust-lang.org/cargo/commands/cargo-init.html) for directory and source handling.
+
+```sh
+flint new hello
+cd hello
+flint check
+flint run
+```
+
+- [ ] Require a new directory for `flint new <path>`. Write `flint.toml` with the directory name and version `0.1.0`, plus `src/main.fl`. Verify that the sequence above prints `Hello, world!` and exits successfully.
+- [ ] Let `flint init [path]` default to the current directory. Reuse existing `src/main.fl` or `src/api.fl`. Ask for an explicit target when ambiguous. Refuse an existing manifest and never overwrite source files or unrelated content.
+- [ ] Support `--bin` (default for empty projects), `--lib` and `--name` on both commands. Share name validation with the compiler and diagnose invalid names before writing files. Build the library template with `flint build --lib --header` and call its export from C.
+- [ ] Ignore `build/` without discarding existing ignore rules. Initialize Git outside existing repositories by default. Test `--vcs git`, `--vcs none` and creation inside a parent repository.
+- [ ] Reuse editor checks for `flint check` and `flint check --lib` without linking or publishing. Make `flint clean` remove only generated project outputs and succeed when repeated. Verify a clean rebuild.
+- [ ] Return success for `--help` and `--version`. Show command-specific usage on errors. When the manifest is missing, name `flint.toml` and suggest `flint init`.
+
+## 0.11.0 · Shorten the time from edit to runnable output
+
+- [ ] Repeat the [receipt](bench/incremental.md) and [clock](bench/clock.md) measurements before and after each change. Separate checking, code generation, linking and publication. Measure unchanged restarts separately from edits that change behaviour.
+- [ ] Skip linking only when the inputs and published outputs still match. Test changed C dependencies, toolchain and target switches, missing or replaced outputs and concurrent builds. Verify that `flint run` executes its own revision.
+- [ ] Compare GNU ld, LLD and mold on identical inputs. Include process startup, publication and a correctness check of each result. Record which linkers are available and retain a working default without extra dependencies.
+- [ ] If linking still dominates, evaluate [executable patching](DESIGN.md#each-executable-needs-its-own-history) against the fastest correct full link. Publish the decision and evidence. Keep the full-link fallback even if patching wins.
+
+## 0.12.0 · Compare build speed and runtime across seven languages
+
+- [ ] Benchmark Flint against Zig 0.17.1, Rust, OCaml, Gleam, [Blood](https://github.com/anomalyco/blood) and [Roc](https://www.roc-lang.org/). Pin compiler, build tool, backend and runtime versions. Record flags, safety checks, CPU limits and cache policies on the same machine.
+- [ ] Implement equivalent receipt calculators, generated multi-module function chains and a batch tax calculation. Use the same inputs, dependency graph and edits. Check output and exit status against shared fixtures before accepting timings.
+- [ ] Time clean development and optimized builds, unchanged restarts, a private function edit and a public signature change through runnable output. Report check-only and resident workflows separately where supported. Exclude dependency downloads from timed builds.
+- [ ] Measure startup through exit separately from sustained batch throughput. Include cleanup, peak memory and deployed size. Distinguish application files from required runtimes such as the BEAM VM for Gleam.
+- [ ] Publish sources, one reproduction command, raw samples and median and p95 results per workload. Shuffle run order and document warm-ups and sample counts. Report failures, unsupported cases and regressions alongside wins. Use the results to prioritize the next performance work.
 
 ## What measurements can change
 
