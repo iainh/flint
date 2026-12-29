@@ -1,6 +1,6 @@
 # Flint
 
-Flint 0.5 compiles a small, typed language to native Linux x86-64 executables and C libraries. Development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the same checked program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
+Flint 0.5.1 compiles a small, typed language to native Linux x86-64 executables and C libraries. Development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the same checked program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
 
 ## Run the receipt calculator
 
@@ -16,6 +16,8 @@ printf '200\n' | flint run
 Expect `tax=26 total=226`. The input is a signed decimal number of cents. Invalid input exits with status 1. Arithmetic traps print the source location and exit with status 70.
 
 `flint build --timings` reports nanoseconds on stderr and writes `build/receipt` and `build/program.o`. `flint run` always rebuilds. If the sources change during linking, rerun the command. `flint interpret` evaluates the checked Core program without linking. `flint core` and `flint owned` print the two verified forms.
+
+In a block, `-1` at the start of a new line starts a separate expression. If `count()` returns 5, a line containing `count()` followed by a line containing `-1` now gives −1. Write `count() - 1` for subtraction. Inline `count()-1` and a continuation line starting with `- 1` or `-x` still subtract.
 
 ## Look up a user in SQLite
 
@@ -62,6 +64,8 @@ The [editor](examples/tiles/src/main.fl) stores tile colours in `Dict(Int, Int)`
 
 Import `flint/array` for `array.new(length, initial)`, `length`, `get` and `set`. Non-positive lengths give an empty array. Indices start at zero. Reads return `Ok(value)` and edits return `Ok(updated_array)`. Both return `Error(Nil)` outside the array. An edit copies a shared buffer so older versions keep their values.
 
+Use `array.set_or_keep(items, index, value)` when you want the updated array on success and the original array on a bounds error. If this call is the last use of an unshared array, native code can update one slot in place. Keeping `items` for a separate `Error` branch forces a copy even on success.
+
 Import `flint/key`, `flint/dict` and `flint/set` to create collections with `dict.new(key.int())` or `set.new(key.int())`. Both support `insert` and `delete`. Use `dict.get` for a `Result` or `set.contains` for a `Bool`. Each collection keeps its policy across edits. For custom keys, call `key.new(equal, hash)` directly with capture-free, worker-safe functions that cannot suspend. Equal keys must hash alike and callbacks must give stable answers. Flint checks the callback restrictions, but you must uphold those two laws. See the [collision and history tests](tests/persistent.py).
 
 ## Call C or export a library
@@ -76,7 +80,9 @@ In `examples/receipt`, run `flint build --timings`, change `13` to `15` in `src/
 
 `checked` counts functions that needed fresh Core checks and lowering. `generated` counts functions that needed machine code. Each build still checks capture contracts, infers and specializes types, verifies IR, inserts ownership operations, assembles an object and runs a full link. Delete `build/.flint-cache` between processes to force a cold build. Treat that directory like other executable build products: only reuse it from trusted sources.
 
-`flint watch` builds immediately and checks for changes every 100 ms. A failed build reports the error and leaves the previous executable intact. `flint watch --stdio` instead builds once per input line and writes one JSON report per build.
+`check_ns` includes parsing and resolution, imports, callback contracts, specialization and semantic checks. `ownership_ns` includes IR verification on native builds. `publish_ns` includes `link_ns`, the time spent running external link tools. Don't add these subtotals to their parents.
+
+`flint watch` builds immediately and checks Flint sources and the manifest every 100 ms. It checks C headers and retries failed links about once a second. A failed build reports the error and leaves the previous executable intact. `flint watch --stdio` instead builds once per input line and writes one JSON report per build.
 
 `flint editor` uses the same [Zig compiler module](src/compiler.zig) with a private memory cache. Send one JSON object per line to check an unsaved file or `{}` to check disk sources. Each request starts from disk and neither links nor writes files. For example, these two requests report a type error and then check the saved calculator:
 

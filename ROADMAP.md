@@ -88,6 +88,16 @@ flint run
 - [x] Repeat with a constant hash to force distinct keys into one bucket. [Check branching histories](tests/persistent.py) with custom equality and verify that closing the window releases all snapshots.
 - [x] [Measure clean builds, window lifetime and incremental edits](bench/tiles.md).
 
+## 0.5.1 · Stabilize the compiler before ARM64
+
+- [x] Match Gleam's line-leading negative literals while keeping inline subtraction. [Reject oversized expression trees](tests/parser_limits.py) and recover on the next edit.
+- [x] [Check nested callbacks](src/contracts.zig) for placement and suspension. Propagate effects over indexed call edges, including private cycles.
+- [x] Separate user, runtime and C symbols. Check uppercase imports, unusual module paths and reserved exports with [both backends](tests/directory.py).
+- [x] [Keep closure identities stable](tests/identities.py) across unrelated edits and bound recursive type inference.
+- [x] [Reuse unshared arrays on last use](src/array.fl) without losing older snapshots. Check managed elements and out-of-bounds writes.
+- [x] [Recheck C headers before publication](tests/incremental.py), reuse declarations in memory and retry failed links in watch mode.
+- [x] Share [target and ABI facts](src/target.zig), remove redundant manifest parsing and IR checks, and [measure compiler phases, linking and array edits](bench/stabilization.md).
+
 ## 0.6 · Run the calculator on ARM64 Linux
 
 Cross-compile `receipt` with LLVM, the AArch64 Linux musl toolchain and a matching precompiled runtime. Separate target layouts, C imports, objects and link inputs in the cache. Start with a static executable so this test needs no target libraries on the host.
