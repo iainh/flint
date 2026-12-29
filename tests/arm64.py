@@ -70,6 +70,7 @@ pub fn main() -> Nil {
     (maths / 'src').mkdir(parents=True)
     (maths / 'flint.toml').write_text('name="maths"\n')
     arms = '\n'.join(f'    {i} -> {expr}' for i, expr in enumerate(OPS))
+    arms += f'\n    {len(OPS)} -> countdown(x, y)'
     (maths / 'src/main.fl').write_text('''import flint/io
 import flint/int
 fn read() -> Int {
@@ -86,6 +87,12 @@ pub fn main() -> Nil {
 ''' + arms + '''
     _ -> 0
   })
+}
+fn countdown(n: Int, acc: Int) -> Int {
+  case n {
+    0 -> acc
+    _ -> countdown(n - 1, acc + n % 7)
+  }
 }
 ''')
     return receipt, abi, maths
@@ -138,6 +145,15 @@ def run(directory, runner):
         else:
             column = 10 if expr == '-x' else 12
             check('maths', stdin, '', 70, rf'(?:.*/)?main\.fl:{14 + op}:{column}: {expected}\n')
+
+    # DESIGN §§13–14: self-tail calls reuse the frame, but the decrement
+    # and accumulator still trap at their own operators in release builds.
+    op = len(OPS)
+    check('maths', f'{op}\n{MIN}\n0\n', '', 70, rf'(?:.*/)?main\.fl:{21 + op}:22: integer overflow\n')
+    check('maths', f'{op}\n1\n{MAX}\n', '', 70, rf'(?:.*/)?main\.fl:{21 + op}:31: integer overflow\n')
+    check('maths', f'{op}\n0\n-9\n', '-9\n')
+    # 142857 complete cycles of residues 0 through 6, then one extra 1.
+    check('maths', f'{op}\n1000000\n0\n', f'{142857 * 21 + 1}\n')
 
 
 def check_target_name(flint, root):
