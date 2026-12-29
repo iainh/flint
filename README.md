@@ -117,6 +117,8 @@ Use `[first, ..rest]` to prepend an item or match a non-empty list. The new list
 
 `flint build --release` and `flint run --release` send the whole module to Clang at `-O2` and run a full link. Release builds can reuse checked Core, but always regenerate machine code. They leave development code in the cache for the next ordinary build.
 
+Flint drops an arithmetic check only when it can prove the operation safe. For example, in a countdown from a nonnegative `i`, `(i % 10000) * 13` fits in `Int`, but adding it to an unknown total still needs an overflow check. Eligible countdowns test the sign once and keep the signed path for negative inputs. See the [countdown measurements](bench/ranges.md).
+
 ## Undo a tile edit
 
 Install the [raylib 5.5](https://github.com/raysan5/raylib/wiki/Working-on-GNU-Linux) headers and shared library where Clang and the system loader can find them. With an X11 display and OpenGL available, run these commands from the repository root:

@@ -207,7 +207,7 @@ flint run
 - [x] In [release LLVM output](src/llvm_backend.zig), omit only proven redundant checks. Use unsigned division or remainder only with a nonnegative dividend and positive divisor. Preserve evaluation order and checked fallbacks.
 - [x] Guard small, pure, direct self-tail [countdowns](src/countdown.zig) once at entry. Prove the decrement on every recursive edge, keep negative inputs on the original path and limit specialization to one profitable copy.
 - [x] Compare the interpreter and both backends on [boundaries, generated inputs, joins, argument swaps and deep recursion](tests/ranges.py). Inspect optimized code and run debug and optimized suites with Zig 0.17.1, [ARM64 under QEMU](tests/arm64.py) and tiles.
-- [ ] Publish raw samples, medians and p95 for v0.12.0, local proofs and guarded loops across at least 20 shuffled rounds. Measure batch time, incremental cost per item, release build time, size, receipt and chain controls. Repeat matched Zig ReleaseSafe, Blood and Roc runs separately. Aim for 25% less batch time and investigate repeatable regressions above 5%.
+- [x] Publish [raw samples, medians and p95](bench/ranges.md) for v0.12.0, local proofs and guarded loops across at least 20 shuffled rounds. Measure batch time, incremental cost per item, release build time, size, receipt and chain controls. Repeat matched Zig ReleaseSafe, Blood and Roc runs separately. Aim for 25% less batch time and investigate repeatable regressions above 5%.
 
 ## What measurements can change
 
