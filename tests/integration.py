@@ -8,9 +8,9 @@ import sys
 import tempfile
 import unittest
 
+from arithmetic import CASES, MAX, MIN
 
 ROOT = Path(__file__).resolve().parents[1]
-MIN, MAX = -(2**63), 2**63 - 1
 
 
 class Integration(unittest.TestCase):
@@ -57,27 +57,7 @@ class Integration(unittest.TestCase):
             self.compare('', r'.*pricing\.fl:2:10: integer overflow\n', 70, f'{amount + sign}\n')
 
     def test_arithmetic(self):
-        # DESIGN §14. Put the operands in parameters to exercise runtime checks.
-        # Each pair crosses one boundary by a single unit. Python // would round
-        # negative quotients down, so compute magnitudes before applying signs.
-        limit = MAX // 15
-        for expr, x, y, expected in [
-            ('x + y', MAX - 1, 1, MAX), ('x + y', MAX, 1, 'integer overflow'),
-            ('x + y', MIN + 1, -1, MIN), ('x + y', MIN, -1, 'integer overflow'),
-            ('x - y', MIN + 1, 1, MIN), ('x - y', MIN, 1, 'integer overflow'),
-            ('x - y', MAX - 1, -1, MAX), ('x - y', MAX, -1, 'integer overflow'),
-            ('-x', MIN + 1, 0, MAX), ('-x', MIN, 0, 'integer overflow'),
-            ('x * y', MAX // 2, 2, MAX - 1), ('x * y', MAX // 2 + 1, 2, 'integer overflow'),
-            ('x * y', MIN // 2, 2, MIN), ('x * y', MIN // 2 - 1, 2, 'integer overflow'),
-            ('x * y / 100', limit, 15, limit * 15 // 100),
-            ('x * y / 100', limit + 1, 15, 'integer overflow'),
-            ('x * y / 100', -limit, 15, -(limit * 15 // 100)),
-            ('x * y / 100', -limit - 1, 15, 'integer overflow'),
-            ('x / y', MIN + 1, -1, MAX), ('x / y', MIN, -1, 'integer overflow'),
-            ('x / y', MIN, -2, 2**62), ('x % y', MIN, -1, 0),
-            ('x / y', -7, 3, -2), ('x % y', -7, 3, -1),
-            ('x / y', 7, 0, 'division by zero'), ('x % y', 7, 0, 'remainder by zero'),
-        ]:
+        for expr, x, y, expected in CASES:
             with self.subTest(expr=expr, x=x, y=y):
                 self.main.write_text(f'''import flint/io
 fn calc(x: Int, y: Int) -> Int {{

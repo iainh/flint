@@ -59,6 +59,12 @@ pub fn build(b: *std.Build) void {
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);
     }
+    const cross = b.step("test-arm64", "Check static ARM64 programs under QEMU and switch back to x86-64");
+    for ([_][]const u8{ "tests/arm64.py", "tests/target_switch.py" }) |script| {
+        const check = b.addSystemCommand(&.{ "python3", script });
+        check.addArtifactArg(exe);
+        cross.dependOn(&check.step);
+    }
     // Keep display dependencies out of the compiler-only suite. The release
     // gate uses a real X11 window with software OpenGL, even on headless CI.
     const tiles = b.addSystemCommand(&.{ "xvfb-run", "-a", "python3", "tests/tiles.py" });
