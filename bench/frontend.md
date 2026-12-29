@@ -1,4 +1,53 @@
-# Two workers cut self-parse time by 29%
+# Front-end performance
+
+Flint 0.16.1 cut median peak memory by 98.5% on an early syntax error and 28.7% on a valid block of 100,000 statements. It parsed the generated project 10% faster than 0.16.0 but still took 7.2× as long as Zig.
+
+| Input | Zig ms | 0.16.0 ms | 0.16.1 ms | Zig KiB | 0.16.0 KiB | 0.16.1 KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Receipt | 2.44 | 2.67 | 2.77 | 1,156 | 1,956 | 1,950 |
+| Front end | 4.76 | 23.74 | 25.37 | 2,636 | 4,970 | 4,318 |
+| Generated, 257 files | 37.71 | 302.39 | 272.28 | 27,432 | 49,188 | 48,244 |
+| Dense block | 26.50 | 533.03 | 486.22 | 28,298 | 81,598 | 58,168 |
+| Early failure | 3.21 | 607.50 | 3.56 | 2,692 | 190,062 | 2,884 |
+
+Each cell shows median wall time or peak resident memory over 20 shuffled rounds after one warm-up. The [driver](frontend.py) pins all three programs to the same two CPUs and sets `FLINT_WORKERS=2`. Each process reads the same project, parses it and resolves imports without formatting a tree. GNU time startup and cleanup count towards elapsed time. The [300 samples](frontend-matched.csv) and [summary with p95](frontend-matched-summary.csv) use `baseline` for 0.16.0 and `flint` for 0.16.1. The early failure's byte rate counts the whole file, including the unparsed suffix.
+
+The small timing differences need caution. In a separate 50-round check, parallel self-parse medians reversed order: 23.81 ms for 0.16.0 and 22.13 ms for 0.16.1. Serial medians were 35.18 and 34.39 ms. Even an empty source file took 1,924 KiB in Flint and 1,088 KiB in Zig. That 836 KiB gap already exceeds the 794 KiB gap on receipt. On larger inputs, retained trees and allocation volume warrant further work.
+
+## Streaming removes the token list, not the syntax tree
+
+The [lexer](../compiler/src/lexer.fl) shares a file snapshot between cursors. It only scans ahead when the parser asks. The early failure starts with `fn ( ` followed by 400,000 `()` pairs. All three programs read the file and report `src/main.fl:1:4: expected a name`. Flint 0.16.0 built the entire token list before rejecting `(`. The new parser stops there.
+
+On valid input, the [statement parser](../compiler/src/expr.fl) retains an expression node and a statement node for each `1`, plus list cells, tags and values. To separate that cost from file size, I kept the dense source at 200,011 bytes and replaced statements with spaces. Over five runs each, median peak RSS grew from 1,996 KiB for one statement to 16,100 KiB for 25,000, 30,124 KiB for 50,000 and 58,176 KiB for 100,000. Zig grew from 1,148 to 28,304 KiB. Both parsers read the same number of bytes at every size.
+
+## Most allocations still come from strings and boxed values
+
+| Serial input | 0.16.0 allocations | 0.16.1 allocations | 0.16.0 bytes requested | 0.16.1 bytes requested |
+|---|---:|---:|---:|---:|
+| Receipt | 6,185 | 6,030 | 286,904 | 283,388 |
+| Front end | 607,225 | 591,966 | 25,792,602 | 25,467,013 |
+| Generated | 8,137,662 | 7,955,630 | 346,778,690 | 343,277,236 |
+
+The [0.16.0](frontend-alloc-160.csv) and [0.16.1](frontend-alloc-161.csv) profiles link each release's `program.o` against the same runtime and parse the same files. The [profiler](frontend_alloc.c) uses GNU ld `--wrap` in serial mode. It counts each allocation once under the outermost wrapped operation. Calls within the same object and internal libc allocations can escape interception. Requested bytes include the full new size of `realloc`, even for in-place growth. They measure cumulative work, not peak memory.
+
+On the generated project, `fl_literal` and `fl_make` account for 84% of requested bytes. Another 826,769 `bytes.get` calls allocate 33 MB of boxed results. Streaming shortens token lifetimes but leaves most of this work intact. In a controlled self-parse, replacing two string comparisons per advance with a `Stopped` constructor cut allocations from 626,696 to 591,966. Typed trees can remove more string tags. The profile measures allocation volume, not the fraction of elapsed time spent allocating.
+
+## Reproduce the comparison
+
+Use Linux with two available CPUs, Zig 0.17.1, Clang, GCC, GNU ld, GNU time and Python 3. From a 0.16.0 checkout, build `flint` and `front` with the first two commands below. Save `compiler/build/front` and `compiler/build/program.o` as `front160` and `old.o` in the 0.16.1 checkout. Run these commands there:
+
+```sh
+zig build -Doptimize=fast
+(cd compiler && ../zig-out/bin/flint build --release)
+zig build-exe src/frontend_reference.zig -O ReleaseFast -femit-bin=frontend-reference
+python3 bench/frontend.py compiler/build/front --reference ./frontend-reference \
+  --baseline ./front160 --output matched.csv > matched-summary.csv
+python3 bench/frontend.py --summary bench/frontend-matched.csv
+python3 -B bench/frontend_alloc.py old.o > alloc-160.csv
+python3 -B bench/frontend_alloc.py compiler/build/program.o > alloc-161.csv
+```
+
+## 0.16.0: two workers cut self-parse time by 29%
 
 On a two-CPU Linux host, the Flint front end parsed and resolved its own ten modules in 24.8 ms with two workers and 34.8 ms serially. The 257-file project took 40% less time with two workers. The two-file receipt calculator was faster serially. Four workers did not improve median time over two on this host.
 
@@ -15,7 +64,7 @@ The [driver](frontend.py) times a fresh process, including GNU time startup, man
 
 `--serial` uses `list.map`. `--parallel` uses `task.map` and returns parse errors as values. Both inspect results in path order after parsing. The [parity suite](../tests/frontend.py) makes the earlier file more expensive to scan and checks that it still supplies the diagnostic. It compares tokens, desugared trees and locations against the [Zig reference](../src/frontend_reference.zig) independently of the timing runs.
 
-## Reproduce the 240 samples
+### Reproduce the 240 samples from 0.16.0
 
 Run from the repository root with Zig 0.17.1, Clang, Python 3 and GNU time. This run used Clang 19.1.7, glibc 2.41 and two available x86-64 Intel Xeon CPUs at 2.60 GHz. Each round shuffles the three projects across serial mode and one, two and four workers with seed 13. Discard the first round and report medians and nearest-rank p95 over 20 rounds. The [summary](frontend-summary.csv) includes every configuration and can be regenerated from the [raw samples](frontend.csv).
 

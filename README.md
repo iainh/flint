@@ -42,6 +42,8 @@ In a block, `-1` at the start of a new line starts a separate expression. If `co
 
 Use `flint/args` to get the program arguments after `--`. `args.all()` omits the executable name and returns an error for invalid UTF-8. The [path functions](src/path.fl) work on names without touching the filesystem. [File operations](src/fs.fl) read and write arbitrary bytes. `fs.list` sorts names by byte value so a directory walk can report diagnostics in a predictable order.
 
+Use `fs.read_limit(path, limit)` when the input must be smaller than `limit` bytes. It returns `Error("StreamTooLong")` as soon as it reads that many bytes. `fs.entries_with_suffix(dir, ".fl")` returns directories and regular `.fl` files in path order. It skips unrelated filenames before checking UTF-8.
+
 ```flint
 import flint/bytes
 import flint/fs
@@ -237,7 +239,9 @@ From the root of the extracted Linux archive, run:
 
 The first command prints `ok=10` for the ten source files. The second prints the receipt calculator's syntax tree after Flint rewrites pipes, lists and callbacks. Use `--tokens` for raw spelling and locations. A `+` before a token kind marks a preceding line break. Both dumps prefix values with their byte lengths so embedded newlines are unambiguous. Lines and columns start at one and count Unicode scalars. Synthetic flags with no source location use `0 0`.
 
-To build from a source checkout, run `zig build -Doptimize=fast`, then `(cd compiler && ../zig-out/bin/flint build --release)`. Run `compiler/build/front` from a project directory. The default is `--parallel`. Set `FLINT_WORKERS` to limit CPU workers or use `--serial` to bypass the worker pool. Both report the first parse error in path order. See [serial and parallel parsing results](bench/frontend.md).
+To build from a source checkout, run `zig build -Doptimize=fast`, then `(cd compiler && ../zig-out/bin/flint build --release)`. Run `compiler/build/front` from a project directory. The default is `--parallel`. Set `FLINT_WORKERS` to limit CPU workers or use `--serial` to bypass the worker pool. Both report the first parse error in path order.
+
+The parser reads tokens on demand from a snapshot of each file. It can reject a malformed declaration without scanning the rest of the file. Valid projects still need memory for their syntax trees. See [how Flint compares with Zig](bench/frontend.md).
 
 ## Validate the compiler
 

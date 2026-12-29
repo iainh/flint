@@ -229,9 +229,9 @@ flint run
 
 ## 0.16.1 · Stream tokens and close front-end parity gaps
 
-- [ ] Replace whole-file token lists with bounded lookahead. Preserve token spelling, tree structure and diagnostic order. Measure early failures and dense valid input against 0.16.0.
-- [ ] Match Zig's diagnostic precedence, manifest size boundary and handling of unrelated non-UTF-8 filenames. Test serial and parallel parsing.
-- [ ] Profile allocations and publish a repeatable Zig versus Flint comparison of parsing and resolution without dump formatting. Investigate time above 3× or peak memory above 1.5× Zig, without treating the ratios as release gates.
+- [x] Replace whole-file token lists with [bounded lookahead](compiler/src/lexer.fl). Preserve token spelling, tree structure and diagnostic order. Measure early failures and dense valid input against 0.16.0.
+- [x] Match Zig's diagnostic precedence, manifest size boundary and handling of unrelated non-UTF-8 filenames. [Test serial and parallel parsing](tests/frontend.py).
+- [x] [Profile allocations](bench/frontend_alloc.py) and publish a repeatable [Zig versus Flint comparison](bench/frontend.md) of parsing and resolution without dump formatting. Investigate time above 3× or peak memory above 1.5× Zig, without treating the ratios as release gates.
 
 ## 0.16.2 · Give the compiler typed syntax trees
 
