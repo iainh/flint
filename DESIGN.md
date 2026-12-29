@@ -1934,7 +1934,9 @@ Test an edit that adds a socket wait to `read_now`. With its promise unchanged, 
 
 ### Blocking C calls require a separate placement check
 
-Suspension describes whether the task can park. Placement describes where a call can execute. Neither follows from `needs`. Default Flint declarations and callback slots to **worker-safe**: they must never block the OS thread directly. Mark a direct call to potentially blocking C as **native-only**. Publish that restriction on public functions that require it. Initially, native-only jobs submitted to the blocking pool must also be non-suspending.
+Suspension describes whether the task can park. Placement describes where a call can execute. Neither follows from `needs`. Public functions, C exports and callback slots default to **worker-safe**: they must never block the OS thread directly. Mark a direct call to potentially blocking C as **native-only**. Publish that restriction on public functions that require it. Initially, native-only jobs submitted to the blocking pool must also be non-suspending.
+
+Infer placement for unmarked private functions. A recursive group stays worker-safe unless it can reach a native-only call. For example, `print_taxes` in [batch](examples/batch/src/main.fl) calls itself and prints to standard output. The I/O makes it native-only. Its public caller `main` must declare `@native_only`. Merely naming a helper doesn't invoke it, but sending a closure to a worker still requires checking its captures. An explicit `@native_only` on a private helper remains binding even if the body could run on a worker.
 
 | Published contract | Where the scheduler can start the child |
 |---|---|

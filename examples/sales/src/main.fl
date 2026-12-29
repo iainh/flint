@@ -5,7 +5,7 @@ import flint/result
 import flint/string
 import sqlite
 
-@native_only @no_suspend
+@no_suspend
 fn amounts() -> Result(List(Int), sqlite.Error) {
   use db <- sqlite.with_connection(":memory:")
   use _ <- result.try(sqlite.exec(db, "CREATE TABLE sales(amount INTEGER); INSERT INTO sales VALUES (200), (-199), (100)"))

@@ -29,7 +29,6 @@ fn edit(board: Board, index: Int) -> Board {
   }
 }
 
-@native_only
 fn loop(current: Board, history: List(Board), depth: Int) -> Nil {
   case current { Board(_, _, pixels) -> raylib.ray_draw(pixels, depth) }
   case raylib.ray_poll() {

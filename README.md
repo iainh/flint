@@ -34,7 +34,7 @@ Import `flint/task` in an executable. The [task API](src/task.fl) currently work
 
 For dependent work, use `task.scope(fn(s) { ... })`. Bind each `task.start(s, fn() { ... })` to a local name. Every branch must call `task.await` or `task.discard` exactly once per handle. Discarding a result still leaves the scope responsible for joining the child. Both `await` and the scope body return `Result(Int, task.RuntimeFailure)`. See the [dependent calculation](tests/tasks.py).
 
-In programs that import `flint/task`, mark functions that perform standard I/O with `@native_only`, including helpers in other modules. A blocking call could otherwise occupy the last CPU worker. The Core interpreter and `--lib` do not run tasks.
+In programs that import `flint/task`, standard I/O can block the last CPU worker. Flint infers `@native_only` for private helpers such as `print_taxes` and for private functions that call them. Mark public callers such as `main` explicitly. Passing `print_taxes` to a worker-safe callback slot would still fail even inside a native-only function. The Core interpreter and `--lib` do not run tasks.
 
 ## Serve ten concurrent SQLite lookups
 
@@ -51,7 +51,7 @@ The [lookup prototype](src/lookup.fl) opens a temporary TCP listener on loopback
 
 `lookup.exchange` accepts 1–64 integer keys and a zero-based cancellation index. It returns replies in input order, the live statement count, the number of full-queue retries and the time from cancellation to observed finalization in nanoseconds. Invalid indices, missing rows and runtime failures return `Error(Nil)`. This is a test fixture, not a general database server.
 
-The caller needs `@native_only` because it waits for socket events. The key conversion runs on a CPU worker, so it must be safe to share and cannot suspend. Importing `flint/lookup` also brings in `flint/task`, including its standard I/O restrictions. See the [measurements](bench/lookup.md) for thread counts and cancellation times.
+The public `main` needs `@native_only` because it waits for socket events. The key conversion runs on a CPU worker, so it must be safe to share and cannot suspend. Importing `flint/lookup` also brings in `flint/task`, including its standard I/O restrictions. See the [measurements](bench/lookup.md) for thread counts and cancellation times.
 
 ## Cross-compile the calculator for ARM64 Linux
 
@@ -117,7 +117,9 @@ Import `flint/key`, `flint/dict` and `flint/set` to create collections with `dic
 
 ## Call C or export a library
 
-Declare headers and libraries in `[c.name]` sections as in the [directory manifest](examples/directory/flint.toml). Import `sqlite` for scoped access or `c/sqlite` for raw calls such as `unsafe { sqlite.sqlite3_libversion_number() }` inside a `@native_only` function. Clang checks header dependencies on each build. Raw calls support signed integers up to 64 bits, unsigned integers up to 32 bits, booleans and `void` results. Narrowing uses C conversions. Pointers, floating-point values, variadic calls and retained callbacks are outside this interface. Use `flint run` for foreign calls; the Core interpreter cannot execute them.
+Declare headers and libraries in `[c.name]` sections as in the [directory manifest](examples/directory/flint.toml). Import `sqlite` for scoped access or `c/sqlite` for raw calls such as `unsafe { sqlite.sqlite3_libversion_number() }`. Raw calls make their caller native-only. Flint infers this for private helpers. Public callers must declare `@native_only`.
+
+Clang checks header dependencies on each build. Raw calls support signed integers up to 64 bits, unsigned integers up to 32 bits, booleans and `void` results. Narrowing uses C conversions. Pointers, floating-point values, variadic calls and retained callbacks are outside this interface. Use `flint run` for foreign calls; the Core interpreter cannot execute them.
 
 To call Flint from C, put a declaration such as `@export(c, "negative") pub fn below(n: Int) -> Bool { n < 0 }` in `src/api.fl`. Run `flint build --lib --header`. For a project named `probe`, this produces `build/probe.h`, `build/libprobe.a` and `build/libprobe.so`. No `main` is required. The [C caller test](tests/exports.py) shows how to link both forms. Parameters accept `Int` and `Bool` (`int64_t` and `_Bool`); a `Nil` result maps to `void`.
 

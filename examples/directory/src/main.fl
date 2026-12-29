@@ -13,20 +13,20 @@ pub fn find_user(path: String, id: Int) -> Result(String, sqlite.Error) {
   sqlite.query_string(stmt)
 }
 
-@native_only @no_suspend
+@no_suspend
 fn seed(path: String) -> Result(Nil, sqlite.Error) {
   use db <- sqlite.with_connection(path)
   sqlite.exec(db, "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users VALUES(7, 'Ada')")
 }
 
-@native_only @no_suspend
+@no_suspend
 fn lookup(id: Int) -> Result(String, sqlite.Error) {
   use path <- sqlite.with_temp_file()
   use _ <- result.try(seed(path))
   find_user(path, id)
 }
 
-@native_only @no_suspend
+@no_suspend
 fn show(id: Int) -> Int {
   case lookup(id) {
     Ok(name) -> { io.println(name) 0 }
