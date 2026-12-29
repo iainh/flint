@@ -50,20 +50,18 @@ The first command builds Flint. The second lets you run `flint` from any directo
 
 ### Create a project
 
-Make a directory for the program and one for its source files:
+Create a project called `duration`. If you don't have Git installed, add `--vcs none` to the first command.
 
 ```sh
-mkdir -p duration/src
+flint new duration
 cd duration
+flint check
+flint run
 ```
 
-Create `flint.toml` in `duration` and give the project a name:
+You should see `Hello, world!`. Flint wrote the project name and version to `flint.toml` and the program to `src/main.fl`. `flint check` checks your code without building an executable. `flint run` builds it and runs it.
 
-```toml
-name = "duration"
-```
-
-Now create `src/main.fl`:
+Open `src/main.fl` and change the greeting to `1 h 35 min`:
 
 ```flint
 import flint/io
@@ -73,7 +71,7 @@ pub fn main() -> Nil {
 }
 ```
 
-Save both files. Run the program from `duration`, the directory that contains `flint.toml`:
+Save the file. Run the program from `duration`, the directory that contains `flint.toml`:
 
 ```console
 $ flint run

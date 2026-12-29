@@ -4,6 +4,23 @@ Flint runs on x86-64 Linux and builds native executables for x86-64 and ARM64 Li
 
 New to Flint? Follow [Writing Flint](WRITING_FLINT.md) to build a command-line program that converts minutes to hours and minutes.
 
+## Create your first project
+
+On x86-64 Linux, put the [released `flint` binary](https://github.com/iainh/flint/releases/latest) on your `PATH`. Install Git, a C compiler available as `cc` and the libc development files. You only need Zig to build Flint from source or cross-compile for ARM64.
+
+```sh
+flint new hello
+cd hello
+flint check
+flint run
+```
+
+Expect `Hello, world!`. `flint check` checks the project without linking or writing build outputs. `flint run` builds and runs it. Use `flint clean` to remove generated outputs and `flint <command> --help` for command usage.
+
+`flint new` requires a new directory. In an existing directory, run `flint init` or pass a path to `flint init`. It preserves existing sources and refuses to replace `flint.toml`. If both `src/main.fl` and `src/api.fl` exist, choose `--bin` or `--lib` explicitly. Both commands take the project name from the directory unless you pass `--name`. They ignore `build/` and initialize Git unless already inside a repository. Use `--vcs none` to skip Git or `--vcs git` to request a repository explicitly.
+
+For a C library, run `flint new maths --lib`. In `maths`, run `flint check --lib` and `flint build --lib --header`. The sample exports `flint_add` in `build/maths.h`. See [calling Flint from C](#call-c-or-export-a-library).
+
 ## Run the receipt calculator
 
 Install [Zig 0.17.1](https://ziglang.org/download/), a system C compiler available as `cc` and the libc development files. Start at the repository root:
