@@ -139,6 +139,37 @@ fn scoped(name: String) -> Result(Array(String), task.RuntimeFailure) {
      'child:bad:delta\n2\nmodule:alpha\nmodule:gamma\n'
      '14\n6\nalphax\nalphayz\nalpha!\nalpha\n')
 
+    def test_nested_literals(self):
+        # src/parser.zig accepts a literal NUL, not a Flint \0 escape. Python
+        # writes the byte here. src/rt.h excludes only the trailing terminator.
+        # DESIGN §§17, 22: read results in input order after the join, then
+        # release every owning slot, including repeated children.
+        self.compare('''import flint/io
+import flint/list
+import flint/task
+
+type Side { Left Right }
+type Row { Row(Side, List(List(String))) }
+
+@native_only pub fn main() -> Nil {
+  let text = "A\0B"
+  case task.map([Right, Right, Left], fn(side) { Row(side, [[], [text, "A\0B"]]) }) {
+    Ok(rows) -> list.fold(rows, Nil, fn(_, row) {
+      case row {
+        Row(side, groups) -> {
+          case side { Left -> io.println("L") Right -> io.println("R") }
+          list.fold(groups, Nil, fn(_, group) {
+            list.fold(group, Nil, fn(_, s) { io.println(s) })
+            io.println(".")
+          })
+        }
+      }
+    })
+    Error(_) -> io.println("map failed")
+  }
+}
+''', ''.join(side + '\n.\nA\0B\nA\0B\n.\n' for side in 'RRL'))
+
     def test_unsafe_worker_data(self):
         # DESIGN §§16–18: a function type cannot prove its hidden captures
         # shareable. Test the data path, independent of the worker's captures.

@@ -27,7 +27,8 @@ const Interval = struct {
 
 fn calls(inst: m.Inst) bool {
     return switch (inst.op) {
-        .constant, .neg, .binary => false,
+        .constant, .literal, .neg, .binary => false,
+        .make => |box| box.args.len != 0,
         else => true,
     };
 }
@@ -243,10 +244,8 @@ const Encoder = struct {
                 }
             },
             .literal => |s| {
-                try e.bytes(&.{ 0x48, 0x8d, 0x3d });
-                try e.obj.mark(.constant, s);
-                try e.imm(.si, s.len);
-                try e.obj.call("fl_literal");
+                try e.bytes(&.{ 0x48, 0x8d, 0x05 }); // lea rax,[rip+String]
+                try e.obj.mark(.literal, s);
             },
             .call => |c| {
                 try e.callArgs(c.args);
@@ -274,7 +273,10 @@ const Encoder = struct {
                     },
                 });
             },
-            .make => |box| {
+            .make => |box| if (box.args.len == 0) {
+                try e.bytes(&.{ 0x48, 0x8d, 0x05 }); // lea rax,[rip+Box]
+                try e.obj.mark(.singleton, std.mem.asBytes(&box.tag));
+            } else {
                 try e.stackArgs(box.args);
                 var mask: u64 = 0;
                 for (box.args, 0..) |v, i| {
@@ -391,7 +393,7 @@ fn layout(w: *std.Io.Writer, ty: m.Type) !void {
 fn fragmentKey(a: Allocator, p: m.Program, f: m.Function) !m.Str {
     var buf = std.Io.Writer.Allocating.init(a);
     const w = &buf.writer;
-    try w.writeAll("native-v2:" ++ cpu.abi_id ++ ":runtime-v1:");
+    try w.writeAll("native-v3:" ++ cpu.abi_id ++ ":");
     try abi(w, f);
     try w.writeInt(u32, @intCast(f.values.len), .little);
     for (f.values) |t| try w.writeByte(shape(t));
@@ -540,7 +542,6 @@ test "C and Flint agree on register and stack arguments, spills and trap locatio
     try std.testing.expectEqual(1, cache.generations.items.len);
     try std.testing.expectEqualStrings("inner", cache.generations.items[0].symbol);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "abi.o", .data = object });
     const caller =
         \\#include <stdint.h>
         \\#include <stdlib.h>
@@ -557,9 +558,55 @@ test "C and Flint agree on register and stack arguments, spills and trap locatio
         \\    return 3;
         \\}
     ;
-    try tmp.dir.writeFile(io, .{ .sub_path = "caller.c", .data = caller });
+    try checkAbi(a, tmp.dir, object, caller);
+}
+
+test "packed functions share immutable strings and fieldless boxes by value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const loc = m.Loc{ .path = "values.fl", .line = 1, .column = 1 };
+    const text = m.Inst{ .loc = loc, .out = 0, .op = .{ .literal = "a\x00b" } };
+    const first = m.Inst{ .loc = loc, .out = 0, .op = .{ .make = .{ .tag = 0, .args = &.{} } } };
+    const second = m.Inst{ .loc = loc, .out = 0, .op = .{ .make = .{ .tag = 1, .args = &.{} } } };
+    var functions: [5]m.Function = undefined;
+    inline for (&functions, .{ "text1", "first", "second", "text2", "again" }, .{ text, first, second, text, first }) |*f, name, inst| {
+        const ty: m.Ty = if (inst.op == .literal) m.string else 4;
+        f.* = .{ .symbol = name, .result = ty, .values = &.{ty}, .blocks = &.{.{ .loc = loc, .insts = &.{inst}, .term = .{ .ret = 0 } }} };
+    }
+    const p = m.Program{ .stage = .owned, .types = &.{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Box", .variants = &.{ &.{}, &.{} } } }, .functions = &functions };
+    var cache = Cache.init(std.testing.io, false);
+    defer cache.deinit();
+    _ = try emitCached(a, p, &cache);
+    std.mem.swap(m.Function, &functions[0], &functions[1]);
+    cache.begin(a);
+    const object = try emitCached(a, p, &cache);
+    try std.testing.expectEqual(0, cache.generations.items.len);
+    try std.testing.expectEqualSlices(u8, try emit(a, p), object);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try checkAbi(a, tmp.dir, object,
+        \\#include <stdint.h>
+        \\#include <string.h>
+        \\typedef const uint64_t *Value;
+        \\extern Value text1(void), text2(void), first(void), second(void), again(void);
+        \\static int valid(Value v, uint64_t n) {
+        \\    return (uintptr_t)v % 8 == 0 && v[0] == UINT64_MAX && !v[1] && !v[2] && v[3] == n;
+        \\}
+        \\int main(void) {
+        \\    if (!valid(text1(), 3) || memcmp(text1() + 4, "a\0b", 4)) return 1;
+        \\    if (!valid(first(), 0) || !valid(second(), 1)) return 2;
+        \\    return text1() != text2() || first() != again();
+        \\}
+    );
+}
+
+fn checkAbi(a: Allocator, dir: std.Io.Dir, object: m.Str, caller: m.Str) !void {
+    const io = std.testing.io;
+    try dir.writeFile(io, .{ .sub_path = "abi.o", .data = object });
+    try dir.writeFile(io, .{ .sub_path = "caller.c", .data = caller });
     for ([_][]const m.Str{ &.{ "cc", "-pie", "caller.c", "abi.o", "-o", "abi" }, &.{"./abi"} }) |argv| {
-        const run = try std.process.run(a, io, .{ .cwd = .{ .dir = tmp.dir }, .argv = argv });
+        const run = try std.process.run(a, io, .{ .cwd = .{ .dir = dir }, .argv = argv });
         if (!run.term.success()) {
             std.debug.print("{s}: {any} {s}\n", .{ argv[0], run.term, run.stderr });
             return error.NativeAbiFailure;

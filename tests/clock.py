@@ -79,14 +79,22 @@ int main(void) {
         cc = ['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-Ibuild', '-I.', tests / 'clock.c', '-pthread', '-lsqlite3']
         run(*cc, 'build/libclock.a', '-o', 'build/check')
         run('build/check')
-        run(*cc, '-shared', '-fPIC', '-Dmain=check_clock', 'build/libclock.so', '-o', 'build/check.so')
-        run('./load')
 
         # A change inside the Flint reader must affect C even with cached callers.
         api.write_text(original.replace('-> n }', '-> n + 3 }'))
         run(*build)
         run('make', '-s', 'build/host')
         assert 'clock failed' in run('build/host', status=1)
+
+        # src/exports.zig limits context fields to scalars. Consume the literal
+        # inside each callback, before unload (DESIGN §18). src/rt.h counts
+        # the interior zero in the length, so the hour must stay unchanged.
+        api.write_text('import flint/string\n' + original.replace(
+            '-> n }', '-> n + (string.byte_length("A\0B") - 3) }'))
+        run(*build)
+        run(*cc, '-shared', '-fPIC', '-Dmain=check_clock', 'build/libclock.so', '-o', 'build/check.so')
+        run('./load')
+
         for change, diagnostic in (
             ('import flint/io\n' + original.replace('Fixed(hour)', 'let line = io.read_line()\n  Fixed(hour)'), "'fixed' requires @native_only"),
             (direct, placement),

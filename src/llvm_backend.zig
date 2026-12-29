@@ -34,6 +34,8 @@ const Emitter = struct {
     w: *std.Io.Writer,
     p: m.Program,
     strings: std.StringArrayHashMapUnmanaged(void) = .empty,
+    literals: std.StringArrayHashMapUnmanaged(void) = .empty,
+    tags: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
     imports: std.StringArrayHashMapUnmanaged(usize) = .empty,
     checks: usize = 0,
     proofs: []const ranges.Proof = &.{},
@@ -50,7 +52,6 @@ const Emitter = struct {
             \\declare {i64,i1} @llvm.ssub.with.overflow.i64(i64,i64)
             \\declare {i64,i1} @llvm.smul.with.overflow.i64(i64,i64)
             \\declare void @fl_trap(ptr,i64,i64,ptr) cold noreturn
-            \\declare i64 @fl_literal(ptr,i64)
             \\declare i64 @fl_make(i64,i64,i64,ptr nocapture readonly)
             \\declare i64 @fl_field(i64,i64)
             \\declare i64 @fl_copy(i64)
@@ -92,13 +93,31 @@ const Emitter = struct {
             for (0..arity) |i| try w.writeAll(if (i == 0) "i64" else ",i64");
             try w.writeAll(")\n");
         }
-        // LangRef §String Constants: every byte can use a two-digit hex
-        // escape. The terminator is for trap messages, outside literal length.
+        // fl_trap takes C strings, not pointers to Flint headers.
         for (e.strings.keys(), 0..) |bytes, i| {
-            try w.print("@.s{d} = private unnamed_addr constant [{d} x i8] c\"", .{ i, bytes.len + 1 });
-            for (bytes) |byte| try w.print("\\{x:0>2}", .{byte});
-            try w.writeAll("\\00\"\n");
+            try w.print("@.s{d} = private unnamed_addr constant ", .{i});
+            try e.cString(bytes);
+            try w.writeByte('\n');
         }
+        // runtime.c (Header, String, Box): immortal refs, mask, managed_array
+        // with padding, then length or tag. LLVM LangRef §Data Layout: both
+        // targets store i64 little-endian. Align the atomic refs word explicitly.
+        for (e.literals.keys(), 0..) |bytes, i| {
+            try w.print("@.lit{d} = private constant {{ [4 x i64], [{d} x i8] }} {{ [4 x i64] [i64 -1, i64 0, i64 0, i64 {d}], ", .{ i, bytes.len + 1, bytes.len });
+            try e.cString(bytes);
+            try w.writeAll(" }, align 8\n");
+        }
+        for (e.tags.keys()) |tag| {
+            try w.print("@.box{0d} = private constant [4 x i64] [i64 -1, i64 0, i64 0, i64 {0d}], align 8\n", .{tag});
+        }
+    }
+
+    // LLVM LangRef §String Constants: two hex digits encode one byte, even
+    // an embedded NUL. Only the final NUL falls outside fl_length (rt.h).
+    fn cString(e: *Emitter, bytes: Str) !void {
+        try e.w.print("[{d} x i8] c\"", .{bytes.len + 1});
+        for (bytes) |byte| try e.w.print("\\{x:0>2}", .{byte});
+        try e.w.writeAll("\\00\"");
     }
 
     fn trap(e: *Emitter, loc: m.Loc, reason: Str) !void {
@@ -184,17 +203,24 @@ const Emitter = struct {
             .constant => |k| try w.print("%v{d} = add i64 0, {d}\n", .{ v, k }),
             .neg => |x| try e.checked(inst, "sub", null, x),
             .binary => try e.binary(inst),
-            .literal => |s| try w.print("%v{d} = call i64 @fl_literal(ptr @.s{d}, i64 {d})\n", .{ v, try e.string(s), s.len }),
+            .literal => |s| {
+                const id = (try e.literals.getOrPut(e.a, s)).index;
+                try w.print("%v{d} = ptrtoint ptr @.lit{d} to i64\n", .{ v, id });
+            },
             .tag, .copy => |x| try w.print("%v{d} = call i64 @fl_{s}(i64 %v{d})\n", .{ v, @tagName(inst.op), x }),
             .field => |x| try w.print("%v{d} = call i64 @fl_field(i64 %v{d}, i64 {d})\n", .{ v, x.base, x.index }),
             .make => |box| {
+                if (box.args.len == 0) {
+                    try e.tags.put(e.a, box.tag, {});
+                    return w.print("%v{d} = ptrtoint ptr @.box{d} to i64\n", .{ v, box.tag });
+                }
                 var mask: u64 = 0;
                 for (box.args, 0..) |x, i| {
                     if (m.managed(f.values[x])) mask |= @as(u64, 1) << @intCast(i);
                     try w.print("%field{d}_{d} = getelementptr i64, ptr %fields, i64 {d}\n", .{ v, i, i });
                     try w.print("store i64 %v{d}, ptr %field{d}_{d}\n", .{ x, v, i });
                 }
-                try w.print("%v{d} = call i64 @fl_make(i64 {d}, i64 {d}, i64 {d}, ptr {s})\n", .{ v, box.tag, box.args.len, mask, if (box.args.len == 0) "null" else "%fields" });
+                try w.print("%v{d} = call i64 @fl_make(i64 {d}, i64 {d}, i64 {d}, ptr %fields)\n", .{ v, box.tag, box.args.len, mask });
             },
             .call => |c| {
                 if (@import("task_abi.zig").dispatch(e.p, f, c)) |d| {
@@ -312,7 +338,7 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
     errdefer std.debug.print("{s}\n", .{d.message});
     const source =
         \\import flint/io
-        \\type Pair { Pair(Int, String) }
+        \\type Pair { Pair(Int, String) Empty }
         \\fn loop(n: Int, x: Int, y: Int) -> Int {
         \\  case n { 0 -> x _ -> loop(n - 1, y, x) }
         \\}
@@ -322,7 +348,9 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
         \\  io.println_int(-9223372036854775808 % -1)
         \\  io.println_int(-7 % 3)
         \\
-    ++ "  case Pair(n, \"a\x00é\") { Pair(_, s) -> io.println(s) }\n" ++
+    ++ "  case Pair(n, \"a\x00é\") { Pair(_, s) -> io.println(s) Empty -> Nil }\n" ++
+        \\  case Empty { Empty -> io.println("again") _ -> Nil }
+        \\  case Empty { Empty -> io.println("again") _ -> Nil }
         \\  (-9223372036854775808 / -1)
         \\}
     ;
@@ -335,6 +363,13 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
     var arm_reader = std.Io.Reader.fixed(arm);
     try t.expectEqual(std.elf.EM.X86_64, (try std.elf.Header.read(&x86_reader)).machine);
     try t.expectEqual(std.elf.EM.AARCH64, (try std.elf.Header.read(&arm_reader)).machine);
+    for ([_]Str{ object, arm }) |elf| {
+        inline for (.{ 1, 5, 4 }, .{ "", "again\x00", "a\x00é\x00" }) |word, bytes| {
+            const data = comptime std.mem.asBytes(&[4]u64{ std.math.maxInt(u64), 0, 0, word }) ++ bytes;
+            try t.expectEqual(1, std.mem.count(u8, elf, data));
+        }
+        try t.expect(std.mem.find(u8, elf, "fl_literal") == null);
+    }
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "program.o", .data = object });
@@ -343,7 +378,7 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
     if (!link.term.success()) std.debug.print("{s}\n", .{link.stderr});
     try t.expect(link.term.success());
     const run = try std.process.run(a, t.io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{"./program"} });
-    try t.expectEqualStrings("7\n0\n-1\na\x00é\n", run.stdout);
-    try t.expectEqualStrings("a\"b.fl:12:25: integer overflow\n", run.stderr);
+    try t.expectEqualStrings("7\n0\n-1\na\x00é\nagain\nagain\n", run.stdout);
+    try t.expectEqualStrings("a\"b.fl:14:25: integer overflow\n", run.stderr);
     try t.expect(run.term == .exited and run.term.exited == 70);
 }

@@ -26,6 +26,8 @@ const Rel = enum(u32) { absolute = 1, pc32 = 2, plt32 = 4, absolute32 = 10 };
 
 sections: [count]Bytes,
 symbols: std.StringHashMap(u32),
+strings: std.StringHashMapUnmanaged(i64) = .empty,
+singletons: std.StringHashMapUnmanaged(i64) = .empty,
 files: std.array_hash_map.String(void) = .empty,
 pc: usize = 0,
 line: i64 = 1,
@@ -89,11 +91,20 @@ pub const Fragment = struct {
         line,
         column,
         address,
+        literal,
+        singleton,
+
+        fn hasData(k: Kind) bool {
+            return switch (k) {
+                .call, .address, .constant, .literal, .singleton => true,
+                .row, .path, .line, .column => false,
+            };
+        }
 
         fn width(k: Kind) usize {
             return switch (k) {
                 .row => 0,
-                .call, .address, .constant, .path => 4,
+                .call, .address, .constant, .path, .literal, .singleton => 4,
                 .line, .column => 8,
             };
         }
@@ -111,7 +122,7 @@ pub const Fragment = struct {
         const w = &f.events.writer;
         try w.writeInt(u32, @intCast(f.text().end), .little);
         try w.writeByte(@backingInt(kind));
-        if (kind == .call or kind == .address or kind == .constant) {
+        if (kind.hasData()) {
             try w.writeInt(u32, @intCast(data.len), .little);
             try w.writeAll(data);
         }
@@ -140,15 +151,13 @@ const Event = struct {
         if (r.bufferedLen() < 5) return error.TruncatedEvent;
         const at = try r.takeInt(u32, .little);
         const kind = try r.takeEnum(Fragment.Kind, .little);
-        const data = switch (kind) {
-            .call, .address, .constant => blk: {
-                if (r.bufferedLen() < 4) return error.TruncatedEvent;
-                const len = try r.takeInt(u32, .little);
-                if (len > r.bufferedLen()) return error.TruncatedEvent;
-                break :blk try r.take(len);
-            },
-            else => "",
-        };
+        const data = if (kind.hasData()) blk: {
+            if (r.bufferedLen() < 4) return error.TruncatedEvent;
+            const len = try r.takeInt(u32, .little);
+            if (kind == .singleton and len != 4) return error.InvalidTag;
+            if (len > r.bufferedLen()) return error.TruncatedEvent;
+            break :blk try r.take(len);
+        } else "";
         return .{ .at = at, .kind = kind, .data = data };
     }
 };
@@ -192,6 +201,7 @@ pub fn append(o: *Object, name: m.Str, data: m.Str, rows: []const m.Loc) !void {
             .call => try o.reloc(.text, .plt32, try o.global(e.data), -4),
             .address => try o.reloc(.text, .pc32, try o.global(e.data), -4),
             .constant => try o.constant(e.data),
+            .literal, .singleton => try o.immutable(e),
             .path => try o.constant(rows[row - 1].path),
             .line => try o.text().writeInt(u64, rows[row - 1].line, .little),
             .column => try o.text().writeInt(u64, rows[row - 1].column, .little),
@@ -200,6 +210,28 @@ pub fn append(o: *Object, name: m.Str, data: m.Str, rows: []const m.Loc) !void {
     }
     try o.text().writeAll(data[pos..size]);
     try o.function(name, start);
+}
+
+// runtime.c: Header, then String.len or Box.tag. The immortal reference
+// count lets fl_copy and release leave this read-only storage untouched.
+fn immutable(o: *Object, e: Event) !void {
+    const literal = e.kind == .literal;
+    const pool = if (literal) &o.strings else &o.singletons;
+    const entry = try pool.getOrPut(o.symbols.allocator, e.data);
+    if (!entry.found_existing) {
+        const b = o.section(.rodata);
+        // ELF gABI ch. 4: sh_addralign aligns the section, not each value.
+        while (b.end % 8 != 0) try b.writeByte(0);
+        entry.value_ptr.* = @intCast(b.end);
+        try b.writeInt(u64, std.math.maxInt(u64), .little);
+        try b.splatByteAll(0, 16);
+        if (literal) {
+            try b.writeInt(u64, e.data.len, .little);
+            try b.writeAll(e.data);
+            try b.writeByte(0);
+        } else try b.writeInt(u64, std.mem.readInt(u32, e.data[0..4], .little), .little);
+    }
+    try o.reloc(.text, .pc32, @backingInt(Section.rodata), entry.value_ptr.* - 4);
 }
 
 fn constant(o: *Object, bytes: m.Str) !void {
@@ -331,8 +363,7 @@ pub fn finish(o: *Object) !m.Str {
                 sh.sh_flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR;
                 sh.sh_addralign = 16;
             },
-            .rodata => sh.sh_flags = elf.SHF_ALLOC,
-            .eh_frame => {
+            .rodata, .eh_frame => {
                 sh.sh_flags = elf.SHF_ALLOC;
                 sh.sh_addralign = 8;
             },
