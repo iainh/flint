@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint cross-compiles the receipt calculator for ARM64 Linux.** The remaining 0.6 release check is to run the test binaries directly on ARM64 Linux.
+**Flint cross-compiles the receipt calculator for ARM64 Linux.** The same binaries passed under QEMU and on native ARM64 Linux.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
 
@@ -109,7 +109,7 @@ printf '200\n' | qemu-aarch64 build/aarch64-linux-musl/release/receipt
 ```
 
 - [x] With the original 13% source, get `tax=26 total=226` under QEMU. Run the [signed boundary and C calling convention checks](tests/arm64.py) there.
-- [ ] Run the same binaries directly on ARM64 Linux. Check the receipt output, signed boundaries and C calling convention in both directions.
+- [x] Run the same binaries [directly on ARM64 Linux](https://github.com/iainh/flint/actions/runs/52593928152). The receipt printed `tax=26 total=226`. Signed boundary checks and C calls in both directions passed.
 
 A direct ARM64 development backend can follow independently.
 
