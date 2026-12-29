@@ -16,6 +16,14 @@ pub fn build(b: *std.Build) void {
     runtime.root_module.addCSourceFile(.{ .file = b.path("src/runtime.c") });
     const compiler = b.addModule("flint", .{ .root_source_file = b.path("src/compiler.zig"), .target = target, .optimize = optimize, .link_libc = true });
     compiler.addAnonymousImport("runtime.o", .{ .root_source_file = runtime.getEmittedBin() });
+    const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseFast,
+        .pic = true,
+        .link_libc = true,
+    }) });
+    library_runtime.root_module.addCSourceFile(.{ .file = b.path("src/runtime.c"), .flags = &.{"-DFLINT_NO_MAIN"} });
+    compiler.addAnonymousImport("library-runtime.o", .{ .root_source_file = library_runtime.getEmittedBin() });
     compiler.addCSourceFile(.{ .file = b.path("src/runtime.c"), .flags = &.{"-DFLINT_NO_MAIN"} });
     const cli = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     cli.addImport("flint", compiler);
@@ -30,7 +38,7 @@ pub fn build(b: *std.Build) void {
     }) });
     runtime_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/runtime.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     tests.dependOn(&b.addRunArtifact(runtime_tests).step);
-    for ([_][]const u8{ "tests/integration.py", "tests/incremental.py" }) |script| {
+    for ([_][]const u8{ "tests/integration.py", "tests/incremental.py", "tests/exports.py" }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);

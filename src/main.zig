@@ -11,27 +11,38 @@ pub fn main(init: std.process.Init) u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: flint build [--timings] | run | interpret | core | owned | watch [--stdio] | editor\n", .{});
+    std.debug.print("usage: flint build [--lib [--header]] [--timings] | run | interpret | core | owned | watch [--stdio] | editor\n", .{});
     return 2;
 }
 
 fn dispatch(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
-    if (args.len < 2 or args.len > 3) return usage();
+    if (args.len < 2) return usage();
     const editor = eql(u8, args[1], "editor");
     var session = flint.Session.init(init.io, editor);
     defer session.deinit();
     if (editor or eql(u8, args[1], "watch")) {
-        if (args.len == 3 and (editor or !eql(u8, args[2], "--stdio"))) return usage();
+        if (args.len > 3 or (args.len == 3 and (editor or !eql(u8, args[2], "--stdio")))) return usage();
         if (editor or args.len == 3) try serve(&session) else try watch(&session);
         return 0;
     }
     const cmd = std.meta.stringToEnum(flint.Action, args[1]) orelse return usage();
-    if (cmd == .check or (args.len == 3 and (cmd != .build or !eql(u8, args[2], "--timings")))) return usage();
+    if (cmd == .check or (cmd != .build and args.len != 2)) return usage();
+    var timings = false;
+    for (args[2..]) |arg| {
+        if (eql(u8, arg, "--lib") and !session.library) {
+            session.library = true;
+        } else if (eql(u8, arg, "--header") and !session.header) {
+            session.header = true;
+        } else if (eql(u8, arg, "--timings") and !timings) {
+            timings = true;
+        } else return usage();
+    }
+    if (session.header and !session.library) return usage();
     const result = try session.compile(a, try flint.Snapshot.read(a, init.io), cmd, .{});
     if (!result.ok) std.debug.print("{s}\n", .{result.diagnostic});
-    if (args.len == 3) {
+    if (timings) {
         std.debug.print("check_ns={d}\ncodegen_ns={d}\nlink_ns={d}\ntotal_ns={d}\n", .{ result.check_ns, result.codegen_ns, result.link_ns, result.total_ns });
         std.debug.print("functions={d}\nparsed={d}\nbytes_written={d}\n", .{ result.functions, result.parsed, result.bytes_written });
         std.debug.print("checked={s}\ngenerated={s}\n", .{ try std.mem.join(a, ",", result.checked), try std.mem.join(a, ",", result.generated) });

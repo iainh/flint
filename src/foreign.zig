@@ -111,7 +111,7 @@ pub const Bindings = struct {
     imports: []Import,
     sqlite: bool,
 
-    pub fn linkArgs(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str)) !void {
+    pub fn sources(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str)) !void {
         const cwd = std.Io.Dir.cwd();
         if (self.sqlite) {
             inline for (.{ "sqlite.c", "sqlite_rt.h", "rt.h" }) |file| {
@@ -126,6 +126,9 @@ pub const Bindings = struct {
             try cwd.writeFile(io, .{ .sub_path = path, .data = imp.adapters.written() });
             try argv.appendSlice(a, &.{ "-I.", path });
         }
+    }
+
+    pub fn libraries(self: Bindings, a: A, argv: *std.ArrayList(Str)) !void {
         for (self.imports) |imp| for (imp.lib.link) |lib| try argv.append(a, try std.fmt.allocPrint(a, "-l{s}", .{lib}));
     }
 };

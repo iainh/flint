@@ -7,6 +7,7 @@ const sema = @import("sema.zig");
 const ir = @import("ir.zig");
 const interpreter = @import("interpreter.zig");
 const native = @import("native.zig");
+const exports = @import("exports.zig");
 const Allocator = std.mem.Allocator;
 const Cache = @import("cache.zig").Cache;
 pub const Snapshot = project.Snapshot;
@@ -39,6 +40,8 @@ pub const Session = struct {
     cache: Cache,
     syntax: project.Syntax = .{},
     editor: bool,
+    library: bool = false,
+    header: bool = false,
 
     pub fn init(io: std.Io, editor: bool) Session {
         return .{ .io = io, .editor = editor, .cache = Cache.init(io, !editor) };
@@ -86,8 +89,9 @@ pub const Session = struct {
         // fewer captures or effects than the public contract permits.
         try @import("contracts.zig").check(a, d, bindings.modules);
         const modules = try @import("specialize.zig").lower(a, d, bindings.modules);
-        const core = try sema.lowerCached(a, d, modules, &self.cache);
+        const core = try sema.check(a, d, modules, &self.cache, self.library);
         try ir.verify(a, core);
+        const api = if (self.library) try exports.generate(d, modules, core) else null;
         const checked = now(io);
         report.check_ns = checked - start;
         report.functions = core.functions.len;
@@ -107,6 +111,12 @@ pub const Session = struct {
         }
         const object = try native.emitCached(a, owned, &self.cache);
         report.codegen_ns = now(io) - checked;
+        if (api) |generated| {
+            const before = now(io);
+            report.bytes_written = try exports.publish(a, io, snapshot, name, object, generated, self.header, bindings);
+            report.link_ns = now(io) - before;
+            return;
+        }
         const result = try publish(a, io, snapshot, name, object, bindings);
         defer result.pin.close(io);
         report.link_ns = result.link_ns;
@@ -137,7 +147,8 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     const start = now(io);
     var argv: std.ArrayList(m.Str) = .empty;
     try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-pie", obj, runtime, "-o", exe });
-    try bindings.linkArgs(a, io, stage, &argv);
+    try bindings.sources(a, io, stage, &argv);
+    try bindings.libraries(a, &argv);
     var cc = try std.process.spawn(io, .{ .argv = argv.items });
     defer cc.kill(io);
     if (!(try cc.wait(io)).success()) return error.LinkFailed;

@@ -635,14 +635,14 @@ const Query = struct {
 };
 
 pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) !m.Program {
-    return check(a, d, modules, null);
+    return check(a, d, modules, null, false);
 }
 
 pub fn lowerCached(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: *Cache) !m.Program {
-    return check(a, d, modules, cache);
+    return check(a, d, modules, cache, false);
 }
 
-fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache) !m.Program {
+pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, library: bool) !m.Program {
     var c = Check{ .a = a, .d = d };
     for (primitives) |name| _ = try c.named(name);
     var main_loc = Loc{ .path = "src/main.fl", .line = 1, .column = 1 };
@@ -690,7 +690,7 @@ fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache) !m.P
             const params = try a.alloc(Ty, f.params.len);
             for (f.params, params) |p, *t| t.* = try c.annotation(p.loc, p.ty, f.public);
             const result = try c.annotation(f.loc, f.result, f.public);
-            if (eq(mod.name, "main") and eq(f.name, "main")) {
+            if (!library and eq(mod.name, "main") and eq(f.name, "main")) {
                 if (!f.public or params.len != 0 or (result != m.int and result != m.nil)) return d.fail(f.loc, "expected pub fn main() -> Int or Nil", .{});
                 has_main = true;
             }
@@ -698,7 +698,10 @@ fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache) !m.P
             try c.signatures.append(a, .{ .params = params, .result = result, .target = .{ .function = index } });
         }
     }
-    if (!has_main) return d.fail(main_loc, "missing pub fn main() -> Int or Nil", .{});
+    if (!library and !has_main) {
+        if (!c.scopes.contains("main")) return d.fail(main_loc, "missing main module", .{});
+        return d.fail(main_loc, "missing pub fn main() -> Int or Nil", .{});
+    }
     const functions = try a.alloc(m.Function, c.signatures.items.len);
     const symbols = function_symbols.items;
     const queries = if (cache) |store| try Query.load(&c, store, modules, symbols, functions) else null;

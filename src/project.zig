@@ -126,7 +126,6 @@ pub const Snapshot = struct {
             };
             try ids.put(modules[i].name, i);
         }
-        if (!ids.contains("main")) return d.fail(.{ .path = "src/main.fl", .line = 1, .column = 1 }, "missing main module", .{});
         // External modules have no source edges. The compiler adds their
         // declarations after resolving the project's own modules.
         for ([_]Str{ "flint/io", "flint/int", "flint/string", "flint/result" }) |name| try ids.put(name, modules.len);
