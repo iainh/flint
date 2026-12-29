@@ -5,6 +5,11 @@ import flint/bytes
 @native_only @no_suspend
 pub fn read(path: String) -> Result(bytes.Bytes, String) {}
 
+// Require a positive byte limit. Return Error("StreamTooLong") as soon
+// as the stream reaches it, without waiting for EOF.
+@native_only @no_suspend
+pub fn read_limit(path: String, limit: Int) -> Result(bytes.Bytes, String) {}
+
 // Create or truncate the file. A failed write can leave partial contents.
 @native_only @no_suspend
 pub fn write(path: String, data: bytes.Bytes) -> Result(Nil, String) {}

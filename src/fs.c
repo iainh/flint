@@ -28,8 +28,8 @@ static Word result(int error, Word value) {
     return fl_make(error != 0, 1, value != 0, &value);
 }
 
-Word fl_fs_read(Word path) {
-    int error = check_path(path);
+Word fl_fs_read_limit(Word path, Word limit) {
+    int error = limit > 0 ? check_path(path) : EINVAL;
     char *data = NULL;
     size_t len = 0, capacity = 0;
     if (!error) {
@@ -37,13 +37,16 @@ Word fl_fs_read(Word path) {
         if (fd < 0) error = errno;
         // POSIX read(3p): a short read is not EOF. Do not assume the file
         // is seekable or that its reported size matches the available data.
-        while (!error) {
+        // Zig 0.17.1 Io.Dir.readFileAlloc rejects the byte that reaches
+        // the limit. Cap the buffer so read never consumes anything past it.
+        while (!error && len < (size_t)limit) {
             if (len == capacity) {
                 if (capacity > INT64_MAX / 2) {
                     error = EFBIG;
                     break;
                 }
                 capacity = capacity ? 2 * capacity : 8192;
+                if (capacity > (size_t)limit) capacity = (size_t)limit;
                 char *next = realloc(data, capacity);
                 if (!next) {
                     error = ENOMEM;
@@ -63,9 +66,18 @@ Word fl_fs_read(Word path) {
         if (fd >= 0 && close(fd) && !error) error = errno;
     }
     fl_drop(path);
+    if (limit > 0 && len == (size_t)limit) {
+        free(data);
+        Word message = fl_literal("StreamTooLong", sizeof("StreamTooLong") - 1);
+        return fl_make(1, 1, 1, &message);
+    }
     Word bytes = error ? 0 : fl_literal(data, len);
     free(data);
     return result(error, bytes);
+}
+
+Word fl_fs_read(Word path) {
+    return fl_fs_read_limit(path, INT64_MAX);
 }
 
 Word fl_fs_write(Word path, Word data) {

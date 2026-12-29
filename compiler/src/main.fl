@@ -64,10 +64,58 @@ fn project(files: List(source.Source), manifest: String, mode: String) -> Result
   }
 }
 
+// src/project.zig parseManifest skips comments as bytes. Only rescan if
+// UTF-8 validation failed. Keep the '#' and newline so the parser sees
+// the same terminator and line numbers. Quotes are single-line literals.
+fn comment_end(data: bytes.Bytes, i: Int) -> Int {
+  case bytes.get(data, i) {
+    Error(_) -> i
+    Ok(10) -> i
+    Ok(_) -> comment_end(data, i + 1)
+  }
+}
+
+fn manifest_text(data: bytes.Bytes, start: Int, i: Int, quote: Int, out: writer.Writer) -> Result(String, Nil) {
+  case bytes.get(data, i) {
+    Error(_) -> {
+      use tail <- result.try(bytes.slice(data, start, i - start))
+      use text <- result.try(bytes.to_string(tail))
+      Ok(writer.finish(writer.write(out, text)))
+    }
+    Ok(c) -> case quote {
+      0 -> case c {
+        35 -> case bytes.slice(data, start, i + 1 - start) |> result.try(bytes.to_string) {
+          Error(_) -> Error(Nil)
+          Ok(text) -> {
+            let next = comment_end(data, i + 1)
+            manifest_text(data, next, next, 0, writer.write(out, text))
+          }
+        }
+        34 -> manifest_text(data, start, i + 1, c, out)
+        39 -> manifest_text(data, start, i + 1, c, out)
+        _ -> manifest_text(data, start, i + 1, 0, out)
+      }
+      _ -> {
+        let next = case c == quote { True -> 0 False -> case c { 10 -> 0 _ -> quote } }
+        manifest_text(data, start, i + 1, next, out)
+      }
+    }
+  }
+}
+
+fn manifest_string(data: bytes.Bytes) -> Result(String, Nil) {
+  case bytes.to_string(data) {
+    Ok(text) -> Ok(text)
+    Error(_) -> manifest_text(data, 0, 0, 0, writer.new())
+  }
+}
+
 fn run(mode: String) -> Int {
-  case fs.read("flint.toml") {
+  // src/project.zig readManifest applies the exclusive limit before parsing.
+  case fs.read_limit("flint.toml", 1024 * 1024) {
+    Error("StreamTooLong") -> { io.eprintln("StreamTooLong") 1 }
     Error(e) -> { io.eprintln(string.concat("flint.toml: ", e)) 1 }
-    Ok(data) -> case bytes.to_string(data) {
+    Ok(data) -> case manifest_string(data) {
       Error(_) -> { io.eprintln("flint.toml:1:1: invalid UTF-8") 1 }
       Ok(manifest) -> case source.read() {
         Error(e) -> { io.eprintln(e) 1 }

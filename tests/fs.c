@@ -87,8 +87,17 @@ int main(void) {
     failure(fl_fs_list(LIT("dir\0x")));
     failure(fl_fs_mkdir(LIT("other\0x")));
     contents(fl_fs_read(LIT("dir/z")), fl_literal(data, sizeof data));
+    contents(fl_fs_read_limit(LIT("dir/z"), sizeof data + 1), fl_literal(data, sizeof data));
+    Word full = fl_fs_read_limit(LIT("dir/z"), sizeof data);
+    assert(fl_tag(full) == 1);
+    assert(fl_str_eq(fl_field(full, 0), LIT("StreamTooLong")));
+    fl_drop(full);
+    failure(fl_fs_read_limit(LIT("dir/z"), 8192));
     unit(fl_fs_write(LIT("dir/z"), LIT("")));
     contents(fl_fs_read(LIT("dir/z")), LIT(""));
+    contents(fl_fs_read_limit(LIT("dir/z"), 1), LIT(""));
+    failure(fl_fs_read_limit(LIT("dir/z"), 0));
+    failure(fl_fs_read_limit(LIT("dir/z"), -1));
     unit(fl_fs_rename(LIT("dir/z"), LIT("dir/é")));
     failure(fl_fs_read(LIT("dir/z")));
     unit(fl_fs_write(LIT("dir/A"), LIT("x")));
