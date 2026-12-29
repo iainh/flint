@@ -13,7 +13,14 @@ struct Header {
         Header *next;
     };
     uint64_t mask;
+    _Bool managed_array; // All 64 mask bits remain available to boxes.
 };
+
+typedef struct {
+    Header header;
+    Word len;
+    Word data[];
+} Array;
 
 typedef struct {
     Header header;
@@ -37,6 +44,7 @@ static void *allocate(size_t size, uint64_t mask) {
     if (!h) fl_trap("runtime", 0, 0, "out of memory");
     atomic_init(&h->refs, 1);
     h->mask = mask;
+    h->managed_array = 0;
     return h;
 }
 
@@ -54,7 +62,7 @@ Word fl_copy(Word owner) {
 // overwrite refs. Acquire the earlier releases before writing that same word.
 static void release(Header *h, Header **pending) {
     if (atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) != 1) return;
-    if (!h->mask) {
+    if (!h->mask && !h->managed_array) {
         free(h);
         return;
     }
@@ -66,14 +74,20 @@ void fl_drop(Word owner) {
     Header *pending = NULL;
     release((Header *)owner, &pending);
     while (pending) {
-        Box *box = (Box *)pending;
+        Header *h = pending;
         pending = pending->next;
-        // The mask describes slots, not distinct addresses. Aliases each own a reference.
-        uint64_t mask = box->header.mask;
-        for (size_t i = 0; mask; i++, mask >>= 1) {
-            if (mask & 1) release((Header *)box->fields[i], &pending);
+        // DESIGN §22: release slots, not distinct addresses. Each alias owns a reference.
+        if (h->managed_array) {
+            Array *a = (Array *)h;
+            for (Word i = 0; i < a->len; i++) release((Header *)a->data[i], &pending);
+        } else {
+            Box *box = (Box *)h;
+            uint64_t mask = h->mask;
+            for (size_t i = 0; mask; i++, mask >>= 1) {
+                if (mask & 1) release((Header *)box->fields[i], &pending);
+            }
         }
-        free(box);
+        free(h);
     }
 }
 
@@ -94,6 +108,85 @@ Word fl_field(Word box, Word index) {
     Box *b = (Box *)box;
     Word value = b->fields[index];
     return (b->header.mask >> index) & 1 ? fl_copy(value) : value;
+}
+
+static Array *allocate_array(Word len, _Bool managed) {
+    if (len < 0) len = 0;
+    if ((uint64_t)len > (SIZE_MAX - sizeof(Array)) / sizeof(Word))
+        fl_trap("runtime", 0, 0, "array too large");
+    Array *a = allocate(sizeof(Array) + (size_t)len * sizeof(Word), 0);
+    a->header.managed_array = managed;
+    a->len = len;
+    return a;
+}
+
+Word fl_array_new(Word len, Word initial) {
+    Array *a = allocate_array(len, 0);
+    for (Word i = 0; i < a->len; i++) a->data[i] = initial;
+    return (Word)a;
+}
+
+Word fl_array_new_managed(Word len, Word initial) {
+    Array *a = allocate_array(len, 1);
+    if (!a->len) fl_drop(initial);
+    else {
+        a->data[0] = initial;
+        for (Word i = 1; i < a->len; i++) a->data[i] = fl_copy(initial);
+    }
+    return (Word)a;
+}
+
+const Word *fl_array_data(Word array, Word *len) {
+    Array *a = (Array *)array;
+    *len = a->len;
+    return a->data;
+}
+
+Word fl_array_length(Word array) {
+    Word len = ((Array *)array)->len;
+    fl_drop(array);
+    return len;
+}
+
+static Word index_error(Word array) {
+    fl_drop(array);
+    return fl_make(1, 1, 0, (Word[]){0}); // Error(Nil)
+}
+
+Word fl_array_get(Word array, Word index) {
+    Array *a = (Array *)array;
+    if (index < 0 || index >= a->len) return index_error(array);
+    _Bool managed = a->header.managed_array;
+    Word value = a->data[index];
+    if (managed) fl_copy(value);
+    fl_drop(array);
+    return fl_make(0, 1, managed, &value);
+}
+
+Word fl_array_set(Word array, Word index, Word value) {
+    Array *a = (Array *)array;
+    _Bool managed = a->header.managed_array;
+    if (index < 0 || index >= a->len) {
+        if (managed) fl_drop(value);
+        return index_error(array);
+    }
+    // DESIGN §§23–24: the owner covers the entire buffer, and its borrows
+    // have ended. Only replace the slot; its child may still be shared.
+    if (atomic_load_explicit(&a->header.refs, memory_order_acquire) == 1) {
+        if (managed) fl_drop(a->data[index]);
+    } else {
+        Array *copy = allocate_array(a->len, managed);
+        memcpy(copy->data, a->data, (size_t)a->len * sizeof(Word));
+        if (managed) {
+            for (Word i = 0; i < a->len; i++)
+                if (i != index) fl_copy(copy->data[i]);
+        }
+        fl_drop(array);
+        a = copy;
+    }
+    a->data[index] = value;
+    Word updated = (Word)a;
+    return fl_make(0, 1, 1, &updated);
 }
 
 static String *new_string(size_t len) {

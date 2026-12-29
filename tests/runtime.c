@@ -54,6 +54,54 @@ static void check_lists(void) {
     assert(fl_str_eq(head, TEXT("shared")));
 }
 
+static Word ok(Word result) {
+    assert(fl_tag(result) == 0);
+    Word value = fl_field(result, 0);
+    fl_drop(result);
+    return value;
+}
+
+static void check_index_error(Word result) {
+    assert(fl_tag(result) == 1 && fl_field(result, 0) == 0);
+    fl_drop(result);
+}
+
+static void check_arrays(void) {
+    assert(fl_array_length(fl_array_new(INT64_MIN, 7)) == 0);
+    assert(fl_array_length(fl_array_new_managed(0, TEXT("unused"))) == 0);
+    check_index_error(fl_array_get(fl_array_new(0, 1), 0));
+    check_index_error(fl_array_set(fl_array_new_managed(-1, TEXT("a")), 0, TEXT("b")));
+
+    Word original = fl_array_new(129, INT64_MIN);
+    Word edited = ok(fl_array_set(fl_copy(original), 128, 42));
+    edited = ok(fl_array_set(edited, 0, -7));
+    Word len;
+    const Word *data = fl_array_data(edited, &len);
+    assert(len == 129 && data[0] == -7 && data[128] == 42);
+    for (Word i = 1; i < 128; i++) assert(data[i] == INT64_MIN);
+    assert(fl_array_length(edited) == 129);
+    check_index_error(fl_array_get(fl_copy(original), -1));
+    check_index_error(fl_array_get(fl_copy(original), 129));
+    check_index_error(fl_array_set(fl_copy(original), INT64_MAX, 7));
+    assert(ok(fl_array_get(original, 128)) == INT64_MIN);
+
+    Word before = fl_array_new_managed(129, TEXT("old"));
+    Word after = ok(fl_array_set(fl_copy(before), 128, TEXT("new")));
+    assert(fl_str_eq(ok(fl_array_get(before, 128)), TEXT("old")));
+    check_index_error(fl_array_set(fl_copy(after), -1, TEXT("unused")));
+    // Replace a slot with its own value, then retain it across the last drop.
+    Word same = ok(fl_array_get(fl_copy(after), 128));
+    after = ok(fl_array_set(after, 128, same));
+    assert(fl_str_eq(ok(fl_array_get(fl_copy(after), 64)), TEXT("old")));
+    assert(fl_str_eq(ok(fl_array_get(after, 128)), TEXT("new")));
+
+    // check_lists has already limited the stack to 256 KiB.
+    Word chain = TEXT("end");
+    for (int i = 0; i < 100000; i++)
+        chain = fl_array_new_managed(2, fl_make(0, 1, 1, &chain));
+    fl_drop(chain);
+}
+
 static void check_decimal(void) {
     const Word values[] = {INT64_MIN, INT64_MAX, -199, 0, 200};
     for (size_t i = 0; i < sizeof values / sizeof *values; i++) {
@@ -96,6 +144,7 @@ static void check_lines(void) {
 int main(void) {
     check_release();
     check_lists();
+    check_arrays();
     check_decimal();
     check_lines();
     assert(fl_str_eq(fl_concat(TEXT("a\0"), TEXT("b")), TEXT("a\0b")));
