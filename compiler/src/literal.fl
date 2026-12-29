@@ -1,0 +1,150 @@
+import flint/bytes
+import flint/int
+import flint/list
+import flint/result
+import flint/string
+import flint/writer
+import syntax
+
+// src/runtime.c's fl_parse accumulates below zero. Give it the sign up
+// front so -9223372036854775808 never needs to fit as a positive Int.
+pub fn integer(ts: List(syntax.Token), negative: Bool) -> Result(syntax.Parsed, syntax.Problem) {
+  case syntax.kind(ts) {
+    "number" -> {
+      let digits = syntax.text(ts)
+      let signed = case negative { True -> string.concat("-", digits) False -> digits }
+      case int.parse(signed) {
+        Ok(n) -> Ok(syntax.Parsed(syntax.node(ts, "int", int.to_string(n), []), syntax.rest(ts)))
+        Error(_) -> Error(syntax.problem(ts, "Int literal out of range"))
+      }
+    }
+    _ -> Error(syntax.problem(ts, "expected an integer"))
+  }
+}
+
+// Like Parser.string in src/parser.zig, rely on the lexer to validate
+// escapes. Only split at ASCII backslashes, never inside a UTF-8 scalar.
+pub fn string_value(ts: List(syntax.Token)) -> Result(syntax.Parsed, syntax.Problem) {
+  let raw = syntax.text(ts)
+  use body <- result.try(result.map_error(string.slice(raw, 1, string.byte_length(raw) - 2),
+    fn(_) { syntax.problem(ts, "unterminated string") }))
+  case string.find(body, "\\") {
+    Error(_) -> Ok(syntax.Parsed(syntax.node(ts, "string", body, []), syntax.rest(ts)))
+    Ok(i) -> case decode(body, bytes.from_string(body), 0, i, writer.new()) {
+      Ok(value) -> Ok(syntax.Parsed(syntax.node(ts, "string", value, []), syntax.rest(ts)))
+      Error(_) -> Error(syntax.problem(ts, "invalid string escape"))
+    }
+  }
+}
+
+// Copy each unescaped run once. Skip both bytes of an escape so a
+// literal backslash followed by n doesn't become a newline.
+fn decode(body: String, data: bytes.Bytes, start: Int, i: Int, out: writer.Writer) -> Result(String, Nil) {
+  case bytes.get(data, i) {
+    Error(_) -> case string.slice(body, start, i - start) {
+      Ok(last) -> Ok(writer.finish(writer.write(out, last)))
+      Error(_) -> Error(Nil)
+    }
+    Ok(92) -> case string.slice(body, start, i - start) {
+      Ok(run) -> {
+        let next = case string.slice(body, i + 1, 1) {
+          Ok("n") -> "\n"
+          Ok("r") -> "\r"
+          Ok("t") -> "\t"
+          Ok("\\") -> "\\"
+          Ok("\"") -> "\""
+          _ -> ""
+        }
+        case next {
+          "" -> Error(Nil)
+          _ -> decode(body, data, i + 2, i + 2, out |> writer.write(run) |> writer.write(next))
+        }
+      }
+      Error(_) -> Error(Nil)
+    }
+    _ -> decode(body, data, start, i + 1, out)
+  }
+}
+
+pub fn pattern(ts: List(syntax.Token), depth: Int) -> Result(syntax.Parsed, syntax.Problem) {
+  case depth >= 256 {
+    True -> Error(syntax.problem(ts, "nesting too deep"))
+    False -> case syntax.peek(ts) {
+      syntax.Token(_, "[", _, _, _) -> cells(ts, syntax.rest(ts), depth + 1)
+      syntax.Token("string", _, _, _, _) -> string_value(ts)
+      syntax.Token("number", _, _, _, _) -> integer(ts, False)
+      syntax.Token(_, "-", _, _, _) -> {
+        // Errors point to the digits, but the pattern starts at the sign.
+        use parsed <- result.try(integer(syntax.rest(ts), True))
+        case parsed {
+          syntax.Parsed(syntax.Node(_, n, _, _, _), tail) -> Ok(syntax.Parsed(syntax.node(ts, "int", n, []), tail))
+        }
+      }
+      _ -> case syntax.qualified(ts, ".") {
+        Error(e) -> Error(e)
+        Ok(syntax.Parsed(syntax.Node(_, name, l, c, _), [syntax.Token(_, "(", _, _, _), ..tail])) -> {
+          use args <- result.try(fields(tail, depth + 1, []))
+          case args { syntax.Many(nodes, rest) -> Ok(syntax.Parsed(syntax.Node("constructor", name, l, c, nodes), rest)) }
+        }
+        Ok(parsed) -> Ok(parsed)
+      }
+    }
+  }
+}
+
+// Parser.args permits a final comma. Siblings share a depth, so use a
+// tail call rather than growing the stack with the width of a constructor.
+fn fields(ts: List(syntax.Token), depth: Int, acc: List(syntax.Node)) -> Result(syntax.Many, syntax.Problem) {
+  case syntax.text(ts) {
+    ")" -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
+    _ -> case pattern(ts, depth) {
+      Error(e) -> Error(e)
+      Ok(syntax.Parsed(node, tail)) -> case syntax.text(tail) {
+        "," -> fields(syntax.rest(tail), depth, [node, ..acc])
+        _ -> {
+          use rest <- result.try(syntax.expect(tail, ")"))
+          Ok(syntax.Many(list.reverse([node, ..acc]), rest))
+        }
+      }
+    }
+  }
+}
+
+// DESIGN §11 and Parser.list: each implicit Cons adds a level, even in
+// a flat list. Its location is '[' for the first cell and the next token
+// thereafter. An explicit tail replaces the remaining cells, including Nil.
+fn cells(start: List(syntax.Token), ts: List(syntax.Token), depth: Int) -> Result(syntax.Parsed, syntax.Problem) {
+  case syntax.text(ts) {
+    "]" -> Ok(syntax.Parsed(syntax.node(start, "constructor", "List$Nil", []), syntax.rest(ts)))
+    _ -> {
+      use item <- result.try(pattern(ts, depth))
+      case item {
+        syntax.Parsed(head, tail) -> {
+          use after <- result.try(case syntax.text(tail) {
+            "]" -> Ok(tail)
+            _ -> syntax.expect(tail, ",")
+          })
+          use parsed <- result.try(case syntax.text(after) {
+            ".." -> {
+              use shared <- result.try(pattern(syntax.rest(after), depth))
+              case shared {
+                syntax.Parsed(node, more) -> {
+                  let end = case syntax.text(more) { "," -> syntax.rest(more) _ -> more }
+                  use rest <- result.try(syntax.expect(end, "]"))
+                  Ok(syntax.Parsed(node, rest))
+                }
+              }
+            }
+            _ -> case depth >= 256 {
+              True -> Error(syntax.problem(after, "nesting too deep"))
+              False -> cells(after, after, depth + 1)
+            }
+          })
+          case parsed {
+            syntax.Parsed(node, rest) -> Ok(syntax.Parsed(syntax.node(start, "constructor", "List$Cons", [head, node]), rest))
+          }
+        }
+      }
+    }
+  }
+}

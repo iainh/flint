@@ -1,0 +1,85 @@
+import flint/int
+import flint/string
+import flint/writer
+
+// src/parser.zig measures columns in Unicode scalars, starting at one.
+// Preserve raw spelling and the newline flag for subtraction and patterns.
+pub type Token { Token(String, String, Int, Int, Bool) }
+pub type Problem { Problem(Int, Int, String) }
+
+// A persistent suffix is the parser cursor. Lookahead doesn't consume it.
+// The lexer always ends the stream with eof or a deferred lexical error.
+pub fn peek(ts: List(Token)) -> Token {
+  case ts { [t, .._] -> t [] -> Token("eof", "", 1, 1, False) }
+}
+pub fn rest(ts: List(Token)) -> List(Token) {
+  case ts { [_, ..tail] -> tail [] -> [] }
+}
+pub fn text(ts: List(Token)) -> String {
+  case peek(ts) { Token(_, s, _, _, _) -> s }
+}
+pub fn kind(ts: List(Token)) -> String {
+  case peek(ts) { Token(k, _, _, _, _) -> k }
+}
+pub fn problem(ts: List(Token), message: String) -> Problem {
+  case peek(ts) {
+    Token("error", reason, l, c, _) -> Problem(l, c, reason)
+    Token(_, _, l, c, _) -> Problem(l, c, message)
+  }
+}
+// Zig's advance lexes the next token before the caller validates the one
+// just consumed. Only that immediate lexical error takes precedence.
+pub fn after(ts: List(Token), issue: Problem) -> Problem {
+  case rest(ts) {
+    [Token("error", message, l, c, _), .._] -> Problem(l, c, message)
+    _ -> issue
+  }
+}
+pub fn expect(ts: List(Token), s: String) -> Result(List(Token), Problem) {
+  case text(ts) == s {
+    True -> Ok(rest(ts))
+    False -> Error(problem(ts, string.concat("expected '", string.concat(s, "'"))))
+  }
+}
+
+// Kind, value, line, column and ordered children mirror the source tree in
+// src/model.zig. Each module supplies the path once for all its nodes.
+pub type Node { Node(String, String, Int, Int, List(Node)) }
+pub type Parsed { Parsed(Node, List(Token)) }
+pub type Many { Many(List(Node), List(Token)) }
+pub fn node(ts: List(Token), tag: String, value: String, children: List(Node)) -> Node {
+  case peek(ts) { Token(_, _, l, c, _) -> Node(tag, value, l, c, children) }
+}
+
+// Parser.qualified keeps the first name's location. Most names have no
+// separator, so only allocate a writer when there is a second component.
+pub fn qualified(ts: List(Token), sep: String) -> Result(Parsed, Problem) {
+  case kind(ts) {
+    "name" -> case text(rest(ts)) == sep {
+      False -> Ok(Parsed(node(ts, "name", text(ts), []), rest(ts)))
+      True -> parts(ts, rest(rest(ts)), sep, writer.write(writer.new(), text(ts)))
+    }
+    _ -> Error(problem(ts, "expected a name"))
+  }
+}
+
+fn parts(start: List(Token), ts: List(Token), sep: String, prefix: writer.Writer) -> Result(Parsed, Problem) {
+  case kind(ts) {
+    "name" -> {
+      let name = prefix |> writer.write(sep) |> writer.write(text(ts))
+      let tail = rest(ts)
+      case text(tail) == sep {
+        True -> parts(start, rest(tail), sep, name)
+        False -> Ok(Parsed(node(start, "name", writer.finish(name), []), tail))
+      }
+    }
+    _ -> Error(problem(ts, "expected a name"))
+  }
+}
+
+pub fn diagnostic(path: String, issue: Problem) -> String {
+  case issue {
+    Problem(l, c, message) -> path |> string.concat(":") |> string.concat(int.to_string(l))
+      |> string.concat(":") |> string.concat(int.to_string(c)) |> string.concat(": ") |> string.concat(message)
+  }
+}

@@ -1,0 +1,38 @@
+import flint/int
+import flint/string
+import flint/writer
+import syntax
+
+// src/frontend_reference.zig uses this same byte framing. A newline or NUL
+// in a string literal is data, never a record separator.
+fn record(w: writer.Writer, tag: String, line: Int, col: Int, value: String) -> writer.Writer {
+  w |> writer.write(tag) |> writer.write(" ") |> writer.write(int.to_string(line))
+    |> writer.write(" ") |> writer.write(int.to_string(col))
+    |> writer.write(" ") |> writer.write(int.to_string(string.byte_length(value)))
+    |> writer.write(":") |> writer.write(value) |> writer.write("\n")
+}
+
+pub fn tokens(path: String, ts: List(syntax.Token)) -> Result(String, String) {
+  write_tokens(path, ts, record(writer.new(), "file", 1, 1, path))
+}
+
+fn write_tokens(path: String, ts: List(syntax.Token), w: writer.Writer) -> Result(String, String) {
+  case ts {
+    [] -> Ok(writer.finish(w))
+    [syntax.Token("error", message, l, c, _), .._] -> Error(syntax.diagnostic(path, syntax.Problem(l, c, message)))
+    [syntax.Token(tag, value, l, c, newline), ..tail] -> {
+      let start = case newline { True -> writer.write(w, "+") False -> w }
+      write_tokens(path, tail, record(start, tag, l, c, value))
+    }
+  }
+}
+
+pub fn trees(w: writer.Writer, nodes: List(syntax.Node)) -> writer.Writer {
+  case nodes {
+    [] -> w
+    [syntax.Node(tag, value, l, c, children), ..tail] -> {
+      let body = trees(record(w, tag, l, c, value), children)
+      trees(writer.write(body, ".\n"), tail)
+    }
+  }
+}

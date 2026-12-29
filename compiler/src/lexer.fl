@@ -1,0 +1,208 @@
+import flint/bytes
+import flint/list
+import syntax
+
+// src/parser.zig, Lexer.next: the parser may fail before reaching a bad
+// byte. Keep the first lexical error in place of EOF, behind earlier tokens.
+pub fn scan(source: bytes.Bytes) -> List(syntax.Token) {
+  collect(source, 0, 1, 1, [])
+}
+
+type Start { Start(Int, Int, Int, Int) }
+type Span { End(String, Int, Int, Int) Bad(String, Int, Int) }
+
+// As in src/list.fl, cons backwards and reverse once. Only the gap between
+// tokens counts for after_newline, never a line break inside a string.
+fn collect(s: bytes.Bytes, offset: Int, line: Int, col: Int, acc: List(syntax.Token)) -> List(syntax.Token) {
+  case start(s, offset, line, col, False) {
+    Start(b, i, l, c) -> {
+      let newline = l != line
+      case b {
+        -1 -> list.reverse([syntax.Token("eof", "", l, c, newline), ..acc])
+        _ -> case span(s, b, i, l, c) {
+          Bad(reason, row, column) -> list.reverse([syntax.Token("error", reason, row, column, newline), ..acc])
+          End(kind, stop, row, column) -> {
+            let raw = spelling(s, i, stop)
+            let tag = case kind { "name" -> word_kind(raw) _ -> kind }
+            let t = syntax.Token(tag, raw, l, c, newline)
+            collect(s, stop, row, column, [t, ..acc])
+          }
+        }
+      }
+    }
+  }
+}
+
+// src/bytes.c: get returns one Result; decode also builds a Rune. Keep
+// ASCII on the cheaper path and copy only complete token ranges. -1 is
+// outside the octet range, so even a zero byte remains visible.
+fn byte(s: bytes.Bytes, i: Int) -> Int {
+  case bytes.get(s, i) { Ok(b) -> b Error(_) -> -1 }
+}
+
+fn spelling(s: bytes.Bytes, i: Int, stop: Int) -> String {
+  case bytes.slice(s, i, stop - i) {
+    Ok(raw) -> case bytes.to_string(raw) { Ok(text) -> text Error(_) -> "" }
+    Error(_) -> ""
+  }
+}
+
+// Zig std.ascii.isWhitespace accepts space and bytes 9 through 13. Only
+// LF ends a comment or resets the column (src/parser.zig, Lexer.skip).
+fn start(s: bytes.Bytes, i: Int, l: Int, c: Int, comment: Bool) -> Start {
+  let b = byte(s, i)
+  case b {
+    -1 -> Start(b, i, l, c)
+    10 -> start(s, i + 1, l + 1, 1, False)
+    _ -> case comment {
+      True -> case b < 128 {
+        True -> start(s, i + 1, l, c + 1, True)
+        False -> case bytes.decode(s, i) {
+          Ok(bytes.Rune(_, end)) -> start(s, end, l, c + 1, True)
+          Error(_) -> Start(b, i, l, c)
+        }
+      }
+      False -> case b {
+        47 -> case byte(s, i + 1) {
+          47 -> start(s, i + 2, l, c + 2, True)
+          _ -> Start(b, i, l, c)
+        }
+        32 -> start(s, i + 1, l, c + 1, False)
+        _ -> case between(b, 9, 13) {
+          True -> start(s, i + 1, l, c + 1, False)
+          False -> Start(b, i, l, c)
+        }
+      }
+    }
+  }
+}
+
+fn between(b: Int, low: Int, high: Int) -> Bool {
+  case b < low { True -> False False -> b <= high }
+}
+
+fn letter(b: Int) -> Bool {
+  case b {
+    95 -> True
+    _ -> case between(b, 65, 90) { True -> True False -> between(b, 97, 122) }
+  }
+}
+
+fn word_kind(text: String) -> String {
+  case text {
+    "import" -> "symbol"
+    "pub" -> "symbol"
+    "type" -> "symbol"
+    "fn" -> "symbol"
+    "case" -> "symbol"
+    "let" -> "symbol"
+    "use" -> "symbol"
+    "unsafe" -> "symbol"
+    _ -> "name"
+  }
+}
+
+fn word(s: bytes.Bytes, i: Int, l: Int, c: Int, number: Bool) -> Span {
+  let b = byte(s, i)
+  case between(b, 48, 57) {
+    True -> word(s, i + 1, l, c + 1, number)
+    False -> case letter(b) {
+      True -> case number {
+        True -> Bad("unexpected character after integer", l, c)
+        False -> word(s, i + 1, l, c + 1, False)
+      }
+      False -> End(case number { True -> "number" False -> "name" }, i, l, c)
+    }
+  }
+}
+
+// Validate escapes here but leave both quotes and backslashes in the
+// spelling. Lexer.next reports a bad escape at the slash, even at EOF.
+fn escape(b: Int) -> Bool {
+  case b { 110 -> True 114 -> True 116 -> True 92 -> True 34 -> True _ -> False }
+}
+
+fn quoted(s: bytes.Bytes, i: Int, l: Int, c: Int, row: Int, column: Int) -> Span {
+  case byte(s, i) {
+    -1 -> Bad("unterminated string", row, column)
+    34 -> End("string", i + 1, l, c + 1)
+    92 -> case escape(byte(s, i + 1)) {
+      True -> quoted(s, i + 2, l, c + 2, row, column)
+      False -> Bad("invalid string escape", l, c)
+    }
+    10 -> quoted(s, i + 1, l + 1, 1, row, column)
+    b -> case b < 128 {
+      True -> quoted(s, i + 1, l, c + 1, row, column)
+      False -> case bytes.decode(s, i) {
+        Ok(bytes.Rune(_, end)) -> quoted(s, end, l, c + 1, row, column)
+        Error(_) -> Bad("source is not valid UTF-8", l, c)
+      }
+    }
+  }
+}
+
+fn span(s: bytes.Bytes, b: Int, i: Int, l: Int, c: Int) -> Span {
+  case letter(b) {
+    True -> word(s, i + 1, l, c + 1, False)
+    False -> case between(b, 48, 57) {
+      True -> word(s, i + 1, l, c + 1, True)
+      False -> case b {
+        34 -> quoted(s, i + 1, l, c + 1, l, c)
+        _ -> case b < 128 {
+          True -> symbol(s, b, i, l, c)
+          False -> case bytes.decode(s, i) {
+            Ok(_) -> Bad("unexpected character", l, c)
+            Error(_) -> Bad("source is not valid UTF-8", l, c)
+          }
+        }
+      }
+    }
+  }
+}
+
+// Return the optional or required second byte. Don't read ahead for
+// single-byte punctuation (including a slash that start ruled out as //).
+fn second(b: Int) -> Int {
+  case b {
+    45 -> 62 // ->
+    124 -> 62 // |>
+    46 -> 46 // ..
+    61 -> 61 // ==
+    60 -> 61 // <= or <-
+    62 -> 61 // >=
+    33 -> 61 // !=
+    64 -> 0 // @
+    40 -> 0 // (
+    41 -> 0 // )
+    123 -> 0 // {
+    125 -> 0 // }
+    91 -> 0 // [
+    93 -> 0 // ]
+    44 -> 0 // ,
+    58 -> 0 // :
+    43 -> 0 // +
+    42 -> 0 // *
+    47 -> 0 // /
+    37 -> 0 // %
+    _ -> -1
+  }
+}
+
+fn symbol(s: bytes.Bytes, b: Int, i: Int, l: Int, c: Int) -> Span {
+  case second(b) {
+    -1 -> Bad("unexpected character", l, c)
+    0 -> End("symbol", i + 1, l, c + 1)
+    expected -> {
+      let next = byte(s, i + 1)
+      let pair = case next { 45 -> b == 60 _ -> next == expected }
+      case pair {
+        True -> End("symbol", i + 2, l, c + 2)
+        False -> case b {
+          33 -> Bad("expected '!='", l, c)
+          124 -> Bad("expected '|>'", l, c)
+          _ -> End("symbol", i + 1, l, c + 1)
+        }
+      }
+    }
+  }
+}

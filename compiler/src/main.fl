@@ -1,0 +1,92 @@
+import dump
+import flint/args
+import flint/bytes
+import flint/fs
+import flint/int
+import flint/io
+import flint/list
+import flint/result
+import flint/string
+import flint/task
+import flint/writer
+import lexer
+import parser
+import resolve
+import source
+import syntax
+
+// task.map keeps each parse error as a value. try_map would race to report
+// the fastest failure rather than the first path, unlike project.Snapshot.
+fn ordered(rows: List(Result(syntax.Node, String)), acc: List(syntax.Node)) -> Result(List(syntax.Node), String) {
+  case rows {
+    [] -> Ok(list.reverse(acc))
+    [Error(e), .._] -> Error(e)
+    [Ok(tree), ..tail] -> ordered(tail, [tree, ..acc])
+  }
+}
+
+fn parse(files: List(source.Source), serial: Bool) -> Result(List(syntax.Node), String) {
+  case serial {
+    True -> ordered(list.map(files, parser.parse), [])
+    False -> case task.map(files, parser.parse) {
+      Ok(rows) -> ordered(rows, [])
+      Error(_) -> Error("could not start parser workers")
+    }
+  }
+}
+
+fn tokens(files: List(source.Source), output: writer.Writer) -> Result(String, String) {
+  case files {
+    [] -> Ok(writer.finish(output))
+    [source.Source(path, data), ..tail] -> case dump.tokens(path, lexer.scan(data)) {
+      Error(e) -> Error(e)
+      Ok(text) -> tokens(tail, writer.write(output, text))
+    }
+  }
+}
+
+fn project(files: List(source.Source), manifest: String, mode: String) -> Result(String, String) {
+  case mode {
+    "--tokens" -> tokens(files, writer.new())
+    _ -> {
+      // Validate the manifest first, even if a source file is also invalid.
+      use libs <- result.try(resolve.manifest(manifest))
+      use modules <- result.try(parse(files, mode == "--serial"))
+      use _ <- result.try(resolve.check(modules, libs))
+      case mode {
+        "--tree" -> Ok(writer.finish(dump.trees(writer.new(), modules)))
+        _ -> {
+          let count = list.fold(modules, 0, fn(n, _) { n + 1 })
+          Ok(string.concat("ok=", string.concat(int.to_string(count), "\n")))
+        }
+      }
+    }
+  }
+}
+
+fn run(mode: String) -> Int {
+  case fs.read("flint.toml") {
+    Error(e) -> { io.eprintln(string.concat("flint.toml: ", e)) 1 }
+    Ok(data) -> case bytes.to_string(data) {
+      Error(_) -> { io.eprintln("flint.toml:1:1: invalid UTF-8") 1 }
+      Ok(manifest) -> case source.read() {
+        Error(e) -> { io.eprintln(e) 1 }
+        Ok(files) -> case project(files, manifest, mode) {
+          Error(e) -> { io.eprintln(e) 1 }
+          Ok(output) -> { io.print(output) 0 }
+        }
+      }
+    }
+  }
+}
+
+@native_only pub fn main() -> Int {
+  case args.all() {
+    Ok([]) -> run("--parallel")
+    Ok(["--parallel"]) -> run("--parallel")
+    Ok(["--serial"]) -> run("--serial")
+    Ok(["--tree"]) -> run("--tree")
+    Ok(["--tokens"]) -> run("--tokens")
+    _ -> { io.eprintln("usage: front [--serial|--parallel|--tokens|--tree]") 2 }
+  }
+}
