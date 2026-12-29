@@ -1,8 +1,12 @@
 #include <stdint.h>
 // SysV AMD64: one word per value. A set mask bit marks an owned child.
-// Calls consume managed arguments, except the observers tag and field.
+// Calls consume managed arguments, except observers tag, field and string accessors.
 typedef int64_t Word;
 Word fl_literal(const char *, Word len);
+// Borrowed for the string's lifetime. The trailing zero is outside the length.
+const char *fl_bytes(Word string);
+Word fl_length(Word string);
+int fl_valid_utf8(const unsigned char *bytes, uint64_t len);
 Word fl_make(Word tag, Word count, uint64_t mask, const Word *fields);
 Word fl_tag(Word box);
 Word fl_field(Word box, Word index);

@@ -97,11 +97,15 @@ Word fl_field(Word box, Word index) {
 }
 
 static String *new_string(size_t len) {
-    if (len > SIZE_MAX - sizeof(String)) fl_trap("runtime", 0, 0, "string too large");
-    String *s = allocate(sizeof(String) + len, 0);
+    if (len >= SIZE_MAX - sizeof(String)) fl_trap("runtime", 0, 0, "string too large");
+    String *s = allocate(sizeof(String) + len + 1, 0);
     s->len = len;
+    s->bytes[len] = 0;
     return s;
 }
+
+const char *fl_bytes(Word string) { return ((String *)string)->bytes; }
+Word fl_length(Word string) { return (Word)((String *)string)->len; }
 
 // Source literals are already UTF-8. Keep explicit lengths throughout: U+0000
 // is valid text and must neither terminate output nor hide a decimal suffix.
@@ -137,7 +141,7 @@ static Word error_result(const char *message) {
 
 // RFC 3629 §4 restricts the second byte for four lead bytes, excluding
 // overlong encodings, UTF-16 surrogates and values above U+10FFFF.
-static int valid_utf8(const unsigned char *p, size_t len) {
+int fl_valid_utf8(const unsigned char *p, uint64_t len) {
     for (size_t i = 0; i < len;) {
         unsigned lead = p[i++];
         if (lead < 0x80) continue;
@@ -165,7 +169,7 @@ Word fl_read_line(void) {
         len--;
         if (len && line[len - 1] == '\r') len--;
     }
-    if (!valid_utf8((const unsigned char *)line, (size_t)len)) {
+    if (!fl_valid_utf8((const unsigned char *)line, (size_t)len)) {
         free(line);
         return error_result("invalid UTF-8");
     }
