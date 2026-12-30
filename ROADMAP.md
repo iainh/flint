@@ -289,6 +289,12 @@ flint run
 - [x] Write [LLVM arguments](compiler/src/llvm.fl) directly and [sum per-row taxes](examples/sales/src/main.fl) without building intermediate lists.
 - [x] [Compare runtime, allocation traffic and peak memory](bench/bootstrap.md) on the unchanged list program and a large input.
 
+## 0.18.3 · Reduce peak memory and reference counting
+
+- [x] [Reuse writer storage and skip the final decrement for exclusive owners](src/runtime.c). Check shared snapshots and concurrent releases.
+- [x] [Borrow live string operands](compiler/src/llvm.fl) when neither side can consume the other’s owner.
+- [x] [Stream LLVM and reuse per-function storage](src/llvm_backend.zig). [Measure](bench/bootstrap.md) the compiler and Clang separately and check [32 MiB of output](bench/programs/stream/src/main.fl) with both compilers.
+
 ## 0.19.0 · Edit, navigate and refactor Flint projects
 
 Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved files and check the result before saving. Introduce a type error, fix it and verify that the diagnostic clears. A separate CLI build must still see only saved sources. Use [Gleam’s language server](https://github.com/gleam-lang/gleam/tree/main/language-server) and [Tree-sitter support](https://github.com/gleam-lang/tree-sitter-gleam) as editor benchmarks. Keep Flint’s grammar independent.

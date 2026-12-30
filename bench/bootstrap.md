@@ -1,5 +1,30 @@
 # Flint compiler comparison
 
+## 0.18.3 halves peak memory for streamed output
+
+The [stream program](programs/stream/src/main.fl) appends one 8 KiB block 4,096 times, finishes the writer and checks all 32 MiB of output. The [runtime](../src/runtime.c) now grows an exclusively owned buffer with `realloc` and returns it as a string without a separate full-size copy. A later append to a shared writer preserves the finished snapshot. Peak RSS fell from 65.3 to 33.3 MiB with either compiler. The input matters: when the [C benchmark](stdlib.c) held the whole 32 MiB input and its separate lines in memory, both versions peaked near 98 MiB.
+
+The runtime also skips the atomic decrement when only one owner remains. Shared values still use an atomic decrement, and read-only constants never change. The [self-hosted compiler](../compiler/src/llvm.fl) borrows both strings for equality checks when each operand is a literal or a binding that stays live. It keeps the consuming comparison when evaluating the right operand could release the left one.
+
+| Workload | 0.18.2 median / p95 (ms) | 0.18.3 median / p95 (ms) | Median peak RSS (KiB), earlier → updated |
+|---|---:|---:|---:|
+| Stream, `flint` | 56.13 / 65.88 | 20.88 / 23.92 | 66,866 → 34,086 |
+| Stream, `front` | 57.03 / 63.42 | 20.53 / 23.08 | 66,902 → 34,076 |
+| Map and fold, `flint` | 67.54 / 79.57 | 61.07 / 73.61 | 1,740 → 1,734 |
+| Map and fold, `front` | 57.52 / 64.03 | 53.83 / 60.87 | 1,760 → 1,798 |
+| Large list, `flint` | 130.78 / 152.45 | 127.03 / 141.21 | 62,648 → 62,628 |
+| Large list, `front` | 127.20 / 137.79 | 121.52 / 134.26 | 62,646 → 62,628 |
+| Check compiler (`front --check`) | 391.91 / 418.66 | 364.65 / 391.08 | 17,602 → 17,594 |
+| Emit compiler IR (`front --llvm`) | 571.57 / 643.86 | 546.31 / 595.68 | 22,626 → 20,256 |
+
+The [raw samples](runtime-183.csv) use the same paired method and list sizes as 0.18.2 below, with seed 183, 20 measured rounds and the 0.18.2 compiler project as input. The first six rows time fixed executables, including output checks, without rebuilding. The [clean build runner](bootstrap.py) now includes the stream program too.
+
+### The Zig compiler uses less memory, but Clang still sets the build peak
+
+`flint` reuses [verification storage](../src/ir.zig) and [range analysis storage](../src/llvm_backend.zig) between functions. It writes LLVM through a 16 KiB file buffer instead of retaining the entire module. On the same 0.18.2 compiler project, median peak RSS fell from 105,056 to 96,256 KiB for a clean development build, 85,272 to 76,148 KiB for a repeat build and 96,456 to 63,076 KiB for a clean release build. The LLVM text and compiled program object matched byte for byte.
+
+These are three interleaved runs per version, sampling the compiler process’s `VmHWM` in `/proc` at 1 ms intervals. GNU time measured Clang separately at 164,660 and 164,668 KiB. The 35% reduction applies to `flint` alone.
+
 ## 0.18.2 reduces allocations without reducing peak memory
 
 The unchanged [list program](programs/lists/src/main.fl) took 29% less time with `flint` and 37% less with `front`. [Map](../src/list.fl) stores four transformed values per temporary block before building the result. It still calls the callback from left to right and leaves the input untouched. Valgrind counted 814,152 allocations per run instead of 1,302,302 with either compiler. Cumulative requested bytes fell from 52.1 MB to 36.5 MB. Peak RSS barely changed: the program still holds the original list and the mapped result at the same time.

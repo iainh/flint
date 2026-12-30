@@ -1,0 +1,36 @@
+import flint/io
+import flint/string
+import flint/writer
+
+// Keep one 8 KiB input alive, not a second copy of the 32 MiB output.
+fn double(text: String, n: Int) -> String {
+  case n {
+    0 -> text
+    _ -> double(string.concat(text, text), n - 1)
+  }
+}
+
+fn append(w: writer.Writer, block: String, n: Int) -> String {
+  case n {
+    0 -> writer.finish(w)
+    _ -> append(writer.write(w, block), block, n - 1)
+  }
+}
+
+fn verify(text: String, block: String, offset: Int) -> Int {
+  case offset {
+    33554432 -> string.byte_length(text)
+    _ -> case string.slice(text, offset, 8192) {
+      Ok(part) -> case part == block {
+        True -> verify(text, block, offset + 8192)
+        False -> -1
+      }
+      Error(_) -> -1
+    }
+  }
+}
+
+pub fn main() -> Nil {
+  let block = double("abcdefgh", 10)
+  io.println_int(verify(append(writer.new(), block, 4096), block, 0))
+}

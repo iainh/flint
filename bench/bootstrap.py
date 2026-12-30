@@ -20,6 +20,7 @@ PROJECTS = {
     'examples/batch': (b'200 100 -199 0\n', b'taxes=26,13,-25,0\n'),
     'bench/programs/arithmetic': (b'', b'18425000\n'),
     'bench/programs/lists': (b'', b'105893287500\n'),
+    'bench/programs/stream': (b'', b'33554432\n'),
 }
 COMMON = ['parse_ns', 'sema_ns', 'contracts_ns', 'specialize_ns', 'codegen_ns', 'publish_ns', 'total_ns']
 EXTRA = {'zig': ['import_ns', 'check_ns', 'ownership_ns', 'link_ns'], 'front': ['library_ns']}
