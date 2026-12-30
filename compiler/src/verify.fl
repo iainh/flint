@@ -37,7 +37,11 @@ pub fn signature(ps: List(core.Param), t: core.Ty) -> core.Ty {
 }
 
 pub fn index(fs: List(core.Fun)) -> Result(Dict(String, core.Fun), String) {
-  list.fold(fs, Ok(dict.new(key.string())), fn(acc, f) {
+  extend_index(dict.new(key.string()), fs)
+}
+
+pub fn extend_index(base: Dict(String, core.Fun), fs: List(core.Fun)) -> Result(Dict(String, core.Fun), String) {
+  list.fold(fs, Ok(base), fn(acc, f) {
     use table <- result.try(acc)
     case f {
       core.Fun(name, _, _, _) -> case dict.get(table, name) {
@@ -296,8 +300,8 @@ fn expect(scope: Scope, e: core.Expr, t: core.Ty) -> Result(Nil, String) {
   expr(scope, e)
 }
 
-pub fn check(functions: List(core.Fun), library: Bool) -> Result(Nil, String) {
-  use fs <- result.try(index(functions))
+pub fn check(functions: List(core.Fun), library: Bool, verified: Dict(String, core.Fun)) -> Result(Nil, String) {
+  use fs <- result.try(extend_index(verified, functions))
   use _ <- result.try(case library { True -> Ok(Nil) False -> case dict.get(fs, "main.main") {
     Ok(core.Fun(_, [], core.Con("Int", []), _)) -> Ok(Nil)
     Ok(core.Fun(_, [], core.Con("Nil", []), _)) -> Ok(Nil)

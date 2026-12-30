@@ -89,7 +89,7 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String,
       let loaded = stamp(timed)
       use generic <- result.try(check.check(all))
       let checked = stamp(timed)
-      use index <- result.try(contracts.check(all, False))
+      use index <- result.try(contracts.finish(contracts.empty(contracts.permits_tasks(all)), all, False))
       let contracted = stamp(timed)
       use functions <- result.try(specialize.run(generic, index))
       let specialized = stamp(timed)

@@ -292,7 +292,11 @@ pub fn build(modules: List(syntax.Module)) -> Result(Index, String) {
     dict.insert(acc, name, Data(True, 0))
   })
   let data = dict.insert(scalars, "Array", Data(True, 1))
-  use index <- result.try(collect(Index(data, dict.new(key.string())), modules, True))
+  extend(Index(data, dict.new(key.string())), modules)
+}
+
+pub fn extend(base: Index, modules: List(syntax.Module)) -> Result(Index, String) {
+  use index <- result.try(collect(base, modules, True))
   collect(index, modules, False)
 }
 

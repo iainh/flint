@@ -76,8 +76,19 @@ fn pattern(p: core.Pat, sub: Dict(String, core.Ty)) -> core.Pat {
 // before queuing its body so recursive references find the same instance.
 // Only the suffix is numeric: identity uses the full signature, not a hash.
 type Instance { Instance(core.Ty, String) }
-type Job { Job(core.Fun, String, Dict(String, core.Ty), List(String)) }
-type Work { Work(Dict(String, List(Instance)), List(Job), Int) }
+type Job { Job(core.Fun, String, core.Ty, Dict(String, core.Ty), List(String)) }
+// Editor hits replay concrete calls, including intrinsics, in source order.
+// This rediscovers reachable instances and rechecks worker transfers even
+// when an edited module changes the representation of a nominal type.
+type Call { Call(syntax.Loc, String, core.Ty) }
+type Proof { Proof(core.Ty, List(Call)) }
+pub type Cache { Empty Verified(Dict(String, List(Proof)), Dict(String, List(core.Fun))) }
+type Memo {
+  Build
+  Record(Dict(String, core.Fun), Dict(String, List(Proof)), List(Call))
+  Reuse(Dict(String, List(Proof)), Dict(String, core.Fun))
+}
+type Work { Work(Dict(String, List(Instance)), List(Job), Int, Memo) }
 type Program { Program(Dict(String, core.Fun), Dict(String, syntax.Module)) }
 type Context { Context(Program, Dict(String, core.Ty), List(String)) }
 type Step(a) { Step(a, Work) }
@@ -117,7 +128,7 @@ fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(
       }
       _ -> Error(string.concat("unknown function: ", name))
     }
-    Ok(f) -> case work { Work(seen, jobs, id) -> {
+    Ok(f) -> case work { Work(seen, jobs, id, memo) -> {
       let instances = case dict.get(seen, name) { Ok(xs) -> xs Error(_) -> [] }
       case find(instances, sig) {
         Ok(symbol) -> Ok(Step(symbol, work))
@@ -137,8 +148,8 @@ fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(
                 False -> name |> string.concat("$") |> string.concat(int.to_string(id))
               }
               let next = dict.insert(seen, name, [Instance(sig, symbol), ..instances])
-              let job = Job(f, symbol, sub, [name, ..path])
-              Ok(Step(symbol, Work(next, [job, ..jobs], id + 1)))
+              let job = Job(f, symbol, sig, sub, [name, ..path])
+              Ok(Step(symbol, Work(next, [job, ..jobs], id + 1, memo)))
             }
           }
         }
@@ -149,6 +160,8 @@ fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(
 
 fn reference(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Result(Step(String), String) {
   case request(ctx, work, name, sig) {
+    Ok(Step(symbol, Work(seen, jobs, id, Record(base, proofs, calls)))) ->
+      Ok(Step(symbol, Work(seen, jobs, id, Record(base, proofs, [Call(loc, name, sig), ..calls]))))
     Ok(step) -> Ok(step)
     Error(reason) -> Error(located(ctx, loc, reason))
   }
@@ -267,13 +280,63 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
   } } }
 }
 
+fn entries(proofs: Dict(String, List(Proof)), name: String) -> List(Proof) {
+  case dict.get(proofs, name) { Ok(xs) -> xs _ -> [] }
+}
+
+fn lookup(xs: List(Proof), sig: core.Ty) -> Result(List(Call), Nil) {
+  case xs {
+    [] -> Error(Nil)
+    [Proof(t, calls), ..rest] -> case verify.same(t, sig) { True -> Ok(calls) False -> lookup(rest, sig) }
+  }
+}
+
+fn replay(ctx: Context, work: Work, calls: List(Call)) -> Result(Work, String) {
+  case calls {
+    [] -> Ok(work)
+    [Call(loc, name, sig), ..rest] -> case reference(ctx, work, loc, name, sig) {
+      Error(e) -> Error(e)
+      Ok(Step(_, next)) -> replay(ctx, next, rest)
+    }
+  }
+}
+
 fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(Step(List(core.Fun)), String) {
   case work {
-    Work(_, [], _) -> Ok(Step(rev, work))
-    Work(seen, [Job(core.Fun(_, ps, t, body), symbol, sub, path), ..rest], id) -> {
-      case expr(Context(fs, sub, path), Work(seen, rest, id), body) {
-        Error(why) -> Error(why)
-        Ok(Step(b, next)) -> emit(fs, next, [core.Fun(symbol, params(ps, sub), subst(t, sub), b), ..rev])
+    Work(_, [], _, _) -> Ok(Step(rev, work))
+    Work(seen, [Job(core.Fun(name, ps, t, body), symbol, sig, sub, path), ..rest], id, memo) -> {
+      let ctx = Context(fs, sub, path)
+      let hit = case memo {
+        Reuse(proofs, verified) -> case lookup(entries(proofs, name), sig) {
+          Ok(calls) -> {
+            // Only the signature enters the verifier's lookup table. This
+            // entry never reaches code generation or the body verifier.
+            let f = core.Fun(symbol, params(ps, sub), subst(t, sub), body)
+            Ok(replay(ctx, Work(seen, rest, id, Reuse(proofs, dict.insert(verified, symbol, f))), calls))
+          }
+          _ -> Error(Nil)
+        }
+        _ -> Error(Nil)
+      }
+      case hit {
+        Ok(Ok(next)) -> emit(fs, next, rev)
+        Ok(Error(e)) -> Error(e)
+        _ -> case expr(ctx, Work(seen, rest, id, memo), body) {
+          Error(why) -> Error(why)
+          Ok(Step(b, next)) -> {
+            let after = case next {
+              Work(done, jobs, n, Record(base, proofs, calls)) -> {
+                let saved = case dict.get(base, name) {
+                  Error(_) -> proofs
+                  Ok(_) -> dict.insert(proofs, name, [Proof(sig, list.reverse(calls)), ..entries(proofs, name)])
+                }
+                Work(done, jobs, n, Record(base, saved, []))
+              }
+              _ -> next
+            }
+            emit(fs, after, [core.Fun(symbol, params(ps, sub), subst(t, sub), b), ..rev])
+          }
+        }
       }
     }
   }
@@ -283,10 +346,10 @@ fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(Step(List(core.F
 // worker. As in src/specialize.zig, check a project function even if main
 // never calls it, with Nil for its type variables. Flint ships and tests
 // the standard library, so check only the parts this project reaches.
-fn unreachable(program: Program, functions: List(core.Fun), work: Work, rev: List(core.Fun)) -> Result(List(core.Fun), String) {
+fn unreachable(program: Program, functions: List(core.Fun), work: Work, rev: List(core.Fun)) -> Result(Step(List(core.Fun)), String) {
   case functions {
-    [] -> Ok(rev)
-    [core.Fun(name, ps, t, _), ..rest] -> case work { Work(seen, _, _) -> {
+    [] -> Ok(Step(rev, work))
+    [core.Fun(name, ps, t, _), ..rest] -> case work { Work(seen, _, _, _) -> {
       let known = case dict.get(seen, name) { Ok(_) -> True Error(_) -> string.starts_with(name, "flint/") }
       case known {
         True -> unreachable(program, rest, work, rev)
@@ -305,26 +368,78 @@ fn unreachable(program: Program, functions: List(core.Fun), work: Work, rev: Lis
   }
 }
 
-pub fn check_library(functions: List(core.Fun), modules: Dict(String, syntax.Module)) -> Result(Nil, String) {
-  use fs <- result.try(verify.index(functions))
-  use all <- result.try(unreachable(Program(fs, modules), functions, Work(dict.new(key.string()), [], 0), []))
-  verify.check(list.reverse(all), True)
+fn start(program: Program, library: Bool, memo: Memo) -> Result(Step(List(core.Fun)), String) {
+  let initial = Work(dict.new(key.string()), [], 0, memo)
+  case library {
+    True -> Ok(Step([], initial))
+    False -> case program { Program(fs, _) -> case dict.get(fs, "main.main") {
+      Error(_) -> Error("missing main.main")
+      Ok(core.Fun(_, ps, t, _)) -> {
+        use root <- result.try(request(Context(program, dict.new(key.string()), []), initial, "main.main", verify.signature(ps, t)))
+        case root { Step(_, work) -> emit(program, work, []) }
+      }
+    } }
+  }
 }
 
 pub fn run(functions: List(core.Fun), modules: Dict(String, syntax.Module)) -> Result(List(core.Fun), String) {
   use fs <- result.try(verify.index(functions))
-  case dict.get(fs, "main.main") {
-    Error(_) -> Error("missing main.main")
-    Ok(core.Fun(_, ps, t, _)) -> {
-      let empty = Work(dict.new(key.string()), [], 0)
-      let program = Program(fs, modules)
-      use root <- result.try(request(Context(program, dict.new(key.string()), []), empty, "main.main", verify.signature(ps, t)))
-      use reached <- result.try(case root { Step(_, work) -> emit(program, work, []) })
-      case reached { Step(rev, work) -> {
-        use all <- result.try(unreachable(program, functions, work, rev))
-        use _ <- result.try(verify.check(list.reverse(all), False))
-        Ok(list.reverse(rev))
-      } }
+  let program = Program(fs, modules)
+  use reached <- result.try(start(program, False, Build))
+  case reached { Step(rev, work) -> {
+    use all <- result.try(unreachable(program, functions, work, rev))
+    case all { Step(done, _) -> {
+      use _ <- result.try(verify.check(list.reverse(done), False, dict.new(key.string())))
+      Ok(list.reverse(rev))
+    } }
+  } }
+}
+
+// Keep source order across the partition: an earlier unused function can
+// request a concrete instance before a later one would default it to Nil.
+fn roots(project: List(syntax.Module), fs: Dict(String, core.Fun), saved: Dict(String, List(core.Fun))) -> List(core.Fun) {
+  list.fold_right(project, [], fn(acc, m) { case m { syntax.Module(owner, _, _, items) ->
+    case dict.get(saved, owner) {
+      Ok(xs) -> list.fold_right(xs, acc, fn(rest, f) { [f, ..rest] })
+      Error(_) -> list.fold_right(items, acc, fn(rest, item) { case item {
+        syntax.Function(_, n, _, _, _, _, _) -> case dict.get(fs, owner |> string.concat(".") |> string.concat(n)) {
+          Ok(f) -> [f, ..rest]
+          _ -> rest
+        }
+      } })
     }
-  }
+  } })
+}
+
+// A verified monomorphic leaf needs no work when unused. New callers
+// still request its exact instance through the normal queue.
+fn pending(stable: List(syntax.Module), base: Dict(String, core.Fun), proofs: Dict(String, List(Proof))) -> Dict(String, List(core.Fun)) {
+  list.fold(stable, dict.new(key.string()), fn(table, m) { case m { syntax.Module(owner, _, _, _) -> {
+    let remaining = list.fold_right(roots([m], base, dict.new(key.string())), [], fn(acc, f) {
+      case f { core.Fun(name, ps, t, _) -> case entries(proofs, name) {
+        [Proof(sig, []), .._] -> case verify.same(sig, verify.signature(ps, t)) { True -> acc False -> [f, ..acc] }
+        _ -> [f, ..acc]
+      } }
+    })
+    dict.insert(table, owner, remaining)
+  } } })
+}
+
+pub fn inspect(project: List(syntax.Module), stable: List(syntax.Module), base: Dict(String, core.Fun), edits: List(core.Fun), modules: Dict(String, syntax.Module), library: Bool, cache: Cache) -> Result(Cache, String) {
+  use fs <- result.try(verify.extend_index(base, edits))
+  let program = Program(fs, modules)
+  let memo = case cache { Empty -> Record(base, dict.new(key.string()), []) Verified(proofs, _) -> Reuse(proofs, dict.new(key.string())) }
+  let saved = case cache { Empty -> dict.new(key.string()) Verified(_, remaining) -> remaining }
+  use reached <- result.try(start(program, library, memo))
+  case reached { Step(rev, work) -> {
+    use all <- result.try(unreachable(program, roots(project, fs, saved), work, rev))
+    case all { Step(done, Work(_, _, _, state)) -> {
+      let verified = case state { Reuse(_, prior) -> prior _ -> dict.new(key.string()) }
+      use _ <- result.try(verify.check(list.reverse(done), library, verified))
+      case state {
+        Record(_, proofs, _) -> Ok(Verified(proofs, pending(stable, base, proofs)))
+        _ -> Ok(cache)
+      }
+    } }
+  } }
 }

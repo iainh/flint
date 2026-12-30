@@ -398,7 +398,7 @@ fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax
   }
 }
 
-fn bodies(index: headers.Index, modules: List(syntax.Module), acc: List(core.Fun)) -> Result(List(core.Fun), String) {
+pub fn bodies(index: headers.Index, modules: List(syntax.Module), acc: List(core.Fun)) -> Result(List(core.Fun), String) {
   case modules {
     [] -> Ok(list.reverse(acc))
     [syntax.Module(name, imports, _, items), ..rest] -> {

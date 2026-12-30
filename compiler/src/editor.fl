@@ -1,5 +1,6 @@
 import check
 import contracts
+import core
 import flint/bytes
 import flint/dict
 import flint/fs
@@ -8,22 +9,28 @@ import flint/key
 import flint/list
 import flint/path
 import flint/result
+import flint/set
 import flint/string
+import headers
 import parser
 import resolve
 import source
 import specialize
 import syntax
+import verify
 
 // A revision owns exactly one parse per current path, including failures.
 // Never reuse a typed result on the strength of a single file's contents.
 type Parsed { Parsed(String, Result(syntax.Module, String)) }
-pub type Cache { Cache(Dict(String, Parsed)) }
+type Input { Input(String, String) }
+type Base { Ready(List(Input), Bool, Bool, headers.Index, Dict(String, core.Fun), contracts.Snapshot, specialize.Cache) }
+type Analysis { Analysis(Base, Result(Nil, String)) }
+pub type Cache { Cache(Dict(String, Parsed), Result(Base, Nil)) }
 pub type Issue { Issue(String, String, Int, Int, String) }
 pub type Report { Report(Cache, Result(Nil, Issue)) }
 type Trees { Trees(Dict(String, Parsed), Result(List(syntax.Module), String)) }
 
-pub fn empty() -> Cache { Cache(dict.new(key.string())) }
+pub fn empty() -> Cache { Cache(dict.new(key.string()), Error(Nil)) }
 
 fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(String, Parsed), rev: List(syntax.Module)) -> Trees {
   case files {
@@ -48,20 +55,98 @@ fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(Strin
   }
 }
 
-fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib: List(syntax.Module), library: Bool) -> Result(Nil, String) {
+// Keep one dependency-closed base per project. An edit can change imports,
+// so follow reverse edges in the current graph before comparing sources.
+fn readers(edges: Dict(String, List(String)), name: String) -> List(String) {
+  case dict.get(edges, name) { Ok(xs) -> xs _ -> [] }
+}
+
+fn invalidate(edges: Dict(String, List(String)), todo: List(String), seen: Set(String)) -> Set(String) {
+  case todo {
+    [] -> seen
+    [name, ..rest] -> case set.contains(seen, name) {
+      True -> invalidate(edges, rest, seen)
+      False -> invalidate(edges, list.fold(readers(edges, name), rest, fn(acc, x) { [x, ..acc] }), set.insert(seen, name))
+    }
+  }
+}
+
+type Split { Split(List(Input), List(syntax.Module), List(syntax.Module)) }
+fn partition(modules: List(syntax.Module), files: Dict(String, Parsed), active: String) -> Split {
+  let edges = list.fold(modules, dict.new(key.string()), fn(acc, m) { case m {
+    syntax.Module(owner, imports, _, _) -> list.fold(imports, acc, fn(es, i) { case i {
+      syntax.Import(_, name) -> dict.insert(es, name, [owner, ..readers(es, name)])
+    } })
+  } })
+  let dirty = invalidate(edges, [active], set.new(key.string()))
+  list.fold_right(modules, Split([], [], []), fn(acc, m) { case m { syntax.Module(name, _, _, _) ->
+    case acc { Split(inputs, stable, changed) -> {
+      let path = "src/" |> string.concat(name) |> string.concat(".fl")
+      case dict.get(files, path) {
+        Ok(Parsed(text, _)) -> case set.contains(dirty, name) {
+          True -> Split(inputs, stable, [m, ..changed])
+          False -> Split([Input(name, text), ..inputs], [m, ..stable], changed)
+        }
+        _ -> Split(inputs, stable, [m, ..changed])
+      }
+    } }
+  } })
+}
+
+fn same(xs: List(Input), ys: List(Input)) -> Bool {
+  case xs {
+    [] -> case ys { [] -> True _ -> False }
+    [Input(n, text), ..rest] -> case ys {
+      [Input(m, old), ..tail] -> case n == m { True -> case text == old { True -> same(rest, tail) False -> False } False -> False }
+      [] -> False
+    }
+  }
+}
+
+fn prepare(old: Result(Base, Nil), inputs: List(Input), stable: List(syntax.Module), library: Bool, permits: Bool) -> Result(Base, String) {
+  let reuse = result.try(old, fn(base) { case base { Ready(previous, lib, tasks, _, _, _, _) ->
+    case lib == library {
+      True -> case permits == tasks { True -> case same(inputs, previous) { True -> Ok(base) False -> Error(Nil) } False -> Error(Nil) }
+      False -> Error(Nil)
+    }
+  } })
+  case reuse {
+    Ok(base) -> Ok(base)
+    Error(_) -> {
+      use index <- result.try(headers.build(stable))
+      use generic <- result.try(check.bodies(index, stable, []))
+      use fs <- result.try(verify.index(generic))
+      use solved <- result.try(contracts.extend(contracts.empty(permits), stable, library))
+      Ok(Ready(inputs, library, permits, index, fs, solved, specialize.Empty))
+    }
+  }
+}
+
+fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib: List(syntax.Module), library: Bool, files: Dict(String, Parsed), names: List(String), old: Result(Base, Nil)) -> Result(Analysis, String) {
   use _ <- result.try(resolve.check(modules, config))
   case config {
     resolve.Manifest(_, []) -> {
-      let all = list.fold_right(stdlib, modules, fn(acc, m) { [m, ..acc] })
-      use generic <- result.try(check.check(all))
-      use index <- result.try(contracts.check(all, library))
-      case library {
-        True -> specialize.check_library(generic, index)
-        False -> {
-          use _ <- result.try(specialize.run(generic, index))
-          Ok(Nil)
-        }
-      }
+      let active = case names { [file, .._] -> case dict.get(files, file) {
+        Ok(Parsed(_, Ok(syntax.Module(name, _, _, _)))) -> name
+        _ -> ""
+      } _ -> "" }
+      let permits = case contracts.permits_tasks(modules) { True -> True False -> contracts.permits_tasks(stdlib) }
+      case partition(modules, files, active) { Split(inputs, clean, changed) -> {
+        let stable = list.fold_right(stdlib, clean, fn(acc, m) { [m, ..acc] })
+        use base <- result.try(prepare(old, inputs, stable, library, permits))
+        case base { Ready(_, _, _, index, fs, solved, memo) -> {
+          let outcome = result.try(headers.extend(index, changed), fn(extended) {
+            use edits <- result.try(check.bodies(extended, changed, []))
+            use table <- result.try(contracts.finish(solved, changed, library))
+            specialize.inspect(modules, clean, fs, edits, table, library, memo)
+          })
+          // Even an invalid first edit can establish a valid dependency base.
+          case outcome {
+            Error(e) -> Ok(Analysis(base, Error(e)))
+            Ok(next) -> Ok(Analysis(Ready(inputs, library, permits, index, fs, solved, next), Ok(Nil)))
+          }
+        } }
+      } }
     }
     _ -> Error("flint.toml:1:1: C imports require the Zig compiler")
   }
@@ -140,14 +225,16 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
             }
           } })
           let files = merge(disk, open, [])
-          case cached { Cache(old) -> case parse(files, old, dict.new(key.string()), []) {
+          case cached { Cache(old, base) -> case parse(files, old, dict.new(key.string()), []) {
             Trees(next, trees) -> {
               let library = case dict.get(next, "src/main.fl") {
                 Ok(_) -> False
                 Error(_) -> case dict.get(next, "src/api.fl") { Ok(_) -> True _ -> False }
               }
-              let outcome = result.try(trees, fn(ms) { check_project(config, ms, stdlib, library) })
-              Report(Cache(next), result.map_error(outcome, fn(e) { issue(files, manifest, e) }))
+              case result.try(trees, fn(ms) { check_project(config, ms, stdlib, library, next, names, base) }) {
+                Ok(Analysis(updated, outcome)) -> Report(Cache(next, Ok(updated)), result.map_error(outcome, fn(e) { issue(files, manifest, e) }))
+                Error(e) -> Report(Cache(next, base), Error(issue(files, manifest, e)))
+              }
             }
           } }
         }
