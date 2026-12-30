@@ -40,6 +40,35 @@ const Emitter = struct {
     checks: usize = 0,
     proofs: []const ranges.Proof = &.{},
     names: []m.Value = &.{},
+    borrow_apply: std.DynamicBitSetUnmanaged = .{},
+
+    // Only the generated dispatcher gets a private borrowing entry point.
+    // Require one source of the environment type, so all block parameters
+    // of that type are forwards of it. It may be inspected but never escape.
+    fn canBorrow(f: m.Function) bool {
+        if (f.public or !std.mem.startsWith(u8, f.symbol, std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"}))) return false;
+        const params = f.blocks[0].params;
+        const env = f.values[params[0]];
+        if (env <= m.string or f.result == env) return false;
+        for (params[1..]) |v| if (f.values[v] == env) return false;
+        for (f.blocks) |b| for (b.insts) |inst| {
+            if (inst.out) |v| if (f.values[v] == env) return false;
+            const args = switch (inst.op) {
+                .call => |c| c.args,
+                .make => |box| box.args,
+                else => continue,
+            };
+            for (args) |v| if (f.values[v] == env) return false;
+        };
+        return true;
+    }
+
+    fn copiedCall(pair: []const m.Inst) ?u32 {
+        if (pair.len < 2 or pair[0].op != .copy or pair[1].op != .call) return null;
+        const call = pair[1].op.call;
+        if (call.target != .function or call.args.len == 0 or call.args[0] != pair[0].out) return null;
+        return call.target.function;
+    }
 
     fn string(e: *Emitter, bytes: Str) !usize {
         return (try e.strings.getOrPut(e.a, bytes)).index;
@@ -49,9 +78,7 @@ const Emitter = struct {
         const w = e.w;
         try w.print("source_filename = \"flint\"\ntarget triple = \"{s}\"\n", .{target.triple()});
         // LLVM LangRef, parameter attributes: returned describes identity,
-        // not purity. fl_copy writes the count. Tag and raw projection only
-        // read live boxes and always terminate (runtime.c), so LLVM may
-        // discard unused reads. Neither is safe to speculate before a guard.
+        // not purity. fl_copy writes the count.
         try w.writeAll(
             \\declare {i64,i1} @llvm.sadd.with.overflow.i64(i64,i64)
             \\declare {i64,i1} @llvm.ssub.with.overflow.i64(i64,i64)
@@ -59,12 +86,18 @@ const Emitter = struct {
             \\declare void @fl_trap(ptr,i64,i64,ptr) cold noreturn
             \\declare i64 @fl_make(i64,i64,i64,ptr nocapture readonly)
             \\declare i64 @fl_field(i64,i64)
-            \\declare i64 @fl_field_borrow(i64,i64) readonly nounwind willreturn
+            \\declare i64 @fl_take_field(i64,i64)
             \\declare i64 @fl_copy(i64 returned)
             \\declare void @fl_drop(i64)
-            \\declare i64 @fl_tag(i64) readonly nounwind willreturn
             \\
         );
+        e.borrow_apply = try .initEmpty(e.a, e.p.functions.len);
+        for (e.p.functions) |f| for (f.blocks) |b| for (0..b.insts.len) |i| {
+            if (copiedCall(b.insts[i..])) |id| e.borrow_apply.set(id);
+        };
+        for (e.p.functions, 0..) |f, id| {
+            if (e.borrow_apply.isSet(id) and !canBorrow(f)) e.borrow_apply.unset(id);
+        }
         var scratch = std.heap.ArenaAllocator.init(e.a);
         defer scratch.deinit();
         for (e.p.functions, 0..) |f, id| {
@@ -72,6 +105,7 @@ const Emitter = struct {
             e.names = try scratch.allocator().alloc(m.Value, f.values.len);
             for (e.names, 0..) |*name, i| name.* = @intCast(i);
             const general = try ranges.analyze(scratch.allocator(), f, null);
+            if (e.borrow_apply.isSet(id)) try e.function(scratch.allocator(), f, id, general, ".borrow");
             if (@import("countdown.zig").counter(e.p, id)) |counter| {
                 const fast = try ranges.analyze(scratch.allocator(), f, counter);
                 // A safe decrement alone rarely pays for a second body.
@@ -228,8 +262,18 @@ const Emitter = struct {
                 const id = (try e.literals.getOrPut(e.a, s)).index;
                 try w.print("%v{d} = ptrtoint ptr @.lit{d} to i64\n", .{ v, id });
             },
-            .tag, .copy => |x| try w.print("%v{d} = call i64 @fl_{s}(i64 %v{d})\n", .{ v, @tagName(inst.op), e.names[x] }),
-            .field => |x| try w.print("%v{d} = call i64 @fl_field{s}(i64 %v{d}, i64 {d})\n", .{ v, if (x.borrowed) "_borrow" else "", e.names[x.base], x.index }),
+            .copy => |x| try w.print("%v{d} = call i64 @fl_copy(i64 %v{d})\n", .{ v, e.names[x] }),
+            // rt.h: read only the low u32 at byte 16, not the array flag
+            // or header padding. Keep projections behind their tag guards.
+            .tag => |x| {
+                try w.print("%box{d} = inttoptr i64 %v{d} to ptr\n", .{ v, e.names[x] });
+                try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 2\n%tag{0d} = load i32, ptr %slot{0d}, align 4\n%v{0d} = zext i32 %tag{0d} to i64\n", .{v});
+            },
+            .field => |x| {
+                if (!x.borrowed and m.managed(f.values[v])) return w.print("%v{d} = call i64 @fl_field(i64 %v{d}, i64 {d})\n", .{ v, e.names[x.base], x.index });
+                try w.print("%box{d} = inttoptr i64 %v{d} to ptr\n", .{ v, e.names[x.base] });
+                try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 {1d}\n%v{0d} = load i64, ptr %slot{0d}, align 8\n", .{ v, 3 + x.index });
+            },
             .make => |box| {
                 if (box.args.len == 0) {
                     try e.tags.put(e.a, box.tag, {});
@@ -277,6 +321,8 @@ const Emitter = struct {
 
     fn function(e: *Emitter, a: Allocator, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str) !void {
         e.proofs = proofs;
+        const loan: ?m.Ty = if (std.mem.eql(u8, suffix, ".borrow")) f.values[f.blocks[0].params[0]] else null;
+        var borrowed = try std.DynamicBitSetUnmanaged.initEmpty(a, f.values.len);
         const w = e.w;
         try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) linkage(f) else "internal ", f.symbol, suffix });
         try e.arguments(f.blocks[0].params);
@@ -313,7 +359,32 @@ const Emitter = struct {
                 }
             }
             const start = e.checks;
-            for (b.insts) |inst| {
+            var pos: usize = 0;
+            while (pos < b.insts.len) : (pos += 1) {
+                const inst = b.insts[pos];
+                if (inst.op == .drop and f.values[inst.op.drop] == loan) continue;
+                if (inst.op == .field and inst.op.field.borrowed) borrowed.set(inst.out.?);
+                if (copiedCall(b.insts[pos..])) |callee| {
+                    if (e.borrow_apply.isSet(callee) and !borrowed.isSet(inst.op.copy)) {
+                        // The caller still owns the source throughout this
+                        // synchronous call. All other arguments still move.
+                        pos += 1;
+                        const call = b.insts[pos];
+                        try w.print("%v{d} = call i64 @{s}.borrow(i64 %v{d}", .{ call.out.?, e.p.functions[callee].symbol, e.names[inst.op.copy] });
+                        for (call.op.call.args[1..]) |arg| try w.print(",i64 %v{d}", .{e.names[arg]});
+                        try w.writeAll(")\n");
+                        continue;
+                    }
+                }
+                if (inst.op == .field and pos + 1 < b.insts.len) {
+                    const x = inst.op.field;
+                    const next = b.insts[pos + 1].op;
+                    if (!x.borrowed and m.managed(f.values[inst.out.?]) and f.values[x.base] != loan and next == .drop and next.drop == x.base) {
+                        try w.print("%v{d} = call i64 @fl_take_field(i64 %v{d}, i64 {d})\n", .{ inst.out.?, e.names[x.base], x.index });
+                        pos += 1;
+                        continue;
+                    }
+                }
                 // LangRef §call: musttail requires matching prototypes and
                 // an immediate ret. It guarantees bounded stack even if the
                 // optimizer doesn't turn this self-call into a loop.
@@ -352,6 +423,42 @@ const Emitter = struct {
         try w.writeAll("}\n");
     }
 };
+
+test "only a copied apply borrows the environment; the final call takes its capture" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    errdefer std.debug.print("{s}\n", .{d.message});
+    const source =
+        \\import flint/int
+        \\type Pair { Pair(String, Int) }
+        \\type Box { Box(Pair) }
+        \\fn twice(f: fn(Int) -> Pair) -> Int {
+        \\  let first = Box(f(1))
+        \\  let last = f(2)
+        \\  case first { Box(Pair(s, n)) -> case last { Pair(t, k) -> case s == t { True -> n + k False -> 0 } } }
+        \\}
+        \\fn run(s: String) -> Int { twice(fn(n) { Pair(s, n) }) }
+        \\pub fn main() -> Int { run(int.to_string(42)) }
+    ;
+    const mod = try @import("parser.zig").parse(a, &d, "main", "main.fl", source);
+    const modules = try @import("specialize.zig").lower(a, &d, &.{mod});
+    const core = try @import("sema.zig").lower(a, &d, modules);
+    var text = std.Io.Writer.Allocating.init(a);
+    var e = Emitter{ .a = a, .w = &text.writer, .p = try @import("ir.zig").own(a, core) };
+    try e.module(.x86_64_linux_gnu);
+    const ir = text.written();
+    try std.testing.expectEqual(2, std.mem.count(u8, ir, ".borrow("));
+    try std.testing.expectEqual(0, std.mem.count(u8, ir, "call i64 @fl_copy("));
+    try std.testing.expectEqual(1, std.mem.count(u8, ir, "call i64 @fl_take_field("));
+    try std.testing.expect(std.mem.find(u8, ir, "call i64 @fl_field(") != null);
+    try std.testing.expect(std.mem.find(u8, ir, "load i32, ptr %slot") != null);
+    // One borrowed Pair and its two scalar projections across both calls.
+    try std.testing.expectEqual(3, std.mem.count(u8, ir, "load i64, ptr %slot"));
+    const run = try runObject(a, try emit(a, std.testing.io, &d, e.p, Target.host));
+    try std.testing.expect(run.term == .exited and run.term.exited == 3);
+}
 
 test "only a proved countdown earns unsigned remainder and a signed fallback" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -406,6 +513,7 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
         \\  case Empty { Empty -> io.println("again") _ -> Nil }
         \\  (-9223372036854775808 / -1)
         \\}
+        \\pub fn empty() -> Pair { Empty }
     ;
     const mod = try @import("parser.zig").parse(a, &d, "main", "a\"b.fl", source);
     const core = try @import("sema.zig").lower(a, &d, &.{mod});
@@ -417,6 +525,8 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
     try t.expectEqual(std.elf.EM.X86_64, (try std.elf.Header.read(&x86_reader)).machine);
     try t.expectEqual(std.elf.EM.AARCH64, (try std.elf.Header.read(&arm_reader)).machine);
     for ([_]Str{ object, arm }) |elf| {
+        // LLVM folds both constant tag tests. The public factory still
+        // needs the actual box and must share its layout on both targets.
         const empty = std.mem.asBytes(&[3]u64{ std.math.maxInt(u64), 0, 1 });
         try t.expectEqual(1, std.mem.count(u8, elf, empty));
         inline for (.{ 5, 4 }, .{ "again\x00", "a\x00é\x00" }) |word, bytes| {
@@ -425,16 +535,21 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
         }
         try t.expect(std.mem.find(u8, elf, "fl_literal") == null);
     }
+    const host = if (Target.host == .x86_64_linux_gnu) object else try emit(a, t.io, &d, owned, Target.host);
+    const run = try runObject(a, host);
+    try t.expectEqualStrings("7\n0\n-1\na\x00é\nagain\nagain\n", run.stdout);
+    try t.expectEqualStrings("a\"b.fl:14:25: integer overflow\n", run.stderr);
+    try t.expect(run.term == .exited and run.term.exited == 70);
+}
+
+fn runObject(a: Allocator, host: Str) !std.process.RunResult {
+    const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const host = if (Target.host == .x86_64_linux_gnu) object else try emit(a, t.io, &d, owned, Target.host);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "program.o", .data = host });
     const runtime = try std.Io.Dir.cwd().realPathFileAlloc(t.io, "src/runtime.c", a);
     const link = try std.process.run(a, t.io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ "clang", "-pie", runtime, "program.o", "-o", "program" } });
     if (!link.term.success()) std.debug.print("{s}\n", .{link.stderr});
     try t.expect(link.term.success());
-    const run = try std.process.run(a, t.io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{"./program"} });
-    try t.expectEqualStrings("7\n0\n-1\na\x00é\nagain\nagain\n", run.stdout);
-    try t.expectEqualStrings("a\"b.fl:14:25: integer overflow\n", run.stderr);
-    try t.expect(run.term == .exited and run.term.exited == 70);
+    return std.process.run(a, t.io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{"./program"} });
 }

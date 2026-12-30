@@ -109,9 +109,14 @@ pub fn main() -> Nil {
   let add = fn(n) { n + 1 }
   let values = list.map(list.map([1, 3], add), double)
   io.println_int(list.fold(values, add(4), fn(a, b) { a + b }))
+  let suffix = string.concat("!", "?")
+  let label = fn(s) { string.concat(s, suffix) }
+  io.println(list.map_fold(["a", "bc"], "", label, string.concat))
+  // The inner call consumes the binding before the outer call starts.
+  io.println(label(label("z")))
 }
 ''')
-                expected = b'a\nbc\nd\nef\ng\nhi\nj\ni=ai=bci=di=efi=gi=hii=j\ni=\n42\n17\n'
+                expected = b'a\nbc\nd\nef\ng\nhi\nj\ni=ai=bci=di=efi=gi=hii=j\ni=\n42\n17\na!?bc!?\nz!?!?\n'
                 self.build(compiler, project, 'probe', [(b'', 0, expected, b'')])
 
     def test_recursion(self):

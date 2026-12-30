@@ -348,17 +348,38 @@ fn release(g: Gen, s: Scope, names: List(core.Expr)) -> Gen {
   })
 }
 
+// Only transfer a direct field. Nested patterns may have several live
+// descendants under one slot; retain those before releasing the parent.
+fn transfer(fields: List(core.Pat), i: Int, slot: Int) -> Int {
+  case fields {
+    [] -> slot
+    [core.Tag(_, _), .._] -> -1
+    [core.Bind("_", _), ..rest] -> transfer(rest, i + 1, slot)
+    [core.Bind(_, t), ..rest] -> case live.managed(t) {
+      False -> transfer(rest, i + 1, slot)
+      True -> case slot { -1 -> transfer(rest, i + 1, i) _ -> -1 }
+    }
+    [_, ..rest] -> transfer(rest, i + 1, slot)
+  }
+}
+
 fn branch(g: Gen, s: Scope, a: core.Arm, x: String, t: core.Ty, miss: String, tail: Bool) -> Value {
   case a {
     core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, miss, []) {
       Bindings(out, bindings) -> {
-        let retained = list.fold(bindings, out, fn(state, local) {
-          case local { Local(_, kind, v) -> case copy(state, kind, v) { Value(next, _) -> next } }
-        })
-        // fl_copy returns the same word. The borrowed operands can now
-        // name the retained owners even after we release the container.
+        let slot = case p { core.Tag(_, fields) -> transfer(fields, 0, -1) _ -> -1 }
+        // Both paths keep the projected words valid after consuming x.
+        let released = case slot {
+          -1 -> {
+            let retained = list.fold(bindings, out, fn(state, local) {
+              case local { Local(_, kind, v) -> case copy(state, kind, v) { Value(next, _) -> next } }
+            })
+            drop(retained, t, x)
+          }
+          _ -> case call(out, "@fl_take_field", [x, num(slot)]) { Value(next, _) -> next }
+        }
         // Look up unused names in s: the pattern may bind the same name.
-        let clean = release(drop(retained, t, x), s, unused)
+        let clean = release(released, s, unused)
         expr(clean, list.fold(bindings, s, extend), body, tail)
       }
     }
@@ -457,14 +478,10 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
       core.Closure(captures, params, body) -> case arguments(g, s, captures) {
         Args(out, vs) -> lift(out, s, params, body, captured(captures, vs))
       }
-      core.Apply(f, args) -> case arguments(g, s, [f, ..args]) {
-        Args(out, [closure, ..vs]) -> case call(out, "@fl_field_borrow", [closure, "0"]) {
-          Value(next, raw) -> case assign(next, join(["inttoptr i64 ", raw, " to ptr"])) {
-            Value(end, ptr) -> call(end, ptr, [closure, ..vs])
-          }
-        }
-        _ -> Value(fail(g, "missing closure"), "")
-      }
+      core.Apply(f, args) -> case f {
+        core.Expr(_, _, core.Borrow(name)) -> operand(g, s, name)
+        _ -> expr(g, s, f, False)
+      } |> invoke(s, f, args)
       core.Direct(name, args) -> case arguments(g, s, args) {
         Args(out, vs) -> case target(out, s, name, list.map(args, core.ty), t) {
           Value(end, id) -> case s {
@@ -540,9 +557,26 @@ fn inputs(params: List(core.Param), i: Int) -> List(Local) {
   }
 }
 
+// Closure boxes are word-aligned. Only the hidden environment argument
+// carries the borrow bit. C task invocations pass an untagged owner.
+fn invoke(callee: Value, s: Scope, f: core.Expr, args: List(core.Expr)) -> Value {
+  case callee { Value(g, closure) -> case arguments(g, s, args) {
+    Args(out, vs) -> case call(out, "@fl_field_borrow", [closure, "0"]) {
+      Value(next, raw) -> case assign(next, join(["inttoptr i64 ", raw, " to ptr"])) {
+        Value(end, ptr) -> case f {
+          core.Expr(_, _, core.Borrow(_)) -> case assign(end, join(["or i64 ", closure, ", 1"])) {
+            Value(last, tagged) -> call(last, ptr, [tagged, ..vs])
+          }
+          _ -> call(end, ptr, [closure, ..vs])
+        }
+      }
+    }
+  } }
+}
+
 fn unpack(g: Gen, captures: List(Local), env: Dict(String, Local), i: Int) -> Entry {
   case captures {
-    [] -> Entry(line(g, "call void @fl_drop(i64 %closure)"), env)
+    [] -> Entry(line(g, "%borrow = trunc i64 %env to i1\nbr i1 %borrow, label %body, label %release\nrelease:\ncall void @fl_drop(i64 %closure)\nbr label %body\nbody:"), env)
     [Local(n, t, _), ..rest] -> case call(g, "@fl_field", ["%closure", num(i)]) {
       Value(out, v) -> unpack(out, rest, define(env, Local(n, t, v)), i + 1)
     }
@@ -555,14 +589,17 @@ fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
       let args = inputs(params, 0)
       let signature = comma(args, fn(w, item) { case item { Local(_, _, v) -> word(w, v) } })
       let prefix = case self {
-        "" -> case args { [] -> "i64 %closure" _ -> "i64 %closure, " }
+        "" -> case args { [] -> "i64 %env" _ -> "i64 %env, " }
         _ -> ""
       }
       // front builds one executable. Only the runtime calls in from C.
       let linkage = case self { "main.main" -> "define i64 " _ -> "define internal i64 " }
       let head = line(g, join([linkage, id, "(", prefix, signature, ") {"]))
       let bound = list.fold(args, dict.new(key.string()), define)
-      let entry = case self { "" -> unpack(head, captures, bound, 1) _ -> Entry(head, bound) }
+      let entry = case self {
+        "" -> unpack(line(head, "%closure = and i64 %env, -2"), captures, bound, 1)
+        _ -> Entry(head, bound)
+      }
       case entry {
         Entry(out, env) -> {
           // live.fl renames a parameter with no uses to _.
@@ -592,8 +629,11 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     case f { core.Fun(name, _, _, _) -> set.insert(acc, name) }
   })
   let runtime = ["declare i64 @fl_copy(i64)", "declare void @fl_drop(i64)",
-    "declare i64 @fl_make(i64, i64, i64, ptr)", "declare i64 @fl_tag(i64)",
-    "declare i64 @fl_field(i64, i64)", "declare i64 @fl_field_borrow(i64, i64)",
+    "declare i64 @fl_make(i64, i64, i64, ptr)", "declare i64 @fl_take_field(i64, i64)",
+    // src/runtime.c asserts the tag offset and three-word box header.
+    "define internal i64 @fl_tag(i64 %x) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%q = getelementptr i64, ptr %p, i64 2\n%t = load i32, ptr %q\n%r = zext i32 %t to i64\nret i64 %r\n}",
+    "declare i64 @fl_field(i64, i64)",
+    "define internal i64 @fl_field_borrow(i64 %x, i64 %i) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%j = add i64 %i, 3\n%q = getelementptr i64, ptr %p, i64 %j\n%r = load i64, ptr %q\nret i64 %r\n}",
     "declare i64 @fl_str_eq(i64, i64)", "declare i64 @fl_str_eq_borrow(i64, i64)",
     "declare void @fl_trap(ptr, i64, i64, ptr) cold noreturn",
     "@.overflow = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\"",
