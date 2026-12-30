@@ -22,6 +22,7 @@ type Value { Value(Gen, String) }
 type Args { Args(Gen, List(String)) }
 type Projection { Borrowed(Local) Suffix(String, String, Int) }
 type Bindings(a) { Bindings(Gen, List(a)) }
+type Tested { Tested(Gen, String, Dict(String, String)) }
 type Entry { Entry(Gen, Dict(String, Local)) }
 
 fn join(parts: List(String)) -> String {
@@ -332,38 +333,58 @@ fn guard(g: Gen, x: String, expected: String, miss: String) -> Gen {
   }
 }
 
+// Maranget, Compiling Pattern Matching to Good Decision Trees (2008):
+// https://cambium.inria.fr/~maranget/papers/ml05e-maranget.pdf
+// Avoid repeating a test along a path. In Flint, emit it only at its first
+// attempt, before any branch to that arm's miss. Only the immutable outer
+// subject survives every miss (including guard failure). Aliases bind that
+// same subject; never share field tests, suffix owners or guard results.
+fn outer_test(g: Gen, p: core.Pat, x: String, seen: Dict(String, String)) -> Tested {
+  case p {
+    core.Alias(inner, _) -> outer_test(g, inner, x, seen)
+    core.Tag(_, _) -> case dict.get(seen, "tag") {
+      Ok(v) -> Tested(g, v, seen)
+      Error(_) -> case call(g, "@fl_tag", [x]) {
+        Value(out, v) -> Tested(out, v, dict.insert(seen, "tag", v))
+      }
+    }
+    // Both runtime helpers already check byte lengths. Reuse the entire
+    // comparison rather than adding a redundant length check to each arm.
+    core.Literal(text) | core.Prefix(text, _) -> {
+      let callee = case p { core.Literal(_) -> "@fl_str_eq_borrow" _ -> "@fl_prefix_borrow" }
+      let key = string.append(callee, text)
+      case dict.get(seen, key) {
+        Ok(v) -> Tested(g, v, seen)
+        Error(_) -> case constant(g, text, True) {
+          Value(out, literal) -> case call(out, callee, [x, literal]) {
+            Value(end, v) -> Tested(end, v, dict.insert(seen, key, v))
+          }
+        }
+      }
+    }
+    _ -> Tested(g, "", seen)
+  }
+}
+
 // DESIGN §14: a failed test must leave the original owner intact, with
 // no outstanding copies. All projections here borrow from the scrutinee.
-fn pattern(g: Gen, p: core.Pat, x: String, tag: String, miss: String, acc: List(Projection)) -> Bindings(Projection) {
+fn pattern(g: Gen, p: core.Pat, x: String, tested: String, miss: String, acc: List(Projection)) -> Bindings(Projection) {
   case p {
     core.Bind("_", _) -> Bindings(g, acc)
     core.Bind(name, t) -> Bindings(g, [Borrowed(Local(name, t, x)), ..acc])
-    core.Alias(inner, alias) -> case pattern(g, inner, x, tag, miss, acc) {
-      Bindings(out, names) -> pattern(out, alias, x, tag, miss, names)
+    core.Alias(inner, alias) -> case pattern(g, inner, x, tested, miss, acc) {
+      Bindings(out, names) -> pattern(out, alias, x, tested, miss, names)
     }
     core.Exact(n) -> Bindings(guard(g, x, num(n), miss), acc)
     core.Floating(bits) -> case float_binary(g, syntax.Eq, x, num(bits)) {
       Value(end, eq) -> Bindings(guard(end, eq, "1", miss), acc)
     }
-    core.Literal(text) -> case constant(g, text, True) {
-      Value(out, v) -> case call(out, "@fl_str_eq_borrow", [x, v]) {
-        Value(end, eq) -> Bindings(guard(end, eq, "1", miss), acc)
-      }
+    core.Literal(_) -> Bindings(guard(g, tested, "1", miss), acc)
+    core.Prefix(text, name) -> {
+      let next = case name { "_" -> acc _ -> [Suffix(name, x, string.byte_length(text)), ..acc] }
+      Bindings(guard(g, tested, "1", miss), next)
     }
-    core.Prefix(text, name) -> case constant(g, text, True) {
-      Value(out, v) -> case call(out, "@fl_prefix_borrow", [x, v]) {
-        Value(end, ok) -> {
-          let next = case name { "_" -> acc _ -> [Suffix(name, x, string.byte_length(text)), ..acc] }
-          Bindings(guard(end, ok, "1", miss), next)
-        }
-      }
-    }
-    core.Tag(n, fields) -> case tag {
-      "" -> case call(g, "@fl_tag", [x]) {
-        Value(out, v) -> projections(guard(out, v, num(n), miss), fields, x, miss, acc, 0)
-      }
-      _ -> projections(guard(g, tag, num(n), miss), fields, x, miss, acc, 0)
-    }
+    core.Tag(n, fields) -> projections(guard(g, tested, num(n), miss), fields, x, miss, acc, 0)
   }
 }
 
@@ -372,8 +393,10 @@ fn projections(g: Gen, fields: List(core.Pat), x: String, miss: String, acc: Lis
     [] -> Bindings(g, acc)
     [core.Bind("_", _), ..rest] -> projections(g, rest, x, miss, acc, i + 1)
     [p, ..rest] -> case call(g, "@fl_field_borrow", [x, num(i)]) {
-      Value(out, v) -> case pattern(out, p, v, "", miss, acc) {
-        Bindings(end, more) -> projections(end, rest, x, miss, more, i + 1)
+      Value(out, v) -> case outer_test(out, p, v, dict.new()) {
+        Tested(next, tested, _) -> case pattern(next, p, v, tested, miss, acc) {
+          Bindings(end, more) -> projections(end, rest, x, miss, more, i + 1)
+        }
       }
     }
   }
@@ -421,9 +444,9 @@ fn transfer(fields: List(core.Pat), i: Int, slot: Int) -> Int {
   }
 }
 
-fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tag: String, t: core.Ty, miss: String, tail: Bool) -> Value {
+fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, t: core.Ty, miss: String, tail: Bool) -> Value {
   case a {
-    core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, tag, miss, []) {
+    core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, tested, miss, []) {
       Bindings(out, pending) -> case body {
         core.Expr(_, _, core.Let("guard$", condition, core.Expr(_, _, core.Drop(extra, success)))) -> case prepare(out, pending, -1, []) {
           Bindings(ready, bindings) -> {
@@ -461,20 +484,22 @@ fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tag: String, t: core.Ty, mis
 
 // A non-tail match needs one join slot. Tail arms return directly so a
 // recursive call remains adjacent to its ret, even inside nested cases.
-fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, tag: String, t: core.Ty, slot: String, done: String) -> Value {
+fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, seen: Dict(String, String), t: core.Ty, slot: String, done: String) -> Value {
   case items {
     [] -> case slot {
       "" -> Value(line(g, "unreachable"), "")
       _ -> assign(line(g, join(["unreachable\n", done, ":"])), string.append("load i64, ptr ", slot))
     }
-    [a, ..rest] -> case fresh(g, "miss") {
-      Value(out, miss) -> case branch(out, s, a, x, tag, t, miss, slot == "") {
-        Value(end, v) -> {
-          let next = case slot {
-            "" -> end
-            _ -> line(end, join(["store i64 ", v, ", ptr ", slot, "\nbr label %", done]))
+    [core.Arm(p, _) as a, ..rest] -> case outer_test(g, p, x, seen) {
+      Tested(start, tested, more) -> case fresh(start, "miss") {
+        Value(out, miss) -> case branch(out, s, a, x, tested, t, miss, slot == "") {
+          Value(end, v) -> {
+            let next = case slot {
+              "" -> end
+              _ -> line(end, join(["store i64 ", v, ", ptr ", slot, "\nbr label %", done]))
+            }
+            branches(line(next, string.append(miss, ":")), s, rest, x, more, t, slot, done)
           }
-          branches(line(next, string.append(miss, ":")), s, rest, x, tag, t, slot, done)
         }
       }
     }
@@ -612,20 +637,13 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
       }
     }
     core.Expr(_, _, core.Match(value, items)) -> case expr(g, s, value, False) {
-      Value(start, x) -> {
-        // Failed arms leave x intact. Only the outer tag dominates all arms.
-        let outer = case items {
-          [core.Arm(core.Tag(_, _), _), .._] -> call(start, "@fl_tag", [x])
-          _ -> Value(start, "")
-        }
-        case outer { Value(out, tag) -> case tail {
-          True -> branches(out, s, items, x, tag, core.ty(value), "", "")
-          False -> case assign(out, "alloca i64") {
-            Value(next, slot) -> case fresh(next, "done") {
-              Value(end, done) -> branches(end, s, items, x, tag, core.ty(value), slot, done)
-            }
+      Value(out, x) -> case tail {
+        True -> branches(out, s, items, x, dict.new(), core.ty(value), "", "")
+        False -> case assign(out, "alloca i64") {
+          Value(next, slot) -> case fresh(next, "done") {
+            Value(end, done) -> branches(end, s, items, x, dict.new(), core.ty(value), slot, done)
           }
-        } }
+        }
       }
     }
     _ -> case simple(g, s, e, tail) {

@@ -462,7 +462,7 @@ const Body = struct {
             // An unsized bits tail covers every remaining length. Avoid a
             // redundant read and preserve irrefutability for <<all:bits>>.
             if (eq(k.name, m.bit_prefix ++ "read_bits") and size.data == .int and size.data.int == -1 and flags == 1) {
-                const shape = try b.pattern(pat, rest, base, miss);
+                const shape = try b.pattern(pat, rest, base, miss, null);
                 return if (segments.len == 1) shape else .{ .count = 0 };
             }
             const sig = c.signatures.items[(try c.lookup(seg.loc, k.name)).kind.function];
@@ -483,13 +483,13 @@ const Body = struct {
             const payload = c.nodes.items[c.root(sig.result)].result[0];
             const result = try b.emit(seg.loc, payload, .{ .field = .{ .base = read, .tag = 0, .index = 0 } });
             if (string) {
-                if (pat.data == .constructor) _ = try b.pattern(pat.data.constructor.args[1], arg, base, miss);
+                if (pat.data == .constructor) _ = try b.pattern(pat.data.constructor.args[1], arg, base, miss, null);
                 rest = result;
             } else {
                 const fields = c.types.items[c.nodes.items[payload].named].variants[0];
                 const field = try b.emit(seg.loc, fields[0], .{ .field = .{ .base = result, .tag = 0, .index = 0 } });
                 rest = try b.emit(seg.loc, fields[1], .{ .field = .{ .base = result, .tag = 0, .index = 1 } });
-                _ = try b.pattern(pat, field, base, miss);
+                _ = try b.pattern(pat, field, base, miss, null);
             }
         }
         const n = try b.emit(loc, m.int, .{ .call = .{ .target = length.target, .args = try one(b.a, rest) } });
@@ -497,21 +497,44 @@ const Body = struct {
         try b.guard(loc, try b.equal(loc, n, zero), miss);
         return .{ .count = 0 };
     }
-    fn pattern(b: *Body, p: m.Pattern, v: V, base: usize, miss: *List(u32)) Error!Pat {
+    // Maranget, Compiling Pattern Matching to Good Decision Trees (2008), §1.
+    // An arm's first outer test dominates every later miss, even if a guard
+    // fails. Aliases see that same subject; child projections need not exist
+    // on every path. Never hoist a test or share a guard or suffix owner.
+    const StringTest = struct { literal: V, result: V };
+    const Tests = struct { tag: ?V = null, exact: Map(StringTest) = .empty, prefixes: Map(StringTest) = .empty };
+
+    fn stringTest(b: *Body, loc: Loc, v: V, text: Str, prefix: bool, tests: ?*Tests) Error!StringTest {
+        const cache = if (tests) |t| (if (prefix) &t.prefixes else &t.exact) else null;
+        if (cache) |map| if (map.get(text)) |known| return known;
+        const literal = try b.emit(loc, m.string, .{ .literal = text });
+        const result = if (prefix) try b.emit(loc, m.boolean, .{ .call = .{
+            .target = .{ .foreign = "fl_string_starts_with" },
+            .args = try b.a.dupe(V, &.{ v, literal }),
+        } }) else try b.equal(loc, v, literal);
+        const comparison = StringTest{ .literal = literal, .result = result };
+        if (cache) |map| try map.put(b.a, text, comparison);
+        return comparison;
+    }
+
+    fn pattern(b: *Body, p: m.Pattern, v: V, base: usize, miss: *List(u32), tests: ?*Tests) Error!Pat {
         const loc = p.loc;
         const name = switch (p.data) {
-            .int, .float, .string => {
+            .string => |s| {
+                const comparison = try b.stringTest(loc, v, s, false, tests);
+                try b.guard(loc, comparison.result, miss);
+                return .{ .count = 0, .text = s };
+            },
+            .int, .float => {
                 const lit = switch (p.data) {
                     .int => |n| try b.emit(loc, m.int, .{ .constant = n }),
                     .float => |bits| try b.emit(loc, m.float, .{ .constant = bits }),
-                    .string => |s| try b.emit(loc, m.string, .{ .literal = s }),
                     else => unreachable,
                 };
                 try b.guard(loc, try b.equal(loc, v, lit), miss);
                 return switch (p.data) {
                     .int => |n| .{ .count = 0, .number = n },
                     .float => |bits| .{ .count = 0, .number = bits },
-                    .string => |s| .{ .count = 0, .text = s },
                     else => unreachable,
                 };
             },
@@ -537,7 +560,7 @@ const Body = struct {
         const args: []const m.Pattern = if (p.data == .constructor) p.data.constructor.args else &.{};
         if (eq(name, "Bits$")) return b.bitPattern(loc, args, v, base, miss);
         if (eq(name, "Alias$")) {
-            const shape = try b.pattern(args[0], v, base, miss);
+            const shape = try b.pattern(args[0], v, base, miss, tests);
             try b.bind(args[1].loc, args[1].data.name, v, base);
             return shape;
         }
@@ -545,12 +568,10 @@ const Body = struct {
             try b.c.unify(loc, b.ty(v), m.string);
             const text = args[0].data.string;
             const suffix = args[1];
-            const prefix = try b.emit(loc, m.string, .{ .literal = text });
-            if (args.len == 3) try b.bind(args[2].loc, args[2].data.name, prefix, base);
+            const comparison = try b.stringTest(loc, v, text, true, tests);
+            if (args.len == 3) try b.bind(args[2].loc, args[2].data.name, comparison.literal, base);
             // Gleam requires a default row even for an empty string prefix.
-            const test_args = try b.a.dupe(V, &.{ v, prefix });
-            const test_value = try b.emit(loc, m.boolean, .{ .call = .{ .target = .{ .foreign = "fl_string_starts_with" }, .args = test_args } });
-            try b.guard(loc, test_value, miss);
+            try b.guard(loc, comparison.result, miss);
             if (!eq(suffix.data.name, "_")) {
                 const n = try b.emit(loc, m.int, .{ .constant = @intCast(text.len) });
                 const tail_args = try b.a.dupe(V, &.{ v, n });
@@ -568,7 +589,8 @@ const Body = struct {
         // fail its tag test. Keep its projections together so Owned IR can
         // borrow the child from the outer box until the last projection.
         if (count != 1 or miss.items.len == 0) {
-            const tag = try b.emit(loc, m.int, .{ .tag = v });
+            const tag = (if (tests) |t| t.tag else null) orelse try b.emit(loc, m.int, .{ .tag = v });
+            if (tests) |t| t.tag = tag;
             const lit = try b.emit(loc, m.int, .{ .constant = k.tag });
             try b.guard(loc, try b.equal(loc, tag, lit), miss);
         }
@@ -582,7 +604,7 @@ const Body = struct {
                 continue;
             }
             const field = try b.emit(arg.loc, t, .{ .field = .{ .base = v, .tag = k.tag, .index = id(i) } });
-            child.* = try b.pattern(arg, field, base, miss);
+            child.* = try b.pattern(arg, field, base, miss, null);
         }
         return .{ .count = count, .tag = k.tag, .args = children };
     }
@@ -592,11 +614,12 @@ const Body = struct {
         const rows = try b.a.alloc(Row, arms.len);
         var covered: usize = 0;
         var miss: List(u32) = .empty;
+        var tests: Tests = .{};
         for (arms, jumps) |arm, *jump| {
             const base = b.locals.items.len;
             defer b.locals.shrinkRetainingCapacity(base);
             miss.clearRetainingCapacity();
-            const shape = try b.pattern(arm.pattern, v, base, &miss);
+            const shape = try b.pattern(arm.pattern, v, base, &miss, &tests);
             if (try covers(b.a, rows[0..covered], &.{shape})) return b.c.d.fail(arm.pattern.loc, "unreachable case arm", .{});
             const body = arm.body;
             const stmts = if (body.data == .block) body.data.block else &.{};

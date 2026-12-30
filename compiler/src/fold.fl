@@ -1,3 +1,4 @@
+import aggregate
 import core
 import flint/int
 import flint/list
@@ -8,7 +9,7 @@ import syntax
 
 // Run only on verified, monomorphic Core. In particular, even calls that
 // disappear through fusion have already gone through specialization.
-type Work { Work(String, Int, List(core.Fun)) }
+type Work { Work(String, Int, List(core.Fun), Bool) }
 type Callback { Absent Known(String, core.Ty, List(core.Param), List(core.Fun)) }
 
 fn scalar(t: core.Ty) -> Bool {
@@ -100,7 +101,7 @@ fn invoke(at: syntax.Loc, cb: Callback, first: core.Expr, rest: List(core.Expr))
 // the same accumulator and reducer trace as the original eager stages.
 fn worker(work: Work, at: syntax.Loc, name: String, input: core.Expr, initial: core.Expr, mapper: Callback, keep: Callback, step: Callback) -> Result(#(Work, core.Expr), Nil) {
   case work, core.ty(input) {
-    Work(owner, id, fs), core.Con("List", [item]) as items -> {
+    Work(owner, id, fs, boxes), core.Con("List", [item]) as items -> {
       let out = core.ty(initial)
       let stages = [mapper, keep, step]
       // All three expressions occur in the same lexical scope, so a
@@ -126,7 +127,7 @@ fn worker(work: Work, at: syntax.Loc, name: String, input: core.Expr, initial: c
       ]))
       let loop = core.Fun(name, [core.Param("items$", items), core.Param("acc$", out), ..ps], out, body)
       let more = list.fold(stages, [loop, ..fs], fn(rest, c) { case c { Absent -> rest Known(_, _, _, lifted) -> list.append(lifted, rest) } })
-      Ok(#(Work(owner, id + 1, more), core.Expr(at, out, core.Direct(name, [input, initial, ..args]))))
+      Ok(#(Work(owner, id + 1, more, boxes), core.Expr(at, out, core.Direct(name, [input, initial, ..args]))))
     }
     _, _ -> Error(Nil)
   }
@@ -134,7 +135,7 @@ fn worker(work: Work, at: syntax.Loc, name: String, input: core.Expr, initial: c
 
 // The emitter uses the module prefix for the source path in traps.
 fn worker_name(work: Work) -> String {
-  case work { Work(owner, id, _) -> owner |> string.append("$fold$") |> string.append(int.to_string(id)) }
+  case work { Work(owner, id, _, _) -> owner |> string.append("$fold$") |> string.append(int.to_string(id)) }
 }
 
 fn lower_call(work: Work, at: syntax.Loc, target: String, args: List(core.Expr)) -> Result(#(Work, core.Expr), Nil) {
@@ -192,9 +193,9 @@ fn apply_once(work: Work, f: core.Expr, args: List(core.Expr)) -> Result(#(Work,
   let #(next, g) = expr(work, f)
   use cb <- result.try(callback(g, worker_name(next), True))
   case next, g, cb {
-    Work(owner, id, fs), core.Expr(at, _, _), Known(name, out, ps, lifted) -> {
+    Work(owner, id, fs, boxes), core.Expr(at, _, _), Known(name, out, ps, lifted) -> {
       let xs = list.append(args, list.map(ps, fn(p) { local(at, p) }))
-      Ok(#(Work(owner, id + 1, list.append(lifted, fs)), core.Expr(at, out, core.Direct(name, xs))))
+      Ok(#(Work(owner, id + 1, list.append(lifted, fs), boxes), core.Expr(at, out, core.Direct(name, xs))))
     }
     _, _, _ -> Error(Nil)
   }
@@ -285,7 +286,11 @@ fn block(work: Work, e: core.Expr, steps: List(core.Step)) -> #(Work, core.Expr)
   case e {
     core.Expr(at, _, core.Let(name, value, body)) -> {
       let #(next, x) = expr(work, value)
-      block(next, body, [core.Step(at, name, x), ..steps])
+      let state = case next, x {
+        Work(owner, id, fs, False), core.Expr(_, _, core.Make(_, [_, ..])) -> Work(owner, id, fs, True)
+        _, _ -> next
+      }
+      block(state, body, [core.Step(at, name, x), ..steps])
     }
     _ -> {
       let #(next, last) = expr(work, e)
@@ -352,7 +357,7 @@ fn expr(work: Work, e: core.Expr) -> #(Work, core.Expr) {
         let #(after, y) = expr(w, body)
         #(after, core.Arm(p, y))
       } } })
-      #(next, core.Expr(at, t, core.Match(x, cases)))
+      #(next, aggregate.match_fields(at, t, x, cases))
     }
     _ -> #(work, e)
   } }
@@ -362,8 +367,14 @@ pub fn lower(functions: List(core.Fun)) -> List(core.Fun) {
   let #(workers, rewritten) = list.map_fold(functions, [], fn(fs, f) { case f { core.Fun(name, ps, t, body) ->
     case string.starts_with(name, "flint/") {
       True -> #(fs, f)
-      False -> case expr(Work(name, 0, fs), body) {
-        #(Work(_, _, next), x) -> #(next, core.Fun(name, ps, t, x))
+      False -> case expr(Work(name, 0, [], False), body) {
+        #(Work(_, _, next, boxes), x) -> {
+          let rewritten = core.Fun(name, ps, t, x)
+          case boxes {
+            True -> #(list.append(list.map(next, aggregate.locals), fs), aggregate.locals(rewritten))
+            False -> #(list.append(next, fs), rewritten)
+          }
+        }
       }
     }
   } })

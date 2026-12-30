@@ -140,14 +140,14 @@ const Emitter = struct {
         for (e.imports.keys(), e.imports.values()) |name, arity| {
             try w.print("declare i64 @{s}(", .{name});
             // bytes.c shares the String representation without examining it.
-            // The two borrowed readers inspect memory behind integer handles,
+            // The borrowed readers inspect memory behind integer handles,
             // so neither readnone nor argmemonly would be valid for them.
             if (std.mem.eql(u8, name, "fl_bytes_from_string")) {
                 try w.writeAll("i64 returned) readnone nounwind willreturn\n");
                 continue;
             }
             for (0..arity) |i| try w.writeAll(if (i == 0) "i64" else ",i64");
-            const read = std.mem.eql(u8, name, "fl_str_eq_borrow") or std.mem.eql(u8, name, "fl_bytes_get_or_borrow");
+            const read = std.mem.eql(u8, name, "fl_str_eq_borrow") or std.mem.eql(u8, name, "fl_prefix_borrow") or std.mem.eql(u8, name, "fl_bytes_get_or_borrow");
             try w.writeAll(if (read) ") readonly nounwind willreturn\n" else ")\n");
         }
         // fl_trap takes C strings, not pointers to Flint headers.
@@ -447,12 +447,15 @@ test "only a copied apply borrows the environment; the final call takes its capt
     const a = arena.allocator();
     var d = m.Diagnostic{ .allocator = a };
     errdefer std.debug.print("{s}\n", .{d.message});
+    // Return the box across a call boundary so scalar replacement cannot
+    // remove the nested borrow this test exercises.
     const source =
         \\import flint/int
         \\type Pair { Pair(String, Int) }
         \\type Box { Box(Pair) }
+        \\fn wrap(p: Pair) -> Box { Box(p) }
         \\fn twice(f: fn(Int) -> Pair) -> Int {
-        \\  let first = Box(f(1))
+        \\  let first = wrap(f(1))
         \\  let last = f(2)
         \\  case first { Box(Pair(s, n)) -> case last { Pair(t, k) -> case s == t { True -> n + k False -> 0 } } }
         \\}

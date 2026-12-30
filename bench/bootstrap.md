@@ -1,5 +1,49 @@
 # Flint compiler comparison
 
+## Match tests and temporary aggregates
+
+Both compilers removed two allocations per iteration from the field loop and reduced four identical prefix tests to one in the match loop. The old boxes lived for only one iteration, so the drop in allocation traffic made little difference to peak memory. These are focused loops, not whole-compiler speedups.
+
+| Before → after, medians unless noted | `flint` | Self-built `front` |
+|---|---:|---:|
+| Record and tuple, ms | 24.39 → 3.16 | 40.94 → 3.29 |
+| Repeated prefix, ms | 95.57 → 24.27 | 27.56 → 25.13 |
+| Field / prefix runtime p95, ms | 28.32 / 110.33 → 3.51 / 27.47 | 44.70 / 29.00 → 3.84 / 28.48 |
+| Field allocations at 100,000 iterations | 200,010 → 10 | 200,010 → 10 |
+| Field / prefix peak RSS, KiB | 1,690 / 1,702 → 1,690 / 1,694 | 1,740 / 1,736 → 1,756 / 1,762 |
+| Executable bytes | 166,192 → 165,952 | 148,464 → 148,464 |
+| Clean build, ms | 133.30 → 135.45 | 164.06 → 160.85 |
+| Editor error / repair, ms | 0.59 / 0.80 → 0.65 / 0.88 | 0.73 / 1.47 → 0.73 / 1.51 |
+
+```flint
+type Pair { Pair(left: Int, right: Int) }
+fn fields(n: Int, acc: Int) -> Int {
+  case n {
+    0 -> acc
+    _ -> {
+      let pair = Pair(n + 1, n * 2)
+      let #(a, b) = #(pair.right, pair.left)
+      fields(n - 1, acc + a + b)
+    }
+  }
+}
+fn select(s: String, n: Int) -> Int {
+  case s {
+    "sample:" <> _ if n == 1 -> 1
+    "sample:" <> _ if n == 2 -> 2
+    "sample:" <> _ if n == 3 -> 3
+    "sample:" <> _ -> 4
+    _ -> 0
+  }
+}
+```
+
+Compare with the Result and Option milestone below. Compile both loops in one program. Read `1000000` and a second line from stdin. For `fields`, print `fields(n, 0)` (1500002500000). For `sample:x`, carry that string through a tail-recursive countdown summing `select(s, n)` from `n` to 1 (3999994). After warm-up, shuffle the four builds and reverse the order for eight clean builds per combination. Time 20 shuffled runs per input and 20 editor pairs changing `n * 2` to `n * False` and back. Valgrind counted 10 allocations in every prefix run at 100,000 iterations. Neither build times nor edit latency improved consistently.
+
+[Maranget, §1](https://cambium.inria.fr/~maranget/papers/ml05e-maranget.pdf) motivates avoiding repeated tests along a decision path. [Zig](../src/sema.zig) and [Flint](../compiler/src/llvm.fl) reuse only the outer subject's tag or identical string comparison, including its length check. An alias names the same subject. Nested projections, guards and suffixes stay on their original paths. Zig also switched from consuming to borrowing the subject for prefix tests; `front` already borrowed it. The Zig timing includes both changes.
+
+Following [Paraskevopoulou, §4.3.1](https://www.cs.princeton.edu/techreports/2020/006.pdf), [Zig](../src/ir.zig) reuses evaluated SSA operands and [Flint](../compiler/src/aggregate.fl) introduces private bindings before ownership analysis. Both preserve construction order, including discarded fields. A whole value passed to an unknown consumer still needs its box. The papers justify the underlying rules in their own settings. [Shared tests](../tests/bootstrap.py) exercise Flint's guard fallthrough, Unicode aliases, shadowing, captured references, escape and first panic.
+
 ## Result and Option chains
 
 Both compilers removed a million short-lived allocations in the Valgrind run and came within 2% of handwritten `case` in the timed run. Peak memory barely changed: the old code freed each temporary before the next iteration.

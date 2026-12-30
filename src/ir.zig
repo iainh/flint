@@ -11,10 +11,12 @@ const invalid = error.InvalidIR;
 // Only these runtime entry points observe all their arguments. A source
 // @borrow promise alone doesn't change a compiled function's calling ABI.
 const eq_read = "fl_str_eq_borrow";
+const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
 
 fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (target == .builtin and target.builtin == .str_eq) return eq_read;
+    if (target == .foreign and std.mem.eql(u8, target.foreign, "fl_string_starts_with")) return prefix_read;
     if (target != .function) return null;
     // Look through the compiler-supplied bytes.get_or thunk. Its symbol
     // alone wouldn't prove that the argument order and body are unchanged.
@@ -345,7 +347,7 @@ const Check = struct {
                         try c.args(x.args, &.{ ty, m.string, m.string, m.string });
                         return;
                     }
-                    if (std.mem.eql(u8, name, eq_read)) {
+                    if (std.mem.eql(u8, name, eq_read) or std.mem.eql(u8, name, prefix_read)) {
                         if (c.p.stage != .owned or x.args.len != 2 or ty != m.boolean) return invalid;
                         for (x.args) |v| try c.expect(v, m.string, false);
                         return;
@@ -424,12 +426,112 @@ const Check = struct {
     }
 };
 
+fn renamed(a: Allocator, names: []const V, args: []const V) ![]const V {
+    const result = try a.alloc(V, args.len);
+    for (args, result) |arg, *v| v.* = names[arg];
+    return result;
+}
+
+// Paraskevopoulou, Verified Optimizations for Functional Languages, §4.3.1:
+// fold a projection to its already evaluated argument. Core is strict SSA,
+// so even unused fields keep their effects and traps. Do this before liveness
+// so repeated projections get exactly the copies their consumers require.
+fn foldProducts(a: Allocator, types: []const m.Type, f: *m.Function, ids: []const usize) !void {
+    var boxes: std.AutoHashMapUnmanaged(V, []const V) = .empty;
+    for (ids) |id| {
+        const b = f.blocks[id];
+        for (b.insts) |i| switch (i.op) {
+            .make => |x| {
+                for (x.args) |v| _ = boxes.remove(v);
+                const out = i.out.?;
+                if (x.args.len != 0 and types[f.values[out]].variants.len == 1) try boxes.put(a, out, x.args);
+            },
+            .call => |x| for (x.args) |v| {
+                _ = boxes.remove(v);
+            },
+            // Verified arithmetic and branch conditions are scalar. Only
+            // tag and field can otherwise observe a box within a block.
+            .constant, .literal, .neg, .binary, .tag, .field => {},
+            .copy, .drop => unreachable,
+        };
+        if (b.term == .ret) _ = boxes.remove(b.term.ret);
+        for (edges(b.term)) |edge| if (edge) |e| {
+            for (e.args) |v| _ = boxes.remove(v);
+        };
+    }
+    if (boxes.count() == 0) return;
+
+    // Leave cached Core untouched. Number surviving definitions densely in
+    // dominance order; an eliminated projection takes its source's number.
+    const names = try a.alloc(V, f.values.len);
+    const values = try a.alloc(Ty, f.values.len);
+    const blocks = try a.dupe(m.Block, f.blocks);
+    var n: V = 0;
+    for (ids) |id| {
+        const b = &blocks[id];
+        for (b.params) |v| {
+            names[v] = n;
+            values[n] = f.values[v];
+            n += 1;
+        }
+        b.params = try renamed(a, names, b.params);
+        const insts = try a.alloc(m.Inst, b.insts.len);
+        var kept: usize = 0;
+        for (b.insts) |original| {
+            var i = original;
+            const out = i.out.?;
+            switch (i.op) {
+                .make => |*x| {
+                    if (boxes.contains(out)) continue;
+                    x.args = try renamed(a, names, x.args);
+                },
+                .field => |*x| {
+                    if (boxes.get(x.base)) |fields| {
+                        names[out] = names[fields[x.index]];
+                        continue;
+                    }
+                    x.base = names[x.base];
+                },
+                .tag => |v| i.op = if (boxes.contains(v)) .{ .constant = 0 } else .{ .tag = names[v] },
+                .call => |*x| x.args = try renamed(a, names, x.args),
+                .binary => |*x| {
+                    x.lhs = names[x.lhs];
+                    x.rhs = names[x.rhs];
+                },
+                .neg => |v| i.op.neg = names[v],
+                .constant, .literal => {},
+                .copy, .drop => unreachable,
+            }
+            names[out] = n;
+            values[n] = f.values[out];
+            i.out = n;
+            n += 1;
+            insts[kept] = i;
+            kept += 1;
+        }
+        b.insts = insts[0..kept];
+        switch (b.term) {
+            .ret => |v| b.term.ret = names[v],
+            .jump => |*e| e.args = try renamed(a, names, e.args),
+            .branch => |*br| {
+                br.cond = names[br.cond];
+                br.yes.args = try renamed(a, names, br.yes.args);
+                br.no.args = try renamed(a, names, br.no.args);
+            },
+            .unreachable_case => {},
+        }
+    }
+    f.values = values[0..n];
+    f.blocks = blocks;
+}
+
 pub fn own(a: Allocator, p: m.Program) !m.Program {
     if (p.stage != .core) return invalid;
     try verify(a, p);
     const functions = try a.dupe(m.Function, p.functions);
     for (functions) |*f| {
         const ids = try order(a, f.*);
+        try foldProducts(a, p.types, f, ids);
         var pass = Pass{ .a = a, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(a, f.values.len), .counted = try countedValues(a, f.*, ids) };
         try pass.types.appendSlice(a, f.values);
         try pass.blocks.appendSlice(a, f.blocks);
@@ -537,7 +639,7 @@ fn borrowFields(insts: []m.Inst) []m.Inst {
                     }
                 }
             },
-            .call => |call| if (call.target != .foreign or (!std.mem.eql(u8, call.target.foreign, eq_read) and !std.mem.eql(u8, call.target.foreign, byte_read))) {
+            .call => |call| if (call.target != .foreign or (!std.mem.eql(u8, call.target.foreign, eq_read) and !std.mem.eql(u8, call.target.foreign, prefix_read) and !std.mem.eql(u8, call.target.foreign, byte_read))) {
                 candidate = null;
             },
             .make => candidate = null,

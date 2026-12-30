@@ -1,0 +1,182 @@
+import core
+import flint/dict
+import flint/int
+import flint/list
+import flint/string
+import syntax
+import verify
+
+// Zoe Paraskevopoulou, Verified Optimizations for Functional Languages,
+// §4.3.1, https://www.cs.princeton.edu/techreports/2020/006.pdf.
+// Fold projections to fresh lets, not to the field expressions themselves.
+// Evaluate every field once, in constructor order (even wildcards can trap),
+// before publishing any pattern names that might shadow a later operand.
+// live.fl then assigns moves, retains and unused-value drops as usual.
+fn slot(prefix: String, i: Int) -> String { string.append(prefix, int.to_string(i)) }
+
+fn fields(at: syntax.Loc, prefix: String, xs: List(core.Expr), steps: List(core.Step)) -> List(core.Step) {
+  list.index_fold(xs, steps, fn(acc, x, i) { [core.Step(at, slot(prefix, i), x), ..acc] })
+}
+
+// Return the selected index for a projection, or -1 for a general flat
+// pattern. Reject mismatched shapes and refutable subpatterns entirely.
+fn flat(xs: List(core.Expr), ps: List(core.Pat), name: String, i: Int, found: Int) -> Result(Int, Nil) {
+  case xs, ps {
+    [], [] -> Ok(found)
+    [x, ..rest], [core.Bind(n, t), ..tail] -> case verify.same(core.ty(x), t) {
+      False -> Error(Nil)
+      True -> flat(rest, tail, name, i + 1, case n == name && n != "_" { True -> i False -> found })
+    }
+    _, _ -> Error(Nil)
+  }
+}
+
+pub fn match_fields(at: syntax.Loc, t: core.Ty, x: core.Expr, arms: List(core.Arm)) -> core.Expr {
+  let original = core.Expr(at, t, core.Match(x, arms))
+  case x, arms {
+    core.Expr(_, _, core.Make(tag, xs)), [core.Arm(core.Tag(other, ps), body)] -> case body {
+      core.Expr(_, _, core.Let("guard$", _, _)) -> original
+      _ -> case tag == other {
+        False -> original
+        True -> case flat(xs, ps, "_", 0, -1) {
+          Error(_) -> original
+          Ok(_) -> {
+            // These private names are read only by the aliases immediately
+            // following this batch, never by a nested source expression.
+            let saved = fields(at, "unpack$", xs, [])
+            let steps = list.index_fold(ps, saved, fn(acc, p, i) { case p {
+              core.Bind("_", _) -> acc
+              core.Bind(n, ty) -> [core.Step(at, n, core.Expr(at, ty, core.Local(slot("unpack$", i)))), ..acc]
+              _ -> acc
+            } })
+            core.sequence(steps, body)
+          }
+        }
+      }
+    }
+    _, _ -> original
+  }
+}
+
+type Box { Box(Int, Int, List(core.Expr), String) }
+type State { State(Int, Dict(Int, Bool)) }
+
+fn hide(env: Dict(String, Box), p: core.Pat) -> Dict(String, Box) {
+  case p {
+    core.Bind(n, _) | core.Prefix(_, n) -> dict.delete(env, n)
+    core.Tag(_, ps) -> list.fold(ps, env, hide)
+    core.Alias(a, b) -> hide(hide(env, a), b)
+    _ -> env
+  }
+}
+
+fn projection(env: Dict(String, Box), x: core.Expr, arms: List(core.Arm)) -> Result(String, Nil) {
+  case x, arms {
+    core.Expr(_, _, core.Local(n)), [core.Arm(core.Tag(tag, ps), core.Expr(_, _, core.Local(name)))] -> case dict.get(env, n) {
+      Ok(Box(_, actual, xs, prefix)) -> case tag == actual {
+        True -> case flat(xs, ps, name, 0, -1) {
+          Ok(i) -> case i >= 0 { True -> Ok(slot(prefix, i)) False -> Error(Nil) }
+          _ -> Error(Nil)
+        }
+        False -> Error(Nil)
+      }
+      _ -> Error(Nil)
+    }
+    _, _ -> Error(Nil)
+  }
+}
+
+fn block(env: Dict(String, Box), state: State, e: core.Expr, steps: List(core.Step)) -> #(State, core.Expr) {
+  case e {
+    core.Expr(at, _, core.Let(n, value, body)) -> {
+      let #(next, x) = expr(env, state, value)
+      case next, x {
+        State(id, escaped), core.Expr(_, _, core.Make(tag, [_, ..] as xs)) -> {
+          let after = State(id + 1, escaped)
+          case dict.has_key(escaped, id) {
+            True -> block(dict.delete(env, n), after, body, [core.Step(at, n, x), ..steps])
+            False -> {
+              let prefix = "box$" |> string.append(int.to_string(id)) |> string.append("$")
+              let inner = dict.insert(env, n, Box(id, tag, xs, prefix))
+              block(inner, after, body, fields(at, prefix, xs, steps))
+            }
+          }
+        }
+        _, _ -> block(dict.delete(env, n), next, body, [core.Step(at, n, x), ..steps])
+      }
+    }
+    _ -> {
+      let #(next, last) = expr(env, state, e)
+      #(next, core.sequence(steps, last))
+    }
+  }
+}
+
+fn expr(env: Dict(String, Box), state: State, e: core.Expr) -> #(State, core.Expr) {
+  case e { core.Expr(at, t, node) -> case node {
+    core.Local(n) -> case dict.get(env, n), state {
+      Ok(Box(id, _, _, _)), State(count, escaped) -> #(State(count, dict.insert(escaped, id, True)), e)
+      _, _ -> #(state, e)
+    }
+    core.Let(_, _, _) -> block(env, state, e, [])
+    core.Match(x, arms) -> case projection(env, x, arms) {
+      Ok(name) -> #(state, core.Expr(at, t, core.Local(name)))
+      Error(_) -> {
+        let #(middle, y) = expr(env, state, x)
+        let #(next, cases) = list.map_fold(arms, middle, fn(s, arm) { case arm { core.Arm(p, body) -> {
+          let #(after, z) = expr(hide(env, p), s, body)
+          #(after, core.Arm(p, z))
+        } } })
+        #(next, core.Expr(at, t, core.Match(y, cases)))
+      }
+    }
+    core.Lambda(ps, body) -> {
+      let inner = list.fold(ps, env, fn(acc, p) { case p { core.Param(n, _) -> dict.delete(acc, n) } })
+      let #(next, x) = expr(inner, state, body)
+      #(next, core.Expr(at, t, core.Lambda(ps, x)))
+    }
+    core.Direct(n, args) -> {
+      let #(next, xs) = list.map_fold(args, state, fn(s, x) { expr(env, s, x) })
+      #(next, core.Expr(at, t, core.Direct(n, xs)))
+    }
+    core.Make(tag, args) -> {
+      let #(next, xs) = list.map_fold(args, state, fn(s, x) { expr(env, s, x) })
+      #(next, core.Expr(at, t, core.Make(tag, xs)))
+    }
+    core.Apply(f, args) -> {
+      let #(middle, g) = expr(env, state, f)
+      let #(next, xs) = list.map_fold(args, middle, fn(s, x) { expr(env, s, x) })
+      #(next, core.Expr(at, t, core.Apply(g, xs)))
+    }
+    core.Binary(op, a, b) -> {
+      let #(middle, x) = expr(env, state, a)
+      let #(next, y) = expr(env, middle, b)
+      #(next, core.Expr(at, t, core.Binary(op, x, y)))
+    }
+    core.Neg(a) -> {
+      let #(next, x) = expr(env, state, a)
+      #(next, core.Expr(at, t, core.Neg(x)))
+    }
+    _ -> #(state, e)
+  } }
+}
+
+// Speculate once per function, not once per let suffix. Any non-projection
+// use vetoes that binding. Only mixed cases need a second walk: replay
+// from the original tree excluding the escapes. IDs stay stable because
+// a folded projection contains only two local reads, never another let.
+pub fn locals(f: core.Fun) -> core.Fun {
+  case f { core.Fun(name, ps, t, body) -> {
+    let #(State(count, escaped), x) = expr(dict.new(), State(0, dict.new()), body)
+    case dict.size(escaped) {
+      0 -> core.Fun(name, ps, t, x)
+      n -> case n == count {
+        True -> f
+        False -> {
+          let #(_, y) = expr(dict.new(), State(0, escaped), body)
+          core.Fun(name, ps, t, y)
+        }
+      }
+    }
+  } }
+}

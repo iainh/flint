@@ -213,6 +213,62 @@ pub fn main() {
                 expected = b'xab\nxabab\nbad!\nfallback\nfallback\nzab\nearly\ne\nok\neager\nsource\nsource\nab\n'
                 self.build(compiler, project, 'probe', [(b'', 0, expected, b'')])
 
+    def test_match_fallthrough_and_projected_fields(self):
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/io
+type Pair { Pair(left: String, right: String) }
+type Item { Text(String) Empty }
+fn trace(s: String) { io.println(s) s }
+fn pick(s: String, early: Bool) {
+  case s {
+    _ if early -> "early"
+    "π" if early -> "bad"
+    "π" -> "exact"
+    "π" <> tail as whole if tail == "ok" -> whole
+    "é" <> rest -> rest
+    "π" <> tail -> tail
+    _ -> "miss"
+  }
+}
+fn nested(item: Item) {
+  case item {
+    Text("π" <> a) as whole if a == "ok" -> whole
+    Text("π" <> b) -> Text(b)
+    _ -> Empty
+  }
+}
+fn keep(p: Pair) { p }
+fn stop() -> String { panic as "unused field" }
+pub fn main() {
+  let assert Ok(s) = io.read_line()
+  let #(s, old, _) = #(trace("new"), trace(s), trace("discard"))
+  let p = Pair(trace(old <> "!"), trace(s))
+  let read = fn() { p.left }
+  let escaped = Pair(p.right, p.left)
+  io.println(keep(escaped).left <> read() <> p.left)
+  io.println(pick(old, True))
+  io.println(pick(old, False))
+  io.println(case nested(Text(old)) { Text(x) -> x Empty -> "empty" })
+  assert nested(Empty) == Empty
+  case old {
+    "stop" -> io.println(#(trace("first"), stop(), trace("last")).0)
+    _ -> Nil
+  }
+}
+''')
+                cases = []
+                for text, answer, nested in [('π', 'exact', ''), ('πok', 'πok', 'πok'),
+                                             ('π🌲', '🌲', '🌲'), ('éa', 'a', 'empty'),
+                                             ('', 'miss', 'empty'), ('stop', 'miss', 'empty')]:
+                    out = f'new\n{text}\ndiscard\n{text}!\nnew\nnew{text}!{text}!\nearly\n{answer}\n{nested}\n'
+                    fail = text == 'stop'
+                    cases.append(((text + '\n').encode(), 70 if fail else 0,
+                                  (out + ('first\n' if fail else '')).encode(),
+                                  b'src/main.fl:24: panic: unused field\n' if fail else b''))
+                self.build(compiler, project, 'probe', cases)
+
     def test_box_arguments(self):
         # The four-field constructor fits in registers, the fifth field
         # switches to an array. Keep aliases alive across both calls.
