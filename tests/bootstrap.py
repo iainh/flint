@@ -124,10 +124,102 @@ pub fn main() -> Nil {
 ''')
                 self.build(compiler, project, 'probe', [(b'', 0, b'72\n55\n', b'')])
 
+    def test_inferred_equality(self):
+        # src/specialize.zig: the caller picks the type of an inferred operand.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/io
+fn same(x, y) { x == y }
+fn unused(x, y) { x != y }
+pub fn main() -> Nil {
+  io.println(case same(1, 2) { True -> "yes" False -> "no" })
+  io.println(case same("a", "a") { True -> "yes" False -> "no" })
+}
+''')
+                self.build(compiler, project, 'probe', [(b'', 0, b'no\nyes\n', b'')])
+
+    def test_shadowed_owner(self):
+        # compiler/src/live.fl: the first arm releases what the second uses.
+        # Releasing the outer Int as if it were the inner String would crash.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/int
+import flint/io
+import flint/string
+fn pick(first: Bool, a: Int) -> String {
+  case first {
+    True -> "first"
+    False -> {
+      let text = { let a = int.to_string(7) string.concat(a, a) }
+      string.concat(text, int.to_string(a))
+    }
+  }
+}
+pub fn main() -> Nil { io.println(pick(True, 5)) io.println(pick(False, 5)) }
+''')
+                self.build(compiler, project, 'probe', [(b'', 0, b'first\n775\n', b'')])
+
+    def test_long_functions(self):
+        # A block nests one let per statement in Core. Check that no pass
+        # needs a stack frame for each, or rescans the rest of the block.
+        many = 'pub fn main() -> Int { ' + '1 ' * 100_000 + '0 }\n'
+        live = 'pub fn main() -> Int {\n' + ''.join(f'let a{i} = {i}\n' for i in range(500))
+        live += ''.join(f'let b{i} = a{i} + 1\n' for i in range(500)) + 'b499 % 7 }\n'
+        for source, status in [(many, 0), (live, 500 % 7)]:
+            with self.subTest(source=source[:40]):
+                project = self.project()
+                (project / 'src/main.fl').write_text(source)
+                self.invoke(project, FRONT, '--core')
+                self.invoke(project, FRONT, '--build')
+                self.invoke(project, project / 'build/probe', status=status)
+
+    def test_arithmetic(self):
+        # LLVM LangRef, sdiv and srem: try both sides of each
+        # limit. Division truncates towards zero and MIN % -1 is zero.
+        low, high = -2**63, 2**63 - 1
+        cases = [('+', high - 1, 1, high), ('+', high, 1, None), ('+', low, -1, None),
+                 ('-', low + 1, 1, low), ('-', low, 1, None), ('-', 0, low, None),
+                 ('*', 2**62, 2, None), ('*', -2**62, 2, low), ('*', low, -1, None),
+                 ('/', -7, 3, -2), ('/', low, -1, None), ('/', low + 1, -1, high),
+                 ('%', -7, 3, -1), ('%', 7, -3, 1), ('%', low, -1, 0)]
+        for compiler in (FLINT, FRONT):
+            project = self.project()
+            arms = ' '.join(f'"{op}" -> x {op} y\n' for op in '+-*/%')
+            (project / 'src/main.fl').write_text('''import flint/args
+import flint/int
+import flint/io
+fn number(s: String) -> Int { case int.parse(s) { Ok(n) -> n Error(_) -> 99 } }
+fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98 } }
+@native_only pub fn main() -> Int {
+  case args.all() { Ok([op, x, y]) -> { io.println_int(apply(op, number(x), number(y))) 0 } _ -> 97 }
+}
+''')
+            self.build(compiler, project, 'probe', [])
+            for op, x, y, expected in cases + [('/', 1, 0, None), ('%', 1, 0, None)]:
+                with self.subTest(compiler=compiler, op=op, x=x, y=y):
+                    p = self.invoke(project, project / 'build/probe', op, str(x), str(y),
+                                    status=70 if expected is None else 0)
+                    self.assertEqual(p.stdout, b'' if expected is None else b'%d\n' % expected)
+                    reason = {('/', 0): b'division by zero', ('%', 0): b'remainder by zero'}.get((op, y), b'integer overflow')
+                    self.assertEqual(p.stderr.endswith(b': ' + reason + b'\n'), expected is None)
+
     def test_rejected(self):
         # src/contracts.zig: suspension propagates through private helpers;
         # native placement is a separate restriction even without suspension.
+        # src/specialize.zig checks functions main never calls, and compares
+        # inferred operands once it knows their type.
+        end = '\npub fn main() -> Int { 0 }'
         for source, diagnostic in [
+            ('import flint/task\ntype Box { Box(fn(Int) -> Int) } fn id(x: Int) -> Int { x }\n'
+             'fn f() { let rows = task.map([Box(id)], fn(_) { 1 }) Nil }' + end, b'shareable'),
+            ('import flint/task\nfn f(s: task.Scope) -> task.Scope { s }' + end, b'task.Scope'),
+            ('fn same(x, y) { x == y }\nfn f() { same([1], [2]) }' + end, b'equality is not defined'),
+            ('fn same(x: a, y: a) -> Bool { x == y }' + end, b'equality is not defined'),
+            ('fn f() { True() }' + end, b'unknown name'),
+            ('fn f(x: Bool) { case x { True() -> 1 _ -> 0 } }' + end, b'unknown name'),
+            ('fn f() { case Nil { Nil -> 1 _ -> 0 } }' + end, b'unreachable case arm'),
             ('fn main() -> Int { 0 }', b'pub fn main'),
             ('fn plus_one(x) { x + 1 } pub fn main() -> Int { plus_one("x") }', b'type mismatch'),
             ('pub fn main() -> Int { case True { False -> 1 } }', b'non-exhaustive'),
