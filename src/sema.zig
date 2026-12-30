@@ -532,7 +532,8 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     const runtime = eq(mod, "task") or eq(mod, "invoke") or eq(mod, "group") or eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
         eq(mod, "host") or eq(mod, "lookup") or eq(mod, "owner") or eq(mod, "loop") or eq(mod, "frame") or
         (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or
-        (eq(mod, "str") and (eq(name, "eq") or eq(name, "eq_borrow"))) or (eq(mod, "field") and eq(name, "borrow"));
+        (eq(mod, "str") and (eq(name, "eq") or eq(name, "eq_borrow"))) or (eq(mod, "field") and eq(name, "borrow")) or
+        (eq(mod, "take") and eq(name, "field"));
     // Reserve the leading 0 for hex paths and the first underscore for the
     // module boundary, so neither 0<hex>.f nor a_b.c can alias another path.
     if (!runtime and mod.len != 0 and mod[0] != '0') {

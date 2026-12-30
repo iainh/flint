@@ -32,10 +32,11 @@ Word fl_length(Word string);
 int fl_valid_utf8(const unsigned char *bytes, uint64_t len);
 Word fl_make(Word tag, Word count, uint64_t mask, const Word *fields);
 Word fl_tag(Word box);
-// DESIGN §22: the box owns its managed fields. Only fl_field retains one
-// for use after the caller drops the box.
+// DESIGN §22: fl_field retains a managed child and leaves the box live.
+// fl_take_field consumes the box and returns an owned field.
 Word fl_field_borrow(Word box, Word index);
 Word fl_field(Word box, Word index);
+Word fl_take_field(Word box, Word index);
 Word fl_copy(Word owner);
 void fl_drop(Word owner);
 Word fl_read_line(void);

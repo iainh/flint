@@ -135,6 +135,25 @@ Word fl_field(Word box, Word index) {
     return (b->header.mask >> index) & 1 ? fl_copy(value) : value;
 }
 
+Word fl_take_field(Word box, Word index) {
+    Box *b = (Box *)box;
+    Word value = b->fields[index];
+    uint64_t bit = UINT64_C(1) << index;
+    if (b->header.mask & bit) {
+        // As in release, only the final owner may change the header. Leave
+        // other slots intact, even when they alias the transferred child.
+        if (atomic_load_explicit(&b->header.refs, memory_order_acquire) == 1) {
+            b->header.mask &= ~bit;
+            if (!b->header.mask) {
+                free(b);
+                return value;
+            }
+        } else fl_copy(value);
+    }
+    fl_drop(box);
+    return value;
+}
+
 static Array *allocate_array(Word len, _Bool managed) {
     if (len < 0) len = 0;
     if ((uint64_t)len > (SIZE_MAX - sizeof(Array)) / sizeof(Word))

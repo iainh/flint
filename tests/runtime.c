@@ -21,6 +21,16 @@ static void check_borrows(void) {
     Word owned = fl_field(box, 1);
     fl_drop(box);
     assert(fl_str_eq(owned, TEXT("a\0b")));
+
+    Word child = TEXT("alias");
+    Word fields[64] = {child, -7};
+    fields[63] = fl_copy(child);
+    Word parent = fl_make(0, 64, (UINT64_C(1) << 63) | 1, fields);
+    Word saved = fl_take_field(fl_copy(parent), 0);
+    assert(fl_take_field(fl_copy(parent), 1) == -7);
+    Word last = fl_take_field(parent, 63);
+    assert(fl_str_eq(saved, TEXT("alias")));
+    assert(fl_str_eq(last, TEXT("alias")));
 }
 
 static void check_release(void) {

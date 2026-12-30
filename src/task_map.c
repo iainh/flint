@@ -50,8 +50,7 @@ static void run(void *ctx) {
                     fl_drop(result);
                     return;
                 }
-                value = fl_field(result, 0);
-                fl_drop(result);
+                value = fl_take_field(result, 0);
             }
             map->items[i] = value;
             if (map->owned) map->owned[i] = map->output_managed;
@@ -81,9 +80,7 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
             map.items = grown;
         }
         map.items[map.count++] = fl_field(items, 0);
-        Word tail = fl_field(items, 1);
-        fl_drop(items);
-        items = tail;
+        items = fl_take_field(items, 1);
     }
     if (map.count) {
         // pool.h: join can skip queued runners. Track ownership per slot,
