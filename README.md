@@ -226,7 +226,11 @@ EOF
 
 ## Check unsaved files in an editor
 
-Run `flint lsp` as a language server over standard input and output. Configure your editor to associate `.fl` files with `flint` and use `flint.toml` as the project marker. For example, put this in Neovim 0.11’s `init.lua` with `flint` on your path:
+Put `flint` on your `PATH`. Both configurations below start `flint lsp` for `.fl` files and use `flint.toml` as the project marker.
+
+### Neovim
+
+Add this to `init.lua` in Neovim 0.11 or later:
 
 ```lua
 vim.filetype.add({ extension = { fl = 'flint' } })
@@ -238,7 +242,32 @@ vim.lsp.config('flint', {
 vim.lsp.enable('flint')
 ```
 
-To use the [server written in Flint](compiler/src/lsp.fl), change `cmd` to `{ 'front', '--lsp' }` with `front` on your path. From a source checkout, use the absolute path to `compiler/build/front`. This server runs its own parser, checker and verifier without invoking `flint`, Zig or Clang. It checks library bodies but leaves C export ABI validation to `flint`. Use `flint lsp` for C imports and task features that `front` doesn’t support.
+To use the [server written in Flint](compiler/src/lsp.fl), set `cmd = { 'front', '--lsp' }`.
+
+### Helix
+
+Add this to `~/.config/helix/languages.toml` on Linux or to `.helix/languages.toml` for one project:
+
+```toml
+[language-server.flint]
+command = "flint"
+args = ["lsp"]
+
+[[language]]
+name = "flint"
+scope = "source.flint"
+file-types = ["fl"]
+roots = ["flint.toml"]
+comment-tokens = "//"
+indent = { tab-width = 2, unit = "  " }
+language-servers = ["flint"]
+```
+
+To use the server written in Flint, set `command = "front"` and `args = ["--lsp"]`. Run `hx --health flint` to check that Helix finds the executable. Restart Helix, open `examples/receipt/src/main.fl` and press `gd` on `calculate_tax` to jump to `pricing.fl`. Diagnostics and navigation work without a Tree-sitter grammar.
+
+### Try unsaved changes in either editor
+
+For `front --lsp`, put `front` on your `PATH` or use the absolute path to `compiler/build/front` from a source checkout. This server runs its own parser, checker and verifier without invoking `flint`, Zig or Clang. It checks library bodies but leaves C export ABI validation to `flint`. Use `flint lsp` for C imports and task features that `front` doesn’t support.
 
 Open both [receipt](examples/receipt/src) files. Change `pricing.calculate_tax` to `pricing.new_tax` in `main.fl`. The server reports the unknown name. Change the declaration in `pricing.fl` to `new_tax` and the error clears, even if neither file is saved. A separate `flint build` still uses the saved files.
 
