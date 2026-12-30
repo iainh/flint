@@ -262,8 +262,8 @@ flint run
 
 ## 0.17.0 · Compile Flint programs in Flint
 
-- [ ] Check types and contracts, specialize functions and verify Core against the Zig compiler.
-- [ ] Lower ownership, emit LLVM and reuse Clang, the linker and the C runtime. Compile and run existing programs and the compiler's own source subset.
+- [x] Check types and contracts, specialize reachable functions and verify typed Core. [Compare with Zig](tests/bootstrap.py) on receipt arithmetic, rejected programs, generic data, closures, tasks and recursion.
+- [x] Lower ownership, emit LLVM and reuse Clang, the linker and the C runtime. [Build the compiler from its own source](README.md#compile-a-project-with-the-compiler-written-in-flint) without invoking Zig, then compile and run `receipt` and `batch` with the rebuilt compiler.
 
 ## 0.18.0 · Bootstrap and compare both compilers
 

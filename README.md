@@ -230,20 +230,23 @@ Every public function needs parameter and return types. Module functions such as
 
 Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(Tree(a), Tree(a)) }`. A `Tree(String)` has strings at its leaves. Each recursive branch keeps the same element type. Flint rejects definitions that require an unbounded set of types, such as `type Bad(a) { More(Bad(List(a))) }`.
 
-## Parse a project with the Flint front end
+## Compile a project with the compiler written in Flint
 
-The [front end written in Flint](compiler/src/main.fl) reads `flint.toml`, parses the `.fl` files under `src/` and resolves their imports. It can parse its own source. It stops before type checking and code generation. The `flint` command still uses the Zig compiler.
+The experimental [Flint compiler](compiler/src/main.fl) is called `front`. It can compile itself, the receipt calculator and the batch example. The default `flint` command still uses the Zig implementation. Use `flint` for incremental builds, cross-compilation, C imports, exported libraries, task scopes and fallible task maps.
 
-The parser builds [typed syntax trees](compiler/src/syntax.fl). For example, a `Match` contains a subject and a list of arms. Each arm pairs a pattern with an expression. These types describe the shape of the syntax. They don't yet tell you whether the arms return compatible values. The front end keeps the project name, C headers and link libraries alongside the modules, in manifest order.
-
-From the root of the extracted Linux archive, run:
+Install Clang 15 or later and the libc development files. Keep `front` alongside the extracted `src/` and `compiler/` directories. From the root of the Linux archive, build a second compiler, then use it to compile the calculator:
 
 ```sh
-(cd compiler && ../front --parallel)
-(cd examples/receipt && ../../front --tree)
+(cd compiler && ../front --build)
+(cd examples/receipt && ../../compiler/build/front --build)
+echo 200 | examples/receipt/build/receipt
 ```
 
-The first command prints `ok=10` for the ten source files. The second prints the receipt calculator's syntax tree after Flint rewrites pipes, lists and callbacks. Use `--tokens` for raw spelling and locations. A `+` before a token kind marks a preceding line break. Both dumps prefix values with their byte lengths so embedded newlines are unambiguous. Lines and columns start at one and count Unicode scalars. Synthetic flags with no source location use `0 0`.
+Expect `tax=26 total=226`. Neither build calls Zig or `flint`. `front` reads the project's `flint.toml` and `src/`, checks types and contracts, specializes reachable functions and verifies [typed Core](compiler/src/core.fl). It tracks last uses while emitting LLVM, then invokes Clang to compile the IR and link the C runtime. A successful build replaces `build/<project name>`.
+
+Use `--check` to stop after verification, `--core` to print the specialized expression trees or `--llvm` to print the generated IR. These commands leave the build directory untouched. The [conformance tests](tests/bootstrap.py) compare selected Core operations, diagnostics and program behaviour with Zig. The two compilers use different IR representations and can report errors in different orders.
+
+For parsing alone, use `--tree` to see the syntax after Flint rewrites pipes, lists and callbacks. Use `--tokens` for raw spelling and locations. A `+` before a token kind marks a preceding line break. Both dumps prefix values with their byte lengths so embedded newlines are unambiguous. Lines and columns start at one and count Unicode scalars. Synthetic flags with no source location use `0 0`.
 
 To build from a source checkout, run `zig build -Doptimize=fast`, then `(cd compiler && ../zig-out/bin/flint build --release)`. Run `compiler/build/front` from a project directory. The default is `--parallel`. Set `FLINT_WORKERS` to limit CPU workers or use `--serial` to bypass the worker pool. Both report the first parse error in path order.
 
