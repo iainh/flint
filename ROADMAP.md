@@ -309,18 +309,34 @@ flint run
 - [x] Add [list.map_fold](src/list.fl) for explicit single-pass traversal. [Test callback order and shared tails](tests/sales.py) and use it in [dependency ordering](compiler/src/groups.fl).
 - [x] [Reuse signatures across contract checks](compiler/src/contracts.fl). [Compare allocations, clean builds and list workloads](bench/bootstrap.md) against 0.18.4.
 
-## 0.19.0 · Edit, navigate and refactor Flint projects
+## 0.19.0 · Check unsaved Flint projects
 
 Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved files and check the result before saving. Introduce a type error, fix it and verify that the diagnostic clears. A separate CLI build must still see only saved sources. Use [Gleam’s language server](https://github.com/gleam-lang/gleam/tree/main/language-server) and [Tree-sitter support](https://github.com/gleam-lang/tree-sitter-gleam) as editor benchmarks. Keep Flint’s grammar independent.
 
-- [x] Build [Flint’s own Tree-sitter grammar](tree-sitter-flint) with highlighting, local scopes and symbol tags. Parse all 35 compiler, library and example files. Test callback contracts, task groups, subtraction and negative patterns.
-- [ ] Check the grammar against compiler fixtures as syntax changes. Test recovery during incomplete edits. Add indentation, folds, text objects and Markdown highlighting in documentation comments. Keep structural editing available without a server.
-- [ ] Ship `flint lsp` over standard input and output with the compiler. Discover application and library projects, reuse the resident checker and track all open documents by version. Reconcile saves, closes, file changes and manifest edits without linking or writing build outputs.
-- [ ] Publish structured diagnostics with Unicode-aware ranges, severity, related locations and suggested fixes. Cancel obsolete work, suppress stale results and keep unaffected declarations available while typing incomplete code.
+- [x] Build [Flint’s own Tree-sitter grammar](tree-sitter-flint) with highlighting, local scopes and symbol tags. Parse all 50 compiler, library and example files. Test callback contracts, task groups, subtraction and negative patterns.
+- [x] Check the grammar against [compiler fixtures](tree-sitter-flint/test/fixtures.py). Test recovery during incomplete edits. Add indentation, folds, text objects and Markdown highlighting in documentation comments. Keep structural editing available without a server.
+- [x] Implement [`flint lsp`](src/lsp.zig) over standard input and output. Discover application and library projects, reuse the resident checker and track all open documents by version. Reconcile saves, closes, file changes and manifest edits without linking or writing build outputs.
+- [x] [Test versioned diagnostics](tests/lsp.py) with UTF-16 ranges and severity. [Measure edit latency and peak memory](bench/editor.md) on four projects.
+
+## 0.19.1 · Navigate source and improve diagnostics
+
+- [ ] Cancel obsolete checks, suppress superseded results and keep unaffected declarations available while typing incomplete code. Add related locations to diagnostics.
 - [ ] Index source spans, definitions, references, inferred types and documentation across modules. Support hover, go to definition and type definition, find references, occurrence highlighting, document outlines, workspace symbol search, call hierarchy and folding. Navigate into the standard library and original C headers.
+
+## 0.19.2 · Complete names and explain types
+
 - [ ] Complete local names, qualified calls, constructors and imports. Offer automatic imports, signature help, semantic tokens and optional inlay hints for inferred types and ownership. Show borrows, transfers and retains. Explain callback contract violations and worker placement restrictions.
+
+## 0.19.3 · Format Flint source
+
 - [ ] Share a comment-preserving formatter across `flint fmt`, `flint fmt --check` and format on save. Check that formatting twice makes no further changes and preserves program behaviour.
+
+## 0.19.4 · Rename and refactor across files
+
 - [ ] Rename symbols across files without changing shadowed names. Offer fixes for missing imports and case arms, unused imports and missing functions or types. Add inferred annotations, extract bindings and functions and convert between pipelines and nested calls without changing evaluation order.
+
+## 0.19.5 · Verify editor integrations and tune latency
+
 - [ ] Test the receipt workflow in Neovim, Helix, Zed and VS Code. Supply setup instructions, `.fl` detection and snippets. Include a VS Code extension with a TextMate grammar and server restart command.
 - [ ] Publish end-to-end latency and peak memory for receipt, the compiler, a large generated project and a project with C imports. Include incomplete syntax, multiple unsaved files and public signature changes. Expose checking costs and invalidation reasons on demand. Report startup separately from warm median and p95. Aim for warm p95 below 5 ms for hover and definition, 10 ms from edit to diagnostics, 20 ms for completion, 50 ms for references and 100 ms for rename.
 

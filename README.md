@@ -224,6 +224,26 @@ flint editor <<'EOF'
 EOF
 ```
 
+## Check unsaved files in an editor
+
+Run `flint lsp` as a language server over standard input and output. Configure your editor to associate `.fl` files with `flint` and use `flint.toml` as the project marker. For example, put this in Neovim 0.11’s `init.lua` with `flint` on your path:
+
+```lua
+vim.filetype.add({ extension = { fl = 'flint' } })
+vim.lsp.config('flint', {
+  cmd = { 'flint', 'lsp' },
+  filetypes = { 'flint' },
+  root_markers = { 'flint.toml' },
+})
+vim.lsp.enable('flint')
+```
+
+Open both [receipt](examples/receipt/src) files. Change `pricing.calculate_tax` to `pricing.new_tax` in `main.fl`. The server reports the unknown name. Change the declaration in `pricing.fl` to `new_tax` and the error clears, even if neither file is saved. A separate `flint build` still uses the saved files.
+
+The server finds the nearest manifest for each local file. A project with `src/api.fl` and no `src/main.fl` uses library checks. Open documents override disk contents until you close them. The server reads other files on each check and requests file notifications from clients that support dynamic registration. It never links or writes build outputs. As with `flint check`, projects with C imports need Clang.
+
+This version accepts full-document changes and reports the first compiler error per project with UTF-16 positions. It checks edits in order and ignores older document versions. Navigation, completion and automated rename aren’t available yet. See the [editor timings](bench/editor.md) and [Tree-sitter setup](tree-sitter-flint) for syntax highlighting and structural editing.
+
 ## Write a project
 
 Use a `flint.toml` with a quoted `name` and optional `version`, as in [receipt](examples/receipt/flint.toml). Put `pub fn main() -> Int` or `pub fn main() -> Nil` in `src/main.fl`. An `Int` sets the process exit status. `Nil` means success. Import `src/shop/price.fl` as `import shop/price` and call its public functions as `price.name(...)`.
