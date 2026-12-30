@@ -77,16 +77,20 @@ fn pattern(p: core.Pat, sub: Dict(String, core.Ty)) -> core.Pat {
 // Only the suffix is numeric: identity uses the full signature, not a hash.
 type Instance { Instance(core.Ty, String) }
 type Job { Job(core.Fun, String, core.Ty, Dict(String, core.Ty), List(String)) }
-// Editor hits replay concrete calls, including intrinsics, in source order.
-// This rediscovers reachable instances and rechecks worker transfers even
-// when an edited module changes the representation of a nominal type.
+// Stable modules cannot call edited ones. Their reachable graph depends
+// only on the calls crossing that boundary and on the order of roots (an
+// unused generic defaults to Nil). Keep full arrows, not just symbols.
 type Call { Call(syntax.Loc, String, core.Ty) }
 type Proof { Proof(core.Ty, List(Call)) }
-pub type Cache { Empty Verified(Dict(String, List(Proof)), Dict(String, List(core.Fun))) }
+type Edge { Edge(String, String, core.Ty) }
+type Graph { Graph(Dict(String, List(Instance)), Dict(String, core.Fun), List(Edge), List(Call)) }
+pub type Cache { Empty Verified(Dict(String, List(Proof)), List(String), Graph, Dict(String, List(core.Fun))) }
+type Record {
+  Record(Dict(String, List(Proof)), Dict(String, List(Proof)), Dict(String, core.Fun), List(core.Fun), List(Call))
+}
 type Memo {
   Build
-  Record(Dict(String, core.Fun), Dict(String, List(Proof)), List(Call))
-  Reuse(Dict(String, List(Proof)), Dict(String, core.Fun))
+  Inspect(Dict(String, core.Fun), Result(Record, Nil), List(Edge), List(Call))
 }
 type Work { Work(Dict(String, List(Instance)), List(Job), Int, Memo) }
 type Program { Program(Dict(String, core.Fun), Dict(String, syntax.Module)) }
@@ -160,8 +164,8 @@ fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(
 
 fn reference(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Result(Step(String), String) {
   case request(ctx, work, name, sig) {
-    Ok(Step(symbol, Work(seen, jobs, id, Record(base, proofs, calls)))) ->
-      Ok(Step(symbol, Work(seen, jobs, id, Record(base, proofs, [Call(loc, name, sig), ..calls]))))
+    Ok(Step(symbol, Work(seen, jobs, id, Inspect(base, record, edges, calls)))) ->
+      Ok(Step(symbol, Work(seen, jobs, id, Inspect(base, record, edges, [Call(loc, name, sig), ..calls]))))
     Ok(step) -> Ok(step)
     Error(reason) -> Error(located(ctx, loc, reason))
   }
@@ -294,10 +298,52 @@ fn lookup(xs: List(Proof), sig: core.Ty) -> Result(List(Call), Nil) {
 fn replay(ctx: Context, work: Work, calls: List(Call)) -> Result(Work, String) {
   case calls {
     [] -> Ok(work)
-    [Call(loc, name, sig), ..rest] -> case reference(ctx, work, loc, name, sig) {
-      Error(e) -> Error(e)
+    [Call(loc, name, sig), ..rest] -> case request(ctx, work, name, sig) {
+      Error(e) -> Error(located(ctx, loc, e))
       Ok(Step(_, next)) -> replay(ctx, next, rest)
     }
+  }
+}
+
+fn save(record: Record, name: String, sig: core.Ty, calls: List(Call)) -> Record {
+  case record { Record(old, saved, verified, fresh, workers) -> {
+    let proofs = dict.insert(saved, name, [Proof(sig, calls), ..entries(saved, name)])
+    // A nominal argument can keep its name while its fields change.
+    let checks = list.fold(calls, workers, fn(acc, c) { case c { Call(_, target, _) -> case target {
+      "flint/task.map" -> [c, ..acc]
+      "flint/task.map_limit" -> [c, ..acc]
+      _ -> acc
+    } } })
+    Record(old, proofs, verified, fresh, checks)
+  } }
+}
+
+fn root(path: List(String)) -> String {
+  case path { [] -> "" [name] -> name [_, ..rest] -> root(rest) }
+}
+
+fn finish(work: Work, path: List(String), name: String, sig: core.Ty, f: core.Fun, body: core.Expr) -> Work {
+  case work {
+    Work(seen, jobs, id, Inspect(base, record, edges, calls)) -> case dict.get(base, name) {
+      Error(_) -> {
+        let owner = root(path)
+        let more = list.fold_right(calls, edges, fn(acc, c) { case c { Call(_, target, t) -> case dict.get(base, target) {
+          Ok(_) -> [Edge(owner, target, t), ..acc]
+          _ -> acc
+        } } })
+        Work(seen, jobs, id, Inspect(base, record, more, []))
+      }
+      Ok(_) -> case record {
+        Ok(Record(old, saved, verified, fresh, workers)) -> {
+          // Share the generic body rather than retaining specialized trees.
+          let stub = case f { core.Fun(symbol, ps, t, _) -> core.Fun(symbol, ps, t, body) }
+          let next = save(Record(old, saved, verified, [stub, ..fresh], workers), name, sig, list.reverse(calls))
+          Work(seen, jobs, id, Inspect(base, Ok(next), edges, []))
+        }
+        _ -> work
+      }
+    }
+    _ -> work
   }
 }
 
@@ -307,13 +353,18 @@ fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(Step(List(core.F
     Work(seen, [Job(core.Fun(name, ps, t, body), symbol, sig, sub, path), ..rest], id, memo) -> {
       let ctx = Context(fs, sub, path)
       let hit = case memo {
-        Reuse(proofs, verified) -> case lookup(entries(proofs, name), sig) {
+        Inspect(base, Ok(Record(proofs, saved, verified, fresh, workers)), edges, _) -> case lookup(entries(proofs, name), sig) {
           Ok(calls) -> {
             // Only the signature enters the verifier's lookup table. This
             // entry never reaches code generation or the body verifier.
             let f = core.Fun(symbol, params(ps, sub), subst(t, sub), body)
-            Ok(replay(ctx, Work(seen, rest, id, Reuse(proofs, dict.insert(verified, symbol, f))), calls))
+            let record = save(Record(proofs, saved, dict.insert(verified, symbol, f), fresh, workers), name, sig, calls)
+            Ok(replay(ctx, Work(seen, rest, id, Inspect(base, Ok(record), edges, [])), calls))
           }
+          _ -> Error(Nil)
+        }
+        Inspect(base, Error(_), _, _) -> case dict.get(base, name) {
+          Ok(_) -> Ok(Error("new stable instance"))
           _ -> Error(Nil)
         }
         _ -> Error(Nil)
@@ -324,17 +375,8 @@ fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(Step(List(core.F
         _ -> case expr(ctx, Work(seen, rest, id, memo), body) {
           Error(why) -> Error(why)
           Ok(Step(b, next)) -> {
-            let after = case next {
-              Work(done, jobs, n, Record(base, proofs, calls)) -> {
-                let saved = case dict.get(base, name) {
-                  Error(_) -> proofs
-                  Ok(_) -> dict.insert(proofs, name, [Proof(sig, list.reverse(calls)), ..entries(proofs, name)])
-                }
-                Work(done, jobs, n, Record(base, saved, []))
-              }
-              _ -> next
-            }
-            emit(fs, after, [core.Fun(symbol, params(ps, sub), subst(t, sub), b), ..rev])
+            let f = core.Fun(symbol, params(ps, sub), subst(t, sub), b)
+            emit(fs, finish(next, path, name, sig, f, body), [f, ..rev])
           }
         }
       }
@@ -368,8 +410,7 @@ fn unreachable(program: Program, functions: List(core.Fun), work: Work, rev: Lis
   }
 }
 
-fn start(program: Program, library: Bool, memo: Memo) -> Result(Step(List(core.Fun)), String) {
-  let initial = Work(dict.new(key.string()), [], 0, memo)
+fn start(program: Program, library: Bool, initial: Work) -> Result(Step(List(core.Fun)), String) {
   case library {
     True -> Ok(Step([], initial))
     False -> case program { Program(fs, _) -> case dict.get(fs, "main.main") {
@@ -385,7 +426,7 @@ fn start(program: Program, library: Bool, memo: Memo) -> Result(Step(List(core.F
 pub fn run(functions: List(core.Fun), modules: Dict(String, syntax.Module)) -> Result(List(core.Fun), String) {
   use fs <- result.try(verify.index(functions))
   let program = Program(fs, modules)
-  use reached <- result.try(start(program, False, Build))
+  use reached <- result.try(start(program, False, Work(dict.new(key.string()), [], 0, Build)))
   case reached { Step(rev, work) -> {
     use all <- result.try(unreachable(program, functions, work, rev))
     case all { Step(done, _) -> {
@@ -411,35 +452,101 @@ fn roots(project: List(syntax.Module), fs: Dict(String, core.Fun), saved: Dict(S
   } })
 }
 
-// A verified monomorphic leaf needs no work when unused. New callers
-// still request its exact instance through the normal queue.
-fn pending(stable: List(syntax.Module), base: Dict(String, core.Fun), proofs: Dict(String, List(Proof))) -> Dict(String, List(core.Fun)) {
-  list.fold(stable, dict.new(key.string()), fn(table, m) { case m { syntax.Module(owner, _, _, _) -> {
-    let remaining = list.fold_right(roots([m], base, dict.new(key.string())), [], fn(acc, f) {
-      case f { core.Fun(name, ps, t, _) -> case entries(proofs, name) {
-        [Proof(sig, []), .._] -> case verify.same(sig, verify.signature(ps, t)) { True -> acc False -> [f, ..acc] }
-        _ -> [f, ..acc]
-      } }
-    })
-    dict.insert(table, owner, remaining)
+// A partition change invalidates the graph, not the proof of an unchanged
+// monomorphic leaf. Keep the remaining roots by module across promotions.
+fn pending(stable: List(syntax.Module), base: Dict(String, core.Fun), proofs: Dict(String, List(Proof)), saved: Dict(String, List(core.Fun))) -> Dict(String, List(core.Fun)) {
+  list.fold(stable, saved, fn(table, m) { case m { syntax.Module(owner, _, _, _) -> case dict.get(table, owner) {
+    Ok(_) -> table
+    Error(_) -> {
+      let remaining = list.fold_right(roots([m], base, table), [], fn(acc, f) {
+        case f { core.Fun(name, ps, t, _) -> case entries(proofs, name) {
+          [Proof(sig, []), .._] -> case verify.same(sig, verify.signature(ps, t)) { True -> acc False -> [f, ..acc] }
+          _ -> [f, ..acc]
+        } }
+      })
+      dict.insert(table, owner, remaining)
+    }
   } } })
 }
 
-pub fn inspect(project: List(syntax.Module), stable: List(syntax.Module), base: Dict(String, core.Fun), edits: List(core.Fun), modules: Dict(String, syntax.Module), library: Bool, cache: Cache) -> Result(Cache, String) {
-  use fs <- result.try(verify.extend_index(base, edits))
-  let program = Program(fs, modules)
-  let memo = case cache { Empty -> Record(base, dict.new(key.string()), []) Verified(proofs, _) -> Reuse(proofs, dict.new(key.string())) }
-  let saved = case cache { Empty -> dict.new(key.string()) Verified(_, remaining) -> remaining }
-  use reached <- result.try(start(program, library, memo))
-  case reached { Step(rev, work) -> {
-    use all <- result.try(unreachable(program, roots(project, fs, saved), work, rev))
-    case all { Step(done, Work(_, _, _, state)) -> {
-      let verified = case state { Reuse(_, prior) -> prior _ -> dict.new(key.string()) }
-      use _ <- result.try(verify.check(list.reverse(done), library, verified))
-      case state {
-        Record(_, proofs, _) -> Ok(Verified(proofs, pending(stable, base, proofs)))
-        _ -> Ok(cache)
+fn matches(xs: List(Edge), ys: List(Edge)) -> Bool {
+  case xs {
+    [] -> case ys { [] -> True _ -> False }
+    [Edge(a, f, t), ..rest] -> case ys {
+      [Edge(b, g, u), ..tail] -> case a == b {
+        False -> False
+        True -> case f == g { False -> False True -> case verify.same(t, u) { False -> False True -> matches(rest, tail) } }
+      }
+      _ -> False
+    }
+  }
+}
+
+fn same_order(xs: List(String), ys: List(String)) -> Bool {
+  case xs {
+    [] -> case ys { [] -> True _ -> False }
+    [x, ..rest] -> case ys { [y, ..tail] -> case x == y { True -> same_order(rest, tail) False -> False } _ -> False }
+  }
+}
+
+// check.bodies supplies edits in project order. Deleting the stable jobs
+// from the stack cannot reorder edited jobs: no stable job queues one.
+// Retry any failure from scratch with proofs for source-order diagnostics.
+fn reuse(program: Program, base: Dict(String, core.Fun), edits: List(core.Fun), library: Bool, graph: Graph) -> Result(Nil, String) {
+  case graph { Graph(seen, verified, edges, workers) -> {
+    let initial = Work(seen, [], 0, Inspect(base, Error(Nil), [], []))
+    use reached <- result.try(start(program, library, initial))
+    case reached { Step(rev, work) -> {
+      use all <- result.try(unreachable(program, edits, work, rev))
+      case all {
+        Step(done, Work(_, _, _, Inspect(_, _, actual, _))) -> case matches(actual, edges) {
+          False -> Error("changed stable calls")
+          True -> {
+            use _ <- result.try(replay(Context(program, dict.new(key.string()), []), initial, workers))
+            verify.check(list.reverse(done), library, verified)
+          }
+        }
+        _ -> Error("missing specialization trace")
       }
     } }
   } }
+}
+
+// A cache also accepts a superset of the old dependency-closed base, if
+// all old modules (including stdlib) and their resolution are unchanged.
+// A new partition retains proofs but rebuilds reachability and signatures.
+pub fn inspect(project: List(syntax.Module), stable: List(syntax.Module), base: Dict(String, core.Fun), edits: List(core.Fun), modules: Dict(String, syntax.Module), library: Bool, cache: Cache) -> Result(Cache, String) {
+  use fs <- result.try(verify.extend_index(base, edits))
+  let program = Program(fs, modules)
+  let names = fn(acc, m) { case m { syntax.Module(name, _, _, _) -> [name, ..acc] } }
+  let order = list.fold(stable, [case library { True -> ":lib" False -> ":main" }, ..list.fold(project, [], names)], names)
+  let hit = case cache {
+    Verified(_, old, graph, _) -> case same_order(order, old) {
+      True -> reuse(program, base, edits, library, graph)
+      False -> Error("partition changed")
+    }
+    _ -> Error("cold graph")
+  }
+  case hit {
+    Ok(_) -> Ok(cache)
+    Error(_) -> {
+      let prior = case cache { Empty -> dict.new(key.string()) Verified(proofs, _, _, _) -> proofs }
+      let saved = case cache { Empty -> dict.new(key.string()) Verified(_, _, _, xs) -> xs }
+      let record = Record(prior, dict.new(key.string()), dict.new(key.string()), [], [])
+      let initial = Work(dict.new(key.string()), [], 0, Inspect(base, Ok(record), [], []))
+      use reached <- result.try(start(program, library, initial))
+      case reached { Step(rev, work) -> {
+        use all <- result.try(unreachable(program, roots(project, fs, saved), work, rev))
+        case all {
+          Step(done, Work(seen, _, _, Inspect(_, Ok(Record(_, proofs, verified, fresh, workers)), edges, _))) -> {
+            use _ <- result.try(verify.check(list.reverse(done), library, verified))
+            use signatures <- result.try(verify.extend_index(verified, fresh))
+            let keep = list.fold(edits, seen, fn(acc, f) { case f { core.Fun(name, _, _, _) -> dict.delete(acc, name) } })
+            Ok(Verified(proofs, order, Graph(keep, signatures, edges, workers), pending(stable, base, proofs, saved)))
+          }
+          _ -> Error("missing specialization record")
+        }
+      } }
+    }
+  }
 }

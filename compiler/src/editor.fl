@@ -28,7 +28,8 @@ type Input { Input(String, String) }
 type Base { Ready(List(Input), Bool, Bool, headers.Index, Dict(String, core.Fun), contracts.Snapshot, specialize.Cache) }
 type Work { Work(Int, String) }
 pub type Stats { Stats(Int, Bool, Int, Int, String) }
-pub type Cache { Cache(Dict(String, Parsed), Result(Base, Nil), List(source.Source), Stats, String) }
+type Previous { Previous(String, Result(Base, Nil)) }
+pub type Cache { Cache(Dict(String, Parsed), Result(Base, Nil), List(source.Source), Stats, Previous) }
 pub type Issue { Issue(String, String, Int, Int, String) }
 pub type Report { Report(Cache, Result(Nil, Issue)) }
 // A checkpoint owns only immutable values. Dropping the continuation
@@ -36,7 +37,7 @@ pub type Report { Report(Cache, Result(Nil, Issue)) }
 pub type Progress { Done(Report, Int, Int, Work) More(fn() -> Progress) }
 type Trees { Trees(Dict(String, Parsed), Result(List(syntax.Module), String), Int) }
 
-pub fn empty() -> Cache { Cache(dict.new(key.string()), Error(Nil), [], Stats(0, False, 0, 0, ""), "") }
+pub fn empty() -> Cache { Cache(dict.new(key.string()), Error(Nil), [], Stats(0, False, 0, 0, ""), Previous("", Error(Nil))) }
 
 pub fn stats(cache: Cache) -> Stats { case cache { Cache(_, _, _, costs, _) -> costs } }
 
@@ -143,7 +144,7 @@ fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(Strin
   }
 }
 
-// Keep one dependency-closed base per project. An edit can change imports,
+// Keep each base dependency-closed. An edit can change imports,
 // so follow reverse edges in the current graph before comparing sources.
 fn readers(edges: Dict(String, List(String)), name: String) -> List(String) {
   case dict.get(edges, name) { Ok(xs) -> xs _ -> [] }
@@ -170,7 +171,15 @@ pub fn affected(modules: List(syntax.Module), changed: List(String)) -> Set(Stri
 
 type Split { Split(List(Input), List(syntax.Module), List(syntax.Module)) }
 fn partition(modules: List(syntax.Module), files: Dict(String, Parsed), active: List(String)) -> Split {
-  let dirty = affected(modules, active)
+  // Keep two independent buffers active while alternating. On a return to
+  // a caller, promote the dependency instead of repeatedly checking it.
+  let dirty = case active {
+    [last, current] -> case set.contains(affected(modules, [last]), current) {
+      True -> affected(modules, [current])
+      False -> affected(modules, active)
+    }
+    _ -> affected(modules, active)
+  }
   list.fold_right(modules, Split([], [], []), fn(acc, m) { case m { syntax.Module(name, _, _, _) ->
     case acc { Split(inputs, stable, changed) -> {
       let path = "src/" |> string.concat(name) |> string.concat(".fl")
@@ -232,15 +241,55 @@ fn reusable(old: Result(Base, Nil), inputs: List(Input), library: Bool, permits:
   }
 }
 
-fn prepare(reuse: Result(Base, String), inputs: List(Input), stable: List(syntax.Module), library: Bool, permits: Bool) -> Result(Base, String) {
+// Inputs and clean modules have the same source order. Only extend a
+// snapshot if every old module is still present with exactly the same text.
+fn additions(inputs: List(Input), clean: List(syntax.Module), previous: List(Input), rev: List(syntax.Module)) -> Result(List(syntax.Module), Nil) {
+  case inputs {
+    [] -> case previous { [] -> Ok(list.reverse(rev)) _ -> Error(Nil) }
+    [Input(name, text), ..rest] -> case clean {
+      [] -> Error(Nil)
+      [m, ..tail] -> case previous {
+        [Input(n, old), ..more] -> case name == n {
+          True -> case text == old { True -> additions(rest, tail, more, rev) False -> Error(Nil) }
+          False -> additions(rest, tail, previous, [m, ..rev])
+        }
+        [] -> additions(rest, tail, [], [m, ..rev])
+      }
+    }
+  }
+}
+
+fn promote(old: Result(Base, Nil), inputs: List(Input), clean: List(syntax.Module), library: Bool, permits: Bool) -> Result(List(syntax.Module), Nil) {
+  case old {
+    Ok(Ready(previous, lib, tasks, _, _, _, _)) -> case lib == library {
+      True -> case permits == tasks { True -> additions(inputs, clean, previous, []) False -> Error(Nil) }
+      False -> Error(Nil)
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn prepare(reuse: Result(Base, String), old: Result(Base, Nil), extra: Result(List(syntax.Module), Nil), inputs: List(Input), stable: List(syntax.Module), library: Bool, permits: Bool) -> Result(Base, String) {
   case reuse {
     Ok(base) -> Ok(base)
-    Error(_) -> {
-      use index <- result.try(headers.build(stable))
-      use generic <- result.try(check.bodies(index, stable, []))
-      use fs <- result.try(verify.index(generic))
-      use solved <- result.try(contracts.extend(contracts.empty(permits), stable, library))
-      Ok(Ready(inputs, library, permits, index, fs, solved, specialize.Empty))
+    Error(_) -> case extra {
+      Ok(ms) -> case old {
+        Ok(Ready(_, _, _, index, fs, solved, memo)) -> {
+          use extended <- result.try(headers.extend(index, ms))
+          use generic <- result.try(check.bodies(extended, ms, []))
+          use all <- result.try(verify.extend_index(fs, generic))
+          use next <- result.try(contracts.extend(solved, ms, library))
+          Ok(Ready(inputs, library, permits, extended, all, next, memo))
+        }
+        _ -> Error("missing dependency base")
+      }
+      Error(_) -> {
+        use index <- result.try(headers.build(stable))
+        use generic <- result.try(check.bodies(index, stable, []))
+        use fs <- result.try(verify.index(generic))
+        use solved <- result.try(contracts.extend(contracts.empty(permits), stable, library))
+        Ok(Ready(inputs, library, permits, index, fs, solved, specialize.Empty))
+      }
     }
   }
 }
@@ -249,8 +298,8 @@ fn phase(value: Result(a, String), fail: fn(String) -> Progress, next: fn(a) -> 
   case value { Error(e) -> fail(e) Ok(x) -> More(fn() { next(x) }) }
 }
 
-fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib: List(syntax.Module), library: Bool, files: Dict(String, Parsed), names: List(String), old: Result(Base, Nil), finish: fn(Result(Base, Nil), Result(Nil, String), Work) -> Progress) -> Progress {
-  let fail = fn(e) { finish(old, Error(e), Work(0, "resolution failed")) }
+fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib: List(syntax.Module), library: Bool, files: Dict(String, Parsed), names: List(String), old: Result(Base, Nil), spare: Result(Base, Nil), finish: fn(Result(Base, Nil), Result(Base, Nil), Result(Nil, String), Work) -> Progress) -> Progress {
+  let fail = fn(e) { finish(old, spare, Error(e), Work(0, "resolution failed")) }
   use _ <- phase(resolve.check(modules, config), fail)
   case config {
     resolve.Manifest(_, []) -> {
@@ -263,23 +312,33 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
         let stable = list.fold_right(stdlib, clean, fn(acc, m) { [m, ..acc] })
         // Count project modules submitted to the checker, excluding stdlib.
         let count = fn(ms) { list.fold(ms, 0, fn(n, m) { n + 1 }) }
-        let reuse = reusable(old, inputs, library, permits)
-        let work = case reuse {
-          Ok(_) -> Work(count(changed), "dependency base reused; active modules and importers rechecked")
-          Error(reason) -> Work(count(modules), reason)
+        let current = reusable(old, inputs, library, permits)
+        let reuse = case current {
+          Ok(_) -> current
+          Error(_) -> case reusable(spare, inputs, library, permits) { Ok(saved) -> Ok(saved) _ -> current }
         }
-        use base <- phase(prepare(reuse, inputs, stable, library, permits), fn(e) {
-          finish(old, Error(e), Work(count(clean), "dependency base rebuild failed"))
+        let backup = case current { Ok(_) -> spare Error(_) -> old }
+        let extra = case reuse { Ok(_) -> Error(Nil) _ -> promote(old, inputs, clean, library, permits) }
+        let work = case reuse {
+          Ok(_) -> Work(count(changed), "dependency base reused; active module and importers rechecked")
+          Error(reason) -> case extra {
+            Ok(ms) -> Work(count(ms) + count(changed), "dependency base reused and extended")
+            _ -> Work(count(modules), reason)
+          }
+        }
+        use base <- phase(prepare(reuse, old, extra, inputs, stable, library, permits), fn(e) {
+          let attempted = case extra { Ok(ms) -> count(ms) _ -> count(clean) }
+          finish(old, spare, Error(e), Work(attempted, "dependency base rebuild failed"))
         })
         case base { Ready(_, _, _, index, fs, solved, memo) -> {
           // Even an invalid first edit can establish a valid dependency base.
-          let invalid = fn(e) { finish(Ok(base), Error(e), work) }
+          let invalid = fn(e) { finish(Ok(base), backup, Error(e), work) }
           use extended <- phase(headers.extend(index, changed), invalid)
           use edits <- phase(check.bodies(extended, changed, []), invalid)
           use table <- phase(contracts.finish(solved, changed, library), invalid)
           case specialize.inspect(modules, clean, fs, edits, table, library, memo) {
             Error(e) -> invalid(e)
-            Ok(next) -> finish(Ok(Ready(inputs, library, permits, index, fs, solved, next)), Ok(Nil), work)
+            Ok(next) -> finish(Ok(Ready(inputs, library, permits, index, fs, solved, next)), backup, Ok(Nil), work)
           }
         } }
       } }
@@ -363,11 +422,8 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
             }
           } })
           let files = merge(disk, open, [])
-          case cached { Cache(old, base, _, previous, last) -> case parse(files, old, dict.new(key.string()), [], 0) {
+          case cached { Cache(old, base, _, previous, Previous(last, spare)) -> case parse(files, old, dict.new(key.string()), [], 0) {
             Trees(next, trees, parsed) -> {
-              // Switching between an import and its caller should not rebuild
-              // unrelated dependencies. A second edit in one file narrows
-              // the working set again, even if many buffers remain open.
               let current = case names { [file, .._] -> file _ -> "" }
               let recent = case dict.get(buffers, last) {
                 Ok(_) -> case current == last { True -> [current] False -> [current, last] }
@@ -377,13 +433,13 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
                 Ok(_) -> False
                 Error(_) -> case dict.get(next, "src/api.fl") { Ok(_) -> True _ -> False }
               }
-              let finish = fn(updated, outcome, work) {
+              let finish = fn(updated, backup, outcome, work) {
                 let errors = result.map_error(outcome, fn(e) { issue(files, manifest, e) })
-                Done(Report(Cache(next, updated, files, previous, current), errors), start, parsed, work)
+                Done(Report(Cache(next, updated, files, previous, Previous(current, backup)), errors), start, parsed, work)
               }
               case trees {
-                Error(e) -> finish(base, Error(e), Work(0, "parse failed"))
-                Ok(ms) -> check_project(config, ms, stdlib, library, next, recent, base, finish)
+                Error(e) -> finish(base, spare, Error(e), Work(0, "parse failed"))
+                Ok(ms) -> check_project(config, ms, stdlib, library, next, recent, base, spare, finish)
               }
             }
           } }
