@@ -396,6 +396,14 @@ python3 bench/incremental.py zig-out/bin/flint
 
 The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds.
 
+`zig build test` runs the [Gleam compatibility suite](tests/gleam.py) without requiring Gleam. Each example checks source acceptance, not runtime behaviour. If Flint starts accepting a known gap, move that example from `GAPS` to `SHARED` so a later regression fails the suite. The [language tour audit](GLEAM_COMPATIBILITY.md) covers all 63 lessons and distinguishes complete examples from individual features.
+
+To check the originals with Gleam, build Flint first and pass the path to Gleam (tested with 1.20.0). The runner rewrites `gleam/` imports to `flint/` and adds missing public return types before checking with Flint. Add `--strict` to report every remaining gap as a failure.
+
+```sh
+python3 tests/gleam.py zig-out/bin/flint --gleam "$(command -v gleam)"
+```
+
 To repeat the bootstrap check from the extracted archive, run `python3 tests/bootstrap.py ./flint ./front`. The test builds stage 1 with `flint`, then stages 2 and 3 with the preceding `front`. Only `clang` and `ld` are on `PATH` for those two rebuilds. The test compares the LLVM each stage emits for the compiler and runs the same conformance suite on all three stages and the packaged `front`.
 
 The [seven-language comparison](bench/compare/README.md) measures build times, startup and batch throughput against Zig, Rust, OCaml, Gleam, Blood and Roc. See the [tool versions and reproduction command](bench/compare/method.md) to repeat it. Those extra toolchains are optional for Flint development.

@@ -1,0 +1,133 @@
+# Gleam compatibility
+
+Flint 0.19.4 accepted **five of 63 complete lessons** from the [Gleam language tour](https://tour.gleam.run/everything/) after adapting standard library imports and public signatures. Gleam 1.20.0 accepted all 63 originals. Flint passed *Hello world*, *Type checking*, *Assignments*, *Documentation comments* and *Standard library package*.
+
+The 58 rejected lessons don’t represent 58 missing features. For example, Flint accepts recursive functions, but the recursion lesson stops at `echo`. That was the first diagnostic in 14 lessons.
+
+## The runner adapts two intentional differences
+
+1. In 26 lessons, the runner changes `import gleam/` to `import flint/`. It preserves function names and calls, so a missing API still counts as a gap. For example, `list.fold` checks, but `list.filter` and `result.map` don’t.
+2. The runner uses `gleam export package-interface` to fill in missing public return types on 61 `main` functions and two helpers. The tour already annotates public parameters. Only 13 of the 63 missing return types are `Nil`.
+
+The runner checks each lesson as an imported module with a separate Flint entry point. It leaves function bodies, existing signatures, strings and comments alone. Diagnostic locations refer to the adapted source.
+
+## The six chapters cover 63 lessons
+
+The audit found **20 shared topics, 17 partial matches, 23 gaps and 3 target differences**. Each row assesses the lesson topic separately from the complete example. The links open the live lessons. The [pinned source](https://github.com/gleam-lang/language-tour/tree/c033cc1fd8dbcad321e94011fa8faf5346fb5395/src/content) defines this audit.
+
+- **Shared** means both checkers accept the central construct in isolation or after removing unrelated obstacles. It does not promise identical execution, warnings or tooling.
+- **Partial** means Flint supports part of the lesson but rejects a demonstrated form or lacks a related API.
+- **Gap** means Flint rejects the central form or lacks the module shown.
+- **Different** means the lesson depends on a different runtime or foreign interface. These rows need a design decision before treating them as implementation tasks.
+
+### Basics: imports and annotations affect even small programs
+
+| # | Lesson | Topic | Evidence or boundary |
+|---:|---|---|---|
+| 1 | [Hello world](https://tour.gleam.run/basics/hello-world) | Shared | `io.println` accepts the greeting. |
+| 2 | [Modules](https://tour.gleam.run/basics/modules) | Partial | Qualified calls work. `import flint/string as text` fails at `as`. |
+| 3 | [Unqualified imports](https://tour.gleam.run/basics/unqualified-imports) | Gap | The parser rejects `import flint/io.{println}`. |
+| 4 | [Type checking](https://tour.gleam.run/basics/type-checking) | Shared | The lesson passes. Uncommenting `io.println(4)` produces `expected String, got Int`. |
+| 5 | [Ints](https://tour.gleam.run/basics/ints) | Partial | Integer arithmetic checks. Flint uses checked signed 64-bit arithmetic, unlike Gleam's target-dependent integers. See [arithmetic tests](tests/arithmetic.py). |
+| 6 | [Floats](https://tour.gleam.run/basics/floats) | Gap | The floating-point expression `1.0 +. 2.0` fails to parse. |
+| 7 | [Number formats](https://tour.gleam.run/basics/number-formats) | Gap | Separate tests rejected `1_000`, `0b101`, `0o10` and `0xff`. |
+| 8 | [Equality](https://tour.gleam.run/basics/equality) | Partial | Integer and string comparisons check. `[1] == [1]` fails type checking. Gleam defines structural equality. |
+| 9 | [Strings](https://tour.gleam.run/basics/strings) | Partial | UTF-8 and multiline literals check. `\u{1F600}` and `<>` fail. Flint provides [string.concat](src/string.fl). |
+| 10 | [Bools](https://tour.gleam.run/basics/bools) | Partial | `True` and `False` work in `case`. Flint rejects `&&`, `\|\|` and `!`. The first two must short-circuit in Gleam. |
+| 11 | [Assignments](https://tour.gleam.run/basics/assignments) | Shared | Rebinding `x` after assigning `y = x` checks. The adapted lesson passes. |
+| 12 | [Discard patterns](https://tour.gleam.run/basics/discard-patterns) | Partial | `_score` checks with a following expression. Flint rejects a block ending in `let`. |
+| 13 | [Type annotations](https://tour.gleam.run/basics/type-annotations) | Partial | Function signatures accept annotations. Local `let n: Int = 1` fails at `:`. |
+| 14 | [Type imports](https://tour.gleam.run/basics/type-imports) | Partial | Qualified types work. Selective `.{type StringTree}` imports do not. |
+| 15 | [Type aliases](https://tour.gleam.run/basics/type-aliases) | Gap | `type Number = Int` expects a constructor block instead. |
+| 16 | [Blocks](https://tour.gleam.run/basics/blocks) | Shared | A block can contain bindings and supply a value in an arithmetic expression. |
+| 17 | [Lists](https://tour.gleam.run/basics/lists) | Shared | List literals, `[1, ..xs]` and fixed-length patterns check. |
+| 18 | [Constants](https://tour.gleam.run/basics/constants) | Gap | Flint rejects module-level `const`. |
+
+### Functions: higher-order calls work, but labels and captures differ
+
+| # | Lesson | Topic | Evidence or boundary |
+|---:|---|---|---|
+| 19 | [Functions](https://tour.gleam.run/functions/functions) | Shared | Typed definitions and positional calls check. |
+| 20 | [Higher order functions](https://tour.gleam.run/functions/higher-order-functions) | Shared | Passing a named function and applying it twice checks. |
+| 21 | [Anonymous functions](https://tour.gleam.run/functions/anonymous-functions) | Shared | A closure can capture a local and be called later. |
+| 22 | [Function captures](https://tour.gleam.run/functions/function-captures) | Gap | `add(1, _)` treats `_` as an unknown name. `fn(x) { add(1, x) }` works. |
+| 23 | [Generic functions](https://tour.gleam.run/functions/generic-functions) | Shared | One generic `twice` checks at both `Int` and `String`. The lesson also uses `<>`. |
+| 24 | [Pipelines](https://tour.gleam.run/functions/pipelines) | Partial | First-argument pipes work. Placeholder-based argument reordering and `string.drop_start` do not. |
+| 25 | [Labelled arguments](https://tour.gleam.run/functions/labelled-arguments) | Gap | General declaration labels and reordered calls fail. The [parser](src/parser.zig) handles `concurrency:` specially for task calls. |
+| 26 | [Label shorthand syntax](https://tour.gleam.run/functions/label-shorthand-syntax) | Gap | `Item(n:)` fails even without the lesson's floating-point expressions. |
+| 27 | [Documentation comments](https://tour.gleam.run/functions/documentation-comments) | Shared | The entire module checks unchanged. This does not verify extraction of `///` or `////` documentation. |
+| 28 | [Deprecations](https://tour.gleam.run/functions/deprecations) | Gap | Flint rejects `@deprecated`. |
+
+### Flow control: the main gaps are in pattern matching
+
+| # | Lesson | Topic | Evidence or boundary |
+|---:|---|---|---|
+| 29 | [Case expressions](https://tour.gleam.run/flow-control/case-expressions) | Shared | Literal branches and a fallback check. The adapted lesson needs `int.random`. |
+| 30 | [Variable patterns](https://tour.gleam.run/flow-control/variable-patterns) | Shared | A branch can bind and return the matched value. The lesson's `<>` fails separately. |
+| 31 | [String patterns](https://tour.gleam.run/flow-control/string-patterns) | Partial | Literal patterns work. `"GET " <> path` cannot bind a suffix. |
+| 32 | [List patterns](https://tour.gleam.run/flow-control/list-patterns) | Partial | `[1, ..rest]` checks, but `[1, ..]` requires a name. |
+| 33 | [Recursion](https://tour.gleam.run/flow-control/recursion) | Shared | A recursive factorial with multiplication after the call checks. |
+| 34 | [Tail calls](https://tour.gleam.run/flow-control/tail-calls) | Shared | The accumulator example's direct self-recursion checks. Flint's [tail-call pass](src/tail.zig) targets direct self-calls. |
+| 35 | [List recursion](https://tour.gleam.run/flow-control/list-recursion) | Shared | Matching `[]` and `[x, ..rest]` and summing with an accumulator checks. |
+| 36 | [Multiple subjects](https://tour.gleam.run/flow-control/multiple-subjects) | Gap | `case x, y` fails at the comma. |
+| 37 | [Alternative patterns](https://tour.gleam.run/flow-control/alternative-patterns) | Gap | `1 \| 2 -> …` fails because the lexer expects a pipe operator. |
+| 38 | [Pattern aliases](https://tour.gleam.run/flow-control/pattern-aliases) | Gap | `Box(_) as b` fails independently of the unnamed list tail in the lesson. |
+| 39 | [Guards](https://tour.gleam.run/flow-control/guards) | Gap | `n if n > 1 -> n` fails even without list patterns. |
+
+### Data types: positional constructors cover only part of Gleam records
+
+| # | Lesson | Topic | Evidence or boundary |
+|---:|---|---|---|
+| 40 | [Tuples](https://tour.gleam.run/data-types/tuples) | Gap | `#(1, 2)` fails at `#`. |
+| 41 | [Custom types](https://tour.gleam.run/data-types/custom-types) | Shared | Enumerated variants and exhaustive matches check. |
+| 42 | [Records](https://tour.gleam.run/data-types/records) | Partial | `type Item { Item(n: Int) }` and `Item(3)` check. `Item(n: 3)` fails. |
+| 43 | [Record accessors](https://tour.gleam.run/data-types/record-accessors) | Gap | Flint interprets `x.n` as a module reference even for a single-variant record. |
+| 44 | [Record pattern matching](https://tour.gleam.run/data-types/record-pattern-matching) | Partial | Positional patterns work. `Item(n, ..)` and `let Box(x) = …` fail. |
+| 45 | [Record updates](https://tour.gleam.run/data-types/record-updates) | Gap | `Item(..x, n: 2)` fails even when `x` was constructed positionally. |
+| 46 | [Generic custom types](https://tour.gleam.run/data-types/generic-custom-types) | Shared | `type Opt(a) { Some(a) None }` checks. The original module also declares `pub const`. |
+| 47 | [Nil](https://tour.gleam.run/data-types/nil) | Shared | `Nil` works as a value and a pattern. |
+| 48 | [Results](https://tour.gleam.run/data-types/results) | Shared | `Result(Int, Nil)`, `Ok` and `Error` check. The original uses a labelled error constructor. |
+| 49 | [Bit arrays](https://tour.gleam.run/data-types/bit-arrays) | Gap | `<<3>>` fails. [Bytes](src/bytes.fl) provides byte operations, not bit-pattern syntax. |
+
+### Standard library: similar operations use different modules
+
+| # | Lesson | Topic | Evidence or boundary |
+|---:|---|---|---|
+| 50 | [Standard library package](https://tour.gleam.run/standard-library/standard-library-package) | Shared | Both print calls check with `flint/io`. |
+| 51 | [List module](https://tour.gleam.run/standard-library/list-module) | Partial | [flint/list](src/list.fl) has `map` and `fold`, but lacks `filter` and `find`. |
+| 52 | [Result module](https://tour.gleam.run/standard-library/result-module) | Partial | [flint/result](src/result.fl) has `try` and `map_error`, but lacks `map` and `unwrap`. |
+| 53 | [Dict module](https://tour.gleam.run/standard-library/dict-module) | Partial | [flint/dict](src/dict.fl) has `insert` and `delete`. Construction needs a key policy. No `from_list` or `to_list`. |
+| 54 | [Option module](https://tour.gleam.run/standard-library/option-module) | Gap | No corresponding `flint/option` module. A local generic type can model `Some` and `None`. |
+
+### Advanced features: native interop needs a separate policy
+
+| # | Lesson | Topic | Evidence or boundary |
+|---:|---|---|---|
+| 55 | [Opaque types](https://tour.gleam.run/advanced-features/opaque-types) | Gap | `pub opaque type` fails at `opaque`. |
+| 56 | [Use](https://tour.gleam.run/advanced-features/use) | Partial | `use n <- call(3)` checks. `use n <- call` fails because Flint requires a call on the right. |
+| 57 | [Todo](https://tour.gleam.run/advanced-features/todo) | Gap | `todo` resolves as an unknown name. |
+| 58 | [Panic](https://tour.gleam.run/advanced-features/panic) | Gap | `panic as "bad"` fails even without guards or numeric separators. |
+| 59 | [Let assert](https://tour.gleam.run/advanced-features/let-assert) | Gap | `let assert [x] = …` fails to parse. |
+| 60 | [Bool assert](https://tour.gleam.run/advanced-features/bool-assert) | Gap | `assert True` resolves `assert` as an unknown name. |
+| 61 | [Externals](https://tour.gleam.run/advanced-features/externals) | Different | The constructorless `DateTime` declaration fails. Flint imports C headers rather than JavaScript modules. |
+| 62 | [Multi target externals](https://tour.gleam.run/advanced-features/multi-target-externals) | Different | The same declaration fails. Flint has no corresponding Erlang or JavaScript target selection. |
+| 63 | [External Gleam fallbacks](https://tour.gleam.run/advanced-features/external-gleam-fallbacks) | Different | The parser rejects `@external(erlang, …)` even when a portable body follows. |
+
+## How to reproduce the audit
+
+This snapshot uses [Flint 0.19.4](https://github.com/iainh/flint/commit/8602a3f2ab97b87bc7c23d49d7c6035811d48dfd), Zig 0.17.1, [Gleam 1.20.0](https://github.com/gleam-lang/gleam/releases/tag/v1.20.0) and [gleam_stdlib 1.3.2](https://github.com/gleam-lang/language-tour/blob/c033cc1fd8dbcad321e94011fa8faf5346fb5395/manifest.toml). All 63 `code.gleam` files matched the HTML-decoded runnable examples on the English tour page byte for byte. The tour's browser compiler is not the reference binary used here.
+
+From the Flint repository, run these commands with Gleam on `PATH`. Gleam needs access to the standard library package.
+
+```sh
+zig build -Doptimize=fast
+git clone https://github.com/gleam-lang/language-tour ../language-tour
+git -C ../language-tour checkout c033cc1fd8dbcad321e94011fa8faf5346fb5395
+python3 tests/gleam.py zig-out/bin/flint --gleam "$(command -v gleam)" --tour ../language-tour --strict
+```
+
+Strict mode exits with status 1 for any rejected lesson. Omit `--strict` to report rejections as gaps. Omit `--tour ../language-tour` to run the [19 focused examples](tests/gleam.py) instead. Gleam accepted all 19 and Flint accepted five. Another 48 one-off probes isolated features that the originals combined, such as positional versus named construction. Gleam accepted all 48 and Flint accepted 23. These are diagnostic samples, not additional lessons or an estimate of language coverage. The audit checks source acceptance, not generated code, runtime equivalence, warnings or every suggested edit in the lesson text.
+
+## What to test next
+
+Test `echo` separately from the features it obscures. For flatter routing code, start with single-variant `let` patterns, multiple subjects and guards. Keep the native target boundary explicit: accepting a foreign declaration and providing its implementation are separate decisions.

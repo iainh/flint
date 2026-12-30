@@ -1,0 +1,159 @@
+"""Compare language and library features after adapting imports and public signatures."""
+
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+
+# Keep each example independent. A parser error must not hide later cases.
+# Reference: https://tour.gleam.run/flow-control/case-expressions/
+SHARED = {
+    'nested_constructor': 'case [Box(3)] { [Box(x)] -> x _ -> 0 }',
+    'named_tail': 'case [1, 2] { [1, ..rest] -> case rest { [x] -> x _ -> 0 } _ -> 0 }',
+    'pipeline': '2 |> add(3)',
+    'closure': 'let inc = fn(x) { add(1, x) }\n  inc(2)',
+    'list_fold': 'list.fold([1, 2], 0, add)',
+}
+
+# Move an example to SHARED once Flint accepts it. These are valid Gleam
+# programs, not specifications for how Flint should diagnose invalid input.
+GAPS = {
+    'multiple_subjects': 'case 1, 2 { 1, 2 -> 3 _, _ -> 0 }',
+    'guard': 'case 3 { n if n > 1 -> n _ -> 0 }',
+    'alternatives': 'case 2 { 1 | 2 -> 3 _ -> 0 }',
+    'pattern_alias': 'case Box(3) { Box(_) as b -> case b { Box(x) -> x } }',
+    'let_pattern': 'let Box(x) = Box(3)\n  x',
+    'string_prefix': 'case "GET /" { "GET " <> path -> case path { "/" -> 3 _ -> 0 } _ -> 0 }',
+    'unnamed_tail': 'case [1, 2] { [1, ..] -> 3 _ -> 0 }',
+    'and': 'case True && False { True -> 0 False -> 3 }',
+    'or': 'case True || False { True -> 3 False -> 0 }',
+    'not': 'case !False { True -> 3 False -> 0 }',
+    'capture': 'let inc = add(1, _)\n  inc(2)',
+    'tuple': 'case #(1, 2) { #(a, b) -> a + b }',
+    'list_filter': 'case list.filter([1, 2], fn(n) { n > 1 }) { [x] -> x _ -> 0 }',
+    'result_map': 'case result.map(Ok(2), fn(n) { n + 1 }) { Ok(x) -> x Error(_) -> 0 }',
+}
+
+
+def type_name(t):
+    # Return types in the pinned tour are built-ins, local or imported names,
+    # tuples and type variables. Don't substitute Nil for an unknown type.
+    if t['kind'] == 'variable':
+        return f'a{t["id"]}'
+    if t['kind'] == 'tuple':
+        return '#(' + ', '.join(map(type_name, t['elements'])) + ')'
+    if t['kind'] != 'named':
+        raise ValueError(f'Unsupported return type: {t}')
+    params = ', '.join(map(type_name, t['parameters']))
+    return t['name'] + (f'({params})' if params else '')
+
+
+def adapt(source, returns):
+    # Tour declarations start on their own line and already type their parameters.
+    # Skip strings (including multiline literals) and comments verbatim.
+    def replace(match):
+        if match['module']:
+            return 'import flint/'
+        if match['function']:
+            return f'{match[0]} -> {returns[match["function"]]}'
+        return match[0]
+
+    return re.sub(r'//[^\n]*|"(?:\\.|[^"\\])*"|^(?P<module>import gleam/)|'
+                  r'^pub fn (?P<function>\w+)\([^()\n]*\)(?= \{)', replace, source, flags=re.M)
+
+
+def examples(args):
+    if args.tour:
+        for path in sorted(args.tour.glob('src/content/chapter*/lesson*/code.gleam')):
+            yield path.parent.name.split('_', 1)[1], path.read_text()
+        return
+    for cases in (SHARED, GAPS):
+        for name, body in cases.items():
+            imports = ''.join(f'import gleam/{m}\n' for m in ('list', 'result') if f'{m}.' in body)
+            yield name, (imports + 'type Box { Box(Int) }\n'
+                         'fn add(a: Int, b: Int) -> Int { a + b }\n'
+                         'pub fn main() {\n  ' + body + '\n}\n')
+
+
+def check(args, name, source):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src = root / 'src'
+        src.mkdir()
+        manifest = 'name = "probe"\nversion = "0.1.0"\n'
+        # The small offline fixtures all return Int. For the tour, use the
+        # reference compiler's inferred types, including helpers besides main.
+        returns = {'main': 'Int'}
+        if args.gleam:
+            (root / 'gleam.toml').write_text(manifest + 'target = "javascript"\n'
+                                             '[dependencies]\ngleam_stdlib = "1.3.2"\n')
+            (src / 'lesson.gleam').write_text(source)
+            if args.tour:
+                ffi = args.tour / 'static/precompiled/my_package_ffi.mjs'
+                (src / ffi.name).write_bytes(ffi.read_bytes())
+            ref = subprocess.run([args.gleam, 'export', 'package-interface', '--out', 'api.json'],
+                                 cwd=root, text=True, capture_output=True, timeout=30)
+            if ref.returncode:
+                return 'ERROR', f'Gleam exited with {ref.returncode}: {ref.stderr.strip()}'
+            api = json.loads((root / 'api.json').read_text())['modules']['lesson']
+            returns = {key: type_name(fn['return']) for key, fn in api['functions'].items()}
+
+        (root / 'flint.toml').write_text(manifest)
+        (src / 'main.fl').write_text('import lesson\npub fn main() -> Int { 0 }\n')
+        (src / 'lesson.fl').write_text(adapt(source, returns))
+        result = subprocess.run([args.flint, 'check'], cwd=root, text=True,
+                                capture_output=True, timeout=30)
+        if result.returncode == 0:
+            if not args.tour and name in GAPS and not args.strict:
+                return 'FAIL', 'Flint now accepts this example. Move it to SHARED.'
+            return 'PASS', ''
+        diagnostic = re.search(r'src/lesson\.fl:(\d+:\d+:.*)', result.stderr)
+        if result.returncode != 1 or not diagnostic:
+            return 'ERROR', f'Flint exited with {result.returncode}: {result.stderr.strip()}'
+        if not args.strict and (args.tour or name in GAPS):
+            return 'GAP', diagnostic[1]
+        return 'FAIL', diagnostic[1]
+
+
+def report(args):
+    mode = 'strict' if args.strict else 'baseline'
+    if args.tour:
+        mode = 'tour, strict' if args.strict else 'tour audit'
+    print(f'Gleam compatibility ({mode})')
+    width = 30 if args.tour else 22
+    print(f'{"Result":8}{"Feature":{width}}Diagnostic (line:column)')
+    counts = Counter()
+    for name, source in examples(args):
+        status, detail = check(args, name, source)
+        counts[status] += 1
+        label = name.upper() if name in ('and', 'or', 'not') else name.replace('_', ' ').capitalize()
+        print(f'{status:8}{label:{width}}{detail}'.rstrip())
+    if not counts:
+        raise ValueError('No tour lessons found under src/content')
+
+    gaps = '' if args.strict else f'{counts["GAP"]} known gaps, '
+    print(f'\n{sum(counts.values())} examples: {counts["PASS"]} passed, '
+          f'{gaps}{counts["FAIL"]} failed, {counts["ERROR"]} errors')
+    return 1 if counts['FAIL'] or counts['ERROR'] else 0
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('flint', type=Path)
+    parser.add_argument('--gleam', type=Path, help='also check every fixture with this Gleam binary')
+    parser.add_argument('--tour', type=Path, help='audit a language-tour checkout instead of the small fixtures')
+    parser.add_argument('--strict', action='store_true', help='report known gaps as failures')
+    args = parser.parse_args()
+    if args.tour and not args.gleam:
+        parser.error('--tour requires --gleam to infer public signatures')
+    args.flint = args.flint.resolve()
+    if args.gleam:
+        args.gleam = args.gleam.resolve()
+    try:
+        raise SystemExit(report(args))
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+        parser.exit(1, f'Compatibility check stopped: {error}\n')
