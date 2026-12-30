@@ -6,6 +6,7 @@
       "path": ".",
       "file-types": ["fl"],
       "highlights": "queries/highlights.scm",
+      "injections": "queries/injections.scm",
       "locals": "queries/locals.scm",
       "tags": "queries/tags.scm"
     }

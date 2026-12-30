@@ -1,0 +1,31 @@
+==================
+Missing call delimiter before the next declaration
+==================
+fn broken() { call(1, }
+pub fn next() { 2 }
+---
+(source_file
+  (function_declaration (identifier) (parameters)
+    (block (call (identifier) (arguments (integer) (MISSING ")")))))
+  (function_declaration (identifier) (parameters) (block (integer))))
+
+==================
+Unfinished pipeline
+==================
+fn broken() { 1 |> }
+pub fn next() { 2 }
+---
+(source_file
+  (function_declaration (identifier) (parameters) (block (integer) (ERROR)))
+  (function_declaration (identifier) (parameters) (block (integer))))
+
+==================
+Missing case arm body
+==================
+fn broken() { case n { 1 -> } }
+pub fn next() { 2 }
+---
+(source_file
+  (function_declaration (identifier) (parameters)
+    (block (case_expression (identifier) (case_arm (integer) (MISSING identifier)))))
+  (function_declaration (identifier) (parameters) (block (integer))))

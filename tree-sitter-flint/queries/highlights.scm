@@ -1,4 +1,5 @@
 (comment) @comment
+(doc_comment) @comment.documentation
 (integer) @number
 (string) @string
 (escape_sequence) @escape

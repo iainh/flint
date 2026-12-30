@@ -7,16 +7,19 @@ const list = item => seq('[', optional(seq(item, repeat(seq(',', item)),
 module.exports = grammar({
   name: 'flint',
   word: $ => $.identifier,
-  extras: $ => [/\s/, $.comment],
+  extras: $ => [/\s/, $.comment, $.doc_comment],
   externals: $ => [$._subtract],
   inline: $ => [$._part],
 
   rules: {
     source_file: $ => repeat(choice($.import, $.type_declaration, $.function_declaration)),
     comment: _ => token(seq('//', /[^\n]*/)),
+    doc_comment: $ => seq(token(prec(1, /\/\/\/\/? ?/)), $.doc_text),
+    doc_text: _ => token.immediate(/[^\r\n]*/),
     identifier: _ => /[a-zA-Z_][a-zA-Z_0-9]*/,
     integer: _ => /[0-9]+/,
-    string: $ => seq('"', repeat(choice(token.immediate(/[^"\\]+/), $.escape_sequence)), '"'),
+    // Tree-sitter excludes NUL from negated classes. Flint strings allow it.
+    string: $ => seq('"', repeat(choice(token.immediate(/[^"\\]+/), token.immediate(/\x00/), $.escape_sequence)), '"'),
     escape_sequence: _ => token.immediate(/\\[nrt"\\]/),
     import: $ => seq('import', repeat(seq($.identifier, '/')), field('name', $.identifier)),
     // Task syntax uses contextual names, not reserved words.

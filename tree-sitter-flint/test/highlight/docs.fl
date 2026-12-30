@@ -1,0 +1,8 @@
+//// # Arithmetic
+// <- comment.documentation
+/// Add `one` to **n**.
+//  ^ comment.documentation
+// Ordinary comment
+// <- comment
+fn increment(n) { n + 1 }
+// ^ function
