@@ -19,7 +19,8 @@ module.exports = grammar({
     identifier: _ => /[a-zA-Z_][a-zA-Z_0-9]*/,
     integer: _ => /[0-9]+/,
     // Tree-sitter excludes NUL from negated classes. Flint strings allow it.
-    string: $ => seq('"', repeat(choice(token.immediate(/[^"\\]+/), token.immediate(/\x00/), $.escape_sequence)), '"'),
+    // Inside quotes, // and /// are text even when a comment would match more bytes.
+    string: $ => seq('"', repeat(choice(token.immediate(prec(2, /[^"\\]+/)), token.immediate(/\x00/), $.escape_sequence)), '"'),
     escape_sequence: _ => token.immediate(/\\[nrt"\\]/),
     import: $ => seq('import', repeat(seq($.identifier, '/')), field('name', $.identifier)),
     // Task syntax uses contextual names, not reserved words.

@@ -1,4 +1,14 @@
 ==================
+Comment prefixes inside strings
+==================
+fn markers() { pair("//", "///") } // outside
+---
+(source_file
+  (function_declaration (identifier) (parameters)
+    (block (call (identifier) (arguments (string) (string)))))
+  (comment))
+
+==================
 Subtract, negate and match
 ==================
 fn f() {
