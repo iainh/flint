@@ -313,9 +313,10 @@ flint run
 
 Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved files and check the result before saving. Introduce a type error, fix it and verify that the diagnostic clears. A separate CLI build must still see only saved sources. Use [Gleam’s language server](https://github.com/gleam-lang/gleam/tree/main/language-server) and [Tree-sitter support](https://github.com/gleam-lang/tree-sitter-gleam) as editor benchmarks. Keep Flint’s grammar independent.
 
-- [x] Build [Flint’s own Tree-sitter grammar](tree-sitter-flint) with highlighting, local scopes and symbol tags. Parse all 50 compiler, library and example files. Test callback contracts, task groups, subtraction and negative patterns.
+- [x] Build [Flint’s own Tree-sitter grammar](tree-sitter-flint) with highlighting, local scopes and symbol tags. Parse all compiler, library and example files. Test callback contracts, task groups, subtraction and negative patterns.
 - [x] Check the grammar against [compiler fixtures](tree-sitter-flint/test/fixtures.py). Test recovery during incomplete edits. Add indentation, folds, text objects and Markdown highlighting in documentation comments. Keep structural editing available without a server.
 - [x] Implement [`flint lsp`](src/lsp.zig) over standard input and output. Discover application and library projects, reuse the resident checker and track all open documents by version. Reconcile saves, closes, file changes and manifest edits without linking or writing build outputs.
+- [x] Implement [`front --lsp`](compiler/src/lsp.fl) in Flint. Run the same editor tests at every bootstrap stage without build tools on the search path. Keep C imports and export ABI checks in `flint`.
 - [x] [Test versioned diagnostics](tests/lsp.py) with UTF-16 ranges and severity. [Measure edit latency and peak memory](bench/editor.md) on four projects.
 
 ## 0.19.1 · Navigate source and improve diagnostics

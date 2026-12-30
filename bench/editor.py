@@ -1,4 +1,4 @@
-"""Linux stdio edit-to-diagnostics latency: python3 bench/editor.py path/to/flint"""
+"""Linux stdio latency: python3 bench/editor.py path/to/flint [path/to/front]"""
 
 import json
 from pathlib import Path
@@ -29,12 +29,12 @@ def receive(proc):
     return json.loads(proc.stdout.read(int(header.split(b':')[1])))
 
 
-def measure(compiler, project):
+def measure(compiler, project, command):
     path = project / 'src/main.fl'
     source = path.read_text()
     uri = path.as_uri()
     start = perf_counter_ns()
-    with resident(compiler, project, 'lsp') as proc:
+    with resident(compiler, project, command) as proc:
         send(proc, 'initialize', {'capabilities': {}, 'rootUri': project.as_uri()}, id=1)
         assert receive(proc)['id'] == 1
         send(proc, 'initialized', {})
@@ -70,8 +70,11 @@ def measure(compiler, project):
 
 
 if __name__ == '__main__':
-    compiler = Path(sys.argv[1]).resolve()
-    report_environment(compiler)
+    servers = [(Path(sys.argv[1]).resolve(), 'lsp')]
+    if len(sys.argv) > 2:
+        servers.append((Path(sys.argv[2]).resolve(), '--lsp'))
+    for compiler, _ in servers:
+        report_environment(compiler)
     for case in ('examples/receipt', 'compiler', 'generated', 'examples/directory'):
         print(case)
         with TemporaryDirectory() as tmp:
@@ -81,4 +84,8 @@ if __name__ == '__main__':
             else:
                 shutil.copy(ROOT / case / 'flint.toml', project)
                 shutil.copytree(ROOT / case / 'src', project / 'src')
-            measure(compiler, project)
+            for compiler, command in servers:
+                if case == 'examples/directory' and command == '--lsp':
+                    continue  # front rejects C imports before type checking.
+                print(compiler.name, command)
+                measure(compiler, project, command)

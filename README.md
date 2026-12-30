@@ -238,6 +238,8 @@ vim.lsp.config('flint', {
 vim.lsp.enable('flint')
 ```
 
+To use the [server written in Flint](compiler/src/lsp.fl), change `cmd` to `{ 'front', '--lsp' }` with `front` on your path. From a source checkout, use the absolute path to `compiler/build/front`. This server runs its own parser, checker and verifier without invoking `flint`, Zig or Clang. It checks library bodies but leaves C export ABI validation to `flint`. Use `flint lsp` for C imports and task features that `front` doesn’t support.
+
 Open both [receipt](examples/receipt/src) files. Change `pricing.calculate_tax` to `pricing.new_tax` in `main.fl`. The server reports the unknown name. Change the declaration in `pricing.fl` to `new_tax` and the error clears, even if neither file is saved. A separate `flint build` still uses the saved files.
 
 The server finds the nearest manifest for each local file. A project with `src/api.fl` and no `src/main.fl` uses library checks. Open documents override disk contents until you close them. The server reads other files on each check and requests file notifications from clients that support dynamic registration. It never links or writes build outputs. As with `flint check`, projects with C imports need Clang.
