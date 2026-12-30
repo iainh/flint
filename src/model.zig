@@ -22,6 +22,7 @@ pub const Diagnostic = struct {
     allocator: std.mem.Allocator,
     message: Str = "",
     location: ?Loc = null,
+    original: ?Loc = null,
     pub fn fail(d: *Diagnostic, loc: Loc, comptime fmt: Str, args: anytype) error{ InvalidProgram, OutOfMemory } {
         d.message = std.fmt.allocPrint(d.allocator, "{s}:{d}:{d}: " ++ fmt, .{ loc.path, loc.line, loc.column } ++ args) catch return error.OutOfMemory;
         d.location = loc;

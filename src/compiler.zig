@@ -14,6 +14,7 @@ const exports = @import("exports.zig");
 const Allocator = std.mem.Allocator;
 const Cache = @import("cache.zig").Cache;
 pub const Target = @import("target.zig").Target;
+pub const navigation = @import("navigation.zig");
 pub const Snapshot = project.Snapshot;
 pub const validProjectName = project.validProjectName;
 pub const readManifest = project.readManifest;
@@ -28,6 +29,7 @@ pub const Report = struct {
     ok: bool = true,
     diagnostic: m.Str = "",
     location: ?m.Loc = null,
+    original: ?m.Loc = null,
     status: u8 = 0,
     parsed: usize = 0,
     functions: usize = 0,
@@ -108,6 +110,7 @@ pub const Session = struct {
             report.status = 1;
             report.diagnostic = if (d.message.len != 0) d.message else @errorName(err);
             report.location = d.location;
+            report.original = d.original;
         };
         report.parsed = self.syntax.parsed;
         report.bytes_written += self.cache.bytes_written;

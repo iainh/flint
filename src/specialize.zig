@@ -90,7 +90,7 @@ const Function = struct {
     done: bool = false,
     instances: List(Instance) = .empty,
 };
-const Decl = struct { public: bool, sig: Ty, target: ?*Function = null };
+const Decl = struct { loc: Loc, public: bool, sig: Ty, target: ?*Function = null };
 const Scope = struct {
     values: std.StringHashMapUnmanaged(Decl) = .empty,
     types: List(m.TypeDecl) = .empty,
@@ -102,6 +102,7 @@ const Edge = struct { from: Ty, to: Ty, grows: bool, loc: Loc };
 const Check = struct {
     a: A,
     d: *m.Diagnostic,
+    inferred: ?*Inferred = null,
     mods: []const m.Module,
     scopes: []Scope,
     stack: List(*Function) = .empty,
@@ -478,6 +479,7 @@ const Body = struct {
     locals: List(Binding) = .empty,
     lambdas: List(Lambda) = .empty,
     fn bind(b: *Body, name: Str, t: Ty) !void {
+        if (b.c.inferred) |types| try types.put(b.c.a, name.ptr, t);
         if (!eq(name, "_")) try b.locals.append(b.c.a, .{ .name = name, .ty = t });
     }
     fn params(b: *Body, ps: []const m.Param, sig: Ty) !void {
@@ -779,7 +781,40 @@ const Instance = struct {
 };
 
 pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Module {
-    var c = Check{ .a = a, .d = d, .mods = modules, .scopes = try a.alloc(Scope, modules.len) };
+    return analyze(a, d, modules, null);
+}
+
+// Parsed identifiers borrow distinct source slices. Retain the unification
+// nodes, not a snapshot of their names before later uses constrain them.
+pub const Inferred = std.AutoHashMapUnmanaged([*]const u8, Ty);
+
+pub fn describe(a: A, types: Inferred, name: Str) !?Str {
+    const t = types.get(name.ptr) orelse return null;
+    var buf: List(u8) = .empty;
+    try describeType(a, &buf, t, 0);
+    return buf.items;
+}
+
+fn describeType(a: A, buf: *List(u8), ty: Ty, depth: usize) !void {
+    if (depth > 32 or buf.items.len > 2048) return buf.appendSlice(a, "...");
+    const t = ty.root();
+    try buf.appendSlice(a, if (t.name.len == 0) "?" else t.displayName());
+    if (t.args.len == 0) return;
+    const function = eq(t.name, "fn");
+    try buf.append(a, '(');
+    for (t.args[0 .. t.args.len - @as(usize, @intFromBool(function))], 0..) |arg, i| {
+        if (i != 0) try buf.appendSlice(a, ", ");
+        try describeType(a, buf, arg, depth + 1);
+    }
+    try buf.append(a, ')');
+    if (function) {
+        try buf.appendSlice(a, " -> ");
+        try describeType(a, buf, t.result(), depth + 1);
+    }
+}
+
+pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred) ![]const m.Module {
+    var c = Check{ .a = a, .d = d, .mods = modules, .scopes = try a.alloc(Scope, modules.len), .inferred = inferred };
     const out = try a.alloc(m.Module, modules.len + 1);
     var functions: List(*Function) = .empty;
     for (modules, c.scopes, 0..) |mod, *scope, i| {
@@ -789,7 +824,11 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Modul
         // sema.lower. Source names must be unique even for unused schemes.
         for (mod.types) |t| {
             const name = try fmt(a, "0:{s}.{s}", .{ mod.name, t.name });
-            if (collection(t.name) != null or c.data.contains(name)) return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
+            if (c.data.get(name)) |old| {
+                d.original = old.decl.loc;
+                return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
+            }
+            if (collection(t.name) != null) return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
             for ([_]Str{ "Int", "String", "Bool", "Nil", "Result" }) |n| if (eq(n, t.name)) return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
             const params = try a.alloc(Ty, t.params.len);
             for (t.params, params, 0..) |n, *param, j| {
@@ -808,26 +847,34 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Modul
             for (t.variants) |v| {
                 if (!constructor(v.name)) return d.fail(v.loc, "variant names must start with an uppercase letter", .{});
                 if (v.fields.len > 64) return d.fail(v.loc, "at most 64 fields per variant", .{});
-                if (scope.values.contains(v.name)) return d.fail(v.loc, "duplicate declaration '{s}'", .{v.name});
+                if (scope.values.get(v.name)) |old| {
+                    d.original = old.loc;
+                    return d.fail(v.loc, "duplicate declaration '{s}'", .{v.name});
+                }
                 for ([_]Str{ "Ok", "Error", "True", "False", "Nil" }) |n| if (eq(n, v.name)) return d.fail(v.loc, "duplicate declaration '{s}'", .{v.name});
                 const args = try a.alloc(Ty, v.fields.len + 1);
                 for (v.fields, 0..) |field, j| args[j] = try c.annotation(i, null, result.args, field);
                 args[v.fields.len] = result;
-                try scope.values.put(a, v.name, .{ .sig = try c.ty("fn", args), .public = t.public });
+                try scope.values.put(a, v.name, .{ .loc = v.loc, .sig = try c.ty("fn", args), .public = t.public });
             }
         }
         for (mod.functions) |decl| {
             if (constructor(decl.name)) return d.fail(decl.loc, "function names cannot start with an uppercase letter", .{});
-            if (scope.values.contains(decl.name)) return d.fail(decl.loc, "duplicate declaration '{s}'", .{decl.name});
+            if (scope.values.get(decl.name)) |old| {
+                d.original = old.loc;
+                return d.fail(decl.loc, "duplicate declaration '{s}'", .{decl.name});
+            }
             const f = try a.create(Function);
             f.* = .{ .mod = i, .decl = decl, .sig = undefined };
             f.sig = try c.signature(f, decl.params, decl.result, decl.public);
-            try scope.values.put(a, decl.name, .{ .sig = f.sig, .public = decl.public, .target = f });
+            if (inferred) |types| try types.put(a, decl.name.ptr, f.sig.result());
+            try scope.values.put(a, decl.name, .{ .loc = decl.loc, .sig = f.sig, .public = decl.public, .target = f });
             try functions.append(a, f);
         }
     }
     try c.checkGrowth();
     for (functions.items) |f| if (!f.done) try c.infer(f);
+    if (inferred != null) return modules;
     // Enqueue before expanding, so recursive calls reuse their own instance.
     // Check otherwise unused definitions too (including match coverage).
     var next: usize = 0;

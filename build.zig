@@ -66,6 +66,12 @@ pub fn build(b: *std.Build) void {
     cli.addImport("flint", compiler);
     const exe = b.addExecutable(.{ .name = "flint", .root_module = cli });
     b.installArtifact(exe);
+    b.installDirectory(.{
+        .source_dir = b.path("src"),
+        .install_dir = .lib,
+        .install_subdir = "flint",
+        .include_extensions = &.{".fl"},
+    });
     const tests = b.step("test", "Run compiler, runtime and integration tests");
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = compiler })).step);
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
@@ -138,12 +144,18 @@ pub fn build(b: *std.Build) void {
         "tests/tasks.py",         "tests/args.py",          "tests/lookup.py",
         "tests/clock.py",         "tests/projects.py",      "tests/clean.py",
         "tests/relink.py",        "tests/ranges.py",        "tests/generic_types.py",
-        "tests/generic_tasks.py", "tests/stdlib.py",        "tests/lsp.py",
+        "tests/generic_tasks.py", "tests/stdlib.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);
         tests.dependOn(&integration.step);
     }
+    // Exercise the installed layout without depending on the install prefix.
+    const layout = b.addWriteFiles();
+    _ = layout.addCopyDirectory(b.path("src"), "lib/flint", .{ .include_extensions = &.{".fl"} });
+    const lsp = b.addSystemCommand(&.{ "python3", "tests/lsp.py" });
+    lsp.addFileArg(layout.addCopyFile(exe.getEmittedBin(), "bin/flint"));
+    tests.dependOn(&lsp.step);
     const reference = b.addExecutable(.{ .name = "frontend-reference", .root_module = b.createModule(.{
         .root_source_file = b.path("src/frontend_reference.zig"),
         .target = target,

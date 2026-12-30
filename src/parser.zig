@@ -89,36 +89,74 @@ pub const Lexer = struct {
         t.text = start[0 .. start.len - l.rest.len];
         return t;
     }
+
+    // A bad lookahead after '}' must not discard the preceding declaration.
+    // Return an invalid token, then resume after the offending line, even
+    // when an unfinished string made the lexer read to EOF.
+    pub fn nextRecovering(l: *Lexer) Error!Token {
+        const before = l.*;
+        return l.next() catch |err| {
+            if (err != error.InvalidProgram) return err;
+            const bad = l.d.location.?;
+            l.* = before;
+            while (l.loc.line <= bad.line) {
+                const end = std.mem.findScalar(u8, l.rest, '\n') orelse {
+                    l.rest = "";
+                    break;
+                };
+                l.rest = l.rest[end + 1 ..];
+                l.loc.line += 1;
+                l.loc.column = 1;
+            }
+            return .{ .loc = bad, .text = "", .kind = .symbol, .after_newline = true };
+        };
+    }
 };
 
 pub fn parse(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: Str, source: Str) !model.Module {
+    return parseModule(a, d, name, path, source, false);
+}
+
+pub fn parseModule(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: Str, source: Str, recover: bool) !model.Module {
     const start = Loc{ .path = path, .line = 1, .column = 1 };
-    var p = Parser{ .a = a, .lexer = .{ .rest = source, .loc = start, .d = d }, .tok = undefined };
-    p.tok = try p.lexer.next();
-    var imports: List(model.Import) = .empty;
-    var types: List(model.TypeDecl) = .empty;
-    var functions: List(model.FnDecl) = .empty;
+    var p = Parser{ .a = a, .lexer = .{ .rest = source, .loc = start, .d = d }, .tok = undefined, .recover = recover };
+    try p.advance();
+    var decls: Declarations = .{};
     while (p.tok.kind != .eof) {
+        const first = p.tok.loc;
+        decls.parseOne(&p) catch |err| {
+            if (!recover or err != error.InvalidProgram) return err;
+            if (p.tok.loc.line == first.line and p.tok.loc.column == first.column) try p.advance();
+            while (p.tok.kind != .eof and !p.at("import") and !p.at("pub") and !p.at("type") and !p.at("fn") and !p.at("@")) try p.advance();
+        };
+    }
+    return .{ .name = name, .path = path, .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items };
+}
+
+const Declarations = struct {
+    imports: List(model.Import) = .empty,
+    types: List(model.TypeDecl) = .empty,
+    functions: List(model.FnDecl) = .empty,
+
+    fn parseOne(decls: *Declarations, p: *Parser) Error!void {
         if (try p.take("import")) {
             const loc = p.tok.loc;
             const path_name = try p.qualified("/");
             if (eql(u8, path_name, "flint/task")) p.tasks = true;
-            try imports.append(a, .{ .loc = loc, .name = path_name });
-            continue;
+            return decls.imports.append(p.a, .{ .loc = loc, .name = path_name });
         }
         const annotated = p.at("@");
         const attrs = try p.attributes(true);
         const public = try p.take("pub");
         if (!annotated and try p.take("type")) {
-            try types.append(a, try p.typeDecl(public));
+            try decls.types.append(p.a, try p.typeDecl(public));
         } else if (try p.take("fn")) {
             const decl = try p.function(public, attrs);
             try p.checkDepth(decl.body, 0);
-            try functions.append(a, decl);
-        } else return d.fail(p.tok.loc, "expected a declaration", .{});
+            try decls.functions.append(p.a, decl);
+        } else return p.lexer.d.fail(p.tok.loc, "expected a declaration", .{});
     }
-    return .{ .name = name, .path = path, .imports = imports.items, .types = types.items, .functions = functions.items };
-}
+};
 
 const Parser = struct {
     a: std.mem.Allocator,
@@ -126,6 +164,7 @@ const Parser = struct {
     tok: Token,
     depth: usize = 0,
     tasks: bool = false,
+    recover: bool = false,
 
     const max_depth = 256;
 
@@ -156,7 +195,7 @@ const Parser = struct {
     }
 
     fn advance(p: *Parser) Error!void {
-        p.tok = try p.lexer.next();
+        p.tok = if (p.recover) try p.lexer.nextRecovering() else try p.lexer.next();
     }
 
     fn at(p: *Parser, text: Str) bool {
