@@ -2,14 +2,16 @@
 
 This grammar follows [Flint’s parser](../src/parser.zig). It preserves the syntax you edit, including pipelines, `use` statements and task groups. The compiler still checks rules that need project context, such as whether a module imports `flint/task` or can declare an empty runtime stub.
 
-Run these commands from `tree-sitter-flint` with Node.js, a C compiler, Python 3 and the Tree-sitter CLI (tested with 0.25.10):
+Build and test the parser from `tree-sitter-flint` with a C compiler, Python 3 and the Tree-sitter CLI. The checked-in grammar lets you build without Node.js:
 
 ```sh
-tree-sitter generate
+tree-sitter generate src/grammar.json
 tree-sitter test
 python3 -B test/fixtures.py
 tree-sitter parse --quiet --stat ../src/*.fl ../compiler/src/*.fl ../examples/*/src/*.fl
 ```
+
+After editing `grammar.js`, run `tree-sitter generate` and commit `src/grammar.json` with it. Run `sh test/grammar.sh` to check that the files match without changing either file. Both commands need a JavaScript runtime. Use Node.js or set `TREE_SITTER_JS_RUNTIME=native` with a Tree-sitter CLI that includes QuickJS (tested with 0.27.1).
 
 The fixture check runs the positive syntax cases from [the compiler front-end tests](../tests/frontend.py) without building Flint. The corpus checks that incomplete calls, pipelines and case arms leave the next function intact.
 
