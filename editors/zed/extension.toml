@@ -1,6 +1,6 @@
 id = "flint"
 name = "Flint"
-version = "0.19.5"
+version = "0.19.6"
 schema_version = 1
 authors = ["Flint contributors"]
 description = "Flint syntax highlighting, snippets and language server."

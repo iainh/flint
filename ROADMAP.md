@@ -343,6 +343,12 @@ Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved fil
 - [x] Test the [receipt workflow](README.md#try-unsaved-changes) in [Neovim](README.md#neovim), [Helix](README.md#helix), [Zed](editors/zed) and [VS Code](editors/vscode). Supply setup instructions, `.fl` detection and snippets. Include a VS Code extension with a TextMate grammar and server restart command.
 - [x] Publish [end-to-end latency and peak memory](bench/editor.md) for receipt, the compiler, a large generated project and a project with C imports. Include incomplete syntax, multiple unsaved files and public signature changes. Expose checking costs and invalidation reasons on demand. Report startup separately from warm median and p95. Aim for warm p95 below 5 ms for hover and definition, 10 ms from edit to diagnostics, 20 ms for completion, 50 ms for references and 100 ms for rename.
 
+## 0.19.6 · Reduce diagnostic latency
+
+- [x] [Promote checked dependencies](compiler/src/editor.fl) when returning to a caller. [Reuse verified specializations](compiler/src/specialize.fl) while concrete calls match, and recheck worker transfers against current type definitions.
+- [x] Keep [checked Core](src/resident_core.zig) in memory for editor sessions. Reuse [contracts](src/contracts.zig) and [specialization plans](src/specialize.zig) for unchanged dependencies. [Check header contents and include candidates](src/c_probes.zig) before skipping Clang.
+- [x] [Measure](bench/editor.md) unchanged text and the first two caller edits after changing an unsaved dependency. [Test](tests/lsp.py) changes to visibility, suspension, worker transfers and result types.
+
 ## What measurements can change
 
 The [design experiments](DESIGN.md#what-the-prototype-must-demonstrate) use other tools and prototypes. They don't measure Flint. The [speed targets](DESIGN.md#7-what-counts-as-ultra-fast), including a private edit to a runnable executable in under 10 ms, are aspirations. **Publishing measurements is a gate. Hitting a particular time isn't.**

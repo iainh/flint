@@ -1,4 +1,42 @@
-# Flint 0.19.5 editor latency
+# Flint 0.19.6 editor latency
+
+On the compiler project, median repair time fell from **57.85 to 9.89 ms in self-hosted Flint** and **102.96 to 26.81 ms in Zig**. Neither meets the 10 ms target at p95. The largest change was the second caller edit on the generated project: Flint took 8.42 ms instead of 1,012 ms.
+
+## Returning to a caller no longer rebuilds the whole project
+
+These are matched runs of the [editor benchmark](editor.py) on the same 0.19.6 sources. Both `front` binaries built themselves. Each cell shows 0.19.5 → 0.19.6 in milliseconds. The driver now edits the caller **twice** before changing its import. This exposes a second rebuild on 0.19.5, so signature timings differ from the earlier single-edit sequence below.
+
+| Project and server | Repair median | Repair p95 | Unchanged median | Second caller median | Signature repair median |
+|---|---:|---:|---:|---:|---:|
+| Receipt, Zig | 0.32 → 0.24 | 0.59 → 0.31 | 0.23 → 0.18 | 0.33 → 0.23 | 0.27 → 0.20 |
+| Receipt, Flint | 0.76 → 0.84 | 0.94 → 1.00 | 0.83 → 0.68 | 7.70 → 0.89 | 1.01 → 0.82 |
+| Compiler, Zig | 102.96 → 26.81 | 104.54 → 36.66 | 114.07 → 25.14 | 108.10 → 42.09 | 104.70 → 42.28 |
+| Compiler, Flint | 57.85 → 9.89 | 61.10 → 12.71 | 53.58 → 8.88 | 445.11 → 27.61 | 325.46 → 150.42 |
+| Generated, Zig | 101.42 → 47.41 | 117.64 → 52.12 | 98.98 → 47.44 | 100.06 → 47.87 | 94.98 → 47.83 |
+| Generated, Flint | 7.37 → 6.83 | 8.97 → 7.77 | 6.68 → 6.37 | 1,012.36 → 8.42 | 617.98 → 11.45 |
+| Directory, Zig | 27.04 → 1.82 | 33.39 → 2.18 | 27.39 → 1.44 | n/a | n/a |
+
+[Flint](../compiler/src/editor.fl) keeps two dependency snapshots. When the editor returns to a caller, the checker extends the stable snapshot with the modules that have stopped changing. The [specializer](../compiler/src/specialize.fl) reuses the verified graph when the ordered calls into that snapshot still match, including concrete types. It still checks worker transfers. Switching back to the compiler’s caller remains expensive: the first edit took 183 ms at the median and 236 ms at p95, compared with 193 and 203 ms before. The second edit fell to 28 and 31 ms.
+
+[Zig](../src/compiler.zig) reuses contracts and concrete specialization plans for unchanged dependencies. The [resident Core cache](../src/resident_core.zig) compares lowered syntax directly and discards numeric IDs when the declaration layout changes. The verifier still checks the complete program. For Directory, [header probes](../src/c_probes.zig) avoid repeated Clang launches when the driver, headers and include candidates still match. Setting `CPATH` restored full preprocessing.
+
+## The caches trade memory for faster checks
+
+Peak RSS covers the first benchmark session only, including navigation and both caller edits. Launch is one observation per binary, including initialization. The generated project ran 0.19.6 first, the others 0.19.5 first. File cache state can affect launch.
+
+| Project and server | Launch (ms) | Peak RSS (KiB) |
+|---|---:|---:|
+| Receipt, Zig | 19.93 → 2.98 | 4,372 → 4,636 |
+| Receipt, Flint | 30.74 → 12.73 | 4,228 → 4,152 |
+| Compiler, Zig | 146.93 → 131.32 | 85,468 → 88,596 |
+| Compiler, Flint | 530.41 → 506.83 | 46,164 → 47,792 |
+| Generated, Zig | 168.10 → 159.32 | 144,464 → 159,680 |
+| Generated, Flint | 1,065.30 → 1,128.37 | 127,324 → 128,928 |
+| Directory, Zig | 100.77 → 114.32 | 86,512 → 86,516 |
+
+In a separate 100-cycle run, each cycle introduced a type error, repaired it with a new integer and resent the same text. Between the first and last measured repairs, Linux `VmRSS` rose by 68 KiB on the compiler and 60 KiB on the generated project in Zig. It fell by 4 and 8 KiB respectively in Flint. This checks repeated edits in one file, not memory use across multiple projects.
+
+## The 0.19.5 baseline measured editor requests
 
 Both servers met the warm request targets on every supported project. **Diagnostics still miss 10 ms** on larger projects. In the compiler, repairing a private function took 102 ms at p95 in Zig and 56 ms in Flint. Repairing an imported public signature took 104 ms and 195 ms respectively.
 
@@ -169,7 +207,7 @@ After the last repair, the driver requests the same definition 21 times and veri
 
 The driver then requests completion, hover, rename and references at the same position, one character into the function name. It checks the expected name, every edit and reference range, and discards the first of 21 samples per method for warm timings. It doesn’t apply the rename.
 
-The incomplete edit ends in an unfinished expression. The two-buffer case edits a caller that depends on a function present only in an unsaved import. The signature cases change just that function’s return type from `Int` to `Bool` and back. The driver waits for both the unchanged caller’s error or clearance and the edited dependency’s clean diagnostic.
+The incomplete edit ends in an unfinished expression. After restoring the source, the driver sends the same text with a new version. The two-buffer case edits a caller that depends on a function present only in an unsaved import, then changes its integer again. The signature cases change just that function’s return type from `Int` to `Bool` and back. The driver waits for both the unchanged caller’s error or clearance and the edited dependency’s clean diagnostic.
 
 Three more sessions put definition, completion or semantic tokens first after each edit. Each session cycles three times through a valid edit, a type error, an unfinished function after the target, a repair, a saved dependency change and an unsaved dependency change. The last two cases also edit the caller. Directory has no local dependency, so it skips those cases. The driver moves declarations and adds unique functions to catch stale locations, completions and token ranges.
 
