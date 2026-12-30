@@ -2,16 +2,29 @@
 
 ## 0.18.4 reduces Clang memory and halves peak memory for large reads
 
-On the same 0.18.3 compiler project, `flint` emitted 32% less LLVM. Clang used 7% less peak memory and the median clean build took 4% less time. `front` emitted 6.5% less LLVM, but its median build took 1.5% longer. The build times overlap across versions, especially for `front`.
+On the same 0.18.3 compiler project, `flint` emitted 46% less LLVM and Clang used 15% less peak memory. `front --check` took 24% less time. Median clean builds improved by 3–4%, though individual build times overlap across versions.
 
 | Driver | LLVM bytes, 0.18.3 → 0.18.4 | Clang peak RSS (KiB) | Clean build (s) |
 |---|---:|---:|---:|
-| `flint build --release` | 5,981,714 → 4,089,681 | 164,844 → 153,036 | 4.83 → 4.63 |
-| `front --build` | 2,618,650 → 2,448,326 | 133,080 → 132,540 | 4.00 → 4.06 |
+| `flint build --release` | 5,981,714 → 3,258,433 | 164,776 → 139,388 | 4.28 → 4.17 |
+| `front --build` | 2,618,650 → 2,459,612 | 133,096 → 129,576 | 3.77 → 3.63 |
 
-The [Zig backend](../src/llvm_backend.zig) now emits `phi` instructions to select incoming values at branch joins. This removes temporary stack slots and the corresponding stores and loads. The [self-hosted backend](../compiler/src/llvm.fl) shares repeated literals and diagnostic paths, reducing string globals from 2,129 to 656. It keeps the two layouts separate even when their bytes match. All four modules passed LLVM verification and contained 386 `musttail` calls.
+The [Zig backend](../src/llvm_backend.zig) now passes values directly along single incoming edges and emits `phi` instructions only where control flow can arrive from multiple predecessors. This removed 29,220 of the initial candidate’s 31,810 `phi` instructions. The [self-hosted backend](../compiler/src/llvm.fl) shares repeated literals and diagnostic paths, reducing string globals from 2,129 to 656. It keeps the two layouts separate even when their bytes match.
 
-The [build samples](builds-184.csv) cover five shuffled pairs after one warm-up, with two workers on Linux x86-64. Each run removed the build directory and used Clang 19.1.7 at `-O2`. The median wall time includes a wrapper that saved the LLVM input and measured Clang with GNU time. Clang compiles and links in one invocation for `front`, which used the packaged runtime. Each resulting compiler checked the same project.
+The [build samples](builds-184.csv) cover five shuffled rounds after one warm-up, with two workers on Linux x86-64. Each round includes 0.18.3, the initial 0.18.4 candidate and the final candidate. Each run removed the build directory and used Clang 19.1.7 at `-O2`. The median wall time includes a wrapper that saved the LLVM input and measured Clang with GNU time. Clang compiles and links in one invocation for `front`, which used the packaged runtime. Each resulting compiler checked the same project. All six modules passed LLVM verification and contained 386 `musttail` calls.
+
+### The final three changes cut checking time and executable size
+
+The [contract checker](../compiler/src/contracts.fl) reuses completed proofs that a type’s fields can cross worker boundaries. It still checks the actual type arguments at every use. Both backends let LLVM optimize private functions across the module. `flint` preserves public symbols and the SQLite lookup callback that C calls by name. The executable sizes below refer to the compiler built from the frozen project, not the packaged toolchain.
+
+| Measurement | Initial 0.18.4 | Final 0.18.4 |
+|---|---:|---:|
+| `front --check` | 385.14 ms | 299.18 ms |
+| `front --llvm` | 554.28 ms | 477.60 ms |
+| `flint` clean build | 4.37 s | 4.17 s |
+| `front` clean build | 3.62 s | 3.63 s |
+| Executable built by `flint` | 1,009,240 bytes | 812,024 bytes |
+| Executable built by `front` | 642,656 bytes | 600,320 bytes |
 
 ### File and pipe reads no longer need a second full buffer
 
@@ -19,16 +32,16 @@ The [runtime](../src/runtime.c) reserves space for the byte array header and ter
 
 | Workload | 0.18.3 median / p95 (ms) | 0.18.4 median / p95 (ms) | Median peak RSS (KiB), earlier → updated |
 |---|---:|---:|---:|
-| File read | 52.18 / 55.84 | 31.30 / 34.53 | 66,886 → 34,200 |
-| Subprocess capture | 73.80 / 77.70 | 51.93 / 56.29 | 67,096 → 34,396 |
-| Map and fold, `flint` | 62.57 / 67.57 | 61.44 / 71.30 | 1,774 → 1,758 |
-| Map and fold, `front` | 53.87 / 60.89 | 53.77 / 58.78 | 1,764 → 1,766 |
-| Large list, `flint` | 130.26 / 137.45 | 128.55 / 136.81 | 62,608 → 62,612 |
-| Large list, `front` | 122.78 / 139.56 | 122.97 / 132.33 | 62,660 → 62,646 |
-| Check compiler (`front --check`) | 376.74 / 398.85 | 371.01 / 403.06 | 17,694 → 17,626 |
-| Emit compiler IR (`front --llvm`) | 553.16 / 577.16 | 542.37 / 571.60 | 20,258 → 20,112 |
+| File read | 53.55 / 66.78 | 31.34 / 40.99 | 66,924 → 34,206 |
+| Subprocess capture | 77.02 / 125.77 | 56.01 / 61.36 | 67,118 → 34,398 |
+| Map and fold, `flint` | 64.13 / 73.72 | 64.99 / 81.57 | 1,776 → 1,746 |
+| Map and fold, `front` | 55.10 / 62.57 | 55.43 / 59.36 | 1,754 → 1,764 |
+| Large list, `flint` | 131.97 / 144.63 | 130.04 / 152.10 | 62,604 → 62,608 |
+| Large list, `front` | 123.98 / 162.25 | 120.61 / 160.36 | 62,630 → 62,632 |
+| Check compiler (`front --check`) | 395.30 / 437.20 | 299.18 / 339.88 | 17,626 → 17,606 |
+| Emit compiler IR (`front --llvm`) | 569.06 / 651.43 | 477.60 / 532.47 | 20,256 → 20,096 |
 
-The [runtime samples](runtime-184.csv) use 20 shuffled pairs after one warm-up, seed 184 and the list sizes below. Cleanup now scans only the set bits in a box’s ownership mask. List timings changed little and both 650,000-item lists still coexist at peak. The samples also include the 32 MiB writer as a control.
+The [runtime samples](runtime-184.csv) use 20 shuffled rounds after one warm-up, seed 184 and the list sizes below. Cleanup now scans only the set bits in a box’s ownership mask. List timings changed little and both 650,000-item lists still coexist at peak. The samples also include the 32 MiB writer as a control.
 
 To repeat the reads, set `src` to each release’s `src` directory and run these commands from the 0.18.4 checkout. The input repeats all 256 byte values, including zero.
 

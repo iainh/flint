@@ -297,7 +297,8 @@ flint run
 
 ## 0.18.4 · Reduce LLVM size and input buffering
 
-- [x] [Emit LLVM phi nodes directly](src/llvm_backend.zig) and [check nested joins after arithmetic guards](tests/integration.py).
+- [x] [Reuse completed shareability proofs](compiler/src/contracts.fl) within a compilation and [check generic arguments at every use](tests/bootstrap.py).
+- [x] [Emit LLVM phi nodes only for multiple live predecessors](src/llvm_backend.zig) and [check nested joins after arithmetic guards](tests/integration.py). Keep private functions internal unless C calls them.
 - [x] [Pool repeated strings and diagnostic paths](compiler/src/llvm.fl) without mixing their layouts. [Measure clean builds and Clang memory](bench/bootstrap.md) at `-O2`.
 - [x] [Read files and subprocess output into the final byte buffer](src/runtime.c). [Check every byte](bench/read.c) and compare peak memory. Skip unowned fields when releasing boxes.
 
