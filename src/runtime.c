@@ -104,8 +104,10 @@ void fl_drop(Word owner) {
         } else {
             Box *box = (Box *)h;
             uint64_t mask = h->mask;
-            for (size_t i = 0; mask; i++, mask >>= 1) {
-                if (mask & 1) release((Header *)box->fields[i], &pending);
+            while (mask) {
+                unsigned i = __builtin_ctzll(mask);
+                mask &= mask - 1;
+                release((Header *)box->fields[i], &pending);
             }
         }
         free(h);
