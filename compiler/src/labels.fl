@@ -19,9 +19,9 @@ fn arrange(xs: List(a), labels: List(String), read: fn(a) -> Item(a), fill: Fill
         Named(n, _) -> found || n == label
         _ -> found
       } }) {
-        True -> Error(string.concat("duplicate label: ", label))
+        True -> Error(string.append("duplicate label: ", label))
         False -> case list.fold(labels, False, fn(found, n) { found || n == label }) {
-          False -> Error(string.concat("unknown label: ", label))
+          False -> Error(string.append("unknown label: ", label))
           True -> arrange(tail, labels, read, fill, [Named(label, value), ..named], rev)
         }
       }
@@ -49,7 +49,7 @@ fn complete(labels: List(String), named: List(Item(a)), positional: List(a), fil
         _ -> case positional {
           [x, ..rest] -> complete(tail, named, rest, fill, i + 1, [x, ..rev])
           [] -> case fill {
-            Required -> Error(string.concat("missing argument: ", label))
+            Required -> Error(string.append("missing argument: ", label))
             Omitted(make) -> complete(tail, named, [], fill, i + 1, [make(i), ..rev])
           }
         }
@@ -78,7 +78,7 @@ pub fn arguments(xs: List(syntax.Expr), labels: List(String)) -> Result(List(syn
   arrange(xs, labels, argument, Required, [], [])
 }
 
-pub fn slot(i: Int) -> String { string.concat("field$", int.to_string(i)) }
+pub fn slot(i: Int) -> String { string.append("field$", int.to_string(i)) }
 
 fn record(labels: List(String)) -> Bool { list.fold(labels, False, fn(found, n) { found || n != "" }) }
 

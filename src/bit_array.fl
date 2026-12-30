@@ -1,3 +1,7 @@
+import flint/list
+import flint/order
+import flint/writer
+
 pub opaque type BitArray { RawBits(Int) }
 pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 
@@ -34,6 +38,178 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 
 @no_suspend pub fn is_utf8(bits: BitArray) -> Bool {
   case to_string(bits) { Ok(_) -> True Error(_) -> False }
+}
+
+// Both alphabets encode whole bytes. A partial final byte is zero-filled
+// first, independently of whether the caller wants '=' in the output.
+@no_suspend pub fn base16_encode(input: BitArray) -> String {
+  writer.finish(encode(pad_to_bytes(input), from_string("0123456789ABCDEF"), 4, writer.new()))
+}
+
+@no_suspend pub fn base64_encode(input: BitArray, padding: Bool) -> String {
+  encode64(input, padding, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+}
+
+@no_suspend pub fn base64_url_encode(input: BitArray, padding: Bool) -> String {
+  encode64(input, padding, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+}
+
+@no_suspend fn encode64(input: BitArray, padding: Bool, alphabet: String) -> String {
+  let bytes = pad_to_bytes(input)
+  // Each group of three bytes supplies four six-bit indices. Complete only
+  // the last *index* with zero bits; '=' stands for the absent indices.
+  let #(extra, suffix) = case byte_size(bytes) % 3 {
+    1 -> #(4, "==")
+    2 -> #(2, "=")
+    _ -> #(0, "")
+  }
+  let out = encode(push_int(bytes, 0, extra, 1), from_string(alphabet), 6, writer.new())
+  writer.finish(case padding { True -> writer.write(out, suffix) False -> out })
+}
+
+// The alphabet contains one ASCII byte per digit. Index it directly rather
+// than importing string (which itself depends on this module).
+@no_suspend fn encode(bits: BitArray, alphabet: BitArray, width: Int, out: writer.Writer) -> writer.Writer {
+  case bits {
+    <<index:size(width), rest:bits>> -> {
+      let assert Ok(digit) = slice(alphabet, index, 1)
+      let assert Ok(text) = to_string(digit)
+      encode(rest, alphabet, width, writer.write(out, text))
+    }
+    _ -> out
+  }
+}
+
+@no_suspend pub fn base16_decode(input: String) -> Result(BitArray, Nil) {
+  decode16(from_string(input), [])
+}
+
+@no_suspend fn hex_digit(c: Int) -> Int {
+  case c {
+    _ if c >= 48 && c <= 57 -> c - 48
+    _ if c >= 65 && c <= 70 -> c - 65 + 10
+    _ if c >= 97 && c <= 102 -> c - 97 + 10
+    _ -> -1
+  }
+}
+
+// Collect small chunks and flatten once. Appending every decoded byte to
+// an immutable BitArray would repeatedly copy the entire output prefix.
+@no_suspend fn decode16(input: BitArray, chunks: List(BitArray)) -> Result(BitArray, Nil) {
+  case input {
+    <<>> -> Ok(concat(list.reverse(chunks)))
+    <<a, b, rest:bytes>> -> {
+      let high = hex_digit(a)
+      let low = hex_digit(b)
+      case high < 0 || low < 0 {
+        True -> Error(Nil)
+        False -> decode16(rest, [<<high:4, low:4>>, ..chunks])
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+@no_suspend pub fn base64_decode(encoded: String) -> Result(BitArray, Nil) {
+  decode64(from_string(encoded), False)
+}
+
+@no_suspend pub fn base64_url_decode(encoded: String) -> Result(BitArray, Nil) {
+  decode64(from_string(encoded), True)
+}
+
+// URL decoding accepts the standard alphabet too, just as replacing '-'
+// and '_' before ordinary base64 decoding would. The converse is not true.
+@no_suspend fn digit64(c: Int, url: Bool) -> Int {
+  case c {
+    _ if c >= 65 && c <= 90 -> c - 65
+    _ if c >= 97 && c <= 122 -> c - 97 + 26
+    _ if c >= 48 && c <= 57 -> c - 48 + 52
+    43 -> 62
+    47 -> 63
+    45 if url -> 62
+    95 if url -> 63
+    _ -> -1
+  }
+}
+
+// Gleam restores missing '=' signs using the original byte count, before
+// the decoder ignores ASCII whitespace. Count them without copying input.
+@no_suspend fn decode64(input: BitArray, url: Bool) -> Result(BitArray, Nil) {
+  let missing = (4 - byte_size(input) % 4) % 4
+  read64(input, url, 0, 0, missing, [])
+}
+
+// Pack four digits at a time. The first explicit '=' ends the data; only
+// whitespace and more padding are legal after it. A two- or three-digit
+// tail discards the low four or two bits that don't form a whole byte.
+@no_suspend fn read64(
+  input: BitArray, url: Bool, count: Int, value: Int, missing: Int, chunks: List(BitArray),
+) -> Result(BitArray, Nil) {
+  case input {
+    <<c, rest:bytes>> if c == 32 || c == 9 || c == 10 || c == 13 ->
+      read64(rest, url, count, value, missing, chunks)
+    <<c, rest:bytes>> if c != 61 -> {
+      case digit64(c, url) {
+        -1 -> Error(Nil)
+        digit if count == 3 -> read64(rest, url, 0, 0, missing, [<<value:18, digit:6>>, ..chunks])
+        digit -> read64(rest, url, count + 1, value * 64 + digit, missing, chunks)
+      }
+    }
+    _ -> case count, padding_count(input, missing) {
+      0, 0 -> Ok(concat(list.reverse(chunks)))
+      2, 2 -> Ok(concat(list.reverse([<<(value / 16)>>, ..chunks])))
+      3, 1 -> Ok(concat(list.reverse([<<(value / 4):16>>, ..chunks])))
+      _, _ -> Error(Nil)
+    }
+  }
+}
+
+@no_suspend fn padding_count(input: BitArray, count: Int) -> Int {
+  case input {
+    <<>> -> count
+    <<61, rest:bytes>> -> padding_count(rest, count + 1)
+    <<c, rest:bytes>> if c == 32 || c == 9 || c == 10 || c == 13 -> padding_count(rest, count)
+    _ -> -1
+  }
+}
+
+// Compare complete bytes lexicographically. When one side has fewer than
+// eight bits left, Gleam compares the remaining unsigned values, breaking
+// ties by bit length. Do not right-pad a short value before comparing it.
+@no_suspend pub fn compare(a: BitArray, with b: BitArray) -> order.Order {
+  case a, b {
+    <<x, xs:bits>>, <<y, ys:bits>> -> case x == y {
+      True -> compare(xs, ys)
+      False -> case x < y { True -> order.Lt False -> order.Gt }
+    }
+    _, _ -> {
+      case tail_value(a), tail_value(b) {
+        x, y if x < y -> order.Lt
+        x, y if x > y -> order.Gt
+        _, _ -> case bit_size(a), bit_size(b) {
+          n, m if n < m -> order.Lt
+          n, m if n > m -> order.Gt
+          _, _ -> order.Eq
+        }
+      }
+    }
+  }
+}
+
+// At least one operand fits in seven bits, so any larger value can be
+// represented by 128. Skip leading zeroes even on arbitrarily long inputs.
+@no_suspend fn tail_value(bits: BitArray) -> Int {
+  case bits {
+    <<0:1, rest:bits>> -> tail_value(rest)
+    <<_:8, _:bits>> -> 128
+    <<>> -> 0
+    _ -> {
+      let size = bit_size(bits)
+      let assert <<value:size(size)>> = bits
+      value
+    }
+  }
 }
 
 // Segment operations used by both compilers. Reads return a shared view of

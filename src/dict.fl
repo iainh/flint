@@ -127,7 +127,7 @@ fn next(bit: Int) -> Int {
 }
 
 @no_suspend
-pub fn get(from d: Dict(k, v), get item: k) -> Result(v, Nil) {
+pub fn get(d: Dict(k, v), item: k) -> Result(v, Nil) {
   case d {
     DictRoot(root) -> lookup(root, item, hash(item), 1)
   }

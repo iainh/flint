@@ -152,7 +152,7 @@ fn selectable(w: Window, functions: List(syntax.Function)) -> Bool {
 fn fresh(text: String, name: String, n: Int) -> String {
   case string.find(text, name) {
     Error(_) -> name
-    _ -> fresh(text, string.concat("extracted", int.to_string(n)), n + 1)
+    _ -> fresh(text, string.append("extracted", int.to_string(n)), n + 1)
   }
 }
 
@@ -204,7 +204,7 @@ pub fn collect(files: List(navigation.File), uri: String, file: String, text: St
     let end = actions.offset(text, c, d)
     case start < end {
       False -> []
-      True -> case string.slice(text, start, end - start) {
+      True -> case string.byte_slice(text, start, end - start) {
         Error(_) -> []
         Ok(value) -> {
           let data = bytes.from_string(text)

@@ -34,7 +34,7 @@ fn conflict(x: Effects, bound: Effects) -> String {
   } }
 }
 fn suspension(b: Bool) -> String { case b { True -> " may suspend in a @no_suspend context" False -> "" } }
-fn qualified(owner: String, name: String) -> String { owner |> string.concat(".") |> string.concat(name) }
+fn qualified(owner: String, name: String) -> String { owner |> string.append(".") |> string.append(name) }
 fn forward(owner: String, params: List(syntax.Param)) -> Bool {
   case either(owner == "flint/list", owner == "flint/result") {
     False -> False
@@ -51,7 +51,7 @@ fn exports(jobs: List(Job), library: Bool, found: Bool) -> Result(Bool, String) 
       let reason = case library { False -> "C exports require the Zig compiler" True -> "C exports must be public" }
       case both(library, public) {
         True -> exports(rest, library, True)
-        False -> case at { syntax.Loc(l, c) -> Error(syntax.diagnostic("src/" |> string.concat(owner) |> string.concat(".fl"), syntax.Problem(l, c, reason))) }
+        False -> case at { syntax.Loc(l, c) -> Error(syntax.diagnostic("src/" |> string.append(owner) |> string.append(".fl"), syntax.Problem(l, c, reason))) }
       }
     }
     [_, ..rest] -> exports(rest, library, found)
@@ -234,7 +234,7 @@ fn check_job(job: Job, world: World) -> Result(Checked, String) {
             }
           }
         }
-        _ -> Error(string.concat("missing contract for ", id))
+        _ -> Error(string.append("missing contract for ", id))
       } }
     }
   }
@@ -249,7 +249,7 @@ fn check_rows(rows: List(Effects), env: Env, at: syntax.Loc, name: String, ps: L
         Error(e) -> Error(e)
         Ok(State(actual, _, refs)) -> case conflict(actual, row) {
           "" -> case tail { [] -> Ok(State(actual, [], refs)) _ -> check_rows(tail, env, at, name, ps, ret, body, forwards) }
-          reason -> Error(diagnostic(env, at, quote(name) |> string.concat(reason)))
+          reason -> Error(diagnostic(env, at, quote(name) |> string.append(reason)))
         }
       }
     }
@@ -333,10 +333,10 @@ type Env { Env(World, String, List(syntax.Import), Int, List(Binding)) }
 type Capture { Capture(Int, String, Transfer) }
 type State { State(Effects, List(Capture), List(String)) }
 type Eval { Eval(Value, State) }
-fn quote(name: String) -> String { "'" |> string.concat(name) |> string.concat("'") }
+fn quote(name: String) -> String { "'" |> string.append(name) |> string.append("'") }
 fn diagnostic(env: Env, at: syntax.Loc, message: String) -> String {
   case env { Env(_, owner, _, _, _) -> case at { syntax.Loc(l, c) ->
-    syntax.diagnostic("src/" |> string.concat(owner) |> string.concat(".fl"), syntax.Problem(l, c, message))
+    syntax.diagnostic("src/" |> string.append(owner) |> string.append(".fl"), syntax.Problem(l, c, message))
   } }
 }
 fn witness(a: String, b: String) -> String { case a { "" -> b _ -> a } }
@@ -594,11 +594,11 @@ fn parameters(env: Env, ps: List(syntax.Param), ts: List(syntax.Ref), forwards: 
 fn escape(loan: String, dest: String) -> String {
   case loan {
     "" -> ""
-    _ -> "borrowed or @noescape value " |> string.concat(quote(loan)) |> string.concat(" escapes through ")
-      |> string.concat(dest) |> string.concat(" (possibly captured by a closure)")
+    _ -> "borrowed or @noescape value " |> string.append(quote(loan)) |> string.append(" escapes through ")
+      |> string.append(dest) |> string.append(" (possibly captured by a closure)")
   }
 }
-fn nested_error(reason: String) -> String { case reason { "" -> "" _ -> string.concat("'nested callback'", reason) } }
+fn nested_error(reason: String) -> String { case reason { "" -> "" _ -> string.append("'nested callback'", reason) } }
 fn erased(v: Value) -> String {
   case v { Value(_, t, _, _, _, _, bad) -> nested_error(witness(bad, nested(t, syntax.Inferred))) }
 }
@@ -635,7 +635,7 @@ fn expr(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
           "" -> value
           bad -> Error(diagnostic(env, syntax.expr_loc(e), nested_error(bad)))
         }
-        bad -> Error(diagnostic(env, syntax.expr_loc(e), string.concat("'callback'", bad)))
+        bad -> Error(diagnostic(env, syntax.expr_loc(e), string.append("'callback'", bad)))
       }
     }
   }
@@ -648,7 +648,7 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     syntax.Name(at, name) -> case env { Env(_, _, _, depth, locals) -> {
       let found = resolve(env, locals, depth, name, state)
       case found { Eval(Value(_, _, target, _, _, _, _), _) -> case restricted(target) {
-        True -> Error(diagnostic(env, at, string.concat(name, " must be called directly")))
+        True -> Error(diagnostic(env, at, string.append(name, " must be called directly")))
         False -> Ok(found)
       } }
     } }
@@ -691,7 +691,7 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
       case checked { Eval(_, next) -> Ok(Eval(scalar(), next)) }
     }
     syntax.Call(_, "echo$", [x, ..messages]) -> {
-      // Like io.eprintln, synchronous output cannot occupy a CPU permit.
+      // Like io.println_error, synchronous output cannot occupy a CPU permit.
       let start = case env { Env(World(_, _, permits, _), _, _, _, _) -> include(state, Effects(permits, False)) }
       use checked <- result.try(eval(env, x, expected, start))
       case checked { Eval(v, next) -> case messages {
@@ -927,14 +927,14 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
             True -> case safe {
               Shareable -> ""
               NativeCapture -> "'captured callback' requires @native_only placement; expected shareable captures"
-              Unknown -> string.concat(name, " requires a callback with proven shareable captures")
+              Unknown -> string.append(name, " requires a callback with proven shareable captures")
             }
             False -> ""
           }
           let lost = case callback(slot) {
             True -> ""
             False -> case both(forwards == False, conflict(e, Effects(False, True)) != "") {
-              True -> string.concat("cannot erase @native_only placement through ", quote(name))
+              True -> string.append("cannot erase @native_only placement through ", quote(name))
               False -> erased(v)
             }
           }

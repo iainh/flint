@@ -31,13 +31,13 @@ fn show(id: Int) -> Int {
   case lookup(id) {
     Ok(name) -> { io.println(name) 0 }
     Error(sqlite.NoRow) -> { io.println("not found") 0 }
-    Error(sqlite.NullColumn) -> { io.eprintln("null name") 1 }
-    Error(sqlite.InvalidUtf8) -> { io.eprintln("invalid UTF-8") 1 }
-    Error(sqlite.OpenFailed(msg)) -> { io.eprintln(msg) 1 }
-    Error(sqlite.PrepareFailed(msg)) -> { io.eprintln(msg) 1 }
-    Error(sqlite.BindFailed(msg)) -> { io.eprintln(msg) 1 }
-    Error(sqlite.StepFailed(msg)) -> { io.eprintln(msg) 1 }
-    Error(sqlite.CleanupFailed(msg)) -> { io.eprintln(msg) 1 }
+    Error(sqlite.NullColumn) -> { io.println_error("null name") 1 }
+    Error(sqlite.InvalidUtf8) -> { io.println_error("invalid UTF-8") 1 }
+    Error(sqlite.OpenFailed(msg)) -> { io.println_error(msg) 1 }
+    Error(sqlite.PrepareFailed(msg)) -> { io.println_error(msg) 1 }
+    Error(sqlite.BindFailed(msg)) -> { io.println_error(msg) 1 }
+    Error(sqlite.StepFailed(msg)) -> { io.println_error(msg) 1 }
+    Error(sqlite.CleanupFailed(msg)) -> { io.println_error(msg) 1 }
   }
 }
 
@@ -46,8 +46,8 @@ pub fn main() -> Int {
   case io.read_line() {
     Ok(line) -> case int.parse(line) {
       Ok(id) -> show(id)
-      Error(_) -> { io.eprintln("invalid input") 1 }
+      Error(_) -> { io.println_error("invalid input") 1 }
     }
-    Error(_) -> { io.eprintln("invalid input") 1 }
+    Error(_) -> { io.println_error("invalid input") 1 }
   }
 }

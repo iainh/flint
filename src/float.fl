@@ -1,8 +1,122 @@
+import flint/order
+
+@no_suspend pub fn parse(text: String) -> Result(Float, Nil) {}
+@no_suspend pub fn to_string(value: Float) -> String {}
+@no_suspend pub fn random() -> Float {}
+
 @no_suspend pub fn max(a: Float, b: Float) -> Float {
   case a >. b { True -> a False -> b }
 }
 
+@no_suspend pub fn min(a: Float, b: Float) -> Float {
+  case a <. b { True -> a False -> b }
+}
+
+@no_suspend pub fn clamp(value: Float, min low: Float, max high: Float) -> Float {
+  max(min(low, high), min(value, max(low, high)))
+}
+
+@no_suspend pub fn compare(a: Float, with b: Float) -> order.Order {
+  case a <. b {
+    True -> order.Lt
+    False -> case a == b { True -> order.Eq False -> order.Gt }
+  }
+}
+
+@no_suspend pub fn loosely_equals(a: Float, with b: Float, tolerating tolerance: Float) -> Bool {
+  absolute_value(a -. b) <=. tolerance
+}
+
+@no_suspend pub fn loosely_compare(a: Float, with b: Float, tolerating tolerance: Float) -> order.Order {
+  case loosely_equals(a, b, tolerance) { True -> order.Eq False -> compare(a, b) }
+}
+
+@no_suspend pub fn absolute_value(value: Float) -> Float {
+  case value <. 0.0 { True -> negate(value) False -> value }
+}
+
 @no_suspend pub fn ceiling(x: Float) -> Float {}
+@no_suspend pub fn floor(x: Float) -> Float { negate(ceiling(negate(x))) }
+@no_suspend pub fn truncate(x: Float) -> Int {}
+
+// Test the fractional part instead of adding 0.5, which can itself round
+// to the next integer. Use magnitude so ties always go away from zero.
+@no_suspend fn nearest(x: Float) -> Float {
+  let magnitude = absolute_value(x)
+  let whole = floor(magnitude)
+  let rounded = case magnitude -. whole >=. 0.5 { True -> whole +. 1.0 False -> whole }
+  case x <. 0.0 { True -> negate(rounded) False -> rounded }
+}
+
+@no_suspend pub fn round(x: Float) -> Int { truncate(nearest(x)) }
+
+@no_suspend fn from_int(value: Int) -> Float {}
+@no_suspend fn do_power(base: Float, exponent: Float) -> Float {}
+@no_suspend fn do_log(value: Float) -> Float {}
+@no_suspend pub fn exponential(value: Float) -> Float {}
+
+@no_suspend pub fn to_precision(x: Float, precision: Int) -> Float {
+  // Keep the intermediate in Float: it may already be integral but too
+  // large for Int. Beyond 308 decimal places the scale itself overflows.
+  case precision < -308 {
+    True -> 0.0
+    False -> case precision > 308 {
+      True -> x
+      False -> {
+        let factor = do_power(10.0, absolute_value(from_int(precision)))
+        case precision < 0 {
+          True -> nearest(x /. factor) *. factor
+          False -> case absolute_value(x) *. factor >=. 4503599627370496.0 {
+            True -> x
+            False -> nearest(x *. factor) /. factor
+          }
+        }
+      }
+    }
+  }
+}
+
+@no_suspend pub fn power(base: Float, of exponent: Float) -> Result(Float, Nil) {
+  // Reject division by zero and non-real results before calling pow.
+  case base == 0.0 && exponent <. 0.0 || base <. 0.0 && ceiling(exponent) != exponent {
+    True -> Error(Nil)
+    False -> Ok(do_power(base, exponent))
+  }
+}
+
+@no_suspend pub fn square_root(value: Float) -> Result(Float, Nil) { power(value, 0.5) }
+
+@no_suspend pub fn logarithm(value: Float) -> Result(Float, Nil) {
+  case value <=. 0.0 { True -> Error(Nil) False -> Ok(do_log(value)) }
+}
+
+@no_suspend pub fn divide(value: Float, by divisor: Float) -> Result(Float, Nil) {
+  case divisor == 0.0 { True -> Error(Nil) False -> Ok(value /. divisor) }
+}
+
+@no_suspend pub fn modulo(value: Float, by divisor: Float) -> Result(Float, Nil) {
+  case divisor == 0.0 {
+    True -> Error(Nil)
+    False -> Ok(value -. floor(value /. divisor) *. divisor)
+  }
+}
+
+@no_suspend pub fn add(a: Float, b: Float) -> Float { a +. b }
+@no_suspend pub fn subtract(a: Float, b: Float) -> Float { a -. b }
+@no_suspend pub fn multiply(a: Float, b: Float) -> Float { a *. b }
+@no_suspend pub fn negate(value: Float) -> Float { -1.0 *. value }
+
+@no_suspend pub fn sum(numbers: List(Float)) -> Float { sum_loop(numbers, 0.0) }
+
+@no_suspend fn sum_loop(numbers: List(Float), acc: Float) -> Float {
+  case numbers { [] -> acc [x, ..xs] -> sum_loop(xs, acc +. x) }
+}
+
+@no_suspend pub fn product(numbers: List(Float)) -> Float { product_loop(numbers, 1.0) }
+
+@no_suspend fn product_loop(numbers: List(Float), acc: Float) -> Float {
+  case numbers { [] -> acc [x, ..xs] -> product_loop(xs, acc *. x) }
+}
 
 // The self-hosted parser stores binary64 literals as one Core word.
 @no_suspend pub fn literal_bits(text: String) -> Result(Int, Nil) {}

@@ -184,11 +184,18 @@ pub const Embedded = struct {
     fn get(self: *Embedded, d: *m.Diagnostic, comptime name: Str, comptime text: Str) !m.Module {
         if (self.modules.get(name)) |mod| return mod;
         const a = self.arena.allocator();
-        const mod = try parse(a, d, name, "<" ++ name ++ ">", text);
+        var mod = try parse(a, d, name, "<" ++ name ++ ">", text);
+        if (mod.needs_bits) try addBits(a, &mod);
         try self.modules.put(a, name, mod);
         return mod;
     }
 };
+
+// Syntax-generated calls cannot be shadowed by a user's module alias.
+fn addBits(a: A, mod: *m.Module) !void {
+    const imp = m.Import{ .loc = .{ .path = mod.path, .line = 1, .column = 1 }, .name = "flint/bit_array", .alias = "bits$" };
+    mod.imports = try std.mem.concat(a, m.Import, &.{ mod.imports, &.{imp} });
+}
 
 pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const c.Library, embedded: *Embedded) !Bindings {
     const imports = try a.alloc(Import, libs.len);
@@ -235,11 +242,8 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         }
         var mod = source;
         if (source.needs_bits) {
-            // The parser's unspellable qualifier cannot shadow a user's
-            // bit_array variable, module alias, or explicitly imported name.
-            const imp = m.Import{ .loc = .{ .path = source.path, .line = 1, .column = 1 }, .name = "flint/bit_array", .alias = "bits$" };
-            mod.imports = try std.mem.concat(a, m.Import, &.{ source.imports, &.{imp} });
-            try needed.put(a, imp.name, {});
+            try addBits(a, &mod);
+            try needed.put(a, "flint/bit_array", {});
         }
         const functions = try a.dupe(m.FnDecl, source.functions);
         for (functions) |*f| {
@@ -249,12 +253,20 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         mod.functions = functions;
         try modules.append(a, mod);
     }
-    // Visit dependants first so importing set also pulls in its dictionary.
-    inline for (m.embedded_modules) |name| {
-        if (needed.contains("flint/" ++ name)) {
-            const mod = try embedded.get(d, "flint/" ++ name, @embedFile(name ++ ".fl"));
-            for (mod.imports) |imp| try needed.put(a, imp.name, {});
-            try modules.append(a, mod);
+    // Library helpers can depend on each other (list.group builds a Dict,
+    // dict.to_list builds a List). Load each module once, in stable order.
+    var loaded: [m.embedded_modules.len]bool = @splat(false);
+    var changed = true;
+    while (changed) {
+        changed = false;
+        inline for (m.embedded_modules, 0..) |name, i| {
+            if (!loaded[i] and needed.contains("flint/" ++ name)) {
+                const mod = try embedded.get(d, "flint/" ++ name, @embedFile(name ++ ".fl"));
+                for (mod.imports) |imp| try needed.put(a, imp.name, {});
+                try modules.append(a, mod);
+                loaded[i] = true;
+                changed = true;
+            }
         }
     }
     if (raylib) try modules.append(a, try embedded.get(d, "raylib", @embedFile("raylib.fl")));

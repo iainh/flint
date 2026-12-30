@@ -263,8 +263,9 @@ const Body = struct {
             const vs = try b.arguments(loc, name, args, &.{ m.string, m.string });
             return b.emit(loc, m.string, .{ .call = .{ .target = .{ .builtin = .concat }, .args = vs } });
         }
-        if (eq(name, "hash$")) {
+        if (eq(name, "hash$") or eq(name, "inspect$")) {
             const vs = try b.arguments(loc, name, args, &.{ try b.c.node(.{ .unknown = loc }), m.string });
+            if (eq(name, "inspect$")) return b.emit(loc, m.string, .{ .call = .{ .target = .{ .foreign = "fl_inspect" }, .args = vs } });
             return b.emit(loc, m.int, .{ .call = .{ .target = .{ .foreign = "fl_hash" }, .args = vs } });
         }
         if (eq(name, "echo$")) {
@@ -954,7 +955,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             const out = if (f.body.data == .block and f.body.data.block.len == 0) blk: {
                 if (eq(mod.path, "<flint/int>")) if (std.meta.stringToEnum(m.Builtin, f.name)) |builtin|
                     break :blk try b.emit(f.body.loc, sig.result, .{ .call = .{ .target = .{ .builtin = builtin }, .args = params } });
-                if (eq(mod.path, "<flint/string>") and eq(f.name, "concat"))
+                if (eq(mod.path, "<flint/string>") and eq(f.name, "append"))
                     break :blk try b.emit(f.body.loc, sig.result, .{ .call = .{ .target = .{ .builtin = .concat }, .args = params } });
                 const target = if (eq(mod.path, "<flint/array>")) blk_array: {
                     // Strip the generic instance prefix, e.g. 0spec2_array_new.

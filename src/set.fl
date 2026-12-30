@@ -1,4 +1,5 @@
 import flint/dict
+import flint/list
 
 // Membership is the presence of a key. The dictionary shares untouched
 // branches with earlier selections (DESIGN §24).
@@ -29,4 +30,86 @@ pub fn delete(from s: Set(k), this item: k) -> Set(k) {
   case s {
     SetRoot(d) -> SetRoot(dict.delete(d, item))
   }
+}
+
+pub fn size(s: Set(k)) -> Int {
+  case s { SetRoot(d) -> dict.size(d) }
+}
+
+pub fn is_empty(s: Set(k)) -> Bool {
+  case s { SetRoot(d) -> dict.is_empty(d) }
+}
+
+pub fn to_list(s: Set(k)) -> List(k) {
+  case s { SetRoot(d) -> dict.keys(d) }
+}
+
+pub fn from_list(members: List(k)) -> Set(k) {
+  list.fold(members, new(), insert)
+}
+
+// Visit keys directly in dictionary fold order. Going via keys would
+// reverse the traversal and allocate an intermediate list.
+pub fn fold(over s: Set(k), from initial: a, with reducer: fn(a, k) -> a) -> a {
+  case s {
+    SetRoot(d) -> dict.fold(d, initial, fn(acc, key, _) { reducer(acc, key) })
+  }
+}
+
+pub fn each(s: Set(k), fun: fn(k) -> a) -> Nil {
+  fold(s, Nil, fn(_, item) { fun(item) Nil })
+}
+
+pub fn filter(in s: Set(k), keeping keep: fn(k) -> Bool) -> Set(k) {
+  case s {
+    SetRoot(d) -> SetRoot(dict.filter(d, fn(key, _) { keep(key) }))
+  }
+}
+
+// Insert into a fresh set so that distinct inputs can map to the same key.
+pub fn map(s: Set(k), with convert: fn(k) -> b) -> Set(b) {
+  fold(s, new(), fn(acc, item) { insert(acc, convert(item)) })
+}
+
+pub fn drop(from s: Set(k), drop unwanted: List(k)) -> Set(k) {
+  case s { SetRoot(d) -> SetRoot(dict.drop(d, unwanted)) }
+}
+
+pub fn take(from s: Set(k), keeping desired: List(k)) -> Set(k) {
+  case s { SetRoot(d) -> SetRoot(dict.take(d, desired)) }
+}
+
+// Walk the smaller set for union and intersection. On ties Gleam walks
+// the first operand and uses the second as the base for lookups or edits.
+fn by_size(first: Set(k), second: Set(k)) -> #(Set(k), Set(k)) {
+  case size(first) > size(second) {
+    True -> #(first, second)
+    False -> #(second, first)
+  }
+}
+
+pub fn union(of first: Set(k), and second: Set(k)) -> Set(k) {
+  let #(larger, smaller) = by_size(first, second)
+  fold(smaller, larger, insert)
+}
+
+pub fn intersection(of first: Set(k), and second: Set(k)) -> Set(k) {
+  let #(larger, smaller) = by_size(first, second)
+  take(larger, to_list(smaller))
+}
+
+pub fn difference(from first: Set(k), minus second: Set(k)) -> Set(k) {
+  drop(first, to_list(second))
+}
+
+pub fn is_subset(first: Set(k), of second: Set(k)) -> Bool {
+  size(intersection(first, second)) == size(first)
+}
+
+pub fn is_disjoint(first: Set(k), from second: Set(k)) -> Bool {
+  is_empty(intersection(first, second))
+}
+
+pub fn symmetric_difference(of first: Set(k), and second: Set(k)) -> Set(k) {
+  difference(union(first, second), intersection(first, second))
 }

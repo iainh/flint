@@ -1,0 +1,292 @@
+import flint/bytes
+import flint/int
+import flint/list
+import flint/option.{type Option, None, Some}
+import flint/string
+
+// Components are stored as written, not percent decoded. In particular, an
+// escaped slash is data within a segment, not a second path separator.
+pub type Uri {
+  Uri(scheme: Option(String), userinfo: Option(String), host: Option(String),
+      port: Option(Int), path: String, query: Option(String), fragment: Option(String))
+}
+
+pub const empty = Uri(None, None, None, None, "", None, None)
+
+// All delimiters below are single ASCII bytes. Their offsets are safe UTF-8
+// boundaries even when a combining mark follows the delimiter.
+fn cut(text: String, delimiter: String) -> #(String, Option(String)) {
+  case string.find(text, delimiter) {
+    Error(_) -> #(text, None)
+    Ok(i) -> {
+      let assert Ok(left) = string.byte_slice(text, 0, i)
+      let assert Ok(right) = string.byte_slice(text, i + 1, string.byte_length(text) - i - 1)
+      #(left, Some(right))
+    }
+  }
+}
+
+pub fn parse(uri_string: String) -> Result(Uri, Nil) {
+  // Peel off the suffixes first: '?' is ordinary text inside a fragment,
+  // and neither ':' nor '@' in the query belongs to the authority.
+  let #(before_fragment, fragment) = cut(uri_string, "#")
+  let #(head, raw_query) = cut(before_fragment, "?")
+  let query = case raw_query, fragment {
+    Some(""), Some(_) -> None
+    _, _ -> raw_query
+  }
+  let uri = Uri(..empty, query: query, fragment: fragment)
+  // Only a colon before the first slash introduces a scheme.
+  case cut(head, ":") {
+    #("", Some(_)) -> Error(Nil)
+    #(prefix, Some(rest)) -> case string.find(prefix, "/") {
+      Ok(_) -> parse_location(head, uri)
+      Error(_) -> parse_location(rest, Uri(..uri, scheme: Some(string.lowercase(prefix))))
+    }
+    _ -> parse_location(head, uri)
+  }
+}
+
+fn parse_location(text: String, uri: Uri) -> Result(Uri, Nil) {
+  case text {
+    "//" <> rest -> {
+      // An empty authority (file:///path) differs from no authority (file:/path).
+      let #(authority, suffix) = cut(rest, "/")
+      let path = case suffix { Some(s) -> "/" <> s None -> "" }
+      let #(userinfo, address) = case cut(authority, "@") {
+        #("", Some(addr)) -> #(None, addr)
+        #(user, Some(addr)) -> #(Some(user), addr)
+        _ -> #(None, authority)
+      }
+      parse_address(address, Uri(..uri, path: path, userinfo: userinfo))
+    }
+    _ -> Ok(Uri(..uri, path: text))
+  }
+}
+
+fn parse_address(address: String, uri: Uri) -> Result(Uri, Nil) {
+  // Keep IPv6 brackets in the host and do not mistake interior colons for
+  // the port separator. This does not validate the IP address itself.
+  case address {
+    "[" <> rest -> case cut(rest, "]") {
+      #(host, Some("")) -> Ok(Uri(..uri, host: Some("[" <> host <> "]")))
+      #(host, Some(":" <> port)) -> with_port(uri, "[" <> host <> "]", port)
+      _ -> Error(Nil)
+    }
+    _ -> case cut(address, ":") {
+      #(host, Some(port)) -> with_port(uri, host, port)
+      #(host, None) -> Ok(Uri(..uri, host: Some(host)))
+    }
+  }
+}
+
+fn with_port(uri: Uri, host: String, text: String) -> Result(Uri, Nil) {
+  // A bare colon is allowed. A sign is not, even if int.parse accepts it.
+  case text {
+    "" -> Ok(Uri(..uri, host: Some(host)))
+    "+" <> _ | "-" <> _ -> Error(Nil)
+    _ -> case int.parse(text) {
+      Ok(n) -> Ok(Uri(..uri, host: Some(host), port: Some(n)))
+      Error(_) -> Error(Nil)
+    }
+  }
+}
+
+pub fn to_string(uri: Uri) -> String {
+  let scheme = case uri.scheme { Some(s) -> s <> ":" None -> "" }
+  let authority = case uri.host {
+    None -> ""
+    Some(host) -> {
+      let user = case uri.userinfo { Some(u) -> u <> "@" None -> "" }
+      let port = case uri.port { Some(p) -> ":" <> int.to_string(p) None -> "" }
+      let slash = case uri.path { "" | "/" <> _ -> "" _ -> "/" }
+      "//" <> user <> host <> port <> slash
+    }
+  }
+  let query = case uri.query { Some(q) -> "?" <> q None -> "" }
+  let fragment = case uri.fragment { Some(f) -> "#" <> f None -> "" }
+  scheme <> authority <> uri.path <> query <> fragment
+}
+
+pub fn origin(uri: Uri) -> Result(String, Nil) {
+  case uri.scheme, uri.host {
+    Some(s), Some(_) if s == "http" || s == "https" -> {
+      let port = case s, uri.port {
+        "http", Some(80) -> None
+        "https", Some(443) -> None
+        _, _ -> uri.port
+      }
+      Ok(to_string(Uri(..empty, scheme: uri.scheme, host: uri.host, port: port)))
+    }
+    _, _ -> Error(Nil)
+  }
+}
+
+pub fn percent_encode(value: String) -> String {
+  encode(value, False)
+}
+
+fn encode(value: String, form: Bool) -> String {
+  // Walk backwards so each encoded byte can be prepended in constant time.
+  let octets = encode_loop(bytes.from_string(value), string.byte_length(value) - 1, form, [])
+  let assert Ok(data) = bytes.from_list(octets)
+  let assert Ok(text) = bytes.to_string(data)
+  text
+}
+
+fn encode_loop(data: bytes.Bytes, i: Int, form: Bool, acc: List(Int)) -> List(Int) {
+  case bytes.get_or(data, i, -1) {
+    -1 -> acc
+    b -> {
+      // encodeURIComponent leaves !'()*-._~ unescaped. A literal '+' is
+      // also safe outside forms; in a form it would decode to a space.
+      let next = case b {
+        33 | 39 | 40 | 41 | 42 | 45 | 46 | 95 | 126 -> [b, ..acc]
+        43 if !form -> [b, ..acc]
+        _ if b >= 48 && b <= 57 -> [b, ..acc]
+        _ if b >= 65 && b <= 90 -> [b, ..acc]
+        _ if b >= 97 && b <= 122 -> [b, ..acc]
+        _ -> [37, hex_digit(b / 16), hex_digit(b % 16), ..acc]
+      }
+      encode_loop(data, i - 1, form, next)
+    }
+  }
+}
+
+fn hex_digit(n: Int) -> Int {
+  case n < 10 { True -> n + 48 False -> n + 55 }
+}
+
+fn unhex(b: Int) -> Int {
+  case b {
+    _ if b >= 48 && b <= 57 -> b - 48
+    _ if b >= 65 && b <= 70 -> b - 55
+    _ if b >= 97 && b <= 102 -> b - 87
+    _ -> -1
+  }
+}
+
+pub fn percent_decode(value: String) -> Result(String, Nil) {
+  decode(bytes.from_string(value), 0, False, [])
+}
+
+fn decode(data: bytes.Bytes, i: Int, form: Bool, acc: List(Int)) -> Result(String, Nil) {
+  case bytes.get_or(data, i, -1) {
+    -1 -> {
+      // Validate the complete stream: a scalar may span several escapes.
+      let assert Ok(raw) = bytes.from_list(list.reverse(acc))
+      bytes.to_string(raw)
+    }
+    37 -> {
+      let hi = unhex(bytes.get_or(data, i + 1, -1))
+      let lo = unhex(bytes.get_or(data, i + 2, -1))
+      case hi < 0 || lo < 0 {
+        True -> Error(Nil)
+        False -> decode(data, i + 3, form, [hi * 16 + lo, ..acc])
+      }
+    }
+    43 if form -> decode(data, i + 1, form, [32, ..acc])
+    b -> decode(data, i + 1, form, [b, ..acc])
+  }
+}
+
+pub fn query_to_string(query: List(#(String, String))) -> String {
+  let pairs = list.map(query, fn(pair) {
+    let #(key, value) = pair
+    encode(key, True) <> "=" <> encode(value, True)
+  })
+  string.join(pairs, "&")
+}
+
+pub fn parse_query(query: String) -> Result(List(#(String, String)), Nil) {
+  parse_pairs(string.split(query, "&"), [])
+}
+
+fn parse_pairs(parts: List(String), acc: List(#(String, String))) -> Result(List(#(String, String)), Nil) {
+  case parts {
+    [] -> Ok(list.reverse(acc))
+    [part, ..rest] -> {
+      // Match Gleam's JS form parser: ignore empty keys, treat a missing
+      // value as empty and use only the first two unescaped '=' fields.
+      let #(key, value) = case string.split(part, "=") {
+        [k, v, ..] -> #(k, v)
+        _ -> #(part, "")
+      }
+      case key {
+        "" -> parse_pairs(rest, acc)
+        _ -> case decode(bytes.from_string(key), 0, True, []), decode(bytes.from_string(value), 0, True, []) {
+          Ok(k), Ok(v) -> parse_pairs(rest, [#(k, v), ..acc])
+          _, _ -> Error(Nil)
+        }
+      }
+    }
+  }
+}
+
+pub fn path_segments(path: String) -> List(String) {
+  list.reverse(resolve(string.split(path, "/"), []))
+}
+
+// The reversed stack never contains empty components, so '..' pops the
+// preceding real segment even across repeated separators, stopping at root.
+fn resolve(parts: List(String), stack: List(String)) -> List(String) {
+  case parts {
+    [] -> stack
+    ["", ..rest] | [".", ..rest] -> resolve(rest, stack)
+    ["..", ..rest] -> {
+      let parent = case stack { [] -> [] [_, ..tail] -> tail }
+      resolve(rest, parent)
+    }
+    [part, ..rest] -> resolve(rest, [part, ..stack])
+  }
+}
+
+fn normalise(path: String, base: Option(String)) -> String {
+  let #(root, stack) = case path, base {
+    "/" <> _, _ -> #("/", [])
+    _, None -> #("", [])
+    _, Some(parent) -> {
+      // Drop the last field before resolving dots: if the base ends in
+      // '/', that field is empty and the whole directory is retained.
+      let assert [_, ..dirs] = list.reverse(string.split(parent, "/"))
+      #("/", resolve(list.reverse(dirs), []))
+    }
+  }
+  // Unlike path_segments, a merged path must retain directory semantics:
+  // '/a/b/..' resolves to '/a/', not '/a'. Never turn an empty path into '/'.
+  let parts = string.split(path, "/")
+  case resolve(parts, stack) {
+    [] -> root
+    segments -> {
+      let output = case list.reverse(parts) {
+        ["", ..] | [".", ..] | ["..", ..] -> ["", ..segments]
+        _ -> segments
+      }
+      root <> string.join(list.reverse(output), "/")
+    }
+  }
+}
+
+fn prefer(first: Option(a), second: Option(a)) -> Option(a) {
+  case first { Some(_) -> first None -> second }
+}
+
+pub fn merge(base: Uri, relative: Uri) -> Result(Uri, Nil) {
+  case base.scheme, base.host {
+    Some(_), Some(_) -> case relative.scheme, relative.host {
+      Some(_), _ -> Ok(Uri(..relative, path: normalise(relative.path, None)))
+      None, Some(_) -> Ok(Uri(..relative, scheme: base.scheme, userinfo: None,
+        port: prefer(relative.port, base.port), path: normalise(relative.path, None)))
+      None, None -> {
+        // Only an empty path can inherit the base query. A fragment never
+        // carries over, and merging a reference discards base credentials.
+        let inherited = Uri(..base, userinfo: None, fragment: relative.fragment)
+        case relative.path {
+          "" -> Ok(Uri(..inherited, query: prefer(relative.query, base.query)))
+          path -> Ok(Uri(..inherited, path: normalise(path, Some(base.path)), query: relative.query))
+        }
+      }
+    }
+    _, _ -> Error(Nil)
+  }
+}

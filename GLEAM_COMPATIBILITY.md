@@ -16,9 +16,18 @@ Both compilers matched Gleam’s output for *Strings*, *Deprecations* and *Opaqu
 
 *Dict module* produced the same key-value pairs as Gleam before and after the edits, in a different order. *Todo* and *Panic* printed the same preceding output and failed with the same messages on lines 2 and 13 respectively. Both Flint compilers warn about each `todo` and exit with status 70 when the program reaches either expression.
 
-Both compilers matched Gleam’s output for *Bit arrays*. The [shared native tests](tests/bit_arrays.fl) also cover unaligned reads, signed fields with dynamic sizes, floating-point formats, UTF encodings and malformed inputs. Integer reads retain the low 64 bits. The `flint/bit_array` library still lacks base16, base64 and ordering functions.
+Both compilers matched Gleam’s output for *Bit arrays*. The [shared native tests](tests/bit_arrays.fl) also cover unaligned reads, signed fields with dynamic sizes, floating-point formats, UTF encodings and malformed inputs. Integer reads retain the low 64 bits. The [binary library tests](tests/stdlib_binary.fl) cover base16, base64, URL-safe base64, ordering and byte padding.
 
-Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. The three remaining lessons cover external functions, multiple targets and portable fallbacks.
+Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. Lessons 61–62 require foreign targets. Both compilers run lesson 63’s portable body after removing the foreign annotations. It still counts as a rejection in the complete-source total.
+
+## Portable standard library
+
+All 353 public functions in the 19 modules of `gleam_stdlib` 1.3.2 have `flint/` counterparts with matching names, argument counts and labels. The [bootstrap test](tests/bootstrap.py) builds seven clients together and runs the same assertions through both native compilers and the interpreter. These checks sample behaviour; they don’t prove equivalence for every input.
+
+- [Dynamic values](src/dynamic.fl) carry explicit tags. `1` and `1.0` stay distinct, as do strings and bit arrays. Construct values with `dynamic.int`, `dynamic.properties` and the other typed builders.
+- Five [decoder](src/dynamic/decode.fl) signatures narrow generic keys to strings: `field`, `optional_field`, `subfield`, `at` and `optionally_at`. In `decode.at(["ages", "1"], decode.int)`, `"1"` selects the second list or array element, or the literal key `"1"` in a dictionary. Use `decode.dict` for non-string keys.
+- [Strings](src/string.fl) use UTF-8 code units. `code_unit_size` counts bytes, whereas `length` and `slice` count extended grapheme clusters. Casing uses Unicode 17 default mappings without locale-specific rules.
+- [URI](src/uri.fl) query escaping follows the JavaScript reference. Parsing separates host and port but does not validate every IP address. Native programs use Flint’s C interface for foreign calls.
 
 ## Historical audit: Flint 0.19.4
 

@@ -58,8 +58,8 @@ type Diagnostic { Diagnostic(String, Int) }
 fn parse(src: Source) -> Result(Module, Diagnostic) {
   case src {
     Source(name, line) -> case line {
-      0 -> Ok(Module(string.concat("module:", name)))
-      _ -> Error(Diagnostic(string.concat("bad:", name), line))
+      0 -> Ok(Module(string.append("module:", name)))
+      _ -> Error(Diagnostic(string.append("bad:", name), line))
     }
   }
 }
@@ -78,7 +78,7 @@ fn parse(src: Source) -> Result(Module, Diagnostic) {
   case rows {
     Ok(xs) -> list.fold(xs, Nil, fn(_, x) { case x { Module(name) -> io.println(name) } })
     Error(task.ChildFailed(Diagnostic(name, line))) -> {
-      io.println(string.concat("child:", name))
+      io.println(string.append("child:", name))
       io.println_int(line)
     }
     Error(task.InvalidConcurrency(n)) -> io.println_int(n)
@@ -93,7 +93,7 @@ fn numbers() -> Result(List(Int), task.Failure(Int)) {
 // DESIGN §17: discard consumes the right, but the scope still joins the child.
 fn scoped(name: String) -> Result(Array(String), task.RuntimeFailure) {
   task.scope(fn(s) {
-    let first = task.start(s, fn() { string.concat(name, "!") })
+    let first = task.start(s, fn() { string.append(name, "!") })
     let unused = task.start(s, fn() { parse(Source(name, 42)) })
     task.discard(unused)
     case task.await(first) {
@@ -114,7 +114,7 @@ fn scoped(name: String) -> Result(Array(String), task.RuntimeFailure) {
   })
 }
 @native_only pub fn main() -> Nil {
-  let name = string.concat("al", "pha")
+  let name = string.append("al", "pha")
   let a = Source(name, 0)
   let b = Source("beta", 9)
   let c = Source("gamma", 0)
@@ -129,7 +129,7 @@ fn scoped(name: String) -> Result(Array(String), task.RuntimeFailure) {
     Ok(xs) -> list.fold(xs, Nil, fn(_, x) { io.println_int(x) })
     Error(_) -> io.println("numbers failed")
   }
-  case task.map_limit(["x", "yz"], fn(s) { string.concat(name, s) }, concurrency: 1) {
+  case task.map_limit(["x", "yz"], fn(s) { string.append(name, s) }, concurrency: 1) {
     Ok(xs) -> list.fold(xs, Nil, fn(_, x) { io.println(x) })
     Error(_) -> io.println("map failed")
   }

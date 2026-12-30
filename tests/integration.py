@@ -45,8 +45,8 @@ class Integration(unittest.TestCase):
         self.main.write_text('''import flint/io
 import flint/string
 pub fn main() -> Nil {
-  let x = string.concat("a", "b")
-  io.println(string.concat(echo x as x, x))
+  let x = string.append("a", "b")
+  io.println(string.append(echo x as x, x))
 }
 ''')
         self.compare('abab\n', 'src/main[.]fl:5 ab\n"ab"\n')
@@ -133,19 +133,19 @@ fn same(a: String, b: String) -> Bool { a == b }
 fn show(label: Label) -> String {
   case label {
     Empty -> "empty"
-    Text(s) -> string.concat(s, s)
+    Text(s) -> string.append(s, s)
   }
 }
 pub fn main() -> Nil {
   io.println_int(field.borrow() + str.eq_borrow())
   case Missing { Found(1, s) -> io.println(s) _ -> Nil }
-  let word = string.concat("hé", "!")
+  let word = string.append("hé", "!")
   io.println(show(Text(word)))
   io.println(word)
-  let a = string.concat("a\0", "x")
+  let a = string.append("a\0", "x")
   io.println(pick(Text(a), a))
-  io.println(pick(Text(a), string.concat("a\0", "y")))
-  case same(a, string.concat("a", "\0x")) { True -> io.println("equal") False -> Nil }
+  io.println(pick(Text(a), string.append("a\0", "y")))
+  case same(a, string.append("a", "\0x")) { True -> io.println("equal") False -> Nil }
   case int.parse("-42") {
     Ok(n) -> io.println_int(n)
     Error(_) -> io.println(show(Empty))
@@ -169,7 +169,7 @@ fn show(n: Int) -> Nil {
       False -> int.to_string(n - 5)
     }
   }
-  io.println(string.concat(text, original))
+  io.println(string.append(text, original))
 }
 pub fn main() -> Nil { show(4) show(-2) show(0) }
 ''')

@@ -46,12 +46,12 @@ pub fn after(ts: lexer.Cursor, issue: Problem) -> Problem {
 pub fn expect(ts: lexer.Cursor, s: String) -> Result(lexer.Cursor, Problem) {
   case text(ts) == s {
     True -> Ok(rest(ts))
-    False -> Error(problem(ts, string.concat("expected '", string.concat(s, "'"))))
+    False -> Error(problem(ts, string.append("expected '", string.append(s, "'"))))
   }
 }
 
 // Like Parser.tuple, use one unspellable single-variant type per arity.
-pub fn tuple_name(arity: Int) -> String { string.concat("Tuple$", int.to_string(arity)) }
+pub fn tuple_name(arity: Int) -> String { string.append("Tuple$", int.to_string(arity)) }
 
 pub fn tuple(ts: lexer.Cursor, parsed: Many(a), make: fn(Loc, String, List(a)) -> a) -> Result(Parsed(a), Problem) {
   case parsed { Many(fields, tail) -> {
@@ -193,7 +193,7 @@ fn parts(ts: lexer.Cursor, sep: String, prefix: writer.Writer) -> Result(Parsed(
 
 pub fn diagnostic(path: String, issue: Problem) -> String {
   case issue {
-    Problem(l, c, message) -> path |> string.concat(":") |> string.concat(int.to_string(l))
-      |> string.concat(":") |> string.concat(int.to_string(c)) |> string.concat(": ") |> string.concat(message)
+    Problem(l, c, message) -> path |> string.append(":") |> string.append(int.to_string(l))
+      |> string.append(":") |> string.append(int.to_string(c)) |> string.append(": ") |> string.append(message)
   }
 }

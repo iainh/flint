@@ -387,7 +387,7 @@ class LanguageServer(unittest.TestCase):
     def test_rename_shadowing(self):
         main = self.src / 'main.fl'
         source = ('import flint/string\nfn add(value: Int) -> Int { value + 1 }\n'
-                  'pub fn main() -> Int {\n  let note = string.concat("value", "!")\n'
+                  'pub fn main() -> Int {\n  let note = string.append("value", "!")\n'
                   '  let value = 3\n  let total = add(value)\n'
                   '  let value = value + total\n  value // value\n}\n')
         self.open(main, 1, source)
@@ -398,10 +398,10 @@ class LanguageServer(unittest.TestCase):
         self.assertCountEqual(edits[main.as_uri()], [
             {'range': token(source, 'value', i), 'newText': 'initial'} for i in (3, 4, 6)])
         for span, name in [(binding, 'total'), (binding, 'add'), (token(source, 'total'), 'value'),
-                           (token(source, 'add'), 'value'), (token(source, 'concat'), 'combine')]:
+                           (token(source, 'add'), 'value'), (token(source, 'append'), 'combine')]:
             with self.subTest(span=span, name=name):
                 self.assertIsNone(self.at('rename', main, span, newName=name))
-        self.assertIsNone(self.at('prepareRename', main, token(source, 'concat')))
+        self.assertIsNone(self.at('prepareRename', main, token(source, 'append')))
 
     def test_rename_type_and_constructor(self):
         dep = self.src / 'wrap.fl'
@@ -476,8 +476,8 @@ class LanguageServer(unittest.TestCase):
     def test_tokens_and_hints(self):
         main = self.src / 'main.fl'
         source = ('import flint/string\npub fn main() -> Nil {\n'
-                  '  let text = string.concat("é🪨", "b") let equal = text == "x"\n'
-                  '  let both = string.concat(text, text)\n  Nil\n}\n')
+                  '  let text = string.append("é🪨", "b") let equal = text == "x"\n'
+                  '  let both = string.append(text, text)\n  Nil\n}\n')
         self.open(main, 1, source)
         self.diagnostics(main, 1)
         doc = {'uri': main.as_uri()}
@@ -669,10 +669,10 @@ class LanguageServer(unittest.TestCase):
 
     def test_stdlib_definition(self):
         main = self.src / 'main.fl'
-        source = 'import flint/string\npub fn main() -> Int { let s = string.concat("a", "b") 0 }\n'
+        source = 'import flint/string\npub fn main() -> Int { let s = string.append("a", "b") 0 }\n'
         self.open(main, 1, source)
         self.diagnostics(main, 1)
-        uri, span = self.definition(main, token(source, 'concat'))
+        uri, span = self.definition(main, token(source, 'append'))
         target = urlsplit(uri)
         self.assertTrue(target.scheme, uri)
         self.assertNotEqual(uri, main.as_uri())
@@ -681,7 +681,7 @@ class LanguageServer(unittest.TestCase):
         else:
             self.assertIn('string', unquote(uri))
             text = (Path(__file__).resolve().parents[1] / 'src/string.fl').read_text()
-        self.assertTrue(contains(span, token(text, 'concat')['start']), span)
+        self.assertTrue(contains(span, token(text, 'append')['start']), span)
 
     def test_c_definition(self):
         if COMMAND == '--lsp':

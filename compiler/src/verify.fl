@@ -44,7 +44,7 @@ pub fn extend_index(base: Dict(String, core.Fun), fs: List(core.Fun)) -> Result(
     use table <- result.try(acc)
     case f {
       core.Fun(name, _, _, _) -> case dict.get(table, name) {
-        Ok(_) -> Error(string.concat("duplicate Core function: ", name))
+        Ok(_) -> Error(string.append("duplicate Core function: ", name))
         Error(_) -> Ok(dict.insert(table, name, f))
       }
     }
@@ -130,7 +130,7 @@ fn extend(ps: List(core.Param), env: List(core.Param)) -> Result(List(core.Param
         case found { True -> True False -> case p { core.Param(other, _) -> n == other } }
       })
       case duplicate {
-        True -> Error(string.concat("duplicate Core binding: ", n))
+        True -> Error(string.append("duplicate Core binding: ", n))
         False -> extend(rest, [core.Param(n, t), ..env])
       }
     }
@@ -139,7 +139,7 @@ fn extend(ps: List(core.Param), env: List(core.Param)) -> Result(List(core.Param
 
 fn local(ps: List(core.Param), name: String, t: core.Ty) -> Result(Nil, String) {
   case ps {
-    [] -> Error(string.concat("unbound Core local: ", name))
+    [] -> Error(string.append("unbound Core local: ", name))
     [core.Param(n, a), ..rest] -> case n == name {
       True -> require(same(t, a), "wrong Core local type")
       False -> local(rest, name, t)
@@ -149,8 +149,8 @@ fn local(ps: List(core.Param), name: String, t: core.Ty) -> Result(Nil, String) 
 
 fn target(fs: Dict(String, core.Fun), name: String, sig: core.Ty) -> Result(Nil, String) {
   case dict.get(fs, name) {
-    Ok(core.Fun(_, ps, t, _)) -> require(same(signature(ps, t), sig), string.concat("wrong Core signature: ", name))
-    Error(_) -> require(string.starts_with(name, "flint/"), string.concat("unknown Core function: ", name))
+    Ok(core.Fun(_, ps, t, _)) -> require(same(signature(ps, t), sig), string.append("wrong Core signature: ", name))
+    Error(_) -> require(string.starts_with(name, "flint/"), string.append("unknown Core function: ", name))
   }
 }
 
@@ -261,6 +261,13 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
         use _ <- result.try(require(same_args([text, text, text], list.map(xs, core.ty)), "wrong failure signature"))
         arguments(scope, xs)
       }
+      core.Direct("inspect$", xs) -> {
+        use _ <- result.try(require(case xs {
+          [_, core.Expr(_, core.Con("String", []), core.Text(_))] -> same(t, core.Con("String", []))
+          _ -> False
+        }, "wrong inspect signature"))
+        arguments(scope, xs)
+      }
       core.Direct("hash$", xs) -> {
         use _ <- result.try(require(case xs {
           [core.Expr(_, core.Con(_, _), _), core.Expr(_, core.Con("String", []), core.Text(_))] -> same(t, core.Con("Int", []))
@@ -346,10 +353,10 @@ pub fn check(functions: List(core.Fun), library: Bool, verified: Dict(String, co
   list.fold(functions, Ok(Nil), fn(acc, f) {
     use _ <- result.try(acc)
     case f { core.Fun(name, ps, t, body) -> {
-      use _ <- result.try(require(concrete(signature(ps, t)), string.concat("generic Core function: ", name)))
+      use _ <- result.try(require(concrete(signature(ps, t)), string.append("generic Core function: ", name)))
       use env <- result.try(extend(ps, []))
       result.map_error(expect(Scope(fs, env), body, t), fn(reason) {
-        name |> string.concat(": ") |> string.concat(reason)
+        name |> string.append(": ") |> string.append(reason)
       })
     } }
   })

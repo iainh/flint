@@ -56,7 +56,7 @@ fn offer(acc: List(String), uri: String, title: String, s: spans.Span, text: Str
 }
 
 fn add_import(acc: List(String), uri: String, target: String) -> List(String) {
-  offer(acc, uri, string.concat("Import ", target), spans.Span(0, 0, 0, 0), actions.join(["import ", target, "\n"]))
+  offer(acc, uri, string.append("Import ", target), spans.Span(0, 0, 0, 0), actions.join(["import ", target, "\n"]))
 }
 
 fn missing_import(ctx: Context, alias: String, name: String, acc: List(String)) -> List(String) {
@@ -116,14 +116,14 @@ fn unused(ctx: Context, used: Set(String), a: Int, b: Int, acc: List(String)) ->
     list.fold(imports, acc, fn(items, item) { case item { syntax.Import(syntax.Loc(line, _), target, alias, _) -> {
       // Require an exact import prefix: never delete comments, another
       // declaration on the same line, or a multi-line module path.
-      let prefix = string.concat("import ", target)
+      let prefix = string.append("import ", target)
       let start = actions.offset(text, line - 1, 0)
       let size = string.byte_length(prefix)
       let remove = case set.contains(used, alias) { True -> False False -> overlaps(a, b, start, start + size) }
       case remove {
         False -> items
         True -> {
-          case string.slice(text, start, size) {
+          case string.byte_slice(text, start, size) {
             Ok(s) -> case s == prefix {
               False -> items
               True -> {
@@ -131,7 +131,7 @@ fn unused(ctx: Context, used: Set(String), a: Int, b: Int, acc: List(String)) ->
                 let end = start + size
                 let after = case bytes.get_or(data, end, -1) { 13 -> end + 1 _ -> end }
                 let stop = case bytes.get_or(data, after, -1) { 10 -> after + 1 _ -> end }
-                offer(items, uri, string.concat("Remove unused import ", target), actions.span(text, start, stop), "")
+                offer(items, uri, string.append("Remove unused import ", target), actions.span(text, start, stop), "")
               }
             }
             _ -> items
@@ -149,7 +149,7 @@ fn placeholder(name: String) -> String {
 fn params(n: Int, prefix: String, acc: List(String)) -> String {
   case n {
     0 -> lsp_query.separated(acc, ", ")
-    _ -> params(n - 1, prefix, [string.concat(prefix, int.to_string(n)), ..acc])
+    _ -> params(n - 1, prefix, [string.append(prefix, int.to_string(n)), ..acc])
   }
 }
 
@@ -187,7 +187,7 @@ fn stub(ctx: Context, ts: lexer.Cursor, name: String, n: Int, is_type: Bool, res
             True -> actions.join(["\ntype ", name, case n { 0 -> "" _ -> actions.join(["(", params(n, "t", []), ")"]) }, " { ", name, " }\n"])
             False -> actions.join(["\nfn ", name, "(", params(n, "arg", []), ") {\n  // TODO: implement ", name, "\n  ", placeholder(result), "\n}\n"])
           }
-          offer(acc, uri, string.concat(case is_type { True -> "Create type " False -> "Create function " }, name), eof, body)
+          offer(acc, uri, string.append(case is_type { True -> "Create type " False -> "Create function " }, name), eof, body)
         }
       }
     }
@@ -216,16 +216,16 @@ fn variants(ctx: Context, first: String, seen: List(String)) -> List(String) {
   case ctx { Context(_, _, syntax.Module(owner, imports, _, _), modules, _) -> {
     let parts = string.split(first, ".")
     let target = case parts { [alias, _] -> imported(imports, alias) _ -> owner }
-    let prefix = case parts { [alias, _] -> string.concat(alias, ".") _ -> "" }
+    let prefix = case parts { [alias, _] -> string.append(alias, ".") _ -> "" }
     list.fold(modules, [], fn(out, m) { case m { syntax.Module(id, _, data, _) -> case target == id {
       False -> out
       True -> list.fold(data, out, fn(items, d) { case d { syntax.Data(_, _, syntax.TypeInfo(public, hidden, _), _, vs, _) -> {
-        let names = list.map(vs, fn(v) { case v { syntax.Variant(_, n, _, _, _) -> string.concat(prefix, n) } })
+        let names = list.map(vs, fn(v) { case v { syntax.Variant(_, n, _, _, _) -> string.append(prefix, n) } })
         let visible = target == owner || public && !hidden
         case case visible { True -> has(names, first) False -> False } {
           False -> items
           True -> list.fold_right(vs, items, fn(xs, v) { case v { syntax.Variant(_, n, fields, _, _) -> {
-            let name = string.concat(prefix, n)
+            let name = string.append(prefix, n)
             case has(seen, name) {
               True -> xs
               False -> case fields {

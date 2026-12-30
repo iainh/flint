@@ -1,6 +1,31 @@
+import flint/float
+import flint/order
+
 @no_suspend pub fn parse(text: String) -> Result(Int, Nil) {}
 @no_suspend pub fn to_string(value: Int) -> String {}
 @no_suspend pub fn random(limit: Int) -> Int {}
+@no_suspend pub fn to_float(value: Int) -> Float {}
+@no_suspend pub fn base_parse(text: String, base: Int) -> Result(Int, Nil) {}
+@no_suspend fn format_base(value: Int, base: Int) -> String {}
+
+@no_suspend pub fn to_base_string(value: Int, base: Int) -> Result(String, Nil) {
+  case base < 2 || base > 36 {
+    True -> Error(Nil)
+    False -> Ok(format_base(value, base))
+  }
+}
+
+@no_suspend pub fn to_base2(value: Int) -> String { format_base(value, 2) }
+@no_suspend pub fn to_base8(value: Int) -> String { format_base(value, 8) }
+@no_suspend pub fn to_base16(value: Int) -> String { format_base(value, 16) }
+@no_suspend pub fn to_base36(value: Int) -> String { format_base(value, 36) }
+
+@no_suspend pub fn compare(a: Int, with b: Int) -> order.Order {
+  case a < b {
+    True -> order.Lt
+    False -> case a == b { True -> order.Eq False -> order.Gt }
+  }
+}
 
 @no_suspend pub fn max(a: Int, b: Int) -> Int {
   case a > b { True -> a False -> b }
@@ -26,5 +51,81 @@
     0 -> Error(Nil)
     -1 -> Ok(0)
     _ -> Ok(value % divisor)
+  }
+}
+
+@no_suspend pub fn divide(value: Int, by divisor: Int) -> Result(Int, Nil) {
+  case divisor { 0 -> Error(Nil) _ -> Ok(value / divisor) }
+}
+
+// Truncation and flooring differ only for negative, non-integral quotients.
+// Compare signs directly: multiplying the arguments can overflow even when
+// the quotient and modulus are both representable.
+@no_suspend pub fn floor_divide(value: Int, by divisor: Int) -> Result(Int, Nil) {
+  case divisor {
+    0 -> Error(Nil)
+    _ -> {
+      let quotient = value / divisor
+      case (value < 0) != (divisor < 0) && value % divisor != 0 {
+        True -> Ok(quotient - 1)
+        False -> Ok(quotient)
+      }
+    }
+  }
+}
+
+@no_suspend pub fn modulo(value: Int, by divisor: Int) -> Result(Int, Nil) {
+  case remainder(value, divisor) {
+    Error(_) -> Error(Nil)
+    Ok(rest) -> case rest != 0 && (rest < 0) != (divisor < 0) {
+      True -> Ok(rest + divisor)
+      False -> Ok(rest)
+    }
+  }
+}
+
+@no_suspend pub fn power(base: Int, of exponent: Float) -> Result(Float, Nil) {
+  float.power(to_float(base), exponent)
+}
+
+@no_suspend pub fn square_root(value: Int) -> Result(Float, Nil) {
+  float.square_root(to_float(value))
+}
+
+@no_suspend pub fn is_even(value: Int) -> Bool { value % 2 == 0 }
+@no_suspend pub fn is_odd(value: Int) -> Bool { value % 2 != 0 }
+@no_suspend pub fn negate(value: Int) -> Int { 0 - value }
+@no_suspend pub fn add(a: Int, b: Int) -> Int { a + b }
+@no_suspend pub fn subtract(a: Int, b: Int) -> Int { a - b }
+@no_suspend pub fn multiply(a: Int, b: Int) -> Int { a * b }
+
+@no_suspend pub fn sum(numbers: List(Int)) -> Int { sum_loop(numbers, 0) }
+
+@no_suspend fn sum_loop(numbers: List(Int), acc: Int) -> Int {
+  case numbers { [] -> acc [x, ..xs] -> sum_loop(xs, acc + x) }
+}
+
+@no_suspend pub fn product(numbers: List(Int)) -> Int { product_loop(numbers, 1) }
+
+@no_suspend fn product_loop(numbers: List(Int), acc: Int) -> Int {
+  case numbers { [] -> acc [x, ..xs] -> product_loop(xs, acc * x) }
+}
+
+@no_suspend pub fn bitwise_and(x: Int, y: Int) -> Int {}
+@no_suspend pub fn bitwise_not(x: Int) -> Int {}
+@no_suspend pub fn bitwise_or(x: Int, y: Int) -> Int {}
+@no_suspend pub fn bitwise_exclusive_or(x: Int, y: Int) -> Int {}
+@no_suspend pub fn bitwise_shift_left(x: Int, y: Int) -> Int {}
+@no_suspend pub fn bitwise_shift_right(x: Int, y: Int) -> Int {}
+
+// The stop is exclusive. Step toward it rather than computing a distance,
+// which need not fit in Int when the endpoints have different signs.
+pub fn range(from start: Int, to stop: Int, with acc: a, @noescape run step: fn(a, Int) -> a) -> a {
+  case start == stop {
+    True -> acc
+    False -> {
+      let next = case start < stop { True -> start + 1 False -> start - 1 }
+      range(next, stop, step(acc, start), step)
+    }
   }
 }

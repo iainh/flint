@@ -1,0 +1,156 @@
+import flint/dict
+import flint/list
+import flint/order
+
+fn compare(x: Int, y: Int) -> order.Order {
+  case x == y {
+    True -> order.Eq
+    False -> case x < y { True -> order.Lt False -> order.Gt }
+  }
+}
+
+fn small(n: Int) -> Bool { n < 3 }
+fn add(x: Int, y: Int) -> Int { x + y }
+
+fn double(n: Int) -> Result(Int, String) {
+  case n > 0 { True -> Ok(n * 2) False -> Error("nonpositive") }
+}
+
+// A call after the first error would trip this assertion.
+fn checked(n: Int) -> Result(Int, String) {
+  assert n >= 0
+  double(n)
+}
+
+fn basics() -> Nil {
+  let mapped = list.map_fold(over: [2, 7, 1], from: 3, with: fn(state, x) { #(state + x, state - x) })
+  assert mapped == #(13, [1, -2, 11])
+  let empty: List(Int) = list.new()
+  assert list.is_empty(empty)
+  assert list.first(empty) == Error(Nil)
+  assert list.rest(empty) == Error(Nil)
+  assert list.last(empty) == Error(Nil)
+  let xs = list.prepend(to: list.wrap(2), this: 1)
+  assert list.first(xs) == Ok(1)
+  assert list.rest(xs) == Ok([2])
+  assert list.last(xs) == Ok(2)
+  assert list.length(of: xs) == 2
+  assert list.contains(xs, any: 2)
+  assert !list.contains(xs, any: 3)
+  assert list.append(xs, xs) == [1, 2, 1, 2]
+  assert list.flatten([[], xs, [], [3]]) == [1, 2, 3]
+  assert list.flat_map(over: xs, with: fn(x) { [x, x + 1] }) == [1, 2, 2, 3]
+  assert list.intersperse(xs, with: 0) == [1, 0, 2]
+  assert list.intersperse(empty, 0) == []
+  assert list.unique([2, 2, 1, 3, 1]) == [2, 1, 3]
+  assert list.all(in: empty, satisfying: small)
+  assert !list.any(in: empty, satisfying: small)
+  assert !list.all([1, 3], small)
+  assert list.any([3, 1], small)
+  assert list.count([1, 4, 2], where: small) == 2
+  assert dict.get(list.group([1, 4, 2], by: small), True) == Ok([2, 1])
+  Nil
+}
+
+fn callbacks() -> Nil {
+  let xs = [1, 2, 3]
+  assert list.map2(xs, [10, 20], with: add) == [11, 22]
+  assert list.index_map(xs, with: fn(x, i) { x - i }) == [1, 1, 1]
+  assert list.index_fold(over: xs, from: 10, with: fn(n, x, i) { n + x * i }) == 18
+  assert list.filter_map([1, 0, 3], with: double) == [2, 6]
+  assert list.find_map(in: [0, 3, 1], with: double) == Ok(6)
+  assert list.find_map([0], double) == Error(Nil)
+  assert list.try_map(over: xs, with: checked) == Ok([2, 4, 6])
+  let bad = [1, 0, -1]
+  assert list.try_map(bad, checked) == Error("nonpositive")
+  assert list.try_each(over: bad, with: checked) == Error("nonpositive")
+  assert list.try_each(xs, checked) == Ok(Nil)
+  assert list.each(xs, small) == Nil
+  assert list.try_fold(over: bad, from: 0, with: fn(_, x) { checked(x) }) == Error("nonpositive")
+  assert list.try_fold(xs, 0, fn(n, x) { double(n + x) }) == Ok(22)
+  let stopped = list.fold_until(over: xs, from: 0, with: fn(n, x) {
+    assert x < 3
+    case x == 2 { True -> list.Stop(10 + n) False -> list.Continue(n + x) }
+  })
+  assert stopped == 11
+  assert list.scan(over: xs, from: 10, with: add) == [11, 13, 16]
+  assert list.reduce(over: xs, with: fn(x, y) { x - y }) == Ok(-4)
+  assert list.reduce([], add) == Error(Nil)
+  Nil
+}
+
+fn slices() -> Nil {
+  let xs = [1, 2, 3, 1]
+  assert list.drop(from: xs, up_to: -1) == xs
+  assert list.take(from: xs, up_to: -1) == []
+  assert list.take(xs, 8) == xs
+  assert list.drop(xs, 8) == []
+  assert list.split(list: xs, at: 2) == #([1, 2], [3, 1])
+  assert list.split(xs, 0) == #([], xs)
+  assert list.split_while(list: xs, satisfying: small) == #([1, 2], [3, 1])
+  assert list.take_while(in: xs, satisfying: small) == [1, 2]
+  assert list.drop_while(in: xs, satisfying: small) == [3, 1]
+  assert list.partition(xs, with: small) == #([1, 2, 1], [3])
+  assert list.chunk(in: xs, by: small) == [[1, 2], [3], [1]]
+  assert list.sized_chunk(in: xs, into: 3) == [[1, 2, 3], [1]]
+  assert list.sized_chunk([1, 2], 0) == [[1], [2]]
+  assert list.window(xs, by: 3) == [[1, 2, 3], [2, 3, 1]]
+  assert list.window(xs, 0) == []
+  assert list.window(xs, 5) == []
+  assert list.window_by_2(xs) == [#(1, 2), #(2, 3), #(3, 1)]
+  Nil
+}
+
+fn pairs() -> Nil {
+  let kv = [#("a", 1), #("b", 2), #("b", 3)]
+  assert list.zip(["a", "b", "b"], with: [1, 2, 3, 4]) == kv
+  assert list.strict_zip(["a", "b", "b"], with: [1, 2, 3]) == Ok(kv)
+  assert list.strict_zip([1], [1, 2]) == Error(Nil)
+  assert list.strict_zip([1, 2], [1]) == Error(Nil)
+  assert list.unzip(kv) == #(["a", "b", "b"], [1, 2, 3])
+  assert list.key_find(in: kv, find: "b") == Ok(2)
+  assert list.key_filter(in: kv, find: "b") == [2, 3]
+  assert list.key_pop(kv, "b") == Ok(#(2, [#("a", 1), #("b", 3)]))
+  assert list.key_pop(kv, "x") == Error(Nil)
+  assert list.key_set(kv, "b", 9) == [#("a", 1), #("b", 9), #("b", 3)]
+  assert list.key_set(kv, "c", 4) == list.append(kv, [#("c", 4)])
+  Nil
+}
+
+fn arrangements() -> Nil {
+  let rows = [[1, 2], [], [3], [4, 5, 6]]
+  assert list.transpose(rows) == [[1, 3, 4], [2, 5], [6]]
+  assert list.interleave(rows) == [1, 3, 4, 2, 5, 6]
+  let xs = [1, 2, 3]
+  let empty: List(Int) = []
+  assert list.permutations(empty) == [[]]
+  assert list.permutations([1, 1]) == [[1, 1], [1, 1]]
+  assert list.permutations(xs) == [[1, 2, 3], [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]]
+  assert list.combinations(xs, by: 2) == [[1, 2], [1, 3], [2, 3]]
+  assert list.combinations(xs, 0) == [[]]
+  assert list.combinations(xs, -1) == []
+  assert list.combinations(xs, 4) == []
+  assert list.combination_pairs(xs) == [#(1, 2), #(1, 3), #(2, 3)]
+  // Equal comparisons across a split must keep their original order.
+  let parity = fn(x, y) { compare(x % 2, y % 2) }
+  assert list.sort([3, 4, 1, 2, 5], by: parity) == [4, 2, 3, 1, 5]
+  assert list.max(over: [4, 3, 1], with: parity) == Ok(3)
+  assert list.max(empty, compare) == Error(Nil)
+  // Assert invariants, never a particular random order.
+  assert list.sort(list.shuffle([2, 1, 2, 3]), compare) == [1, 2, 2, 3]
+  assert list.sample(from: xs, up_to: 0) == []
+  assert list.sort(list.sample(xs, 9), compare) == xs
+  let chosen = list.sample(xs, 2)
+  assert list.length(chosen) == 2
+  assert list.contains(list.combinations(xs, 2), list.sort(chosen, compare))
+  Nil
+}
+
+pub fn main() -> Nil {
+  basics()
+  callbacks()
+  slices()
+  pairs()
+  arrangements()
+  Nil
+}

@@ -1,3 +1,29 @@
+// These are ordinary functions: both operands are evaluated before the
+// call. Use && or || directly when the right operand must short-circuit.
+@no_suspend pub fn and(a: Bool, b: Bool) -> Bool { a && b }
+
+@no_suspend pub fn or(a: Bool, b: Bool) -> Bool { a || b }
+
+@no_suspend pub fn negate(value: Bool) -> Bool { !value }
+
+@no_suspend pub fn nor(a: Bool, b: Bool) -> Bool { !(a || b) }
+
+@no_suspend pub fn nand(a: Bool, b: Bool) -> Bool { !(a && b) }
+
+@no_suspend pub fn exclusive_or(a: Bool, b: Bool) -> Bool { a != b }
+
+@no_suspend pub fn exclusive_nor(a: Bool, b: Bool) -> Bool { a == b }
+
 @no_suspend pub fn to_string(value: Bool) -> String {
   case value { True -> "True" False -> "False" }
+}
+
+// guard delays only the alternative; lazy_guard delays both branches and
+// calls exactly one. The last parameter can be supplied by a use block.
+pub fn guard(when requirement: Bool, return consequence: a, @noescape otherwise alternative: fn() -> a) -> a {
+  case requirement { True -> consequence False -> alternative() }
+}
+
+pub fn lazy_guard(when requirement: Bool, @noescape return consequence: fn() -> a, @noescape otherwise alternative: fn() -> a) -> a {
+  case requirement { True -> consequence() False -> alternative() }
 }

@@ -14,10 +14,10 @@ The [unchanged program](programs/lists/src/main.fl) took 52% less time with `fli
 With either compiler, the large input peaked near 61.2 MiB in both versions and 31.4 MiB with `map_fold`. Valgrind counted 814,152 allocations for each unchanged repeated workload and 1,652 with `map_fold`. To repeat the single-pass comparison, replace the `scaled` and `next` bindings with:
 
 ```flint
-let next = list.map_fold(items, total, fn(item) { item * round }, fn(acc, item) { acc + item })
+let next = list.map_reduce(items, total, fn(item) { item * round }, fn(acc, item) { acc + item })
 ```
 
-This interleaves the callbacks. The benchmark arithmetic stays in range and has no other effects. Flint leaves separate calls alone because interleaving could change output or which operation traps first.
+This operation was called `map_fold` in 0.18.5. In 0.20, `map_reduce` interleaves the callbacks without building an output list. The benchmark arithmetic stays in range and has no other effects. Flint leaves separate calls alone because interleaving could change output or which operation traps first.
 
 The [runtime samples](runtime-185.csv) cover 20 shuffled rounds after one warm-up on Linux x86-64 with two workers and seed 185. Each run checks the output. The repeated program uses 1,000 items × 650 rounds (105893287500), the large one 650,000 items × one round (211250325000). Times exclude compilation. Each toolchain uses its own library and `front` is self-built.
 

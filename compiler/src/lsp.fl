@@ -375,7 +375,7 @@ fn update(method: String, params: json.Value, projects: List(Project), stdlib: L
   use absolute <- result.try(editor_path.decode(uri))
   use root <- result.try(discover(path.dirname(absolute), projects))
   let start = case root { "/" -> 1 _ -> string.byte_length(root) + 1 }
-  use file <- result.try(string.slice(absolute, start, string.byte_length(absolute) - start))
+  use file <- result.try(string.byte_slice(absolute, start, string.byte_length(absolute) - start))
   use _ <- result.try(case file {
     "flint.toml" -> Ok(Nil)
     _ -> case string.starts_with(file, "src/") {
@@ -493,7 +493,7 @@ fn navigate(views: Views, method: String, params: json.Value, id: String, projec
           let start = string.byte_length(path.join(root, "src/"))
           let owner = case workspace {
             True -> ""
-            False -> case string.slice(absolute, start, string.byte_length(absolute) - start - 3) { Ok(s) -> s _ -> "" }
+            False -> case string.byte_slice(absolute, start, string.byte_length(absolute) - start - 3) { Ok(s) -> s _ -> "" }
           }
           let ready = lsp_query.prepare(snapshot, owner, method, params)
           case ready { navigation.Snapshot(_, _, _, _, fs) ->
@@ -565,7 +565,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
 fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module), input: Input) -> Int {
   case frame(input, True) {
     Failed("end of input") -> 0
-    Failed(e) -> { io.eprintln(e) 1 }
+    Failed(e) -> { io.println_error(e) 1 }
     Ready(parsed) -> case parsed {
       Error(_) -> { reject("null", -32700, "Parse error") loop(state, projects, stdlib, start_frame()) }
       Ok(msg) -> case json.get(msg, "method") {
@@ -605,13 +605,13 @@ fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module), inpu
         _ -> loop(state, projects, stdlib, start_frame())
       }
     }
-    _ -> { io.eprintln("incomplete LSP frame") 1 }
+    _ -> { io.println_error("incomplete LSP frame") 1 }
   }
 }
 
 @native_only pub fn serve() -> Int {
   case result.try(link.root(), fn(root) { library.load(root, []) }) {
     Ok(stdlib) -> loop(Fresh, [], stdlib, start_frame())
-    Error(e) -> { io.eprintln(e) 1 }
+    Error(e) -> { io.println_error(e) 1 }
   }
 }

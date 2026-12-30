@@ -306,7 +306,7 @@ flint run
 
 - [x] Borrow callbacks that stay live through a call in the [Zig](src/llvm_backend.zig) and [self-hosted](compiler/src/llvm.fl) LLVM backends. Keep the consuming path for final calls and [nested calls](tests/bootstrap.py) that move the callback during argument evaluation.
 - [x] [Transfer fields from exclusive boxes](src/runtime.c) and [check shared and aliased fields](tests/runtime.c). Inline tag and borrowed field reads after pattern guards.
-- [x] Add [list.map_fold](src/list.fl) for explicit single-pass traversal. [Test callback order and shared tails](tests/sales.py) and use it in [dependency ordering](compiler/src/groups.fl).
+- [x] Add [list.map_fold](src/list.fl) (renamed `map_reduce` in 0.20) for explicit single-pass traversal. [Test callback order and shared tails](tests/sales.py) and use it in [dependency ordering](compiler/src/groups.fl).
 - [x] [Reuse signatures across contract checks](compiler/src/contracts.fl). [Compare allocations, clean builds and list workloads](bench/bootstrap.md) against 0.18.4.
 
 ## 0.19.0 · Check unsaved Flint projects
@@ -405,15 +405,15 @@ Use the [1.3.2 public API](https://hexdocs.pm/gleam_stdlib/1.3.2/) as the behavi
 - [x] Add `bytes_tree.new`, `string_tree.new` and `option.{type Option, Some, None}`.
 - [x] Add `float.{max, ceiling}`.
 - [x] Implement all 21 [dictionary functions](src/dict.fl). Match labels, callback argument order and duplicate keys. Migrate dictionaries and sets from explicit key policies to structural equality and hashing.
-- [ ] Implement the portable APIs across all 19 pinned modules. Finish the modules above and cover `bit_array`, `dynamic`, `dynamic/decode`, `function`, `order`, `pair`, `set` and `uri`. Compare every exported name, type, label and constructor with the reference. Run portable library tests and list each target-specific exception. Keep package-manager and VM compatibility separate from language support.
-- [ ] Test the portable function body from lesson 63 in Flint. Classify lessons 61–62 as foreign-only. Keep native bindings explicit through Flint’s C interface. Don’t implement Erlang or JavaScript target selection or linking.
+- [x] Supply all 353 public functions across the 19 pinned modules. Compare signatures and constructors, run [shared library clients](tests/bootstrap.py) and document [native differences](GLEAM_COMPATIBILITY.md#portable-standard-library), including the five string-key decoder signatures.
+- [x] Test the portable function body from lesson 63 in Flint. Classify lessons 61–62 as foreign-only. Keep native bindings explicit through Flint’s C interface. Don’t implement Erlang or JavaScript target selection or linking.
 
 ### 6. Optimize the work behind pipelines
 
 Both [Zig](src/parser.zig) and [Flint](compiler/src/expr.fl) already lower simple pipes to calls. On 0.19.6, `x |> plus(3) |> plus(7)` and `plus(plus(x, 3), 7)` with runtime input produced byte-identical Zig Core, Owned IR and release executables, and identical self-hosted LLVM before and after `opt -O2`. LLVM inlined both calls and kept the two overflow checks. Use ordinary calls as the control. No special pipeline instruction is needed.
 
 - [ ] Lower reordered pipes through a single temporary for the input. Turn immediately applied captures into direct calls where safe. Specialize known callbacks and preserve tail calls. Compare indirect calls, closure allocations and retain/release counts against equivalent handwritten code.
-- [ ] Benchmark `map`/`filter`/`fold` fusion against [explicit `map_fold`](bench/bootstrap.md). The earlier large-list test used 61.2 MiB versus 31.4 MiB. Fusion interleaves callbacks. Require proof that effects, traps and termination cannot change, otherwise keep eager stages. `@noescape` alone is insufficient.
+- [ ] Benchmark `map`/`filter`/`fold` fusion against [explicit `map_reduce`](bench/bootstrap.md). The earlier large-list test used 61.2 MiB versus 31.4 MiB. Fusion interleaves callbacks. Require proof that effects, traps and termination cannot change, otherwise keep eager stages. `@noescape` alone is insufficient.
 - [ ] Lower known `Result` and `Option` chains to branches and SSA joins when intermediate boxes cannot escape. Compare with hand-written `case`. Test early errors, skipped callbacks and cleanup. Don’t assume arbitrary `use` callbacks run once.
 - [ ] Share tag, length and prefix tests across match arms without reordering guards. Eliminate temporary tuples and records when only fields escape. Compare chained `<>` with one sized allocation and aligned bit segments with bounds-checked loads. Keep general paths for aliases, unaligned input and escaping values.
 - [ ] Require matched before/after runs on both compilers. Record allocation counts, peak memory, runtime, code size, clean builds and edit latency. Include effectful and failing controls. Keep only measured wins that preserve behaviour, regardless of whether the source uses pipes or nested calls.

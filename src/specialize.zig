@@ -371,7 +371,7 @@ const Check = struct {
         if (eq(path, "flint/io")) {
             if (eq(n, "read_line")) return c.ty("fn", &.{try c.ty("Result", &.{ str, str })});
             if (eq(n, "println_int")) return c.ty("fn", &.{ int, nil });
-            if (eq(n, "println") or eq(n, "print") or eq(n, "eprintln")) return c.ty("fn", &.{ str, nil });
+            if (eq(n, "println") or eq(n, "print") or eq(n, "print_error") or eq(n, "println_error")) return c.ty("fn", &.{ str, nil });
         }
         return c.d.fail(loc, "unknown function '{s}.{s}'", .{ path, n });
     }
@@ -1144,10 +1144,11 @@ const Instance = struct {
         for (params, 0..) |*p, i| p.ty = try c.ref(p.loc, inst.sig.args[i]);
         out.params = params;
         out.result = try c.ref(out.loc, inst.sig.result());
-        if (eq(c.mods[inst.f.mod].path, "<flint/dict>") and eq(inst.f.decl.name, "hash")) {
+        const inspect = eq(c.mods[inst.f.mod].path, "<flint/string>") and eq(inst.f.decl.name, "describe");
+        if (inspect or (eq(c.mods[inst.f.mod].path, "<flint/dict>") and eq(inst.f.decl.name, "hash"))) {
             const item = try c.node(out.loc, .{ .name = params[0].name });
-            const layout = try c.node(out.loc, .{ .string = try schema(c, inst.sig.args[0], inst.caller) });
-            out.body = try c.node(out.loc, .{ .call = .{ .name = "hash$", .args = try c.a.dupe(Expr, &.{ item, layout }) } });
+            const layout = try c.node(out.loc, .{ .string = try schema(c, inst.sig.args[0], if (inspect) null else inst.caller) });
+            out.body = try c.node(out.loc, .{ .call = .{ .name = if (inspect) "inspect$" else "hash$", .args = try c.a.dupe(Expr, &.{ item, layout }) } });
         } else out.body = try inst.expr(c, out.body);
         try c.scopes[inst.f.mod].output.append(c.a, out);
     }

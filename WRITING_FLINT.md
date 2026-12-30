@@ -108,9 +108,9 @@ import flint/string
 fn duration(minutes: Int) -> String {
   let hours = minutes / 60
   let left = minutes % 60
-  let start = string.concat(int.to_string(hours), " h ")
-  let end = string.concat(int.to_string(left), " min")
-  string.concat(start, end)
+  let start = string.append(int.to_string(hours), " h ")
+  let end = string.append(int.to_string(left), " min")
+  string.append(start, end)
 }
 
 pub fn main() -> Nil {
@@ -129,7 +129,7 @@ Run `flint run`. You should see `1 h 35 min` again. This time, `duration(95)` do
 | `minutes / 60` | `1` | Complete hours |
 | `minutes % 60` | `35` | Minutes left over |
 
-`int.to_string` turns `1` into `"1"`. Then `string.concat` joins `"1"` and `" h "` to make `"1 h "`. The space after `h` separates the two parts when the last line joins them. That line returns the finished string to `main`.
+`int.to_string` turns `1` into `"1"`. Then `string.append` joins `"1"` and `" h "` to make `"1 h "`. The space after `h` separates the two parts when the last line joins them. That line returns the finished string to `main`.
 
 What will `duration(60)` return? Try it, then try `59`. At exactly 60 minutes, the hour count goes up and the remainder drops to zero. You should see `1 h 0 min` and `0 h 59 min`.
 
@@ -307,10 +307,10 @@ What would `total([])` give you? Try it in place of `total(evening)`. With no it
 If you only need the total, you can skip building `lengths`. Replace the body of `total` with this line:
 
 ```flint
-  list.map_fold(items, 0, minutes, fn(sum, length) { sum + length })
+  list.map_reduce(items, 0, minutes, fn(sum, length) { sum + length })
 ```
 
-`list.map_fold` calls `minutes` on the first item, adds that length to the total and then moves to the next item. It makes one pass and returns `0` for an empty list. If both functions print, you’ll see their output alternate. Flint never combines separate `list.map` and `list.fold` calls automatically: in the original version, every call to `minutes` finishes before the first addition.
+`list.map_reduce` calls `minutes` on the first item, adds that length to the total and then moves to the next item. It makes one pass and returns `0` for an empty list. If both functions print, you’ll see their output alternate. Flint never combines separate `list.map` and `list.fold` calls automatically: in the original version, every call to `minutes` finishes before the first addition.
 
 ### Add a short film
 
@@ -604,12 +604,12 @@ pub fn main() -> Int {
   let evening = [first, schedule.Break(15), second]
   case io.read_line() {
     Error(_) -> {
-      io.eprintln("Could not read a line.")
+      io.println_error("Could not read a line.")
       1
     }
     Ok(line) -> case parse_minimum(line) {
       Error(message) -> {
-        io.eprintln(message)
+        io.println_error(message)
         1
       }
       Ok(n) -> {
@@ -632,7 +632,7 @@ The minimum cannot be negative.
 
 ### A count of zero is a success
 
-This time `main` returns an `Int`. The shell uses it as the program’s **exit status**. We return `0` when we have an answer and `1` when something went wrong. `io.eprintln` sends a message to standard error, keeping it separate from the count on standard output.
+This time `main` returns an `Int`. The shell uses it as the program’s **exit status**. We return `0` when we have an answer and `1` when something went wrong. `io.println_error` sends a message to standard error, keeping it separate from the count on standard output.
 
 In your shell, `echo $?` prints the status of the command you just ran. Try these commands in order:
 
@@ -1325,7 +1325,7 @@ pub fn main() -> Int {
   case booking(2) {
     Ok(name) -> { io.println(name) 0 }
     Error(sqlite.NoRow) -> { io.println("Available") 0 }
-    Error(_) -> { io.eprintln("Could not check the booking") 1 }
+    Error(_) -> { io.println_error("Could not check the booking") 1 }
   }
 }
 ```
@@ -1441,7 +1441,7 @@ pub fn main() -> Nil {
   let sales = task.all { tickets(3), popcorn(2) }
   case sales {
     Ok(amounts) -> list.fold(amounts, Nil, fn(_, cents) { io.println_int(cents) })
-    Error(_) -> io.eprintln("Could not calculate sales")
+    Error(_) -> io.println_error("Could not calculate sales")
   }
 }
 ```
@@ -1495,7 +1495,7 @@ fn total() -> Result(Int, task.RuntimeFailure) {
 pub fn main() -> Nil {
   case total() {
     Ok(cents) -> io.println_int(cents)
-    Error(_) -> io.eprintln("Could not calculate sales")
+    Error(_) -> io.println_error("Could not calculate sales")
   }
 }
 ```
@@ -1536,11 +1536,11 @@ fn report(sales: Result(List(Int), task.RuntimeFailure)) -> Int {
       list.fold(amounts, Nil, fn(_, cents) { io.println_int(cents) })
       0
     }
-    Error(task.InvalidConcurrency(_)) -> { io.eprintln("Choose a positive limit") 1 }
-    Error(task.LaunchFailed) -> { io.eprintln("Could not start the work") 1 }
+    Error(task.InvalidConcurrency(_)) -> { io.println_error("Choose a positive limit") 1 }
+    Error(task.LaunchFailed) -> { io.println_error("Could not start the work") 1 }
     Error(task.ChildFailed(n)) -> {
-      io.eprintln("Invalid ticket count")
-      io.eprintln(int.to_string(n))
+      io.println_error("Invalid ticket count")
+      io.println_error(int.to_string(n))
       1
     }
   }
@@ -1896,9 +1896,9 @@ fn price(hour: Int) -> Int {
 
 pub fn main() -> Int {
   case io.read_line() {
-    Error(_) -> { io.eprintln("Missing hour") 1 }
+    Error(_) -> { io.println_error("Missing hour") 1 }
     Ok(line) -> case int.parse(line) {
-      Error(_) -> { io.eprintln("Enter a number") 1 }
+      Error(_) -> { io.println_error("Enter a number") 1 }
       Ok(hour) -> { io.println_int(price(hour)) 0 }
     }
   }
@@ -1987,7 +1987,7 @@ Where could you reject a group size of zero and give the customer a useful messa
 
 ```flint
       Ok(people) -> case people < 1 {
-        True -> { io.eprintln("Enter at least one person") 1 }
+        True -> { io.println_error("Enter at least one person") 1 }
         False -> { io.println_int(price(people)) 0 }
       }
 ```
@@ -2022,9 +2022,9 @@ import flint/io
 
 fn quote() -> Int {
   case io.read_line() {
-    Error(_) -> { io.eprintln("Missing hour") 1 }
+    Error(_) -> { io.println_error("Missing hour") 1 }
     Ok(line) -> case int.parse(line) {
-      Error(_) -> { io.eprintln("Enter a number") 1 }
+      Error(_) -> { io.println_error("Enter a number") 1 }
       Ok(hour) -> { io.println_int(pricing.price(hour)) 0 }
     }
   }
@@ -2291,9 +2291,9 @@ fn total(hours: List(Int)) -> Result(Int, Nil) {
 @native_only
 pub fn main() -> Int {
   case task.read_ints() {
-    Error(_) -> { io.eprintln("Enter whole hours") 1 }
+    Error(_) -> { io.println_error("Enter whole hours") 1 }
     Ok(hours) -> case total(hours) {
-      Error(_) -> { io.eprintln("Hour outside 0 to 23") 1 }
+      Error(_) -> { io.println_error("Hour outside 0 to 23") 1 }
       Ok(cents) -> { io.println_int(cents) 0 }
     }
   }

@@ -30,7 +30,7 @@ fn parse_int(text: String, negative: Bool) -> Result(Int, Nil) {
   let base = lexer.radix(data, 0)
   let plain = case string.find(text, "_") { Error(_) -> True _ -> False }
   case base == 10 && plain {
-    True -> int.parse(case negative { True -> string.concat("-", text) False -> text })
+    True -> int.parse(case negative { True -> string.append("-", text) False -> text })
     False -> {
       let limit = case negative { True -> -9223372036854775808 False -> -9223372036854775807 }
       use n <- result.try(accumulate(data, case base { 10 -> 0 _ -> 2 }, base, 0, limit))
@@ -45,7 +45,7 @@ pub fn floating(ts: lexer.Cursor) -> Bool {
 
 pub fn float_bits(ts: lexer.Cursor, negative: Bool) -> Result(Int, syntax.Problem) {
   let text = syntax.text(ts)
-  let signed = case negative { True -> string.concat("-", text) False -> text }
+  let signed = case negative { True -> string.append("-", text) False -> text }
   result.map_error(float.literal_bits(signed), fn(_) { syntax.problem(ts, "Float literal out of range") })
 }
 
@@ -65,7 +65,7 @@ pub fn integer(ts: lexer.Cursor, negative: Bool) -> Result(syntax.Parsed(Int), s
 // escapes. Only split at ASCII backslashes, never inside a UTF-8 scalar.
 pub fn string_value(ts: lexer.Cursor) -> Result(syntax.Parsed(String), syntax.Problem) {
   let raw = syntax.text(ts)
-  use body <- result.try(result.map_error(string.slice(raw, 1, string.byte_length(raw) - 2),
+  use body <- result.try(result.map_error(string.byte_slice(raw, 1, string.byte_length(raw) - 2),
     fn(_) { syntax.problem(ts, "unterminated string") }))
   case string.find(body, "\\") {
     Error(_) -> Ok(syntax.Parsed(body, syntax.rest(ts)))
@@ -80,11 +80,11 @@ pub fn string_value(ts: lexer.Cursor) -> Result(syntax.Parsed(String), syntax.Pr
 // literal backslash followed by n doesn't become a newline.
 fn decode(body: String, data: bytes.Bytes, start: Int, i: Int, out: writer.Writer) -> Result(String, Nil) {
   case bytes.get(data, i) {
-    Error(_) -> case string.slice(body, start, i - start) {
+    Error(_) -> case string.byte_slice(body, start, i - start) {
       Ok(last) -> Ok(writer.finish(writer.write(out, last)))
       Error(_) -> Error(Nil)
     }
-    Ok(92) -> case string.slice(body, start, i - start) {
+    Ok(92) -> case string.byte_slice(body, start, i - start) {
       Ok(run) -> case bytes.get_or(data, i + 1, -1) {
         117 -> case lexer.unicode_escape(data, i) {
           Ok(bytes.Rune(n, end)) -> case unicode.encode(n) {
@@ -162,7 +162,7 @@ fn bit_option(ts: lexer.Cursor, depth: Int, parse: ParseSize, opts: Options) -> 
         "" -> case name {
           "int" | "float" | "bits" | "bytes" | "utf8" | "utf16" | "utf32"
           | "utf8_codepoint" | "utf16_codepoint" | "utf32_codepoint" -> Ok(syntax.Parsed(Options(name, order, sign, unit, size), next))
-          _ -> Error(syntax.problem(ts, "unknown bit array option '" |> string.concat(name) |> string.concat("'")))
+          _ -> Error(syntax.problem(ts, "unknown bit array option '" |> string.append(name) |> string.append("'")))
         }
         _ -> Error(syntax.problem(ts, "conflicting bit array segment types"))
       }
@@ -258,7 +258,7 @@ fn segments(at: syntax.Loc, ts: lexer.Cursor, depth: Int, parse: ParseSize, rev:
       Ok(syntax.Parsed(p, tail)) -> case bit_options(ts, tail, depth, parse, segment_kind(p), True) {
         Error(e) -> Error(e)
         Ok(syntax.Parsed(Segment(kind, size, flags), end)) -> {
-          let seg = syntax.Segment(syntax.loc(ts), string.concat("bits$.read_", kind), p, size, flags)
+          let seg = syntax.Segment(syntax.loc(ts), string.append("bits$.read_", kind), p, size, flags)
           case syntax.text(end) {
             "," -> segments(at, syntax.rest(end), depth, parse, [seg, ..rev])
             ">>" -> segments(at, end, depth, parse, [seg, ..rev])

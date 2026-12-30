@@ -64,7 +64,7 @@ fn fail(g: Gen, message: String) -> Gen {
 
 fn fresh(g: Gen, prefix: String) -> Value {
   case g {
-    Gen(i, code, data, jobs, decls, err) -> Value(Gen(i + 1, code, data, jobs, decls, err), string.concat(prefix, num(i)))
+    Gen(i, code, data, jobs, decls, err) -> Value(Gen(i + 1, code, data, jobs, decls, err), string.append(prefix, num(i)))
   }
 }
 
@@ -88,7 +88,7 @@ fn copy(g: Gen, t: core.Ty, v: String) -> Value {
 fn operand(g: Gen, s: Scope, name: String) -> Value {
   case dict.get(locals(s), name) {
     Ok(Local(_, _, v)) -> Value(g, v)
-    Error(_) -> Value(fail(g, string.concat("unknown local: ", name)), "")
+    Error(_) -> Value(fail(g, string.append("unknown local: ", name)), "")
   }
 }
 
@@ -113,7 +113,7 @@ fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) 
       False -> case intrinsic.symbol(name, args, result) {
         Error(e) -> Value(fail(g, e), "")
         Ok(c) -> {
-          let callee = string.concat("@", c)
+          let callee = string.append("@", c)
           let types = comma(args, fn(w, _) { writer.write(w, "i64") })
           let declaration = join(["declare i64 ", callee, "(", types, ")"])
           Value(once(g, c, declaration), callee)
@@ -126,7 +126,7 @@ fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) 
 // Escape bytes, not Unicode scalars. LLVM's \XX syntax also handles
 // embedded NULs, double quotes and backslashes without changing length.
 fn hex(n: Int) -> String {
-  case string.slice("0123456789ABCDEF", n, 1) { Ok(s) -> s Error(_) -> "" }
+  case string.byte_slice("0123456789ABCDEF", n, 1) { Ok(s) -> s Error(_) -> "" }
 }
 
 fn escape(b: bytes.Bytes, i: Int, w: writer.Writer) -> String {
@@ -138,18 +138,18 @@ fn escape(b: bytes.Bytes, i: Int, w: writer.Writer) -> String {
 
 fn constant(g: Gen, text: String, boxed: Bool) -> Value {
   // Keep raw trap paths and boxed strings distinct from each other and symbols.
-  let name = string.concat(case boxed { True -> "str:" False -> "path:" }, text)
+  let name = string.append(case boxed { True -> "str:" False -> "path:" }, text)
   case g { Gen(i, code, globals, jobs, decls, err) -> {
     case dict.get(decls, name) {
       Ok(v) -> Value(g, v)
       Error(_) -> {
-        let id = string.concat("@s", num(i))
+        let id = string.append("@s", num(i))
         let n = string.byte_length(text)
         let layout = join(["[", num(n + 1), " x i8]"])
         let data = join([layout, " c\"", escape(bytes.from_string(text), 0, writer.new()), "\\00\""])
-        let prefix = string.concat(id, " = private unnamed_addr constant ")
+        let prefix = string.append(id, " = private unnamed_addr constant ")
         let definition = case boxed {
-          False -> string.concat(prefix, data)
+          False -> string.append(prefix, data)
           // Immortal header, zero mask and tag, length, then bytes (rt.h).
           True -> join([prefix, "{i64,i64,i64,i64,", layout,
             "} {i64 -1,i64 0,i64 0,i64 ", num(n), ",", data, "}, align 8"])
@@ -203,14 +203,14 @@ fn box(g: Gen, tag: Int, ts: List(core.Ty), vs: List(String)) -> Value {
       // src/llvm_backend.zig: a constructor without fields needs no heap.
       // The immortal header matches rt.h, so copies and drops ignore it.
       0 -> {
-        let id = string.concat("@.box", num(tag))
+        let id = string.append("@.box", num(tag))
         let data = join([id, " = private constant [3 x i64] [i64 -1, i64 0, i64 ", num(tag), "], align 8"])
         Value(once(g, id, data), join(["ptrtoint (ptr ", id, " to i64)"]))
       }
       _ -> case count <= 4 {
         // rt.h: the tag, mask and fields fit in argument registers.
-        True -> call(g, string.concat("@fl_make", num(count)), [num(tag), num(mask(ts)), ..vs])
-        False -> case assign(g, string.concat("alloca i64, i64 ", num(count))) {
+        True -> call(g, string.append("@fl_make", num(count)), [num(tag), num(mask(ts)), ..vs])
+        False -> case assign(g, string.append("alloca i64, i64 ", num(count))) {
           Value(out, base) -> case store(out, base, vs, 0) {
             Value(end, n) -> assign(end, join(["call i64 @fl_make(i64 ", num(tag), ", i64 ", n, ", i64 ", num(mask(ts)), ", ptr ", base, ")"]))
           }
@@ -320,7 +320,7 @@ fn float_binary(g: Gen, op: syntax.Op, a: String, b: String) -> Value {
     syntax.Eq -> "fl_float_eq" syntax.Ne -> "fl_float_ne"
     _ -> ""
   }
-  let callee = string.concat("@", name)
+  let callee = string.append("@", name)
   call(once(g, name, join(["declare i64 ", callee, "(i64, i64)"])), callee, [a, b])
 }
 
@@ -465,7 +465,7 @@ fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, tag: String, t: 
   case items {
     [] -> case slot {
       "" -> Value(line(g, "unreachable"), "")
-      _ -> assign(line(g, join(["unreachable\n", done, ":"])), string.concat("load i64, ptr ", slot))
+      _ -> assign(line(g, join(["unreachable\n", done, ":"])), string.append("load i64, ptr ", slot))
     }
     [a, ..rest] -> case fresh(g, "miss") {
       Value(out, miss) -> case branch(out, s, a, x, tag, t, miss, slot == "") {
@@ -474,7 +474,7 @@ fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, tag: String, t: 
             "" -> end
             _ -> line(end, join(["store i64 ", v, ", ptr ", slot, "\nbr label %", done]))
           }
-          branches(line(next, string.concat(miss, ":")), s, rest, x, tag, t, slot, done)
+          branches(line(next, string.append(miss, ":")), s, rest, x, tag, t, slot, done)
         }
       }
     }
@@ -492,7 +492,7 @@ fn lift(g: Gen, s: Scope, params: List(core.Param), body: core.Expr, captures: L
           // As for empty variants, the immortal header in src/rt.h makes
           // copies and drops read-only. Field zero still selects this job.
           [] -> {
-            let name = string.concat(id, ".closure")
+            let name = string.append(id, ".closure")
             let data = join([name, " = private constant [4 x i64] [i64 -1, i64 0, i64 0, i64 ", pointer, "], align 8"])
             Value(global(out, data), join(["ptrtoint (ptr ", name, " to i64)"]))
           }
@@ -515,7 +515,7 @@ fn wrapper(g: Gen, s: Scope, loc: syntax.Loc, name: String, t: core.Ty) -> Value
       let xs = list.map(params, fn(param) { case param { core.Param(n, kind) -> core.Expr(loc, kind, core.Local(n)) } })
       lift(g, s, params, core.Expr(loc, result, core.Direct(name, xs)), [])
     }
-    _ -> Value(fail(g, string.concat("expected function: ", name)), "")
+    _ -> Value(fail(g, string.append("expected function: ", name)), "")
   }
 }
 
@@ -629,7 +629,7 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
       }
     }
     _ -> case simple(g, s, e, tail) {
-      Value(out, v) -> case tail { False -> Value(out, v) True -> Value(line(out, string.concat("ret i64 ", v)), "") }
+      Value(out, v) -> case tail { False -> Value(out, v) True -> Value(line(out, string.append("ret i64 ", v)), "") }
     }
   }
 }
@@ -637,7 +637,7 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
 fn inputs(params: List(core.Param), i: Int) -> List(Local) {
   case params {
     [] -> []
-    [core.Param(n, t), ..rest] -> [Local(n, t, string.concat("%a", num(i))), ..inputs(rest, i + 1)]
+    [core.Param(n, t), ..rest] -> [Local(n, t, string.append("%a", num(i))), ..inputs(rest, i + 1)]
   }
 }
 

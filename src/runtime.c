@@ -9,6 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __GLIBC__
+#include <dlfcn.h>
+#include <pthread.h>
+#endif
 
 typedef struct Header Header;
 struct Header {
@@ -437,18 +441,25 @@ Word fl_read_line(void) {
     return fl_make(0, 1, 1, &text);
 }
 
-Word fl_parse(Word string) {
+Word fl_parse(Word string) { return fl_int_base_parse(string, 10); }
+
+Word fl_int_base_parse(Word string, Word base) {
     String *s = (String *)string;
     int negative = s->len && s->bytes[0] == '-';
     size_t i = negative || (s->len && s->bytes[0] == '+');
-    if (i == s->len) goto invalid;
+    if (i == s->len || base < 2 || base > 36) goto invalid;
     // Accumulate below zero so the minimum Int never needs a positive magnitude.
     Word limit = negative ? INT64_MIN : -INT64_MAX;
     Word value = 0;
     for (; i < s->len; i++) {
-        int digit = s->bytes[i] - '0';
-        if (digit < 0 || digit > 9 || value < (limit + digit) / 10) goto invalid;
-        value = value * 10 - digit;
+        int c = s->bytes[i];
+        int digit;
+        if (c >= '0' && c <= '9') digit = c - '0';
+        else if (c >= 'a' && c <= 'z') digit = c - 'a' + 10;
+        else if (c >= 'A' && c <= 'Z') digit = c - 'A' + 10;
+        else goto invalid;
+        if (digit >= base || value < (limit + digit) / base) goto invalid;
+        value = value * base - digit;
     }
     fl_drop(string);
     if (!negative) value = -value;
@@ -456,6 +467,38 @@ Word fl_parse(Word string) {
 invalid:
     fl_drop(string);
     return fl_make(1, 1, 0, &(Word){0});
+}
+
+// format_base is private to flint/int; the wrapper checks dynamic bases.
+Word fl_int_format_base(Word value, Word base) {
+    char buf[65]; // minus sign and up to 64 binary digits
+    char *p = buf + sizeof buf;
+    uint64_t n = value < 0 ? -(uint64_t)value : (uint64_t)value;
+    do {
+        *--p = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[n % base];
+        n /= base;
+    } while (n);
+    if (value < 0) *--p = '-';
+    return fl_literal(p, buf + sizeof buf - p);
+}
+
+Word fl_int_bitwise_and(Word x, Word y) { return x & y; }
+Word fl_int_bitwise_or(Word x, Word y) { return x | y; }
+Word fl_int_bitwise_exclusive_or(Word x, Word y) { return x ^ y; }
+Word fl_int_bitwise_not(Word x) { return ~x; }
+
+// A negative count reverses direction. Bound it before negating (INT64_MIN)
+// and before shifting (C requires a count strictly below the word width).
+// Both Linux targets use arithmetic right shift on signed words.
+Word fl_int_bitwise_shift_left(Word x, Word count) {
+    if (count >= 64) return 0;
+    if (count <= -64) return x < 0 ? -1 : 0;
+    if (count < 0) return x >> -count;
+    return (Word)((uint64_t)x << count);
+}
+
+Word fl_int_bitwise_shift_right(Word x, Word count) {
+    return count == INT64_MIN ? 0 : fl_int_bitwise_shift_left(x, -count);
 }
 
 // Keep the compiler's one-word calling convention even on ABIs with separate
@@ -488,6 +531,100 @@ Word fl_float_ceiling(Word a) {
     if (!(x > -0x1p52 && x < 0x1p52) || x == 0) return a;
     double whole = (Word)x;
     return float_bits(whole < x ? whole + 1 : whole);
+}
+
+Word fl_int_to_float(Word value) { return float_bits((double)value); }
+Word fl_float_from_int(Word value) { return fl_int_to_float(value); }
+Word fl_float_random(void) {
+    // Every multiple of 2^-53 in [0, 1) is exactly representable.
+    return float_bits(fl_int_random(INT64_C(1) << 53) * 0x1p-53);
+}
+
+Word fl_float_truncate(Word value) {
+    double x = as_float(value);
+    // INT64_MAX itself rounds up to 2^63 when converted to double.
+    if (!(x >= -0x1p63 && x < 0x1p63)) fl_trap("float.truncate", 0, 0, "integer overflow");
+    return (Word)x;
+}
+
+// The host runtime is also embedded in C libraries whose consumers link
+// only libc. Resolve glibc's separate math DSO once, only if used. Static
+// musl builds already have these functions in libc and need no loader.
+#ifdef __GLIBC__
+static pthread_once_t math_once = PTHREAD_ONCE_INIT;
+static double (*math_pow)(double, double);
+static double (*math_exp)(double);
+static double (*math_log)(double);
+
+static void load_math(void) {
+    void *lib = dlopen("libm.so.6", RTLD_LOCAL | RTLD_NOW);
+    if (!lib || !(math_pow = dlsym(lib, "pow")) || !(math_exp = dlsym(lib, "exp")) ||
+        !(math_log = dlsym(lib, "log"))) fl_trap("float", 0, 0, "math library unavailable");
+}
+#define MATH(name) (pthread_once(&math_once, load_math), math_##name)
+#else
+#define MATH(name) name
+#endif
+Word fl_float_do_power(Word a, Word b) { return float_bits(MATH(pow)(as_float(a), as_float(b))); }
+Word fl_float_do_log(Word a) { return float_bits(MATH(log)(as_float(a))); }
+Word fl_float_exponential(Word a) { return float_bits(MATH(exp)(as_float(a))); }
+#undef MATH
+
+Word fl_float_parse(Word text) {
+    // Unlike source literals, require digits on both sides of the point and
+    // forbid underscores. strtod checks the optional exponent; compare its
+    // end pointer to the byte length to reject junk, including embedded NULs.
+    const char *s = fl_bytes(text);
+    const char *p = s + (*s == '-' || *s == '+');
+    size_t digits = strspn(p, "0123456789");
+    if (digits && p[digits] == '.' && p[digits + 1] >= '0' && p[digits + 1] <= '9') {
+        char *end;
+        double x = strtod(s, &end);
+        if (end == s + fl_length(text) && isfinite(x)) {
+            fl_drop(text);
+            return fl_make1(0, 0, float_bits(x));
+        }
+    }
+    fl_drop(text);
+    return fl_make1(1, 0, 0);
+}
+
+// Find a round-tripping significand first, then apply the decimal point
+// and exponent conventions independently of printf's %g. Unlike inspection,
+// float.to_string always identifies finite integral values with a .0 suffix.
+static int format_float(char out[40], double x, int inspect) {
+    if (x == 0) return sprintf(out, "%s", inspect ? "0" : "0.0");
+    if (isnan(x)) return sprintf(out, "NaN");
+    int len = 0;
+    if (x < 0) { out[len++] = '-'; x = -x; }
+    if (isinf(x)) return len + sprintf(out + len, "Infinity");
+    char buf[40];
+    for (int n = 0; n <= 16; n++) {
+        snprintf(buf, sizeof buf, "%.*e", n, x);
+        if (strtod(buf, NULL) == x) break;
+    }
+    char *e = strchr(buf, 'e');
+    int exp = atoi(e + 1);
+    *e = 0;
+    if (exp < -6 || exp >= 21)
+        return len + sprintf(out + len, "%.18s%se%d", buf, e == buf + 1 ? ".0" : "", exp);
+    if (buf[1] == '.') memmove(buf + 1, buf + 2, strlen(buf + 2) + 1);
+    int digits = (int)strlen(buf);
+    for (int i = exp < 0 ? exp : 0; i <= exp || i < digits; i++) {
+        if (i == exp + 1) out[len++] = '.';
+        out[len++] = i < 0 || i >= digits ? '0' : buf[i];
+    }
+    if (digits <= exp + 1 && (!inspect || x >= 0x1p53)) {
+        out[len++] = '.';
+        out[len++] = '0';
+    }
+    return len;
+}
+
+Word fl_float_to_string(Word value) {
+    char buf[40];
+    int len = format_float(buf, as_float(value), 0);
+    return fl_literal(buf, len);
 }
 
 Word fl_float_literal_bits(Word text) {
@@ -545,7 +682,8 @@ static Word output(FILE *stream, Word string, int newline) {
 
 Word fl_print(Word string) { return output(stdout, string, 0); }
 Word fl_println(Word string) { return output(stdout, string, 1); }
-Word fl_eprintln(Word string) { return output(stderr, string, 1); }
+Word fl_print_error(Word string) { return output(stderr, string, 0); }
+Word fl_println_error(Word string) { return output(stderr, string, 1); }
 
 // Values are untagged words. Echo and equality carry a concrete layout from
 // specialization: L followed by an element, T fields ; or D Name(fields)... ;.
@@ -817,78 +955,56 @@ Word fl_hash(Word item, Word schema) {
     return item;
 }
 
-static void echo_float(double x) {
-    if (x == 0) { fputc('0', stderr); return; }
-    if (isnan(x)) { fputs("NaN", stderr); return; }
-    if (x < 0) { fputc('-', stderr); x = -x; }
-    if (isinf(x)) { fputs("Infinity", stderr); return; }
-    // Find the shortest round-tripping significand, then apply the inspector's
-    // decimal-point and exponent conventions independently of printf's %g.
-    char buf[40];
-    for (int n = 0; n <= 16; n++) {
-        snprintf(buf, sizeof buf, "%.*e", n, x);
-        if (strtod(buf, NULL) == x) break;
-    }
-    char *e = strchr(buf, 'e');
-    int exp = atoi(e + 1);
-    *e = 0;
-    if (exp < -6 || exp >= 21) {
-        fprintf(stderr, "%s%se%d", buf, e == buf + 1 ? ".0" : "", exp);
-        return;
-    }
-    if (buf[1] == '.') memmove(buf + 1, buf + 2, strlen(buf + 2) + 1);
-    int digits = (int)strlen(buf);
-    for (int i = exp < 0 ? exp : 0; i <= exp || i < digits; i++) {
-        if (i == exp + 1) fputc('.', stderr);
-        fputc(i < 0 || i >= digits ? '0' : buf[i], stderr);
-    }
-    if (x >= 0x1p53) fputs(".0", stderr);
-}
 
-static void echo_string(Word value) {
+static void echo_string(FILE *out, Word value) {
     const unsigned char *s = (const unsigned char *)fl_bytes(value);
     Word len = fl_length(value);
-    fputc('"', stderr);
+    fputc('"', out);
     for (Word i = 0; i < len; i++) {
         unsigned c = s[i];
         switch (c) {
-        case '\n': fputs("\\n", stderr); break;
-        case '\r': fputs("\\r", stderr); break;
-        case '\t': fputs("\\t", stderr); break;
-        case '\f': fputs("\\f", stderr); break;
-        case '"': case '\\': fputc('\\', stderr); fputc(c, stderr); break;
+        case '\n': fputs("\\n", out); break;
+        case '\r': fputs("\\r", out); break;
+        case '\t': fputs("\\t", out); break;
+        case '\f': fputs("\\f", out); break;
+        case '"': case '\\': fputc('\\', out); fputc(c, out); break;
         default:
             if (c == 0xc2 && i + 1 < len && s[i + 1] < 0xa0) c = s[++i];
-            else if (c >= 32 && c != 127) { fputc(c, stderr); break; }
-            fprintf(stderr, "\\u{%04X}", c);
+            else if (c >= 32 && c != 127) { fputc(c, out); break; }
+            fprintf(out, "\\u{%04X}", c);
         }
     }
-    fputc('"', stderr);
+    fputc('"', out);
 }
 
-static void inspect(Word value, const char *p, const EchoType *parent, unsigned depth) {
-    if (depth >= 256) { fputs("...", stderr); return; }
+static void inspect(FILE *out, Word value, const char *p, const EchoType *parent, unsigned depth) {
+    if (depth >= 256) { fputs("...", out); return; }
     switch (*p++) {
-    case 'I': fprintf(stderr, "%" PRId64, value); return;
-    case 'G': echo_float(as_float(value)); return;
-    case 'B': fputs(value ? "True" : "False", stderr); return;
-    case 'N': fputs("Nil", stderr); return;
-    case 'S': echo_string(value); return;
+    case 'I': fprintf(out, "%" PRId64, value); return;
+    case 'G': {
+        char buf[40];
+        int n = format_float(buf, as_float(value), 1);
+        fwrite(buf, 1, n, out);
+        return;
+    }
+    case 'B': fputs(value ? "True" : "False", out); return;
+    case 'N': fputs("Nil", out); return;
+    case 'S': echo_string(out, value); return;
     case 'Q': {
         Word text = fl_bit_array_inspect(fl_copy(value));
-        fwrite(fl_bytes(text), 1, fl_length(text), stderr);
+        fwrite(fl_bytes(text), 1, fl_length(text), out);
         fl_drop(text);
         return;
     }
     case 'F': {
         int n = atoi(p);
-        fputs("//fn(", stderr);
+        fputs("//fn(", out);
         for (int i = 0; i < n; i++) {
-            if (i) fputs(", ", stderr);
-            if (i < 26) fputc('a' + i, stderr);
-            else fprintf(stderr, "arg%d", i);
+            if (i) fputs(", ", out);
+            if (i < 26) fputc('a' + i, out);
+            else fprintf(out, "arg%d", i);
         }
-        fputs(") { ... }", stderr);
+        fputs(") { ... }", out);
         return;
     }
     case 'L': {
@@ -898,21 +1014,21 @@ static void inspect(Word value, const char *p, const EchoType *parent, unsigned 
             Word n = fl_field_borrow(xs, 0);
             chars = n >= 32 && n <= 126;
         }
-        fputs(chars ? "charlist.from_string(\"" : "[", stderr);
+        fputs(chars ? "charlist.from_string(\"" : "[", out);
         for (Word xs = value; fl_tag(xs); xs = fl_field_borrow(xs, 1)) {
             Word item = fl_field_borrow(xs, 0);
-            if (chars) fputc((int)item, stderr);
+            if (chars) fputc((int)item, out);
             else {
-                if (xs != value) fputs(", ", stderr);
-                inspect(item, p, parent, depth + 1);
+                if (xs != value) fputs(", ", out);
+                inspect(out, item, p, parent, depth + 1);
             }
         }
-        fputs(chars ? "\")" : "]", stderr);
+        fputs(chars ? "\")" : "]", out);
         return;
     }
     case 'R': {
         for (int i = atoi(p); i > 0; i--) parent = parent->parent;
-        inspect(value, parent->layout, parent->parent, depth);
+        inspect(out, value, parent->layout, parent->parent, depth);
         return;
     }
     case 'D': case 'T': {
@@ -928,25 +1044,41 @@ static void inspect(Word value, const char *p, const EchoType *parent, unsigned 
             }
             const char *name = p;
             p = strchr(p, '(');
-            fwrite(name, 1, (size_t)(p - name), stderr);
+            fwrite(name, 1, (size_t)(p - name), out);
             if (*++p == ')') return;
-        } else fputc('#', stderr);
-        fputc('(', stderr);
+        } else fputc('#', out);
+        fputc('(', out);
         for (Word i = 0; *p != end; i++, p = skip_layout(p)) {
-            if (i) fputs(", ", stderr);
+            if (i) fputs(", ", out);
             if (*p == ':') {
                 const char *label = ++p;
                 p = strchr(label, ':') + 1;
-                fwrite(label, 1, (size_t)(p - label), stderr);
-                fputc(' ', stderr);
+                fwrite(label, 1, (size_t)(p - label), out);
+                fputc(' ', out);
             }
-            inspect(fl_field_borrow(value, i), p, parent, depth + 1);
+            inspect(out, fl_field_borrow(value, i), p, parent, depth + 1);
         }
-        fputc(')', stderr);
+        fputc(')', out);
         return;
     }
-    default: fputs("<opaque>", stderr); return;
+    default: fputs("<opaque>", out); return;
     }
+}
+
+// Use the same printer as echo, with a private stream rather than redirecting
+// stderr. Other threads can still log while a value is being formatted.
+Word fl_inspect(Word value, Word schema) {
+    char *text = NULL;
+    size_t len = 0;
+    FILE *out = open_memstream(&text, &len);
+    if (!out) fl_trap("runtime", 0, 0, "out of memory");
+    inspect(out, value, fl_bytes(schema), NULL, 0);
+    if (ferror(out) || fclose(out)) fl_trap("runtime", 0, 0, "inspection failed");
+    Word result = fl_literal(text, len);
+    free(text);
+    if (!strchr("IGBN", *fl_bytes(schema))) fl_drop(value);
+    fl_drop(schema);
+    return result;
 }
 
 static _Noreturn void fail(Word text, Word message, Word location, const char *prefix) {
@@ -982,7 +1114,7 @@ Word fl_echo(Word value, Word message, Word location, Word schema) {
         fwrite(fl_bytes(message), 1, (size_t)fl_length(message), stderr);
     }
     fputc('\n', stderr);
-    inspect(value, fl_bytes(schema), NULL, 0);
+    inspect(stderr, value, fl_bytes(schema), NULL, 0);
     fputc('\n', stderr);
     int failed = ferror(stderr) || fflush(stderr) == EOF;
     funlockfile(stderr);

@@ -1,0 +1,88 @@
+import flint/float
+import flint/int
+import flint/order
+
+pub fn main() -> Nil {
+  assert int.parse("+123") == Ok(123)
+  assert int.base_parse("-Ff", 16) == Ok(-255)
+  assert int.base_parse("101", 1) == Error(Nil)
+  assert int.base_parse("z", 37) == Error(Nil)
+  assert int.base_parse("2", 2) == Error(Nil)
+  assert int.base_parse("+", 16) == Error(Nil)
+  assert int.base_parse("8000000000000000", 16) == Error(Nil)
+  let least = -9223372036854775808
+  assert int.base_parse(int.to_base2(least), 2) == Ok(least)
+  assert int.to_base_string(255, 16) == Ok("FF")
+  assert int.to_base_string(0, 0) == Error(Nil)
+  assert int.to_base8(64) == "100"
+  assert int.to_base16(-255) == "-FF"
+  assert int.to_base36(35) == "Z"
+  assert int.compare(least, with: 1) == order.Lt
+  assert int.is_even(-2) && int.is_odd(-1)
+  assert int.to_float(-12) == -12.0
+  assert int.negate(1) == -1
+  assert int.add(1, int.multiply(2, 3)) == 7
+  assert int.sum([]) == 0 && int.product([]) == 1
+  assert int.sum([1, 2, 3]) == 6 && int.product([2, 3, 4]) == 24
+  assert int.divide(-11, by: 3) == Ok(-3)
+  assert int.divide(1, 0) == Error(Nil)
+  assert int.floor_divide(11, -3) == Ok(-4)
+  assert int.floor_divide(least, 2) == Ok(-4611686018427387904)
+  assert int.floor_divide(-11, -3) == Ok(3)
+  assert int.floor_divide(1, 0) == Error(Nil)
+  assert int.modulo(3, least) == Ok(least + 3)
+  assert int.modulo(least, -1) == Ok(0)
+  assert int.modulo(-11, 3) == Ok(1)
+  assert int.modulo(1, 0) == Error(Nil)
+  assert int.bitwise_not(0) == -1
+  assert int.bitwise_and(6, 3) == 2
+  assert int.bitwise_or(6, 3) == 7
+  assert int.bitwise_exclusive_or(6, 3) == 5
+  assert int.bitwise_shift_left(1, 63) == least
+  assert int.bitwise_shift_left(1, 64) == 0
+  assert int.bitwise_shift_left(-7, -1) == -4
+  assert int.bitwise_shift_right(3, -1) == 6
+  assert int.bitwise_shift_right(-7, 64) == -1
+  assert int.range(from: 3, to: 0, with: [], run: fn(xs, i) { [i, ..xs] }) == [1, 2, 3]
+  assert int.range(1, 4, 10, int.subtract) == 4
+  assert int.range(1, 1, 10, int.add) == 10
+
+  assert float.parse("+1.25e-1") == Ok(0.125)
+  assert float.parse("1") == Error(Nil)
+  assert float.parse(".1") == Error(Nil)
+  assert float.parse("1.") == Error(Nil)
+  assert float.parse("1.2_3") == Error(Nil)
+  assert float.parse("1.0e") == Error(Nil)
+  assert float.to_string(-3.0) == "-3.0"
+  assert float.to_string(0.1) == "0.1"
+  assert float.to_string(1.0e-7) == "1.0e-7"
+  assert float.parse(float.to_string(1.2345678901234567)) == Ok(1.2345678901234567)
+  assert float.clamp(2.0, min: 1.0, max: -1.0) == 1.0
+  assert float.compare(2.0, with: 1.0) == order.Gt
+  assert float.loosely_compare(1.0, with: 1.5, tolerating: 0.5) == order.Eq
+  assert float.loosely_equals(0.1 +. 0.2, 0.3, 1.0e-12)
+  assert float.floor(-1.2) == -2.0
+  assert float.truncate(-1.9) == -1
+  assert float.round(-1.5) == -2 && float.round(1.5) == 2
+  assert float.round(0.49999999999999994) == 0
+  assert float.to_precision(2.434, 2) == 2.43
+  assert float.to_precision(-125.0, -1) == -130.0
+  assert int.power(-2, of: 3.0) == Ok(-8.0)
+  assert int.square_root(9) == Ok(3.0)
+  assert float.square_root(-1.0) == Error(Nil)
+  assert float.power(0.0, -2.0) == Error(Nil)
+  assert float.power(8.0, 1.5) == Ok(22.627416997969522)
+  assert float.logarithm(0.0) == Error(Nil)
+  assert float.logarithm(1.0) == Ok(0.0)
+  assert float.loosely_equals(float.exponential(1.0), 2.718281828459045, 1.0e-14)
+  assert float.divide(1.0, -0.0) == Error(Nil)
+  assert float.divide(1.0, by: 2.0) == Ok(0.5)
+  assert float.modulo(-2.5, 2.0) == Ok(1.5)
+  assert float.modulo(1.0, 0.0) == Error(Nil)
+  assert float.add(1.0, float.subtract(3.0, float.multiply(2.0, 0.5))) == 3.0
+  assert float.sum([]) == 0.0 && float.product([]) == 1.0
+  assert float.sum([2.0, 3.0]) == 5.0 && float.product([2.0, 3.0]) == 6.0
+  let sample = float.random()
+  assert sample >=. 0.0 && sample <. 1.0
+  Nil
+}

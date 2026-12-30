@@ -6,7 +6,7 @@ import flint/writer
 fn double(text: String, n: Int) -> String {
   case n {
     0 -> text
-    _ -> double(string.concat(text, text), n - 1)
+    _ -> double(string.append(text, text), n - 1)
   }
 }
 
@@ -20,7 +20,7 @@ fn append(w: writer.Writer, block: String, n: Int) -> String {
 fn verify(text: String, block: String, offset: Int) -> Int {
   case offset {
     33554432 -> string.byte_length(text)
-    _ -> case string.slice(text, offset, 8192) {
+    _ -> case string.byte_slice(text, offset, 8192) {
       Ok(part) -> case part == block {
         True -> verify(text, block, offset + 8192)
         False -> -1

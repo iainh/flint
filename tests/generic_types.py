@@ -45,7 +45,7 @@ fn show(p: data.Pair(data.Box(String), data.Box(Int))) -> Nil {
   }
 }
 pub fn main() -> Nil {
-  show(data.Pair(data.Box(string.concat("ab", "c")), data.Box(42)))
+  show(data.Pair(data.Box(string.append("ab", "c")), data.Box(42)))
 }
 ''')
         self.compare('abc\n42\n')

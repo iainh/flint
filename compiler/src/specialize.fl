@@ -236,11 +236,11 @@ fn location_text(ctx: Context, loc: syntax.Loc) -> core.Expr {
     _ -> ""
   }
   let line = case loc { syntax.Loc(l, _) -> int.to_string(l) }
-  let location = "src/" |> string.concat(path) |> string.concat(".fl:") |> string.concat(line)
+  let location = "src/" |> string.append(path) |> string.append(".fl:") |> string.append(line)
   core.Expr(loc, core.Con("String", []), core.Text(location))
 }
 
-fn echo_args(ctx: Context, work: Work, loc: syntax.Loc, t: core.Ty, value: core.Expr, message: core.Expr) -> List(core.Expr) {
+fn inspection_schema(ctx: Context, work: Work, loc: syntax.Loc, t: core.Ty) -> core.Expr {
   let description = case work {
     Work(_, _, _, Build) -> case ctx { Context(Program(_, layout), _, _) ->
       case schema(layout, t, [], 64, Schema(writer.new(), 4096, False)) {
@@ -251,7 +251,7 @@ fn echo_args(ctx: Context, work: Work, loc: syntax.Loc, t: core.Ty, value: core.
     // Editor inspection verifies the signature but never emits code.
     _ -> "X"
   }
-  [value, message, location_text(ctx, loc), core.Expr(loc, core.Con("String", []), core.Text(description))]
+  core.Expr(loc, core.Con("String", []), core.Text(description))
 }
 
 fn find(xs: List(Instance), sig: core.Ty) -> Result(String, Nil) {
@@ -287,7 +287,7 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
           }
         }
       }
-      _ -> Error(string.concat("unknown function: ", name))
+      _ -> Error(string.append("unknown function: ", name))
     }
     Ok(f) -> case work { Work(seen, jobs, id, memo) -> {
       let instances = case dict.get(seen, name) { Ok(xs) -> xs Error(_) -> [] }
@@ -298,15 +298,15 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
           // cycles in malformed Core instead of filling the queue forever.
           let cycle = list.fold(path, False, fn(hit, frame) { case frame { Frame(n, _) -> hit || n == name } })
           case cycle {
-            True -> Error(string.concat("polymorphic recursion: ", name))
+            True -> Error(string.append("polymorphic recursion: ", name))
             False -> {
               let scheme = case f { core.Fun(_, ps, ret, _) -> verify.signature(ps, ret) }
               use sub <- result.try(result.map_error(bind(scheme, sig, dict.new()), fn(why) {
-                name |> string.concat(": ") |> string.concat(why)
+                name |> string.append(": ") |> string.append(why)
               }))
               let symbol = case verify.same(scheme, sig) {
                 True -> name
-                False -> name |> string.concat("$") |> string.concat(int.to_string(id))
+                False -> name |> string.append("$") |> string.append(int.to_string(id))
               }
               let next = dict.insert(seen, name, [Instance(sig, symbol), ..instances])
               let job = Job(f, symbol, sig, sub, [Frame(name, loc), ..path])
@@ -341,7 +341,7 @@ fn located(ctx: Context, loc: syntax.Loc, reason: String) -> String {
     Context(program, sub, [Frame(owner, call), ..rest]) -> case string.starts_with(owner, "flint/") && rest != [] {
       True -> located(Context(program, sub, rest), call, reason)
       False -> case string.split(owner, ".") {
-        [m, _] -> case loc { syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.concat(m) |> string.concat(".fl"), syntax.Problem(l, c, reason)) }
+        [m, _] -> case loc { syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.append(m) |> string.append(".fl"), syntax.Problem(l, c, reason)) }
         _ -> reason
       }
     }
@@ -405,6 +405,10 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
         use checked <- result.try(expr(ctx, work, message))
         case checked { Step(reason, w) -> done(core.Direct(name, [test, reason, location_text(ctx, loc)]), w) }
       }
+      core.Direct("flint/string.describe", [item]) -> {
+        use checked <- result.try(expr(ctx, work, item))
+        case checked { Step(value, w) -> done(core.Direct("inspect$", [value, inspection_schema(ctx, w, loc, core.ty(value))]), w) }
+      }
       core.Direct("flint/dict.hash", [item]) -> {
         use checked <- result.try(expr(ctx, work, item))
         case checked { Step(value, w) -> {
@@ -416,7 +420,7 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
       core.Direct("echo$", xs) -> {
         use args <- result.try(children(ctx, work, xs, expr))
         case args {
-          Step([value, message], w) -> done(core.Direct("echo$", echo_args(ctx, w, loc, out, value, message)), w)
+          Step([value, message], w) -> done(core.Direct("echo$", [value, message, location_text(ctx, loc), inspection_schema(ctx, w, loc, out)]), w)
           _ -> Error("wrong echo arguments")
         }
       }
@@ -645,7 +649,7 @@ fn roots(project: List(syntax.Module), fs: Dict(String, core.Fun), saved: Dict(S
     case dict.get(saved, owner) {
       Ok(xs) -> list.fold_right(xs, acc, fn(rest, f) { [f, ..rest] })
       Error(_) -> list.fold_right(items, acc, fn(rest, item) { case item {
-        syntax.Function(_, n, _, _, _, _, _) -> case dict.get(fs, owner |> string.concat(".") |> string.concat(n)) {
+        syntax.Function(_, n, _, _, _, _, _) -> case dict.get(fs, owner |> string.append(".") |> string.append(n)) {
           Ok(f) -> [f, ..rest]
           _ -> rest
         }

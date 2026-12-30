@@ -1,0 +1,3 @@
+// Pass a value through unchanged, for example when a higher-order function
+// expects a projection but the input already has the desired shape.
+@no_suspend pub fn identity(x: a) -> a { x }

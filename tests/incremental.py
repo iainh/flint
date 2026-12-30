@@ -206,7 +206,7 @@ pub fn main() -> Nil {
         self.pricing.write_text('pub fn value() -> Int { 42 }\n')
         self.invoke(FLINT, 'build')
         self.pricing.write_text('''import flint/string
-pub fn value() -> String { string.concat("a", "b") }
+pub fn value() -> String { string.append("a", "b") }
 ''')
         report = self.timed()
         self.assertIn('fl_main', report['checked'])

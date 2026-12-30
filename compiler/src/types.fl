@@ -7,8 +7,8 @@ import literal
 import syntax
 
 fn invalid(ts: lexer.Cursor, target: String) -> syntax.Problem {
-  syntax.after(ts, syntax.problem(ts, "invalid or repeated " |> string.concat(target)
-    |> string.concat(" annotation '@") |> string.concat(syntax.text(ts)) |> string.concat("'")))
+  syntax.after(ts, syntax.problem(ts, "invalid or repeated " |> string.append(target)
+    |> string.append(" annotation '@") |> string.append(syntax.text(ts)) |> string.append("'")))
 }
 
 // src/parser.zig: attributes. Only a declaration can export a C symbol.
@@ -122,7 +122,7 @@ fn validate(xs: List(a), read: fn(a) -> Label, seen: List(String)) -> Result(Nil
         _ -> Error(syntax.Problem(l, c, "positional field after labelled field"))
       }
       _ -> case list.find(seen, fn(name) { name == label }) {
-        Ok(_) -> Error(syntax.Problem(l, c, "duplicate label '" |> string.concat(label) |> string.concat("'")))
+        Ok(_) -> Error(syntax.Problem(l, c, "duplicate label '" |> string.append(label) |> string.append("'")))
         Error(_) -> validate(rest, read, [label, ..seen])
       }
     } }
@@ -286,7 +286,7 @@ pub fn declaration(ts: lexer.Cursor, info: syntax.TypeInfo) -> Result(syntax.Par
 fn type_params(ts: lexer.Cursor, seen: Set(String), acc: List(String)) -> Result(syntax.Many(String), syntax.Problem) {
   let name = syntax.text(ts)
   let lower = case syntax.kind(ts) {
-    "name" -> case string.slice(name, 0, 1) {
+    "name" -> case string.byte_slice(name, 0, 1) {
       Ok(first) -> case string.find("abcdefghijklmnopqrstuvwxyz", first) { Ok(_) -> True Error(_) -> False }
       Error(_) -> False
     }
@@ -295,7 +295,7 @@ fn type_params(ts: lexer.Cursor, seen: Set(String), acc: List(String)) -> Result
   case lower {
     False -> Error(syntax.problem(ts, "expected a lowercase type parameter"))
     True -> case set.contains(seen, name) {
-      True -> Error(syntax.problem(ts, "duplicate type parameter '" |> string.concat(name) |> string.concat("'")))
+      True -> Error(syntax.problem(ts, "duplicate type parameter '" |> string.append(name) |> string.append("'")))
       False -> {
         let next = [name, ..acc]
         let tail = syntax.rest(ts)

@@ -300,7 +300,7 @@ fn punctuation(s: bytes.Bytes, b: Int, i: Int, l: Int, c: Int, newline: Bool) ->
       _ -> bad("unexpected character", l, c, newline)
     }
     "+" | "-" | "*" | "<" | ">" | "<=" | ">=" -> case bytes.get_or(s, i + string.byte_length(text), -1) {
-      46 -> symbol(s, i, l, c, newline, string.concat(text, "."))
+      46 -> symbol(s, i, l, c, newline, string.append(text, "."))
       _ -> symbol(s, i, l, c, newline, text)
     }
     _ -> symbol(s, i, l, c, newline, text)

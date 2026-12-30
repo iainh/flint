@@ -148,7 +148,7 @@ pub fn main() -> Nil { io.println_int(unsafe { lib.abs(-15) }) }''')
 import flint/string
 fn id(x) { x }
 fn make(x: String) -> fn() -> fn(String) -> String {
-  fn() { fn(y) { string.concat(x, y) } }
+  fn() { fn(y) { string.append(x, y) } }
 }
 pub fn main() -> Nil {
   let outer = make(id("outer"))

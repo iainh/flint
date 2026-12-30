@@ -30,7 +30,7 @@ fn builtins() -> Result(syntax.Module, String) {
         case item {
           syntax.Data(at, "List", public, params, variants, alias) -> {
             let renamed = list.map(variants, fn(v) {
-              case v { syntax.Variant(loc, id, fields, labels, status) -> syntax.Variant(loc, string.concat("List$", id), fields, labels, status) }
+              case v { syntax.Variant(loc, id, fields, labels, status) -> syntax.Variant(loc, string.append("List$", id), fields, labels, status) }
             })
             syntax.Data(at, "List", public, params, renamed, alias)
           }
@@ -47,19 +47,20 @@ fn builtins() -> Result(syntax.Module, String) {
   use output <- result.try(declarations("io", "pub fn read_line() -> Result(String, String) {}
     pub fn print(text: String) -> Nil {}
     pub fn println(text: String) -> Nil {}
-    pub fn eprintln(text: String) -> Nil {}
+    pub fn print_error(text: String) -> Nil {}
+    pub fn println_error(text: String) -> Nil {}
     pub fn println_int(value: Int) -> Nil {}"))
-  read(path.join(root, "src"), ["args", "array", "bit_array", "bool", "bytes", "bytes_tree", "dict", "float", "fs", "int", "list",
-    "option", "path", "process", "result", "set", "string", "string_tree", "task", "writer"], [data, output, ..modules])
+  read(path.join(root, "src"), ["args", "array", "bit_array", "bool", "bytes", "bytes_tree", "dict", "dynamic", "dynamic/decode",
+    "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "set", "string", "string_tree", "task", "uri", "writer"], [data, output, ..modules])
 }
 
 fn read(dir: String, names: List(String), modules: List(syntax.Module)) -> Result(List(syntax.Module), String) {
   case names {
     [] -> Ok(modules)
     [name, ..rest] -> {
-      let file = path.join(dir, string.concat(name, ".fl"))
+      let file = path.join(dir, string.append(name, ".fl"))
       case fs.read(file) {
-        Error(e) -> Error(file |> string.concat(": ") |> string.concat(e))
+        Error(e) -> Error(file |> string.append(": ") |> string.append(e))
         Ok(data) -> case parser.library(name, lexer.scan(data)) {
           Error(e) -> Error(e)
           Ok(tree) -> read(dir, rest, [tree, ..modules])

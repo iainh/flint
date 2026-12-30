@@ -1,0 +1,41 @@
+import flint/io
+import flint/list
+import flint/option
+import flint/order
+import flint/string
+
+pub fn main() {
+  let family = "👩🏽‍💻"
+  let accent = "e\u{301}"
+  let text = string.concat([accent, family, "!"])
+  assert string.length(text) == 3
+  assert string.byte_size(accent) == 3 && string.code_unit_size(accent) == 3
+  assert string.byte_slice(accent, 1, 1) == Error(Nil)
+  assert string.slice(from: text, at_index: -2, length: 1) == family
+  assert string.slice(text, -4, 2) == ""
+  assert string.slice(text, 2, 9223372036854775807) == "!"
+  assert string.slice(text, 1, -1) == ""
+  assert string.to_graphemes(text) == [accent, family, "!"]
+  assert string.from_utf_codepoints(string.to_utf_codepoints(text)) == text
+  assert string.pop_grapheme(text) == Ok(#(accent, family <> "!"))
+  assert string.first("") == Error(Nil) && string.last(text) == Ok("!")
+  assert string.lowercase("ΟΣ ΟΣΑ İ") == "ος οσα i\u{307}"
+  assert string.uppercase("straße") == "STRASSE"
+  assert string.capitalise("élÈVE") == "Élève"
+  assert string.trim("\u{3000} a \t\r\n") == "a"
+  assert string.compare("a\u{0}z", "a\u{0}x") == order.Gt
+  assert string.to_option("") == option.None
+  assert string.is_empty(string.repeat("a", times: -1))
+  assert string.pad_start("x", to: 4, with: "ab") == "abax"
+  assert string.pad_end("x", 3, family) == "x" <> family <> family
+  assert string.split_once("π.a.b", on: ".") == Ok(#("π", "a.b"))
+  assert string.crop(text, family) == family <> "!"
+  assert string.remove_prefix(text, accent) == family <> "!"
+  assert string.remove_suffix(text, "!") == accent <> family
+  assert string.contains(does: text, contain: family)
+  assert string.replace(in: "aba", each: "a", with: "π") == "πbπ"
+  assert string.inspect(#(True, [1, 2], "a\n")) == "#(True, [1, 2], \"a\\n\")"
+  assert list.map([1, 2], string.inspect) == ["1", "2"]
+  io.print_error("one")
+  io.println_error("two")
+}

@@ -19,7 +19,7 @@ pub type Source { Source(String, bytes.Bytes) }
 
 fn walk(root: String, dir: String, buffers: Dict(String, String), files: List(Source)) -> Result(List(Source), String) {
   case fs.entries_with_suffix(path.join(root, dir), ".fl") {
-    Error(e) -> Error(string.concat(dir, string.concat(": ", e)))
+    Error(e) -> Error(string.append(dir, string.append(": ", e)))
     Ok(names) -> collect(root, dir, names, buffers, files)
   }
 }
@@ -37,7 +37,7 @@ fn collect(root: String, dir: String, names: List(String), buffers: Dict(String,
         False -> case dict.get(buffers, file) {
           Ok(_) -> collect(root, dir, tail, buffers, files)
           Error(_) -> case fs.read(path.join(root, file)) {
-            Error(e) -> Error(string.concat(file, string.concat(": ", e)))
+            Error(e) -> Error(string.append(file, string.append(": ", e)))
             Ok(data) -> collect(root, dir, tail, buffers, [Source(file, data), ..files])
           }
         }

@@ -50,7 +50,7 @@ import flint/list
 import flint/string
 
 fn digits(items: List(Int)) -> String {
-  list.fold(items, ":", fn(acc, x) { string.concat(acc, int.to_string(x)) })
+  list.fold(items, ":", fn(acc, x) { string.append(acc, int.to_string(x)) })
 }
 
 fn print_map(items: List(Int)) -> Nil {
@@ -58,16 +58,16 @@ fn print_map(items: List(Int)) -> Nil {
     io.println_int(x)
     int.to_string(x)
   })
-  io.println(list.fold(words, "L", fn(acc, x) { string.concat(acc, x) }))
+  io.println(list.fold(words, "L", fn(acc, x) { string.append(acc, x) }))
 }
 
 fn print_map_fold(items: List(Int)) -> Nil {
-  io.println(list.map_fold(items, "M", fn(x) {
+  io.println(list.map_reduce(items, "M", fn(x) {
     io.println_int(x)
     int.to_string(x)
   }, fn(acc, word) {
     io.println(acc)
-    string.concat(acc, word)
+    string.append(acc, word)
   }))
 }
 
@@ -81,7 +81,7 @@ pub fn main() -> Nil {
   print_map(right)
   print_map_fold([])
   print_map_fold(left)
-  io.println(list.fold_right(right, "R", fn(acc, x) { string.concat(acc, int.to_string(x)) }))
+  io.println(list.fold_right(right, "R", fn(acc, x) { string.append(acc, int.to_string(x)) }))
   io.println(digits(tail))
   io.println(digits([]))
 }
@@ -103,7 +103,7 @@ pub fn main() -> Nil {
   let xs = range(100000, [])
   let ys = list.map(xs, fn(x) { x + 1 })
   io.println_int(list.fold(ys, 0, fn(sum, x) { sum + x }))
-  io.println_int(list.map_fold(xs, 0, fn(x) { x + 1 }, fn(sum, x) { sum + x }))
+  io.println_int(list.map_reduce(xs, 0, fn(x) { x + 1 }, fn(sum, x) { sum + x }))
 }
 ''')
         self.compare('5000150000\n5000150000\n', pure=True)

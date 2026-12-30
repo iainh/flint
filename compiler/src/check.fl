@@ -25,7 +25,7 @@ fn problem(env: Env, at: syntax.Loc, message: String) -> String {
   case env { Env(_, scope, _, _, _) -> headers.issue(scope, at, message) }
 }
 
-fn prefix(n: Int) -> String { "?" |> string.concat(int.to_string(n)) |> string.concat(":") }
+fn prefix(n: Int) -> String { "?" |> string.append(int.to_string(n)) |> string.append(":") }
 
 fn constrain(env: Env, state: State, at: syntax.Loc, x: core.Ty, y: core.Ty) -> Result(State, String) {
   case state { State(n, s) -> case unify.same(s, x, y) {
@@ -70,9 +70,9 @@ fn known(env: Env, x: core.Expr) -> Int {
 fn bind(env: Env, at: syntax.Loc, name: String, t: core.Ty, ps: List(core.Param)) -> Result(List(core.Param), String) {
   let invalid = case string.find(name, ".") { Ok(_) -> True Error(_) -> headers.upper(name) }
   case invalid {
-    True -> Error(problem(env, at, string.concat("invalid binding: ", name)))
+    True -> Error(problem(env, at, string.append("invalid binding: ", name)))
     False -> case local(ps, name) {
-      Ok(_) -> case name { "_" -> Ok([core.Param(name, t), ..ps]) _ -> Error(problem(env, at, string.concat("duplicate binding: ", name))) }
+      Ok(_) -> case name { "_" -> Ok([core.Param(name, t), ..ps]) _ -> Error(problem(env, at, string.append("duplicate binding: ", name))) }
       Error(_) -> Ok([core.Param(name, t), ..ps])
     }
   }
@@ -125,7 +125,7 @@ fn constructor(at: syntax.Loc, tag: Int, args: List(core.Ty), ret: core.Ty, ps: 
       }
     }
     [t, ..rest] -> {
-      let id = string.concat("$", int.to_string(headers.length(ps)))
+      let id = string.append("$", int.to_string(headers.length(ps)))
       constructor(at, tag, rest, ret, [core.Param(id, t), ..ps], [core.Expr(at, t, core.Local(id)), ..xs])
     }
   }
@@ -160,13 +160,13 @@ fn arguments(env: Env, state: State, xs: List(syntax.Expr), ts: List(core.Ty), a
 }
 
 fn unknowns(n: Int, count: Int, acc: List(core.Ty)) -> List(core.Ty) {
-  case count { 0 -> acc _ -> unknowns(n, count - 1, [core.Var(string.concat(prefix(n), int.to_string(count))), ..acc]) }
+  case count { 0 -> acc _ -> unknowns(n, count - 1, [core.Var(string.append(prefix(n), int.to_string(count))), ..acc]) }
 }
 
 // src/specialize.zig: True, False and Nil are values, not constructors
 // with an empty argument list. Reject parentheses in patterns too.
 fn uncallable(env: Env, at: syntax.Loc, name: String) -> String {
-  problem(env, at, string.concat("unknown name: ", name))
+  problem(env, at, string.append("unknown name: ", name))
 }
 
 fn call(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target: Callee, sig: core.Ty, state: State) -> Result(Checked(core.Expr), String) {
@@ -176,10 +176,10 @@ fn call(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target:
       use next <- result.try(constrain(env, State(n + 1, s), at, sig, arrow))
       call(env, at, name, args, target, arrow, next)
     }
-    core.Con(_, _) -> Error(problem(env, at, string.concat(name, " is not callable")))
+    core.Con(_, _) -> Error(problem(env, at, string.append(name, " is not callable")))
     core.Fn(ts, ret) -> case headers.length(args) == headers.length(ts) {
-      False -> Error(problem(env, at, name |> string.concat(" expects ") |> string.concat(int.to_string(headers.length(ts)))
-        |> string.concat(" arguments, got ") |> string.concat(int.to_string(headers.length(args)))))
+      False -> Error(problem(env, at, name |> string.append(" expects ") |> string.append(int.to_string(headers.length(ts)))
+        |> string.append(" arguments, got ") |> string.append(int.to_string(headers.length(args)))))
       True -> case arguments(env, state, args, ts, []) {
         Error(e) -> Error(e)
         Ok(Checked(xs, next)) -> {
@@ -297,7 +297,7 @@ fn bit_pattern(env: Env, state: State, at: syntax.Loc, segments: List(syntax.Pat
       let call = syntax.Call(loc, name, [subject, arg, syntax.Integer(loc, flags)])
       use checked <- result.try(expr(scope, state, call))
       case checked { Checked(value, State(i, s)) -> {
-        let rest = string.concat("tail$", int.to_string(i))
+        let rest = string.append("tail$", int.to_string(i))
         let binding = core.Bind(rest, bits)
         use item <- result.try(case name, core.ty(value) {
           "bits$.read_string", _ -> case p, arg {
@@ -330,7 +330,7 @@ fn stage(at: syntax.Loc, name: String, t: core.Ty, reads: List(Read)) -> #(Strin
   case reads, name {
     [], _ | _, "_" -> #(name, reads)
     _, _ -> {
-      let id = string.concat("later$", name)
+      let id = string.append("later$", name)
       #(id, [Read(core.Expr(at, t, core.Local(id)), core.Bind(name, t)), ..reads])
     }
   }
@@ -342,7 +342,7 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
     syntax.Constructor(at, "Bits$", segments) -> {
       use solved <- result.try(constrain(env, state, at, t, core.Con("flint/bit_array.BitArray", [])))
       case solved { State(i, s) -> {
-        let root = string.concat("bits$", int.to_string(i))
+        let root = string.append("bits$", int.to_string(i))
         bit_pattern(env, State(i + 1, s), at, segments, ps, root, root, reads)
       } }
     }
@@ -408,14 +408,14 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
           False -> Ok(args)
         })
         case headers.length(ts) == headers.length(ordered) {
-          False -> Error(problem(env, at, string.concat("wrong number of fields in pattern: ", name)))
+          False -> Error(problem(env, at, string.append("wrong number of fields in pattern: ", name)))
           True -> {
             use solved <- result.try(constrain(env, next, at, t, out))
             fields(env, solved, tag, count, ordered, ts, ps, [], [], reads)
           }
         }
       }
-      _ -> Error(problem(env, at, string.concat("expected a constructor: ", name)))
+      _ -> Error(problem(env, at, string.append("expected a constructor: ", name)))
     }
   }
 }
@@ -639,7 +639,7 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     }
     syntax.Call(at, "concat$", args) -> {
       let t = core.Con("String", [])
-      call(env, at, "<>", args, Global(headers.Function("flint/string.concat")), core.Fn([t, t], t), state)
+      call(env, at, "<>", args, Global(headers.Function("flint/string.append")), core.Fn([t, t], t), state)
     }
     syntax.Call(at, name, args) -> case selection(env, at, name) {
       Ok(x) -> expr(env, state, syntax.Block(at, [syntax.Bind(at, "0field", syntax.Inferred, x), syntax.Evaluate(at, syntax.Call(at, "0field", args))]))
@@ -714,7 +714,7 @@ fn constant(env: Env, e: syntax.Expr) -> Result(Nil, String) {
     syntax.Neg(_, syntax.Integer(_, _)) -> Ok(Nil)
     syntax.Neg(_, syntax.Floating(_, _)) -> Ok(Nil)
     syntax.Name(at, name) -> case set.contains(group, name) {
-      True -> Error(problem(env, at, string.concat("cyclic constant: ", name)))
+      True -> Error(problem(env, at, string.append("cyclic constant: ", name)))
       False -> case selection(env, at, name) {
         Ok(_) -> Error(problem(env, at, "field access is not allowed in a constant"))
         _ -> Ok(Nil)

@@ -48,20 +48,20 @@ fn edit(a: Array(String), i: Int, s: String) -> Array(String) {
 }
 fn outside(a: Array(String), i: Int) -> Nil {
   io.println(read(a, i))
-  case array.set(a, i, string.concat("b", "ad")) {
+  case array.set(a, i, string.append("b", "ad")) {
     Ok(_) -> io.println("unexpected write")
     Error(_) -> io.println("bounds")
   }
 }
 fn show(a: Array(String)) -> Nil {
-  io.println(string.concat(read(a, 0), string.concat(read(a, 1), read(a, 2))))
+  io.println(string.append(read(a, 0), string.append(read(a, 1), read(a, 2))))
 }
 pub fn main() -> Nil {
   let empty = array.new(0, "x")
   io.println_int(array.length(empty))
   outside(empty, 0)
-  let base = array.new(3, string.concat("a", "0"))
-  let first = edit(base, 0, string.concat("b", "1"))
+  let base = array.new(3, string.append("a", "0"))
+  let first = edit(base, 0, string.append("b", "1"))
   let saved = read(first, 0)
   let second = edit(first, 1, "c2")
   let other = array.set_or_keep(first, 2, saved)
@@ -69,7 +69,7 @@ pub fn main() -> Nil {
   outside(other, -1)
   outside(other, 3)
   let changed = array.set_or_keep(other, 0, "d3")
-  let kept = array.set_or_keep(changed, -1, string.concat("b", "ad"))
+  let kept = array.set_or_keep(changed, -1, string.append("b", "ad"))
   show(array.set_or_keep(kept, 3, saved))
   show(base)
   show(first)
@@ -116,7 +116,7 @@ import flint/set
 import flint/string
 
 fn lookup(d: Dict(Int, String), k: Int) -> String {
-  case dict.get(get: k, from: d) {
+  case dict.get(d, k) {
     Ok(s) -> s
     Error(_) -> "-"
   }
@@ -128,20 +128,20 @@ fn member(s: Set(Int), k: Int) -> String {
   }
 }
 fn show(d: Dict(Int, String), s: Set(Int)) -> Nil {
-  let values = string.concat(lookup(d, 7), string.concat(lookup(d, 39), lookup(d, 10)))
-  let flags = string.concat(member(s, 7), string.concat(member(s, 39), member(s, 10)))
-  io.println(string.concat(values, flags))
+  let values = string.append(lookup(d, 7), string.append(lookup(d, 39), lookup(d, 10)))
+  let flags = string.append(member(s, 7), string.append(member(s, 39), member(s, 10)))
+  io.println(string.append(values, flags))
 }
 pub fn main() -> Nil {
-  let d = dict.insert(dict.new(), 7, string.concat("a", "1"))
+  let d = dict.insert(dict.new(), 7, string.append("a", "1"))
   let s = set.insert(set.new(), 7)
-  let left = dict.insert(d, 39, string.concat("b", "2"))
+  let left = dict.insert(d, 39, string.append("b", "2"))
   let ls = set.insert(s, 39)
   let right = dict.insert(d, 10, "c3")
   let rs = set.insert(s, 10)
   let both = dict.insert(left, 10, "c3")
   let all = set.insert(ls, 10)
-  let replaced = dict.insert(for: 39, insert: string.concat("d", "4"), into: both)
+  let replaced = dict.insert(for: 39, insert: string.append("d", "4"), into: both)
   let duplicate = set.insert(this: 39, into: all)
   show(dict.delete(delete: 7, from: replaced), set.delete(this: 7, from: duplicate))
   show(dict.delete(replaced, 39), set.delete(duplicate, 39))
@@ -167,7 +167,7 @@ import flint/string
 fn flag(b: Bool) -> String { case b { True -> "yes" False -> "no" } }
 fn value(r: Result(String, Nil)) -> String { case r { Ok(s) -> s Error(_) -> "missing" } }
 pub fn main() -> Nil {
-  let first = #(7, #(string.concat("ab", "cd"), -0.0))
+  let first = #(7, #(string.append("ab", "cd"), -0.0))
   let equal = #(7, #("abcd", 0.0))
   let other = #(7, #("abcd", 1.0))
   let absent = #(7, #("abce", 0.0))

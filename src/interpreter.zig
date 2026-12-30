@@ -15,7 +15,8 @@ const rt = struct {
     extern fn fl_parse(i64) i64;
     extern fn fl_print(i64) i64;
     extern fn fl_println(i64) i64;
-    extern fn fl_eprintln(i64) i64;
+    extern fn fl_print_error(i64) i64;
+    extern fn fl_println_error(i64) i64;
     extern fn fl_to_string(i64) i64;
     extern fn fl_concat(i64, i64) i64;
     extern fn fl_str_eq(i64, i64) i64;
@@ -94,10 +95,10 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                             // Only runtime primitives linked into the evaluator are available.
                             // Their ABI consumes copies of Core's borrowed inputs.
                             inline for (.{
-                                .{ "writer_new", "bit_array_empty" },
-                                .{ "float_neg", "float_ceiling", "float_literal_bits", "int_random", "array_length", "bytes_from_string", "bytes_to_string", "bytes_from_list", "bytes_length", "string_byte_length", "string_reverse", "string_hash", "writer_finish", "path_basename", "path_dirname", "bit_array_from_string", "bit_array_to_string", "bit_array_bit_size", "bit_array_byte_size", "bit_array_concat", "bit_array_inspect" },
-                                .{ "hash", "float_add", "float_sub", "float_mul", "float_div", "float_lt", "float_le", "float_gt", "float_ge", "float_eq", "float_ne", "array_new", "array_new_managed", "array_get", "bytes_get", "bytes_decode", "string_drop_start", "string_drop_end", "string_starts_with", "suffix", "string_ends_with", "string_find", "string_split", "writer_write", "path_join", "bit_array_starts_with" },
-                                .{ "panic", "assert_fail", "equal", "array_set", "array_set_or_keep", "bytes_get_or", "bytes_slice", "bytes_slice_utf8_or_empty", "string_slice", "bit_array_slice", "bit_array_read_int", "bit_array_read_float", "bit_array_read_bits", "bit_array_read_string", "bit_array_read_codepoint" },
+                                .{ "writer_new", "bit_array_empty", "float_random" },
+                                .{ "float_neg", "float_ceiling", "float_literal_bits", "float_parse", "float_to_string", "float_from_int", "float_truncate", "float_do_log", "float_exponential", "int_to_float", "int_bitwise_not", "int_random", "array_length", "bytes_from_string", "bytes_to_string", "bytes_from_list", "bytes_length", "string_byte_length", "string_length", "string_uppercase", "string_lowercase", "string_trim_start", "string_trim_end", "string_reverse", "string_hash", "writer_finish", "path_basename", "path_dirname", "bit_array_from_string", "bit_array_to_string", "bit_array_bit_size", "bit_array_byte_size", "bit_array_concat", "bit_array_inspect" },
+                                .{ "hash", "inspect", "float_add", "float_sub", "float_mul", "float_div", "float_lt", "float_le", "float_gt", "float_ge", "float_eq", "float_ne", "float_do_power", "int_base_parse", "int_format_base", "int_bitwise_and", "int_bitwise_or", "int_bitwise_exclusive_or", "int_bitwise_shift_left", "int_bitwise_shift_right", "array_new", "array_new_managed", "array_get", "bytes_get", "bytes_decode", "string_drop_start", "string_drop_end", "string_starts_with", "suffix", "string_ends_with", "string_find", "string_less_than", "string_split", "writer_write", "path_join", "bit_array_starts_with" },
+                                .{ "panic", "assert_fail", "equal", "array_set", "array_set_or_keep", "bytes_get_or", "bytes_slice", "bytes_slice_utf8_or_empty", "string_byte_slice", "string_slice", "bit_array_slice", "bit_array_read_int", "bit_array_read_float", "bit_array_read_bits", "bit_array_read_string", "bit_array_read_codepoint" },
                                 .{ "echo", "bit_array_push_int", "bit_array_push_float", "bit_array_push_bits", "bit_array_push_string", "bit_array_push_codepoint" },
                             }, 0..) |names, arity| {
                                 const Fn = switch (arity) {
@@ -124,7 +125,8 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                             .parse => rt.fl_parse(words[0]),
                             .print => rt.fl_print(words[0]),
                             .println => rt.fl_println(words[0]),
-                            .eprintln => rt.fl_eprintln(words[0]),
+                            .print_error => rt.fl_print_error(words[0]),
+                            .println_error => rt.fl_println_error(words[0]),
                             .to_string => rt.fl_to_string(words[0]),
                             .concat => rt.fl_concat(words[0], words[1]),
                             .str_eq => rt.fl_str_eq(words[0], words[1]),

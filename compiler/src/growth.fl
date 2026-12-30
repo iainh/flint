@@ -12,7 +12,7 @@ type Edge { Edge(String, String, Bool, syntax.Loc) }
 type Graph { Graph(Dict(String, List(String)), List(Edge)) }
 
 fn slot(owner: String, name: String) -> String {
-  owner |> string.concat(".") |> string.concat(name)
+  owner |> string.append(".") |> string.append(name)
 }
 
 pub fn contains(t: core.Ty, param: String) -> Bool {

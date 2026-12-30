@@ -460,7 +460,7 @@ test "only a copied apply borrows the environment; the final call takes its capt
         \\pub fn main() -> Int { run(int.to_string(42)) }
     ;
     const mod = try @import("parser.zig").parse(a, &d, "main", "main.fl", source);
-    const numbers = try @import("parser.zig").parse(a, &d, "flint/int", "<flint/int>", @embedFile("int.fl"));
+    const numbers = try @import("parser.zig").parse(a, &d, "flint/int", "<flint/int>", "@no_suspend pub fn to_string(value: Int) -> String {}");
     const modules = try @import("specialize.zig").lower(a, &d, &.{ mod, numbers });
     const core = try @import("sema.zig").lower(a, &d, modules);
     var text = std.Io.Writer.Allocating.init(a);

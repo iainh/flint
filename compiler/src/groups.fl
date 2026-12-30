@@ -35,7 +35,7 @@ fn edges(names: Set(String), e: syntax.Expr, acc: List(String)) -> List(String) 
       False -> case string.find(n, ".") {
         Error(_) -> acc
         Ok(_) -> case string.split(n, ".") {
-          [id, _] -> case set.contains(names, id) && set.contains(names, string.concat(id, ".")) { True -> [id, ..acc] False -> acc }
+          [id, _] -> case set.contains(names, id) && set.contains(names, string.append(id, ".")) { True -> [id, ..acc] False -> acc }
           _ -> acc
         }
       }
@@ -117,7 +117,7 @@ pub fn order(items: List(syntax.Function), scope: headers.Scope) -> List(List(sy
     case f {
       syntax.Function(_, _, _, syntax.Attributes(_, _, syntax.Constant, _), _, _, _) -> case scope { headers.Scope(_, imports) -> case dict.get(imports, name) {
         Ok(_) -> next
-        Error(_) -> set.insert(next, string.concat(name, "."))
+        Error(_) -> set.insert(next, string.append(name, "."))
       } }
       _ -> next
     }
@@ -134,7 +134,7 @@ pub fn order(items: List(syntax.Function), scope: headers.Scope) -> List(List(sy
   })
   case graph { Graph(forward, back) -> {
     let start = Walk(set.new(), [])
-    let pass = list.map_fold(items, start, function_name, fn(w, n) { visit(forward, w, n) })
+    let pass = list.map_reduce(items, start, function_name, fn(w, n) { visit(forward, w, n) })
     case pass { Walk(_, roots) -> {
       let groups = list.fold(roots, Groups(set.new(), []), fn(acc, root) {
         case acc { Groups(seen, result) -> case visit(back, Walk(seen, []), root) {

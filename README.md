@@ -75,7 +75,7 @@ import flint/path
 }
 ```
 
-This program prints its own size in bytes. [Bytes](src/bytes.fl) and [strings](src/string.fl) both use byte offsets and slice lengths. `bytes.slice` can split a character. `string.slice` rejects that range. `bytes.decode` returns one Unicode scalar and the next byte offset.
+This program prints its own size in bytes. `bytes.slice` can split a UTF-8 character. `string.byte_slice` rejects that range. Use `string.slice` for positions and lengths in grapheme clusters. `bytes.decode` returns one Unicode scalar and the next byte offset.
 
 Use `bytes.get(data, i)` for a `Result` or `bytes.get_or(data, i, -1)` to read without allocating one. The latter returns 0 through 255 for a valid offset and the supplied fallback otherwise. The Flint lexer uses −1 so it can distinguish the end of input from a zero byte.
 
@@ -350,7 +350,7 @@ Both servers keep checked dependencies in memory. Changing an imported declarati
 
 Type `pricing.` to complete public functions and constructors. Both servers also complete locals and import paths. Selecting a suggestion from a missing module can add the import and qualify the name in your buffer. Signature help tracks the active argument in nested calls and pipelines. It uses named declarations, so it can’t show the signature of an inferred local callback. An incomplete block can also hide local suggestions if the parser can’t recover its scope.
 
-Editors that support semantic tokens can distinguish types, constructors, functions and variables. Optional hints show inferred types after bindings and ownership before uses. In `string.concat(text, text)`, if this is the last use of `text`, the first argument **retains** a reference and the second **transfers** the original. A **borrow** observes the value without taking ownership. These hints describe source-level uses. The compiler may optimize away copies, and the Zig server omits uncertain transfers across branches and closures.
+Editors that support semantic tokens can distinguish types, constructors, functions and variables. Optional hints show inferred types after bindings and ownership before uses. In `string.append(text, text)`, if this is the last use of `text`, the first argument **retains** a reference and the second **transfers** the original. A **borrow** observes the value without taking ownership. These hints describe source-level uses. The compiler may optimize away copies, and the Zig server omits uncertain transfers across branches and closures.
 
 For standard library definitions, keep the archive’s `src/` beside the executables or the Zig installation’s `lib/flint/` beside `bin/`. Compiler intrinsics such as `flint/io` have no source file. Only `flint lsp` can jump to an imported C function’s original header. See the [editor timings](bench/editor.md) and [Tree-sitter setup](tree-sitter-flint).
 
@@ -417,7 +417,9 @@ Put `@deprecated("Use new instead")` before a function, constant, type or indivi
 
 `==` and `!=` compare the contents of lists, tuples, records and variants, including nested values. `-0.0 == 0.0` is true. Functions and native handles have no structural equality, even inside a record.
 
-`int.parse` returns `Result(Int, Nil)`. Use `result.unwrap(int.parse(text), 0)` for a default or match `Error(Nil)` to report a problem. `string.drop_start`, `string.drop_end` and `string.reverse` count Unicode grapheme clusters, so combining accents stay with their letters. `string.byte_length` and `string.slice` still use bytes.
+`int.parse` returns `Result(Int, Nil)`. Use `result.unwrap(int.parse(text), 0)` for a default or match `Error(Nil)` to report a problem. `string.drop_start`, `string.drop_end` and `string.reverse` count Unicode grapheme clusters, so combining accents stay with their letters. `string.byte_length` and `string.byte_slice` still use bytes.
+
+Join two strings with `a <> b` or `string.append(a, b)`. Use `string.concat(parts)` for a list. `list.map_fold` returns both the final state and a list of mapped values. Use `list.map_reduce` when you only need the accumulator. See the [portable library notes](GLEAM_COMPATIBILITY.md#portable-standard-library) for native differences.
 
 In strings and string patterns, `"\u{1F600}"` means `"😀"`. Use one to six hexadecimal digits for a Unicode scalar. Flint rejects surrogate values and values above `10FFFF`.
 
@@ -442,7 +444,7 @@ Use one `_` in a call to create a function: `let inc = add(1, _)`. In a pipeline
 
 Use `echo` to inspect a value without changing it. For example, `items |> echo as "before" |> list.reverse` prints the source file, line number and `before` to stderr, then the list on the next line. It passes the original list to `list.reverse`. In `echo x + 1`, Flint prints the sum. An optional `as` message must be a string and runs after the value.
 
-`echo` prints nested lists, tuples and variants. Native handles and unsupported layouts appear as `<opaque>`. Flint limits the type description to 64 levels and 4,096 bytes, and prints `...` for values nested 256 levels deep. Like `io.eprintln`, `echo` cannot run on CPU workers.
+`echo` prints nested lists, tuples and variants. Native handles and unsupported layouts appear as `<opaque>`. Flint limits the type description to 64 levels and 4,096 bytes, and prints `...` for values nested 256 levels deep. Like `io.println_error`, `echo` cannot run on CPU workers.
 
 Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(Tree(a), Tree(a)) }`. A `Tree(String)` has strings at its leaves. Each recursive branch keeps the same element type. Flint rejects definitions that require an unbounded set of types, such as `type Bad(a) { More(Bad(List(a))) }`.
 

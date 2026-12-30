@@ -76,7 +76,7 @@ fn stamp(timed: Bool) -> Int {
 }
 
 fn elapsed(key: String, start: Int, end: Int) -> Nil {
-  io.eprintln(string.concat(key, int.to_string(end - start)))
+  io.println_error(string.append(key, int.to_string(end - start)))
 }
 
 // The bootstrap compiler accepts application projects only. Reject C
@@ -93,11 +93,11 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String,
       use solved <- result.try(check.bodies(declarations, all, dict.new(), False))
       let notices = navigation.deprecations(all)
       list.fold(modules, Nil, fn(_, m) { case m { syntax.Module(owner, _, _, _) -> {
-        let file = "src/" |> string.concat(owner) |> string.concat(".fl")
+        let file = "src/" |> string.append(owner) |> string.append(".fl")
         list.fold(navigation.warnings(notices, m), Nil, fn(_, warning) { case warning {
           navigation.Warning(syntax.Loc(l, c), name, message) -> {
             let column = case string.find(name, ".") { Ok(i) -> c + i + 1 _ -> c }
-            io.eprintln(syntax.diagnostic(file, syntax.Problem(l, column, string.concat("warning: ", message))))
+            io.println_error(syntax.diagnostic(file, syntax.Problem(l, column, string.append("warning: ", message))))
           }
         } })
       } } })
@@ -153,7 +153,7 @@ fn project(files: List(source.Source), manifest: String, mode: String, start: In
         "--timings" -> compile(config, modules, mode, start)
         _ -> {
           let count = list.fold(modules, 0, fn(n, _) { n + 1 })
-          Ok(string.concat("ok=", string.concat(int.to_string(count), "\n")))
+          Ok(string.append("ok=", string.append(int.to_string(count), "\n")))
         }
       }
     }
@@ -211,17 +211,17 @@ fn run(mode: String) -> Int {
   let start = stamp(mode == "--timings")
   // src/project.zig readManifest applies the exclusive limit before parsing.
   case fs.read_limit("flint.toml", 1024 * 1024) {
-    Error("StreamTooLong") -> { io.eprintln("StreamTooLong") 1 }
-    Error(e) -> { io.eprintln(string.concat("flint.toml: ", e)) 1 }
+    Error("StreamTooLong") -> { io.println_error("StreamTooLong") 1 }
+    Error(e) -> { io.println_error(string.append("flint.toml: ", e)) 1 }
     Ok(data) -> case manifest_string(data) {
-      Error(_) -> { io.eprintln("flint.toml:1:1: invalid UTF-8") 1 }
+      Error(_) -> { io.println_error("flint.toml:1:1: invalid UTF-8") 1 }
       Ok(manifest) -> case mode {
         "--fmt" -> fmt.run(manifest, False)
         "--fmt-check" -> fmt.run(manifest, True)
         _ -> case source.read("", dict.new()) {
-          Error(e) -> { io.eprintln(e) 1 }
+          Error(e) -> { io.println_error(e) 1 }
           Ok(files) -> case project(files, manifest, mode, start) {
-            Error(e) -> { io.eprintln(e) 1 }
+            Error(e) -> { io.println_error(e) 1 }
             Ok(output) -> { io.print(output) 0 }
           }
         }
@@ -245,6 +245,6 @@ fn run(mode: String) -> Int {
     Ok(["--llvm"]) -> run("--llvm")
     Ok(["--build"]) -> run("--build")
     Ok(["--build", "--timings"]) -> run("--timings")
-    _ -> { io.eprintln("usage: front [--serial|--parallel|--tokens|--tree|--fmt [--check]|--check|--lsp|--core|--llvm|--build [--timings]]") 2 }
+    _ -> { io.println_error("usage: front [--serial|--parallel|--tokens|--tree|--fmt [--check]|--check|--lsp|--core|--llvm|--build [--timings]]") 2 }
   }
 }

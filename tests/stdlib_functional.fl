@@ -1,0 +1,107 @@
+import flint/bool
+import flint/function
+import flint/option
+import flint/order
+import flint/pair
+import flint/result
+import flint/set
+
+fn unexpected() -> Int { panic as "unexpected lazy branch" }
+
+fn options() -> Nil {
+  let one = option.Some(1)
+  assert option.is_some(one) && option.is_none(option.from_result(Error("missing")))
+  assert option.to_result(one, "missing") == Ok(1)
+  assert option.to_result(option.None, "missing") == Error("missing")
+  assert option.unwrap(option.None, or: 3) == 3
+  assert option.lazy_unwrap(one, or: unexpected) == 1
+  assert option.map(over: one, with: fn(x) { x == 1 }) == option.Some(True)
+  assert option.then(one, apply: fn(x) { option.Some(x + 1) }) == option.Some(2)
+  assert option.flatten(option.Some(one)) == one
+  assert option.or(option.None, one) == one
+  assert option.lazy_or(one, fn() { option.Some(unexpected()) }) == one
+  assert option.all([one, option.Some(2)]) == option.Some([1, 2])
+  let mixed = [one, option.None, option.Some(2)]
+  assert option.all(mixed) == option.None
+  assert option.values(mixed) == [1, 2]
+  Nil
+}
+
+fn results() -> Nil {
+  let good = option.to_result(option.Some(1), "bad")
+  let bad = option.to_result(option.None, "bad")
+  assert result.is_ok(good) && result.is_error(bad)
+  assert result.lazy_unwrap(good, or: unexpected) == 1
+  assert result.unwrap_error(bad, or: "fallback") == "bad"
+  assert result.flatten(Ok(bad)) == bad
+  assert result.or(bad, Error("later")) == Error("later")
+  assert result.lazy_or(good, fn() { Ok(unexpected()) }) == good
+  assert result.replace(good, True) == Ok(True)
+  assert result.replace_error(bad, 42) == Error(42)
+  assert result.try_recover(bad, with: fn(e) { Error(e == "bad") }) == Error(True)
+  assert result.all([good, Ok(2)]) == Ok([1, 2])
+  let mixed = [good, bad, Ok(2), Error("later")]
+  assert result.all(mixed) == Error("bad")
+  assert result.values(mixed) == [1, 2]
+  assert result.partition(mixed) == #([2, 1], ["later", "bad"])
+  Nil
+}
+
+fn booleans() -> Nil {
+  assert bool.and(True, bool.negate(False)) && bool.or(False, True)
+  assert bool.nor(False, False) && bool.nand(True, False)
+  assert bool.exclusive_or(False, True) && bool.exclusive_nor(True, True)
+  assert bool.guard(when: True, return: 4, otherwise: unexpected) == 4
+  assert bool.guard(when: False, return: 4, otherwise: fn() { 5 }) == 5
+  assert bool.lazy_guard(when: False, return: unexpected, otherwise: fn() { 6 }) == 6
+  assert bool.lazy_guard(when: True, return: fn() { 7 }, otherwise: unexpected) == 7
+  Nil
+}
+
+fn ordering() -> Nil {
+  assert order.negate(order.Gt) == order.Lt
+  assert order.to_int(order.Lt) == -1 && order.to_int(order.Eq) == 0
+  assert order.compare(order.Eq, with: order.Lt) == order.Gt
+  // A non-symmetric callback distinguishes swapping inputs from negation.
+  let reversed = order.reverse(fn(x, _) { x })
+  assert reversed(order.Lt, order.Eq) == order.Eq
+  assert order.break_tie(in: order.Eq, with: order.Lt) == order.Lt
+  assert order.lazy_break_tie(in: order.Gt, with: fn() { panic }) == order.Gt
+  assert order.lazy_break_tie(in: order.Eq, with: fn() { order.Lt }) == order.Lt
+  Nil
+}
+
+fn sets() -> Nil {
+  let a = set.from_list([1, 1, 2, 3])
+  let b = set.from_list([3, 4])
+  assert set.size(a) == 3 && set.contains(in: a, this: 2)
+  assert set.fold(over: a, from: [], with: fn(acc, x) { [x, ..acc] }) == set.to_list(a)
+  assert set.each(a, fn(x) { assert x > 0 x }) == Nil
+  assert set.to_list(set.filter(in: a, keeping: fn(x) { x > 2 })) == [3]
+  assert set.size(set.map(a, with: fn(x) { x % 2 })) == 2
+  assert set.to_list(set.drop(from: a, drop: [1, 2, 8])) == [3]
+  assert set.to_list(set.take(from: a, keeping: [2, 2, 8])) == [2]
+  let both = set.union(of: a, and: b)
+  assert set.size(both) == 4 && set.is_subset(a, of: both)
+  assert !set.is_subset(a, of: b)
+  assert set.to_list(set.intersection(of: a, and: b)) == [3]
+  let only_a = set.difference(from: a, minus: b)
+  assert set.is_disjoint(only_a, from: b) && set.size(only_a) == 2
+  let either = set.symmetric_difference(of: a, and: b)
+  assert set.size(either) == 3 && !set.contains(either, 3)
+  assert set.is_empty(set.difference(a, a)) && set.size(a) == 3
+  Nil
+}
+
+pub fn main() -> Nil {
+  let p = function.identity(pair.new(1, "two"))
+  assert pair.first(p) == 1 && pair.second(p) == "two"
+  assert pair.swap(p) == #("two", 1)
+  assert pair.map_first(of: p, with: fn(x) { x > 0 }) == #(True, "two")
+  assert pair.map_second(of: p, with: fn(x) { x == "two" }) == #(1, True)
+  options()
+  results()
+  booleans()
+  ordering()
+  sets()
+}

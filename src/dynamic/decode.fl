@@ -1,0 +1,308 @@
+import flint/dict
+import flint/dynamic
+import flint/int
+import flint/list
+import flint/option
+
+pub type Dynamic = dynamic.Dynamic
+
+pub type DecodeError {
+  DecodeError(expected: String, found: String, path: List(String))
+}
+
+// A failed decode still supplies a typed placeholder. This lets field
+// continuations check independent siblings and report all their errors.
+// Only run decides whether the final value is safe to return.
+pub opaque type Decoder(a) {
+  Decoder(fn(Dynamic) -> #(a, List(DecodeError)))
+}
+
+fn apply(decoder: Decoder(a), data: Dynamic) -> #(a, List(DecodeError)) {
+  case decoder { Decoder(read) -> read(data) }
+}
+
+pub fn run(data: Dynamic, decoder: Decoder(a)) -> Result(a, List(DecodeError)) {
+  let #(value, errors) = apply(decoder, data)
+  case errors { [] -> Ok(value) _ -> Error(errors) }
+}
+
+pub fn decode_error(expected name: String, found data: Dynamic) -> List(DecodeError) {
+  [DecodeError(name, dynamic.classify(data), [])]
+}
+
+pub const int: Decoder(Int) = Decoder(read_int)
+pub const string: Decoder(String) = Decoder(read_string)
+pub const bool: Decoder(Bool) = Decoder(read_bool)
+pub const float: Decoder(Float) = Decoder(read_float)
+pub const bit_array: Decoder(BitArray) = Decoder(read_bits)
+pub const dynamic: Decoder(Dynamic) = Decoder(read_dynamic)
+
+fn read_int(data: Dynamic) -> #(Int, List(DecodeError)) {
+  case data {
+    dynamic.DInt(value) -> #(value, [])
+    _ -> #(0, decode_error("Int", data))
+  }
+}
+
+fn read_string(data: Dynamic) -> #(String, List(DecodeError)) {
+  case data {
+    dynamic.DString(value) -> #(value, [])
+    _ -> #("", decode_error("String", data))
+  }
+}
+
+fn read_bool(data: Dynamic) -> #(Bool, List(DecodeError)) {
+  case data {
+    dynamic.DBool(value) -> #(value, [])
+    _ -> #(False, decode_error("Bool", data))
+  }
+}
+
+fn read_float(data: Dynamic) -> #(Float, List(DecodeError)) {
+  case data {
+    dynamic.DFloat(value) -> #(value, [])
+    _ -> #(0.0, decode_error("Float", data))
+  }
+}
+
+fn read_bits(data: Dynamic) -> #(BitArray, List(DecodeError)) {
+  case data {
+    dynamic.DBits(value) -> #(value, [])
+    _ -> #(<<>>, decode_error("BitArray", data))
+  }
+}
+
+fn read_dynamic(data: Dynamic) -> #(Dynamic, List(DecodeError)) { #(data, []) }
+
+pub fn success(value: a) -> Decoder(a) {
+  Decoder(fn(_) { #(value, []) })
+}
+
+pub fn failure(placeholder: a, expected name: String) -> Decoder(a) {
+  Decoder(fn(data) { #(placeholder, decode_error(name, data)) })
+}
+
+pub fn new_primitive_decoder(name: String, read: fn(Dynamic) -> Result(a, a)) -> Decoder(a) {
+  Decoder(fn(data) {
+    case read(data) {
+      Ok(value) -> #(value, [])
+      Error(placeholder) -> #(placeholder, decode_error(name, data))
+    }
+  })
+}
+
+pub fn optional(inner: Decoder(a)) -> Decoder(option.Option(a)) {
+  Decoder(fn(data) {
+    case data {
+      dynamic.DNil -> #(option.None, [])
+      _ -> {
+        let #(value, errors) = apply(inner, data)
+        #(option.Some(value), errors)
+      }
+    }
+  })
+}
+
+pub fn map(decoder: Decoder(a), transform: fn(a) -> b) -> Decoder(b) {
+  Decoder(fn(data) {
+    let #(value, errors) = apply(decoder, data)
+    #(transform(value), errors)
+  })
+}
+
+pub fn map_errors(decoder: Decoder(a), transform: fn(List(DecodeError)) -> List(DecodeError)) -> Decoder(a) {
+  Decoder(fn(data) {
+    let #(value, errors) = apply(decoder, data)
+    #(value, transform(errors))
+  })
+}
+
+pub fn collapse_errors(decoder: Decoder(a), name: String) -> Decoder(a) {
+  Decoder(fn(data) {
+    let #(value, errors) = apply(decoder, data)
+    case errors {
+      [] -> #(value, [])
+      _ -> #(value, decode_error(name, data))
+    }
+  })
+}
+
+// Unlike independent fields, next depends on the first result. If it was a
+// placeholder, keep the original errors rather than reporting cascades.
+pub fn then(decoder: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
+  Decoder(fn(data) {
+    let #(first, errors) = apply(decoder, data)
+    let #(value, later) = apply(next(first), data)
+    case errors { [] -> #(value, later) _ -> #(value, errors) }
+  })
+}
+
+pub fn one_of(first: Decoder(a), or alternatives: List(Decoder(a))) -> Decoder(a) {
+  Decoder(fn(data) {
+    let #(value, errors) = apply(first, data)
+    case errors {
+      [] -> #(value, [])
+      _ -> try_others(data, alternatives, #(value, errors))
+    }
+  })
+}
+
+fn try_others(data: Dynamic, choices: List(Decoder(a)), original: #(a, List(DecodeError))) -> #(a, List(DecodeError)) {
+  case choices {
+    [] -> original
+    [choice, ..rest] -> case run(data, choice) {
+      Ok(value) -> #(value, [])
+      Error(_) -> try_others(data, rest, original)
+    }
+  }
+}
+
+// Build the next layer only when the decoder actually reaches it.
+pub fn recursive(inner: fn() -> Decoder(a)) -> Decoder(a) {
+  Decoder(fn(data) { apply(inner(), data) })
+}
+
+fn prefix(key: String, errors: List(DecodeError)) -> List(DecodeError) {
+  list.map(errors, fn(issue) {
+    let DecodeError(expected, found, path) = issue
+    DecodeError(expected, found, [key, ..path])
+  })
+}
+
+// Paths use strings, not arbitrary untyped keys. A numeric segment names a
+// string key on dictionaries and a zero-based position on sequences.
+type Lookup { Found(Dynamic) Missing Invalid }
+
+fn lookup(data: Dynamic, key: String) -> Lookup {
+  case data {
+    dynamic.DDict(entries) -> case dict.get(entries, dynamic.string(key)) {
+      Ok(value) -> Found(value)
+      Error(_) -> Missing
+    }
+    dynamic.DList(items) -> position(items, int.parse(key))
+    dynamic.DArray(items) -> position(items, int.parse(key))
+    _ -> Invalid
+  }
+}
+
+fn position(items: List(Dynamic), index: Result(Int, Nil)) -> Lookup {
+  case index {
+    Error(_) -> Invalid
+    Ok(n) if n < 0 -> Missing
+    Ok(n) -> case items {
+      [] -> Missing
+      [value, ..rest] -> case n {
+        0 -> Found(value)
+        _ -> position(rest, Ok(n - 1))
+      }
+    }
+  }
+}
+
+pub fn at(path: List(String), inner: Decoder(a)) -> Decoder(a) {
+  Decoder(fn(data) { walk(data, path, inner, option.None) })
+}
+
+pub fn optionally_at(path: List(String), default: a, inner: Decoder(a)) -> Decoder(a) {
+  Decoder(fn(data) { walk(data, path, inner, option.Some(default)) })
+}
+
+// Missing fields may use a default, but a present malformed value must not.
+// Invalid containers fail at the parent path, before entering the field.
+fn walk(data: Dynamic, path: List(String), inner: Decoder(a), fallback: option.Option(a)) -> #(a, List(DecodeError)) {
+  case path {
+    [] -> apply(inner, data)
+    [key, ..rest] -> case lookup(data, key) {
+      Found(child) -> {
+        let #(value, errors) = walk(child, rest, inner, fallback)
+        #(value, prefix(key, errors))
+      }
+      Missing -> case fallback {
+        option.Some(value) -> #(value, [])
+        option.None -> #(placeholder(inner, data), [DecodeError("Field", "Nothing", [key])])
+      }
+      Invalid -> case fallback {
+        option.Some(value) -> #(value, decode_error("Dict", data))
+        option.None -> #(placeholder(inner, data), decode_error("Dict", data))
+      }
+    }
+  }
+}
+
+// A lookup failure is already the diagnostic. Run the leaf decoder only
+// to obtain a value of the correct type for the remaining continuations.
+fn placeholder(inner: Decoder(a), data: Dynamic) -> a {
+  let #(value, _) = apply(inner, data)
+  value
+}
+
+pub fn field(key: String, inner: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
+  subfield([key], inner, next)
+}
+
+pub fn subfield(path: List(String), inner: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
+  continue_fields(at(path, inner), next)
+}
+
+pub fn optional_field(key: String, default: a, inner: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
+  continue_fields(optionally_at([key], default, inner), next)
+}
+
+fn continue_fields(first: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
+  Decoder(fn(data) {
+    let #(field_value, earlier) = apply(first, data)
+    let #(value, later) = apply(next(field_value), data)
+    #(value, list.fold_right(earlier, later, fn(acc, issue) { [issue, ..acc] }))
+  })
+}
+
+// Collections stop at the first bad entry. Discard any partial output and
+// preserve all the errors from that entry under its index or key.
+pub fn list(of inner: Decoder(a)) -> Decoder(List(a)) {
+  Decoder(fn(data) {
+    case data {
+      dynamic.DList(items) -> elements(items, inner, 0, [])
+      dynamic.DArray(items) -> elements(items, inner, 0, [])
+      _ -> #([], decode_error("List", data))
+    }
+  })
+}
+
+fn elements(items: List(Dynamic), inner: Decoder(a), index: Int, acc: List(a)) -> #(List(a), List(DecodeError)) {
+  case items {
+    [] -> #(list.reverse(acc), [])
+    [item, ..rest] -> case run(item, inner) {
+      Ok(value) -> elements(rest, inner, index + 1, [value, ..acc])
+      Error(errors) -> #([], prefix(int.to_string(index), errors))
+    }
+  }
+}
+
+pub fn dict(key: Decoder(k), value: Decoder(v)) -> Decoder(Dict(k, v)) {
+  Decoder(fn(data) {
+    case data {
+      dynamic.DDict(items) -> entries(dict.to_list(items), key, value, dict.new())
+      _ -> #(dict.new(), decode_error("Dict", data))
+    }
+  })
+}
+
+fn entries(items: List(#(Dynamic, Dynamic)), key: Decoder(k), value: Decoder(v), acc: Dict(k, v)) -> #(Dict(k, v), List(DecodeError)) {
+  case items {
+    [] -> #(acc, [])
+    [#(name, item), ..rest] -> case run(name, key) {
+      Error(errors) -> #(dict.new(), prefix("keys", errors))
+      Ok(k) -> case run(item, value) {
+        Ok(v) -> entries(rest, key, value, dict.insert(acc, k, v))
+        Error(errors) -> {
+          let segment = case name {
+            dynamic.DString(text) -> text
+            dynamic.DInt(n) -> int.to_string(n)
+            _ -> "<" <> dynamic.classify(name) <> ">"
+          }
+          #(dict.new(), prefix(segment, errors))
+        }
+      }
+    }
+  }
+}

@@ -505,7 +505,7 @@ fn head(ts: lexer.Cursor) -> Result(syntax.Parsed(String), syntax.Problem) {
         False -> Ok(syntax.Parsed(syntax.text(ts), next))
         True -> {
           let member = syntax.rest(next)
-          Ok(syntax.Parsed(syntax.text(ts) |> string.concat(".") |> string.concat(syntax.text(member)), syntax.rest(member)))
+          Ok(syntax.Parsed(syntax.text(ts) |> string.append(".") |> string.append(syntax.text(member)), syntax.rest(member)))
         }
       }
     }
@@ -528,8 +528,8 @@ fn named(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), prefix: List(
           [] -> {
             let target = case syntax.text(rest) {
               "{" -> case task_member(tasks, name) {
-                "all" -> string.concat(syntax.text(ts), ".map")
-                "try_all" -> string.concat(syntax.text(ts), ".try_map")
+                "all" -> string.append(syntax.text(ts), ".map")
+                "try_all" -> string.append(syntax.text(ts), ".try_map")
                 _ -> ""
               }
               _ -> ""
@@ -624,7 +624,7 @@ fn bits(ts: lexer.Cursor, depth: Int, parse: literal.ParseSize, acc: syntax.Expr
         Error(e) -> Error(e)
         Ok(syntax.Parsed(literal.Segment(kind, size, flags), end)) -> {
           let at = syntax.loc(ts)
-          let value = syntax.Call(at, string.concat("bits$.push_", kind), [acc, x, size, syntax.Integer(at, flags)])
+          let value = syntax.Call(at, string.append("bits$.push_", kind), [acc, x, size, syntax.Integer(at, flags)])
           case syntax.text(end) {
             "," -> bits(syntax.rest(end), depth, parse, value)
             ">>" -> Ok(syntax.Parsed(value, syntax.rest(end)))

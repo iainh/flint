@@ -36,15 +36,15 @@ static void end(Word list) {
 int main(void) {
     Word text = fl_concat(TEXT("é\0"), TEXT("🍁z"));
     assert(fl_string_byte_length(fl_copy(text)) == 8);
-    assert(fl_str_eq(ok(fl_string_slice(fl_copy(text), 2, 5)), TEXT("\0🍁")));
-    assert(fl_str_eq(ok(fl_string_slice(fl_copy(text), 8, 0)), TEXT("")));
-    error_nil(fl_string_slice(fl_copy(text), 1, 1));
-    error_nil(fl_string_slice(fl_copy(text), 3, 3));
-    error_nil(fl_string_slice(fl_copy(text), 4, 0));
-    error_nil(fl_string_slice(fl_copy(text), -1, 1));
-    error_nil(fl_string_slice(fl_copy(text), 0, -1));
-    error_nil(fl_string_slice(fl_copy(text), 9, 0));
-    error_nil(fl_string_slice(fl_copy(text), 7, INT64_MAX));
+    assert(fl_str_eq(ok(fl_string_byte_slice(fl_copy(text), 2, 5)), TEXT("\0🍁")));
+    assert(fl_str_eq(ok(fl_string_byte_slice(fl_copy(text), 8, 0)), TEXT("")));
+    error_nil(fl_string_byte_slice(fl_copy(text), 1, 1));
+    error_nil(fl_string_byte_slice(fl_copy(text), 3, 3));
+    error_nil(fl_string_byte_slice(fl_copy(text), 4, 0));
+    error_nil(fl_string_byte_slice(fl_copy(text), -1, 1));
+    error_nil(fl_string_byte_slice(fl_copy(text), 0, -1));
+    error_nil(fl_string_byte_slice(fl_copy(text), 9, 0));
+    error_nil(fl_string_byte_slice(fl_copy(text), 7, INT64_MAX));
 
     Word clusters = TEXT("e\u0301👩🏽‍💻🇨🇦\r\n");
     assert(fl_str_eq(fl_string_drop_start(fl_copy(clusters), 2), TEXT("🇨🇦\r\n")));
@@ -86,7 +86,9 @@ int main(void) {
     end(take(list, TEXT("")));
     list = fl_string_split(TEXT("aaa"), TEXT("aa"));
     end(take(take(list, TEXT("")), TEXT("a")));
-    end(take(fl_string_split(TEXT("abc"), TEXT("")), TEXT("abc")));
+    list = fl_string_split(TEXT("ae\u0301"), TEXT(""));
+    end(take(take(list, TEXT("a")), TEXT("e\u0301")));
+    end(fl_string_split(TEXT(""), TEXT("")));
     end(take(fl_string_split(TEXT(""), TEXT(",")), TEXT("")));
     char commas[4096];
     memset(commas, ',', sizeof commas);

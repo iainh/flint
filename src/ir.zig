@@ -298,8 +298,9 @@ const Check = struct {
                 // Only a typed import thunk can cross the C boundary. Its
                 // entry signature describes both sides of the word adapter.
                 .foreign => |name| {
-                    if (std.mem.eql(u8, name, "fl_hash")) {
-                        if (ty != m.int or x.args.len != 2) return invalid;
+                    const inspect = std.mem.eql(u8, name, "fl_inspect");
+                    if (inspect or std.mem.eql(u8, name, "fl_hash")) {
+                        if (ty != (if (inspect) m.string else m.int) or x.args.len != 2) return invalid;
                         _ = try c.use(x.args[0], true);
                         try c.expect(x.args[1], m.string, true);
                         return;
@@ -312,13 +313,18 @@ const Check = struct {
                         try c.expect(x.args[2], m.string, true);
                         return;
                     }
-                    if (std.mem.startsWith(u8, name, "fl_float_")) {
+                    // Operators are emitted inline. Ordinary float library
+                    // functions use the checked adapter signature below.
+                    if (std.mem.startsWith(u8, name, "fl_float_") and
+                        (std.mem.eql(u8, name, "fl_float_neg") or std.mem.eql(u8, name, "fl_float_literal_bits") or
+                            std.meta.stringToEnum(m.Binary, name["fl_float_".len..]) != null))
+                    {
                         const op = name["fl_float_".len..];
                         if (std.mem.eql(u8, op, "literal_bits")) {
                             try c.args(x.args, &.{m.string});
                             const t = c.p.types[ty];
                             if (!std.mem.eql(u8, t.name, "Result") or t.variants.len != 2 or !std.mem.eql(Ty, t.variants[0], &.{m.int}) or !std.mem.eql(Ty, t.variants[1], &.{m.nil})) return invalid;
-                        } else if (std.mem.eql(u8, op, "neg") or std.mem.eql(u8, op, "ceiling")) {
+                        } else if (std.mem.eql(u8, op, "neg")) {
                             if (ty != m.float) return invalid;
                             try c.args(x.args, &.{m.float});
                         } else {
@@ -374,7 +380,7 @@ const Check = struct {
                 .builtin => |b| {
                     try c.args(x.args, switch (b) {
                         .read_line => &.{},
-                        .parse, .print, .println, .eprintln => &.{m.string},
+                        .parse, .print, .println, .print_error, .println_error => &.{m.string},
                         .to_string => &.{m.int},
                         .concat, .str_eq => &.{ m.string, m.string },
                     });
@@ -385,7 +391,7 @@ const Check = struct {
                             const err: Ty = if (b == .parse) m.nil else m.string;
                             if (!std.mem.eql(u8, t.name, "Result") or t.variants.len != 2 or !std.mem.eql(Ty, t.variants[0], &.{ok}) or !std.mem.eql(Ty, t.variants[1], &.{err})) return invalid;
                         },
-                        .print, .println, .eprintln => if (ty != m.nil) return invalid,
+                        .print, .println, .print_error, .println_error => if (ty != m.nil) return invalid,
                         .to_string, .concat => if (ty != m.string) return invalid,
                         .str_eq => if (ty != m.boolean) return invalid,
                     }

@@ -34,7 +34,8 @@ const Builtin = struct { path: Str, name: Str, detail: Str };
 const builtins = [_]Builtin{
     .{ .path = "flint/io", .name = "print", .detail = "fn print(value: String) -> Nil" },
     .{ .path = "flint/io", .name = "println", .detail = "fn println(value: String) -> Nil" },
-    .{ .path = "flint/io", .name = "eprintln", .detail = "fn eprintln(value: String) -> Nil" },
+    .{ .path = "flint/io", .name = "print_error", .detail = "fn print_error(value: String) -> Nil" },
+    .{ .path = "flint/io", .name = "println_error", .detail = "fn println_error(value: String) -> Nil" },
     .{ .path = "flint/io", .name = "println_int", .detail = "fn println_int(value: Int) -> Nil" },
     .{ .path = "flint/io", .name = "read_line", .detail = "fn read_line() -> Result(String, String)" },
     .{ .path = "", .name = "Ok", .detail = "Ok(a) -> Result(a, e)" },

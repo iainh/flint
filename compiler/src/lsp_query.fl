@@ -78,7 +78,7 @@ fn owner_of(id: String) -> String {
   let start = case string.starts_with(id, ":") { True -> 1 False -> 0 }
   case string.find(id, ".") {
     Error(_) -> ""
-    Ok(dot) -> case string.slice(id, start, dot - start) {
+    Ok(dot) -> case string.byte_slice(id, start, dot - start) {
       Ok(owner) -> owner
       Error(_) -> ""
     }
@@ -110,10 +110,10 @@ fn hover(target: Found, selection: spans.Span, actual: core.Ty) -> String {
   case target {
     Found(_, navigation.Site(_, _, navigation.Definition(name, kind, _, doc, _), t, _)) -> {
       let detail = case kind {
-        10 -> string.concat("type ", name)
+        10 -> string.append("type ", name)
         12 -> case t {
           core.Fn(args, ret) -> join(["fn ", name, "(", separated(list.map(args, describe), ", "), ") -> ", describe(ret)])
-          _ -> string.concat("fn ", name)
+          _ -> string.append("fn ", name)
         }
         _ -> join([name, ": ", describe(case actual { core.Var("") -> t _ -> actual })])
       }
@@ -125,11 +125,11 @@ fn hover(target: Found, selection: spans.Span, actual: core.Ty) -> String {
 }
 
 fn type_id(t: core.Ty) -> String {
-  case t { core.Con(n, _) -> string.concat(":", n) core.Fn(_, out) -> type_id(out) _ -> "" }
+  case t { core.Con(n, _) -> string.append(":", n) core.Fn(_, out) -> type_id(out) _ -> "" }
 }
 
 fn symbol(name: String, kind: Int, full: spans.Span, selection: spans.Span, uri: String) -> String {
-  let extra = case uri { "" -> "" _ -> string.concat(",\"uri\":", json.quote(uri)) }
+  let extra = case uri { "" -> "" _ -> string.append(",\"uri\":", json.quote(uri)) }
   join(["{\"name\":", json.quote(name), ",\"kind\":", int.to_string(kind), ",\"range\":", range(full),
     ",\"selectionRange\":", range(selection), extra, "}"])
 }
@@ -375,8 +375,8 @@ fn hints(sites: List(navigation.Site), bounds: json.Value) -> String {
       False -> acc
       True -> {
         let label = case role {
-          navigation.Owned(op) -> string.concat(op, " ")
-          navigation.Definition(_, 13, _, _, True) -> case describe(t) { "_" -> "" ty -> string.concat(": ", ty) }
+          navigation.Owned(op) -> string.append(op, " ")
+          navigation.Definition(_, 13, _, _, True) -> case describe(t) { "_" -> "" ty -> string.append(": ", ty) }
           _ -> ""
         }
         case label { "" -> acc _ -> [join(["{\"position\":", pos(l, col), ",\"label\":", json.quote(label), "}"]), ..acc] }

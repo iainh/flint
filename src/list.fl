@@ -1,3 +1,8 @@
+import flint/array
+import flint/dict
+import flint/int
+import flint/order
+
 // DESIGN §11: keep input cells immutable, even when the head appears unique.
 // The tail call transfers the remaining list, accumulator and callback to
 // the next iteration. No traversal needs a stack frame per element.
@@ -8,11 +13,28 @@ pub fn fold(over items: List(a), from initial: b, @noescape with step: fn(b, a) 
   }
 }
 
-// Unlike fold(map(...), ...), step runs before the next transform.
-pub fn map_fold(items: List(a), initial: c, @noescape transform: fn(a) -> b, @noescape step: fn(c, b) -> c) -> c {
+// Thread the state left to right even though we build the output backwards.
+// Each callback sees the state returned for the previous input element.
+pub fn map_fold(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> #(b, c)) -> #(b, List(c)) {
+  map_fold_loop(items, initial, step, [])
+}
+
+fn map_fold_loop(items: List(a), state: b, @noescape step: fn(b, a) -> #(b, c), acc: List(c)) -> #(b, List(c)) {
+  case items {
+    [] -> #(state, reverse(acc))
+    [item, ..rest] -> {
+      let #(next, value) = step(state, item)
+      map_fold_loop(rest, next, step, [value, ..acc])
+    }
+  }
+}
+
+// Unlike fold(map(...), ...), step runs before the next transform. Use this
+// when only the final accumulator is needed: no output list is allocated.
+pub fn map_reduce(items: List(a), initial: c, @noescape transform: fn(a) -> b, @noescape step: fn(c, b) -> c) -> c {
   case items {
     [] -> initial
-    [first, ..rest] -> map_fold(rest, step(initial, transform(first)), transform, step)
+    [first, ..rest] -> map_reduce(rest, step(initial, transform(first)), transform, step)
   }
 }
 
@@ -85,5 +107,567 @@ fn unpack(blocks: Blocks(a), tail: List(a)) -> List(a) {
   case blocks {
     NoBlocks -> tail
     Block(w, x, y, z, rest) -> unpack(rest, [w, x, y, z, ..tail])
+  }
+}
+
+@no_suspend pub fn new() -> List(a) { [] }
+@no_suspend pub fn wrap(item: a) -> List(a) { [item] }
+@no_suspend pub fn prepend(to items: List(a), this item: a) -> List(a) { [item, ..items] }
+
+@no_suspend pub fn length(of items: List(a)) -> Int {
+  fold(items, 0, fn(n, _) { n + 1 })
+}
+
+@no_suspend pub fn is_empty(items: List(a)) -> Bool {
+  case items { [] -> True _ -> False }
+}
+
+@no_suspend pub fn contains(items: List(a), any wanted: a) -> Bool {
+  case items {
+    [] -> False
+    [x, ..xs] -> case x == wanted { True -> True False -> contains(xs, wanted) }
+  }
+}
+
+@no_suspend pub fn first(items: List(a)) -> Result(a, Nil) {
+  case items { [] -> Error(Nil) [x, .._] -> Ok(x) }
+}
+
+@no_suspend pub fn rest(items: List(a)) -> Result(List(a), Nil) {
+  case items { [] -> Error(Nil) [_, ..xs] -> Ok(xs) }
+}
+
+@no_suspend pub fn last(items: List(a)) -> Result(a, Nil) {
+  case items {
+    [] -> Error(Nil)
+    [x] -> Ok(x)
+    [_, ..xs] -> last(xs)
+  }
+}
+
+// Restore a reversed prefix directly onto an untouched suffix. This also
+// lets flatten accumulate all the inner lists without recopying earlier ones.
+fn restore(prefix: List(a), suffix: List(a)) -> List(a) {
+  fold(prefix, suffix, fn(acc, x) { [x, ..acc] })
+}
+
+pub fn append(left: List(a), right: List(a)) -> List(a) {
+  restore(reverse(left), right)
+}
+
+pub fn flatten(rows: List(List(a))) -> List(a) {
+  reverse(fold(rows, [], fn(acc, row) { restore(row, acc) }))
+}
+
+pub fn flat_map(over items: List(a), @noescape with transform: fn(a) -> List(b)) -> List(b) {
+  reverse(map_reduce(items, [], transform, fn(acc, row) { restore(row, acc) }))
+}
+
+pub fn count(items: List(a), @noescape where predicate: fn(a) -> Bool) -> Int {
+  map_reduce(items, 0, predicate, fn(n, hit) { case hit { True -> n + 1 False -> n } })
+}
+
+// filter_map skips errors, find_map stops at the first success, and try_map
+// stops at the first error. In each case callbacks run in input order.
+pub fn filter_map(items: List(a), @noescape with transform: fn(a) -> Result(b, e)) -> List(b) {
+  reverse(map_reduce(items, [], transform, fn(acc, result) {
+    case result { Ok(x) -> [x, ..acc] Error(_) -> acc }
+  }))
+}
+
+pub fn find_map(in items: List(a), @noescape with transform: fn(a) -> Result(b, e)) -> Result(b, Nil) {
+  case items {
+    [] -> Error(Nil)
+    [x, ..xs] -> case transform(x) {
+      Ok(value) -> Ok(value)
+      Error(_) -> find_map(xs, transform)
+    }
+  }
+}
+
+pub fn try_map(over items: List(a), @noescape with transform: fn(a) -> Result(b, e)) -> Result(List(b), e) {
+  try_map_into(items, transform, [])
+}
+
+fn try_map_into(items: List(a), @noescape transform: fn(a) -> Result(b, e), acc: List(b)) -> Result(List(b), e) {
+  case items {
+    [] -> Ok(reverse(acc))
+    [x, ..xs] -> case transform(x) {
+      Ok(value) -> try_map_into(xs, transform, [value, ..acc])
+      Error(reason) -> Error(reason)
+    }
+  }
+}
+
+pub fn all(in items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> Bool {
+  case items {
+    [] -> True
+    [x, ..xs] -> case predicate(x) { True -> all(xs, predicate) False -> False }
+  }
+}
+
+pub fn any(in items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> Bool {
+  case find(items, predicate) { Ok(_) -> True Error(_) -> False }
+}
+
+pub fn index_map(items: List(a), @noescape with transform: fn(a, Int) -> b) -> List(b) {
+  map_at(items, transform, 0, [])
+}
+
+fn map_at(items: List(a), @noescape transform: fn(a, Int) -> b, index: Int, acc: List(b)) -> List(b) {
+  case items {
+    [] -> reverse(acc)
+    [x, ..xs] -> map_at(xs, transform, index + 1, [transform(x, index), ..acc])
+  }
+}
+
+pub fn index_fold(over items: List(a), from initial: b, @noescape with step: fn(b, a, Int) -> b) -> b {
+  fold_at(items, initial, step, 0)
+}
+
+fn fold_at(items: List(a), acc: b, @noescape step: fn(b, a, Int) -> b, index: Int) -> b {
+  case items {
+    [] -> acc
+    [x, ..xs] -> fold_at(xs, step(acc, x, index), step, index + 1)
+  }
+}
+
+pub fn try_fold(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> Result(b, e)) -> Result(b, e) {
+  case items {
+    [] -> Ok(initial)
+    [x, ..xs] -> case step(initial, x) {
+      Ok(next) -> try_fold(xs, next, step)
+      Error(reason) -> Error(reason)
+    }
+  }
+}
+
+pub type ContinueOrStop(a) { Continue(a) Stop(a) }
+
+pub fn fold_until(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> ContinueOrStop(b)) -> b {
+  case items {
+    [] -> initial
+    [x, ..xs] -> case step(initial, x) {
+      Continue(next) -> fold_until(xs, next, step)
+      Stop(value) -> value
+    }
+  }
+}
+
+pub fn each(items: List(a), @noescape visit: fn(a) -> b) -> Nil {
+  case items {
+    [] -> Nil
+    [x, ..xs] -> { visit(x) each(xs, visit) }
+  }
+}
+
+pub fn try_each(over items: List(a), @noescape with visit: fn(a) -> Result(b, e)) -> Result(Nil, e) {
+  case items {
+    [] -> Ok(Nil)
+    [x, ..xs] -> case visit(x) {
+      Ok(_) -> try_each(xs, visit)
+      Error(reason) -> Error(reason)
+    }
+  }
+}
+
+pub fn reduce(over items: List(a), @noescape with step: fn(a, a) -> a) -> Result(a, Nil) {
+  case items { [] -> Error(Nil) [x, ..xs] -> Ok(fold(xs, x, step)) }
+}
+
+// Only post-step states belong in the output, not the initial seed.
+pub fn scan(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> b) -> List(b) {
+  scan_into(items, initial, step, [])
+}
+
+fn scan_into(items: List(a), state: b, @noescape step: fn(b, a) -> b, acc: List(b)) -> List(b) {
+  case items {
+    [] -> reverse(acc)
+    [x, ..xs] -> {
+      let next = step(state, x)
+      scan_into(xs, next, step, [next, ..acc])
+    }
+  }
+}
+
+// Pairing stops at the shorter input. strict_zip also checks that neither
+// input has an unpaired suffix, without first measuring the lists.
+pub fn map2(left: List(a), right: List(b), @noescape with combine: fn(a, b) -> c) -> List(c) {
+  pair_into(left, right, combine, [])
+}
+
+fn pair_into(left: List(a), right: List(b), @noescape combine: fn(a, b) -> c, acc: List(c)) -> List(c) {
+  case left, right {
+    [x, ..xs], [y, ..ys] -> pair_into(xs, ys, combine, [combine(x, y), ..acc])
+    _, _ -> reverse(acc)
+  }
+}
+
+pub fn zip(items: List(a), with other: List(b)) -> List(#(a, b)) {
+  map2(items, other, fn(x, y) { #(x, y) })
+}
+
+pub fn strict_zip(items: List(a), with other: List(b)) -> Result(List(#(a, b)), Nil) {
+  zip_equal(items, other, [])
+}
+
+fn zip_equal(left: List(a), right: List(b), pairs: List(#(a, b))) -> Result(List(#(a, b)), Nil) {
+  case left, right {
+    [], [] -> Ok(reverse(pairs))
+    [x, ..xs], [y, ..ys] -> zip_equal(xs, ys, [#(x, y), ..pairs])
+    _, _ -> Error(Nil)
+  }
+}
+
+pub fn unzip(pairs: List(#(a, b))) -> #(List(a), List(b)) {
+  fold_right(pairs, #([], []), fn(acc, pair) {
+    let #(left, right) = acc
+    let #(x, y) = pair
+    #([x, ..left], [y, ..right])
+  })
+}
+
+pub fn intersperse(items: List(a), with separator: a) -> List(a) {
+  case items {
+    [] -> []
+    [x, ..xs] -> reverse(fold(xs, [x], fn(acc, item) { [item, separator, ..acc] }))
+  }
+}
+
+// dict.group prepends each value to its bucket, so each group's values
+// are in reverse input order. This differs from contiguous chunk below.
+pub fn group(items: List(v), by key: fn(v) -> k) -> Dict(k, List(v)) {
+  dict.group(key, items)
+}
+
+// Use the dictionary only for membership, never to decide result order.
+pub fn unique(items: List(a)) -> List(a) {
+  distinct(items, dict.new(), [])
+}
+
+fn distinct(items: List(a), seen: Dict(a, Nil), acc: List(a)) -> List(a) {
+  case items {
+    [] -> reverse(acc)
+    [x, ..xs] -> case dict.has_key(seen, x) {
+      True -> distinct(xs, seen, acc)
+      False -> distinct(xs, dict.insert(seen, x, Nil), [x, ..acc])
+    }
+  }
+}
+
+// A split copies only the prefix. Dropping that prefix directly needs no
+// allocation, even if the requested length exceeds the entire input.
+pub fn drop(from items: List(a), up_to n: Int) -> List(a) {
+  case items {
+    [_, ..xs] if n > 0 -> drop(xs, n - 1)
+    _ -> items
+  }
+}
+
+pub fn take(from items: List(a), up_to n: Int) -> List(a) {
+  let #(prefix, _) = split(items, n)
+  prefix
+}
+
+@no_suspend pub fn split(list items: List(a), at index: Int) -> #(List(a), List(a)) {
+  cut(items, index, [])
+}
+
+fn cut(items: List(a), n: Int, prefix: List(a)) -> #(List(a), List(a)) {
+  case items {
+    [x, ..xs] if n > 0 -> cut(xs, n - 1, [x, ..prefix])
+    _ -> #(reverse(prefix), items)
+  }
+}
+
+pub fn drop_while(in items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> List(a) {
+  case items {
+    [] -> []
+    [x, ..xs] -> case predicate(x) { True -> drop_while(xs, predicate) False -> items }
+  }
+}
+
+pub fn take_while(in items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> List(a) {
+  let #(prefix, _) = split_while(items, predicate)
+  prefix
+}
+
+pub fn split_while(list items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> #(List(a), List(a)) {
+  cut_while(items, predicate, [])
+}
+
+fn cut_while(items: List(a), @noescape predicate: fn(a) -> Bool, prefix: List(a)) -> #(List(a), List(a)) {
+  case items {
+    [] -> #(reverse(prefix), [])
+    [x, ..xs] -> case predicate(x) {
+      True -> cut_while(xs, predicate, [x, ..prefix])
+      False -> #(reverse(prefix), items)
+    }
+  }
+}
+
+// Unlike split_while, partition tests every item. Both outputs retain the
+// relative order of the input, including elements after the first mismatch.
+pub fn partition(items: List(a), @noescape with predicate: fn(a) -> Bool) -> #(List(a), List(a)) {
+  separate(items, predicate, [], [])
+}
+
+fn separate(items: List(a), @noescape predicate: fn(a) -> Bool, yes: List(a), no: List(a)) -> #(List(a), List(a)) {
+  case items {
+    [] -> #(reverse(yes), reverse(no))
+    [x, ..xs] -> case predicate(x) {
+      True -> separate(xs, predicate, [x, ..yes], no)
+      False -> separate(xs, predicate, yes, [x, ..no])
+    }
+  }
+}
+
+// Keyword lists may have duplicate keys. Only key_filter searches past
+// the first matching pair; an absent key is inserted at the end by key_set.
+pub fn key_find(in pairs: List(#(k, v)), find wanted: k) -> Result(v, Nil) {
+  case pairs {
+    [] -> Error(Nil)
+    [#(key, value), ..xs] -> case key == wanted {
+      True -> Ok(value)
+      False -> key_find(xs, wanted)
+    }
+  }
+}
+
+pub fn key_filter(in pairs: List(#(k, v)), find wanted: k) -> List(v) {
+  fold_right(pairs, [], fn(acc, pair) {
+    let #(key, value) = pair
+    case key == wanted { True -> [value, ..acc] False -> acc }
+  })
+}
+
+pub fn key_pop(pairs: List(#(k, v)), key: k) -> Result(#(v, List(#(k, v))), Nil) {
+  pop_at(pairs, key, [])
+}
+
+fn pop_at(pairs: List(#(k, v)), wanted: k, prefix: List(#(k, v))) -> Result(#(v, List(#(k, v))), Nil) {
+  case pairs {
+    [] -> Error(Nil)
+    [pair, ..xs] -> {
+      let #(key, value) = pair
+      case key == wanted {
+        True -> Ok(#(value, restore(prefix, xs)))
+        False -> pop_at(xs, wanted, [pair, ..prefix])
+      }
+    }
+  }
+}
+
+pub fn key_set(pairs: List(#(k, v)), key: k, value: v) -> List(#(k, v)) {
+  set_at(pairs, key, value, [])
+}
+
+fn set_at(pairs: List(#(k, v)), wanted: k, value: v, prefix: List(#(k, v))) -> List(#(k, v)) {
+  case pairs {
+    [] -> restore(prefix, [#(wanted, value)])
+    [pair, ..xs] -> {
+      let #(key, _) = pair
+      case key == wanted {
+        True -> restore(prefix, [#(key, value), ..xs])
+        False -> set_at(xs, wanted, value, [pair, ..prefix])
+      }
+    }
+  }
+}
+
+// Only the balanced subdivision consumes stack (logarithmic depth). Merge
+// iterates in tail position and takes the left item on ties for stability.
+pub fn sort(items: List(a), @noescape by compare: fn(a, a) -> order.Order) -> List(a) {
+  case items {
+    [] -> []
+    [x] -> [x]
+    _ -> {
+      let #(left, right) = split(items, length(items) / 2)
+      merge(sort(left, compare), sort(right, compare), compare, [])
+    }
+  }
+}
+
+fn merge(left: List(a), right: List(a), @noescape compare: fn(a, a) -> order.Order, acc: List(a)) -> List(a) {
+  case left, right {
+    [], _ -> restore(acc, right)
+    _, [] -> restore(acc, left)
+    [x, ..xs], [y, ..ys] -> case compare(x, y) {
+      order.Gt -> merge(left, ys, compare, [y, ..acc])
+      _ -> merge(xs, right, compare, [x, ..acc])
+    }
+  }
+}
+
+pub fn max(over items: List(a), @noescape with compare: fn(a, a) -> order.Order) -> Result(a, Nil) {
+  case items { [] -> Error(Nil) [x, ..xs] -> Ok(greatest(xs, x, compare)) }
+}
+
+fn greatest(items: List(a), best: a, @noescape compare: fn(a, a) -> order.Order) -> a {
+  case items {
+    [] -> best
+    [x, ..xs] -> case compare(x, best) {
+      order.Gt -> greatest(xs, x, compare)
+      _ -> greatest(xs, best, compare)
+    }
+  }
+}
+
+// The leading cursor is n-1 cells ahead. When it runs out there is no
+// complete window left, even if the trailing cursor is still nonempty.
+pub fn window(items: List(a), by n: Int) -> List(List(a)) {
+  case n > 0 {
+    True -> windows(items, drop(items, n - 1), n, [])
+    False -> []
+  }
+}
+
+fn windows(start: List(a), end: List(a), n: Int, acc: List(List(a))) -> List(List(a)) {
+  case start, end {
+    [_, ..xs], [_, ..ys] -> windows(xs, ys, n, [take(start, n), ..acc])
+    _, _ -> reverse(acc)
+  }
+}
+
+pub fn window_by_2(items: List(a)) -> List(#(a, a)) {
+  zip(items, drop(items, 1))
+}
+
+// Carry the previous key so the callback runs exactly once per item,
+// including the first item on the far side of each boundary.
+pub fn chunk(in items: List(a), @noescape by key: fn(a) -> k) -> List(List(a)) {
+  case items {
+    [] -> []
+    [x, ..xs] -> runs(xs, key, key(x), [x], [])
+  }
+}
+
+fn runs(items: List(a), @noescape key: fn(a) -> k, previous: k, run: List(a), acc: List(List(a))) -> List(List(a)) {
+  case items {
+    [] -> reverse([reverse(run), ..acc])
+    [x, ..xs] -> {
+      let next = key(x)
+      case previous == next {
+        True -> runs(xs, key, next, [x, ..run], acc)
+        False -> runs(xs, key, next, [x], [reverse(run), ..acc])
+      }
+    }
+  }
+}
+
+// Nonpositive chunk sizes still consume one item, unlike window.
+pub fn sized_chunk(in items: List(a), into size: Int) -> List(List(a)) {
+  batches(items, int.max(1, size), [])
+}
+
+fn batches(items: List(a), size: Int, acc: List(List(a))) -> List(List(a)) {
+  case items {
+    [] -> reverse(acc)
+    _ -> {
+      let #(batch, remaining) = split(items, size)
+      batches(remaining, size, [batch, ..acc])
+    }
+  }
+}
+
+// Each nonempty row contributes once per column. Exhausted rows vanish
+// instead of cutting off longer rows or leaving empty columns behind.
+pub fn transpose(rows: List(List(a))) -> List(List(a)) {
+  columns(rows, [])
+}
+
+fn columns(rows: List(List(a)), acc: List(List(a))) -> List(List(a)) {
+  let #(column, tails) = fold_right(rows, #([], []), fn(parts, row) {
+    let #(heads, rest_rows) = parts
+    case row {
+      [] -> parts
+      [x, ..xs] -> #([x, ..heads], [xs, ..rest_rows])
+    }
+  })
+  case column { [] -> reverse(acc) _ -> columns(tails, [column, ..acc]) }
+}
+
+pub fn interleave(rows: List(List(a))) -> List(a) {
+  flatten(transpose(rows))
+}
+
+// Choose each position in turn, not each distinct value. The prefix is
+// reversed so restoring it onto the tail removes just the chosen position.
+pub fn permutations(items: List(a)) -> List(List(a)) {
+  permute(items, [], [])
+}
+
+fn permute(items: List(a), prefix: List(a), acc: List(List(a))) -> List(List(a)) {
+  case items, prefix {
+    // No positions to choose at all: the empty list has one permutation.
+    [], [] -> [[]]
+    [], _ -> reverse(acc)
+    [x, ..xs], _ -> {
+      let tails = permute(restore(prefix, xs), [], [])
+      let next = fold(tails, acc, fn(out, tail) { [[x, ..tail], ..out] })
+      permute(xs, [x, ..prefix], next)
+    }
+  }
+}
+
+// Visit combinations containing the head before those omitting it. Bound
+// the search by the remaining length to prune impossible branches early.
+pub fn combinations(items: List(a), by n: Int) -> List(List(a)) {
+  case n < 0 { True -> [] False -> reverse(choose(items, length(items), n, [], [])) }
+}
+
+fn choose(items: List(a), left: Int, n: Int, prefix: List(a), acc: List(List(a))) -> List(List(a)) {
+  case items {
+    _ if n == 0 -> [reverse(prefix), ..acc]
+    // If all remaining positions are required, share that suffix directly.
+    _ if n == left -> [restore(prefix, items), ..acc]
+    [x, ..xs] if n < left -> {
+      let included = choose(xs, left - 1, n - 1, [x, ..prefix], acc)
+      choose(xs, left - 1, n, prefix, included)
+    }
+    _ -> acc
+  }
+}
+
+pub fn combination_pairs(items: List(a)) -> List(#(a, a)) {
+  pairs_into(items, [])
+}
+
+fn pairs_into(items: List(a), acc: List(#(a, a))) -> List(#(a, a)) {
+  case items {
+    [] -> reverse(acc)
+    [x, ..xs] -> pairs_into(xs, fold(xs, acc, fn(out, y) { [#(x, y), ..out] }))
+  }
+}
+
+// A partial Fisher-Yates shuffle samples positions uniformly without
+// replacement. Move the last live item into the chosen slot and shrink
+// the live prefix; the discarded slot never needs to be written again.
+pub fn shuffle(items: List(a)) -> List(a) {
+  sample(items, length(items))
+}
+
+pub fn sample(from items: List(a), up_to n: Int) -> List(a) {
+  case items {
+    [x, .._] if n > 0 -> {
+      let size = length(items)
+      let pool = index_fold(items, array.new(size, x), fn(values, item, index) {
+        array.set_or_keep(values, index, item)
+      })
+      draw(pool, size, n, [])
+    }
+    _ -> []
+  }
+}
+
+fn draw(pool: Array(a), size: Int, n: Int, acc: List(a)) -> List(a) {
+  case size == 0 || n == 0 {
+    True -> acc
+    False -> {
+      let index = int.random(size)
+      let assert Ok(item) = array.get(pool, index)
+      let assert Ok(last_item) = array.get(pool, size - 1)
+      draw(array.set_or_keep(pool, index, last_item), size - 1, n - 1, [item, ..acc])
+    }
   }
 }

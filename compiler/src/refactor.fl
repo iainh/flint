@@ -19,7 +19,7 @@ fn wants(only: json.Value, kind: String) -> Bool {
     json.Items(names) -> list.fold(names, False, fn(found, item) { case item {
       json.Text(prefix) -> case prefix == kind {
         True -> True
-        False -> case string.starts_with(kind, string.concat(prefix, ".")) { True -> True False -> found }
+        False -> case string.starts_with(kind, string.append(prefix, ".")) { True -> True False -> found }
       }
       _ -> found
     } })
@@ -104,7 +104,7 @@ fn annotation(files: List(navigation.File), uri: String, text: String, line: Int
                 case at < 0 {
                   True -> xs
                   False -> {
-                    let value = string.concat(case kind { 12 -> " -> " _ -> ": " }, info)
+                    let value = string.append(case kind { 12 -> " -> " _ -> ": " }, info)
                     [actions.make("Add inferred type annotation", "refactor.rewrite", uri, [actions.Edit(actions.span(text, at, at), value)]), ..xs]
                   }
                 }

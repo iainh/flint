@@ -1,3 +1,105 @@
-pub type StringTree { StringTree(List(String)) }
+import flint/list
+import flint/string
+import flint/writer
 
-@no_suspend pub fn new() -> StringTree { StringTree([]) }
+// A branch shares both inputs and records their combined UTF-8 byte size.
+// Unlike grapheme counts, byte counts add even if a combining mark in the
+// right subtree extends a character at the end of the left subtree.
+pub opaque type StringTree {
+  Text(String)
+  Branch(Int, StringTree, StringTree)
+}
+
+@no_suspend pub fn new() -> StringTree { Text("") }
+
+@no_suspend pub fn from_string(string: String) -> StringTree { Text(string) }
+
+@no_suspend pub fn byte_size(tree: StringTree) -> Int {
+  case tree {
+    Text(text) -> string.byte_length(text)
+    Branch(size, _, _) -> size
+  }
+}
+
+@no_suspend pub fn is_empty(tree: StringTree) -> Bool { byte_size(tree) == 0 }
+
+@no_suspend pub fn append_tree(to tree: StringTree, suffix suffix: StringTree) -> StringTree {
+  case byte_size(tree), byte_size(suffix) {
+    0, _ -> suffix
+    _, 0 -> tree
+    a, b -> Branch(a + b, tree, suffix)
+  }
+}
+
+@no_suspend pub fn prepend_tree(to tree: StringTree, prefix prefix: StringTree) -> StringTree {
+  append_tree(prefix, tree)
+}
+
+@no_suspend pub fn append(to tree: StringTree, suffix second: String) -> StringTree {
+  append_tree(tree, Text(second))
+}
+
+@no_suspend pub fn prepend(to tree: StringTree, prefix prefix: String) -> StringTree {
+  append_tree(Text(prefix), tree)
+}
+
+@no_suspend pub fn from_strings(strings: List(String)) -> StringTree {
+  list.fold(strings, new(), append)
+}
+
+@no_suspend pub fn concat(trees: List(StringTree)) -> StringTree {
+  list.fold(trees, new(), append_tree)
+}
+
+@no_suspend pub fn join(trees: List(StringTree), with sep: String) -> StringTree {
+  // Separate positions in the list, including those holding empty trees.
+  case trees {
+    [] -> new()
+    [first, ..rest] -> list.fold(rest, first, fn(acc, next) {
+      append_tree(append(acc, sep), next)
+    })
+  }
+}
+
+@no_suspend pub fn to_string(tree: StringTree) -> String {
+  case tree {
+    Text(text) -> text
+    _ -> write([tree], writer.new())
+  }
+}
+
+// Repeated appends build a deep left spine. Keep pending subtrees in a
+// list rather than on the call stack, and write each leaf just once.
+@no_suspend fn write(pending: List(StringTree), out: writer.Writer) -> String {
+  case pending {
+    [] -> writer.finish(out)
+    [Text(text), ..rest] -> write(rest, writer.write(out, text))
+    [Branch(_, left, right), ..rest] -> write([left, right, ..rest], out)
+  }
+}
+
+// Text operations must see across leaf boundaries: the pattern, grapheme,
+// or context needed for a case conversion can span multiple leaves.
+@no_suspend pub fn lowercase(tree: StringTree) -> StringTree {
+  Text(string.lowercase(to_string(tree)))
+}
+
+@no_suspend pub fn uppercase(tree: StringTree) -> StringTree {
+  Text(string.uppercase(to_string(tree)))
+}
+
+@no_suspend pub fn reverse(tree: StringTree) -> StringTree {
+  Text(string.reverse(to_string(tree)))
+}
+
+@no_suspend pub fn split(tree: StringTree, on pattern: String) -> List(StringTree) {
+  list.map(string.split(to_string(tree), pattern), from_string)
+}
+
+@no_suspend pub fn replace(in tree: StringTree, each pattern: String, with substitute: String) -> StringTree {
+  Text(string.replace(to_string(tree), pattern, substitute))
+}
+
+@no_suspend pub fn is_equal(a: StringTree, b: StringTree) -> Bool {
+  byte_size(a) == byte_size(b) && to_string(a) == to_string(b)
+}

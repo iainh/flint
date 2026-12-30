@@ -17,9 +17,9 @@ pub fn check(modules: List(syntax.Module), manifest: Manifest) -> Result(Nil, St
   })
   // src/model.zig embedded_modules, plus io.
   let builtins = ["args", "bit_array", "bool", "bytes_tree", "lookup", "option", "string_tree", "task", "result", "set", "dict", "list", "array",
-    "fs", "process", "path", "bytes", "string", "writer", "io", "int", "float"]
+    "dynamic", "dynamic/decode", "function", "order", "pair", "uri", "fs", "process", "path", "bytes", "string", "writer", "io", "int", "float"]
   let index = list.fold(builtins, sources, fn(acc, name) {
-    dict.insert(acc, string.concat("flint/", name), Done)
+    dict.insert(acc, string.append("flint/", name), Done)
   })
   let libs = case manifest { Manifest(_, libraries) -> libraries }
   use all <- result.try(externals(libs, index))
@@ -27,20 +27,20 @@ pub fn check(modules: List(syntax.Module), manifest: Manifest) -> Result(Nil, St
 }
 
 fn source_error(name: String, line: Int, column: Int, message: String) -> String {
-  syntax.diagnostic(string.concat("src/", name) |> string.concat(".fl"), syntax.Problem(line, column, message))
+  syntax.diagnostic(string.append("src/", name) |> string.append(".fl"), syntax.Problem(line, column, message))
 }
 
 fn externals(libs: List(Library), index: Dict(String, State)) -> Result(Dict(String, State), String) {
   case libs {
     [] -> Ok(index)
     [Library(name, _, _), ..rest] -> {
-      let next = dict.insert(index, string.concat("c/", name), Done)
+      let next = dict.insert(index, string.append("c/", name), Done)
       let wrapper = case name { "sqlite" -> True "raylib" -> True _ -> False }
       case wrapper {
         False -> externals(rest, next)
         True -> case dict.get(index, name) {
-          Ok(_) -> Error(source_error(name, 1, 1, "module '" |> string.concat(name)
-            |> string.concat("' conflicts with [c.") |> string.concat(name) |> string.concat("]")))
+          Ok(_) -> Error(source_error(name, 1, 1, "module '" |> string.append(name)
+            |> string.append("' conflicts with [c.") |> string.append(name) |> string.append("]")))
           Error(_) -> externals(rest, dict.insert(next, name, Done))
         }
       }
@@ -62,12 +62,12 @@ fn visit(roots: List(syntax.Module), stack: List(Frame), index: Dict(String, Sta
     [Frame(owner, [syntax.Import(syntax.Loc(line, col), name, _, _), ..tail]), ..parents] -> {
       let resume = [Frame(owner, tail), ..parents]
       case dict.get(index, name) {
-        Error(_) -> Error(source_error(owner, line, col, "unknown module '" |> string.concat(name) |> string.concat("'")))
+        Error(_) -> Error(source_error(owner, line, col, "unknown module '" |> string.append(name) |> string.append("'")))
         Ok(Visiting) -> {
           let path = list.fold(stack, name, fn(suffix, frame) {
-            case frame { Frame(part, _) -> part |> string.concat(" -> ") |> string.concat(suffix) }
+            case frame { Frame(part, _) -> part |> string.append(" -> ") |> string.append(suffix) }
           })
-          Error(source_error(owner, line, col, string.concat("import cycle: ", path)))
+          Error(source_error(owner, line, col, string.append("import cycle: ", path)))
         }
         Ok(Done) -> visit(roots, resume, index)
         Ok(Pending(imports)) -> visit(roots, [Frame(name, imports), ..resume], dict.insert(index, name, Visiting))
@@ -121,7 +121,7 @@ fn parse(lines: List(String), number: Int, state: Draft) -> Result(Manifest, Str
 fn libraries(sections: List(Section)) -> Result(List(Library), String) {
   list.fold(sections, Ok([]), fn(acc, section) {
     case section {
-      Section(n, _, Library(name, [], _)) -> Error(issue(n, "missing headers for [c." |> string.concat(name) |> string.concat("]")))
+      Section(n, _, Library(name, [], _)) -> Error(issue(n, "missing headers for [c." |> string.append(name) |> string.append("]")))
       Section(_, _, lib) -> case acc {
         Ok(libs) -> Ok([lib, ..libs])
         Error(_) -> acc
@@ -148,7 +148,7 @@ fn entry(line: String, n: Int, state: Draft) -> Result(Draft, String) {
       use id <- result.try(section_name(line))
       case state {
         Draft(name, version, libs) -> case declared(libs, id) {
-          True -> Error("duplicate [c." |> string.concat(id) |> string.concat("]"))
+          True -> Error("duplicate [c." |> string.append(id) |> string.append("]"))
           False -> Ok(Draft(name, version, [Section(n, False, Library(id, [], [])), ..libs]))
         }
       }
@@ -193,7 +193,7 @@ fn section_name(line: String) -> Result(String, String) {
 }
 
 fn duplicate(field: String) -> String {
-  "unknown or duplicate key '" |> string.concat(field) |> string.concat("'")
+  "unknown or duplicate key '" |> string.append(field) |> string.append("'")
 }
 
 fn project(field: String, value: String, name: String, version: Bool) -> Result(Draft, String) {
@@ -275,7 +275,7 @@ fn items(text: String, i: Int, kind: Kind, values: List(String)) -> Result(List(
           case invalid {
             True -> Error("invalid C dependency")
             False -> case allowed(value, 0, kind) {
-              False -> Error("invalid C dependency '" |> string.concat(value) |> string.concat("'"))
+              False -> Error("invalid C dependency '" |> string.append(value) |> string.append("'"))
               True -> {
                 let next = skip(text, last + 1, False)
                 case at(text, next) {
@@ -346,7 +346,7 @@ fn at(text: String, i: Int) -> Int {
 }
 
 fn part(text: String, start: Int, end: Int) -> String {
-  case string.slice(text, start, end - start) { Ok(s) -> s Error(_) -> "" }
+  case string.byte_slice(text, start, end - start) { Ok(s) -> s Error(_) -> "" }
 }
 
 // Only the outer trim of a raw line accepts carriage returns.

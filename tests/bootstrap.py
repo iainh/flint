@@ -109,20 +109,20 @@ import flint/list
 import flint/string
 fn double(n: Int) -> Int { n * 2 }
 pub fn main() -> Nil {
-  let prefix = data.unbox(data.Box(string.concat("i", "=")))
+  let prefix = data.unbox(data.Box(string.append("i", "=")))
   let labels = list.map(["a", "bc", "d", "ef", "g", "hi", "j"], fn(s) {
     io.println(s)
-    string.concat(prefix, s)
+    string.append(prefix, s)
   })
-  io.println(list.fold(labels, "", fn(acc, s) { string.concat(acc, s) }))
+  io.println(list.fold(labels, "", fn(acc, s) { string.append(acc, s) }))
   io.println(prefix)
   io.println_int(data.unbox(data.Box(42)))
   let add = fn(n) { n + 1 }
   let values = list.map(list.map([1, 3], add), double)
   io.println_int(list.fold(values, add(4), fn(a, b) { a + b }))
-  let suffix = string.concat("!", "?")
-  let label = fn(s) { string.concat(s, suffix) }
-  io.println(list.map_fold(["a", "bc"], "", label, string.concat))
+  let suffix = string.append("!", "?")
+  let label = fn(s) { string.append(s, suffix) }
+  io.println(list.map_reduce(["a", "bc"], "", label, string.append))
   // The inner call consumes the binding before the outer call starts.
   io.println(label(label("z")))
 }
@@ -139,12 +139,12 @@ import flint/string
 type Packet { Small(Int, String, Int, String) Large(String, Int, String, Int, String) }
 fn show(p: Packet) -> Nil {
   case p {
-    Small(a, b, c, d) -> { io.println_int(a - c) io.println(string.concat(b, d)) }
-    Large(a, b, c, d, e) -> { io.println_int(b - d) io.println(string.concat(a, string.concat(c, e))) }
+    Small(a, b, c, d) -> { io.println_int(a - c) io.println(string.append(b, d)) }
+    Large(a, b, c, d, e) -> { io.println_int(b - d) io.println(string.append(a, string.append(c, e))) }
   }
 }
 pub fn main() -> Nil {
-  let s = string.concat("a", "b")
+  let s = string.append("a", "b")
   show(Small(7, s, 2, "!"))
   show(Large(s, 3, ":", 11, s))
 }
@@ -227,6 +227,21 @@ pub fn main() -> Int {
             with self.subTest(compiler=compiler):
                 self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
         self.invoke(project, FLINT, 'interpret')
+
+    def test_portable_library(self):
+        # Build one client so every module sees the same import graph and
+        # the full set of specializations must coexist in a single binary.
+        project = self.project()
+        modules = ['functional', 'list', 'numeric', 'binary', 'text', 'dynamic', 'uri']
+        for name in modules:
+            shutil.copy(ROOT / f'tests/stdlib_{name}.fl', project / f'src/test_{name}.fl')
+        imports = ''.join(f'import test_{name}\n' for name in modules)
+        calls = ''.join(f'  test_{name}.main()\n' for name in modules)
+        (project / 'src/main.fl').write_text(imports + 'pub fn main() {\n' + calls + '}\n')
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.build(compiler, project, 'probe', [(b'', 0, b'', b'onetwo\n')])
+        self.assertEqual(self.invoke(project, FLINT, 'interpret').stderr, b'onetwo\n')
 
     def test_collection_equality(self):
         project = self.project()
@@ -553,7 +568,7 @@ fn add(a: Int, b: Int) -> Int { a + b }
 pub fn main() -> Nil {
   let x = echo { io.println("value") 2 } + 3 as { io.println("label") "sum" }
   io.println_int(x |> echo as "before" |> add(7) |> echo)
-  let text = string.concat("é", "\n\"")
+  let text = string.append("é", "\n\"")
   let tree = trace.show(Branch(Leaf(text), Leaf("ok")))
   trace.show(#([True, False], Error(3), Nil, [65, 66]))
   case tree { Branch(Leaf(a), _) -> io.println(a) _ -> Nil }
@@ -574,15 +589,15 @@ fn unexpected() -> Bool { io.println("evaluated") True }
 fn pick(s: String, expected: String) -> String {
   let result = case 2, s {
     1, "x" <> tail | 2, "π" <> tail if tail == expected && !False -> tail
-    _, "π" <> tail as full -> string.concat(full, tail)
+    _, "π" <> tail as full -> string.append(full, tail)
     _, _ -> expected
   }
-  string.concat(result, "!")
+  string.append(result, "!")
 }
 pub fn main() -> Nil {
-  let #(x, y) = #(string.concat("π", "ab"), string.concat("a", "b"))
+  let #(x, y) = #(string.append("π", "ab"), string.append("a", "b"))
   io.println(pick(x, y))
-  io.println(pick(x, string.concat(y, "c")))
+  io.println(pick(x, string.append(y, "c")))
   case False && unexpected() || True || unexpected() { True -> Nil False -> io.println("wrong") }
 }
 ''')
@@ -601,8 +616,8 @@ fn pick(first: Bool, a: Int) -> String {
   case first {
     True -> "first"
     False -> {
-      let text = { let a = int.to_string(7) string.concat(a, a) }
-      string.concat(text, int.to_string(a))
+      let text = { let a = int.to_string(7) string.append(a, a) }
+      string.append(text, int.to_string(a))
     }
   }
 }

@@ -41,11 +41,11 @@ fn compile(base: String, input: String, output: String) -> Result(Nil, String) {
   }
   let flags = ["-O2", "-pthread", "-Wno-override-module", "-o", output, input, ..inputs]
   case process.run("clang", flags) {
-    Error(e) -> Error(string.concat("clang: ", e))
+    Error(e) -> Error(string.append("clang: ", e))
     Ok(process.Output(0, _, _)) -> Ok(Nil)
     Ok(process.Output(code, _, stderr)) -> {
       let reason = case bytes.to_string(stderr) { Ok(s) -> s Error(_) -> "invalid UTF-8 in diagnostics" }
-      Error("clang exited with " |> string.concat(int.to_string(code)) |> string.concat(": ") |> string.concat(reason))
+      Error("clang exited with " |> string.append(int.to_string(code)) |> string.append(": ") |> string.append(reason))
     }
   }
 }
@@ -58,7 +58,7 @@ fn compile(base: String, input: String, output: String) -> Result(Nil, String) {
   // private directory below it checks that the parent is usable either way.
   fs.mkdir("build")
   case fs.temp_dir("build/.front-") {
-    Error(e) -> Error(string.concat("build: ", e))
+    Error(e) -> Error(string.append("build: ", e))
     Ok(dir) -> {
       let input = path.join(dir, "program.ll")
       let output = path.join(dir, "program")

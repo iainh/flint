@@ -21,18 +21,18 @@ pub type Index { Index(Dict(String, Data), Dict(String, Value)) }
 pub fn length(xs: List(a)) -> Int { list.fold(xs, 0, fn(n, _) { n + 1 }) }
 
 pub fn qualify(owner: String, name: String) -> String {
-  case owner { "flint/builtin" -> name _ -> owner |> string.concat(".") |> string.concat(name) }
+  case owner { "flint/builtin" -> name _ -> owner |> string.append(".") |> string.append(name) }
 }
 
 pub fn issue(scope: Scope, at: syntax.Loc, message: String) -> String {
   case scope { Scope(path, _) -> case at {
-    syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.concat(path) |> string.concat(".fl"), syntax.Problem(l, c, message))
+    syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.append(path) |> string.append(".fl"), syntax.Problem(l, c, message))
   } }
 }
 
 // Module qualifiers, values and types have independent namespaces.
 fn member_key(is_type: Bool, alias: String) -> String {
-  string.concat(case is_type { True -> ":" False -> "." }, alias)
+  string.append(case is_type { True -> ":" False -> "." }, alias)
 }
 
 // Collection modules expose the built-in types, not their constructors.
@@ -48,7 +48,7 @@ fn imports(scope: Scope, items: List(syntax.Import)) -> Result(Scope, String) {
     [] -> Ok(scope)
     [syntax.Import(at, path, alias, members), ..rest] -> case scope { Scope(owner, names) -> {
       use modules <- result.try(case dict.get(names, alias) {
-        Ok(_) -> Error(issue(scope, at, string.concat("duplicate import: ", alias)))
+        Ok(_) -> Error(issue(scope, at, string.append("duplicate import: ", alias)))
         Error(_) -> Ok(case string.starts_with(alias, "_") { True -> names False -> dict.insert(names, alias, path) })
       })
       use next <- result.try(list.fold(members, Ok(modules), fn(acc, item) {
@@ -56,7 +56,7 @@ fn imports(scope: Scope, items: List(syntax.Import)) -> Result(Scope, String) {
         case item { syntax.Member(loc, is_type, name, short) -> {
           let k = member_key(is_type, short)
           case dict.get(table, k) {
-            Ok(_) -> Error(issue(scope, loc, string.concat("duplicate import: ", short)))
+            Ok(_) -> Error(issue(scope, loc, string.append("duplicate import: ", short)))
             Error(_) -> Ok(dict.insert(table, k, member_id(path, name, is_type)))
           }
         } }
@@ -84,9 +84,9 @@ pub fn resolve_member(scope: Scope, at: syntax.Loc, name: String, is_type: Bool)
     [alias, member] -> case dict.get(names, alias) {
       Ok("flint/builtin") -> Error(issue(scope, at, "private module flint/builtin"))
       Ok(path) -> Ok(member_id(path, member, is_type))
-      Error(_) -> Error(issue(scope, at, string.concat("unknown module: ", alias)))
+      Error(_) -> Error(issue(scope, at, string.append("unknown module: ", alias)))
     }
-    _ -> Error(issue(scope, at, string.concat("invalid name: ", name)))
+    _ -> Error(issue(scope, at, string.append("invalid name: ", name)))
   } }
 }
 
@@ -101,7 +101,7 @@ fn trusted(scope: Scope) -> Bool {
 
 pub fn visible(scope: Scope, id: String, public: Bool) -> Bool {
   case public { True -> True False -> case scope {
-    Scope(owner, _) -> string.starts_with(id, string.concat(owner, "."))
+    Scope(owner, _) -> string.starts_with(id, string.append(owner, "."))
   } }
 }
 
@@ -167,14 +167,14 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
         [] -> case bound {
           Free -> case string.starts_with(name, "_") {
             False -> Ok(core.Var(name))
-            True -> case at { syntax.Loc(l, c) -> Ok(core.Var("?hole:" |> string.concat(int.to_string(l)) |> string.concat(":") |> string.concat(int.to_string(c)))) }
+            True -> case at { syntax.Loc(l, c) -> Ok(core.Var("?hole:" |> string.append(int.to_string(l)) |> string.append(":") |> string.append(int.to_string(c)))) }
           }
           Bound(names, ts, _) -> case syntax.type_argument(names, ts, name) {
             Ok(t) -> Ok(t)
-            Error(_) -> Error(issue(scope, at, string.concat("unbound type variable: ", name)))
+            Error(_) -> Error(issue(scope, at, string.append("unbound type variable: ", name)))
           }
         }
-        _ -> Error(issue(scope, at, string.concat("type variable takes no arguments: ", name)))
+        _ -> Error(issue(scope, at, string.append("type variable takes no arguments: ", name)))
       }
       False -> {
         use id <- result.try(case string.find(name, ".") {
@@ -196,7 +196,7 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
           }
         })
         use _ <- result.try(case confined(scope, id) {
-          True -> Error(issue(scope, at, string.concat("task scopes require the Zig compiler: ", name)))
+          True -> Error(issue(scope, at, string.append("task scopes require the Zig compiler: ", name)))
           False -> Ok(Nil)
         })
         case id {
@@ -205,16 +205,16 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
             _ -> Error(issue(scope, at, "RuntimeFailure takes no type arguments"))
           }
           _ -> case dict.get(data, id) {
-            Error(_) -> Error(issue(scope, at, string.concat("unknown type: ", name)))
+            Error(_) -> Error(issue(scope, at, string.append("unknown type: ", name)))
             Ok(Data(public, arity, definition)) -> case visible(scope, id, public) {
-              False -> Error(issue(scope, at, string.concat("private type: ", name)))
+              False -> Error(issue(scope, at, string.append("private type: ", name)))
               True -> case length(args) == arity {
-                False -> Error(issue(scope, at, string.concat("wrong number of type arguments for ", name)))
+                False -> Error(issue(scope, at, string.append("wrong number of type arguments for ", name)))
                 True -> {
                   use fields <- result.try(refs(ctx, args))
                   case definition {
                     Nominal(_) -> Ok(core.Con(id, fields))
-                    Expanding -> Error(issue(scope, at, string.concat("cyclic type alias: ", name)))
+                    Expanding -> Error(issue(scope, at, string.append("cyclic type alias: ", name)))
                     Alias(home, vars, body) -> {
                       // Resolve actuals in the caller, then switch to the
                       // defining scope. Only the alias body can form a cycle.
@@ -260,7 +260,7 @@ pub fn signature(index: Index, scope: Scope, at: syntax.Loc, prefix: String, req
   case index { Index(data, _) -> {
     let ctx = Context(scope, data, Free)
     use args <- result.try(parameters(ctx, prefix, required, ps, 0))
-    use t <- result.try(annotation(ctx, ret, string.concat(prefix, "out"), at, required))
+    use t <- result.try(annotation(ctx, ret, string.append(prefix, "out"), at, required))
     Ok(core.Fn(args, t))
   } }
 }
@@ -269,7 +269,7 @@ fn parameters(ctx: Context, prefix: String, required: Bool, ps: List(syntax.Para
   case ps {
     [] -> Ok([])
     [syntax.Param(at, _, _, _, a, _), ..rest] -> {
-      use t <- result.try(annotation(ctx, a, string.concat(prefix, int.to_string(i)), at, required))
+      use t <- result.try(annotation(ctx, a, string.append(prefix, int.to_string(i)), at, required))
       use tail <- result.try(parameters(ctx, prefix, required, rest, i + 1))
       Ok([t, ..tail])
     }
@@ -287,7 +287,7 @@ fn declare(index: Index, scope: Scope, at: syntax.Loc, name: String, value: Valu
       "flint/builtin" -> False _ -> reserved(name)
     } }
     case duplicate {
-      True -> Error(issue(scope, at, string.concat("duplicate declaration: ", name)))
+      True -> Error(issue(scope, at, string.append("duplicate declaration: ", name)))
       False -> Ok(Index(data, dict.insert(values, id, value)))
     }
   } } }
@@ -319,7 +319,7 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
       let count = length(tags)
       use next <- result.try(case first {
         True -> case dict.get(data, id) {
-          Ok(_) -> Error(issue(scope, at, string.concat("duplicate type: ", name)))
+          Ok(_) -> Error(issue(scope, at, string.append("duplicate type: ", name)))
           Error(_) -> {
             use _ <- result.try(case status {
               syntax.Current -> Ok(Nil)
@@ -338,7 +338,7 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
         False -> {
           let duplicate = case owner { "flint/builtin" -> False _ -> case dict.get(data, name) { Ok(_) -> True Error(_) -> False } }
           case duplicate {
-            True -> Error(issue(scope, at, string.concat("duplicate type: ", name)))
+            True -> Error(issue(scope, at, string.append("duplicate type: ", name)))
             False -> {
               let params = list.map(vars, core.Var)
               let ctx = Context(scope, data, Bound(vars, params, 0))
@@ -350,7 +350,7 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
                     False -> Error(issue(scope, at, "type aliases must start with an uppercase letter"))
                     True -> case list.filter(vars, fn(v) { !growth.contains(expanded, v) }) {
                       [] -> Ok(index)
-                      [unused, ..] -> Error(issue(scope, at, string.concat("unused type parameter: ", unused)))
+                      [unused, ..] -> Error(issue(scope, at, string.append("unused type parameter: ", unused)))
                     }
                   }
                 }
@@ -370,7 +370,7 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
           False -> {
             let id = qualify(owner, name)
             let required = case body { syntax.Block(_, []) -> True _ -> False }
-            use t <- result.try(signature(index, scope, at, "?" |> string.concat(id) |> string.concat(":"), required, ps, ret))
+            use t <- result.try(signature(index, scope, at, "?" |> string.append(id) |> string.append(":"), required, ps, ret))
             let target = case attrs { syntax.Attributes(_, _, syntax.Constant, _) -> Constant(id) _ -> Function(id) }
             use next <- result.try(declare(index, scope, at, name, Value(public, target, t, syntax.labels(ps))))
             declarations(next, scope, [], rest, False)
@@ -418,7 +418,7 @@ fn tuples(data: Dict(String, Data), values: Dict(String, Value), n: Int, vars: L
       let name = syntax.tuple_name(n)
       let value = Value(True, Constructor(0, 1), core.Fn(vars, core.Con(name, vars)), [])
       tuples(dict.insert(data, name, Data(True, n, Nominal([name]))), dict.insert(values, name, value), n + 1,
-        [core.Var(string.concat("t", int.to_string(n))), ..vars])
+        [core.Var(string.append("t", int.to_string(n))), ..vars])
     }
   }
 }
@@ -448,28 +448,28 @@ fn selected(index: Index, env: Scope, owner: String, path: String, item: syntax.
     let local = qualify(owner, alias)
     case is_type {
       True -> case dict.get(data, local) {
-        Ok(_) -> Error(issue(env, at, string.concat("duplicate type: ", alias)))
+        Ok(_) -> Error(issue(env, at, string.append("duplicate type: ", alias)))
         Error(_) -> {
           let id = member_id(path, name, True)
           use _ <- result.try(case dict.get(data, alias) {
             Ok(_) -> case id == alias {
               True -> Ok(Nil)
-              False -> Error(issue(env, at, string.concat("duplicate type: ", alias)))
+              False -> Error(issue(env, at, string.append("duplicate type: ", alias)))
             }
             Error(_) -> Ok(Nil)
           })
           case dict.get(data, id) {
             Ok(Data(True, _, _)) -> Ok(Nil)
-            Ok(_) -> Error(issue(env, at, string.concat("private type: ", name)))
+            Ok(_) -> Error(issue(env, at, string.append("private type: ", name)))
             Error(_) -> case path == "flint/task" && name == "RuntimeFailure" {
               True -> Ok(Nil)
-              False -> Error(issue(env, at, string.concat("unknown type: ", name)))
+              False -> Error(issue(env, at, string.append("unknown type: ", name)))
             }
           }
         }
       }
       False -> case reserved(alias) || case dict.get(values, local) { Ok(_) -> True Error(_) -> False } {
-        True -> Error(issue(env, at, string.concat("duplicate declaration: ", alias)))
+        True -> Error(issue(env, at, string.append("duplicate declaration: ", alias)))
         False -> {
           use _ <- result.try(lookup(index, env, at, alias))
           Ok(Nil)
@@ -502,7 +502,7 @@ pub fn lookup(index: Index, scope: Scope, at: syntax.Loc, name: String) -> Resul
         False -> resolve(scope, at, name)
       })
       case dict.get(values, id) {
-        Error(_) -> Error(issue(scope, at, string.concat("unknown name: ", name)))
+        Error(_) -> Error(issue(scope, at, string.append("unknown name: ", name)))
         Ok(Value(public, target, t, labels)) -> {
           let allowed = case id {
             "flint/bytes.RawBytes" -> False "flint/writer.RawWriter" -> False
@@ -512,7 +512,7 @@ pub fn lookup(index: Index, scope: Scope, at: syntax.Loc, name: String) -> Resul
           }
           case allowed {
             True -> Ok(Value(public, target, t, labels))
-            False -> Error(issue(scope, at, string.concat("private declaration: ", name)))
+            False -> Error(issue(scope, at, string.append("private declaration: ", name)))
           }
         }
       }

@@ -137,7 +137,7 @@ fn expr(w: writer.Writer, e: syntax.Expr) -> writer.Writer {
     syntax.Call(_, "label$", [syntax.Text(_, key), x]) -> expr(label(w, key), x)
     syntax.Call(_, "implicit$", [x]) -> expr(label(w, "|>"), x)
     syntax.Call(_, "spread$", [x]) -> expr(label(w, ".."), x)
-    syntax.Call(loc, "field$", [x, syntax.Text(_, key)]) -> start(w, "call", loc, string.concat("access$", key)) |> expr(x) |> close()
+    syntax.Call(loc, "field$", [x, syntax.Text(_, key)]) -> start(w, "call", loc, string.append("access$", key)) |> expr(x) |> close()
     syntax.Call(loc, name, args) -> close(list.fold(args, start(w, "call", loc, name), expr))
     syntax.Neg(loc, value) -> start(w, "neg", loc, "") |> expr(value) |> close()
     syntax.Unsafe(loc, body) -> start(w, "unsafe_block", loc, "") |> expr(body) |> close()

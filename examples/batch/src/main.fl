@@ -17,10 +17,10 @@ fn print_taxes(taxes: List(Int), separator: String) -> Nil {
 @native_only
 pub fn main() -> Int {
   case task.read_ints() {
-    Error(_) -> { io.eprintln("invalid input") 1 }
+    Error(_) -> { io.println_error("invalid input") 1 }
     Ok(amounts) -> {
       case task.map_limit(amounts, fn(x) { x * 13 / 100 }, concurrency: 2) {
-        Error(_) -> { io.eprintln("batch failed") 1 }
+        Error(_) -> { io.println_error("batch failed") 1 }
         Ok(taxes) -> {
           io.print("taxes=")
           print_taxes(taxes, "")

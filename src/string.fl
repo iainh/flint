@@ -1,11 +1,32 @@
 import flint/bit_array
+import flint/list
+import flint/option
+import flint/order
+import flint/writer
 
-@no_suspend
-pub fn concat(a: String, b: String) -> String {}
+@no_suspend pub fn append(to first: String, suffix second: String) -> String {}
 
-@no_suspend
-pub fn append(to first: String, suffix second: String) -> String {
-  concat(first, second)
+// Specialization supplies the same type description as echo. Keep a real
+// wrapper so inspect can also be passed to a higher-order function.
+@no_suspend pub fn inspect(value: a) -> String { describe(value) }
+@no_suspend fn describe(value: a) -> String {}
+
+// Build into a single growing buffer. Repeatedly appending to an immutable
+// prefix would copy the first part once for every remaining string.
+@no_suspend pub fn concat(strings: List(String)) -> String { join(strings, "") }
+
+@no_suspend pub fn join(strings: List(String), with separator: String) -> String {
+  case strings {
+    [] -> ""
+    [first, ..rest] -> join_loop(rest, separator, writer.write(writer.new(), first))
+  }
+}
+
+@no_suspend fn join_loop(items: List(String), sep: String, out: writer.Writer) -> String {
+  case items {
+    [] -> writer.finish(out)
+    [part, ..rest] -> join_loop(rest, sep, out |> writer.write(sep) |> writer.write(part))
+  }
 }
 
 // These operations count extended grapheme clusters, not bytes.
@@ -24,7 +45,22 @@ pub fn byte_length(text: String) -> Int {}
 
 // Both ends of the byte range must fall on UTF-8 boundaries.
 @no_suspend
-pub fn slice(from text: String, at_index start: Int, length length: Int) -> Result(String, Nil) {}
+pub fn byte_slice(from text: String, at_index start: Int, length length: Int) -> Result(String, Nil) {}
+
+// The native code unit is one UTF-8 byte. In contrast, positions in slice
+// count user-perceived characters, including multi-scalar emoji.
+@no_suspend pub fn byte_size(text: String) -> Int { byte_length(text) }
+@no_suspend pub fn code_unit_size(text: String) -> Int { byte_length(text) }
+@no_suspend pub fn length(text: String) -> Int {}
+@no_suspend pub fn slice(from text: String, at_index start: Int, length count: Int) -> String {}
+@no_suspend pub fn is_empty(text: String) -> Bool { text == "" }
+@no_suspend pub fn lowercase(text: String) -> String {}
+@no_suspend pub fn uppercase(text: String) -> String {}
+@no_suspend fn less_than(a: String, b: String) -> Bool {}
+
+@no_suspend pub fn compare(a: String, b: String) -> order.Order {
+  case a == b { True -> order.Eq False -> case less_than(a, b) { True -> order.Lt False -> order.Gt } }
+}
 
 @no_suspend
 pub fn starts_with(text: String, prefix: String) -> Bool {}
@@ -36,8 +72,8 @@ pub fn ends_with(text: String, suffix: String) -> Bool {}
 @no_suspend
 pub fn find(text: String, needle: String) -> Result(Int, Nil) {}
 
-// Keep empty fields between and around matches. An empty separator
-// returns the original text as the only field.
+// Keep empty fields between and around matches. An empty separator splits
+// at grapheme boundaries, without manufacturing empty leading/trailing fields.
 @no_suspend
 pub fn split(text: String, on separator: String) -> List(String) {}
 
@@ -51,3 +87,110 @@ pub fn hash(text: String) -> Int {}
 @no_suspend pub fn utf_codepoint_to_int(cp: UtfCodepoint) -> Int {
   bit_array.utf_codepoint_to_int(cp)
 }
+
+@no_suspend pub fn to_graphemes(text: String) -> List(String) { split(text, "") }
+
+@no_suspend pub fn to_utf_codepoints(text: String) -> List(UtfCodepoint) {
+  points(bit_array.from_string(text), [])
+}
+
+// The remaining bits share the input buffer. Walking strings by repeatedly
+// copying the unconsumed suffix would make this conversion quadratic.
+@no_suspend fn points(bits: BitArray, acc: List(UtfCodepoint)) -> List(UtfCodepoint) {
+  case bits {
+    <<cp:utf8_codepoint, rest:bits>> -> points(rest, [cp, ..acc])
+    _ -> list.reverse(acc)
+  }
+}
+
+@no_suspend pub fn from_utf_codepoints(items: List(UtfCodepoint)) -> String {
+  let parts = list.map(items, fn(cp) { <<cp:utf8_codepoint>> })
+  let assert Ok(text) = bit_array.to_string(bit_array.concat(parts))
+  text
+}
+
+@no_suspend pub fn first(text: String) -> Result(String, Nil) {
+  case text { "" -> Error(Nil) _ -> Ok(slice(text, 0, 1)) }
+}
+
+@no_suspend pub fn last(text: String) -> Result(String, Nil) {
+  case text { "" -> Error(Nil) _ -> Ok(slice(text, -1, 1)) }
+}
+
+@no_suspend pub fn pop_grapheme(text: String) -> Result(#(String, String), Nil) {
+  case first(text) { Error(_) -> Error(Nil) Ok(head) -> Ok(#(head, drop_start(text, 1))) }
+}
+
+@no_suspend pub fn capitalise(text: String) -> String {
+  case pop_grapheme(text) { Error(_) -> "" Ok(#(head, rest)) -> uppercase(head) <> lowercase(rest) }
+}
+
+@no_suspend pub fn to_option(text: String) -> option.Option(String) {
+  case text { "" -> option.None _ -> option.Some(text) }
+}
+
+@no_suspend pub fn contains(does text: String, contain part: String) -> Bool {
+  case find(text, part) { Ok(_) -> True Error(_) -> False }
+}
+
+// find and literal prefixes always land on UTF-8 boundaries. Use those byte
+// offsets directly rather than reinterpreting them as grapheme counts.
+@no_suspend fn part(text: String, start: Int, end: Int) -> String {
+  let assert Ok(value) = byte_slice(text, start, end - start)
+  value
+}
+
+@no_suspend pub fn crop(from text: String, before marker: String) -> String {
+  case find(text, marker) { Error(_) -> text Ok(i) -> part(text, i, byte_length(text)) }
+}
+
+@no_suspend pub fn remove_prefix(from text: String, matching prefix: String) -> String {
+  case starts_with(text, prefix) { True -> part(text, byte_length(prefix), byte_length(text)) False -> text }
+}
+
+@no_suspend pub fn remove_suffix(from text: String, matching suffix: String) -> String {
+  case ends_with(text, suffix) { True -> part(text, 0, byte_length(text) - byte_length(suffix)) False -> text }
+}
+
+@no_suspend pub fn split_once(text: String, on sep: String) -> Result(#(String, String), Nil) {
+  case find(text, sep) {
+    Error(_) -> Error(Nil)
+    Ok(i) -> Ok(#(part(text, 0, i), part(text, i + byte_length(sep), byte_length(text))))
+  }
+}
+
+@no_suspend pub fn replace(in text: String, each pattern: String, with replacement: String) -> String {
+  join(split(text, pattern), replacement)
+}
+
+@no_suspend pub fn repeat(text: String, times count: Int) -> String {
+  case count <= 0 || text == "" { True -> "" False -> repeat_loop(text, count, writer.new()) }
+}
+
+@no_suspend fn repeat_loop(text: String, n: Int, out: writer.Writer) -> String {
+  case n { 0 -> writer.finish(out) _ -> repeat_loop(text, n - 1, writer.write(out, text)) }
+}
+
+@no_suspend fn padding(text: String, target: Int, pad: String) -> String {
+  let current = length(text)
+  case target <= current || pad == "" {
+    True -> ""
+    False -> {
+      let n = target - current
+      let width = length(pad)
+      repeat(pad, n / width) <> slice(pad, 0, n % width)
+    }
+  }
+}
+
+@no_suspend pub fn pad_start(text: String, to target: Int, with pad: String) -> String {
+  padding(text, target, pad) <> text
+}
+
+@no_suspend pub fn pad_end(text: String, to target: Int, with pad: String) -> String {
+  text <> padding(text, target, pad)
+}
+
+@no_suspend pub fn trim_start(text: String) -> String {}
+@no_suspend pub fn trim_end(text: String) -> String {}
+@no_suspend pub fn trim(text: String) -> String { trim_end(trim_start(text)) }

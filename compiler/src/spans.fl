@@ -50,7 +50,7 @@ fn strip(row: String, i: Int) -> String {
   case bytes.get_or(bytes.from_string(row), i, -1) {
     32 -> strip(row, i + 1)
     9 -> strip(row, i + 1)
-    _ -> case string.slice(row, i, string.byte_length(row) - i) { Ok(s) -> s _ -> "" }
+    _ -> case string.byte_slice(row, i, string.byte_length(row) - i) { Ok(s) -> s _ -> "" }
   }
 }
 
@@ -62,7 +62,7 @@ fn comments(rows: Dict(Int, String), line: Int, tail: String) -> String {
       case string.starts_with(s, "//") {
         True -> {
           let text = strip(s, case string.starts_with(s, "///") { True -> 3 False -> 2 })
-          comments(rows, line - 1, case tail { "" -> text _ -> text |> string.concat("\n") |> string.concat(tail) })
+          comments(rows, line - 1, case tail { "" -> text _ -> text |> string.append("\n") |> string.append(tail) })
         }
         False -> case string.starts_with(s, "@") { True -> comments(rows, line - 1, tail) False -> tail }
       }

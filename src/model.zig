@@ -32,9 +32,8 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
     return out;
 }
 
-// Dependants precede dependencies so foreign.resolve can load the closure
-// of a project's imports in one pass. Only io has no source module.
-pub const embedded_modules = .{ "args", "bool", "bytes_tree", "float", "int", "lookup", "string_tree", "task", "result", "set", "dict", "option", "list", "array", "fs", "process", "path", "bytes", "string", "bit_array", "writer" };
+// Only io has no source module. Keep this list in sync with library.fl.
+pub const embedded_modules = .{ "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "int", "list", "lookup", "option", "order", "pair", "path", "process", "result", "set", "string", "string_tree", "task", "uri", "writer" };
 
 // Only compiler-provided files can declare these word-ABI entry points.
 // A project's src/bytes.fl must never acquire the runtime's privileges.
@@ -224,7 +223,7 @@ pub const Function = struct { symbol: Str, public: bool = false, result: Ty, val
 pub const Block = struct { params: []const Value = &.{}, insts: []const Inst, loc: Loc, term: Term };
 pub const Edge = struct { block: u32, args: []const Value = &.{} };
 pub const Term = union(enum) { ret: Value, jump: Edge, branch: struct { cond: Value, yes: Edge, no: Edge }, unreachable_case };
-pub const Builtin = enum { read_line, parse, print, println, eprintln, to_string, concat, str_eq };
+pub const Builtin = enum { read_line, parse, print, println, print_error, println_error, to_string, concat, str_eq };
 pub const Target = union(enum) { function: u32, builtin: Builtin, foreign: Str };
 // Calls (except the read-only runtime operations in ir.zig), make, return
 // and edges consume counted arguments in Owned IR. Immortal constants can

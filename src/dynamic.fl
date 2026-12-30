@@ -1,0 +1,44 @@
+import flint/dict
+
+// The tag is part of the value, not a guess based on a backend's memory
+// layout. In particular, 1 and 1.0 remain distinct, as do strings and bits.
+// The decoder module matches these constructors to recover typed payloads.
+pub type Dynamic {
+  DBool(Bool)
+  DString(String)
+  DFloat(Float)
+  DInt(Int)
+  DBits(BitArray)
+  DList(List(Dynamic))
+  DArray(List(Dynamic))
+  DDict(Dict(Dynamic, Dynamic))
+  DNil
+}
+
+pub fn classify(data: Dynamic) -> String {
+  case data {
+    DBool(_) -> "Bool"
+    DString(_) -> "String"
+    DFloat(_) -> "Float"
+    DInt(_) -> "Int"
+    DBits(_) -> "BitArray"
+    DList(_) -> "List"
+    DArray(_) -> "Array"
+    DDict(_) -> "Dict"
+    DNil -> "Nil"
+  }
+}
+
+pub fn bool(value: Bool) -> Dynamic { DBool(value) }
+pub fn string(value: String) -> Dynamic { DString(value) }
+pub fn float(value: Float) -> Dynamic { DFloat(value) }
+pub fn int(value: Int) -> Dynamic { DInt(value) }
+pub fn bit_array(value: BitArray) -> Dynamic { DBits(value) }
+pub fn list(items: List(Dynamic)) -> Dynamic { DList(items) }
+pub fn array(items: List(Dynamic)) -> Dynamic { DArray(items) }
+pub fn nil() -> Dynamic { DNil }
+
+// As with dict.from_list, the last value for a repeated key wins.
+pub fn properties(entries: List(#(Dynamic, Dynamic))) -> Dynamic {
+  DDict(dict.from_list(entries))
+}

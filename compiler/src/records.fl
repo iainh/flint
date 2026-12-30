@@ -50,7 +50,7 @@ fn bindings(ts: List(core.Ty), i: Int, slot: Int) -> List(core.Pat) {
 // the receiver exactly as for a hand-written destructuring pattern.
 type Projection { Projection(Field, List(core.Arm)) }
 pub fn access(index: headers.Index, scope: headers.Scope, at: syntax.Loc, x: core.Expr, t: core.Ty, known: Int, label: String) -> Result(core.Expr, String) {
-  let missing = string.concat("unknown field or tuple index: ", label)
+  let missing = string.append("unknown field or tuple index: ", label)
   case t {
     core.Con(id, args) -> case index { headers.Index(data, values) -> case dict.get(data, id) {
       Ok(headers.Data(_, _, headers.Nominal(tags))) -> {
@@ -84,7 +84,7 @@ pub fn access(index: headers.Index, scope: headers.Scope, at: syntax.Loc, x: cor
       }
       _ -> Error(missing)
     } }
-    _ -> Error(string.concat("expected a known record or tuple type for field: ", label))
+    _ -> Error(string.append("expected a known record or tuple type for field: ", label))
   }
 }
 

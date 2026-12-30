@@ -64,7 +64,7 @@ fn reference(ctx: Context, acc: List(Site), id: String, at: syntax.Loc, name: St
     Context(_, _, _, Warnings(messages)) -> case dict.get(messages, id) {
       Error(_) -> acc
       Ok(reason) -> {
-        let message = "'" |> string.concat(name) |> string.concat("' is deprecated: ") |> string.concat(reason)
+        let message = "'" |> string.append(name) |> string.append("' is deprecated: ") |> string.append(reason)
         [Site(id, spans.Span(0, 0, 0, 0), Diagnostic(Warning(at, name, message)), t, names), ..acc]
       }
     }
@@ -76,7 +76,7 @@ fn ref(ctx: Context, acc: List(Site), t: syntax.Ref) -> List(Site) {
     syntax.Callback(_, _, _, args, ret) -> ref(ctx, list.fold(args, acc, fn(a, x) { ref(ctx, a, x) }), ret)
     syntax.Named(at, name, args) -> case ctx { Context(scope, _, _, _) -> {
       let id = case headers.resolve_member(scope, at, name, True) { Ok(target) -> target _ -> "" }
-      let sites = reference(ctx, acc, string.concat(":", id), at, name, Read, core.Con(id, []), dict.new())
+      let sites = reference(ctx, acc, string.append(":", id), at, name, Read, core.Con(id, []), dict.new())
       list.fold(args, sites, fn(a, x) { ref(ctx, a, x) })
     } }
   }
@@ -90,7 +90,7 @@ fn bind(ctx: Context, scope: Scope, at: syntax.Loc, name: String, t: core.Ty, in
   case name {
     "_" -> scope
     _ -> case scope { Scope(names, sites) -> case ctx { Context(_, layout, owner, _) -> {
-      let id = owner |> string.concat("#") |> string.concat(int.to_string(spans.key_at(at)))
+      let id = owner |> string.append("#") |> string.append(int.to_string(spans.key_at(at)))
       let range = spans.name(layout, at, name)
       Scope(dict.insert(names, name, id), [Site(id, range, Definition(name, 13, range, "", inferred), t, names), ..sites])
     } } }
@@ -255,7 +255,7 @@ pub fn deprecations(modules: List(syntax.Module)) -> Dict(String, String) {
       syntax.Data(_, name, syntax.TypeInfo(_, _, status), _, tags, _) -> {
         let next = case status {
           syntax.Current -> acc
-          syntax.Deprecated(message) -> dict.insert(acc, string.concat(":", headers.qualify(owner, name)), message)
+          syntax.Deprecated(message) -> dict.insert(acc, string.append(":", headers.qualify(owner, name)), message)
         }
         list.fold(tags, next, fn(a, v) { case v { syntax.Variant(_, tag, _, _, own) -> case own, status {
           syntax.Deprecated(message), _ | _, syntax.Deprecated(message) -> dict.insert(a, headers.qualify(owner, tag), message)
@@ -341,7 +341,7 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
     let types = list.fold(data, [], fn(acc, d) { case d { syntax.Data(at, name, _, _, variants, alias) -> {
       let id = headers.qualify(owner, name)
       let ty = core.Con(id, [])
-      let decl = definition(layout, at, string.concat(":", id), name, 10, ty)
+      let decl = definition(layout, at, string.append(":", id), name, 10, ty)
       list.fold(variants, annotation(ctx, [decl, ..acc], alias), fn(sites, v) { case v { syntax.Variant(loc, tag, fields, _, _) -> {
         let ctor = definition(layout, loc, headers.qualify(owner, tag), tag, 22, ty)
         list.fold(fields, [ctor, ..sites], fn(a, x) { ref(ctx, a, x) })
@@ -469,7 +469,7 @@ pub fn search(snapshot: Snapshot, owner: String) -> Snapshot {
   case checked {
     Error(_) -> []
     Ok(env) -> list.fold(modules, [], fn(acc, m) { case m { syntax.Module(owner, _, _, _) -> {
-      let source = path.join(path.join(root, "src"), string.concat(path.basename(owner), ".fl"))
+      let source = path.join(path.join(root, "src"), string.append(path.basename(owner), ".fl"))
       case fs.read(source) {
         Ok(data) -> case bytes.to_string(data) { Ok(text) -> [file(editor_path.encode(source), text, m, env), ..acc] _ -> acc }
         Error(_) -> acc

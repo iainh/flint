@@ -9,7 +9,7 @@ import spans
 import syntax
 
 fn slice(text: String, a: Int, b: Int) -> String {
-  case string.slice(text, a, b - a) { Ok(s) -> s _ -> "" }
+  case string.byte_slice(text, a, b - a) { Ok(s) -> s _ -> "" }
 }
 
 fn begin(ts: lexer.Cursor) -> Int {

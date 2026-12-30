@@ -1,0 +1,35 @@
+pub type Order {
+  Lt
+  Eq
+  Gt
+}
+
+@no_suspend pub fn negate(order: Order) -> Order {
+  case order { Lt -> Gt Eq -> Eq Gt -> Lt }
+}
+
+@no_suspend pub fn to_int(order: Order) -> Int {
+  case order { Lt -> -1 Eq -> 0 Gt -> 1 }
+}
+
+// Order the outcomes themselves as Lt < Eq < Gt, independent of tag layout.
+@no_suspend pub fn compare(a: Order, with b: Order) -> Order {
+  case a == b {
+    True -> Eq
+    False -> case to_int(a) < to_int(b) { True -> Lt False -> Gt }
+  }
+}
+
+// Swap the arguments rather than negating the result: the comparator can
+// observe argument order, and is retained by the returned closure.
+pub fn reverse(orderer: fn(a, a) -> Order) -> fn(a, a) -> Order {
+  fn(x, y) { orderer(y, x) }
+}
+
+@no_suspend pub fn break_tie(in order: Order, with other: Order) -> Order {
+  case order { Eq -> other _ -> order }
+}
+
+pub fn lazy_break_tie(in order: Order, @noescape with comparison: fn() -> Order) -> Order {
+  case order { Eq -> comparison() _ -> order }
+}

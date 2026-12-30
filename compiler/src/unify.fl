@@ -13,7 +13,7 @@ pub fn empty() -> Solution { Solution(dict.new()) }
 
 pub fn instance(prefix: String, t: core.Ty) -> core.Ty {
   case t {
-    core.Var(name) -> core.Var(string.concat(prefix, name))
+    core.Var(name) -> core.Var(string.append(prefix, name))
     core.Con(_, []) -> t
     core.Con(name, args) -> core.Con(name, list.map(args, fn(a) { instance(prefix, a) }))
     core.Fn(args, ret) -> core.Fn(list.map(args, fn(a) { instance(prefix, a) }), instance(prefix, ret))
@@ -92,7 +92,7 @@ fn flexible(t: core.Ty) -> Bool {
 }
 
 fn mismatch(x: core.Ty, y: core.Ty) -> Result(Solution, String) {
-  Error("type mismatch: expected " |> string.concat(describe(x)) |> string.concat(", got ") |> string.concat(describe(y)))
+  Error("type mismatch: expected " |> string.append(describe(x)) |> string.append(", got ") |> string.append(describe(y)))
 }
 
 fn pairs(s: Solution, xs: List(core.Ty), ys: List(core.Ty)) -> Result(Solution, String) {

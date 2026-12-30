@@ -32,7 +32,7 @@ fn collectionType(path: Str) ?Str {
 
 fn builtin(path: Str, name: Str, is_type: bool) ?bool {
     if (eq(path, "flint/io") and !is_type) {
-        for ([_]Str{ "print", "println", "eprintln", "println_int", "read_line" }) |n| if (eq(name, n)) return true;
+        for ([_]Str{ "print", "println", "print_error", "println_error", "println_int", "read_line" }) |n| if (eq(name, n)) return true;
     }
     if (eq(path, "flint/task") and is_type and eq(name, "RuntimeFailure")) return true;
     if (is_type and eq(name, collectionType(path) orelse "")) return true;

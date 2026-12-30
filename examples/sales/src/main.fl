@@ -20,16 +20,16 @@ fn report(rows: List(Int)) -> String {
   let net = list.fold(rows, 0, add)
   // Truncate each sale before adding it, without building a list of taxes.
   let tax = list.fold(rows, 0, fn(total, amount) { total + amount * 13 / 100 })
-  let label = string.concat("rows=", int.to_string(count))
-  let subtotal = string.concat(" net=", int.to_string(net))
-  let charge = string.concat(" tax=", int.to_string(tax))
-  string.concat(label, string.concat(subtotal, charge))
+  let label = string.append("rows=", int.to_string(count))
+  let subtotal = string.append(" net=", int.to_string(net))
+  let charge = string.append(" tax=", int.to_string(tax))
+  string.append(label, string.append(subtotal, charge))
 }
 
 @native_only @no_suspend
 pub fn main() -> Int {
   case amounts() {
     Ok(rows) -> { io.println(report(rows)) 0 }
-    Error(_) -> { io.eprintln("could not read sales") 1 }
+    Error(_) -> { io.println_error("could not read sales") 1 }
   }
 }

@@ -254,7 +254,7 @@ pub fn quote(text: String) -> String {
 }
 
 fn hex(n: Int) -> String {
-  case string.slice("0123456789abcdef", n, 1) { Ok(text) -> text Error(_) -> "" }
+  case string.byte_slice("0123456789abcdef", n, 1) { Ok(text) -> text Error(_) -> "" }
 }
 
 fn encode(s: bytes.Bytes, start: Int, i: Int, out: writer.Writer) -> String {
@@ -275,7 +275,7 @@ fn encode(s: bytes.Bytes, start: Int, i: Int, out: writer.Writer) -> String {
             10 -> "\\n"
             12 -> "\\f"
             13 -> "\\r"
-            _ -> "\\u00" |> string.concat(hex(b / 16)) |> string.concat(hex(b % 16))
+            _ -> "\\u00" |> string.append(hex(b / 16)) |> string.append(hex(b % 16))
           }
           encode(s, i + 1, i + 1, writer.write(prefix, escaped))
         }

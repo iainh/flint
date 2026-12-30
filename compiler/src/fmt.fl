@@ -16,7 +16,7 @@ fn prepare(files: List(source.Source), edits: List(Edit)) -> Result(List(Edit), 
   case files {
     [] -> Ok(list.reverse(edits))
     [source.Source(file, data), ..tail] -> case bytes.to_string(data) {
-      Error(_) -> Error(string.concat(file, ":1:1: invalid UTF-8"))
+      Error(_) -> Error(string.append(file, ":1:1: invalid UTF-8"))
       Ok(text) -> case format.source_text(file, text) {
         Error(e) -> Error(e)
         Ok(next) -> case next == text {
@@ -47,7 +47,7 @@ fn publish(edits: List(Edit), check: Bool) -> Int {
     [Edit(file, text), ..tail] -> {
       let status = case check { True -> Ok(Nil) False -> fs.replace(file, bytes.from_string(text)) }
       case status {
-        Error(e) -> { io.eprintln(file |> string.concat(": ") |> string.concat(e)) 1 }
+        Error(e) -> { io.println_error(file |> string.append(": ") |> string.append(e)) 1 }
         Ok(_) -> { io.println(file) publish(tail, check) }
       }
     }
@@ -56,7 +56,7 @@ fn publish(edits: List(Edit), check: Bool) -> Int {
 
 @native_only pub fn run(manifest: String, check: Bool) -> Int {
   case changes(manifest) {
-    Error(e) -> { io.eprintln(e) 1 }
+    Error(e) -> { io.println_error(e) 1 }
     Ok([]) -> 0
     Ok(edits) -> publish(edits, check)
   }

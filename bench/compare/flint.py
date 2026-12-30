@@ -26,8 +26,8 @@ pub fn calculate_tax(n: Int{param}) -> Int {{ tax(n){extra} }}
 import flint/string
 fn print(n: Int) -> Nil {{
   let t = pricing.calculate_tax(n{arg})
-  let tax = string.concat("tax=", int.to_string(t))
-  io.println(string.concat(tax, string.concat(" total=", int.to_string(n + t))))
+  let tax = string.append("tax=", int.to_string(t))
+  io.println(string.append(tax, string.append(" total=", int.to_string(n + t))))
 }}'''
         else:
             # A strict accumulator lets both backends lower the self call to

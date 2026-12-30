@@ -1,0 +1,53 @@
+import flint/option.{None, Some}
+import flint/uri.{Uri}
+
+pub fn main() -> Nil {
+  assert uri.parse("") == Ok(uri.empty)
+  assert uri.to_string(uri.empty) == ""
+  let assert Ok(site) = uri.parse("HtTpS://me:p@Example.org:443/é/%2F?x=1#f?g")
+  assert site == Uri(Some("https"), Some("me:p"), Some("Example.org"), Some(443), "/é/%2F", Some("x=1"), Some("f?g"))
+  assert uri.to_string(site) == "https://me:p@Example.org:443/é/%2F?x=1#f?g"
+  assert uri.origin(site) == Ok("https://Example.org")
+  assert uri.origin(Uri(..site, port: Some(80))) == Ok("https://Example.org:80")
+  assert uri.origin(Uri(..site, scheme: Some("ftp"))) == Error(Nil)
+  assert uri.origin(uri.empty) == Error(Nil)
+  assert uri.parse("file:///a") == Ok(Uri(..uri.empty, scheme: Some("file"), host: Some(""), path: "/a"))
+  assert uri.parse("mailto:a@b") == Ok(Uri(..uri.empty, scheme: Some("mailto"), path: "a@b"))
+  assert uri.parse("a/b:c?") == Ok(Uri(..uri.empty, path: "a/b:c", query: Some("")))
+  assert uri.parse("//host:/?#") == Ok(Uri(..uri.empty, host: Some("host"), path: "/", fragment: Some("")))
+  let assert Ok(ip) = uri.parse("http://[2001:db8::1]:80")
+  assert uri.origin(ip) == Ok("http://[2001:db8::1]")
+  assert uri.to_string(Uri(..ip, path: "a")) == "http://[2001:db8::1]:80/a"
+  assert uri.to_string(Uri(..site, host: None, query: None, fragment: None)) == "https:/é/%2F"
+  assert uri.parse(":not-a-scheme") == Error(Nil)
+  assert uri.parse("//host:2a") == Error(Nil)
+  assert uri.parse("//host:-1") == Error(Nil)
+
+  assert uri.percent_encode("100% +/é🙂") == "100%25%20+%2F%C3%A9%F0%9F%99%82"
+  assert uri.percent_decode("%c3%A9%2b+%2520") == Ok("é++%20")
+  assert uri.percent_decode("%") == Error(Nil)
+  assert uri.percent_decode("%0G") == Error(Nil)
+  assert uri.percent_decode("%C0%80") == Error(Nil)
+  assert uri.parse_query("&&") == Ok([])
+  assert uri.parse_query("a&b=&=ignored&x=y=z") == Ok([#("a", ""), #("b", ""), #("x", "y")])
+  assert uri.parse_query("ok=yes&bad=%FF") == Error(Nil)
+  let pairs = [#("a b", "a+b"), #("a b", "é&=")]
+  assert uri.query_to_string(pairs) == "a%20b=a%2Bb&a%20b=%C3%A9%26%3D"
+  assert uri.parse_query("a+b=a%2Bb&a%20b=%C3%A9%26%3D") == Ok(pairs)
+
+  assert uri.path_segments("/../a//b/./../%2E/") == ["a", "%2E"]
+  assert uri.merge(uri.empty, site) == Error(Nil)
+  let assert Ok(base) = uri.parse("https://user@a:8080/b/c/d?q#old")
+  let assert Ok(up) = uri.merge(base, Uri(..uri.empty, path: "../g/."))
+  assert uri.to_string(up) == "https://a:8080/b/g/"
+  assert uri.merge(up, Uri(..uri.empty, path: ".")) == Ok(up)
+  let assert Ok(next) = uri.merge(up, Uri(..uri.empty, path: "next"))
+  assert uri.to_string(next) == "https://a:8080/b/g/next"
+  let assert Ok(root) = uri.merge(base, Uri(..uri.empty, path: "/a/.."))
+  assert uri.to_string(root) == "https://a:8080/"
+  let assert Ok(fragment) = uri.merge(base, Uri(..uri.empty, fragment: Some("new")))
+  assert uri.to_string(fragment) == "https://a:8080/b/c/d?q#new"
+  let assert Ok(other) = uri.merge(base, Uri(..uri.empty, host: Some("elsewhere")))
+  assert uri.to_string(other) == "https://elsewhere:8080"
+  assert uri.merge(base, site) == Ok(site)
+}

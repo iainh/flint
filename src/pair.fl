@@ -1,0 +1,30 @@
+@no_suspend pub fn first(pair: #(a, b)) -> a {
+  let #(x, _) = pair
+  x
+}
+
+@no_suspend pub fn second(pair: #(a, b)) -> b {
+  let #(_, y) = pair
+  y
+}
+
+@no_suspend pub fn swap(pair: #(a, b)) -> #(b, a) {
+  let #(x, y) = pair
+  #(y, x)
+}
+
+// Only the selected component changes type. The other travels through
+// unchanged, even if the callback suspends.
+pub fn map_first(of pair: #(a, b), @noescape with convert: fn(a) -> c) -> #(c, b) {
+  let #(x, y) = pair
+  #(convert(x), y)
+}
+
+pub fn map_second(of pair: #(a, b), @noescape with convert: fn(b) -> c) -> #(a, c) {
+  let #(x, y) = pair
+  #(x, convert(y))
+}
+
+@no_suspend pub fn new(first: a, second: b) -> #(a, b) {
+  #(first, second)
+}

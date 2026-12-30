@@ -554,7 +554,7 @@ const Frame = struct {
                 if (eq(call.name, "echo$")) {
                     const value = try self.eval(call.args[0], expected);
                     if (call.args.len == 2) _ = try self.expr(call.args[1], null);
-                    // Echo writes synchronously to stderr, just like io.eprintln.
+                    // Echo writes synchronously to stderr, just like io.println_error.
                     if (self.globals.uses_permits) self.effects.native = true;
                     return value;
                 }

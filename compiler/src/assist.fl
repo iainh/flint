@@ -92,13 +92,13 @@ fn ref(t: syntax.Ref) -> String {
 }
 
 fn annotation(a: syntax.Annotation, sep: String) -> String {
-  case a { syntax.Inferred -> "" syntax.Explicit(t) -> string.concat(sep, ref(t)) }
+  case a { syntax.Inferred -> "" syntax.Explicit(t) -> string.append(sep, ref(t)) }
 }
 
 fn param(p: syntax.Param) -> String {
   case p { syntax.Param(_, name, borrowed, noescape, a, label) -> lsp_query.join([
     case borrowed { True -> "@borrow " False -> "" }, case noescape { True -> "@noescape " False -> "" },
-    case label { "" -> "" _ -> string.concat(label, " ") }, name, annotation(a, ": ")]) }
+    case label { "" -> "" _ -> string.append(label, " ") }, name, annotation(a, ": ")]) }
 }
 
 fn signature(name: String, args: List(String), result: String, index: Int) -> String {
@@ -163,13 +163,13 @@ fn help(modules: List(syntax.Module), scope: headers.Scope, call: Frame) -> Stri
     Error(_) -> "null"
     Ok(id) -> list.fold(modules, "null", fn(acc, m) { case m { syntax.Module(owner, _, _, _) -> {
       let local = case scope { headers.Scope(current, _) -> owner == current }
-      case string.starts_with(id, string.concat(owner, ".")) {
+      case string.starts_with(id, string.append(owner, ".")) {
         False -> acc
         True -> list.fold(members(m, local), acc, fn(a, item) { case item { Member(n, kind) -> case headers.qualify(owner, n) == id {
           False -> a
           True -> case kind {
             Function(ps, ret) -> signature(name, list.map(ps, param), annotation(ret, " -> "), parameter(syntax.labels(ps), label, 0, index))
-            Constructor(ts, labels, ty) -> signature(name, fields(ts, labels), string.concat(" -> ", ty), parameter(labels, label, 0, index))
+            Constructor(ts, labels, ty) -> signature(name, fields(ts, labels), string.append(" -> ", ty), parameter(labels, label, 0, index))
             TypeName -> a
           }
         } } })
@@ -188,7 +188,7 @@ fn suggest(acc: List(String), prefix: Prefix, name: String, kind: Int, qualifier
   case prefix { Prefix(part, span) -> case string.starts_with(name, part) {
     False -> acc
     True -> {
-      let insert = string.concat(qualifier, name)
+      let insert = string.append(qualifier, name)
       let detail = case qualifier { "" -> "" _ -> lsp_query.join([",\"detail\":", json.quote(insert)]) }
       [lsp_query.join(["{\"label\":", json.quote(name), ",\"kind\":", int.to_string(kind), ",\"textEdit\":", edit(span, insert), detail, extra, "}"]), ..acc]
     }
@@ -216,7 +216,7 @@ fn complete(modules: List(syntax.Module), scope: headers.Scope, alias: String, p
           False -> acc
           True -> {
             let qualify = case alias { "" -> local == False _ -> False }
-            let qualifier = case qualify { True -> string.concat(short, ".") False -> "" }
+            let qualifier = case qualify { True -> string.append(short, ".") False -> "" }
             let extra = case local { True -> "" False -> case imported {
               Ok(_) -> ""
               _ -> lsp_query.join([",\"additionalTextEdits\":[", edit(spans.Span(0, 0, 0, 0), lsp_query.join(["import ", target, "\n"])), "]"])
@@ -254,7 +254,7 @@ fn import_path(previous: List(String), prefix: String) -> Result(String, Nil) {
 
 fn repair(owner: String, before: String, prefix: String, stack: List(Frame), marker: String) -> syntax.Module {
   let close = list.map(stack, fn(frame) { case frame { Frame(s, _, _, _) -> s } })
-  let start = case string.slice(before, 0, string.byte_length(before) - string.byte_length(prefix)) { Ok(s) -> s _ -> "" }
+  let start = case string.byte_slice(before, 0, string.byte_length(before) - string.byte_length(prefix)) { Ok(s) -> s _ -> "" }
   parser.recover(owner, bytes.from_string(lsp_query.join([start, marker, ..close])))
 }
 
@@ -262,11 +262,11 @@ pub fn answer(file: String, text: String, cache: editor.Cache, stdlib: List(synt
   let line = lsp_query.number(json.get(position, "line"))
   let col = lsp_query.number(json.get(position, "character"))
   let end = actions.offset(text, line, col)
-  case string.slice(text, 0, end) {
+  case string.byte_slice(text, 0, end) {
     Error(_) -> "null"
     Ok(before) -> {
       // An extra token distinguishes whitespace from a trailing comment.
-      let cursor = scan(lexer.scan(bytes.from_string(string.concat(before, " _"))), end, [], [], "")
+      let cursor = scan(lexer.scan(bytes.from_string(string.append(before, " _"))), end, [], [], "")
       case cursor {
         Outside -> case signature_help { True -> "null" False -> "[]" }
         Cursor(stack, words, prefix) -> {

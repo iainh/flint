@@ -1,0 +1,90 @@
+import flint/dict
+import flint/dynamic
+import flint/dynamic/decode
+import flint/option
+
+pub fn main() -> Nil {
+  let number = dynamic.int(1)
+  let text = dynamic.string("Ada")
+  let nil = dynamic.nil()
+  let bits = dynamic.bit_array(<<5:3>>)
+  assert decode.run(number, decode.int) == Ok(1)
+  assert decode.run(text, decode.string) == Ok("Ada")
+  assert decode.run(dynamic.bool(True), decode.bool) == Ok(True)
+  assert decode.run(dynamic.float(1.0), decode.float) == Ok(1.0)
+  assert decode.run(bits, decode.bit_array) == Ok(<<5:3>>)
+  assert decode.run(bits, decode.string) == Error([decode.DecodeError("String", "BitArray", [])])
+  assert decode.run(number, decode.float) == Error([decode.DecodeError("Float", "Int", [])])
+  assert decode.run(nil, decode.optional(decode.int)) == Ok(option.None)
+  assert decode.run(number, decode.optional(decode.int)) == Ok(option.Some(1))
+  assert decode.run(text, decode.optional(decode.int)) == Error([decode.DecodeError("Int", "String", [])])
+
+  let ages = dynamic.array([number, dynamic.int(2)])
+  let person = dynamic.properties([
+    #(dynamic.string("name"), text),
+    #(dynamic.string("ages"), ages),
+  ])
+  assert dynamic.classify(ages) == "Array"
+  assert decode.run(ages, decode.list(of: decode.int)) == Ok([1, 2])
+  assert decode.run(person, decode.dynamic) == Ok(person)
+  assert decode.run(person, decode.at(["ages", "1"], decode.int)) == Ok(2)
+  assert decode.run(person, decode.at(["ages", "1"], decode.bool)) == Error([
+    decode.DecodeError("Bool", "Int", ["ages", "1"]),
+  ])
+  assert decode.run(person, decode.at(["ages", "2"], decode.int)) == Error([
+    decode.DecodeError("Field", "Nothing", ["ages", "2"]),
+  ])
+  assert decode.run(ages, decode.optionally_at(["-1"], 3, decode.int)) == Ok(3)
+  assert decode.run(person, decode.optionally_at(["ages", "2"], 3, decode.int)) == Ok(3)
+  assert decode.run(person, decode.optionally_at(["name", "id"], 3, decode.int)) == Error([
+    decode.DecodeError("Dict", "String", ["name"]),
+  ])
+  let profile = decode.field("name", decode.string, fn(name) {
+    use age <- decode.subfield(["ages", "0"], decode.int)
+    use active <- decode.optional_field("active", True, decode.bool)
+    decode.success(#(name, age, active))
+  })
+  assert decode.run(person, profile) == Ok(#("Ada", 1, True))
+  let bad = dynamic.properties([#(dynamic.string("active"), nil)])
+  let group = dynamic.list([person, bad, nil])
+  assert decode.run(group, decode.list(profile)) == Error([
+    decode.DecodeError("Field", "Nothing", ["1", "name"]),
+    decode.DecodeError("Field", "Nothing", ["1", "ages"]),
+    decode.DecodeError("Bool", "Nil", ["1", "active"]),
+  ])
+  assert decode.run(group, decode.list(decode.collapse_errors(profile, "Person"))) == Error([
+    decode.DecodeError("Person", "Dict", ["1"]),
+  ])
+
+  let scores = dynamic.properties([#(text, nil), #(text, number)])
+  assert decode.run(scores, decode.dict(decode.string, decode.int)) == Ok(dict.from_list([#("Ada", 1)]))
+  assert decode.run(scores, decode.dict(decode.int, decode.int)) == Error([
+    decode.DecodeError("Int", "String", ["keys"]),
+  ])
+  assert decode.run(scores, decode.dict(decode.string, decode.string)) == Error([
+    decode.DecodeError("String", "Int", ["Ada"]),
+  ])
+  let indexed = dynamic.properties([#(number, dynamic.list([number, text]))])
+  assert decode.run(indexed, decode.dict(decode.int, decode.list(decode.int))) == Error([
+    decode.DecodeError("Int", "String", ["1", "1"]),
+  ])
+
+  let add_one = decode.map(decode.int, fn(n) { n + 1 })
+  let choice = decode.one_of(decode.failure(0, expected: "Number"), or: [add_one])
+  assert decode.run(number, choice) == Ok(2)
+  assert decode.run(nil, choice) == Error([decode.DecodeError("Number", "Nil", [])])
+  let dependent = decode.then(decode.int, fn(n) { decode.failure(n, expected: "Positive") })
+  assert decode.run(text, dependent) == Error([decode.DecodeError("Int", "String", [])])
+  assert decode.run(number, dependent) == Error([decode.DecodeError("Positive", "Int", [])])
+  let custom = decode.new_primitive_decoder("Flag", fn(data) {
+    case data { dynamic.DBool(value) -> Ok(value) _ -> Error(False) }
+  })
+  let deferred = decode.recursive(fn() { custom })
+  assert decode.run(dynamic.bool(True), deferred) == Ok(True)
+  assert decode.run(text, deferred) == Error([decode.DecodeError("Flag", "String", [])])
+  let changed = decode.map_errors(custom, fn(errors) { [decode.DecodeError("Extra", "Nil", []), ..errors] })
+  assert decode.run(nil, changed) == Error([
+    decode.DecodeError("Extra", "Nil", []),
+    decode.DecodeError("Flag", "Nil", []),
+  ])
+}

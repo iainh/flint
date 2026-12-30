@@ -57,19 +57,19 @@ pub fn original(cache: Cache, file: String, line: Int, col: Int, reason: String)
   case cache { Cache(parsed, _, _, _, _) -> case dict.get(parsed, file) {
     Ok(Parsed(_, Ok(syntax.Module(_, _, data, functions)))) -> {
       let prefix = syntax.diagnostic(file, syntax.Problem(line, col, ""))
-      let first = case string.starts_with(reason, string.concat(prefix, "duplicate type: ")) {
+      let first = case string.starts_with(reason, string.append(prefix, "duplicate type: ")) {
         True -> list.fold_right(data, None, fn(acc, d) { case d { syntax.Data(at, n, _, _, _, _) ->
-          case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> acc }
+          case string.ends_with(reason, string.append(": ", n)) { True -> Original(at, n) False -> acc }
         } })
-        False -> case string.starts_with(reason, string.concat(prefix, "duplicate declaration: ")) {
+        False -> case string.starts_with(reason, string.append(prefix, "duplicate declaration: ")) {
           False -> None
           True -> {
             let fs = list.fold_right(functions, None, fn(acc, f) { case f { syntax.Function(at, n, _, _, _, _, _) ->
-              case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> acc }
+              case string.ends_with(reason, string.append(": ", n)) { True -> Original(at, n) False -> acc }
             } })
             list.fold_right(data, fs, fn(acc, d) { case d { syntax.Data(_, _, _, _, vs, _) ->
               list.fold_right(vs, acc, fn(out, v) { case v { syntax.Variant(at, n, _, _, _) ->
-                case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> out }
+                case string.ends_with(reason, string.append(": ", n)) { True -> Original(at, n) False -> out }
               } })
             } })
           }
@@ -107,7 +107,7 @@ pub fn documents(cache: Cache) -> List(Document) {
         let tree = case dict.get(parsed, name) { Ok(Parsed(_, t)) -> t _ -> parser.parse(file) }
         case tree {
           Ok(m) -> [Document(name, text, m), ..acc]
-          Error(_) -> case string.slice(name, 4, string.byte_length(name) - 7) {
+          Error(_) -> case string.byte_slice(name, 4, string.byte_length(name) - 7) {
             Ok(id) -> {
               let recovered = lexer.recover(data)
               [Document(name, recovered, parser.recover(id, bytes.from_string(recovered))), ..acc]
@@ -136,7 +136,7 @@ fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(Strin
   case files {
     [] -> Trees(next, Ok(list.reverse(rev)), count)
     [source.Source(name, data), ..rest] -> case bytes.to_string(data) {
-      Error(_) -> Trees(next, Error(string.concat(name, ":1:1: invalid UTF-8")), count)
+      Error(_) -> Trees(next, Error(string.append(name, ":1:1: invalid UTF-8")), count)
       Ok(text) -> {
         let hit = case dict.get(old, name) {
           Ok(Parsed(previous, cached)) -> case previous == text { True -> Ok(cached) False -> Error(Nil) }
@@ -192,7 +192,7 @@ fn partition(modules: List(syntax.Module), files: Dict(String, Parsed), active: 
   }
   list.fold_right(modules, Split([], [], []), fn(acc, m) { case m { syntax.Module(name, _, _, _) ->
     case acc { Split(inputs, stable, changed) -> {
-      let path = "src/" |> string.concat(name) |> string.concat(".fl")
+      let path = "src/" |> string.append(name) |> string.append(".fl")
       case dict.get(files, path) {
         Ok(Parsed(text, _)) -> case set.contains(dirty, name) {
           True -> Split(inputs, stable, [m, ..changed])
@@ -367,7 +367,7 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
 // whole known names, since Unix paths and messages can both contain colons.
 fn locate(name: String, text: String, message: String) -> Issue {
   let offset = string.byte_length(name) + 1
-  case string.slice(message, offset, string.byte_length(message) - offset) {
+  case string.byte_slice(message, offset, string.byte_length(message) - offset) {
     Ok(s) -> case string.split(s, ":") {
       [l, c, .._] -> case int.parse(l) {
         Ok(line) -> case int.parse(c) { Ok(col) -> Issue(name, text, line, col, message) _ -> Issue(name, text, 1, 1, message) }
@@ -382,7 +382,7 @@ fn locate(name: String, text: String, message: String) -> Issue {
 fn issue(files: List(source.Source), manifest: String, message: String) -> Issue {
   case files {
     [] -> locate("flint.toml", manifest, message)
-    [source.Source(name, data), ..rest] -> case string.starts_with(message, string.concat(name, ":")) {
+    [source.Source(name, data), ..rest] -> case string.starts_with(message, string.append(name, ":")) {
       True -> locate(name, case bytes.to_string(data) { Ok(text) -> text _ -> "" }, message)
       False -> issue(rest, manifest, message)
     }
