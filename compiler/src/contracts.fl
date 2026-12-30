@@ -12,8 +12,7 @@ import syntax
 // promises, even for empty bodies.
 type Effects { Effects(Bool, Bool) }
 type Target { Target(String, String, List(syntax.Param), syntax.Annotation, Bool) Indirect }
-type Global { Global(Target, Effects) }
-type World { World(Dict(String, Global), Dict(String, syntax.Module), Bool, Set(String)) }
+type World { World(Dict(String, Value), Dict(String, syntax.Module), Bool, Set(String)) }
 type Job { Job(String, List(syntax.Import), syntax.Function) }
 
 fn either(x: Bool, y: Bool) -> Bool { case x { True -> True False -> y } }
@@ -53,7 +52,9 @@ pub fn check(modules: List(syntax.Module)) -> Result(Dict(String, syntax.Module)
       Job(owner, _, syntax.Function(_, name, public, syntax.Attributes(native, sync, symbol), ps, ret, _)) -> {
         let suspends = case symbol { syntax.PrivateSymbol -> both(public, sync == False) _ -> False }
         let target = Target(owner, name, ps, ret, forward(owner, ps))
-        dict.insert(acc, qualified(owner, name), Global(target, Effects(native, suspends)))
+        // Reads share the declared signature across callers and solver rounds.
+        let v = Value(Effects(native, suspends), signature(ps, [], ret), target, "", Shareable, [], "")
+        dict.insert(acc, qualified(owner, name), v)
       }
     }
   })
@@ -167,7 +168,7 @@ fn check_job(job: Job, world: World) -> Result(Checked, String) {
       let private = case symbol { syntax.PrivateSymbol -> public == False _ -> False }
       let bound = Effects(either(native, private), both(sync == False, case symbol { syntax.PrivateSymbol -> True _ -> False }))
       case world { World(globals, modules, permits, proven) -> case dict.get(globals, id) {
-        Ok(Global(Target(m, f, params, result_type, forwards), old)) -> {
+        Ok(Value(old, sig, Target(m, f, params, result_type, forwards), _, _, _, _)) -> {
           // list and result inherit exactly their @noescape argument's row.
           // Check the helper itself against every possible caller promise.
           let rows = case forwards { True -> [pure(), Effects(True, False), Effects(False, True), Effects(True, True)] False -> [bound] }
@@ -176,7 +177,7 @@ fn check_job(job: Job, world: World) -> Result(Checked, String) {
             Ok(State(actual, _, refs)) -> case either(forwards, conflict(actual, old) == "") {
               True -> Ok(Checked(refs, Stable))
               False -> {
-                let next = Global(Target(m, f, params, result_type, forwards), join(old, actual))
+                let next = Value(join(old, actual), sig, Target(m, f, params, result_type, forwards), "", Shareable, [], "")
                 Ok(Checked(refs, Grew(id, World(dict.insert(globals, id, next), modules, permits, proven))))
               }
             }
@@ -289,7 +290,12 @@ fn diagnostic(env: Env, at: syntax.Loc, message: String) -> String {
 fn witness(a: String, b: String) -> String { case a { "" -> b _ -> a } }
 fn plain(e: Effects, safe: Transfer) -> Value { Value(e, syntax.Inferred, Indirect, "", safe, [], "") }
 fn scalar() -> Value { plain(pure(), Shareable) }
-fn include(state: State, e: Effects) -> State { case state { State(old, cs, refs) -> State(join(old, e), cs, refs) } }
+fn include(state: State, e: Effects) -> State {
+  case e {
+    Effects(False, False) -> state
+    _ -> case state { State(old, cs, refs) -> State(join(old, e), cs, refs) }
+  }
+}
 fn bind(env: Env, name: String, v: Value) -> Env {
   case name {
     "_" -> env
@@ -310,7 +316,9 @@ fn member(m: String, imports: List(syntax.Import), name: String) -> Member {
   case string.split(name, ".") { [alias, f] -> Member(imported(imports, alias), f) _ -> Member(m, name) }
 }
 fn constructor(name: String) -> Bool {
-  let f = case string.split(name, ".") { [_, id] -> id _ -> name }
+  uppercase(case string.split(name, ".") { [_, id] -> id _ -> name })
+}
+fn uppercase(f: String) -> Bool {
   let c = bytes.get_or(bytes.from_string(f), 0, 0)
   both(c >= 65, c <= 90)
 }
@@ -322,11 +330,8 @@ fn global(env: Env, name: String, state: State) -> Eval {
     Member(m, f) -> {
       let key_id = qualified(m, f)
       case dict.get(globals, key_id) {
-        Ok(Global(Target(mod, id, ps, ret, forwards), e)) -> {
-          let v = Value(e, signature(ps, [], ret), Target(mod, id, ps, ret, forwards), "", Shareable, [], "")
-          case state { State(run, cs, refs) -> Eval(v, State(run, cs, [key_id, ..refs])) }
-        }
-        _ -> Eval(plain(Effects(string.starts_with(m, "c/"), False), case constructor(name) { True -> Shareable False -> Unknown }), state)
+        Ok(v) -> case state { State(run, cs, refs) -> Eval(v, State(run, cs, [key_id, ..refs])) }
+        _ -> Eval(plain(Effects(string.starts_with(m, "c/"), False), case uppercase(f) { True -> Shareable False -> Unknown }), state)
       }
     }
   } }
@@ -535,17 +540,20 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     } }
     syntax.Call(_, name, args) -> case env { Env(_, _, _, depth, locals) -> {
       case resolve(env, locals, depth, name, state) { Eval(callee, next) -> case callee {
-        Value(run, t, target, _, _, _, _) -> case both(constructor(name), local(locals, name) == False) {
+        Value(run, t, target, _, _, _, _) -> case is_constructor(locals, name) {
           True -> construct(env, args, next, scalar())
           False -> {
             let ps = case target { Target(_, _, params, _, _) -> params _ -> [] }
             let start = case target { Target(_, _, _, _, True) -> next _ -> include(next, run) }
-            call(env, name, args, target, ps, inputs(t), output(t), start, scalar())
+            call(env, name, args, target, ps, inputs(t), output(t), start, pure(), Shareable)
           }
         }
       } }
     } }
   }
+}
+fn is_constructor(locals: List(Binding), name: String) -> Bool {
+  case constructor(name) { True -> local(locals, name) == False False -> False }
 }
 fn local(locals: List(Binding), name: String) -> Bool {
   case locals { [] -> False [Binding(id, _, _), ..tail] -> case id == name { True -> True False -> local(tail, name) } }
@@ -667,10 +675,12 @@ fn task_slot(target: Target, t: syntax.Annotation) -> syntax.Annotation {
 // src/contracts.zig: Frame.eval. Only a direct parameter can promise not
 // to retain a loan. Workers join before returning, whereas Key stores its
 // callbacks. A scope body runs on the caller and inherits its placement.
-fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: List(syntax.Param), ts: List(syntax.Ref), ret: syntax.Annotation, state: State, stored: Value) -> Result(Eval, String) {
+fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: List(syntax.Param), ts: List(syntax.Ref), ret: syntax.Annotation, state: State, stored: Effects, transferability: Transfer) -> Result(Eval, String) {
   case args {
     [] -> case target {
-      Target("flint/list", "reverse", _, _, _) -> Ok(Eval(stored, state))
+      // Reverse reorders callbacks without invoking them. Preserve the
+      // union of their effects, not their head/tail positions.
+      Target("flint/list", "reverse", _, _, _) -> Ok(Eval(plain(stored, transferability), state))
       Target("flint/key", "new", _, _, _) -> Ok(Eval(scalar(), state))
       Target("flint/task", "start", _, _, _) -> Ok(Eval(plain(effects(ret), Unknown), state))
       Target("flint/task", "await", _, _, _) -> Ok(Eval(scalar(), state))
@@ -722,9 +732,7 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
             "" -> {
               let after = case either(forwards, scope) { True -> include(next, e) False -> next }
               let more = case ps { [] -> [] [_, ..remaining] -> remaining }
-              // Reverse reorders callbacks without invoking them. Preserve
-              // the union of their effects, not their head/tail positions.
-              call(env, name, tail, target, more, rest(ts), ret, after, plain(e, safe))
+              call(env, name, tail, target, more, rest(ts), ret, after, e, safe)
             }
             reason -> Error(diagnostic(env, syntax.expr_loc(arg), reason))
           }
