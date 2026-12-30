@@ -15,10 +15,18 @@ pub fn rest(ts: lexer.Cursor) -> lexer.Cursor {
   lexer.next(ts)
 }
 pub fn text(ts: lexer.Cursor) -> String {
-  case peek(ts) { lexer.Token(_, s, _, _, _) -> s }
+  // Match through the cursor so the intermediate token never needs an
+  // owner of its own. The returned string still outlives the cursor.
+  case ts {
+    lexer.Cursor(lexer.Token(_, s, _, _, _), _, _, _, _) -> s
+    lexer.Stopped(lexer.Token(_, s, _, _, _)) -> s
+  }
 }
 pub fn kind(ts: lexer.Cursor) -> String {
-  case peek(ts) { lexer.Token(k, _, _, _, _) -> k }
+  case ts {
+    lexer.Cursor(lexer.Token(k, _, _, _, _), _, _, _, _) -> k
+    lexer.Stopped(lexer.Token(k, _, _, _, _)) -> k
+  }
 }
 pub fn problem(ts: lexer.Cursor, message: String) -> Problem {
   case peek(ts) {
@@ -85,7 +93,10 @@ pub type Arm { Arm(Pattern, Expr) }
 pub type Parsed(a) { Parsed(a, lexer.Cursor) }
 pub type Many(a) { Many(List(a), lexer.Cursor) }
 pub fn loc(ts: lexer.Cursor) -> Loc {
-  case peek(ts) { lexer.Token(_, _, l, c, _) -> Loc(l, c) }
+  case ts {
+    lexer.Cursor(lexer.Token(_, _, l, c, _), _, _, _, _) -> Loc(l, c)
+    lexer.Stopped(lexer.Token(_, _, l, c, _)) -> Loc(l, c)
+  }
 }
 
 pub fn expr_loc(e: Expr) -> Loc {

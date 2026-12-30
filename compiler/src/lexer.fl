@@ -25,11 +25,6 @@ fn read(s: bytes.Bytes, offset: Int, line: Int, col: Int) -> Cursor {
   start(s, offset, line, col, False, False)
 }
 
-// Avoid allocating a Result for each read. No byte can equal -1, even NUL.
-fn byte(s: bytes.Bytes, i: Int) -> Int {
-  bytes.get_or(s, i, -1)
-}
-
 fn spelling(s: bytes.Bytes, i: Int, stop: Int) -> String {
   case bytes.slice(s, i, stop - i) {
     Ok(raw) -> case bytes.to_string(raw) { Ok(text) -> text Error(_) -> "" }
@@ -40,7 +35,8 @@ fn spelling(s: bytes.Bytes, i: Int, stop: Int) -> String {
 // Zig std.ascii.isWhitespace accepts space and bytes 9 through 13. Only
 // LF ends a comment or resets the column (src/parser.zig, Lexer.skip).
 fn start(s: bytes.Bytes, i: Int, l: Int, c: Int, comment: Bool, newline: Bool) -> Cursor {
-  let b = byte(s, i)
+  // Direct get_or reads can borrow s. No byte can equal -1, even NUL.
+  let b = bytes.get_or(s, i, -1)
   case b {
     -1 -> Stopped(Token("eof", "", l, c, newline))
     10 -> start(s, i + 1, l + 1, 1, False, True)
@@ -53,7 +49,7 @@ fn start(s: bytes.Bytes, i: Int, l: Int, c: Int, comment: Bool, newline: Bool) -
         }
       }
       False -> case b {
-        47 -> case byte(s, i + 1) {
+        47 -> case bytes.get_or(s, i + 1, -1) {
           47 -> start(s, i + 2, l, c + 2, True, newline)
           _ -> symbol(s, i, l, c, newline, "/")
         }
@@ -99,7 +95,7 @@ fn bad(reason: String, l: Int, c: Int, newline: Bool) -> Cursor {
 // Identifiers and decimal digits are ASCII. The byte distance is also
 // the column advance, so the scan needs only one running position.
 fn word(s: bytes.Bytes, begin: Int, i: Int, l: Int, col: Int, newline: Bool, number: Bool) -> Cursor {
-  let b = byte(s, i)
+  let b = bytes.get_or(s, i, -1)
   case between(b, 48, 57) {
     True -> word(s, begin, i + 1, l, col, newline, number)
     False -> case letter(b) {
@@ -123,10 +119,10 @@ fn escape(b: Int) -> Bool {
 }
 
 fn quoted(s: bytes.Bytes, i: Int, l: Int, c: Int, begin: Int, row: Int, column: Int, newline: Bool) -> Cursor {
-  case byte(s, i) {
+  case bytes.get_or(s, i, -1) {
     -1 -> bad("unterminated string", row, column, newline)
     34 -> Cursor(Token("string", spelling(s, begin, i + 1), row, column, newline), s, i + 1, l, c + 1)
-    92 -> case escape(byte(s, i + 1)) {
+    92 -> case escape(bytes.get_or(s, i + 1, -1)) {
       True -> quoted(s, i + 2, l, c + 2, begin, row, column, newline)
       False -> bad("invalid string escape", l, c, newline)
     }
@@ -169,13 +165,13 @@ fn symbol(s: bytes.Bytes, i: Int, l: Int, c: Int, newline: Bool, text: String) -
 
 fn punctuation(s: bytes.Bytes, b: Int, i: Int, l: Int, c: Int, newline: Bool) -> Cursor {
   let text = case b {
-    45 -> case byte(s, i + 1) { 62 -> "->" _ -> "-" }
-    124 -> case byte(s, i + 1) { 62 -> "|>" _ -> "" }
-    46 -> case byte(s, i + 1) { 46 -> ".." _ -> "." }
-    61 -> case byte(s, i + 1) { 61 -> "==" _ -> "=" }
-    60 -> case byte(s, i + 1) { 61 -> "<=" 45 -> "<-" _ -> "<" }
-    62 -> case byte(s, i + 1) { 61 -> ">=" _ -> ">" }
-    33 -> case byte(s, i + 1) { 61 -> "!=" _ -> "" }
+    45 -> case bytes.get_or(s, i + 1, -1) { 62 -> "->" _ -> "-" }
+    124 -> case bytes.get_or(s, i + 1, -1) { 62 -> "|>" _ -> "" }
+    46 -> case bytes.get_or(s, i + 1, -1) { 46 -> ".." _ -> "." }
+    61 -> case bytes.get_or(s, i + 1, -1) { 61 -> "==" _ -> "=" }
+    60 -> case bytes.get_or(s, i + 1, -1) { 61 -> "<=" 45 -> "<-" _ -> "<" }
+    62 -> case bytes.get_or(s, i + 1, -1) { 61 -> ">=" _ -> ">" }
+    33 -> case bytes.get_or(s, i + 1, -1) { 61 -> "!=" _ -> "" }
     64 -> "@" 40 -> "(" 41 -> ")" 123 -> "{" 125 -> "}"
     91 -> "[" 93 -> "]" 44 -> "," 58 -> ":" 43 -> "+" 42 -> "*" 37 -> "%"
     _ -> ""

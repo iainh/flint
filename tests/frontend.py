@@ -59,7 +59,7 @@ class FrontEnd(unittest.TestCase):
         # inside a string from the gap after a comment (src/parser.zig).
         (self.src / 'main.fl').write_text('''@(){}[],:+*% / // 🙂
 - -> |> . .. = == < <= <- > >= != "a
-b" 001 /name''')
+b" 001"é🙂"fn2"" /name''')
         self.compare(self.project, '--tokens')
 
     def test_syntax(self):
@@ -120,7 +120,8 @@ fn run(path) {
         self.compare(self.project, '--tree')
 
     def test_errors(self):
-        for data in [b'// \xc0\x80', b'fn f(){"\xf0\x9f"}', b'"unterminated', b'"\\z"', b'!', b'|', b'123x']:
+        for data in [b'// \xc0\x80', b'fn f(){"\xf0\x9f"}', b'"unterminated', b'"\\z"', b'!', b'|', b'123x',
+                     '"é🙂"name'.encode() + b'\xff', '"é🙂'.encode() + b'\\']:
             with self.subTest(data=data):
                 (self.src / 'main.fl').write_bytes(data)
                 self.compare(self.project, '--tokens', False)
