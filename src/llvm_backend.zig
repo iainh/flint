@@ -39,6 +39,7 @@ const Emitter = struct {
     imports: std.StringArrayHashMapUnmanaged(usize) = .empty,
     checks: usize = 0,
     proofs: []const ranges.Proof = &.{},
+    names: []m.Value = &.{},
 
     fn string(e: *Emitter, bytes: Str) !usize {
         return (try e.strings.getOrPut(e.a, bytes)).index;
@@ -68,6 +69,8 @@ const Emitter = struct {
         defer scratch.deinit();
         for (e.p.functions, 0..) |f, id| {
             _ = scratch.reset(.retain_capacity);
+            e.names = try scratch.allocator().alloc(m.Value, f.values.len);
+            for (e.names, 0..) |*name, i| name.* = @intCast(i);
             const general = try ranges.analyze(scratch.allocator(), f, null);
             if (@import("countdown.zig").counter(e.p, id)) |counter| {
                 const fast = try ranges.analyze(scratch.allocator(), f, counter);
@@ -172,7 +175,9 @@ const Emitter = struct {
     fn binary(e: *Emitter, inst: m.Inst) !void {
         const w = e.w;
         const v = inst.out.?;
-        const b = inst.op.binary;
+        var b = inst.op.binary;
+        b.lhs = e.names[b.lhs];
+        b.rhs = e.names[b.rhs];
         switch (b.op) {
             .add, .sub, .mul => try e.checked(inst, @tagName(b.op), b.lhs, b.rhs),
             .div, .rem => {
@@ -207,24 +212,24 @@ const Emitter = struct {
     }
 
     fn arguments(e: *Emitter, args: []const m.Value) !void {
-        for (args, 0..) |x, i| try e.w.print("{s}i64 %v{d}", .{ if (i == 0) "" else ",", x });
+        for (args, 0..) |x, i| try e.w.print("{s}i64 %v{d}", .{ if (i == 0) "" else ",", e.names[x] });
     }
 
     fn instruction(e: *Emitter, f: m.Function, inst: m.Inst, tail: ?Str) !void {
         const w = e.w;
-        if (inst.op == .drop) return w.print("call void @fl_drop(i64 %v{d})\n", .{inst.op.drop});
+        if (inst.op == .drop) return w.print("call void @fl_drop(i64 %v{d})\n", .{e.names[inst.op.drop]});
         const v = inst.out.?;
         switch (inst.op) {
             .drop => unreachable,
             .constant => |k| try w.print("%v{d} = add i64 0, {d}\n", .{ v, k }),
-            .neg => |x| try e.checked(inst, "sub", null, x),
+            .neg => |x| try e.checked(inst, "sub", null, e.names[x]),
             .binary => try e.binary(inst),
             .literal => |s| {
                 const id = (try e.literals.getOrPut(e.a, s)).index;
                 try w.print("%v{d} = ptrtoint ptr @.lit{d} to i64\n", .{ v, id });
             },
-            .tag, .copy => |x| try w.print("%v{d} = call i64 @fl_{s}(i64 %v{d})\n", .{ v, @tagName(inst.op), x }),
-            .field => |x| try w.print("%v{d} = call i64 @fl_field{s}(i64 %v{d}, i64 {d})\n", .{ v, if (x.borrowed) "_borrow" else "", x.base, x.index }),
+            .tag, .copy => |x| try w.print("%v{d} = call i64 @fl_{s}(i64 %v{d})\n", .{ v, @tagName(inst.op), e.names[x] }),
+            .field => |x| try w.print("%v{d} = call i64 @fl_field{s}(i64 %v{d}, i64 {d})\n", .{ v, if (x.borrowed) "_borrow" else "", e.names[x.base], x.index }),
             .make => |box| {
                 if (box.args.len == 0) {
                     try e.tags.put(e.a, box.tag, {});
@@ -234,7 +239,7 @@ const Emitter = struct {
                 for (box.args, 0..) |x, i| {
                     if (m.managed(f.values[x])) mask |= @as(u64, 1) << @intCast(i);
                     try w.print("%field{d}_{d} = getelementptr i64, ptr %fields, i64 {d}\n", .{ v, i, i });
-                    try w.print("store i64 %v{d}, ptr %field{d}_{d}\n", .{ x, v, i });
+                    try w.print("store i64 %v{d}, ptr %field{d}_{d}\n", .{ e.names[x], v, i });
                 }
                 try w.print("%v{d} = call i64 @fl_make(i64 {d}, i64 {d}, i64 {d}, ptr %fields)\n", .{ v, box.tag, box.args.len, mask });
             },
@@ -288,10 +293,16 @@ const Emitter = struct {
                 if (preds.len == 0) continue;
                 try w.print("b{d}:\n", .{i});
                 for (b.params, 0..) |v, j| {
+                    // With one live predecessor the source dominates every
+                    // use. Resolve chains here without rewriting Owned IR.
+                    if (preds.len == 1) {
+                        e.names[v] = e.names[preds[0].args[j]];
+                        continue;
+                    }
                     try w.print("%v{d} = phi i64 ", .{v});
                     for (preds, 0..) |pred, k| {
                         if (k != 0) try w.writeByte(',');
-                        try w.print("[%v{d}, %{s}]", .{ pred.args[j], pred.label });
+                        try w.print("[%v{d}, %{s}]", .{ e.names[pred.args[j]], pred.label });
                     }
                     try w.writeByte('\n');
                 }
@@ -312,14 +323,14 @@ const Emitter = struct {
             // original block label, is the predecessor seen by LLVM.
             const label = if (e.checks == start) try std.fmt.allocPrint(a, "b{d}", .{i}) else try std.fmt.allocPrint(a, "ok{d}", .{e.checks - 1});
             switch (b.term) {
-                .ret => |v| try w.print("ret i64 %v{d}\n", .{v}),
+                .ret => |v| try w.print("ret i64 %v{d}\n", .{e.names[v]}),
                 .unreachable_case => try e.trap(b.loc, "unreachable case"),
                 .jump => |to| {
                     try incoming[to.block].append(a, .{ .label = label, .args = to.args });
                     try w.print("br label %b{d}\n", .{to.block});
                 },
                 .branch => |br| {
-                    try w.print("%cond{d} = icmp ne i64 %v{d}, 0\n", .{ i, br.cond });
+                    try w.print("%cond{d} = icmp ne i64 %v{d}, 0\n", .{ i, e.names[br.cond] });
                     try incoming[br.yes.block].append(a, .{ .label = label, .args = br.yes.args });
                     // A phi cannot select different values from one label.
                     // Split just the false edge when both arms enter a join.
