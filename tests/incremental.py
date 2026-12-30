@@ -312,6 +312,8 @@ exec "$real" "$@"'''), subprocess.Popen(
                     self.assertRegex(result['diagnostic'], r'main\.fl:\d+:\d+: .*calculate_tax')
                 self.assertEqual(self.pricing.read_text(), self.rate13)
                 if text == self.rate15:
+                    self.assertIn(TAX, result['checked'])
+                    self.assertEqual(check(message)['checked'], [])
                     self.assertFalse(self.build.exists())
                 self.assertEqual(self.invoke(FLINT, 'run'), (ORIGINAL, ''))
 

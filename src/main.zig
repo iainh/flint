@@ -127,10 +127,11 @@ fn dispatch(init: std.process.Init) !u8 {
         return 0;
     }
     const editor = eql(u8, command, "editor");
-    // A one-shot check shares the editor's read-only cache policy, but
-    // checks the on-disk snapshot without entering the JSON request loop.
-    var session = flint.Session.init(init.io, editor or eql(u8, command, "check"));
+    const check = eql(u8, command, "check");
+    var session = flint.Session.init(init.io, editor or check);
     defer session.deinit();
+    // Unlike the editor, a one-shot check has no next request to reuse typed bodies.
+    session.cache_checks = !check;
     if (editor or eql(u8, command, "watch")) {
         // Session.execute (compiler.zig) validates exports even for .check,
         // but only a watch build can publish a header via exports.publish.

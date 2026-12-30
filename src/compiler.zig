@@ -72,6 +72,7 @@ pub const Session = struct {
     cache: Cache,
     syntax: project.Syntax = .{},
     editor: bool,
+    cache_checks: bool = true,
     library: bool = false,
     header: bool = false,
     release: bool = false,
@@ -145,7 +146,7 @@ pub const Session = struct {
         timer.next(&report.specialize_ns);
         const modules = try @import("specialize.zig").lower(a, d, bindings.modules);
         timer.next(&report.sema_ns);
-        const core = try sema.check(a, d, modules, &self.cache, self.library);
+        const core = try sema.check(a, d, modules, if (self.cache_checks) &self.cache else null, self.library);
         // ir.own verifies both its input and output. Only paths that skip
         // ownership need a separate core verifier (DESIGN §13).
         if (cmd == .check or cmd == .interpret or cmd == .core) try ir.verify(a, core);
