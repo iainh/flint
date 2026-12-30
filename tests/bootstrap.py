@@ -236,6 +236,16 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
              'pub fn main() -> Int { 0 }', b'type mismatch'),
             ('pub fn wait() -> Int { 1 }\nfn helper() { wait() }\n'
              '@no_suspend pub fn main() -> Int { helper() }', b'@no_suspend'),
+            # The effect appears after both callers have been checked. Follow
+            # the alias through a cycle and a forwarded callback respectively.
+            ('@no_suspend pub fn main() -> Int { let alias = hop alias(1) }\n'
+             'fn hop(n: Int) -> Int { next(n) }\n'
+             'fn next(n: Int) -> Int { case n { 0 -> hop(1) _ -> leaf(n) } }\n'
+             'pub fn leaf(n: Int) -> Int { n }', b'@no_suspend'),
+            ('import flint/list\npub fn main() -> Int { '
+             'let rows = list.map([1], fn(n) { let run = fn(x) { hop(x) } run(n) }) 0 }\n'
+             'fn hop(n: Int) -> Int { leaf(n) }\n'
+             '@native_only @no_suspend fn leaf(n: Int) -> Int { n }', b'@native_only'),
             ('@native_only @no_suspend fn local() -> Int { 1 }\n'
              'pub fn main() -> Int { local() }', b'@native_only'),
         ]:

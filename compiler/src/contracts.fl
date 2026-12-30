@@ -8,8 +8,8 @@ import flint/string
 import syntax
 
 // DESIGN §19, src/contracts.zig (Signal, Effects). Each bit can only grow.
-// Revisit bodies until neither bit changes, starting private cycles at the
-// least solution. Public signatures are promises, even for empty bodies.
+// Private cycles start at the least solution. Public signatures are
+// promises, even for empty bodies.
 type Effects { Effects(Bool, Bool) }
 type Target { Target(String, String, List(syntax.Param), syntax.Annotation, Bool) Indirect }
 type Global { Global(Target, Effects) }
@@ -64,21 +64,90 @@ pub fn check(modules: List(syntax.Module)) -> Result(Dict(String, syntax.Module)
       case i { syntax.Import(_, "flint/task") -> True _ -> found }
     }) }
   })
-  let ordered = list.reverse(jobs)
-  case solve(ordered, ordered, World(globals, index, permits), False) {
+  let work = list.fold(jobs, Done, fn(rest, job) {
+    let pos = case rest { Done -> 0 Pending(_, i, _, _, _) -> i - 1 }
+    Pending(0, pos, job, rest, Done)
+  })
+  case solve(work, World(globals, index, permits), dict.new(key.string())) {
     Ok(_) -> Ok(index)
     Error(e) -> Error(e)
   }
 }
 
-fn solve(all: List(Job), jobs: List(Job), world: World, changed: Bool) -> Result(Nil, String) {
-  case jobs {
-    [] -> case changed { True -> solve(all, all, world, False) False -> Ok(Nil) }
-    [Job(owner, imports, syntax.Function(at, _, _, syntax.Attributes(_, _, syntax.Exported(_)), _, _, _)), .._] ->
+// A skew heap (Sleator and Tarjan, Self-Adjusting Heaps) keeps the old
+// diagnostic order by round and source position without scanning clean jobs.
+// Later readers see an update in this round; earlier readers need the next.
+type Work { Done Pending(Int, Int, Job, Work, Work) }
+type Reader { Reader(Int, Job) }
+fn meld(x: Work, y: Work) -> Work {
+  case x {
+    Done -> y
+    Pending(r, i, job, left, right) -> case y {
+      Done -> x
+      Pending(s, j, _, _, _) -> case either(r < s, both(r == s, i <= j)) {
+        True -> Pending(r, i, job, meld(right, y), left)
+        False -> meld(y, x)
+      }
+    }
+  }
+}
+fn readers(users: Dict(String, List(Reader)), id: String) -> List(Reader) {
+  case dict.get(users, id) { Ok(found) -> found _ -> [] }
+}
+type Change { Stable Grew(String, World) }
+type Checked { Checked(List(String), Change) }
+fn solve(work: Work, world: World, users: Dict(String, List(Reader))) -> Result(Nil, String) {
+  case work {
+    Done -> Ok(Nil)
+    Pending(round, pos, job, left, right) -> {
+      let tail = meld(left, right)
+      let duplicate = case tail { Pending(r, i, _, _, _) -> both(round == r, pos == i) Done -> False }
+      case duplicate {
+        True -> solve(tail, world, users)
+        False -> case check_job(job, world) {
+          Error(e) -> Error(e)
+          Ok(Checked(refs, change)) -> {
+            // Only global effects change. Resolution visits every arm and
+            // lambda regardless of effects, so the first reads suffice.
+            let indexed = case round {
+              0 -> list.fold(refs, users, fn(acc, id) {
+                // All reads by one job arrive together. Keep just one edge
+                // even when a long block calls the same helper repeatedly.
+                let previous = readers(acc, id)
+                let seen = case previous { [Reader(i, _), .._] -> i == pos [] -> False }
+                case seen {
+                  True -> acc
+                  False -> dict.insert(acc, id, [Reader(pos, job), ..previous])
+                }
+              })
+              _ -> users
+            }
+            case change {
+              Stable -> solve(tail, world, indexed)
+              Grew(id, next) -> {
+                let more = list.fold(readers(indexed, id), tail, fn(acc, reader) {
+                  case reader { Reader(i, user) -> {
+                    let due = case i > pos { True -> round False -> round + 1 }
+                    meld(acc, Pending(due, i, user, Done, Done))
+                  } }
+                })
+                solve(more, next, indexed)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn check_job(job: Job, world: World) -> Result(Checked, String) {
+  case job {
+    Job(owner, imports, syntax.Function(at, _, _, syntax.Attributes(_, _, syntax.Exported(_)), _, _, _)) ->
       Error(diagnostic(Env(world, owner, imports, 0, []), at, "C exports require the Zig compiler"))
-    [Job("main", imports, syntax.Function(at, "main", False, _, _, _, _)), .._] ->
+    Job("main", imports, syntax.Function(at, "main", False, _, _, _, _)) ->
       Error(diagnostic(Env(world, "main", imports, 0, []), at, "expected pub fn main() -> Int or Nil"))
-    [Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol), ps, ret, body)), ..tail] -> {
+    Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol), ps, ret, body)) -> {
       let id = qualified(owner, name)
       let env = Env(world, owner, imports, 0, [])
       let private = case symbol { syntax.PrivateSymbol -> public == False _ -> False }
@@ -90,11 +159,11 @@ fn solve(all: List(Job), jobs: List(Job), world: World, changed: Bool) -> Result
           let rows = case forwards { True -> [pure(), Effects(True, False), Effects(False, True), Effects(True, True)] False -> [bound] }
           case check_rows(rows, env, at, name, ps, ret, body, forwards) {
             Error(e) -> Error(e)
-            Ok(actual) -> case either(forwards, conflict(actual, old) == "") {
-              True -> solve(all, tail, world, changed)
+            Ok(State(actual, _, refs)) -> case either(forwards, conflict(actual, old) == "") {
+              True -> Ok(Checked(refs, Stable))
               False -> {
                 let next = Global(Target(m, f, params, result_type, forwards), join(old, actual))
-                solve(all, tail, World(dict.insert(globals, id, next), modules, permits), True)
+                Ok(Checked(refs, Grew(id, World(dict.insert(globals, id, next), modules, permits))))
               }
             }
           }
@@ -105,15 +174,15 @@ fn solve(all: List(Job), jobs: List(Job), world: World, changed: Bool) -> Result
   }
 }
 
-fn check_rows(rows: List(Effects), env: Env, at: syntax.Loc, name: String, ps: List(syntax.Param), ret: syntax.Annotation, body: syntax.Expr, forwards: Bool) -> Result(Effects, String) {
+fn check_rows(rows: List(Effects), env: Env, at: syntax.Loc, name: String, ps: List(syntax.Param), ret: syntax.Annotation, body: syntax.Expr, forwards: Bool) -> Result(State, String) {
   case rows {
-    [] -> Ok(pure())
+    [] -> Ok(State(pure(), [], []))
     [row, ..tail] -> {
       let frame = parameters(env, ps, [], forwards, row)
-      case check_body(frame, body, ret) {
+      case check_body(frame, body, ret, []) {
         Error(e) -> Error(e)
-        Ok(State(actual, _)) -> case conflict(actual, row) {
-          "" -> case tail { [] -> Ok(actual) _ -> check_rows(tail, env, at, name, ps, ret, body, forwards) }
+        Ok(State(actual, _, refs)) -> case conflict(actual, row) {
+          "" -> case tail { [] -> Ok(State(actual, [], refs)) _ -> check_rows(tail, env, at, name, ps, ret, body, forwards) }
           reason -> Error(diagnostic(env, at, quote(name) |> string.concat(reason)))
         }
       }
@@ -195,7 +264,7 @@ type Value { Value(Effects, syntax.Annotation, Target, String, Transfer, List(Va
 type Binding { Binding(String, Int, Value) }
 type Env { Env(World, String, List(syntax.Import), Int, List(Binding)) }
 type Capture { Capture(Int, String, Transfer) }
-type State { State(Effects, List(Capture)) }
+type State { State(Effects, List(Capture), List(String)) }
 type Eval { Eval(Value, State) }
 fn quote(name: String) -> String { "'" |> string.concat(name) |> string.concat("'") }
 fn diagnostic(env: Env, at: syntax.Loc, message: String) -> String {
@@ -206,7 +275,7 @@ fn diagnostic(env: Env, at: syntax.Loc, message: String) -> String {
 fn witness(a: String, b: String) -> String { case a { "" -> b _ -> a } }
 fn plain(e: Effects, safe: Transfer) -> Value { Value(e, syntax.Inferred, Indirect, "", safe, [], "") }
 fn scalar() -> Value { plain(pure(), Shareable) }
-fn include(state: State, e: Effects) -> State { case state { State(old, cs) -> State(join(old, e), cs) } }
+fn include(state: State, e: Effects) -> State { case state { State(old, cs, refs) -> State(join(old, e), cs, refs) } }
 fn bind(env: Env, name: String, v: Value) -> Env {
   case name {
     "_" -> env
@@ -231,24 +300,32 @@ fn constructor(name: String) -> Bool {
   let c = bytes.get_or(bytes.from_string(f), 0, 0)
   both(c >= 65, c <= 90)
 }
-fn global(env: Env, name: String) -> Value {
+// Record a read after local shadowing and import resolution, even if the
+// function is only named here and invoked later through a callback alias.
+fn global(env: Env, name: String, state: State) -> Eval {
   case env { Env(World(globals, _, permits), owner, imports, _, _) -> case member(owner, imports, name) {
-    Member("flint/io", _) -> plain(Effects(permits, False), Unknown)
-    Member(m, f) -> case dict.get(globals, qualified(m, f)) {
-      Ok(Global(Target(mod, id, ps, ret, forwards), e)) -> Value(e, signature(ps, [], ret), Target(mod, id, ps, ret, forwards), "", Shareable, [], "")
-      _ -> plain(Effects(string.starts_with(m, "c/"), False), case constructor(name) { True -> Shareable False -> Unknown })
+    Member("flint/io", _) -> Eval(plain(Effects(permits, False), Unknown), state)
+    Member(m, f) -> {
+      let key_id = qualified(m, f)
+      case dict.get(globals, key_id) {
+        Ok(Global(Target(mod, id, ps, ret, forwards), e)) -> {
+          let v = Value(e, signature(ps, [], ret), Target(mod, id, ps, ret, forwards), "", Shareable, [], "")
+          case state { State(run, cs, refs) -> Eval(v, State(run, cs, [key_id, ..refs])) }
+        }
+        _ -> Eval(plain(Effects(string.starts_with(m, "c/"), False), case constructor(name) { True -> Shareable False -> Unknown }), state)
+      }
     }
   } }
 }
 fn resolve(env: Env, locals: List(Binding), depth: Int, name: String, state: State) -> Eval {
   case locals {
-    [] -> Eval(global(env, name), state)
+    [] -> global(env, name, state)
     [Binding(id, level, v), ..tail] -> case id == name {
       False -> resolve(env, tail, depth, name, state)
       True -> case level == depth {
         True -> Eval(v, state)
         False -> case v { Value(Effects(native, _), _, _, loan, safe, _, _) -> case state {
-          State(e, cs) -> Eval(v, State(e, [Capture(level, loan, case native { True -> NativeCapture False -> safe }), ..cs]))
+          State(e, cs, refs) -> Eval(v, State(e, [Capture(level, loan, case native { True -> NativeCapture False -> safe }), ..cs], refs))
         } }
       }
     }
@@ -351,8 +428,8 @@ fn nested_error(reason: String) -> String { case reason { "" -> "" _ -> string.c
 fn erased(v: Value) -> String {
   case v { Value(_, t, _, _, _, _, bad) -> nested_error(witness(bad, nested(t, syntax.Inferred))) }
 }
-fn check_body(env: Env, body: syntax.Expr, ret: syntax.Annotation) -> Result(State, String) {
-  case expr(env, body, ret, State(pure(), [])) {
+fn check_body(env: Env, body: syntax.Expr, ret: syntax.Annotation, refs: List(String)) -> Result(State, String) {
+  case expr(env, body, ret, State(pure(), [], refs)) {
     Error(e) -> Error(e)
     Ok(Eval(v, state)) -> case v { Value(Effects(native, _), _, _, loan, _, _, _) -> {
       // DESIGN §§14–15: a known scalar return copies bits out of its owner.
@@ -420,13 +497,13 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
       let ts = inputs(expected)
       let result_type = prefer(ret, output(expected))
       let child = parameters(Env(w, m, imports, depth + 1, locals), ps, ts, False, pure())
-      case check_body(child, body, result_type) {
+      case state { State(outer, captures, refs) -> case check_body(child, body, result_type, refs) {
         Error(msg) -> Error(msg)
-        Ok(State(run, cs)) -> {
+        Ok(State(run, cs, all_refs)) -> {
           let sig = signature(ps, ts, result_type)
-          Ok(close(cs, depth, Value(run, sig, Indirect, "", Shareable, [], ""), state))
+          Ok(close(cs, depth, Value(run, sig, Indirect, "", Shareable, [], ""), State(outer, captures, all_refs)))
         }
-      }
+      } }
     } }
     syntax.Call(_, name, args) -> case env { Env(_, _, _, depth, locals) -> {
       case resolve(env, locals, depth, name, state) { Eval(callee, next) -> case callee {
@@ -451,7 +528,7 @@ fn close(cs: List(Capture), depth: Int, v: Value, state: State) -> Eval {
     [Capture(level, loan, safe), ..tail] -> case v { Value(e, t, _, old, ok, _, _) -> {
       let next = case level < depth {
         False -> state
-        True -> case state { State(run, outer) -> State(run, [Capture(level, loan, safe), ..outer]) }
+        True -> case state { State(run, outer, refs) -> State(run, [Capture(level, loan, safe), ..outer], refs) }
       }
       close(tail, depth, Value(e, t, Indirect, witness(old, loan), combine(ok, safe), [], ""), next)
     } }
