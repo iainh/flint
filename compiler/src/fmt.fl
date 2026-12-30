@@ -1,0 +1,64 @@
+import flint/bytes
+import flint/dict
+import flint/fs
+import flint/io
+import flint/key
+import flint/list
+import flint/result
+import flint/string
+import format
+import resolve
+import source
+
+type Edit { Edit(String, String) }
+
+// Validate the entire snapshot before publishing any edits.
+fn prepare(files: List(source.Source), edits: List(Edit)) -> Result(List(Edit), String) {
+  case files {
+    [] -> Ok(list.reverse(edits))
+    [source.Source(file, data), ..tail] -> case bytes.to_string(data) {
+      Error(_) -> Error(string.concat(file, ":1:1: invalid UTF-8"))
+      Ok(text) -> case format.source_text(file, text) {
+        Error(e) -> Error(e)
+        Ok(next) -> case next == text {
+          True -> prepare(tail, edits)
+          False -> prepare(tail, [Edit(file, next), ..edits])
+        }
+      }
+    }
+  }
+}
+
+fn changes(manifest: String) -> Result(List(Edit), String) {
+  use _ <- result.try(resolve.manifest(manifest))
+  // source.read skips links under src, but opens src itself by name.
+  use entries <- result.try(fs.entries_with_suffix(".", "src"))
+  case list.fold(entries, False, fn(found, name) { case name { "src/" -> True _ -> found } }) {
+    False -> Error("src: expected a directory, not a link")
+    True -> {
+      use files <- result.try(source.read("", dict.new(key.string())))
+      prepare(files, [])
+    }
+  }
+}
+
+fn publish(edits: List(Edit), check: Bool) -> Int {
+  case edits {
+    [] -> case check { True -> 1 False -> 0 }
+    [Edit(file, text), ..tail] -> {
+      let status = case check { True -> Ok(Nil) False -> fs.replace(file, bytes.from_string(text)) }
+      case status {
+        Error(e) -> { io.eprintln(file |> string.concat(": ") |> string.concat(e)) 1 }
+        Ok(_) -> { io.println(file) publish(tail, check) }
+      }
+    }
+  }
+}
+
+@native_only pub fn run(manifest: String, check: Bool) -> Int {
+  case changes(manifest) {
+    Error(e) -> { io.eprintln(e) 1 }
+    Ok([]) -> 0
+    Ok(edits) -> publish(edits, check)
+  }
+}

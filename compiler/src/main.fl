@@ -14,6 +14,7 @@ import flint/result
 import flint/string
 import flint/task
 import flint/writer
+import fmt
 import lexer
 import library
 import link
@@ -201,11 +202,15 @@ fn run(mode: String) -> Int {
     Error(e) -> { io.eprintln(string.concat("flint.toml: ", e)) 1 }
     Ok(data) -> case manifest_string(data) {
       Error(_) -> { io.eprintln("flint.toml:1:1: invalid UTF-8") 1 }
-      Ok(manifest) -> case source.read("", dict.new(key.string())) {
-        Error(e) -> { io.eprintln(e) 1 }
-        Ok(files) -> case project(files, manifest, mode, start) {
+      Ok(manifest) -> case mode {
+        "--fmt" -> fmt.run(manifest, False)
+        "--fmt-check" -> fmt.run(manifest, True)
+        _ -> case source.read("", dict.new(key.string())) {
           Error(e) -> { io.eprintln(e) 1 }
-          Ok(output) -> { io.print(output) 0 }
+          Ok(files) -> case project(files, manifest, mode, start) {
+            Error(e) -> { io.eprintln(e) 1 }
+            Ok(output) -> { io.print(output) 0 }
+          }
         }
       }
     }
@@ -219,12 +224,14 @@ fn run(mode: String) -> Int {
     Ok(["--serial"]) -> run("--serial")
     Ok(["--tree"]) -> run("--tree")
     Ok(["--tokens"]) -> run("--tokens")
+    Ok(["--fmt"]) -> run("--fmt")
+    Ok(["--fmt", "--check"]) -> run("--fmt-check")
     Ok(["--check"]) -> run("--check")
     Ok(["--lsp"]) -> lsp.serve()
     Ok(["--core"]) -> run("--core")
     Ok(["--llvm"]) -> run("--llvm")
     Ok(["--build"]) -> run("--build")
     Ok(["--build", "--timings"]) -> run("--timings")
-    _ -> { io.eprintln("usage: front [--serial|--parallel|--tokens|--tree|--check|--lsp|--core|--llvm|--build [--timings]]") 2 }
+    _ -> { io.eprintln("usage: front [--serial|--parallel|--tokens|--tree|--fmt [--check]|--check|--lsp|--core|--llvm|--build [--timings]]") 2 }
   }
 }

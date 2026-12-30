@@ -1,0 +1,137 @@
+import flint/bytes
+import flint/result
+import flint/string
+import flint/writer
+import lexer
+import parser
+import source
+import syntax
+
+// As in src/format.zig, change only gaps between original token spellings.
+// Use the strict parser: recovery can skip text that must never be lost.
+pub fn source_text(path: String, text: String) -> Result(String, String) {
+  let data = bytes.from_string(text)
+  use _ <- result.try(parser.parse(source.Source(path, data)))
+  Ok(render(data, lexer.scan(data), 0, Outer, "", "", False, writer.new()))
+}
+
+fn closes(s: String) -> Bool {
+  case s { ")" -> True "]" -> True "}" -> True _ -> False }
+}
+
+fn space(kind: String, prev: String, text: String, depth: Int, negative: Bool) -> Bool {
+  case negative {
+    True -> False
+    False -> case prev {
+      "(" -> False "[" -> False "." -> False ".." -> False "@" -> False
+      "/" -> depth != 0
+      _ -> case text {
+        ")" -> False "]" -> False "." -> False "," -> False ":" -> False
+        "(" -> case kind { "name" -> False _ -> prev != "fn" }
+        "}" -> prev != "{"
+        "/" -> depth != 0
+        _ -> True
+      }
+    }
+  }
+}
+
+// A line-leading -1 starts a new expression. A line-leading - 1 continues
+// subtraction. On that boundary keep the original adjacency to the digit.
+fn negative_sign(ts: lexer.Cursor, kind: String, prev: String) -> Bool {
+  case ts {
+    lexer.Cursor(lexer.Token(_, "-", _, _, True), data, end, _, _) -> {
+      let next = bytes.get_or(data, end, -1)
+      case next >= 48 { True -> next <= 57 False -> False }
+    }
+    lexer.Cursor(lexer.Token(_, "-", _, _, False), _, _, _, _) -> {
+      let unary = case kind { "symbol" -> closes(prev) == False _ -> False }
+      case unary {
+        True -> True
+        False -> case syntax.kind(lexer.next(ts)) {
+          "number" -> syntax.text(lexer.next(lexer.next(ts))) == "->"
+          _ -> False
+        }
+      }
+    }
+    _ -> False
+  }
+}
+
+fn indent(out: writer.Writer, depth: Int) -> writer.Writer {
+  case depth { 0 -> out _ -> indent(writer.write(out, "  "), depth - 1) }
+}
+
+type Gap { Gap(writer.Writer, Int, Bool) }
+
+fn prefix(g: Gap, depth: Int, separate: Bool) -> writer.Writer {
+  case g {
+    Gap(out, _, False) -> out
+    Gap(out, 0, _) -> case separate { True -> writer.write(out, " ") False -> out }
+    Gap(out, lines, _) -> indent(writer.write(out, case lines { 1 -> "\n" _ -> "\n\n" }), depth)
+  }
+}
+
+fn comment_end(data: bytes.Bytes, i: Int, end: Int) -> Int {
+  case i == end {
+    True -> i
+    False -> case bytes.get_or(data, i, -1) { 10 -> i _ -> comment_end(data, i + 1, end) }
+  }
+}
+
+fn trim_cr(data: bytes.Bytes, end: Int) -> Int {
+  case bytes.get_or(data, end - 1, -1) { 13 -> trim_cr(data, end - 1) _ -> end }
+}
+
+fn gap(data: bytes.Bytes, i: Int, end: Int, depth: Int, lines: Int, started: Bool, out: writer.Writer) -> Gap {
+  case i == end {
+    True -> Gap(out, lines, started)
+    False -> case bytes.get_or(data, i, -1) {
+      10 -> gap(data, i + 1, end, depth, lines + 1, started, out)
+      47 -> {
+        let stop = comment_end(data, i, end)
+        let comment = case bytes.slice(data, i, trim_cr(data, stop) - i) |> result.try(bytes.to_string) {
+          Ok(s) -> s Error(_) -> ""
+        }
+        let next = prefix(Gap(out, lines, started), depth, True) |> writer.write(comment)
+        gap(data, stop, end, depth, 0, True, next)
+      }
+      _ -> gap(data, i + 1, end, depth, lines, started, out)
+    }
+  }
+}
+
+// Opening several delimiters on one line adds only one indentation step.
+type Nest { Outer Level(Int, Int, Nest) }
+
+fn render(data: bytes.Bytes, ts: lexer.Cursor, offset: Int, nest: Nest, kind: String, prev: String, negative: Bool, out: writer.Writer) -> String {
+  let depth = case nest { Outer -> 0 Level(_, n, _) -> n }
+  case ts {
+    lexer.Stopped(_) -> case gap(data, offset, bytes.length(data), depth, 0, offset != 0, out) {
+      Gap(w, _, started) -> writer.finish(case started { True -> writer.write(w, "\n") False -> w })
+    }
+    lexer.Cursor(lexer.Token(k, text, line, _, _), _, end, _, _) -> {
+      let before = gap(data, offset, end - string.byte_length(text), depth, 0, offset != 0, out)
+      let level = case closes(text) {
+        True -> depth - 1
+        False -> case prev {
+          "->" -> depth + 1 "=" -> depth + 1 "<-" -> depth + 1
+          _ -> case text { "|>" -> depth + 1 _ -> depth }
+        }
+      }
+      let next = prefix(before, level, space(kind, prev, text, depth, negative)) |> writer.write(text)
+      let opens = case text { "(" -> True "[" -> True "{" -> True _ -> False }
+      let inner = case opens {
+        True -> {
+          let same = case nest { Outer -> False Level(l, _, _) -> line == l }
+          Level(line, case same { True -> depth False -> depth + 1 }, nest)
+        }
+        False -> case closes(text) {
+          True -> case nest { Outer -> Outer Level(_, _, parent) -> parent }
+          False -> nest
+        }
+      }
+      render(data, lexer.next(ts), end, inner, k, text, negative_sign(ts, kind, prev), next)
+    }
+  }
+}

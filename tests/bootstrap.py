@@ -64,6 +64,17 @@ class Bootstrap(unittest.TestCase):
                 with self.subTest(name=name, compiler=compiler):
                     self.build(compiler, self.project('examples/' + name), name, cases)
 
+    def test_formatted_receipt(self):
+        for compiler, command in [(FLINT, 'fmt'), (FRONT, '--fmt')]:
+            with self.subTest(compiler=compiler):
+                project = self.project('examples/receipt')
+                pricing = project / 'src/pricing.fl'
+                pricing.write_text('pub fn calculate_tax(amount:Int)->Int{amount*13/100}')
+                self.assertIn(b'src/pricing.fl', self.invoke(project, compiler, command).stdout)
+                self.invoke(project, FLINT, 'fmt', '--check')
+                self.invoke(project, FRONT, '--fmt', '--check')
+                self.build(compiler, project, 'receipt', RECEIPT)
+
     def test_core(self):
         # Zig prints a CFG in execution order. Flint prints expression trees
         # in preorder. Compare the typed arithmetic in pricing, independent
@@ -393,6 +404,7 @@ def conformance(flint, fronts):
     for FRONT in fronts:
         print(f'Conformance: {FRONT}', file=sys.stderr, flush=True)
         subprocess.run([sys.executable, ROOT / 'tests/lsp.py', FRONT, '--lsp'], check=True, timeout=60)
+        subprocess.run([sys.executable, ROOT / 'tests/format.py', FRONT, '--fmt'], check=True, timeout=60)
         if not unittest.main(module=__name__, argv=[sys.argv[0]], exit=False).result.wasSuccessful():
             sys.exit(1)
 

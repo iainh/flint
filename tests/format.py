@@ -1,0 +1,109 @@
+"""Exercise either formatter: python3 tests/format.py path/to/flint or path/to/front --fmt."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+class Formatter(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / 'flint.toml').write_text('name = "probe"\n')
+        self.src = self.root / 'src'
+        self.src.mkdir()
+        self.main = self.src / 'main.fl'
+
+    def invoke(self, *args, status=0):
+        p = subprocess.run([FLINT, COMMAND, *args], cwd=self.root, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(p.returncode, status, p.stderr)
+        return p.stdout.splitlines()
+
+    def test_project(self):
+        nested = self.src / 'math/answer.fl'
+        nested.parent.mkdir()
+        clean = self.src / 'clean.fl'
+        original = {self.main: b'pub fn main()->Int{42}',
+                    nested: b'pub fn answer()->Int{40+2}',
+                    clean: b'pub fn zero() -> Int { 0 }\n',
+                    self.root / 'outside.fl': b'not Flint',
+                    self.src / 'notes.txt': b'not Flint'}
+        for path, data in original.items():
+            path.write_bytes(data)
+        self.main.chmod(0o600)
+        nested.chmod(0o664)
+        # Detect a rewrite even if the bytes are identical.
+        os.utime(clean, (1000000000, 1000000000))
+        stamp = clean.stat().st_mtime_ns
+        changed = ['src/main.fl', 'src/math/answer.fl']
+        self.assertCountEqual(self.invoke('--check', status=1), changed)
+        self.assertEqual({p: p.read_bytes() for p in original}, original)
+        self.assertCountEqual(self.invoke(), changed)
+        self.assertEqual(self.main.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(nested.stat().st_mode & 0o777, 0o664)
+        expected = {**original, self.main: b'pub fn main() -> Int { 42 }\n',
+                    nested: b'pub fn answer() -> Int { 40 + 2 }\n'}
+        self.assertEqual({p: p.read_bytes() for p in expected}, expected)
+        self.assertEqual(self.invoke('--check'), [])
+        self.assertEqual(self.invoke(), [])
+        self.assertEqual({p: p.read_bytes() for p in expected}, expected)
+        self.assertEqual(clean.stat().st_mtime_ns, stamp)
+
+    def test_links_do_not_escape_project(self):
+        outside = self.root / 'external'
+        outside.mkdir()
+        target = outside / 'main.fl'
+        original = 'pub fn main()->Int{42}'
+        target.write_text(original)
+        self.main.symlink_to(target)
+        (self.src / 'linked').symlink_to(outside)
+        self.assertEqual(self.invoke(), [])
+        self.assertTrue(self.main.is_symlink())
+        self.src.rename(self.root / 'saved')
+        self.src.symlink_to(outside)
+        self.invoke(status=1)
+        self.assertEqual(target.read_text(), original)
+
+    def test_comments_and_strings(self):
+        self.main.write_text('/// Return  the answer.\npub fn main()->Int{\n'
+                             '// Keep  this.\nlet s="//  not /// a comment"\n'
+                             'case True{\nTrue->42 // yes\nFalse->0\n}\n}')
+        self.assertEqual(self.invoke(), ['src/main.fl'])
+        formatted = self.main.read_text()
+        self.assertEqual(formatted.splitlines()[:5], [
+            '/// Return  the answer.', 'pub fn main() -> Int {', '  // Keep  this.',
+            '  let s = "//  not /// a comment"', '  case True {'])
+        self.assertRegex(formatted, r'\n    True -> 42 +// yes\n    False -> 0\n  }\n}\n\Z')
+        self.assertEqual(self.invoke(), [])
+        self.assertEqual(self.main.read_text(), formatted)
+
+    def test_newline_minus(self):
+        # After a newline, -1 starts a new expression but - 1 continues subtraction.
+        for minus in ('-1', '- 1'):
+            with self.subTest(minus=minus):
+                self.main.write_text('pub fn main()->Int{\n2\n' + minus + '\n}')
+                self.assertEqual(self.invoke(), ['src/main.fl'])
+                self.assertEqual(self.main.read_text().splitlines(),
+                                 ['pub fn main() -> Int {', '  2', '  ' + minus, '}'])
+
+    def test_syntax_error_prevents_all_writes(self):
+        broken = self.src / 'z/broken.fl'
+        broken.parent.mkdir()
+        original = {self.main: b'pub fn main()->Int{42}', broken: b'pub fn bad()->Int{'}
+        for path, data in original.items():
+            path.write_bytes(data)
+        for args in [('--check',), ()]:
+            with self.subTest(args=args):
+                self.invoke(*args, status=1)
+                self.assertEqual({p: p.read_bytes() for p in original}, original)
+
+
+if __name__ == '__main__':
+    FLINT = Path(sys.argv.pop(1)).resolve()
+    COMMAND = sys.argv.pop(1) if sys.argv[1:2] == ['--fmt'] else 'fmt'
+    unittest.main()

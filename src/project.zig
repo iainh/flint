@@ -38,12 +38,16 @@ pub const Parsed = struct {
         const path = try a.dupe(u8, input.path);
         const text = try a.dupe(u8, input.text);
         self.source = .{ .path = path, .text = text };
-        const name = path[4 .. path.len - 3];
-        if (std.mem.startsWith(u8, name, "flint/")) return d.fail(.{ .path = path, .line = 1, .column = 1 }, "reserved module prefix flint/", .{});
-        if (std.mem.startsWith(u8, name, "c/")) return d.fail(.{ .path = path, .line = 1, .column = 1 }, "reserved module prefix c/", .{});
-        return parser.parse(a, d, name, path, text);
+        return parseSource(a, d, path, text);
     }
 };
+
+pub fn parseSource(a: Allocator, d: *m.Diagnostic, path: Str, text: Str) !m.Module {
+    const name = path[4 .. path.len - 3];
+    if (std.mem.startsWith(u8, name, "flint/")) return d.fail(.{ .path = path, .line = 1, .column = 1 }, "reserved module prefix flint/", .{});
+    if (std.mem.startsWith(u8, name, "c/")) return d.fail(.{ .path = path, .line = 1, .column = 1 }, "reserved module prefix c/", .{});
+    return parser.parse(a, d, name, path, text);
+}
 
 pub const Syntax = struct {
     files: []Parsed = &.{},

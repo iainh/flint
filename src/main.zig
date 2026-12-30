@@ -31,6 +31,7 @@ const overview =
     \\
     \\  new        Create a project in a new directory
     \\  init       Initialize a project using existing sources
+    \\  fmt        Format project sources or check their formatting
     \\  check      Check the project without building it
     \\  build      Build an executable or C library
     \\  run        Build and run the program
@@ -50,6 +51,7 @@ fn help(command: Str) Str {
     const options = " [--bin|--lib] [--name <name>] [--vcs git|none]\n";
     if (eql(u8, command, "new")) return "usage: flint new <path>" ++ options;
     if (eql(u8, command, "init")) return "usage: flint init [path]" ++ options;
+    if (eql(u8, command, "fmt")) return "usage: flint fmt [--check]\n";
     if (eql(u8, command, "build")) return comptime "usage: flint build [--release] [--target " ++ flint.Target.host.name() ++ "|aarch64-linux-musl] [--lib [--header]] [--timings]\n";
     if (eql(u8, command, "run")) return "usage: flint run [--release] [-- args...]\n";
     if (eql(u8, command, "watch")) return "usage: flint watch [--stdio] [--lib [--header]]\n";
@@ -74,7 +76,7 @@ fn dispatch(init: std.process.Init) !u8 {
     if (args.len < 2) return usage("");
     const command = args[1];
     if (args.len == 2 and eql(u8, command, "--version")) {
-        try std.Io.File.stdout().writeStreamingAll(init.io, "flint 0.19.2\n");
+        try std.Io.File.stdout().writeStreamingAll(init.io, "flint 0.19.3\n");
         return 0;
     }
     if (args.len <= 3 and eql(u8, args[args.len - 1], "--help")) {
@@ -118,6 +120,10 @@ fn dispatch(init: std.process.Init) !u8 {
         };
         std.debug.print("{s} Flint project in {s}\n", .{ if (new) "Created" else "Initialized", dest });
         return 0;
+    }
+    if (eql(u8, command, "fmt")) {
+        if (args.len > 3 or (args.len == 3 and !eql(u8, args[2], "--check"))) return usage(command);
+        return formatProject(a, init.io, args.len == 3);
     }
     if (eql(u8, command, "clean")) {
         if (args.len != 2) return usage(command);
@@ -209,6 +215,45 @@ fn dispatch(init: std.process.Init) !u8 {
         for (session.cache.generations.items) |e| std.debug.print("generate.{s}={s}\n", .{ e.symbol, e.reason });
     }
     return result.status;
+}
+
+fn formatProject(a: std.mem.Allocator, io: std.Io, check: bool) !u8 {
+    const cwd = std.Io.Dir.cwd();
+    // Snapshot skips links below src, but follows the root directory itself.
+    const src = cwd.openDir(io, "src", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return error.MissingSourceDirectory,
+        else => return err,
+    };
+    src.close(io);
+    const disk = try flint.Snapshot.read(a, io);
+    var d = flint.Diagnostic{ .allocator = a };
+    _ = flint.parseManifest(&d, disk.manifest) catch |err| {
+        std.debug.print("{s}\n", .{if (d.message.len > 0) d.message else diagnostic(err)});
+        return 1;
+    };
+    // Finish syntax validation for the entire snapshot before the first write.
+    var edits: std.ArrayList(struct { path: Str, text: Str }) = .empty;
+    for (disk.files) |file| {
+        const text = flint.format(a, &d, file.path, file.text) catch |err| {
+            std.debug.print("{s}\n", .{if (d.message.len > 0) d.message else diagnostic(err)});
+            return 1;
+        };
+        if (!eql(u8, text, file.text)) try edits.append(a, .{ .path = file.path, .text = text });
+    }
+    for (edits.items) |edit| {
+        if (!check) {
+            const stat = try cwd.statFile(io, edit.path, .{ .follow_symlinks = false });
+            if (stat.kind != .file) return error.InvalidSource;
+            var tmp = try cwd.createFileAtomic(io, edit.path, .{ .replace = true, .permissions = .fromMode(0o600) });
+            defer tmp.deinit(io);
+            try tmp.file.writeStreamingAll(io, edit.text);
+            // Creation applies the process umask, which may remove group access.
+            try tmp.file.setPermissions(io, .fromMode(stat.permissions.toMode() & 0o777));
+            try tmp.replace(io);
+        }
+        try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "{s}\n", .{edit.path}));
+    }
+    return @intFromBool(check and edits.items.len != 0);
 }
 
 fn request(session: *flint.Session, a: std.mem.Allocator, line: Str) !flint.Report {
