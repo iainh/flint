@@ -283,6 +283,12 @@ flint run
 - [x] [Propagate changed contracts to their dependants](compiler/src/contracts.fl) without rescanning unrelated functions. Check both declaration orders and preserve diagnostics.
 - [x] [Share closures without captures](compiler/src/llvm.fl) and [repeat the matched comparison](bench/bootstrap.md) against Zig.
 
+## 0.18.2 · Reduce temporary list allocations
+
+- [x] [Map four items per temporary block](src/list.fl) while preserving callback order, shared tails and bounded stack use. Exercise [managed results](tests/bootstrap.py) and [long lists](tests/sales.py).
+- [x] Write [LLVM arguments](compiler/src/llvm.fl) directly and [sum per-row taxes](examples/sales/src/main.fl) without building intermediate lists.
+- [x] [Compare runtime, allocation traffic and peak memory](bench/bootstrap.md) on the unchanged list program and a large input.
+
 ## 0.19.0 · Edit, navigate and refactor Flint projects
 
 Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved files and check the result before saving. Introduce a type error, fix it and verify that the diagnostic clears. A separate CLI build must still see only saved sources. Use [Gleam’s language server](https://github.com/gleam-lang/gleam/tree/main/language-server) and [Tree-sitter support](https://github.com/gleam-lang/tree-sitter-gleam) as editor benchmarks. Keep Flint’s grammar independent.

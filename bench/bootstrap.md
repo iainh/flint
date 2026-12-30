@@ -1,5 +1,28 @@
 # Flint compiler comparison
 
+## 0.18.2 reduces allocations without reducing peak memory
+
+The unchanged [list program](programs/lists/src/main.fl) took 29% less time with `flint` and 37% less with `front`. [Map](../src/list.fl) stores four transformed values per temporary block before building the result. It still calls the callback from left to right and leaves the input untouched. Valgrind counted 814,152 allocations per run instead of 1,302,302 with either compiler. Cumulative requested bytes fell from 52.1 MB to 36.5 MB. Peak RSS barely changed: the program still holds the original list and the mapped result at the same time.
+
+Each time is the median / p95 in ms. The last column compares median peak RSS in KiB. The `flint` and `front` rows time the generated executables, excluding compilation.
+
+| Workload | 0.18.1 | 0.18.2 | Peak RSS, earlier → updated |
+|---|---:|---:|---:|
+| Map and fold, `flint` | 100.71 / 123.49 | 71.28 / 82.76 | 1,720 → 1,742 |
+| Map and fold, `front` | 100.18 / 122.94 | 63.35 / 79.56 | 1,736 → 1,798 |
+| Large list, `flint` | 170.59 / 212.94 | 143.34 / 167.32 | 62,592 → 62,646 |
+| Large list, `front` | 169.08 / 192.82 | 143.81 / 175.03 | 62,576 → 62,624 |
+| Single fold, `flint` | 28.69 / 34.51 | 28.14 / 35.71 | 1,662 → 1,692 |
+| Single fold, `front` | 28.90 / 34.71 | 29.55 / 34.53 | 1,694 → 1,696 |
+| Check compiler (`front --check`) | 431.56 / 493.26 | 414.28 / 479.39 | 17,298 → 17,576 |
+| Emit compiler IR (`front --llvm`) | 624.21 / 654.10 | 602.85 / 663.17 | 22,066 → 22,586 |
+
+For the large list, change 1,000 items × 650 rounds to 650,000 items × one round. The expected sum changes from 105893287500 to 211250325000. For the single-fold control, keep the original sizes and replace the map and fold with `list.fold(items, total, fn(acc, item) { acc + item * round })`. Both versions needed only 1,652 allocations. This rewrite interleaves callbacks, so use it only when the order is safe. Flint never applies it automatically.
+
+The [LLVM emitter](../compiler/src/llvm.fl) now writes arguments directly. Across both changes, `front --llvm` made 149,364 fewer allocations but used 520 KiB more peak RSS and had a slightly higher p95. Each compiler loaded its own library, so the emitted IR includes different implementations of `map`. With the library and project held fixed, both compilers emitted identical IR.
+
+The [raw samples](lists-182.csv) cover 20 shuffled pairs after one warm-up per case, with two workers on Linux x86-64. Each release built its programs once with `flint build --release` and a self-built `front --build`. The last two rows use the 0.18.1 compiler project as input. The [timing wrapper](bootstrap.py) checked output on each run and recorded peak RSS with GNU time. Allocation counts came from separate Valgrind runs.
+
 ## 0.18.1 checking improvements
 
 The final three optimizations came after the full build comparison below. These medians compare the earlier and updated 0.18.1 candidates on the same earlier compiler source, with two workers, one warm-up and 12 shuffled pairs per command. Peak RSS measures the process, including memory outside the heap. Neither `--check` nor `--llvm` runs Clang.
