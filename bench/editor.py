@@ -256,7 +256,7 @@ def measure_diagnostics(proc, path, source, module, version):
         send(proc, 'textDocument/didChange', {'textDocument': {'uri': file_uri, 'version': version},
                                               'contentChanges': [{'text': text}]})
 
-    samples = {'incomplete': []}
+    samples = {'incomplete': [], 'unchanged': []}
     for i in range(21):
         version += 1
         text = source + f'\nfn unfinished_editor_probe() -> Int {{ {version} + (\n'
@@ -267,6 +267,11 @@ def measure_diagnostics(proc, path, source, module, version):
         version += 1
         change(uri, version, source)
         diagnostic(proc, uri, version)
+        version += 1
+        start = perf_counter_ns()
+        change(uri, version, source)
+        diagnostic(proc, uri, version)
+        samples['unchanged'].append((perf_counter_ns() - start) / 1e6)
 
     if module:
         dependency = path.with_name(module + '.fl')
@@ -276,7 +281,7 @@ def measure_diagnostics(proc, path, source, module, version):
         send(proc, 'textDocument/didOpen', {'textDocument': {'uri': dep_uri, 'languageId': 'flint',
                                              'version': 1, 'text': signature + 'Int { 0 }\n'}})
         diagnostic(proc, dep_uri, 1)
-        samples.update({'two-unsaved': [], 'signature-error': [], 'signature-repair': []})
+        samples.update({'two-unsaved': [], 'second-caller': [], 'signature-error': [], 'signature-repair': []})
         dep_version = 1
         for i in range(21):
             version += 1
@@ -285,6 +290,12 @@ def measure_diagnostics(proc, path, source, module, version):
             change(uri, version, text)
             diagnostic(proc, uri, version)
             samples['two-unsaved'].append((perf_counter_ns() - start) / 1e6)
+            version += 1
+            text = source + f'\nfn editor_caller() -> Int {{ {module}.editor_signature() + {version} }}\n'
+            start = perf_counter_ns()
+            change(uri, version, text)
+            diagnostic(proc, uri, version)
+            samples['second-caller'].append((perf_counter_ns() - start) / 1e6)
             # Only the imported buffer changes. Both servers publish the
             # caller's new error (or its clearance) before the edited file.
             for kind, body in [('signature-error', f'Bool {{ {version} == 0 }}\n'),
@@ -395,7 +406,7 @@ if __name__ == '__main__':
     for compiler, _ in servers:
         report_environment(compiler)
     print('Warm timings: 1 warm-up + 20 samples. Rename is the first cross-file search, before references.')
-    print('Two-unsaved edits the caller; signature-error and signature-repair edit only its unsaved import.')
+    print('Two-unsaved and second-caller edit the caller twice; signature-error and signature-repair edit only its unsaved import.')
     print('After-edit: 3 unique edits per case/method;')
     print('independent sessions for definition, completion and semantic tokens; no preceding navigation request.')
     print('check_ms includes edit delivery and diagnostics; request_ms is the first request after diagnostics;')

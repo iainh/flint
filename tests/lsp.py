@@ -781,6 +781,26 @@ class LanguageServer(unittest.TestCase):
         self.diagnostics(middle, None, 'type mismatch')
         self.change(leaf, 5, good)
         self.diagnostics(middle, None)
+        self.diagnostics(leaf, 5)
+
+        # Returning to the caller promotes its dependencies. A second edit
+        # should check only that caller, not rebuild the entire project.
+        caller = main.read_text()
+        self.open(main, 1, caller)
+        self.diagnostics(main, 1)
+        self.change(main, 2, caller.replace('middle.value()', 'middle.value() + 7'))
+        self.diagnostics(main, 2)
+        report = self.request('flint/checkStats', textDocument={'uri': main.as_uri()})
+        self.assertEqual(report['checked'], 1)
+        self.change(leaf, 6, good.replace('pub ', ''))
+        self.diagnostics(middle, None, 'private')
+        self.change(leaf, 7, good)
+        self.diagnostics(middle, None)
+        self.diagnostics(leaf, 7)
+        self.change(main, 3, caller)
+        self.diagnostics(main, 3)
+        self.change(leaf, 8, good.replace('@no_suspend ', ''))
+        self.diagnostics(middle, None, '@no_suspend')
 
     def test_task_import_changes_unchanged_io_contract(self):
         main = self.src / 'main.fl'
@@ -814,6 +834,30 @@ class LanguageServer(unittest.TestCase):
             self.change(main, version + 1, good)
             self.diagnostics(dep, None)
             self.diagnostics(main, version + 1)
+
+        # Removing the call must also retire its worker-transfer check.
+        changed = good.replace('Box(Int)', 'Box(fn(Int) -> Int)')
+        self.change(main, 6, changed.replace('workers.run(Box(1))', 'Nil'))
+        self.diagnostics(main, 6)
+        self.change(main, 7, changed.replace('Box(1)', 'Box(id)'))
+        self.diagnostics(dep, None, 'shareable')
+
+    def test_resident_result_types(self):
+        main = self.src / 'main.fl'
+        source = ('fn first() -> Int { let n = 1 0 }\n'
+                  'fn keep() -> Result(Int, String) { Ok(7) }\n'
+                  'pub fn main() -> Int { case keep() { Ok(n) -> n Error(_) -> first() } }\n')
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        # Introduce another Result layout before the cached function, then
+        # change the cached signature without touching its caller.
+        edited = source.replace('let n = 1', 'let n = case True { True -> Ok(False) False -> Error(2) }')
+        self.change(main, 2, edited)
+        self.diagnostics(main, 2)
+        self.change(main, 3, edited.replace('Result(Int, String)', 'Result(Bool, String)').replace('Ok(7)', 'Ok(True)'))
+        self.diagnostics(main, 3, 'type mismatch')
+        self.change(main, 4, source)
+        self.diagnostics(main, 4)
 
     def test_utf16_and_recovery(self):
         main = self.src / 'main.fl'
