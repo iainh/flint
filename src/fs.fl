@@ -14,6 +14,10 @@ pub fn read_limit(path: String, limit: Int) -> Result(bytes.Bytes, String) {}
 @native_only @no_suspend
 pub fn write(path: String, data: bytes.Bytes) -> Result(Nil, String) {}
 
+// Atomically replace an existing regular file, keeping its rwx permissions.
+@native_only @no_suspend
+pub fn replace(path: String, data: bytes.Bytes) -> Result(Nil, String) {}
+
 // Exclude "." and ".." and sort names in UTF-8 byte order. An invalid
 // name fails the whole listing rather than hiding an entry.
 @native_only @no_suspend

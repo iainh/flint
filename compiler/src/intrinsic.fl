@@ -54,6 +54,7 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/fs.read" -> Ok("fl_fs_read")
     "flint/fs.read_limit" -> Ok("fl_fs_read_limit")
     "flint/fs.write" -> Ok("fl_fs_write")
+    "flint/fs.replace" -> Ok("fl_fs_replace")
     "flint/fs.list" -> Ok("fl_fs_list")
     "flint/fs.entries" -> Ok("fl_fs_entries")
     "flint/fs.entries_with_suffix" -> Ok("fl_fs_entries_with_suffix")

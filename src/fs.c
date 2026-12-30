@@ -103,10 +103,18 @@ Word fl_fs_read(Word path) {
     return fl_fs_read_limit(path, INT64_MAX);
 }
 
-Word fl_fs_write(Word path, Word data) {
+static Word write_file(Word path, Word data, int replace) {
     int error = check_path(path);
+    char tmp[PATH_MAX];
+    struct stat st;
+    if (!error && replace) {
+        if (lstat(fl_bytes(path), &st)) error = errno;
+        else if (!S_ISREG(st.st_mode)) error = EINVAL;
+        else if (snprintf(tmp, sizeof tmp, "%s.XXXXXX", fl_bytes(path)) >= (int)sizeof tmp)
+            error = ENAMETOOLONG;
+    }
     if (!error) {
-        int fd = open(fl_bytes(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+        int fd = replace ? mkstemp(tmp) : open(fl_bytes(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
         if (fd < 0) error = errno;
         size_t len = fl_length(data), offset = 0;
         while (!error && offset < len) {
@@ -115,14 +123,22 @@ Word fl_fs_write(Word path, Word data) {
             if (n <= 0) error = n ? errno : EIO;
             else offset += n;
         }
+        if (!error && replace && fchmod(fd, st.st_mode & 0777)) error = errno;
         // Linux close(2): report delayed write errors, but never retry a
         // close. Another thread may already have reused the descriptor.
         if (fd >= 0 && close(fd) && !error) error = errno;
+        if (replace && fd >= 0) {
+            if (!error && rename(tmp, fl_bytes(path))) error = errno;
+            if (error) unlink(tmp);
+        }
     }
     fl_drop(path);
     fl_drop(data);
     return result(error, 0);
 }
+
+Word fl_fs_write(Word path, Word data) { return write_file(path, data, 0); }
+Word fl_fs_replace(Word path, Word data) { return write_file(path, data, 1); }
 
 static int compare_names(const void *a, const void *b) {
     return strcmp(fl_bytes(*(const Word *)a), fl_bytes(*(const Word *)b));

@@ -70,6 +70,7 @@ Word fl_string_hash(Word text);
 Word fl_fs_read(Word path);
 Word fl_fs_read_limit(Word path, Word limit);
 Word fl_fs_write(Word path, Word data);
+Word fl_fs_replace(Word path, Word data);
 Word fl_fs_list(Word path);
 Word fl_fs_entries(Word path);
 Word fl_fs_entries_with_suffix(Word path, Word suffix);
