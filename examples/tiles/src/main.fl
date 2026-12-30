@@ -1,6 +1,5 @@
 import flint/array
 import flint/dict
-import flint/key
 import flint/set
 import raylib
 
@@ -47,8 +46,7 @@ pub fn main() -> Int {
   case raylib.ray_open() {
     False -> 1
     True -> {
-      let policy = key.int()
-      let board = Board(dict.new(policy), set.new(policy), array.new(48, 0))
+      let board = Board(dict.new(), set.new(), array.new(48, 0))
       loop(board, [], 0)
       raylib.ray_close()
       0

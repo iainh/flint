@@ -1353,13 +1353,11 @@ Gleam 1.19.2 returned `#(True, False)` for these comparisons. Both answers are u
 | Use | Proposed rule |
 |---|---|
 | One search or sort | Take an explicit predicate or comparison function. Two calls can choose differently. |
-| A hash table | Accept an opaque `Key(a)` policy containing `equal` and `hash` at construction. Keep it inside the table for every operation. Equal keys must hash alike and both operations must stay stable. The types alone can't prove either law. |
-| Combining tables | Compare policy identities before merging. [Rekey explicitly](#hash-collisions-and-changes-of-key-policy-need-different-rules) when they differ. `Table(User)` alone doesn't establish that two tables agree. Use distinct opaque wrappers if mixing must fail at compile time. |
+| A hash table | Use structural equality and derive the hash from the same type layout. For identity by user ID, store the ID as the key. |
+| Combining tables | Prefer the right value on duplicate keys or pass a function that combines the left and right values. |
 | A canonical operation across libraries | Consider a trait when callers repeatedly pass the same implementation. Keep an explicit alternative for local policies. |
 
-Require both stored `Key` callbacks to be shareable, [worker-safe](#blocking-c-calls-require-a-separate-placement-check) and `@no_suspend`. Reject a `hash` closure over an exclusive C context at construction. Publish that an immutable `Dict(k, v)` is shareable when its keys and values are shareable. A separately compiled function taking `d: Dict(Int, String)` can then run `task.all { dict.get(d, 1), dict.get(d, 2) }` without seeing how the dictionary was built.
-
-Make `Key` opaque. Construction gives the policy a fresh identity. Copies and derived collections keep it. Built-in integer equality uses one canonical policy. Never infer compatibility from matching types, code addresses or sample comparisons. Require a stable, reflexive, symmetric and transitive equality relation. For a given hash implementation and seed, equal keys must hash alike for as long as any version can observe them. Reject mutable policy state in safe constructors and property-test custom implementations.
+An immutable `Dict(k, v)` is shareable when its keys and values are shareable. The dictionary stores no callbacks. A function taking `d: Dict(Int, String)` can run `task.all { dict.get(d, 1), dict.get(d, 2) }` without seeing how the dictionary was built. Equal keys must hash alike across all snapshots. For example, `-0.0` and `0.0` compare equal, so the runtime hashes them both as zero.
 
 In OCaml 5.3.0 we applied [`Set.Make`](https://ocaml.org/manual/5.3/api/Set.Make.html) to two ordering modules. The same users produced a set of size one by ID and two by name. The compiler rejected `Ids.union ids names` because `Set.Make(ById).t` and `Set.Make(ByName).t` are distinct types. A record of functions alone doesn't give that guarantee.
 
@@ -2319,10 +2317,10 @@ Persistence means the caller can read or edit any saved version again. An undo h
 | `Vector(a)` | Radix tree with a short tail | Keep indexed snapshots. An edit copies shared nodes on its path. |
 | `OrderedMap(k, v)` | Separate balanced search tree | Traverse in key order or query a range. |
 
-For example, let `user_id_key` compare and hash integer IDs:
+For example, use integer IDs as keys:
 
 ```gleam
-let base = dict.insert(dict.new(user_id_key), 7, "reader")
+let base = dict.insert(dict.new(), 7, "reader")
 let draft = dict.insert(base, 7, "editor")
 let other = dict.delete(base, 7)
 #(dict.get(base, 7), dict.get(draft, 7), dict.get(other, 7))
@@ -2374,7 +2372,7 @@ With 16 snapshots and a C sum after every scattered edit, the flat array took **
 
 The partial integer sums combined exactly within range. Chunking can change floating-point results and can't satisfy an API that requires one pointer. Make `vector.to_array` explicit. Allow scoped chunk access for synchronous consumers that can process separate spans. Never let C retain a borrowed leaf.
 
-### Hash collisions and changes of key policy need different rules
+### Hash collisions and duplicate keys need different rules
 
 A [compressed hash-array mapped prefix tree (CHAMP)](https://ir.cwi.nl/pub/24029/24029B.pdf) uses a fragment of the hash to select a slot. Separate bitmaps identify entries and child nodes. Counting set bits below the slot locates it in packed storage. When two unequal keys select the same slot, descend until their hashes diverge or run out of bits. Collapse redundant singleton paths on deletion. Use the same machinery for sets without storing a value per key.
 
@@ -2382,9 +2380,7 @@ We made 64 independent one-key replacements from one 65,536-entry [Immer diction
 
 **Unequal keys with identical hashes must coexist.** Compare keys inside a collision bucket. With 2,048 distinct integers and a deliberately constant hash, building the dictionary took 2,096,128 equality calls. Looking up one missing key took 2,048. With a multiplicative hash the counts were 1,056 and zero for the same miss. Both preserved earlier versions through replacements and deletions. Use seeded built-in hashing for untrusted inputs. A seed can't repair a custom constant hash. Don't promise constant worst-case lookup.
 
-**Keys that become equal during conversion need an explicit conflict rule.** Store [section 16's `Key(k)` policy](#a-collection-must-remember-how-it-compares-keys) with each dictionary. Follow [Gleam's unordered dictionary](https://hexdocs.pm/gleam_stdlib/gleam/dict.html) and let the right side win on merge when both sides share the same equality policy. Rehash if seeds differ. Share whole subtrees only when their routing rules also agree.
-
-Compare [policy identities](#a-collection-must-remember-how-it-compares-keys) before merging. Different identities give `PolicyMismatch` even for two instances of the same closure code. Require explicit, fallible `rekey` into the destination policy. Return `DuplicateKey` without publishing a partial result if distinct source keys collapse. For matching identities but different seeds or routing layouts, rebuild under the destination's routing rules. A seed change alone never changes equality.
+**Keys that become equal during conversion need an explicit conflict rule.** Like [Gleam's unordered dictionary](https://hexdocs.pm/gleam_stdlib/gleam/dict.html), `dict.from_list` keeps the last value for each key. `dict.merge` prefers the right dictionary. `dict.combine` calls the supplied function with the left value first. If you transform keys before insertion, sort the source or resolve duplicates explicitly when the result must be deterministic.
 
 Test the same comparison function capturing 32 and 64. Keys 7 and 39 are distinct under integer equality and modulo 64 but equal modulo 32. When we reinserted both and let the last entry win, changing only the source hash seed made each value win 16 of 32 runs. Checking for duplicates detected all 32 conflicts. Use an [ordered map](https://ocaml.org/manual/5.3/api/Map.Make.html) or sort explicitly for reproducible compiler output.
 

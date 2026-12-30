@@ -1,6 +1,5 @@
 import core
 import flint/dict
-import flint/key
 import flint/list
 import flint/string
 import syntax
@@ -83,7 +82,7 @@ fn solve(edges: List(Edge), remaining: List(Edge), depths: Dict(String, Int)) ->
 // Inspect expanded fields: R(Id(a)) need not grow, while R(Alias(a))
 // can hide a larger argument behind a name imported from another module.
 pub fn check(data: List(syntax.Data), qualify: fn(String) -> String, fields: fn(String) -> List(core.Ty)) -> Result(Nil, syntax.Loc) {
-  let types = list.fold(data, dict.new(key.string()), fn(d, t) {
+  let types = list.fold(data, dict.new(), fn(d, t) {
     case t { syntax.Data(_, name, _, params, _, _) -> dict.insert(d, qualify(name), params) }
   })
   let graph = list.fold(data, Graph(types, []), fn(g, t) {
@@ -94,5 +93,5 @@ pub fn check(data: List(syntax.Data), qualify: fn(String) -> String, fields: fn(
       })
     }
   })
-  case graph { Graph(_, edges) -> solve(edges, edges, dict.new(key.string())) }
+  case graph { Graph(_, edges) -> solve(edges, edges, dict.new()) }
 }

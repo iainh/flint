@@ -108,7 +108,7 @@ const Concrete = struct {
 const Target = struct { mod: usize, name: Str };
 const Demand = struct { target: Target, depth: usize };
 const Event = union(enum) {
-    call: struct { target: Target, sig: Ty },
+    call: struct { target: Target, sig: Ty, loc: Loc },
     data: Ty,
     collection: struct { loc: Loc, ty: Ty },
     family: struct { loc: Loc, sig: Ty },
@@ -121,7 +121,7 @@ const Plan = struct {
 
     fn emit(plan: Plan, c: *Check, mod: usize) !void {
         for (plan.events) |event| switch (event) {
-            .call => |x| _ = try c.instance(c.target(x.target), x.sig),
+            .call => |x| _ = try c.instance(c.target(x.target), x.sig, x.loc),
             .data => |t| _ = try c.dataSuffix(t),
             .collection => |x| _ = try c.collectionId(x.loc, x.ty),
             .family => |x| _ = try c.family(x.loc, x.sig),
@@ -376,17 +376,12 @@ const Check = struct {
         return c.d.fail(loc, "unknown function '{s}.{s}'", .{ path, n });
     }
     // DESIGN §§15–16: use the same scheme for fresh constructor uses and
-    // concrete fields. The policy callbacks and trie must agree on k.
+    // concrete fields.
     fn ctorSig(c: *Check, name: Str, t: Ty) !Ty {
         if (tupleArity(name) != null) return c.ty("fn", try std.mem.concat(c.a, Ty, &.{ t.args, &.{t} }));
         const k = t.args[0];
         if (eq(name, "Cons")) return c.ty("fn", &.{ k, t, t });
-        if (eq(name, "KeyPolicy")) return c.ty("fn", &.{
-            try c.ty("fn", &.{ k, k, try c.atom("Bool") }),
-            try c.ty("fn", &.{ k, try c.atom("Int") }),
-            t,
-        });
-        if (eq(name, "DictRoot")) return c.ty("fn", &.{ try c.ty("Key", &.{k}), try c.ty("Trie", t.args), t });
+        if (eq(name, "DictRoot")) return c.ty("fn", &.{ try c.ty("Trie", t.args), t });
         if (eq(name, "Branch")) return c.ty("fn", &.{ t, t, t });
         if (eq(name, "Entry")) return c.ty("fn", &.{ try c.atom("Int"), k, t.args[1], t, t });
         if (eq(name, "SetRoot")) return c.ty("fn", &.{ try c.ty("Dict", &.{ k, try c.atom("Bool") }), t });
@@ -464,6 +459,7 @@ const Check = struct {
             const path = c.mods[f.mod].path;
             const name = f.decl.name;
             const external = eq(path, "<clang>") or eq(path, "<flint/task>") or
+                (eq(path, "<flint/dict>") and eq(name, "hash")) or
                 (eq(path, "<flint/lookup>") and eq(name, "exchange")) or
                 m.runtimeModule(path) != null or
                 (eq(path, "<sqlite>") and std.mem.startsWith(u8, name, "sql_")) or
@@ -483,6 +479,9 @@ const Check = struct {
         var last = f.decl.body;
         while (last.data == .block and last.data.block.len > 0) last = last.data.block[last.data.block.len - 1].value;
         try c.unify(last.loc, f.sig.result(), actual);
+        // A diverging entry point still needs a concrete, unmangled main.
+        if (f.sig.result().root().name.len == 0 and eq(f.decl.name, "main") and eq(c.mods[f.mod].name, "main"))
+            try c.unify(last.loc, f.sig.result(), try c.atom("Nil"));
         if (f.index == f.low) while (true) {
             const g = c.stack.pop().?;
             g.done = true;
@@ -504,12 +503,12 @@ const Check = struct {
             for (fields[0..v.fields.len]) |field| try c.transferable(loc, field, seen);
         }
     }
-    fn instance(c: *Check, f: *Function, sig: Ty) !Str {
+    fn instance(c: *Check, f: *Function, sig: Ty, loc: Loc) !Str {
         // Concrete targets are already in the initial work list.
-        if (c.events) |events| if (f.polymorphic) try events.append(c.a, .{ .call = .{ .target = f.id(), .sig = sig } });
+        if (c.events) |events| if (f.polymorphic) try events.append(c.a, .{ .call = .{ .target = f.id(), .sig = sig, .loc = loc } });
         for (f.instances.items) |inst| if (inst.sig.same(sig)) return inst.name;
         const name = if (f.sig.generic()) try fmt(c.a, "0spec{s}{s}", .{ try sig.identity(c.a), f.decl.name }) else f.decl.name;
-        const inst = Instance{ .f = f, .sig = sig, .name = name };
+        const inst = Instance{ .f = f, .sig = sig, .name = name, .caller = loc };
         try f.instances.append(c.a, inst);
         try c.work.append(c.a, inst);
         return name;
@@ -641,6 +640,11 @@ fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, dep
         try w.writeByte('L');
         return writeSchema(c, w, t.args[0], parent, depth + 1, equality);
     }
+    if (equality != null and (eq(t.name, "Dict") or eq(t.name, "Set"))) {
+        try w.writeByte(if (eq(t.name, "Dict")) 'M' else 'U');
+        for (t.args) |arg| try writeSchema(c, w, arg, parent, depth + 1, equality);
+        return;
+    }
     if (tupleArity(t.name) != null) {
         try w.writeByte('T');
         for (t.args) |field| try writeSchema(c, w, field, parent, depth + 1, equality);
@@ -687,7 +691,6 @@ fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, dep
 
 const Collection = enum {
     List,
-    Key,
     Dict,
     Trie,
     Set,
@@ -699,7 +702,6 @@ const Collection = enum {
     fn variants(kind: Collection) []const Str {
         return switch (kind) {
             .List => &.{ "Nil", "Cons" },
-            .Key => &.{"KeyPolicy"},
             .Dict => &.{"DictRoot"},
             .Trie => &.{ "Empty", "Branch", "Entry" },
             .Set => &.{"SetRoot"},
@@ -715,14 +717,14 @@ fn tupleArity(name: Str) ?usize {
     return std.fmt.parseUnsigned(usize, name[6..], 10) catch null;
 }
 fn trusted(path: Str) bool {
-    return eq(path, "<flint/key>") or eq(path, "<flint/dict>") or eq(path, "<flint/set>");
+    return eq(path, "<flint/dict>") or eq(path, "<flint/set>");
 }
 fn variantName(name: Str) Str {
     return if (std.mem.startsWith(u8, name, "List$")) name[5..] else name;
 }
 fn collectionCtor(path: Str, name: Str) ?Collection {
     if (eq(name, "List$Nil") or eq(name, "List$Cons")) return .List;
-    if (trusted(path)) for ([_]Collection{ .Key, .Dict, .Trie, .Set }) |kind| {
+    if (trusted(path)) for ([_]Collection{ .Dict, .Trie, .Set }) |kind| {
         for (kind.variants()) |variant| if (eq(name, variant)) return kind;
     };
     return null;
@@ -948,9 +950,9 @@ const Body = struct {
             },
             .call => |x| {
                 if (std.mem.startsWith(u8, x.name, "access$")) return b.access(e, x.name[7..], x.args[0]);
-                if (eq(x.name, "echo$") or eq(x.name, "assert$")) {
-                    // Failure never returns, so its type comes from the successful arm.
-                    const value = if (eq(x.name, "assert$")) try c.atom("") else try b.expr(x.args[0]);
+                if (eq(x.name, "echo$") or eq(x.name, "assert$") or eq(x.name, "panic$")) {
+                    // Failure never returns, so its type comes from the surrounding expression.
+                    const value = if (eq(x.name, "echo$")) try b.expr(x.args[0]) else try c.atom("");
                     if (x.args.len == 2) try c.unify(x.args[1].loc, try c.atom("String"), try b.expr(x.args[1]));
                     try b.f.uses.put(c.a, e, .{ .sig = value });
                     return value;
@@ -1115,6 +1117,7 @@ const Instance = struct {
     f: *Function,
     sig: Ty,
     name: Str,
+    caller: Loc,
     sub: Sub = .empty,
     next_closure: usize = 0,
 
@@ -1126,10 +1129,19 @@ const Instance = struct {
         for (params, 0..) |*p, i| p.ty = try c.ref(p.loc, inst.sig.args[i]);
         out.params = params;
         out.result = try c.ref(out.loc, inst.sig.result());
-        out.body = try inst.expr(c, out.body);
+        if (eq(c.mods[inst.f.mod].path, "<flint/dict>") and eq(inst.f.decl.name, "hash")) {
+            const item = try c.node(out.loc, .{ .name = params[0].name });
+            const layout = try c.node(out.loc, .{ .string = try schema(c, inst.sig.args[0], inst.caller) });
+            out.body = try c.node(out.loc, .{ .call = .{ .name = "hash$", .args = try c.a.dupe(Expr, &.{ item, layout }) } });
+        } else out.body = try inst.expr(c, out.body);
         try c.scopes[inst.f.mod].output.append(c.a, out);
     }
-    fn callee(c: *Check, loc: Loc, name: Str, use: Use, sig: Ty) !Str {
+    // Keep the user's call site through Set -> Dict -> trie helpers. Only
+    // specialization knows whether the concrete key supports equality.
+    fn sourceLoc(inst: *Instance, loc: Loc) Loc {
+        return if (trusted(loc.path)) inst.caller else loc;
+    }
+    fn callee(inst: *Instance, c: *Check, loc: Loc, name: Str, use: Use, sig: Ty) !Str {
         if (use.generic_ctor) return c.ctorRef(loc, name, sig.result());
         const target = use.target orelse return name;
         if (eq(c.mods[target.mod].path, "<flint/task>") and (eq(target.decl.name, "start") or std.mem.find(u8, target.decl.name, "map") != null)) {
@@ -1137,7 +1149,7 @@ const Instance = struct {
             defer seen.deinit(c.a);
             for (sig.args[1].args) |payload| try c.transferable(loc, payload, &seen);
         }
-        const n = try c.instance(target, sig);
+        const n = try c.instance(target, sig, inst.sourceLoc(loc));
         if (std.mem.findScalar(u8, name, '.')) |dot| return fmt(c.a, "{s}{s}", .{ name[0 .. dot + 1], n });
         return n;
     }
@@ -1173,7 +1185,7 @@ const Instance = struct {
         // Keep the lifted body in its lexical module. In particular the
         // original constructor reference still goes through sema's privacy
         // checks. Only the dispatcher receives a privileged generated name.
-        const body = if (e.data == .lambda) try inst.expr(c, e.data.lambda.body) else try c.node(loc, .{ .call = .{ .name = try callee(c, loc, e.data.name, use, sig), .args = args } });
+        const body = if (e.data == .lambda) try inst.expr(c, e.data.lambda.body) else try c.node(loc, .{ .call = .{ .name = try inst.callee(c, loc, e.data.name, use, sig), .args = args } });
         try c.scopes[inst.f.mod].output.append(c.a, .{ .loc = loc, .public = false, .name = lifted, .params = params, .result = try c.ref(loc, sig.result()), .body = body });
         const target = try fmt(c.a, "0:{s}.{s}", .{ c.mods[inst.f.mod].name, lifted });
         try fam.variants.append(c.a, .{ .loc = loc, .name = tag, .fields = fields });
@@ -1203,7 +1215,7 @@ const Instance = struct {
                 const use = inst.f.uses.get(e) orelse return e;
                 if (use.target != null and use.target.?.decl.constant) {
                     const sig = try c.substitute(use.sig, &inst.sub, true);
-                    return c.node(loc, .{ .call = .{ .name = try callee(c, loc, e.data.name, use, sig), .args = &.{} } });
+                    return c.node(loc, .{ .call = .{ .name = try inst.callee(c, loc, e.data.name, use, sig), .args = &.{} } });
                 }
                 if (use.generic_ctor and use.sig.args.len == 1) {
                     const t = try c.substitute(use.sig.result(), &inst.sub, true);
@@ -1231,31 +1243,31 @@ const Instance = struct {
                         else
                             try inst.expr(c, field);
                     }
-                    const result = try c.node(loc, .{ .call = .{ .name = try callee(c, loc, x.name, use, sig), .args = args } });
+                    const result = try c.node(loc, .{ .call = .{ .name = try inst.callee(c, loc, x.name, use, sig), .args = args } });
                     return c.node(loc, .{ .block = try c.a.dupe(m.Statement, &.{
                         .{ .loc = loc, .binding = "0record", .value = base },
                         .{ .loc = loc, .binding = null, .value = result },
                     }) });
                 }
-                if (eq(x.name, "echo$") or eq(x.name, "assert$")) {
+                if (eq(x.name, "echo$") or eq(x.name, "assert$") or eq(x.name, "panic$")) {
                     const echo = eq(x.name, "echo$");
                     const args = try c.a.alloc(Expr, if (echo) 4 else 3);
                     args[0] = try inst.expr(c, x.args[0]);
                     args[1] = if (x.args.len == 2) try inst.expr(c, x.args[1]) else try c.node(loc, .{ .string = "" });
                     args[2] = try c.node(loc, .{ .string = try fmt(c.a, "{s}:{d}", .{ loc.path, loc.line }) });
                     if (echo) args[3] = try c.node(loc, .{ .string = try schema(c, sig, null) });
-                    return c.node(loc, .{ .call = .{ .name = x.name, .args = args } });
+                    return c.node(loc, .{ .call = .{ .name = x.name, .args = args, .failure_result = if (echo) null else try c.ref(loc, sig) } });
                 }
                 const constant = use.target != null and use.target.?.decl.constant;
                 const args = try c.a.alloc(Expr, x.args.len + @as(usize, @intFromBool(use.local or constant)));
                 const name = if (use.local or constant) blk: {
                     args[0] = if (constant)
-                        try c.node(loc, .{ .call = .{ .name = try callee(c, loc, x.name, use, sig), .args = &.{} } })
+                        try c.node(loc, .{ .call = .{ .name = try inst.callee(c, loc, x.name, use, sig), .args = &.{} } })
                     else
                         try c.node(loc, .{ .name = x.name });
                     const callable = if (constant) sig.result() else sig;
                     break :blk try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, callable)).apply});
-                } else try callee(c, loc, x.name, use, sig);
+                } else try inst.callee(c, loc, x.name, use, sig);
                 for (x.args, args[args.len - x.args.len ..]) |v, *arg| arg.* = try inst.expr(c, v);
                 return c.node(loc, .{ .call = .{ .name = name, .args = args } });
             },
@@ -1265,7 +1277,7 @@ const Instance = struct {
                 if (inst.f.uses.get(e)) |use| {
                     const t = try c.substitute(use.sig, &inst.sub, true);
                     if (m.primitive(t.name) == null)
-                        op.schema = .{ .layout = try schema(c, t, loc), .ty = try c.ref(loc, t) };
+                        op.schema = .{ .layout = try schema(c, t, inst.sourceLoc(loc)), .ty = try c.ref(loc, t) };
                 }
                 op.lhs = try inst.expr(c, x.lhs);
                 op.rhs = try inst.expr(c, x.rhs);
@@ -1426,7 +1438,7 @@ fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, 
             // Nil instances would emit an unused dispatcher per operation.
             if (generic and eq(modules[f.mod].path, "<flint/task>")) continue;
             var sub: Sub = .empty;
-            _ = try c.instance(f, try c.substitute(f.sig, &sub, true));
+            _ = try c.instance(f, try c.substitute(f.sig, &sub, true), f.decl.loc);
         };
         while (next < c.work.items.len) : (next += 1) {
             var inst = c.work.items[next];
@@ -1811,53 +1823,61 @@ test "list constraints, element visibility and nested coverage" {
     try std.testing.expect(std.mem.find(u8, d.message, "non-exhaustive") != null);
 }
 
-test "collection helpers specialize nested trie patterns and policy callbacks" {
+test "collection helpers specialize nested trie patterns and structural hashes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var d = m.Diagnostic{ .allocator = a };
     const parse = @import("parser.zig").parse;
-    const key = try parse(a, &d, "flint/key", "<flint/key>",
-        \\pub fn make(equal: fn(k, k) -> Bool, hash: fn(k) -> Int) -> Key(k) { KeyPolicy(equal, hash) }
-    );
     const dict = try parse(a, &d, "flint/dict", "<flint/dict>",
-        \\pub fn single(policy: Key(k), x: k, y: v) -> Dict(k, v) {
-        \\  case policy { KeyPolicy(_, hash) -> DictRoot(policy, Branch(Entry(hash(x), x, y, Empty), Empty)) }
+        \\@no_suspend fn hash(item: k) -> Int {}
+        \\pub fn single(x: k, y: v) -> Dict(k, v) {
+        \\  DictRoot(Branch(Entry(hash(x), x, y, Empty), Empty))
         \\}
         \\pub fn first(d: Dict(k, v), fallback: v) -> v {
         \\  case d {
-        \\    DictRoot(_, Branch(Entry(_, _, value, Empty), Empty)) -> value
+        \\    DictRoot(Branch(Entry(_, _, value, Empty), Empty)) -> value
         \\    _ -> fallback
         \\  }
         \\}
     );
     const set = try parse(a, &d, "flint/set", "<flint/set>",
         \\import flint/dict
-        \\pub fn single(policy: Key(k), x: k) -> Set(k) { SetRoot(dict.single(policy, x, True)) }
+        \\fn check(d: dict.Dict(Int, Bool)) -> Dict(Int, Bool) { d }
+        \\pub fn single(x: k) -> Set(k) { SetRoot(dict.single(x, True)) }
     );
     const main = try parse(a, &d, "main", "main.fl",
-        \\import flint/key
-        \\import flint/dict
-        \\import flint/set
+        \\import flint/dict.{type Dict as Map}
+        \\import flint/set.{type Set}
         \\pub fn main() -> Int {
-        \\  let policy = key.make(fn(x, y) { x == y }, fn(x) { x + 1 })
-        \\  set.single(policy, 2)
-        \\  dict.first(dict.single(policy, 3, ["value"]), [])
-        \\  dict.first(dict.single(policy, 4, 9), 0)
+        \\  let s: set.Set(Int) = set.single(2)
+        \\  let d: Map(Int, Set(Int)) = dict.single(1, s)
+        \\  set.single(d)
+        \\  dict.first(dict.single(#(3.0, ["key"]), ["value"]), [])
+        \\  dict.first(dict.single(4, 9), 0)
         \\}
     );
-    _ = try @import("sema.zig").lower(a, &d, try lower(a, &d, &.{ main, key, dict, set }));
+    const p = try @import("sema.zig").lower(a, &d, try lower(a, &d, &.{ main, dict, set }));
+    for ([_]Str{ "I", "TGLS;", "MIUI" }) |layout| {
+        for (p.functions) |f| {
+            const insts = f.blocks[0].insts;
+            if (insts.len != 2 or insts[0].op != .literal or !eq(insts[0].op.literal, layout)) continue;
+            try std.testing.expectEqualStrings("fl_hash", insts[1].op.call.target.foreign);
+            break;
+        } else return error.MissingHash;
+    }
     for ([_]Str{
         "fn bad(x: Trie(Int, Bool)) { x }",
         "fn bad(x: Dict(Int)) { x }",
-        "fn bad(x) { case x { DictRoot(_, _) -> 1 } }",
-        "import flint/dict\nfn bad(x) { case x { dict.DictRoot(_, _) -> 1 } }",
-        "import flint/key\nfn bad() { key.KeyPolicy }",
+        "fn bad(x) { case x { DictRoot(_) -> 1 } }",
+        "import flint/dict\nfn bad(x) { case x { dict.DictRoot(_) -> 1 } }",
+        "import flint/dict\nfn bad() { dict.hash(1) }",
+        "import flint/dict\nfn bad() { dict.single(fn() { 1 }, 0) }",
         "fn bad() { Empty }",
         "fn bad() { ArrayBox }",
     }) |source| {
         const bad = try parse(a, &d, "main", "main.fl", source);
-        try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{ bad, key, dict }));
+        try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{ bad, dict }));
     }
 }
 

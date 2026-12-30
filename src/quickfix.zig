@@ -118,7 +118,7 @@ const Fixes = struct {
         if (!q.selected(t.range) or !eq(t.text, name)) return;
         if (is_type) {
             if (!std.ascii.isUpper(name[0]) or q.file.types.contains(name) or q.file.values.contains(name)) return;
-            for ([_]Str{ "Int", "Float", "String", "Bool", "Nil", "List", "Result", "Set", "Key", "Dict", "Trie" }) |builtin| if (eq(name, builtin)) return;
+            for ([_]Str{ "Int", "Float", "String", "Bool", "Nil", "List", "Result", "Set", "Dict", "Trie" }) |builtin| if (eq(name, builtin)) return;
         } else {
             if (!std.ascii.isLower(name[0]) or q.file.values.contains(name)) return;
             for (q.idx.occurrences.items) |occ| if (eq(occ.location.uri, q.file.uri) and occ.location.range.contains(t.range.start)) return;

@@ -557,7 +557,8 @@ struct EchoType { const char *layout; const EchoType *parent; };
 static const char *skip_layout(const char *p) {
     switch (*p++) {
     case ':': return skip_layout(strchr(p, ':') + 1);
-    case 'L': return skip_layout(p);
+    case 'M': return skip_layout(skip_layout(p));
+    case 'L': case 'U': return skip_layout(p);
     case 'T':
         while (*p != ';') p = skip_layout(p);
         return p + 1;
@@ -576,8 +577,11 @@ static const char *skip_layout(const char *p) {
 // Resolve recursion against the finite type layout, never the depth of a value.
 static void resolve_refs(const char *root, const char *p, const EchoType *parent, const char **refs) {
     if (*p == ':') p = strchr(p + 1, ':') + 1;
-    while (*p == 'L') p++;
-    if (*p == 'R') {
+    while (*p == 'L' || *p == 'U') p++;
+    if (*p == 'M') {
+        resolve_refs(root, p + 1, parent, refs);
+        resolve_refs(root, skip_layout(p + 1), parent, refs);
+    } else if (*p == 'R') {
         for (int i = atoi(p + 1); i > 0; i--) parent = parent->parent;
         refs[p - root] = parent->layout;
     } else if (*p == 'D' || *p == 'T') {
@@ -594,15 +598,50 @@ static void resolve_refs(const char *root, const char *p, const EchoType *parent
     }
 }
 
-Word fl_equal(Word a, Word b, Word schema) {
-    typedef struct { Word x, y; const char *layout; } Pair;
+static uint64_t string_hash(Word text) {
+    // RFC 9923 §2: FNV-1a over the same bytes that fl_str_eq compares.
+    const unsigned char *bytes = (const unsigned char *)fl_bytes(text);
+    Word len = fl_length(text);
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (Word i = 0; i < len; i++) hash = (hash ^ bytes[i]) * UINT64_C(1099511628211);
+    return hash;
+}
+
+Word fl_string_hash(Word text) {
+    Word hash = (Word)string_hash(text);
+    fl_drop(text);
+    return hash;
+}
+
+typedef struct { Word x, y; const char *layout; int trie; } Pair;
+typedef struct { Pair local[32], *items; size_t used, capacity; } Pairs;
+
+static void push_pair(Pairs *s, Word x, Word y, const char *layout, int trie) {
+    if (s->used == s->capacity) {
+        s->capacity *= 2;
+        Pair *next = malloc(s->capacity * sizeof(Pair));
+        if (!next) fl_trap("runtime", 0, 0, "out of memory");
+        memcpy(next, s->items, s->used * sizeof(Pair));
+        if (s->items != s->local) free(s->items);
+        s->items = next;
+    }
+    s->items[s->used++] = (Pair){x, y, layout, trie};
+}
+
+// Walk borrowed fields in the same order for equality and hashing. Only
+// collision buckets need a separate key comparison to match unordered entries.
+static Word structural(Word a, Word b, Word schema, const char *layout, int hashing) {
     const char *root = fl_bytes(schema);
     const char **refs = NULL;
-    Pair local[32] = {{a, b, root}}, *stack = local;
-    size_t used = 1, capacity = 32;
+    Pairs stack;
+    stack.items = stack.local;
+    stack.capacity = 32;
+    stack.used = 0;
+    push_pair(&stack, a, b, layout, 0);
     Word equal = 1;
-    while (used && equal) {
-        Pair pair = stack[--used];
+    uint64_t hash = 0;
+    while (stack.used && equal) {
+        Pair pair = stack.items[--stack.used];
         Word x = pair.x, y = pair.y;
         const char *p = pair.layout;
         if (*p == ':') p = strchr(p + 1, ':') + 1;
@@ -614,12 +653,65 @@ Word fl_equal(Word a, Word b, Word schema) {
             }
             p = refs[p - root];
         }
+        if (*p == 'M' || *p == 'U') {
+            // DictRoot(Trie), SetRoot(DictRoot(Trie)). Branches are canonical
+            // by hash bit; only entries with the same full hash can permute.
+            if (!pair.trie) {
+                for (int i = *p == 'U' ? 2 : 1; i; i--) {
+                    x = fl_field_borrow(x, 0);
+                    if (!hashing) y = fl_field_borrow(y, 0);
+                }
+            }
+            Word tag = fl_tag(x);
+            if (!hashing && tag != fl_tag(y)) { equal = 0; break; }
+            if (hashing) hash = (hash ^ tag) * UINT64_C(1099511628211);
+            if (tag == 0) continue;
+            if (tag == 1) {
+                for (int i = 1; i >= 0; i--)
+                    push_pair(&stack, fl_field_borrow(x, i), hashing ? 0 : fl_field_borrow(y, i), p, 1);
+                continue;
+            }
+            const char *key = p + 1, *value = *p == 'M' ? skip_layout(key) : NULL;
+            Word h = fl_field_borrow(x, 0);
+            if (!hashing && h != fl_field_borrow(y, 0)) { equal = 0; break; }
+            if (!fl_tag(fl_field_borrow(x, 3)) && (hashing || !fl_tag(fl_field_borrow(y, 3)))) {
+                if (hashing) hash = (hash ^ h) * UINT64_C(1099511628211);
+                else push_pair(&stack, fl_field_borrow(x, 1), fl_field_borrow(y, 1), key, 0);
+                if (value) push_pair(&stack, fl_field_borrow(x, 2), hashing ? 0 : fl_field_borrow(y, 2), value, 0);
+                continue;
+            }
+            // Hash a collision bucket by its shared hash and cardinality.
+            // Comparing still checks every binding, regardless of list order.
+            Word remaining = y;
+            for (; fl_tag(x); x = fl_field_borrow(x, 3)) {
+                if (hashing) { hash = (hash ^ h) * UINT64_C(1099511628211); continue; }
+                Word match = y;
+                while (fl_tag(match) && !structural(fl_field_borrow(x, 1), fl_field_borrow(match, 1), schema, key, 0))
+                    match = fl_field_borrow(match, 3);
+                if (!fl_tag(match) || !fl_tag(remaining)) { equal = 0; break; }
+                remaining = fl_field_borrow(remaining, 3);
+                if (value) push_pair(&stack, fl_field_borrow(x, 2), fl_field_borrow(match, 2), value, 0);
+            }
+            if (!hashing && fl_tag(remaining)) equal = 0;
+            continue;
+        }
+        if (hashing) {
+            uint64_t part = (uint64_t)x;
+            switch (*p) {
+            case 'G': if (as_float(x) == 0) part = 0; break;
+            case 'S': case 'Y': part = string_hash(x); break;
+            case 'L': case 'D': part = fl_tag(x); break;
+            case 'T': part = 0; break;
+            }
+            hash = (hash ^ part) * UINT64_C(1099511628211);
+            if (*p != 'L' && *p != 'D' && *p != 'T') continue;
+        }
         switch (*p++) {
         case 'G': equal = fl_float_eq(x, y); break;
         case 'S': case 'Y': equal = fl_str_eq_borrow(x, y); break;
         case 'L': case 'D': case 'T': {
             char kind = p[-1];
-            if (kind != 'T' && fl_tag(x) != fl_tag(y)) { equal = 0; break; }
+            if (!hashing && kind != 'T' && fl_tag(x) != fl_tag(y)) { equal = 0; break; }
             if (kind == 'L' && !fl_tag(x)) break;
             if (kind == 'D') {
                 for (Word tag = fl_tag(x); tag > 0; tag--) {
@@ -629,37 +721,51 @@ Word fl_equal(Word a, Word b, Word schema) {
                 }
                 p = strchr(p, '(') + 1;
             }
-            size_t start = used;
+            size_t start = stack.used;
             for (Word i = 0; kind == 'L' ? i < 2 : *p != (kind == 'D' ? ')' : ';'); i++) {
-                if (used == capacity) {
-                    capacity *= 2;
-                    Pair *next = malloc(capacity * sizeof(Pair));
-                    if (!next) fl_trap("runtime", 0, 0, "out of memory");
-                    memcpy(next, stack, used * sizeof(Pair));
-                    if (stack != local) free(stack);
-                    stack = next;
-                }
-                stack[used++] = (Pair){fl_field_borrow(x, i), fl_field_borrow(y, i), p};
+                push_pair(&stack, fl_field_borrow(x, i), hashing ? 0 : fl_field_borrow(y, i), p, 0);
                 if (kind != 'L') p = skip_layout(p);
                 else if (!i) p--;
             }
             // Visit the head before the tail, keeping flat lists constant-space.
-            for (size_t i = 0; i < (used - start) / 2; i++) {
-                Pair tmp = stack[start + i];
-                stack[start + i] = stack[used - 1 - i];
-                stack[used - 1 - i] = tmp;
+            for (size_t i = 0; i < (stack.used - start) / 2; i++) {
+                Pair tmp = stack.items[start + i];
+                stack.items[start + i] = stack.items[stack.used - 1 - i];
+                stack.items[stack.used - 1 - i] = tmp;
             }
             break;
         }
         default: equal = x == y; break;
         }
     }
-    if (stack != local) free(stack);
+    if (stack.items != stack.local) free(stack.items);
     free(refs);
+    return hashing ? (Word)hash : equal;
+}
+
+Word fl_equal(Word a, Word b, Word schema) {
+    Word equal = structural(a, b, schema, fl_bytes(schema), 0);
     fl_drop(a);
     fl_drop(b);
     fl_drop(schema);
     return equal;
+}
+
+Word fl_hash(Word item, Word schema) {
+    // Avoid the traversal stack for the compiler's string and integer maps.
+    char kind = *fl_bytes(schema);
+    switch (kind) {
+    case 'S': case 'Y': fl_drop(schema); return fl_string_hash(item);
+    case 'G': if (as_float(item) == 0) item = 0; break;
+    case 'I': case 'B': case 'N': break;
+    default: {
+        Word hash = structural(item, 0, schema, fl_bytes(schema), 1);
+        fl_drop(item);
+        item = hash;
+    }
+    }
+    fl_drop(schema);
+    return item;
 }
 
 static void echo_float(double x) {
@@ -788,20 +894,28 @@ static void inspect(Word value, const char *p, const EchoType *parent, unsigned 
     }
 }
 
-_Noreturn Word fl_assert_fail(Word test, Word message, Word location) {
+static _Noreturn void fail(Word text, Word message, Word location, const char *prefix) {
     flockfile(stderr);
-    fprintf(stderr, "%s: assertion failed: ", fl_bytes(location));
-    fwrite(fl_bytes(test), 1, (size_t)fl_length(test), stderr);
+    fprintf(stderr, "%s: %s", fl_bytes(location), prefix);
+    fwrite(fl_bytes(text), 1, (size_t)fl_length(text), stderr);
     if (fl_length(message)) {
         fputs(": ", stderr);
         fwrite(fl_bytes(message), 1, (size_t)fl_length(message), stderr);
     }
     fputc('\n', stderr);
     funlockfile(stderr);
-    fl_drop(test);
+    fl_drop(text);
     fl_drop(message);
     fl_drop(location);
     exit(70);
+}
+
+_Noreturn Word fl_panic(Word kind, Word message, Word location) {
+    fail(kind, message, location, "");
+}
+
+_Noreturn Word fl_assert_fail(Word test, Word message, Word location) {
+    fail(test, message, location, "assertion failed: ");
 }
 
 Word fl_echo(Word value, Word message, Word location, Word schema) {

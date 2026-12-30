@@ -98,7 +98,7 @@ pub const Lexer = struct {
             'a'...'z', 'A'...'Z', '_' => {
                 while (l.rest.len != 0 and (std.ascii.isAlphanumeric(l.rest[0]) or l.rest[0] == '_')) try l.skip();
                 t.kind = .name;
-                inline for (.{ "import", "pub", "opaque", "type", "const", "fn", "case", "let", "assert", "use", "unsafe" }) |word| {
+                inline for (.{ "import", "pub", "opaque", "type", "const", "fn", "case", "let", "assert", "use", "unsafe", "panic", "todo" }) |word| {
                     if (eql(u8, start[0 .. start.len - l.rest.len], word)) t.kind = .symbol;
                 }
             },
@@ -205,7 +205,7 @@ pub fn parseModule(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: 
             while (p.tok.kind != .eof and !p.at("import") and !p.at("pub") and !p.at("type") and !p.at("const") and !p.at("fn") and !p.at("@")) try p.advance();
         };
     }
-    return .{ .name = name, .path = path, .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args };
+    return .{ .name = name, .path = path, .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args, .todos = p.todos.items };
 }
 
 const Declarations = struct {
@@ -271,6 +271,7 @@ const Parser = struct {
     depth: usize = 0,
     tasks: []const model.Import = &.{},
     named_args: bool = false,
+    todos: List(Loc) = .empty,
     recover: bool = false,
 
     const max_depth = 256;
@@ -504,6 +505,7 @@ const Parser = struct {
             .params = params,
             .result = if (try p.take("->")) try p.typeRef() else null,
             .body = try p.block(eql(u8, name.loc.path, "<flint/task>") or eql(u8, name.loc.path, "<flint/lookup>") or attrs.no_suspend and ((!public and attrs.native_only) or
+                (!public and eql(u8, name.loc.path, "<flint/dict>") and eql(u8, name.text, "hash")) or
                 model.runtimeModule(name.loc.path) != null or eql(u8, name.loc.path, "<flint/array>") or eql(u8, name.loc.path, "<raylib>"))),
             .native_only = attrs.native_only,
             .no_suspend = attrs.no_suspend,
@@ -533,9 +535,13 @@ const Parser = struct {
     fn assertionFailure(p: *Parser, loc: Loc, source: Str) Error!*const Expr {
         const length = source.len -| (p.lexer.rest.len + p.tok.text.len);
         const test_text = std.mem.trim(u8, source[0..length], " \t\r\n");
-        const message = if (try p.take("as")) try p.binary(9) else try p.node(loc, .{ .string = "" });
-        const values = try p.a.dupe(*const Expr, &.{ try p.node(loc, .{ .string = test_text }), message });
-        return p.node(loc, .{ .call = .{ .name = "assert$", .args = values } });
+        return p.failureExpr(loc, "assert$", test_text, "");
+    }
+
+    fn failureExpr(p: *Parser, loc: Loc, name: Str, kind: Str, default_message: Str) Error!*const Expr {
+        const message = if (try p.take("as")) try p.binary(9) else try p.node(loc, .{ .string = default_message });
+        const values = try p.a.dupe(*const Expr, &.{ try p.node(loc, .{ .string = kind }), message });
+        return p.node(loc, .{ .call = .{ .name = name, .args = values } });
     }
 
     fn statements(p: *Parser, loc: Loc) Error!*const Expr {
@@ -562,7 +568,7 @@ const Parser = struct {
                 };
                 try p.expect("<-");
                 const provider = try p.expression();
-                if (provider.data != .call) return p.lexer.d.fail(provider.loc, "expected a call after '<-'", .{});
+                if (provider.data != .call or eql(u8, provider.data.call.name, "panic$")) return p.lexer.d.fail(provider.loc, "expected a call after '<-'", .{});
                 const call = provider.data.call;
                 const body = try p.statements(p.tok.loc);
                 const callback = try p.node(start, .{ .lambda = .{ .params = params.items, .body = body } });
@@ -950,6 +956,13 @@ const Parser = struct {
 
     fn primary(p: *Parser) Error!*const Expr {
         const loc = p.tok.loc;
+        if (p.at("panic") or p.at("todo")) {
+            const kind = p.tok.text;
+            const todo = p.at("todo");
+            if (todo) try p.todos.append(p.a, loc);
+            try p.advance();
+            return p.failureExpr(loc, "panic$", kind, if (todo) "`todo` expression evaluated. This code has not yet been implemented." else "`panic` expression evaluated.");
+        }
         if (try p.take("echo")) return p.echoExpr(loc, try p.expression());
         if (try p.take("#")) return p.tuple(loc, *const Expr, try p.args(*const Expr, expression));
         if (try p.take("[")) return p.list(loc, *const Expr, expression);

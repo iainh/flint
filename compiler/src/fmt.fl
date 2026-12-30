@@ -2,7 +2,6 @@ import flint/bytes
 import flint/dict
 import flint/fs
 import flint/io
-import flint/key
 import flint/list
 import flint/result
 import flint/string
@@ -36,7 +35,7 @@ fn changes(manifest: String) -> Result(List(Edit), String) {
   case list.fold(entries, False, fn(found, name) { case name { "src/" -> True _ -> found } }) {
     False -> Error("src: expected a directory, not a link")
     True -> {
-      use files <- result.try(source.read("", dict.new(key.string())))
+      use files <- result.try(source.read("", dict.new()))
       prepare(files, [])
     }
   }

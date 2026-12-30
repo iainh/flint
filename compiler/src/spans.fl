@@ -1,6 +1,5 @@
 import flint/bytes
 import flint/dict
-import flint/key
 import flint/list
 import flint/string
 import lexer
@@ -120,6 +119,6 @@ fn lines(xs: List(String), n: Int, rows: Dict(Int, String)) -> Dict(Int, String)
 }
 
 pub fn read(text: String) -> Layout {
-  let rows = lines(string.split(text, "\n"), 1, dict.new(key.int()))
-  scan(lexer.scan(bytes.from_string(text)), Layout(rows, dict.new(key.int()), dict.new(key.int()), []), [], 0, syntax.Loc(1, 1))
+  let rows = lines(string.split(text, "\n"), 1, dict.new())
+  scan(lexer.scan(bytes.from_string(text)), Layout(rows, dict.new(), dict.new(), []), [], 0, syntax.Loc(1, 1))
 }

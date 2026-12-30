@@ -64,7 +64,7 @@ This program prints its own size in bytes. [Bytes](src/bytes.fl) and [strings](s
 
 Use `bytes.get(data, i)` for a `Result` or `bytes.get_or(data, i, -1)` to read without allocating one. The latter returns 0 through 255 for a valid offset and the supplied fallback otherwise. The Flint lexer uses −1 so it can distinguish the end of input from a zero byte.
 
-Use `key.string()` for a dictionary of identifiers and a [writer](src/writer.fl) to build output one piece at a time. Each `writer.write` returns a new value, so you can reuse a saved prefix without changing it.
+Use `dict.new()` for a dictionary of identifiers and a [writer](src/writer.fl) to build output one piece at a time. Each `writer.write` returns a new value, so you can reuse a saved prefix without changing it.
 
 `process.run("cc", ["-c", "my file.c"])` passes the filename as one argument without a shell. It reads stdin from `/dev/null` and captures both output streams as bytes in memory. [The result](src/process.fl) distinguishes launch errors from exit codes and negative signal numbers. Use `flint run` for arguments, filesystem access and subprocesses. These operations require native execution and cannot run on CPU workers.
 
@@ -172,7 +172,9 @@ Import `flint/array` for `array.new(length, initial)`, `length`, `get` and `set`
 
 Use `array.set_or_keep(items, index, value)` when you want the updated array on success and the original array on a bounds error. If this call is the last use of an unshared array, native code can update one slot in place. Keeping `items` for a separate `Error` branch forces a copy even on success.
 
-Import `flint/key`, `flint/dict` and `flint/set` to create collections with `dict.new(key.int())` or `set.new(key.int())`. Both support `insert` and `delete`. Use `dict.get` for a `Result` or `set.contains` for a `Bool`. Each collection keeps its policy across edits. For custom keys, call `key.new(equal, hash)` directly with worker-safe functions that cannot suspend. They can capture shareable values such as an `Int` modulus, but cannot retain a borrow or a SQLite statement. Equal keys must hash alike and callbacks must give stable answers. Flint checks the callback restrictions, but you must uphold those two laws. See the [collision and history tests](tests/persistent.py).
+Import `flint/dict` or `flint/set` and start with `dict.new()` or `set.new()`. Each `insert` or `delete` returns a new collection. Use `dict.get` for a `Result` or `set.contains` for a `Bool`. Keys use structural equality and hashing, so two independently built values can identify the same entry. For a custom comparison such as matching users by ID, use the ID as the key.
+
+`dict.from_list([#("Ada", 1), #("Ada", 2)])` keeps the last value, so `dict.get` returns `Ok(2)` for `"Ada"`. `dict.merge(left, right)` prefers the right value. Use `dict.combine(left, right, fn(old, new) { old + new })` to decide how to combine duplicates. `dict.to_list` and `dict.fold` make no guarantee about traversal order. See the [dictionary functions](src/dict.fl) and [snapshot tests](tests/persistent.py).
 
 ## Call C or export a library
 
@@ -418,6 +420,8 @@ fn route(method: String, path: String) -> String {
 Each alternative must bind the same names at the same types. If the guard fails, matching continues. Guards can use comparisons, arithmetic, `!`, `&&` and `||`, but cannot call functions. The boolean operators `&&` and `||` skip their right operand when the left determines the answer.
 
 Use `let assert [first, ..] = items as "expected an item"` when a mismatch should stop the program. Use `assert first > 0` to check a boolean condition. Both forms evaluate the subject once and the optional `as` message only on failure. A failed assertion prints the file, line, expression and any message to stderr and exits with status 70.
+
+`panic as "invalid state"` stops the program immediately. `todo` marks unfinished code and produces a warning even if that branch never runs. Both fit any result type, accept an optional string message and exit with status 70 if reached. Use `Result` for errors the caller can handle.
 
 Use one `_` in a call to create a function: `let inc = add(1, _)`. In a pipeline, the hole selects the input position: `2 |> sub(9, _)` calls `sub(9, 2)`. Flint evaluates the pipe input first, exactly once.
 

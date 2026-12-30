@@ -2,7 +2,6 @@ import contracts
 import core
 import flint/dict
 import flint/int
-import flint/key
 import flint/list
 import flint/result
 import flint/string
@@ -79,7 +78,8 @@ fn pattern(p: core.Pat, sub: Dict(String, core.Ty)) -> core.Pat {
 // before queuing its body so recursive references find the same instance.
 // Only the suffix is numeric: identity uses the full signature, not a hash.
 type Instance { Instance(core.Ty, String) }
-type Job { Job(core.Fun, String, core.Ty, Dict(String, core.Ty), List(String)) }
+type Frame { Frame(String, syntax.Loc) }
+type Job { Job(core.Fun, String, core.Ty, Dict(String, core.Ty), List(Frame)) }
 // Stable modules cannot call edited ones. Their reachable graph depends
 // only on the calls crossing that boundary and on the order of roots (an
 // unused generic defaults to Nil). Keep full arrows, not just symbols.
@@ -97,7 +97,7 @@ type Memo {
 }
 type Work { Work(Dict(String, List(Instance)), List(Job), Int, Memo) }
 type Program { Program(Dict(String, core.Fun), Layout) }
-type Context { Context(Program, Dict(String, core.Ty), List(String)) }
+type Context { Context(Program, Dict(String, core.Ty), List(Frame)) }
 type Step(a) { Step(a, Work) }
 
 // The runtime follows backreferences through data declarations only. A
@@ -150,7 +150,7 @@ fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), 
     [syntax.Data(_, id, _, vars, tags, _), ..rest] -> case id == name {
       False -> variants(layout, owner, name, rest, stack, depth, s)
       True -> case stack {
-        [core.Con(_, args), .._] -> case bind_args(list.map(vars, core.Var), args, dict.new(key.string())) {
+        [core.Con(_, args), .._] -> case bind_args(list.map(vars, core.Var), args, dict.new()) {
           Error(_) -> Invalid("invalid type arguments")
           Ok(sub) -> {
             // Module order supplies the tags; the header index supplies the
@@ -196,6 +196,17 @@ fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schem
           False -> s |> append("F") |> append(int.to_string(headers.length(args))) |> append(";")
         }
         core.Con("List", [a]) -> schema(layout, a, stack, depth - 1, append(s, "L"))
+        core.Con("Dict", [k, v]) -> case comparing {
+          True -> {
+            let keys = schema(layout, k, stack, depth - 1, append(s, "M"))
+            schema(layout, v, stack, depth - 1, keys)
+          }
+          False -> append(s, "X")
+        }
+        core.Con("Set", [k]) -> case comparing {
+          True -> schema(layout, k, stack, depth - 1, append(s, "U"))
+          False -> append(s, "X")
+        }
         core.Con(name, args) -> case string.starts_with(name, "Tuple$") {
           True -> append(list.fold(args, append(s, "T"), fn(buf, a) { schema(layout, a, stack, depth - 1, buf) }), ";")
           False -> case distance(stack, t, 0) {
@@ -220,7 +231,7 @@ fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schem
 
 fn location_text(ctx: Context, loc: syntax.Loc) -> core.Expr {
   let path = case ctx {
-    Context(_, _, [owner, .._]) -> case string.split(owner, ".") { [m, .._] -> m _ -> owner }
+    Context(_, _, [Frame(owner, _), .._]) -> case string.split(owner, ".") { [m, .._] -> m _ -> owner }
     _ -> ""
   }
   let line = case loc { syntax.Loc(l, _) -> int.to_string(l) }
@@ -252,7 +263,7 @@ fn find(xs: List(Instance), sig: core.Ty) -> Result(String, Nil) {
   }
 }
 
-fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(String), String) {
+fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Result(Step(String), String) {
   case ctx { Context(Program(fs, Layout(modules, _)), _, path) -> case dict.get(fs, name) {
     // Only missing standard functions are intrinsics. Source functions
     // such as flint/list.map go through exactly the same queue as user code.
@@ -284,12 +295,12 @@ fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(
         Error(_) -> {
           // Inference rules out polymorphic recursion. Reject growing
           // cycles in malformed Core instead of filling the queue forever.
-          let cycle = list.fold(path, False, fn(hit, n) { case hit { True -> True False -> n == name } })
+          let cycle = list.fold(path, False, fn(hit, frame) { case frame { Frame(n, _) -> hit || n == name } })
           case cycle {
             True -> Error(string.concat("polymorphic recursion: ", name))
             False -> {
               let scheme = case f { core.Fun(_, ps, ret, _) -> verify.signature(ps, ret) }
-              use sub <- result.try(result.map_error(bind(scheme, sig, dict.new(key.string())), fn(why) {
+              use sub <- result.try(result.map_error(bind(scheme, sig, dict.new()), fn(why) {
                 name |> string.concat(": ") |> string.concat(why)
               }))
               let symbol = case verify.same(scheme, sig) {
@@ -297,7 +308,7 @@ fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(
                 False -> name |> string.concat("$") |> string.concat(int.to_string(id))
               }
               let next = dict.insert(seen, name, [Instance(sig, symbol), ..instances])
-              let job = Job(f, symbol, sig, sub, [name, ..path])
+              let job = Job(f, symbol, sig, sub, [Frame(name, loc), ..path])
               Ok(Step(symbol, Work(next, [job, ..jobs], id + 1, memo)))
             }
           }
@@ -316,7 +327,7 @@ fn trace(work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Work {
 }
 
 fn reference(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Result(Step(String), String) {
-  case request(ctx, work, name, sig) {
+  case request(ctx, work, loc, name, sig) {
     Ok(Step(symbol, next)) -> Ok(Step(symbol, trace(next, loc, name, sig)))
     Error(reason) -> Error(located(ctx, loc, reason))
   }
@@ -324,9 +335,14 @@ fn reference(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.
 
 fn located(ctx: Context, loc: syntax.Loc, reason: String) -> String {
   case ctx {
-    Context(_, _, [owner, .._]) -> case string.split(owner, ".") {
-      [m, _] -> case loc { syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.concat(m) |> string.concat(".fl"), syntax.Problem(l, c, reason)) }
-      _ -> reason
+    // For a generic library operation, report the call that supplied the
+    // concrete type rather than a private helper such as dict.hash.
+    Context(program, sub, [Frame(owner, call), ..rest]) -> case string.starts_with(owner, "flint/") && rest != [] {
+      True -> located(Context(program, sub, rest), call, reason)
+      False -> case string.split(owner, ".") {
+        [m, _] -> case loc { syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.concat(m) |> string.concat(".fl"), syntax.Problem(l, c, reason)) }
+        _ -> reason
+      }
     }
     _ -> reason
   }
@@ -384,9 +400,17 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
         use ref <- result.try(reference(ctx, work, loc, name, out))
         case ref { Step(symbol, w) -> done(core.Global(symbol), w) }
       }
-      core.Direct("assert$", [test, message]) -> {
+      core.Direct("assert$" as name, [test, message]) | core.Direct("panic$" as name, [test, message]) -> {
         use checked <- result.try(expr(ctx, work, message))
-        case checked { Step(reason, w) -> done(core.Direct("assert$", [test, reason, location_text(ctx, loc)]), w) }
+        case checked { Step(reason, w) -> done(core.Direct(name, [test, reason, location_text(ctx, loc)]), w) }
+      }
+      core.Direct("flint/dict.hash", [item]) -> {
+        use checked <- result.try(expr(ctx, work, item))
+        case checked { Step(value, w) -> {
+          use description <- result.try(comparison(ctx, loc, core.ty(value)))
+          let text = core.Expr(loc, core.Con("String", []), core.Text(description))
+          done(core.Direct("hash$", [value, text]), trace(w, loc, "equal$", core.ty(value)))
+        } }
       }
       core.Direct("echo$", xs) -> {
         use args <- result.try(children(ctx, work, xs, expr))
@@ -474,7 +498,7 @@ fn replay(ctx: Context, work: Work, calls: List(Call)) -> Result(Work, String) {
       Error(e) -> Error(e)
       Ok(_) -> replay(ctx, work, rest)
     }
-    [Call(loc, name, sig), ..rest] -> case request(ctx, work, name, sig) {
+    [Call(loc, name, sig), ..rest] -> case request(ctx, work, loc, name, sig) {
       Error(e) -> Error(located(ctx, loc, e))
       Ok(Step(_, next)) -> replay(ctx, next, rest)
     }
@@ -495,11 +519,11 @@ fn save(record: Record, name: String, sig: core.Ty, calls: List(Call)) -> Record
   } }
 }
 
-fn root(path: List(String)) -> String {
-  case path { [] -> "" [name] -> name [_, ..rest] -> root(rest) }
+fn root(path: List(Frame)) -> String {
+  case path { [] -> "" [Frame(name, _)] -> name [_, ..rest] -> root(rest) }
 }
 
-fn finish(work: Work, path: List(String), name: String, sig: core.Ty, f: core.Fun, body: core.Expr) -> Work {
+fn finish(work: Work, path: List(Frame), name: String, sig: core.Ty, f: core.Fun, body: core.Expr) -> Work {
   case work {
     Work(seen, jobs, id, Inspect(base, record, edges, calls)) -> case dict.get(base, name) {
       Error(_) -> {
@@ -573,8 +597,8 @@ fn unreachable(program: Program, functions: List(core.Fun), work: Work, rev: Lis
       case known {
         True -> unreachable(program, rest, work, rev)
         False -> {
-          let sig = subst(verify.signature(ps, t), dict.new(key.string()))
-          case request(Context(program, dict.new(key.string()), []), work, name, sig) {
+          let sig = subst(verify.signature(ps, t), dict.new())
+          case request(Context(program, dict.new(), []), work, syntax.Loc(0, 0), name, sig) {
             Error(why) -> Error(why)
             Ok(Step(_, queued)) -> case emit(program, queued, rev) {
               Error(why) -> Error(why)
@@ -593,7 +617,7 @@ fn start(program: Program, library: Bool, initial: Work) -> Result(Step(List(cor
     False -> case program { Program(fs, _) -> case dict.get(fs, "main.main") {
       Error(_) -> Error("missing main.main")
       Ok(core.Fun(_, ps, t, _)) -> {
-        use root <- result.try(request(Context(program, dict.new(key.string()), []), initial, "main.main", verify.signature(ps, t)))
+        use root <- result.try(request(Context(program, dict.new(), []), initial, syntax.Loc(0, 0), "main.main", verify.signature(ps, t)))
         case root { Step(_, work) -> emit(program, work, []) }
       }
     } }
@@ -603,11 +627,11 @@ fn start(program: Program, library: Bool, initial: Work) -> Result(Step(List(cor
 pub fn run(functions: List(core.Fun), modules: Dict(String, syntax.Module), declarations: headers.Index) -> Result(List(core.Fun), String) {
   use fs <- result.try(verify.index(functions))
   let program = case declarations { headers.Index(_, values) -> Program(fs, Layout(modules, values)) }
-  use reached <- result.try(start(program, False, Work(dict.new(key.string()), [], 0, Build)))
+  use reached <- result.try(start(program, False, Work(dict.new(), [], 0, Build)))
   case reached { Step(rev, work) -> {
     use all <- result.try(unreachable(program, functions, work, rev))
     case all { Step(done, _) -> {
-      use _ <- result.try(verify.check(list.reverse(done), False, dict.new(key.string())))
+      use _ <- result.try(verify.check(list.reverse(done), False, dict.new()))
       Ok(list.reverse(rev))
     } }
   } }
@@ -679,7 +703,7 @@ fn reuse(program: Program, base: Dict(String, core.Fun), edits: List(core.Fun), 
         Step(done, Work(_, _, _, Inspect(_, _, actual, _))) -> case matches(actual, edges) {
           False -> Error("changed stable calls")
           True -> {
-            use _ <- result.try(replay(Context(program, dict.new(key.string()), []), initial, workers))
+            use _ <- result.try(replay(Context(program, dict.new(), []), initial, workers))
             verify.check(list.reverse(done), library, verified)
           }
         }
@@ -707,10 +731,10 @@ pub fn inspect(project: List(syntax.Module), stable: List(syntax.Module), base: 
   case hit {
     Ok(_) -> Ok(cache)
     Error(_) -> {
-      let prior = case cache { Empty -> dict.new(key.string()) Verified(proofs, _, _, _) -> proofs }
-      let saved = case cache { Empty -> dict.new(key.string()) Verified(_, _, _, xs) -> xs }
-      let record = Record(prior, dict.new(key.string()), dict.new(key.string()), [], [])
-      let initial = Work(dict.new(key.string()), [], 0, Inspect(base, Ok(record), [], []))
+      let prior = case cache { Empty -> dict.new() Verified(proofs, _, _, _) -> proofs }
+      let saved = case cache { Empty -> dict.new() Verified(_, _, _, xs) -> xs }
+      let record = Record(prior, dict.new(), dict.new(), [], [])
+      let initial = Work(dict.new(), [], 0, Inspect(base, Ok(record), [], []))
       use reached <- result.try(start(program, library, initial))
       case reached { Step(rev, work) -> {
         use all <- result.try(unreachable(program, roots(project, fs, saved), work, rev))

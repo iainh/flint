@@ -187,6 +187,104 @@ pub fn main() -> Nil {
 ''')
                 self.build(compiler, project, 'probe', [(b'', 0, b'no\nyes\n', b'')])
 
+    def test_panic_and_todo(self):
+        project = self.project()
+        main = project / 'src/main.fl'
+        main.write_text('''import flint/io
+fn message() { io.println("reason") "not finished" }
+pub fn main() -> Int {
+  case io.read_line() {
+    Ok("panic") -> panic
+    Ok("todo") -> todo as message()
+    Ok("empty") -> panic as ""
+    _ -> 17
+  }
+}
+''')
+        cases = [(b'', 17, b'', b''),
+                 (b'panic\n', 70, b'', b'src/main.fl:5: panic: `panic` expression evaluated.\n'),
+                 (b'todo\n', 70, b'reason\n', b'src/main.fl:6: todo: not finished\n'),
+                 (b'empty\n', 70, b'', b'src/main.fl:7: panic\n')]
+        for compiler, command in [(FLINT, 'check'), (FRONT, '--check')]:
+            with self.subTest(compiler=compiler):
+                warnings = self.invoke(project, compiler, command).stderr
+                self.assertIn(b'src/main.fl:6:', warnings)
+                self.assertEqual(warnings.count(b'warning:'), 1, warnings)
+                self.build(compiler, project, 'probe', cases)
+        for stdin, status, stdout, stderr in cases:
+            p = self.invoke(project, FLINT, 'interpret', stdin=stdin, status=status)
+            self.assertEqual(p.stdout, stdout)
+            self.assertEqual(b''.join(line for line in p.stderr.splitlines(True) if b'warning:' not in line), stderr)
+        main.write_text('pub fn main() { todo }')
+        for compiler in (FLINT, FRONT):
+            self.build(compiler, project, 'probe', [(b'', 70, b'',
+                b'src/main.fl:1: todo: `todo` expression evaluated. This code has not yet been implemented.\n')])
+
+    def test_collection_equality(self):
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/dict.{type Dict}
+import flint/set.{type Set as Members}
+type Tree { Node(dict.Dict(Int, Tree)) Leaf(String) }
+pub fn main() -> Nil {
+  // These distinct tuple keys collide under the runtime's word-wise FNV mix.
+  let x = #(0, 0)
+  let y = #(1, 1099511628211)
+  let a: Dict(#(Int, Int), Int) = dict.from_list([#(x, 1), #(y, 2)])
+  let b = dict.from_list([#(y, 2), #(x, 1)])
+  assert a == b
+  assert a != dict.insert(b, x, 2)
+  assert a != dict.delete(b, y)
+  assert dict.get(dict.insert(dict.new(), a, 42), b) == Ok(42)
+  let left: Members(#(Int, Int)) = set.new() |> set.insert(x) |> set.insert(y)
+  let right: set.Set(#(Int, Int)) = set.new() |> set.insert(y) |> set.insert(x)
+  assert left == right
+  assert set.contains(set.insert(set.new(), left), right)
+  let t = Node(dict.from_list([#(1, Leaf("a")), #(2, Leaf("b"))]))
+  let u = Node(dict.from_list([#(2, Leaf("b")), #(1, Leaf("a"))]))
+  assert t == u
+  assert dict.get(dict.insert(dict.new(), t, 9), u) == Ok(9)
+}
+''')
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
+        self.invoke(project, FLINT, 'interpret')
+
+    def test_dictionary_operations(self):
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/dict
+import flint/io
+import flint/option
+pub fn main() -> Nil {
+  let a = dict.from_list([#(2, 3), #(5, 7), #(2, 11)])
+  let b = dict.from_list([#(2, 4), #(1, 8)])
+  let c = dict.combine(a, b, with: fn(left, right) { left - right })
+  assert dict.size(c) == 3
+  assert dict.get(c, 2) == Ok(7)
+  assert dict.get(dict.merge(into: a, from: b), 2) == Ok(4)
+  assert dict.get(a, 2) == Ok(11)
+  assert dict.fold(over: c, from: 10, with: fn(acc, k, v) { acc + k * v }) == 67
+  let scaled = dict.map_values(in: c, with: fn(k, v) { k * v })
+  let large = dict.filter(in: scaled, keeping: fn(k, v) { v > 10 && k != 2 })
+  assert dict.keys(large) == [5]
+  assert dict.values(large) == [35]
+  dict.each(large, fn(k, v) { io.println_int(v - k) })
+  let one = dict.take(from: c, keeping: [1, 9, 1])
+  assert dict.to_list(one) == [#(1, 8)]
+  assert dict.is_empty(dict.drop(from: one, drop: [1]))
+  let inc = fn(x) { case x { option.None -> 1 option.Some(n) -> n + 1 } }
+  let more = dict.upsert(in: one, update: 3, with: inc)
+  assert dict.has_key(more, 3)
+  assert dict.get(dict.upsert(more, 3, inc), 3) == Ok(2)
+  let grouped = dict.group(fn(x) { x % 2 }, [1, 2, 3])
+  assert dict.get(grouped, 1) == Ok([3, 1])
+}
+''')
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.build(compiler, project, 'probe', [(b'', 0, b'30\n', b'')])
+        self.assertEqual(self.invoke(project, FLINT, 'interpret').stdout, b'30\n')
+
     def test_assertions(self):
         project = self.project()
         (project / 'src/main.fl').write_text(r'''import flint/io
@@ -572,6 +670,8 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
             ('pub fn main() -> Int { echo 2 as False }', b'type mismatch'),
             ('pub fn main() { assert 1 }', b'type mismatch'),
             ('pub fn main() { assert True as 1 }', b'type mismatch'),
+            ('pub fn main() -> Nil { panic as False }', b'type mismatch'),
+            ('pub fn main() -> Int { todo as 1 }', b'type mismatch'),
             ('pub fn main() { let assert x = 1 as False x }', b'type mismatch'),
             ('import flint/task\npub fn main() -> Nil { let _ = task.map([1], fn(x) { echo x }) Nil }', b'@native_only'),
             ('pub fn main() -> Int { case 1 { n if n > 0 -> n } }', b'non-exhaustive'),

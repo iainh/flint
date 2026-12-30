@@ -34,7 +34,7 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 
 // Dependants precede dependencies so foreign.resolve can load the closure
 // of a project's imports in one pass. Only io has no source module.
-pub const embedded_modules = .{ "args", "bool", "bytes_tree", "float", "int", "lookup", "option", "string_tree", "task", "result", "set", "dict", "key", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };
+pub const embedded_modules = .{ "args", "bool", "bytes_tree", "float", "int", "lookup", "string_tree", "task", "result", "set", "dict", "option", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };
 
 // Only compiler-provided files can declare these word-ABI entry points.
 // A project's src/bytes.fl must never acquire the runtime's privileges.
@@ -55,7 +55,7 @@ pub fn nativeHandle(path: Str, name: Str) bool {
 }
 
 pub const Loc = struct { path: Str, line: u32, column: u32 };
-pub const Warning = struct { loc: Loc, width: usize, message: Str };
+pub const Warning = struct { loc: Loc, width: usize, message: Str, deprecated: bool = false };
 pub const Diagnostic = struct {
     allocator: std.mem.Allocator,
     warnings: std.ArrayList(Warning) = .empty,
@@ -69,7 +69,7 @@ pub const Diagnostic = struct {
         return error.InvalidProgram;
     }
 };
-pub const Module = struct { name: Str, path: Str, imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false };
+pub const Module = struct { name: Str, path: Str, imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false, todos: []const Loc = &.{} };
 pub const Import = struct {
     loc: Loc,
     name: Str,
@@ -169,6 +169,8 @@ pub const Expr = struct {
             labels: []const Str = &.{},
             // After specialization, project from this concrete constructor.
             projection: ?struct { index: u32, check_tag: bool } = null,
+            // A discarded panic has no other constraint in Core.
+            failure_result: ?TypeRef = null,
         },
         neg: *const Expr,
         binary: struct {

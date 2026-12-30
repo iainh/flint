@@ -31,12 +31,13 @@ fn explain(a: Allocator, message: Str) !Str {
 const Diagnostic = struct {
     range: flint.navigation.Range,
     severity: u8 = 1,
+    deprecated: bool = false,
     source: Str = "flint",
     message: Str,
     relatedInformation: []const Related = &.{},
 
     pub fn jsonStringify(d: Diagnostic, out: *std.json.Stringify) !void {
-        if (d.severity == 2) return out.write(.{ .range = d.range, .severity = d.severity, .source = d.source, .message = d.message, .tags = [_]u32{2} });
+        if (d.deprecated) return out.write(.{ .range = d.range, .severity = d.severity, .source = d.source, .message = d.message, .tags = [_]u32{2} });
         if (d.relatedInformation.len == 0) return out.write(.{ .range = d.range, .severity = d.severity, .source = d.source, .message = d.message });
         try out.write(.{ .range = d.range, .severity = d.severity, .source = d.source, .message = d.message, .relatedInformation = d.relatedInformation });
     }
@@ -187,6 +188,7 @@ const Project = struct {
                         if (!eql(u8, file.path, loc.path)) continue;
                         var note = diagnostic(file.text, loc.line, loc.column, warning.message);
                         note.severity = 2;
+                        note.deprecated = warning.deprecated;
                         note.range.end.character = note.range.start.character + warning.width;
                         const group = try groups.getOrPutValue(a, file.path, .empty);
                         try group.value_ptr.append(a, note);

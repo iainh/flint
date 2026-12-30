@@ -1,6 +1,6 @@
 # Gleam compatibility
 
-Both compilers build and run **19/19 focused examples** for 0.20.0 and accept **56/63 complete tour lessons**. The [runner](tests/gleam.py) translates `gleam/` imports to `flint/` and leaves public signatures alone. Flint only reads `.fl` files.
+Both compilers build and run **19/19 focused examples** for 0.20.0 and accept **59/63 complete tour lessons**. The [runner](tests/gleam.py) translates `gleam/` imports to `flint/` and leaves public signatures alone. Flint only reads `.fl` files.
 
 The tour runner checks source acceptance only. Of the eight lessons added since `echo`, *Ints*, *Bools*, *Pipelines*, *List module* and *Result module* also matched Gleam 1.20.0 on JavaScript in a separate execution comparison. We compared stdout and stderr after stripping terminal colours and normalizing the filename extension, discarding `main`’s return value.
 
@@ -14,7 +14,9 @@ Both compilers matched Gleam’s output for *Floats*, *Number formats*, *Equalit
 
 Both compilers matched Gleam’s output for *Strings*, *Deprecations* and *Opaque types*. The *Bool assert* and *Let assert* programs intentionally fail at the same source lines as Gleam. Flint reports the failing expression and optional message and exits with status 70 rather than throwing a JavaScript exception.
 
-Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. The seven remaining lessons cover bit arrays, dictionaries, `todo`, `panic` and three external-function examples.
+*Dict module* produced the same key-value pairs as Gleam before and after the edits, in a different order. *Todo* and *Panic* printed the same preceding output and failed with the same messages on lines 2 and 13 respectively. Both Flint compilers warn about each `todo` and exit with status 70 when the program reaches either expression.
+
+Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. The four remaining lessons cover bit arrays and three external-function examples.
 
 ## Historical audit: Flint 0.19.4
 

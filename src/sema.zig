@@ -263,9 +263,9 @@ const Body = struct {
             const vs = try b.arguments(loc, name, args, &.{ m.string, m.string });
             return b.emit(loc, m.string, .{ .call = .{ .target = .{ .builtin = .concat }, .args = vs } });
         }
-        if (eq(name, "assert$")) {
-            const vs = try b.arguments(loc, name, args, &.{ m.string, m.string, m.string });
-            return b.emit(loc, try b.c.node(.{ .unknown = loc }), .{ .call = .{ .target = .{ .foreign = "fl_assert_fail" }, .args = vs } });
+        if (eq(name, "hash$")) {
+            const vs = try b.arguments(loc, name, args, &.{ try b.c.node(.{ .unknown = loc }), m.string });
+            return b.emit(loc, m.int, .{ .call = .{ .target = .{ .foreign = "fl_hash" }, .args = vs } });
         }
         if (eq(name, "echo$")) {
             const result = try b.c.node(.{ .unknown = loc });
@@ -310,6 +310,11 @@ const Body = struct {
                 return b.find(name) orelse b.c.d.fail(loc, "unknown variable '{s}'", .{name});
             },
             .call => |x| {
+                if (x.failure_result) |result| {
+                    const vs = try b.arguments(loc, x.name, x.args, &.{ m.string, m.string, m.string });
+                    const target: Str = if (eq(x.name, "panic$")) "fl_panic" else "fl_assert_fail";
+                    return b.emit(loc, try b.c.typeRef(result), .{ .call = .{ .target = .{ .foreign = target }, .args = vs } });
+                }
                 if (x.projection) |projection| {
                     const index = projection.index;
                     const k = try b.c.constructor(loc, x.name);

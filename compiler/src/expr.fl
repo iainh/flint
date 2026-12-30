@@ -44,11 +44,22 @@ fn failure(start: lexer.Cursor, tail: lexer.Cursor, depth: Int, tasks: List(synt
     lexer.Cursor(_, data, begin, _, _), lexer.Cursor(_, _, end, _, _) -> trim_test(data, begin, end - string.byte_length(syntax.text(tail)))
     _, _ -> ""
   }
+  fail_call(at, "assert$", source, tail, depth, tasks)
+}
+
+fn fail_call(at: syntax.Loc, name: String, source: String, tail: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
   use parsed <- result.try(case syntax.text(tail) {
     "as" -> binary(syntax.rest(tail), depth, tasks, 9)
-    _ -> Ok(syntax.Parsed(syntax.Text(at, ""), tail))
+    _ -> {
+      let message = case name, source {
+        "panic$", "panic" -> "`panic` expression evaluated."
+        "panic$", "todo" -> "`todo` expression evaluated. This code has not yet been implemented."
+        _, _ -> ""
+      }
+      Ok(syntax.Parsed(syntax.Text(at, message), tail))
+    }
   })
-  case parsed { syntax.Parsed(message, rest) -> Ok(syntax.Parsed(syntax.Call(at, "assert$", [syntax.Text(at, source), message]), rest)) }
+  case parsed { syntax.Parsed(message, rest) -> Ok(syntax.Parsed(syntax.Call(at, name, [syntax.Text(at, source), message]), rest)) }
 }
 
 // Keep result.try continuations out of the tail call between statements.
@@ -598,6 +609,7 @@ fn echo_expr(loc: syntax.Loc, value: syntax.Expr, ts: lexer.Cursor, depth: Int, 
 
 fn primary(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
   case syntax.text(ts) {
+    "panic" | "todo" -> fail_call(syntax.loc(ts), "panic$", syntax.text(ts), syntax.rest(ts), depth, tasks)
     "echo" -> {
       use parsed <- result.try(expression(syntax.rest(ts), depth, tasks))
       case parsed { syntax.Parsed(value, rest) -> echo_expr(syntax.loc(ts), value, rest, depth, tasks) }

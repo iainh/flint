@@ -118,6 +118,8 @@ fn word_kind(text: String) -> String {
     "case" -> "symbol"
     "let" -> "symbol"
     "assert" -> "symbol"
+    "panic" -> "symbol"
+    "todo" -> "symbol"
     "use" -> "symbol"
     "unsafe" -> "symbol"
     _ -> "name"

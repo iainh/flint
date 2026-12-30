@@ -2,7 +2,6 @@ import core
 import flint/bytes
 import flint/dict
 import flint/int
-import flint/key
 import flint/list
 import flint/result
 import flint/set
@@ -72,7 +71,7 @@ pub fn permits_tasks(modules: List(syntax.Module)) -> Bool {
 }
 
 pub fn empty(permits: Bool) -> Snapshot {
-  Snapshot(World(dict.new(key.string()), dict.new(key.string()), permits, set.new(key.string())), False)
+  Snapshot(World(dict.new(), dict.new(), permits, set.new()), False)
 }
 
 pub fn finish(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Result(Dict(String, syntax.Module), String) {
@@ -133,7 +132,7 @@ pub fn extend(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Re
     }
   })
   let permits = case base { Snapshot(World(_, _, tasks, _), _) -> tasks }
-  use solved <- result.try(solve(work, World(globals, index, permits, proven), dict.new(key.string())))
+  use solved <- result.try(solve(work, World(globals, index, permits, proven), dict.new()))
   Ok(Snapshot(solved, found))
 }
 
@@ -518,13 +517,13 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
         "List" -> True
         "Dict" -> True
         "Set" -> True
-        "Key" -> True
         "Array" -> True
         _ -> list.fold(vars, False, fn(found, id) { either(found, name == id) })
       }
       case known {
         True -> prove(modules, next, seen)
         False -> case member(owner, imports, name, True) {
+          Member("flint/dict", "Dict") | Member("flint/set", "Set") -> prove(modules, next, seen)
           Member("flint/task", id) -> case id { "Failure" -> prove(modules, next, seen) _ -> Error(Nil) }
           Member("sqlite", "Connection") -> Error(Nil)
           Member("sqlite", "Statement") -> Error(Nil)
@@ -557,7 +556,7 @@ pub fn transferable(modules: Dict(String, syntax.Module), t: core.Ty) -> Bool {
   case t {
     core.Con(name, args) -> {
       let safe = case string.split(name, ".") {
-        [owner, id] -> shareable(modules, [Item(owner, [], [], syntax.Named(syntax.Loc(0, 0), id, []))], set.new(key.string()))
+        [owner, id] -> shareable(modules, [Item(owner, [], [], syntax.Named(syntax.Loc(0, 0), id, []))], set.new())
         _ -> True
       }
       list.fold(args, safe, fn(ok, a) { both(ok, transferable(modules, a)) })
@@ -683,7 +682,7 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
       use receiver <- result.try(expr(env, x, syntax.Inferred, state))
       case receiver { Eval(v, next) -> Ok(Eval(project(v, label), next)) }
     }
-    syntax.Call(_, "assert$", [_, message]) -> {
+    syntax.Call(_, "assert$", [_, message]) | syntax.Call(_, "panic$", [_, message]) -> {
       use checked <- result.try(expr(env, message, syntax.Inferred, state))
       case checked { Eval(_, next) -> Ok(Eval(scalar(), next)) }
     }
@@ -754,19 +753,16 @@ fn pattern(env: Env, p: syntax.Pattern, v: Value) -> Env {
   case p {
     syntax.PName(_, name) -> case constructor(name) { True -> env False -> bind(env, name, v) }
     syntax.Constructor(_, "Alias$", [inner, alias]) -> pattern(pattern(env, inner, v), alias, v)
-    syntax.Constructor(at, name, ps) -> case env, name {
-      Env(_, "flint/dict", _, _, _), "KeyPolicy" -> unpack(env, ps, scalar(), [])
-      _, _ -> case v { Value(_, _, _, _, _, vs, _) -> case vs {
-        [] -> unpack(env, ps, v, [])
-        _ -> case list.find(ps, fn(p) { case p { syntax.Constructor(_, "Label$", _) -> True _ -> False } }) {
-          Error(_) -> unpack(env, ps, v, vs)
-          Ok(_) -> case labels.patterns(at, ps, list.map(vs, fn(f) { case f { Field(n, _) -> n } })) {
-            Ok(ordered) -> unpack(env, ordered, v, vs)
-            Error(_) -> unpack(env, ps, v, [])
-          }
+    syntax.Constructor(at, _, ps) -> case v { Value(_, _, _, _, _, vs, _) -> case vs {
+      [] -> unpack(env, ps, v, [])
+      _ -> case list.find(ps, fn(p) { case p { syntax.Constructor(_, "Label$", _) -> True _ -> False } }) {
+        Error(_) -> unpack(env, ps, v, vs)
+        Ok(_) -> case labels.patterns(at, ps, list.map(vs, fn(f) { case f { Field(n, _) -> n } })) {
+          Ok(ordered) -> unpack(env, ordered, v, vs)
+          Error(_) -> unpack(env, ps, v, [])
         }
-      } }
-    }
+      }
+    } }
     _ -> env
   }
 }
@@ -860,7 +856,6 @@ fn construct(env: Env, args: List(syntax.Expr), names: List(String), state: Stat
 }
 fn restricted(target: Target) -> Bool {
   case target {
-    Target("flint/key", "new", _, _, _) -> True
     Target("flint/lookup", "exchange", _, _, _) -> True
     Target("flint/task", name, _, _, _) -> case name {
       "map" -> True "map_limit" -> True "try_map" -> True "try_map_limit" -> True "start" -> True _ -> False
@@ -886,15 +881,14 @@ fn task_slot(target: Target, t: syntax.Annotation) -> syntax.Annotation {
   }
 }
 // src/contracts.zig: Frame.eval. Only a direct parameter can promise not
-// to retain a loan. Workers join before returning, whereas Key stores its
-// callbacks. A scope body runs on the caller and inherits its placement.
+// to retain a loan. Workers join before returning. A scope body runs on
+// the caller and inherits its placement.
 fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: List(syntax.Param), ts: List(syntax.Ref), ret: syntax.Annotation, state: State, stored: Effects, transferability: Transfer) -> Result(Eval, String) {
   case args {
     [] -> case target {
       // Reverse reorders callbacks without invoking them. Preserve the
       // union of their effects, not their head/tail positions.
       Target("flint/list", "reverse", _, _, _) -> Ok(Eval(plain(stored, transferability), state))
-      Target("flint/key", "new", _, _, _) -> Ok(Eval(scalar(), state))
       Target("flint/task", "start", _, _, _) -> Ok(Eval(plain(effects(ret), Unknown), state))
       Target("flint/task", "await", _, _, _) -> Ok(Eval(scalar(), state))
       _ -> case restricted(target) {
@@ -914,18 +908,17 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
     }
     [arg, ..tail] -> {
       let scope = case target { Target("flint/task", "scope", _, _, _) -> True _ -> False }
-      let key_new = case target { Target("flint/key", "new", _, _, _) -> True _ -> False }
       let lends = case ps { [syntax.Param(_, _, b, n, _, _), .._] -> either(b, n) _ -> False }
       let forwards = case target {
         Target(_, _, _, _, True) -> case ps { [syntax.Param(_, _, _, n, _, _), .._] -> n _ -> False }
         _ -> False
       }
       let slot = case forwards { True -> syntax.Inferred False -> task_slot(target, first(ts)) }
-      let worker = both(restricted(target), both(key_new == False, callback(slot)))
+      let worker = both(restricted(target), callback(slot))
       case expr(env, arg, slot, state) {
         Error(msg) -> Error(msg)
         Ok(Eval(v, next)) -> case v { Value(e, _, _, loan, safe, _, _) -> {
-          let transfer = case either(worker, key_new) {
+          let transfer = case worker {
             True -> case safe {
               Shareable -> ""
               NativeCapture -> "'captured callback' requires @native_only placement; expected shareable captures"

@@ -2,7 +2,6 @@ import core
 import coverage
 import flint/dict
 import flint/int
-import flint/key
 import flint/list
 import flint/result
 import flint/set
@@ -497,11 +496,11 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     }
     syntax.Call(at, "field$", [x, syntax.Text(_, field)]) -> access(env, state, at, x, field)
     syntax.Call(at, name, [syntax.Call(_, "spread$", [base]), ..args]) -> update(env, state, at, name, base, args)
-    syntax.Call(at, "assert$", args) -> {
+    syntax.Call(at, "assert$" as name, args) | syntax.Call(at, "panic$" as name, args) -> {
       let text = core.Con("String", [])
       use checked <- result.try(arguments(env, state, args, [text, text], []))
       case checked { Checked(xs, State(n, s)) ->
-        Ok(Checked(core.Expr(at, core.Var(prefix(n)), core.Direct("assert$", xs)), State(n + 1, s)))
+        Ok(Checked(core.Expr(at, core.Var(prefix(n)), core.Direct(name, xs)), State(n + 1, s)))
       }
     }
     syntax.Call(at, "echo$", [x, ..messages]) -> {
@@ -633,7 +632,12 @@ fn functions(index: headers.Index, scope: headers.Scope, group: Set(String), ite
           _ -> case expr(extend(env, bindings), state, body) {
             Error(e) -> Error(e)
             Ok(Checked(x, after)) -> case x { core.Expr(loc, actual, _) -> {
-              use solved <- result.try(constrain(env, after, loc, ret, actual))
+              use checked <- result.try(constrain(env, after, loc, ret, actual))
+              // A diverging entry point has no caller to constrain its result.
+              use solved <- result.try(case checked { State(_, s) -> case id, unify.root(s, ret) {
+                "main.main", core.Var(_) -> constrain(env, checked, loc, ret, core.Con("Nil", []))
+                _, _ -> Ok(checked)
+              } })
               functions(index, scope, group, rest, solved, [core.Fun(id, bindings, ret, x), ..acc])
             } }
           }
@@ -652,7 +656,7 @@ fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax
   case remaining {
     [] -> Ok(Solved(index, done))
     [items, ..rest] -> {
-      let group = list.fold(items, set.new(key.string()), fn(names, item) {
+      let group = list.fold(items, set.new(), fn(names, item) {
         case item { syntax.Function(_, n, _, _, _, _, _) -> set.insert(names, n) }
       })
       case functions(index, scope, group, items, State(0, unify.empty()), []) {
@@ -676,9 +680,9 @@ fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax
 // A failed recursive group has no solved types. Other groups can still
 // contribute inferred signatures and local types to the editor.
 pub fn partial(index: headers.Index, scope: headers.Scope, items: List(syntax.Function)) -> Dict(String, core.Fun) {
-  case infer(index, scope, groups.order(items, scope), dict.new(key.string()), True) {
+  case infer(index, scope, groups.order(items, scope), dict.new(), True) {
     Ok(Solved(_, done)) -> done
-    Error(_) -> dict.new(key.string())
+    Error(_) -> dict.new()
   }
 }
 

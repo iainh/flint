@@ -175,13 +175,3 @@ Word fl_string_split(Word text, Word separator) {
     free(parts);
     return list;
 }
-
-Word fl_string_hash(Word text) {
-    // RFC 9923 §2: FNV-1a over the same bytes that fl_str_eq compares.
-    const unsigned char *bytes = (const unsigned char *)fl_bytes(text);
-    Word len = fl_length(text);
-    uint64_t hash = UINT64_C(14695981039346656037);
-    for (Word i = 0; i < len; i++) hash = (hash ^ bytes[i]) * UINT64_C(1099511628211);
-    fl_drop(text);
-    return (Word)hash;
-}

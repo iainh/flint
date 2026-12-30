@@ -128,7 +128,6 @@ fn text(b: bytes.Bytes) -> String {
         # update. Branch twice here so neither write can consume the prefix.
         self.compare('''import flint/dict
 import flint/io
-import flint/key
 import flint/list
 import flint/path
 import flint/string
@@ -164,7 +163,7 @@ fn build(name: String) -> String {
   io.println(writer.finish(right))
   io.println(writer.finish(prefix))
   io.println(writer.finish(left))
-  let d = dict.new(key.string()) |> dict.insert("éclair", "first") |> dict.insert("école", "second")
+  let d = dict.new() |> dict.insert("éclair", "first") |> dict.insert("école", "second")
   let updated = dict.insert(d, writer.finish(left), "replacement")
   io.println(value(dict.get(d, "éclair")))
   io.println(value(dict.get(updated, "éclair")))

@@ -1,6 +1,5 @@
 import flint/bytes
 import flint/dict
-import flint/key
 import flint/list
 import flint/result
 import flint/string
@@ -75,7 +74,7 @@ fn read(s: bytes.Bytes, i: Int, depth: Int) -> Result(Parsed, Nil) {
       0 -> Error(Nil)
       _ -> {
         let start = skip(s, i + 1)
-        let fields = dict.new(key.string())
+        let fields = dict.new()
         case bytes.get_or(s, start, -1) {
           125 -> Ok(Parsed(Object(fields), start + 1))
           _ -> members(s, start, depth - 1, fields)

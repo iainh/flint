@@ -20,8 +20,7 @@ fn declarations(name: String, text: String) -> Result(syntax.Module, String) {
 fn builtins() -> Result(syntax.Module, String) {
   let text = "pub type Result(a, e) { Ok(a) Error(e) }
     pub type List(a) { Nil Cons(a, List(a)) }
-    pub type Key(k) { KeyPolicy(@no_suspend fn(k, k) -> Bool, @no_suspend fn(k) -> Int) }
-    pub type Dict(k, v) { DictRoot(Key(k), Trie(k, v)) }
+    pub type Dict(k, v) { DictRoot(Trie(k, v)) }
     pub type Trie(k, v) { Empty Branch(Trie(k, v), Trie(k, v)) Entry(Int, k, v, Trie(k, v)) }
     pub type Set(k) { SetRoot(Dict(k, Bool)) }"
   use tree <- result.try(declarations("builtin", text))
@@ -50,7 +49,7 @@ fn builtins() -> Result(syntax.Module, String) {
     pub fn println(text: String) -> Nil {}
     pub fn eprintln(text: String) -> Nil {}
     pub fn println_int(value: Int) -> Nil {}"))
-  read(path.join(root, "src"), ["args", "array", "bool", "bytes", "bytes_tree", "dict", "float", "fs", "int", "key", "list",
+  read(path.join(root, "src"), ["args", "array", "bool", "bytes", "bytes_tree", "dict", "float", "fs", "int", "list",
     "option", "path", "process", "result", "set", "string", "string_tree", "task", "writer"], [data, output, ..modules])
 }
 

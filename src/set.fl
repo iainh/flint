@@ -1,10 +1,10 @@
 import flint/dict
 
-// Membership is the presence of a key. The dictionary owns the policy
-// and shares untouched branches with earlier selections (DESIGN §24).
+// Membership is the presence of a key. The dictionary shares untouched
+// branches with earlier selections (DESIGN §24).
 @no_suspend
-pub fn new(policy: Key(k)) -> Set(k) {
-  SetRoot(dict.new(policy))
+pub fn new() -> Set(k) {
+  SetRoot(dict.new())
 }
 
 @no_suspend

@@ -7,7 +7,6 @@ import flint/dict
 import flint/fs
 import flint/int
 import flint/io
-import flint/key
 import flint/list
 import flint/process
 import flint/result
@@ -91,7 +90,7 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String,
       use all <- result.try(library.load(root, modules))
       let loaded = stamp(timed)
       use declarations <- result.try(headers.build(all))
-      use solved <- result.try(check.bodies(declarations, all, dict.new(key.string()), False))
+      use solved <- result.try(check.bodies(declarations, all, dict.new(), False))
       let notices = navigation.deprecations(all)
       list.fold(modules, Nil, fn(_, m) { case m { syntax.Module(owner, _, _, _) -> {
         let file = "src/" |> string.concat(owner) |> string.concat(".fl")
@@ -219,7 +218,7 @@ fn run(mode: String) -> Int {
       Ok(manifest) -> case mode {
         "--fmt" -> fmt.run(manifest, False)
         "--fmt-check" -> fmt.run(manifest, True)
-        _ -> case source.read("", dict.new(key.string())) {
+        _ -> case source.read("", dict.new()) {
           Error(e) -> { io.eprintln(e) 1 }
           Ok(files) -> case project(files, manifest, mode, start) {
             Error(e) -> { io.eprintln(e) 1 }

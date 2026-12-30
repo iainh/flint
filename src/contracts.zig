@@ -93,10 +93,6 @@ const Function = struct {
     effects: Effects,
     reused: bool,
 
-    fn keyConstructor(f: Function) bool {
-        return eq(f.module.name, "flint/key") and eq(f.module.path, "<flint/key>") and eq(f.decl.name, "new");
-    }
-
     fn task(f: Function) bool {
         return eq(f.module.name, "flint/task") and eq(f.module.path, "<flint/task>");
     }
@@ -361,7 +357,7 @@ const Frame = struct {
             // the corresponding parameter can recur at any nesting depth.
             for (item.params) |param| if (eq(t.name, param)) continue :next;
             for (t.args) |arg| try work.append(self.a, .{ .ty = arg, .params = item.params });
-            for ([_]Str{ "Int", "Float", "Bool", "Nil", "String", "List", "Array", "Dict", "Set", "Key", "Result" }) |name| {
+            for ([_]Str{ "Int", "Float", "Bool", "Nil", "String", "List", "Array", "Dict", "Set", "Result" }) |name| {
                 if (!eq(name, t.name)) continue;
                 continue :next;
             }
@@ -471,7 +467,7 @@ const Frame = struct {
                 const v = try self.resolve(name);
                 // Ordinary function types cannot carry the storage restriction
                 // through a higher-order call. Check these at direct calls.
-                if (v.function) |f| if (f.keyConstructor() or f.launches())
+                if (v.function) |f| if (f.launches())
                     return self.d.fail(e.loc, "{s} must be called directly", .{name});
                 return v;
             },
@@ -551,7 +547,7 @@ const Frame = struct {
                     // and the union of the possible callback restrictions.
                     return box;
                 }
-                if (eq(call.name, "assert$")) {
+                if (eq(call.name, "assert$") or eq(call.name, "panic$")) {
                     _ = try self.expr(call.args[1], null);
                     return .{ .shareable = true };
                 }
@@ -594,7 +590,6 @@ const Frame = struct {
                 const f = callee.function;
                 const forwards = f != null and f.?.forwards();
                 const scope = f != null and f.?.task() and eq(f.?.decl.name, "scope");
-                const key = f != null and f.?.keyConstructor();
                 const reverse = f != null and eq(f.?.module.name, "flint/list") and eq(f.?.decl.name, "reverse");
                 var stored: Value = .{ .shareable = true };
                 if (!forwards) try self.effects.include(self.a, callee.effects);
@@ -611,13 +606,11 @@ const Frame = struct {
                     // invoking their contents. Keep the union for subsequent
                     // patterns, not the original head/tail positions.
                     if (reverse) stored.effects = v.effects;
-                    // DESIGN §§16–18: only Key retains the callback after the
-                    // call. Workers can join nested groups; Key cannot suspend.
                     const worker = f != null and f.?.launches() and typed(slot).signature != null;
-                    if (key or worker) {
+                    if (worker) {
                         if (!v.shareable) return self.d.fail(arg.loc, "{s} requires a callback with proven shareable captures", .{call.name});
                         if (v.capture) |s| s.restrict(arg.loc, "captured callback", .placement);
-                        try v.effects.fits(self.d, arg.loc, call.name, .{ .suspends = worker });
+                        try v.effects.fits(self.d, arg.loc, call.name, .{ .suspends = true });
                     }
                     if (conditional or scope) try self.effects.include(self.a, v.effects);
                     if (!conditional and typed(slot).signature == null) {
@@ -626,7 +619,7 @@ const Frame = struct {
                     }
                     if (conditional or typed(slot).signature == null) try v.erase(self.d, arg.loc);
                     const lends = if (p) |param| param.borrowed or param.noescape else i == 0 and slot != null and self.handle(slot.?);
-                    if (key or (!lends and !worker and !scope)) try v.independent(self.d, arg.loc, call.name);
+                    if (!lends and !worker and !scope) try v.independent(self.d, arg.loc, call.name);
                 }
                 if (f) |target| {
                     // Only the successful arm of the two trusted acquisitions
@@ -636,7 +629,7 @@ const Frame = struct {
                     // These generic results contain only the checked inputs.
                     // Don't propagate this proof through arbitrary callbacks:
                     // list.map, for example, can introduce a new environment.
-                    if (key or reverse) return stored;
+                    if (reverse) return stored;
                     // Only checked worker outputs cross these boundaries.
                     // A scope body, by contrast, runs on the caller.
                     if (target.task() and (eq(target.decl.name, "await") or (target.launches() and !eq(target.decl.name, "start"))))
@@ -659,13 +652,8 @@ const Frame = struct {
                     try self.pattern(c.args[0], v);
                     return self.pattern(c.args[1], v);
                 }
-                // DESIGN §16: the opaque policy preserves the promises checked
-                // at new, even after storage inside a dictionary parameter.
-                const policy = eq(c.name, "KeyPolicy") and eq(self.module.name, "flint/dict") and eq(self.module.path, "<flint/dict>");
                 for (c.args, 0..) |arg, i| {
-                    const field: Value = if (policy)
-                        .{ .shareable = true }
-                    else if (v.acquired)
+                    const field: Value = if (v.acquired)
                         (if (eq(c.name, "Ok")) .{ .loan = v.loan } else .{})
                     else if (i < v.fields.len) v.fields[i] else v;
                     try self.pattern(arg, field);
@@ -689,10 +677,6 @@ fn expectContract(source: Str, diagnostic: ?Str) !void {
         try parse(a, &d, "flint/list", "list.fl", @embedFile("list.fl")),
         try parse(a, &d, "flint/result", "result.fl", @embedFile("result.fl")),
         try parse(a, &d, "flint/task", "<flint/task>", @embedFile("task.fl")),
-        try parse(a, &d, "flint/key", "<flint/key>",
-            \\@no_suspend pub fn new(equal: @no_suspend fn(k, k) -> Bool, hash: @no_suspend fn(k) -> Int) -> Key(k) { KeyPolicy(equal, hash) }
-            \\@no_suspend pub fn int() -> Key(Int) { new(fn(a, b) { a == b }, fn(x) { x }) }
-        ),
     };
     if (diagnostic) |message| {
         try std.testing.expectError(error.InvalidProgram, check(a, &d, &modules, null));
@@ -778,23 +762,6 @@ test "check @noescape and @borrow where declared even without a caller" {
     try expectContract("type Pair { Pair(Int, Int) } fn read(@borrow x: Int) { case Pair(x, 7) { Pair(_, n) -> n } }", null);
 }
 
-test "Key stores only independent callbacks with shareable captures" {
-    const source = "import flint/key fn equal(a, b) { a == b } @no_suspend pub fn hash(x: Int) -> Int { x } ";
-    try expectContract(source ++ "fn run() { let h = hash key.new(equal, h) }", null);
-    try expectContract(source ++ "fn run() { key.new(fn(a, b) { equal(a, b) }, fn(x) { let y = x hash(y) }) }", null);
-    try expectContract(source ++ "fn run(n) { key.new(fn(a, b) { a + n == b }, hash) }", "shareable");
-    try expectContract(source ++ "fn run(n) { let h = fn(x) { x + n } key.new(equal, case True { True -> hash False -> h }) }", "shareable");
-    try expectContract(source ++ "fn run() { let h = hash key.new(equal, fn(x) { let g = fn(y) { h(y) } g(x) }) }", null);
-    try expectContract(source ++ "fn run() { let H = hash key.new(equal, fn(x) { H(x) }) }", null);
-    try expectContract(source ++ "fn run(@borrow n: Int) { key.new(equal, fn(x) { x + n }) }", "'n' escapes");
-    try expectContract(source ++ "import sqlite fn run(@borrow db: sqlite.Connection) { let box = Ok(db) key.new(equal, fn(x) { let g = fn() { let ignored = box x } g() }) }", "shareable");
-    try expectContract(source ++ "fn run() { case True { True -> key.new(fn(a, b) { True }, hash) False -> key.int() } }", null);
-    try expectContract(source ++ "fn give(n) -> @no_suspend fn(Int) -> Int { fn(x) { x + n } } fn run() { key.new(equal, give(1)) }", "shareable");
-    try expectContract(source ++ "fn run(@noescape h: @no_suspend fn(Int) -> Int) { key.new(equal, h) }", "shareable");
-    try expectContract(source ++ "fn run() { let make = key.new make(equal, hash) }", "called directly");
-    try expectContract(source ++ "fn pass(f) { f(equal, hash) } fn run() { pass(key.new) }", "called directly");
-}
-
 test "worker captures follow nested closures, data and aliases through the join" {
     const source = "import flint/task import sqlite ";
     const tree = source ++ "type Tree(a) { Leaf(List(a)) Branch(Tree(a), Tree(a)) } ";
@@ -819,23 +786,12 @@ test "worker placement includes indirect cleanup but scope runs on the caller" {
     try expectContract(source ++ "pub fn wait(x: Int) -> Int { x } fn run() { task.map([1], wait) }", null);
 }
 
-test "Key callbacks are worker-safe and synchronous regardless of constructor caller" {
-    const source = "import flint/key fn equal(a, b) { a == b } @native_only @no_suspend fn native(x) { x } pub fn wait(x: Int) -> Int { x } ";
-    try expectContract(source ++ "@native_only fn run() { key.new(equal, native) }", "@native_only");
-    try expectContract(source ++ "fn run() { key.new(fn(a, b) { native(a) == b }, fn(x) { x }) }", "@native_only");
-    try expectContract(source ++ "fn run() { key.new(equal, wait) }", "may suspend");
-    try expectContract(source ++ "fn run() { key.new(equal, fn(x) { let apply = fn(f: @no_suspend fn(Int) -> Int) { f(x) } apply(wait) }) }", "may suspend");
-    try expectContract(source ++ "fn run() { key.new(equal, fn(x) { first(x) }) } fn first(x) { second(x) } fn second(x) { wait(x) }", "may suspend");
-}
-
 test "higher-order inputs accept every callback allowed by the caller" {
     const source =
-        \\import flint/key
         \\pub fn wait(x: Int) -> Int { x }
         \\@no_suspend fn apply(f: @no_suspend fn(Int) -> Int, x: Int) -> Int { f(x) }
         \\@no_suspend fn ignore(f: fn(Int) -> Int, x: Int) -> Int { x }
         \\@no_suspend fn via(f: @no_suspend fn(fn(Int) -> Int, Int) -> Int, x: Int) -> Int { f(wait, x) }
-        \\fn policy() { key.new(fn(a, b) { a == b }, hash) }
         \\@no_suspend fn hash(x: Int) -> Int {
     ;
     try expectContract(source ++ "apply(wait, x) }", "may suspend");
@@ -897,24 +853,6 @@ test "private cycles propagate only invoked effects through aliases and forwardi
     ;
     try expectContract(source ++ "{ let unused = fn() { wait(x) } x } } }", null);
     try expectContract(source ++ "third(x) } } fn third(x) { wait(x) }", "'run' may suspend");
-}
-
-test "only the embedded dictionary recovers the checked KeyPolicy fields" {
-    const source =
-        \\@no_suspend fn lookup(x, h, equal: @no_suspend fn(Int, Int) -> Bool) { equal(x, h) }
-        \\@no_suspend fn get(d: Dict(Int, Int), x: Int) {
-        \\  case d { DictRoot(KeyPolicy(equal, hash), _) -> lookup(x, hash(x), equal) }
-        \\}
-    ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var d: m.Diagnostic = .{ .allocator = a };
-    var dict = try @import("parser.zig").parse(a, &d, "flint/dict", "<flint/dict>", source);
-    try check(a, &d, &.{dict}, null);
-    dict.path = "src/flint/dict.fl";
-    try std.testing.expectError(error.InvalidProgram, check(a, &d, &.{dict}, null));
-    try std.testing.expect(std.mem.find(u8, d.message, "may suspend") != null);
 }
 
 test "list traversals forward callback effects without retaining the callback" {

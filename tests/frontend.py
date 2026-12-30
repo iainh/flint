@@ -70,6 +70,7 @@ b" 001"é🙂"fn2"" /name
         for text in [r'''// café 🙂
 @deprecated("Use Box instead")
 pub opaque type Hidden { Hidden(value: String) }
+fn fail(x) { case x { 0 -> panic 1 -> todo _ -> panic as "unexpected" } }
 fn unpack(xs) {
   let assert [first, ..]: List(String) = xs as "empty"
   assert first == "\u{1f600}" as "unexpected"

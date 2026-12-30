@@ -2,7 +2,6 @@ import core
 import flint/bytes
 import flint/dict
 import flint/int
-import flint/key
 import flint/list
 import flint/result
 import flint/string
@@ -36,6 +35,14 @@ fn member_key(is_type: Bool, alias: String) -> String {
   string.concat(case is_type { True -> ":" False -> "." }, alias)
 }
 
+// Collection modules expose the built-in types, not their constructors.
+fn member_id(path: String, name: String, is_type: Bool) -> String {
+  case path, name, is_type {
+    "flint/dict", "Dict", True | "flint/set", "Set", True -> name
+    _, _, _ -> qualify(path, name)
+  }
+}
+
 fn imports(scope: Scope, items: List(syntax.Import)) -> Result(Scope, String) {
   case items {
     [] -> Ok(scope)
@@ -50,7 +57,7 @@ fn imports(scope: Scope, items: List(syntax.Import)) -> Result(Scope, String) {
           let k = member_key(is_type, short)
           case dict.get(table, k) {
             Ok(_) -> Error(issue(scope, loc, string.concat("duplicate import: ", short)))
-            Error(_) -> Ok(dict.insert(table, k, qualify(path, name)))
+            Error(_) -> Ok(dict.insert(table, k, member_id(path, name, is_type)))
           }
         } }
       }))
@@ -60,7 +67,7 @@ fn imports(scope: Scope, items: List(syntax.Import)) -> Result(Scope, String) {
 }
 
 pub fn scope(name: String, items: List(syntax.Import)) -> Result(Scope, String) {
-  imports(Scope(name, dict.new(key.string())), items)
+  imports(Scope(name, dict.new()), items)
 }
 
 pub fn resolve(scope: Scope, at: syntax.Loc, name: String) -> Result(String, String) {
@@ -75,7 +82,7 @@ pub fn resolve_member(scope: Scope, at: syntax.Loc, name: String, is_type: Bool)
     }
     [alias, member] -> case dict.get(names, alias) {
       Ok("flint/builtin") -> Error(issue(scope, at, "private module flint/builtin"))
-      Ok(path) -> Ok(qualify(path, member))
+      Ok(path) -> Ok(member_id(path, member, is_type))
       Error(_) -> Error(issue(scope, at, string.concat("unknown module: ", alias)))
     }
     _ -> Error(issue(scope, at, string.concat("invalid name: ", name)))
@@ -85,7 +92,6 @@ pub fn resolve_member(scope: Scope, at: syntax.Loc, name: String, is_type: Bool)
 fn trusted(scope: Scope) -> Bool {
   case scope {
     Scope("flint/builtin", _) -> True
-    Scope("flint/key", _) -> True
     Scope("flint/dict", _) -> True
     Scope("flint/set", _) -> True
     _ -> False
@@ -386,11 +392,11 @@ fn collect(index: Index, modules: List(syntax.Module), first: Bool) -> Result(In
 }
 
 pub fn build(modules: List(syntax.Module)) -> Result(Index, String) {
-  let scalars = list.fold(["Int", "Float", "Bool", "Nil", "String"], dict.new(key.string()), fn(acc, name) {
+  let scalars = list.fold(["Int", "Float", "Bool", "Nil", "String"], dict.new(), fn(acc, name) {
     dict.insert(acc, name, Data(True, 0, Nominal([])))
   })
   let data = dict.insert(scalars, "Array", Data(True, 1, Nominal([])))
-  extend(tuples(data, dict.new(key.string()), 0, []), modules)
+  extend(tuples(data, dict.new(), 0, []), modules)
 }
 
 // One generic field per type parameter. Share the tail of each scheme
@@ -433,9 +439,16 @@ fn selected(index: Index, env: Scope, owner: String, path: String, item: syntax.
     case is_type {
       True -> case dict.get(data, local) {
         Ok(_) -> Error(issue(env, at, string.concat("duplicate type: ", alias)))
-        Error(_) -> case dict.get(data, alias) {
-          Ok(_) -> Error(issue(env, at, string.concat("duplicate type: ", alias)))
-          Error(_) -> case dict.get(data, qualify(path, name)) {
+        Error(_) -> {
+          let id = member_id(path, name, True)
+          use _ <- result.try(case dict.get(data, alias) {
+            Ok(_) -> case id == alias {
+              True -> Ok(Nil)
+              False -> Error(issue(env, at, string.concat("duplicate type: ", alias)))
+            }
+            Error(_) -> Ok(Nil)
+          })
+          case dict.get(data, id) {
             Ok(Data(True, _, _)) -> Ok(Nil)
             Ok(_) -> Error(issue(env, at, string.concat("private type: ", name)))
             Error(_) -> case path == "flint/task" && name == "RuntimeFailure" {

@@ -1,6 +1,5 @@
 import core
 import flint/dict
-import flint/key
 import flint/list
 import syntax
 
@@ -25,7 +24,7 @@ pub fn managed(t: core.Ty) -> Bool {
 type Live { Live(Dict(String, core.Expr), List(String)) }
 type Owned(a) { Owned(a, Live) }
 
-fn none() -> Dict(String, core.Expr) { dict.new(key.string()) }
+fn none() -> Dict(String, core.Expr) { dict.new() }
 
 // Put back what a scope hid, or forget the name if it hid nothing.
 fn restore(names: Dict(String, core.Expr), name: String, old: Result(core.Expr, Nil)) -> Dict(String, core.Expr) {

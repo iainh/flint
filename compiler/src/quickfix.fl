@@ -3,7 +3,6 @@ import editor
 import flint/bytes
 import flint/dict
 import flint/int
-import flint/key
 import flint/list
 import flint/path
 import flint/set
@@ -159,7 +158,7 @@ fn stub(ctx: Context, ts: lexer.Cursor, name: String, n: Int, is_type: Bool, res
     False -> acc
     True -> {
       let valid = case is_type {
-        True -> case has(["Int", "Float", "String", "Bool", "Nil", "List", "Result", "Set", "Key", "Dict", "Trie"], name) { True -> False False -> headers.upper(name) }
+        True -> case has(["Int", "Float", "String", "Bool", "Nil", "List", "Result", "Set", "Dict", "Trie"], name) { True -> False False -> headers.upper(name) }
         False -> case headers.upper(name) {
           True -> False
           False -> case ts {
@@ -369,8 +368,8 @@ pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, f
     True -> case selection { spans.Span(a, b, c, d) -> {
       let modules = list.fold(docs, stdlib, fn(xs, item) { case item { editor.Document(_, _, tree) -> [tree, ..xs] } })
       let ctx = Context(uri, text, m, modules, sites)
-      let range = Selection(actions.offset(text, a, b), actions.offset(text, c, d), dict.new(key.int()))
-      let state = scan(ctx, lexer.scan(bytes.from_string(text)), Scan(range, set.new(key.string()), []))
+      let range = Selection(actions.offset(text, a, b), actions.offset(text, c, d), dict.new())
+      let state = scan(ctx, lexer.scan(bytes.from_string(text)), Scan(range, set.new(), []))
       case state { Scan(Selection(start, end, selected), used, items) -> case m { syntax.Module(_, _, data, functions) -> {
         let q = Query(ctx, selected)
         let types = list.fold(data, unused(ctx, used, start, end, items), fn(xs, t) { case t { syntax.Data(_, _, _, _, vs, _) ->

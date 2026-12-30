@@ -646,6 +646,16 @@ class LanguageServer(unittest.TestCase):
         self.change(main, 2, source.replace('{ old() }', '{ current() }'))
         self.diagnostics(main, 2)
 
+    def test_todo_warning(self):
+        main = self.src / 'main.fl'
+        source = 'pub fn main() -> Int { todo as "finish this" }\n'
+        self.open(main, 1, source)
+        warning = self.diagnostics(main, 1, 'todo', full=True, severity=2)
+        self.assertEqual(warning['range'], token(source, 'todo'))
+        self.assertNotIn(2, warning.get('tags', []))
+        self.change(main, 2, source.replace('todo', 'panic'))
+        self.diagnostics(main, 2)
+
     def test_duplicate_location(self):
         main = self.src / 'main.fl'
         source = ('fn cost() -> Int { 1 }\nfn cost() -> Int { 2 }\n'

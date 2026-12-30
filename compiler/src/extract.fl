@@ -2,7 +2,6 @@ import actions
 import flint/bytes
 import flint/dict
 import flint/int
-import flint/key
 import flint/list
 import flint/string
 import lexer
@@ -164,7 +163,7 @@ fn before(l: Int, c: Int, row: Int, col: Int) -> Bool {
 // The selected subtree introduces no bindings. Local references are free
 // variables, in first-use order. Globals stay in the same module.
 fn captures(sites: List(navigation.Site), selection: spans.Span) -> String {
-  let names = list.fold(sites, dict.new(key.string()), fn(acc, site) { case site {
+  let names = list.fold(sites, dict.new(), fn(acc, site) { case site {
     navigation.Site(id, _, navigation.Definition(name, 13, _, _, _), _, _) -> dict.insert(acc, id, name)
     _ -> acc
   } })

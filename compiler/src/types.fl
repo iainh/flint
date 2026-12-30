@@ -1,4 +1,3 @@
-import flint/key
 import flint/list
 import flint/result
 import flint/set
@@ -254,7 +253,7 @@ pub fn declaration(ts: lexer.Cursor, info: syntax.TypeInfo) -> Result(syntax.Par
     lexer.Token("name", name, l, c, _) -> {
       let tail = syntax.rest(ts)
       let header = case syntax.text(tail) {
-        "(" -> type_params(syntax.rest(tail), set.new(key.string()), [])
+        "(" -> type_params(syntax.rest(tail), set.new(), [])
         _ -> Ok(syntax.Many([], tail))
       }
       case header {

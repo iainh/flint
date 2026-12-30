@@ -5,7 +5,6 @@ import flint/bytes
 import flint/dict
 import flint/fs
 import flint/int
-import flint/key
 import flint/list
 import flint/path
 import flint/process
@@ -36,7 +35,7 @@ pub type Report { Report(Cache, Result(Nil, Issue)) }
 pub type Progress { Done(Report, Int, Int, Work) More(fn() -> Progress) }
 type Trees { Trees(Dict(String, Parsed), Result(List(syntax.Module), String), Int) }
 
-pub fn empty() -> Cache { Cache(dict.new(key.string()), Error(Nil), [], Stats(0, False, 0, 0, ""), Previous("", Error(Nil))) }
+pub fn empty() -> Cache { Cache(dict.new(), Error(Nil), [], Stats(0, False, 0, 0, ""), Previous("", Error(Nil))) }
 
 pub fn stats(cache: Cache) -> Stats { case cache { Cache(_, _, _, costs, _) -> costs } }
 
@@ -161,8 +160,8 @@ fn readers(edges: Dict(String, List(String)), name: String) -> List(String) {
   case dict.get(edges, name) { Ok(xs) -> xs _ -> [] }
 }
 
-fn invalidate(edges: Dict(String, List(String)), todo: List(String), seen: Set(String)) -> Set(String) {
-  case todo {
+fn invalidate(edges: Dict(String, List(String)), pending: List(String), seen: Set(String)) -> Set(String) {
+  case pending {
     [] -> seen
     [name, ..rest] -> case set.contains(seen, name) {
       True -> invalidate(edges, rest, seen)
@@ -172,12 +171,12 @@ fn invalidate(edges: Dict(String, List(String)), todo: List(String), seen: Set(S
 }
 
 pub fn affected(modules: List(syntax.Module), changed: List(String)) -> Set(String) {
-  let edges = list.fold(modules, dict.new(key.string()), fn(acc, m) { case m {
+  let edges = list.fold(modules, dict.new(), fn(acc, m) { case m {
     syntax.Module(owner, imports, _, _) -> list.fold(imports, acc, fn(es, i) { case i {
       syntax.Import(_, name, _, _) -> dict.insert(es, name, [owner, ..readers(es, name)])
     } })
   } })
-  invalidate(edges, changed, set.new(key.string()))
+  invalidate(edges, changed, set.new())
 }
 
 type Split { Split(List(Input), List(syntax.Module), List(syntax.Module)) }
@@ -222,12 +221,12 @@ pub fn declarations(cache: Cache, docs: List(Document), stdlib: List(syntax.Modu
     let build = fn() {
       let modules = list.fold(docs, stdlib, fn(acc, d) { case d { Document(_, _, m) -> [m, ..acc] } })
       use index <- result.try(headers.build(modules))
-      check.bodies(index, modules, dict.new(key.string()), True)
+      check.bodies(index, modules, dict.new(), True)
     }
     case base {
       Error(_) -> build()
       Ok(Ready(inputs, _, _, index, fs, _, _)) -> {
-        let stable = list.fold(inputs, dict.new(key.string()), fn(acc, i) { case i { Input(name, text) -> dict.insert(acc, name, text) } })
+        let stable = list.fold(inputs, dict.new(), fn(acc, i) { case i { Input(name, text) -> dict.insert(acc, name, text) } })
         let edits = list.fold(docs, [], fn(acc, d) { case d { Document(_, text, m) -> case m {
           syntax.Module(name, _, _, _) -> case dict.get(stable, name) {
             Ok(old) -> case old == text { True -> acc False -> [m, ..acc] }
@@ -302,7 +301,7 @@ fn prepare(reuse: Result(Base, String), old: Result(Base, Nil), extra: Result(Li
       }
       Error(_) -> {
         use index <- result.try(headers.build(stable))
-        use generic <- result.try(check.bodies(index, stable, dict.new(key.string()), False))
+        use generic <- result.try(check.bodies(index, stable, dict.new(), False))
         use solved <- result.try(contracts.extend(contracts.empty(permits), stable, library))
         case generic { check.Solved(current, fs) -> Ok(Ready(inputs, library, permits, current, fs, solved, specialize.Empty)) }
       }
@@ -350,7 +349,7 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
           // Even an invalid first edit can establish a valid dependency base.
           let invalid = fn(e) { finish(Ok(base), backup, Error(e), work) }
           use extended <- phase(headers.extend(index, changed), invalid)
-          use generic <- phase(check.bodies(extended, changed, dict.new(key.string()), False), invalid)
+          use generic <- phase(check.bodies(extended, changed, dict.new(), False), invalid)
           let edits = case generic { check.Solved(_, checked) -> check.ordered(changed, checked) }
           use table <- phase(contracts.finish(solved, changed, library), invalid)
           case specialize.inspect(modules, clean, fs, edits, table, extended, library, memo) {
@@ -439,7 +438,7 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
             }
           } })
           let files = merge(disk, open, [])
-          case cached { Cache(old, base, _, previous, Previous(last, spare)) -> case parse(files, old, dict.new(key.string()), [], 0) {
+          case cached { Cache(old, base, _, previous, Previous(last, spare)) -> case parse(files, old, dict.new(), [], 0) {
             Trees(next, trees, parsed) -> {
               let current = case names { [file, .._] -> file _ -> "" }
               let recent = case dict.get(buffers, last) {

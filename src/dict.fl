@@ -1,10 +1,108 @@
+import flint/list
+import flint/option
+
 // DESIGN §24 and Steindorfer & Vinju, https://ir.cwi.nl/pub/24029/24029B.pdf
 // Use one hash bit per branch instead of packed arrays. Every Entry chain
 // holds one full hash and at most one binding per equal key. Only the path
 // to an edit and the affected bucket prefix need new nodes.
 @no_suspend
-pub fn new(policy: Key(k)) -> Dict(k, v) {
-  DictRoot(policy, Empty)
+pub fn new() -> Dict(k, v) {
+  DictRoot(Empty)
+}
+
+@no_suspend
+fn hash(item: k) -> Int {}
+
+pub fn from_list(items: List(#(k, v))) -> Dict(k, v) {
+  list.fold(items, new(), fn(d, pair) {
+    let #(key, value) = pair
+    insert(d, key, value)
+  })
+}
+
+pub fn to_list(dict: Dict(k, v)) -> List(#(k, v)) {
+  fold(dict, [], fn(acc, key, value) { [#(key, value), ..acc] })
+}
+
+pub fn fold(over dict: Dict(k, v), from initial: a, @noescape with step: fn(a, k, v) -> a) -> a {
+  case dict { DictRoot(root) -> walk(root, initial, step) }
+}
+
+// Only branches recurse off the tail, at most once per hash bit.
+fn walk(node: Trie(k, v), acc: a, @noescape step: fn(a, k, v) -> a) -> a {
+  case node {
+    Empty -> acc
+    Branch(low, high) -> walk(high, walk(low, acc, step), step)
+    Entry(_, key, value, rest) -> walk(rest, step(acc, key, value), step)
+  }
+}
+
+pub fn size(dict: Dict(k, v)) -> Int {
+  fold(dict, 0, fn(n, _, _) { n + 1 })
+}
+
+pub fn is_empty(dict: Dict(k, v)) -> Bool {
+  case dict { DictRoot(Empty) -> True _ -> False }
+}
+
+pub fn has_key(dict: Dict(k, v), key: k) -> Bool {
+  case get(dict, key) { Ok(_) -> True Error(_) -> False }
+}
+
+pub fn keys(dict: Dict(k, v)) -> List(k) {
+  fold(dict, [], fn(acc, key, _) { [key, ..acc] })
+}
+
+pub fn values(dict: Dict(k, v)) -> List(v) {
+  fold(dict, [], fn(acc, _, value) { [value, ..acc] })
+}
+
+pub fn each(dict: Dict(k, v), fun: fn(k, v) -> a) -> Nil {
+  fold(dict, Nil, fn(_, key, value) { fun(key, value) Nil })
+}
+
+pub fn map_values(in dict: Dict(k, v), with fun: fn(k, v) -> a) -> Dict(k, a) {
+  fold(dict, new(), fn(acc, key, value) { insert(acc, key, fun(key, value)) })
+}
+
+pub fn filter(in dict: Dict(k, v), keeping keep: fn(k, v) -> Bool) -> Dict(k, v) {
+  fold(dict, new(), fn(acc, key, value) {
+    case keep(key, value) { True -> insert(acc, key, value) False -> acc }
+  })
+}
+
+pub fn take(from dict: Dict(k, v), keeping desired: List(k)) -> Dict(k, v) {
+  list.fold(desired, new(), fn(acc, key) {
+    case get(dict, key) { Ok(value) -> insert(acc, key, value) Error(_) -> acc }
+  })
+}
+
+pub fn drop(from dict: Dict(k, v), drop unwanted: List(k)) -> Dict(k, v) {
+  list.fold(unwanted, dict, delete)
+}
+
+pub fn merge(into dict: Dict(k, v), from other: Dict(k, v)) -> Dict(k, v) {
+  fold(other, dict, insert)
+}
+
+pub fn combine(dict: Dict(k, v), other: Dict(k, v), with fun: fn(v, v) -> v) -> Dict(k, v) {
+  fold(other, dict, fn(acc, key, right) {
+    let value = case get(acc, key) { Ok(left) -> fun(left, right) Error(_) -> right }
+    insert(acc, key, value)
+  })
+}
+
+pub fn upsert(in dict: Dict(k, v), update key: k, with fun: fn(option.Option(v)) -> v) -> Dict(k, v) {
+  let old = case get(dict, key) { Ok(value) -> option.Some(value) Error(_) -> option.None }
+  insert(dict, key, fun(old))
+}
+
+pub fn group(key: fn(v) -> k, items: List(v)) -> Dict(k, List(v)) {
+  list.fold(items, new(), fn(acc, value) {
+    let item = key(value)
+    let rest = case get(acc, item) { Ok(values) -> values Error(_) -> [] }
+    insert(acc, item, [value, ..rest])
+  })
 }
 
 // Read low bits first. Division truncates towards zero (DESIGN §14), so
@@ -29,24 +127,24 @@ fn next(bit: Int) -> Int {
 }
 
 @no_suspend
-pub fn get(d: Dict(k, v), item: k) -> Result(v, Nil) {
+pub fn get(from d: Dict(k, v), get item: k) -> Result(v, Nil) {
   case d {
-    DictRoot(KeyPolicy(equal, hash), root) -> lookup(root, item, hash(item), 1, equal)
+    DictRoot(root) -> lookup(root, item, hash(item), 1)
   }
 }
 
-fn lookup(node: Trie(k, v), item: k, hash: Int, bit: Int, equal: @no_suspend fn(k, k) -> Bool) -> Result(v, Nil) {
+fn lookup(node: Trie(k, v), item: k, hash: Int, bit: Int) -> Result(v, Nil) {
   case node {
     Empty -> Error(Nil)
     Branch(low, high) -> case right(hash, bit) {
-      False -> lookup(low, item, hash, next(bit), equal)
-      True -> lookup(high, item, hash, next(bit), equal)
+      False -> lookup(low, item, hash, next(bit))
+      True -> lookup(high, item, hash, next(bit))
     }
     Entry(h, key, value, rest) -> case h == hash {
       False -> Error(Nil)
-      True -> case equal(key, item) {
+      True -> case key == item {
         True -> Ok(value)
-        False -> lookup(rest, item, hash, bit, equal)
+        False -> lookup(rest, item, hash, bit)
       }
     }
   }
@@ -64,24 +162,22 @@ pub fn delete(from d: Dict(k, v), delete item: k) -> Dict(k, v) {
 
 fn update(d: Dict(k, v), item: k, change: Result(v, Nil)) -> Dict(k, v) {
   case d {
-    DictRoot(policy, root) -> case policy {
-      KeyPolicy(equal, hash) -> DictRoot(policy, edit(root, item, hash(item), 1, equal, change))
-    }
+    DictRoot(root) -> DictRoot(edit(root, item, hash(item), 1, change))
   }
 }
 
-fn edit(node: Trie(k, v), item: k, hash: Int, bit: Int, equal: @no_suspend fn(k, k) -> Bool, change: Result(v, Nil)) -> Trie(k, v) {
+fn edit(node: Trie(k, v), item: k, hash: Int, bit: Int, change: Result(v, Nil)) -> Trie(k, v) {
   case node {
     Empty -> case change {
       Ok(value) -> Entry(hash, item, value, Empty)
       Error(_) -> Empty
     }
     Branch(low, high) -> case right(hash, bit) {
-      False -> branch(edit(low, item, hash, next(bit), equal, change), high)
-      True -> branch(low, edit(high, item, hash, next(bit), equal, change))
+      False -> branch(edit(low, item, hash, next(bit), change), high)
+      True -> branch(low, edit(high, item, hash, next(bit), change))
     }
     Entry(h, _, _, _) -> case h == hash {
-      True -> bucket(node, item, hash, change, position(node, item, equal, 0), Empty)
+      True -> bucket(node, item, hash, change, position(node, item, 0), Empty)
       False -> case change {
         Error(_) -> node
         Ok(value) -> split(node, h, Entry(hash, item, value, Empty), hash, bit)
@@ -121,12 +217,12 @@ fn split(a: Trie(k, v), ha: Int, b: Trie(k, v), hb: Int, bit: Int) -> Trie(k, v)
 
 // Scan without allocating. A miss (-1) lets insertion share the entire
 // bucket. A hit copies only the prefix, using tail calls even when the
-// policy maps every key to the same hash. Bucket order is private.
-fn position(node: Trie(k, v), item: k, equal: @no_suspend fn(k, k) -> Bool, index: Int) -> Int {
+// keys all have the same hash. Bucket order is private.
+fn position(node: Trie(k, v), item: k, index: Int) -> Int {
   case node {
-    Entry(_, key, _, rest) -> case equal(key, item) {
+    Entry(_, key, _, rest) -> case key == item {
       True -> index
-      False -> position(rest, item, equal, index + 1)
+      False -> position(rest, item, index + 1)
     }
     _ -> -1
   }

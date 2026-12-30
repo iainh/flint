@@ -23,11 +23,19 @@ fn member(mod: *const m.Module, name: Str, is_type: bool) ?bool {
     return null;
 }
 
+// Opaque built-ins have no source declaration to look up in member().
+fn collectionType(path: Str) ?Str {
+    if (eq(path, "flint/dict")) return "Dict";
+    if (eq(path, "flint/set")) return "Set";
+    return null;
+}
+
 fn builtin(path: Str, name: Str, is_type: bool) ?bool {
     if (eq(path, "flint/io") and !is_type) {
         for ([_]Str{ "print", "println", "eprintln", "println_int", "read_line" }) |n| if (eq(name, n)) return true;
     }
     if (eq(path, "flint/task") and is_type and eq(name, "RuntimeFailure")) return true;
+    if (is_type and eq(name, collectionType(path) orelse "")) return true;
     return null;
 }
 
@@ -52,6 +60,8 @@ pub fn resolve(a: A, d: *m.Diagnostic, modules: []const m.Module) Error![]const 
     const scopes = try a.alloc(Scope, modules.len);
     for (modules, scopes) |*mod, *s| {
         s.* = .{ .mod = mod };
+        // Report once per source occurrence even when syntax or specializations are reused.
+        for (mod.todos) |loc| try d.warnings.append(d.allocator, .{ .loc = loc, .width = 4, .message = "todo expression will crash if run" });
         for (mod.types) |t| {
             if (t.is_opaque and !t.public) return d.fail(t.loc, "opaque types must be public", .{});
             if (t.alias != null or t.deprecated != null) s.needs_resolution = true;
@@ -82,8 +92,12 @@ pub fn resolve(a: A, d: *m.Diagnostic, modules: []const m.Module) Error![]const 
                 if (visible == null) return d.fail(item.loc, "unknown {s} '{s}.{s}'", .{ kind, imp.name, item.name });
                 if (!visible.?) return d.fail(item.loc, "private {s} '{s}.{s}'", .{ kind, imp.name, item.name });
                 const names = if (item.is_type) &s.types else &s.values;
-                const reserved: []const Str = if (item.is_type) &.{ "Int", "Float", "Bool", "Nil", "String", "Result", "List", "Array", "Key", "Dict", "Set", "Trie" } else &.{ "True", "False", "Nil", "Ok", "Error" };
-                for (reserved) |n| if (eq(n, item.alias)) return d.fail(item.loc, "duplicate {s} '{s}'", .{ kind, item.alias });
+                const reserved: []const Str = if (item.is_type) &.{ "Int", "Float", "Bool", "Nil", "String", "Result", "List", "Array", "Dict", "Set", "Trie" } else &.{ "True", "False", "Nil", "Ok", "Error" };
+                for (reserved) |n| {
+                    if (!eq(n, item.alias)) continue;
+                    if (item.is_type and eq(n, item.name) and eq(n, collectionType(imp.name) orelse "")) break;
+                    return d.fail(item.loc, "duplicate {s} '{s}'", .{ kind, item.alias });
+                }
                 if (names.contains(item.alias) or member(s.mod, item.alias, item.is_type) != null)
                     return d.fail(item.loc, "duplicate {s} '{s}'", .{ kind, item.alias });
                 try names.put(a, item.alias, .{ .path = imp.name, .name = item.name });
@@ -94,7 +108,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, modules: []const m.Module) Error![]const 
     for (scopes, out) |*s, *mod| {
         if (!mod.named_args and !s.needs_resolution and s.values.count() == 0 and s.types.count() == 0) {
             for (mod.imports) |imp| {
-                if (imp.alias != null) break;
+                if (imp.alias != null or collectionType(imp.name) != null) break;
                 if (r.index.get(imp.name)) |other| if (other.needs_resolution) break;
             } else continue;
         }
@@ -173,6 +187,10 @@ const Resolver = struct {
         for (args) |*arg| arg.* = try r.expandInner(s, arg.*, sub);
         const imported = s.types.get(ref.name) orelse s.qualified(ref.name);
         const q = imported orelse Name{ .path = s.mod.name, .name = ref.name };
+        if (imported != null and eq(q.name, collectionType(q.path) orelse "")) {
+            out.name = q.name;
+            return out;
+        }
         const target = r.index.get(q.path) orelse return out;
         for (target.mod.types) |*decl| {
             if (!eq(decl.name, q.name)) continue;
@@ -214,7 +232,7 @@ const Resolver = struct {
         const prefix = if (std.mem.findScalarLast(u8, name, '.')) |i| i + 1 else 0;
         var at = loc;
         at.column += @intCast(prefix);
-        try r.d.warnings.append(r.d.allocator, .{ .loc = at, .width = name.len - prefix, .message = try fmt(r.d.allocator, "'{s}' is deprecated: {s}", .{ name, msg }) });
+        try r.d.warnings.append(r.d.allocator, .{ .loc = at, .width = name.len - prefix, .deprecated = true, .message = try fmt(r.d.allocator, "'{s}' is deprecated: {s}", .{ name, msg }) });
     }
 
     fn value(r: *Resolver, loc: m.Loc, name: Str) !Str {

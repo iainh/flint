@@ -838,7 +838,6 @@ Replace `src/main.fl` in `tickets` with this file:
 ```flint
 import flint/dict
 import flint/io
-import flint/key
 
 fn guest(bookings: Dict(Int, String), seat: Int) -> String {
   case dict.get(bookings, seat) {
@@ -848,7 +847,7 @@ fn guest(bookings: Dict(Int, String), seat: Int) -> String {
 }
 
 pub fn main() -> Nil {
-  let bookings = dict.new(key.int())
+  let bookings = dict.new()
     |> dict.insert(19, "Mina")
     |> dict.insert(7, "Sam")
   io.println(guest(bookings, 19))
@@ -862,7 +861,7 @@ Mina
 Available
 ```
 
-`dict.new(key.int())` creates an empty dictionary. `key.int()` tells Flint how to compare and look up integer keys. The first `dict.insert` associates seat `19` with `"Mina"`. The next one adds a booking for seat `7`.
+`dict.new()` creates an empty dictionary. The first `dict.insert` associates seat `19` with `"Mina"`. Flint infers that the keys are integers and the values are strings. The next call adds a booking for seat `7`.
 
 `dict.get` returns a `Result`. For seat `19`, we get `Ok("Mina")`. For seat `12`, we get `Error(Nil)`. The word `Available` comes from `guest`. We didn’t store it in the dictionary.
 
@@ -889,7 +888,6 @@ For now, assume every ticket has a booking. Replace `src/main.fl` with this prog
 
 ```flint
 import flint/io
-import flint/key
 import flint/set
 
 fn status(arrivals: Set(Int), seat: Int) -> String {
@@ -900,7 +898,7 @@ fn status(arrivals: Set(Int), seat: Int) -> String {
 }
 
 pub fn main() -> Nil {
-  let empty = set.new(key.int())
+  let empty = set.new()
   let arrivals = set.insert(empty, 19)
   io.println(status(empty, 19))
   io.println(status(arrivals, 19))
@@ -952,10 +950,10 @@ fn check(bookings: Dict(Int, String), arrivals: Set(Int), seat: Int) -> String {
 }
 
 pub fn main() -> Nil {
-  let bookings = dict.new(key.int())
+  let bookings = dict.new()
     |> dict.insert(19, "Mina")
     |> dict.insert(7, "Sam")
-  let arrivals = set.insert(set.new(key.int()), 19)
+  let arrivals = set.insert(set.new(), 19)
   io.println(check(bookings, arrivals, 19))
   io.println(check(bookings, arrivals, 7))
   io.println(check(bookings, arrivals, 12))

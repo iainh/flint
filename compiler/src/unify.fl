@@ -1,6 +1,5 @@
 import core
 import flint/dict
-import flint/key
 import flint/list
 import flint/result
 import flint/string
@@ -10,7 +9,7 @@ import flint/string
 // fresh prefix renames the entire scheme, including phantom arguments.
 pub type Solution { Solution(Dict(String, core.Ty)) }
 
-pub fn empty() -> Solution { Solution(dict.new(key.string())) }
+pub fn empty() -> Solution { Solution(dict.new()) }
 
 pub fn instance(prefix: String, t: core.Ty) -> core.Ty {
   case t {

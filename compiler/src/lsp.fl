@@ -6,7 +6,6 @@ import flint/dict
 import flint/fs
 import flint/int
 import flint/io
-import flint/key
 import flint/list
 import flint/path
 import flint/result
@@ -139,7 +138,7 @@ fn related(state: State) -> Bool { case state { Running(_, enabled, _) -> enable
 fn invalidate(state: State, projects: List(Project)) -> State {
   case state {
     Running(watch, enabled, Views(old, lib)) -> {
-      let retained = list.fold(projects, dict.new(key.string()), fn(acc, p) { case p { Project(root, _, _, _) -> case dict.get(old, root) {
+      let retained = list.fold(projects, dict.new(), fn(acc, p) { case p { Project(root, _, _, _) -> case dict.get(old, root) {
         Ok(Current(s)) -> dict.insert(acc, root, Stale(s))
         Ok(prev) -> dict.insert(acc, root, prev)
         _ -> acc
@@ -174,7 +173,7 @@ fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
     case docs {
       [] -> editor.closed()
       _ -> {
-        let buffers = list.fold(docs, dict.new(key.string()), fn(acc, doc) {
+        let buffers = list.fold(docs, dict.new(), fn(acc, doc) {
           case doc { Doc(file, _, _, text) -> dict.insert(acc, file, text) }
         })
         let names = list.map(docs, fn(doc) { case doc { Doc(file, _, _, _) -> file } })
@@ -214,7 +213,8 @@ fn warnings(root: String, docs: List(Doc), cache: editor.Cache) -> List(String) 
       let messages = list.map(items, fn(item) { case item {
         navigation.Warning(at, name, message) -> {
           let range = lsp_query.range(spans.name(layout, at, name))
-          join(["{\"source\":\"flint\",\"severity\":2,\"tags\":[2],\"range\":", range, ",\"message\":", json.quote(message), "}"])
+          let tags = case name { "todo" -> "" _ -> "\"tags\":[2]," }
+          join(["{\"source\":\"flint\",\"severity\":2,", tags, "\"range\":", range, ",\"message\":", json.quote(message), "}"])
         }
       } })
       publish(root, docs, file, lsp_query.separated(messages, ","))
@@ -541,7 +541,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
         let watch = json.get(params, "capabilities") |> json.get("workspace") |> json.get("didChangeWatchedFiles")
         let diag = json.get(params, "capabilities") |> json.get("textDocument") |> json.get("publishDiagnostics")
         let enabled = case json.get(diag, "relatedInformation") { json.BoolValue(True) -> True _ -> False }
-        Running(case json.get(watch, "dynamicRegistration") { json.BoolValue(True) -> True _ -> False }, enabled, Views(dict.new(key.string()), []))
+        Running(case json.get(watch, "dynamicRegistration") { json.BoolValue(True) -> True _ -> False }, enabled, Views(dict.new(), []))
       }
       _ -> { reject(id, -32002, "Server not initialized") Fresh }
     }
@@ -584,7 +584,7 @@ fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module), inpu
                       Running(True, _, _) -> send("\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"flint-project\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/flint.toml\"},{\"globPattern\":\"**/src/**/*.fl\"}]}}]}")
                       _ -> Nil
                     }
-                    loop(Running(False, related(state), Views(dict.new(key.string()), [])), projects, stdlib, start_frame())
+                    loop(Running(False, related(state), Views(dict.new(), [])), projects, stdlib, start_frame())
                   }
                   "workspace/didChangeWatchedFiles" -> {
                     let next = list.map(projects, fn(p) {

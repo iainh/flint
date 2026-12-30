@@ -1,5 +1,4 @@
 import flint/dict
-import flint/key
 import flint/list
 import flint/set
 import flint/string
@@ -90,13 +89,13 @@ fn inferred(m: syntax.Module) -> Bool {
 
 pub fn modules(items: List(syntax.Module), partial: Bool) -> List(syntax.Module) {
   let pending = case partial { True -> list.filter(items, inferred) False -> items }
-  let by_name = list.fold(pending, dict.new(key.string()), fn(acc, m) {
+  let by_name = list.fold(pending, dict.new(), fn(acc, m) {
     case m { syntax.Module(name, _, _, _) -> dict.insert(acc, name, m) }
   })
-  let graph = list.fold(pending, dict.new(key.string()), fn(acc, m) { case m {
+  let graph = list.fold(pending, dict.new(), fn(acc, m) { case m {
     syntax.Module(name, imports, _, _) -> dict.insert(acc, name, list.map(imports, fn(i) { case i { syntax.Import(_, n, _, _) -> n } }))
   } })
-  let pass = list.fold(pending, Walk(set.new(key.string()), []), fn(w, m) {
+  let pass = list.fold(pending, Walk(set.new(), []), fn(w, m) {
     case m { syntax.Module(name, _, _, _) -> visit(graph, w, name) }
   })
   case pass { Walk(_, roots) -> list.fold(roots, [], fn(acc, id) {
@@ -111,7 +110,7 @@ fn function_name(f: syntax.Function) -> String {
 pub fn order(items: List(syntax.Function), scope: headers.Scope) -> List(List(syntax.Function)) {
   // A selection on a local constant depends on its inferred type. Don't
   // introduce an edge for a module alias with the same spelling.
-  let all = list.fold(items, set.new(key.string()), fn(acc, f) {
+  let all = list.fold(items, set.new(), fn(acc, f) {
     let name = function_name(f)
     let next = set.insert(acc, name)
     case f {
@@ -122,10 +121,10 @@ pub fn order(items: List(syntax.Function), scope: headers.Scope) -> List(List(sy
       _ -> next
     }
   })
-  let functions = list.fold(items, dict.new(key.string()), fn(acc, f) {
+  let functions = list.fold(items, dict.new(), fn(acc, f) {
     case f { syntax.Function(_, n, _, _, _, _, _) -> dict.insert(acc, n, f) }
   })
-  let graph = list.fold(items, Graph(dict.new(key.string()), dict.new(key.string())), fn(g, f) {
+  let graph = list.fold(items, Graph(dict.new(), dict.new()), fn(g, f) {
     case g { Graph(forward, back) -> case f { syntax.Function(_, n, _, _, ps, _, body) -> {
       let deps = edges(parameters(all, ps), body, [])
       let reverse = list.fold(deps, back, fn(acc, id) { dict.insert(acc, id, [n, ..adjacent(acc, id)]) })
@@ -133,10 +132,10 @@ pub fn order(items: List(syntax.Function), scope: headers.Scope) -> List(List(sy
     } } }
   })
   case graph { Graph(forward, back) -> {
-    let start = Walk(set.new(key.string()), [])
+    let start = Walk(set.new(), [])
     let pass = list.map_fold(items, start, function_name, fn(w, n) { visit(forward, w, n) })
     case pass { Walk(_, roots) -> {
-      let groups = list.fold(roots, Groups(set.new(key.string()), []), fn(acc, root) {
+      let groups = list.fold(roots, Groups(set.new(), []), fn(acc, root) {
         case acc { Groups(seen, result) -> case visit(back, Walk(seen, []), root) {
           Walk(_, []) -> acc
           Walk(done, ids) -> {

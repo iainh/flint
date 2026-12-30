@@ -87,7 +87,6 @@ pub fn main() -> Nil {
         self.main.write_text('''import flint/array
 import flint/dict
 import flint/io
-import flint/key
 fn read(d: Dict(Int, Array(String)), index: Int) -> String {
   case dict.get(d, index) {
     Error(_) -> "missing"
@@ -96,7 +95,7 @@ fn read(d: Dict(Int, Array(String)), index: Int) -> String {
 }
 pub fn main() -> Nil {
   let minimum = -9223372036854775808
-  let a = dict.insert(dict.new(key.int()), 0, array.new(1, "zero"))
+  let a = dict.insert(dict.new(), 0, array.new(1, "zero"))
   let b = dict.insert(a, minimum, array.new(1, "minimum"))
   let c = dict.insert(b, -1, array.new(1, "minus one"))
   let d = dict.delete(c, -1)
@@ -110,33 +109,20 @@ pub fn main() -> Nil {
         self.compare('zero\nminimum\nmissing\nminus one\n5\n')
 
     def test_histories(self):
-        # ROADMAP 0.5: undo the second edit, then branch. DESIGN §§16, 24:
-        # 7 and 39 collide under a constant hash but only compare equal mod 32.
+        # Undo the second edit, then branch. 7 and 39 share five low bits.
         self.main.write_text('''import flint/dict
 import flint/io
-import flint/key
 import flint/set
 import flint/string
 
-@no_suspend fn same(a: Int, b: Int) -> Bool { a == b }
-@no_suspend fn constant(x: Int) -> Int { 0 }
-@no_suspend fn equivalent(a: Int, b: Int) -> Bool { a % 32 == b % 32 }
-@no_suspend fn bucket(x: Int) -> Int { x % 32 }
-
-// DESIGN §16: the same closure code keeps distinct policy environments.
-fn modulo(n: Int) -> Key(Int) {
-  let reduce = fn(x) { x % n }
-  key.new(fn(a, b) { reduce(a) == reduce(b) }, reduce)
-}
-
 fn lookup(d: Dict(Int, String), k: Int) -> String {
-  case dict.get(d, k) {
+  case dict.get(get: k, from: d) {
     Ok(s) -> s
     Error(_) -> "-"
   }
 }
 fn member(s: Set(Int), k: Int) -> String {
-  case set.contains(s, k) {
+  case set.contains(this: k, in: s) {
     True -> "Y"
     False -> "N"
   }
@@ -146,18 +132,18 @@ fn show(d: Dict(Int, String), s: Set(Int)) -> Nil {
   let flags = string.concat(member(s, 7), string.concat(member(s, 39), member(s, 10)))
   io.println(string.concat(values, flags))
 }
-fn history(policy: Key(Int)) -> Nil {
-  let d = dict.insert(dict.new(policy), 7, string.concat("a", "1"))
-  let s = set.insert(set.new(policy), 7)
+pub fn main() -> Nil {
+  let d = dict.insert(dict.new(), 7, string.concat("a", "1"))
+  let s = set.insert(set.new(), 7)
   let left = dict.insert(d, 39, string.concat("b", "2"))
   let ls = set.insert(s, 39)
   let right = dict.insert(d, 10, "c3")
   let rs = set.insert(s, 10)
   let both = dict.insert(left, 10, "c3")
   let all = set.insert(ls, 10)
-  let replaced = dict.insert(both, 39, string.concat("d", "4"))
-  let duplicate = set.insert(all, 39)
-  show(dict.delete(replaced, 7), set.delete(duplicate, 7))
+  let replaced = dict.insert(for: 39, insert: string.concat("d", "4"), into: both)
+  let duplicate = set.insert(this: 39, into: all)
+  show(dict.delete(delete: 7, from: replaced), set.delete(this: 7, from: duplicate))
   show(dict.delete(replaced, 39), set.delete(duplicate, 39))
   show(dict.delete(replaced, 43), set.delete(duplicate, 43))
   show(both, all)
@@ -165,47 +151,53 @@ fn history(policy: Key(Int)) -> Nil {
   show(right, rs)
   show(d, s)
 }
+''')
+        self.compare('-d4c3NYY\na1-c3YNY\na1d4c3YYY\na1b2c3YYY\n'
+                     'a1b2-YYN\na1-c3YNY\na1--YNN\n')
+
+    def test_structural_keys(self):
+        # Check cardinality before rebuilding: a round trip alone could hide
+        # duplicate entries. Lookup doesn't depend on traversal order.
+        self.main.write_text('''import flint/dict
+import flint/io
+import flint/list
+import flint/set
+import flint/string
+
+fn flag(b: Bool) -> String { case b { True -> "yes" False -> "no" } }
+fn value(r: Result(String, Nil)) -> String { case r { Ok(s) -> s Error(_) -> "missing" } }
 pub fn main() -> Nil {
-  history(key.int())
-  history(key.new(same, constant))
-  history(key.new(equivalent, bucket))
-  history(modulo(32))
-  history(modulo(64))
+  let first = #(7, #(string.concat("ab", "cd"), -0.0))
+  let equal = #(7, #("abcd", 0.0))
+  let other = #(7, #("abcd", 1.0))
+  let absent = #(7, #("abce", 0.0))
+  let pairs = dict.to_list(dict.from_list([#(first, "old"), #(other, "other"), #(equal, "new")]))
+  io.println_int(list.fold(pairs, 0, fn(n, _) { n + 1 }))
+  let d = dict.from_list(pairs)
+  io.println(value(dict.get(d, first)))
+  io.println(value(dict.get(d, other)))
+  io.println(value(dict.get(d, absent)))
+  let s = set.new() |> set.insert(first) |> set.insert(other)
+  io.println(flag(set.contains(s, equal)))
+  io.println(flag(set.contains(s, other)))
+  io.println(flag(set.contains(s, absent)))
+  io.println(flag(set.contains(set.delete(s, equal), first)))
 }
 ''')
-        exact = ('-d4c3NYY\na1-c3YNY\na1d4c3YYY\na1b2c3YYY\n'
-                 'a1b2-YYN\na1-c3YNY\na1--YNN\n')
-        modulo = ('--c3NNY\n--c3NNY\nd4d4c3YYY\nb2b2c3YYY\n'
-                  'b2b2-YYN\na1a1c3YYY\na1a1-YYN\n')
-        self.compare(exact + exact + modulo + modulo + exact)
+        self.compare('2\nnew\nother\nmissing\nyes\nyes\nno\nno\n')
 
-    def test_key_contracts(self):
-        # DESIGN §16 and ROADMAP 0.7: check each slot independently at
-        # construction, before any collection uses the policy.
-        for slot in ('equal', 'hash'):
-            for attrs, reason in [('@native_only @no_suspend', 'native|worker'),
-                                  ('pub', 'suspend'),
-                                  ('borrow', 'borrow|escape')]:
-                with self.subTest(slot=slot, attrs=attrs):
-                    declarations = {'equal': '@no_suspend', 'hash': '@no_suspend'}
-                    callbacks = {'equal': 'same', 'hash': 'bucket'}
-                    if attrs == 'borrow':
-                        callbacks[slot] = ('fn(a, b) { a % n == b % n }' if slot == 'equal'
-                                           else 'fn(a) { a % n }')
-                    else:
-                        declarations[slot] = attrs
-                    self.main.write_text(f'''import flint/key
-{declarations['equal']} fn same(a: Int, b: Int) -> Bool {{ a == b }}
-{declarations['hash']} fn bucket(a: Int) -> Int {{ a }}
-fn policy(@borrow n: Int) -> Key(Int) {{
-  key.new({callbacks['equal']}, {callbacks['hash']})
-}}
+    def test_function_keys_rejected(self):
+        for module, expr in [('dict', 'dict.insert(dict.new(), identity, 1)'),
+                             ('set', 'set.insert(set.new(), #(1, identity))')]:
+            with self.subTest(module=module):
+                self.main.write_text(f'''import flint/{module}
+fn identity(n: Int) -> Int {{ n }}
 pub fn main() -> Nil {{
-  let k = policy(32)
+  let _ = {expr}
   Nil
 }}
 ''')
-                    self.compare(reject=reason)
+                self.compare(reject='hash|equality|comparable|function key')
 
 
 if __name__ == '__main__':

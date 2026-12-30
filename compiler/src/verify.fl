@@ -1,6 +1,5 @@
 import core
 import flint/dict
-import flint/key
 import flint/list
 import flint/result
 import flint/string
@@ -37,7 +36,7 @@ pub fn signature(ps: List(core.Param), t: core.Ty) -> core.Ty {
 }
 
 pub fn index(fs: List(core.Fun)) -> Result(Dict(String, core.Fun), String) {
-  extend_index(dict.new(key.string()), fs)
+  extend_index(dict.new(), fs)
 }
 
 pub fn extend_index(base: Dict(String, core.Fun), fs: List(core.Fun)) -> Result(Dict(String, core.Fun), String) {
@@ -257,9 +256,16 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
       core.Text(_) -> require(same(t, core.Con("String", [])), "wrong text type")
       core.Local(n) -> case n { "_" -> Error("wildcard used as local") _ -> local(env, n, t) }
       core.Global(n) -> case t { core.Fn(_, _) -> target(fs, n, t) _ -> Error("non-function global") }
-      core.Direct("assert$", xs) -> {
+      core.Direct("assert$", xs) | core.Direct("panic$", xs) -> {
         let text = core.Con("String", [])
-        use _ <- result.try(require(same_args([text, text, text], list.map(xs, core.ty)), "wrong assertion signature"))
+        use _ <- result.try(require(same_args([text, text, text], list.map(xs, core.ty)), "wrong failure signature"))
+        arguments(scope, xs)
+      }
+      core.Direct("hash$", xs) -> {
+        use _ <- result.try(require(case xs {
+          [core.Expr(_, core.Con(_, _), _), core.Expr(_, core.Con("String", []), core.Text(_))] -> same(t, core.Con("Int", []))
+          _ -> False
+        }, "wrong hash signature"))
         arguments(scope, xs)
       }
       core.Direct("echo$", xs) -> {

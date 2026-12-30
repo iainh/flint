@@ -3,7 +3,6 @@ import editor_path
 import flint/bytes
 import flint/dict
 import flint/int
-import flint/key
 import flint/list
 import flint/string
 import flint/writer
@@ -183,7 +182,7 @@ fn valid_name(name: String, kind: Int) -> Bool {
       True -> case kind {
         10 -> case name {
           "Int" -> False "Float" -> False "String" -> False "Bool" -> False "Nil" -> False "Result" -> False
-          "List" -> False "Key" -> False "Dict" -> False "Trie" -> False "Set" -> False "Array" -> False
+          "List" -> False "Dict" -> False "Trie" -> False "Set" -> False "Array" -> False
           _ -> headers.upper(name)
         }
         22 -> case name {
@@ -272,7 +271,7 @@ fn rename(files: List(navigation.File), id: String, s: spans.Span, preparing: Bo
 // ranges always belong to the caller, even on an outgoing request.
 type Edges { Edges(List(String), Dict(String, List(String))) }
 fn calls(files: List(navigation.File), id: String, incoming: Bool) -> String {
-  let edges = list.fold(files, Edges([], dict.new(key.string())), fn(acc, f) { case f { navigation.File(_, _, sites, _) -> {
+  let edges = list.fold(files, Edges([], dict.new()), fn(acc, f) { case f { navigation.File(_, _, sites, _) -> {
     list.fold(sites, acc, fn(out, site) { case site {
       navigation.Site(callee, s, navigation.Call(caller), _, _) -> {
         let match = case incoming { True -> callee False -> caller }

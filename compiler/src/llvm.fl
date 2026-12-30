@@ -2,7 +2,6 @@ import core
 import flint/bytes
 import flint/dict
 import flint/int
-import flint/key
 import flint/list
 import flint/set
 import flint/string
@@ -690,7 +689,7 @@ fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
       // front builds one executable. Only the runtime calls in from C.
       let linkage = case self { "main.main" -> "define i64 " _ -> "define internal i64 " }
       let head = line(g, join([linkage, id, "(", prefix, signature, ")", inline_policy(body), " {"]))
-      let bound = list.fold(args, dict.new(key.string()), define)
+      let bound = list.fold(args, dict.new(), define)
       let entry = case captures {
         // lift emits immortal boxes when there is no environment to unpack.
         [] -> Entry(head, bound)
@@ -721,7 +720,7 @@ fn write(w: writer.Writer, text: String) -> writer.Writer {
 }
 
 pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
-  let names = list.fold(functions, set.new(key.string()), fn(acc, f) {
+  let names = list.fold(functions, set.new(), fn(acc, f) {
     case f { core.Fun(name, _, _, _) -> set.insert(acc, name) }
   })
   let runtime = ["declare i64 @fl_copy(i64)", "declare void @fl_drop(i64)",
@@ -737,7 +736,7 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     "declare void @fl_trap(ptr, i64, i64, ptr) cold noreturn",
     "@.overflow = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\"",
     ..list.map(["add", "sub", "mul"], fn(op) { join(["declare {i64,i1} @llvm.s", op, ".with.overflow.i64(i64, i64)"]) })]
-  let start = Gen(0, [], runtime, [], dict.insert(dict.new(key.string()), "fl_str_eq", "fl_str_eq"), "")
+  let start = Gen(0, [], runtime, [], dict.insert(dict.new(), "fl_str_eq", "fl_str_eq"), "")
   let generated = list.fold(functions, start, fn(g, f) {
     case live.function(f) {
       core.Fun(name, params, _, body) -> {

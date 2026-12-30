@@ -3,7 +3,6 @@ import editor
 import flint/bytes
 import flint/dict
 import flint/int
-import flint/key
 import flint/list
 import flint/path
 import flint/string
@@ -279,7 +278,7 @@ pub fn answer(file: String, text: String, cache: editor.Cache, stdlib: List(synt
           case current {
             Error(_) -> "null"
             Ok(syntax.Module(owner, imports, _, _)) -> {
-              let scope = case headers.scope(owner, imports) { Ok(s) -> s _ -> headers.Scope(owner, dict.new(key.string())) }
+              let scope = case headers.scope(owner, imports) { Ok(s) -> s _ -> headers.Scope(owner, dict.new()) }
               let previous = case prefix { "" -> words _ -> case words { [_, ..xs] -> xs _ -> [] } }
               case signature_help {
                 True -> case active(stack) {

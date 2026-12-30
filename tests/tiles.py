@@ -46,33 +46,27 @@ class Tiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp) / 'tiles'
             shutil.copytree(ROOT / 'examples/tiles', project, ignore=shutil.ignore_patterns('build'))
-            main = project / 'src/main.fl'
-            for collision in (False, True):
-                if collision:
-                    original = main.read_text()
-                    self.assertIn('key.int()', original)
-                    main.write_text(original.replace('key.int()', 'key.new(fn(a, b) { a == b }, fn(_) { 0 })'))
-                for flags in ([], ['--release']):
-                    with self.subTest(collision=collision, flags=flags):
-                        sp.run([FLINT, 'build', *flags], cwd=project, check=True, timeout=30)
-                        with sp.Popen([project / 'build/tiles'], cwd=project) as app:
-                            try:
-                                self.window = x('search', '--sync', '--onlyvisible', '--name', '^Flint [|] Tile editor$')
-                                x('windowfocus', self.window)
-                                self.check_frame('...')
-                                self.click(0)
-                                self.check_frame('B..')
-                                self.click(1)
-                                self.check_frame('BB.')
-                                x('keydown', 'u', 'sleep', '0.2', 'keyup', 'u')
-                                self.check_frame('B..')
-                                self.click(2)
-                                self.check_frame('B.B')
-                                x('key', 'Escape')
-                                self.assertEqual(app.wait(timeout=5), 0)
-                            finally:
-                                if app.poll() is None:
-                                    app.kill()
+            for flags in ([], ['--release']):
+                with self.subTest(flags=flags):
+                    sp.run([FLINT, 'build', *flags], cwd=project, check=True, timeout=30)
+                    with sp.Popen([project / 'build/tiles'], cwd=project) as app:
+                        try:
+                            self.window = x('search', '--sync', '--onlyvisible', '--name', '^Flint [|] Tile editor$')
+                            x('windowfocus', self.window)
+                            self.check_frame('...')
+                            self.click(0)
+                            self.check_frame('B..')
+                            self.click(1)
+                            self.check_frame('BB.')
+                            x('keydown', 'u', 'sleep', '0.2', 'keyup', 'u')
+                            self.check_frame('B..')
+                            self.click(2)
+                            self.check_frame('B.B')
+                            x('key', 'Escape')
+                            self.assertEqual(app.wait(timeout=5), 0)
+                        finally:
+                            if app.poll() is None:
+                                app.kill()
 
 
 if __name__ == '__main__':
