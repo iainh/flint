@@ -1,16 +1,16 @@
 # Front-end performance
 
-## 0.16.5: borrowing cuts parsing time by 24.4% on 257 files
+## 0.16.5: parsing 257 files takes 27.0% less time
 
-Median parsing time fell 34.9% on the dense block and 23.6% on the compiler itself. Flint still took 2.37× as long as Zig on 257 files and 4.96× as long on the dense block. Peak resident memory barely changed on either input. Both parsers keep the syntax tree until they finish.
+Median parsing time fell 35.1% on the dense block and 22.6% on the compiler itself. Flint still took 2.26× as long as Zig on 257 files and 4.87× as long on the dense block. Peak resident memory barely changed on either input. Both parsers keep the syntax tree until they finish.
 
 | Input | Zig ms | 0.16.4 ms | 0.16.5 ms | Zig KiB | 0.16.4 KiB | 0.16.5 KiB |
 |---|---:|---:|---:|---:|---:|---:|
-| Receipt | 1.94 | 2.41 | 2.39 | 1,156 | 1,972 | 2,032 |
-| Front end | 4.18 | 11.76 | 8.99 | 2,690 | 3,564 | 3,546 |
-| Generated, 257 files | 36.63 | 114.81 | 86.78 | 27,442 | 26,776 | 26,780 |
-| Dense block | 24.11 | 183.74 | 119.57 | 28,296 | 25,386 | 25,390 |
-| Early error | 2.79 | 3.07 | 3.03 | 2,692 | 2,926 | 2,922 |
+| Receipt | 2.03 | 2.38 | 2.40 | 1,162 | 1,974 | 1,964 |
+| Front end | 4.36 | 12.61 | 9.76 | 2,696 | 3,576 | 3,548 |
+| Generated, 257 files | 38.70 | 119.61 | 87.33 | 27,474 | 26,776 | 26,780 |
+| Dense block | 24.83 | 186.16 | 120.80 | 28,304 | 25,380 | 25,396 |
+| Early error | 2.90 | 3.18 | 3.11 | 2,696 | 2,918 | 2,920 |
 
 On the generated input, the [0.16.4](frontend-165-baseline-alloc.csv) and [0.16.5](frontend-165-current-alloc.csv) serial profiles show calls to `fl_copy` falling from 3,823,517 to 1,306,592. String comparisons and byte reads borrow their inputs. The parser can also borrow a token while its cursor stays alive, then retain only the string it returns.
 

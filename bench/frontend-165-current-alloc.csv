@@ -10,11 +10,11 @@ receipt,2,664,driver,fl_bytes_get_or,0,0,0
 receipt,2,664,driver,fl_bytes_slice,0,0,0
 receipt,2,664,driver,fl_bytes_decode,0,0,0
 receipt,2,664,driver,fl_copy,1116,0,0
-receipt,2,664,driver,fl_drop,4763,0,0
+receipt,2,664,driver,fl_drop,3074,0,0
 receipt,2,664,driver,fl_str_eq,0,0,0
 receipt,2,664,driver,fl_bytes_get_or_borrow,764,0,0
 receipt,2,664,driver,fl_bytes_slice_utf8_or_empty,84,84,3214
-receipt,2,664,driver,fl_field_borrow,705,0,0
+receipt,2,664,driver,fl_field_borrow,697,0,0
 receipt,2,664,driver,fl_str_eq_borrow,1766,0,0
 receipt,2,664,driver,other,,76,28564
 compiler,10,79769,total,all,,133889,6555853
@@ -28,11 +28,11 @@ compiler,10,79769,driver,fl_bytes_get_or,0,0,0
 compiler,10,79769,driver,fl_bytes_slice,0,0,0
 compiler,10,79769,driver,fl_bytes_decode,10,20,720
 compiler,10,79769,driver,fl_copy,116392,0,0
-compiler,10,79769,driver,fl_drop,524624,0,0
+compiler,10,79769,driver,fl_drop,308427,0,0
 compiler,10,79769,driver,fl_str_eq,0,0,0
 compiler,10,79769,driver,fl_bytes_get_or_borrow,90016,0,0
 compiler,10,79769,driver,fl_bytes_slice_utf8_or_empty,9220,9220,345933
-compiler,10,79769,driver,fl_field_borrow,90942,0,0
+compiler,10,79769,driver,fl_field_borrow,89513,0,0
 compiler,10,79769,driver,fl_str_eq_borrow,223751,0,0
 compiler,10,79769,driver,other,,4030,414371
 generated,257,694869,total,all,,1740283,82911027
@@ -46,7 +46,7 @@ generated,257,694869,driver,fl_bytes_get_or,0,0,0
 generated,257,694869,driver,fl_bytes_slice,0,0,0
 generated,257,694869,driver,fl_bytes_decode,0,0,0
 generated,257,694869,driver,fl_copy,1306592,0,0
-generated,257,694869,driver,fl_drop,5479170,0,0
+generated,257,694869,driver,fl_drop,3280002,0,0
 generated,257,694869,driver,fl_str_eq,0,0,0
 generated,257,694869,driver,fl_bytes_get_or_borrow,826718,0,0
 generated,257,694869,driver,fl_bytes_slice_utf8_or_empty,131591,131591,4725547
@@ -64,7 +64,7 @@ dense,1,200011,driver,fl_bytes_get_or,0,0,0
 dense,1,200011,driver,fl_bytes_slice,0,0,0
 dense,1,200011,driver,fl_bytes_decode,0,0,0
 dense,1,200011,driver,fl_copy,1100168,0,0
-dense,1,200011,driver,fl_drop,5600599,0,0
+dense,1,200011,driver,fl_drop,3200561,0,0
 dense,1,200011,driver,fl_str_eq,0,0,0
 dense,1,200011,driver,fl_bytes_get_or_borrow,300014,0,0
 dense,1,200011,driver,fl_bytes_slice_utf8_or_empty,100002,100002,3400069

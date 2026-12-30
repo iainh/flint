@@ -2,6 +2,14 @@
 
 Flint keeps `-O2` and tells LLVM that `fl_tag` only reads memory and `fl_copy` returns its input. Those attributes cut front-end machine code by 2.2% on [the baseline](https://github.com/iainh/flint/commit/4d1a526fc6f4afe927f4d28f3d90bd713efd372f). None of the trials showed a clear parsing speedup.
 
+## LLVM can discard unused reads, but it can’t identify immortal owners
+
+The [release emitter](../src/llvm_backend.zig) marks tag reads, borrowed field and byte reads, and borrowed string equality `readonly nounwind willreturn`. LLVM can combine identical reads when nothing writes to memory between them. It can also discard unused reads because they always return. These helpers dereference integer handles, so `readnone` would be incorrect. Only `fl_bytes_from_string` gets `readnone nounwind willreturn` and a `returned` argument: [the conversion](../src/bytes.c) passes the same word through without reading its contents.
+
+In a Clang 19.1.7 `-O2` probe, summing two identical `bytes.get_or` calls took one read. Discarding both a byte read and a string comparison left only the releases of the three arguments. The read attributes alone produced a byte-for-byte identical front-end object. A comparison followed by `fl_drop` still has a potentially observable write, even when the argument happens to be a literal.
+
+The [ownership pass](../src/ir.zig) can prove more. Both backends store literals and fieldless constructors with an immutable reference count. A join inherits that property only when every input has it. Against the earlier 0.16.5 build, the combined changes reduced calls to `fl_drop` on 257 files from 5,479,170 to 3,280,002 in the serial profile. The x86-64 front-end object’s `.text` shrank from 132,674 to 130,962 bytes. Values of unknown origin still use the [runtime checks](../src/runtime.c#L59-L105).
+
 ## Most definitions don’t need an external name
 
 The [release emitter](../src/llvm_backend.zig) sends one module to `clang --target=x86_64-linux-gnu -x ir -O2 -fPIC -c`. Except for specialized countdown bodies, it gives every function external linkage. Marking all definitions except `fl_main` `internal` left 113 text symbols in the front-end object, down from 493. Only one remained global. The linked executable shrank from 381,056 to 280,968 bytes.
