@@ -89,6 +89,7 @@ class Bootstrap(unittest.TestCase):
             with self.subTest(compiler=compiler):
                 project = self.project()
                 (project / 'src/data.fl').write_text('''pub type Box(a) { Box(a) }
+type Swap(a, b) { Next(Swap(b, a)) Stop(a) }
 pub fn unbox(x: Box(a)) -> a { case x { Box(v) -> v } }
 ''')
                 (project / 'src/main.fl').write_text('''import data
@@ -133,6 +134,8 @@ pub fn main() -> Nil {
             ('import flint/task type Box { Box(fn(Int) -> Int) } fn id(x: Int) -> Int { x } '
              'pub fn main() -> Nil { let rows = task.map([Box(id)], fn(_) { 1 }) Nil }', b'shareable'),
             ('pub fn main() -> Int { False }', b'type mismatch'),
+            ('type A(a) { A(fn() -> B(a)) } type B(b) { B(A(Result(b, b))) } '
+             'pub fn main() -> Int { 0 }', b'expanding recursive type'),
             ('type Box(a) { Box(a) }\nfn bad() -> Box(Int) { Box(False) }\n'
              'pub fn main() -> Int { 0 }', b'type mismatch'),
             ('pub fn wait() -> Int { 1 }\nfn helper() { wait() }\n'

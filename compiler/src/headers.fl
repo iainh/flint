@@ -6,6 +6,7 @@ import flint/key
 import flint/list
 import flint/result
 import flint/string
+import growth
 import syntax
 
 // DESIGN §§13, 15: collect nominal identities before resolving fields,
@@ -261,7 +262,13 @@ fn collect(index: Index, modules: List(syntax.Module), first: Bool) -> Result(In
     [syntax.Module(name, items, types, functions), ..rest] -> {
       use env <- result.try(scope(name, items))
       use next <- result.try(declarations(index, env, types, functions, first))
-      collect(next, rest, first)
+      case first {
+        True -> collect(next, rest, first)
+        False -> case growth.check(types) {
+          Ok(_) -> collect(next, rest, first)
+          Error(at) -> Error(issue(env, at, "expanding recursive type"))
+        }
+      }
     }
   }
 }
