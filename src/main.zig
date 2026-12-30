@@ -49,7 +49,7 @@ fn help(command: Str) Str {
     const options = " [--bin|--lib] [--name <name>] [--vcs git|none]\n";
     if (eql(u8, command, "new")) return "usage: flint new <path>" ++ options;
     if (eql(u8, command, "init")) return "usage: flint init [path]" ++ options;
-    if (eql(u8, command, "build")) return "usage: flint build [--release] [--target x86_64-linux-gnu|aarch64-linux-musl] [--lib [--header]] [--timings]\n";
+    if (eql(u8, command, "build")) return comptime "usage: flint build [--release] [--target " ++ flint.Target.host.name() ++ "|aarch64-linux-musl] [--lib [--header]] [--timings]\n";
     if (eql(u8, command, "run")) return "usage: flint run [--release] [-- args...]\n";
     if (eql(u8, command, "watch")) return "usage: flint watch [--stdio] [--lib [--header]]\n";
     inline for (.{ "editor", "check" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ " [--lib]\n";
@@ -170,8 +170,7 @@ fn dispatch(init: std.process.Init) !u8 {
         if (eql(u8, arg, "--target") and target == null) {
             i += 1;
             if (i == args.len) return usage(command);
-            inline for (@typeInfo(flint.Target).@"enum".field_names) |field| {
-                const candidate = @field(flint.Target, field);
+            inline for (.{ flint.Target.host, flint.Target.aarch64_linux_musl }) |candidate| {
                 if (eql(u8, args[i], candidate.name())) target = candidate;
             }
             if (target == null) {

@@ -796,7 +796,9 @@ Favour tracing if shared workloads dominate and it performs better, if programs 
 
 ## 13. Compiler architecture
 
-Build one Zig frontend that checks declarations independently. Give both backends the same typed functions with explicit ownership operations. Emit x86-64 machine code directly for development and use LLVM for optimized releases. Start with ordinary ELF objects and a conventional linker so Flint can use existing C libraries from the first prototype.
+Build one Zig frontend that checks declarations independently. Give both backends the same typed functions with explicit ownership operations. Emit x86-64 or ARM64 machine code directly for development and use LLVM for optimized releases.
+
+The [native encoder](src/native.zig) assigns registers and stack slots according to the host calling convention. It caches [function fragments](src/fragment.zig) with symbolic calls, addresses and source locations. The [Linux ELF writer](src/object.zig) resolves those events into relocations, line tables and unwind records. A macOS or Windows port needs its own ABI rules, object writer (Mach-O or COFF), runtime and linker integration. Keep those choices out of the CPU instruction encoder.
 
 The test case is `calculate_tax` from section 5. Change the rate from 13% to 15%. The next launch should print 30 instead of 26 for an input of 200, without rechecking or regenerating the caller. **Under 10 ms from edit to executable is the target**, including the time to publish a runnable file.
 

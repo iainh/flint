@@ -7,12 +7,14 @@ import sys
 import tempfile
 import unittest
 
+from arm64 import RUNNER
 
 TARGET = 'aarch64-linux-musl'
 ARM = ('--target', TARGET)
 # As in tests/directory.py:test_uppercase_import, the C name stays the same
 # while Clang's assembler label selects the symbol Flint must actually call.
-HEADER = '''#ifdef __aarch64__
+HEADER = '''#include <features.h>
+#if defined(__aarch64__) && !defined(__GLIBC__)
 int convert(int) __asm__("toupper");
 #else
 int convert(int) __asm__("tolower");
@@ -50,7 +52,7 @@ pub fn main() -> Nil { io.println_int(unsafe { lib.convert(97) }) }
 
     def check_outputs(self, directory):
         exe = directory / 'probe'
-        machine = 'AArch64' if directory == self.arm else 'Advanced Micro Devices X86-64'
+        machine = 'AArch64' if directory == self.arm or not RUNNER else 'Advanced Micro Devices X86-64'
         for path in (exe, directory / 'program.o'):
             header, _ = self.invoke('readelf', '-h', path)
             self.assertRegex(header, r'Machine:\s+' + machine)
@@ -59,7 +61,7 @@ pub fn main() -> Nil { io.println_int(unsafe { lib.convert(97) }) }
             info, _ = self.invoke('readelf', '-l', '-d', exe)
             self.assertNotIn('INTERP', info)
             self.assertNotIn('NEEDED', info)
-            self.assertEqual(self.invoke('qemu-aarch64', exe), ('65\n', ''))
+            self.assertEqual(self.invoke(*RUNNER, exe), ('65\n', ''))
         else:
             self.assertEqual(self.invoke(exe), ('97\n', ''))
 
@@ -97,7 +99,7 @@ pub fn main() -> Nil { io.println_int(unsafe { lib.convert(97) }) }
 
     def test_invalid_options(self):
         for args in [('build', '--release', '--target'),
-                     ('build', '--release', '--target', 'aarch64-linux-gnu'),
+                     ('build', '--release', '--target', 'aarch64-linux-gnu' if RUNNER else 'x86_64-linux-gnu'),
                      ('build', '--release', *ARM, *ARM),
                      ('build', *ARM), ('build', '--release', '--lib', *ARM),
                      ('run', '--release', *ARM), ('interpret', *ARM),

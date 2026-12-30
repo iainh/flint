@@ -374,7 +374,8 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
     }
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "program.o", .data = object });
+    const host = if (Target.host == .x86_64_linux_gnu) object else try emit(a, t.io, &d, owned, Target.host);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "program.o", .data = host });
     const runtime = try std.Io.Dir.cwd().realPathFileAlloc(t.io, "src/runtime.c", a);
     const link = try std.process.run(a, t.io, .{ .cwd = .{ .dir = tmp.dir }, .argv = &.{ "clang", "-pie", runtime, "program.o", "-o", "program" } });
     if (!link.term.success()) std.debug.print("{s}\n", .{link.stderr});

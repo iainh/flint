@@ -39,7 +39,7 @@ pub fn load(a: Allocator, d: *m.Diagnostic, sections: []const project.CSection, 
 fn clang(a: Allocator, io: std.Io, d: *m.Diagnostic, target: Target, section: project.CSection, flags: []const Str) !std.process.RunResult {
     var argv: std.ArrayList(Str) = .empty;
     switch (target) {
-        .x86_64_linux_gnu => try argv.appendSlice(a, &.{ "clang", target.clangArg() }),
+        .x86_64_linux_gnu, .aarch64_linux_gnu => try argv.appendSlice(a, &.{ "clang", target.clangArg() }),
         .aarch64_linux_musl => {
             try argv.appendSlice(a, &@import("target.zig").musl_cc);
             // Zig 0.17.1: -c skips linking. Direct dependencies to /dev/null
@@ -63,7 +63,7 @@ pub fn revision(a: Allocator, io: std.Io, manifest: Str) ![32]u8 {
     var d = m.Diagnostic{ .allocator = a };
     const sections = (try project.parseManifest(&d, manifest)).libraries;
     var hash = std.crypto.hash.Blake3.init(.{});
-    for (sections) |section| hash.update(&try dependencyKey(a, io, &d, .x86_64_linux_gnu, section));
+    for (sections) |section| hash.update(&try dependencyKey(a, io, &d, Target.host, section));
     var key: [32]u8 = undefined;
     hash.final(&key);
     return key;
@@ -126,7 +126,7 @@ fn extract(a: Allocator, tmp: Allocator, tree: Tree, header: Str, target: Target
     // AAPCS64 §10.1.1 maps plain char to an unsigned byte, unlike AMD64.
     try aliases.put("char", switch (target) {
         .x86_64_linux_gnu => .i8,
-        .aarch64_linux_musl => .u8,
+        .aarch64_linux_gnu, .aarch64_linux_musl => .u8,
     });
     var ids = std.StringHashMap(usize).init(tmp);
     var functions: std.ArrayList(Function) = .empty;
@@ -195,7 +195,7 @@ test "musl imports use target headers, survive target switches and reuse disk en
         \\#include <features.h>
         \\#if defined(__aarch64__) && !defined(__GLIBC__) && !__has_include(<sqlite3.h>)
         \\char arm(char input);
-        \\#elif defined(__x86_64__) && defined(__GLIBC__)
+        \\#elif defined(__GLIBC__)
         \\char host(char input);
         \\#else
         \\#error unexpected target headers
@@ -209,7 +209,7 @@ test "musl imports use target headers, survive target switches and reuse disk en
     defer cache.deinit();
     const host = (try load(a, &d, &.{section}, &cache))[0];
     try t.expectEqualStrings("host", host.functions[0].name);
-    try t.expectEqual(Scalar.i8, host.functions[0].result);
+    try t.expectEqual(if (Target.host == .aarch64_linux_gnu) Scalar.u8 else Scalar.i8, host.functions[0].result);
     cache.target = .aarch64_linux_musl;
     const arm = (try load(a, &d, &.{section}, &cache))[0];
     try t.expectEqualStrings("arm", arm.functions[0].name);

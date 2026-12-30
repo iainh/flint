@@ -1,8 +1,10 @@
 //! ELF64 relocatable object for little-endian hosts. See the ELF gABI,
-//! chapter 4, and the AMD64 psABI §4.4 for the relocation expressions.
+//! chapter 4, AMD64 psABI §4.4 and AAELF64 §5.7 for relocations.
 const std = @import("std");
 const elf = std.elf;
 const m = @import("model.zig");
+const Fragment = @import("fragment.zig");
+const Event = Fragment.Event;
 const Object = @This();
 const Bytes = std.Io.Writer.Allocating;
 const Section = enum(u16) {
@@ -22,7 +24,12 @@ const Section = enum(u16) {
     stack,
 };
 const count = @typeInfo(Section).@"enum".field_names.len;
-const Rel = enum(u32) { absolute = 1, pc32 = 2, plt32 = 4, absolute32 = 10 };
+const arm = @import("target.zig").arm64;
+const instruction_bytes = Fragment.instruction_bytes;
+const Rel = if (arm) elf.R_AARCH64 else elf.R_X86_64;
+const absolute: Rel = if (arm) .ABS64 else .@"64";
+const absolute32: Rel = if (arm) .ABS32 else .@"32";
+const pc32: Rel = if (arm) .PREL32 else .PC32;
 
 sections: [count]Bytes,
 symbols: std.StringHashMap(u32),
@@ -62,7 +69,7 @@ fn global(o: *Object, name: m.Str) !u32 {
     return entry.value_ptr.*;
 }
 
-fn reloc(o: *Object, target: Section, kind: Rel, id: u32, addend: i64) !void {
+fn recordReloc(o: *Object, target: Section, kind: Rel, id: u32, addend: i64) !void {
     const b = o.section(target);
     const r = elf.Elf64_Rela{ .r_offset = b.end, .r_info = (@as(u64, id) << 32) | @backingInt(kind), .r_addend = addend };
     const dest: Section = switch (target) {
@@ -73,113 +80,27 @@ fn reloc(o: *Object, target: Section, kind: Rel, id: u32, addend: i64) !void {
         else => unreachable,
     };
     try o.section(dest).writeAll(std.mem.asBytes(&r));
-    try b.splatByteAll(0, if (kind == .absolute) 8 else 4);
 }
 
-// DESIGN §13: resolve local jumps during encoding, but defer section offsets,
-// symbol IDs and source coordinates until packing. Each event marks a text
-// offset and (except for rows) reserves its operand in the instruction stream.
-pub const Fragment = struct {
-    code: Bytes,
-    events: Bytes,
+fn reloc(o: *Object, target: Section, kind: Rel, id: u32, addend: i64) !void {
+    try o.recordReloc(target, kind, id, addend);
+    try o.section(target).splatByteAll(0, if (kind == absolute) 8 else 4);
+}
 
-    pub const Kind = enum(u8) {
-        row,
-        call,
-        constant,
-        path,
-        line,
-        column,
-        address,
-        literal,
-        singleton,
+fn address(o: *Object, id: u32, offset: i64) !void {
+    // RIP-relative LEA counts from the end of disp32. ADRP and ADD both
+    // need the full offset so the linker can account for page crossings.
+    if (!arm) return o.reloc(.text, .PC32, id, offset - 4);
+    try o.recordReloc(.text, .ADR_PREL_PG_HI21, id, offset);
+    try o.text().writeInt(u32, 0x90000009, .little); // adrp x9
+    try o.recordReloc(.text, .ADD_ABS_LO12_NC, id, offset);
+    try o.text().writeInt(u32, 0x91000129, .little); // add x9,x9,:lo12:
+}
 
-        fn hasData(k: Kind) bool {
-            return switch (k) {
-                .call, .address, .constant, .literal, .singleton => true,
-                .row, .path, .line, .column => false,
-            };
-        }
-
-        fn width(k: Kind) usize {
-            return switch (k) {
-                .row => 0,
-                .call, .address, .constant, .path, .literal, .singleton => 4,
-                .line, .column => 8,
-            };
-        }
-    };
-
-    pub fn init(a: std.mem.Allocator) Fragment {
-        return .{ .code = Bytes.init(a), .events = Bytes.init(a) };
-    }
-
-    pub fn text(f: *Fragment) *std.Io.Writer {
-        return &f.code.writer;
-    }
-
-    pub fn mark(f: *Fragment, kind: Kind, data: m.Str) !void {
-        const w = &f.events.writer;
-        try w.writeInt(u32, @intCast(f.text().end), .little);
-        try w.writeByte(@backingInt(kind));
-        if (kind.hasData()) {
-            try w.writeInt(u32, @intCast(data.len), .little);
-            try w.writeAll(data);
-        }
-        try f.text().splatByteAll(0, kind.width());
-    }
-
-    pub fn call(f: *Fragment, name: m.Str) !void {
-        try f.text().writeByte(0xe8);
-        try f.mark(.call, name);
-    }
-
-    pub fn finish(f: *Fragment) !m.Str {
-        const n = f.text().end;
-        try f.text().writeAll(f.events.written());
-        try f.text().writeInt(u32, @intCast(n), .little);
-        return f.code.written();
-    }
-};
-
-const Event = struct {
-    at: u32,
-    kind: Fragment.Kind,
-    data: m.Str,
-
-    fn read(r: *std.Io.Reader) !Event {
-        if (r.bufferedLen() < 5) return error.TruncatedEvent;
-        const at = try r.takeInt(u32, .little);
-        const kind = try r.takeEnum(Fragment.Kind, .little);
-        const data = if (kind.hasData()) blk: {
-            if (r.bufferedLen() < 4) return error.TruncatedEvent;
-            const len = try r.takeInt(u32, .little);
-            if (kind == .singleton and len != 4) return error.InvalidTag;
-            if (len > r.bufferedLen()) return error.TruncatedEvent;
-            break :blk try r.take(len);
-        } else "";
-        return .{ .at = at, .kind = kind, .data = data };
-    }
-};
-
-// Validate the entire record before modifying any shared section. Storage
-// checks the digest; here we check framing, operand ranges and row count.
-pub fn valid(data: m.Str, rows: usize) bool {
-    if (data.len < 4) return false;
-    const end = data.len - 4;
-    const size = std.mem.readInt(u32, data[end..][0..4], .little);
-    if (size < 5 or size > end) return false;
-    var r = std.Io.Reader.fixed(data[size..end]);
-    var pos: usize = 0;
-    var count_rows: usize = 0;
-    while (r.bufferedLen() != 0) {
-        const e = Event.read(&r) catch return false;
-        if (e.kind == .row) count_rows += 1;
-        if (count_rows == 0 or e.at < pos) return false;
-        pos = e.at + e.kind.width();
-        if (pos > size) return false;
-    }
-    return count_rows == rows;
+fn coordinate(o: *Object, reg: u5, value: u32) !void {
+    if (!arm) return o.text().writeInt(u64, value, .little);
+    try o.text().writeInt(u32, 0xd2800000 | ((value & 0xffff) << 5) | reg, .little); // movz
+    try o.text().writeInt(u32, 0xf2a00000 | ((value >> 16) << 5) | reg, .little); // movk lsl #16
 }
 
 pub fn append(o: *Object, name: m.Str, data: m.Str, rows: []const m.Loc) !void {
@@ -192,19 +113,21 @@ pub fn append(o: *Object, name: m.Str, data: m.Str, rows: []const m.Loc) !void {
     while (r.bufferedLen() != 0) {
         const e = try Event.read(&r);
         try o.text().writeAll(data[pos..e.at]);
-        // Both CALL and RIP-relative LEA count from the end of disp32.
         switch (e.kind) {
             .row => {
                 try o.location(rows[row]);
                 row += 1;
             },
-            .call => try o.reloc(.text, .plt32, try o.global(e.data), -4),
-            .address => try o.reloc(.text, .pc32, try o.global(e.data), -4),
+            .call => if (arm) {
+                try o.recordReloc(.text, .CALL26, try o.global(e.data), 0);
+                try o.text().writeInt(u32, 0x94000000, .little); // bl
+            } else try o.reloc(.text, .PLT32, try o.global(e.data), -4),
+            .address => try o.address(try o.global(e.data), 0),
             .constant => try o.constant(e.data),
             .literal, .singleton => try o.immutable(e),
             .path => try o.constant(rows[row - 1].path),
-            .line => try o.text().writeInt(u64, rows[row - 1].line, .little),
-            .column => try o.text().writeInt(u64, rows[row - 1].column, .little),
+            .line => try o.coordinate(1, rows[row - 1].line),
+            .column => try o.coordinate(2, rows[row - 1].column),
         }
         pos = e.at + e.kind.width();
     }
@@ -232,12 +155,12 @@ fn immutable(o: *Object, e: Event) !void {
             try b.writeByte(0);
         } else try b.writeInt(u64, std.mem.readInt(u32, e.data[0..4], .little), .little);
     }
-    try o.reloc(.text, .pc32, @backingInt(Section.rodata), entry.value_ptr.* - 4);
+    try o.address(@backingInt(Section.rodata), entry.value_ptr.*);
 }
 
 fn constant(o: *Object, bytes: m.Str) !void {
     const b = o.section(.rodata);
-    try o.reloc(.text, .pc32, @backingInt(Section.rodata), @as(i64, @intCast(b.end)) - 4);
+    try o.address(@backingInt(Section.rodata), @intCast(b.end));
     try b.writeAll(bytes);
     try b.writeByte(0);
 }
@@ -253,18 +176,24 @@ pub fn init(a: std.mem.Allocator) !Object {
     _ = try o.symbol(0, .null, 0);
     // The first four section indices double as local STT_SECTION symbols.
     for ([_]Section{ .text, .rodata, .debug_line, .debug_abbrev }) |s| _ = try o.symbol(0, s, 3);
+    if (arm) _ = try o.symbol(try o.string("$x"), .text, 0); // AAELF64 mapping symbol
 
     // LSB Core §10.6: one CIE, zR augmentation, PC-relative signed
-    // four-byte code addresses. On entry CFA = rsp+8, RIP at CFA-8.
-    try o.section(.eh_frame).writeAll(&.{ 20, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'R', 0, 1, 0x78, 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1, 0, 0 });
+    // four-byte code addresses. On entry ARM has CFA = sp, return in LR;
+    // AMD64 has CFA = rsp+8, RIP at CFA-8.
+    const cie = o.section(.eh_frame);
+    try cie.writeAll(&.{ 20, 0, 0, 0, 0, 0, 0, 0, 1, 'z', 'R', 0, 1, 0x78 });
+    if (arm) {
+        try cie.writeAll(&.{ 30, 1, 0x1b, 0x0c, 31, 0, 0, 0, 0, 0 });
+    } else try cie.writeAll(&.{ 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1, 0, 0 });
 
     // DWARF 4 §6.2: one line program. Use explicit opcodes for every row,
     // defining files on first use. The initial file register is 1.
     const b = o.section(.debug_line);
-    try b.writeAll(&.{ 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 1, 1, 1, 0xfb, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0 });
+    try b.writeAll(&.{ 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, instruction_bytes, 1, 1, 0xfb, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0 });
     length(b, 6);
     try b.writeAll(&.{ 0, 9, 2 }); // set_address
-    try o.reloc(.debug_line, .absolute, @backingInt(Section.text), 0);
+    try o.reloc(.debug_line, absolute, @backingInt(Section.text), 0);
     return o;
 }
 
@@ -283,7 +212,7 @@ fn location(o: *Object, loc: m.Loc) !void {
     try w.writeByte(5); // set_column
     try w.writeLeb128(loc.column);
     try w.writeByte(2); // advance_pc
-    try w.writeLeb128(o.text().end - o.pc);
+    try w.writeLeb128(@divExact(o.text().end - o.pc, instruction_bytes));
     try w.writeByte(3); // advance_line
     try w.writeLeb128(@as(i64, loc.line) - o.line);
     try w.writeByte(1); // copy
@@ -299,17 +228,24 @@ fn function(o: *Object, name: m.Str, start: usize) !void {
     sym.st_value = start;
     sym.st_size = size;
 
-    // Match push rbp (1 byte), mov rbp,rsp (3), and the final leave;ret.
-    // CFA stays rbp+16 regardless of spills and outgoing argument space.
     const b = o.section(.eh_frame);
     const pos = b.end;
     try b.splatByteAll(0, 4);
     try b.writeInt(u32, @intCast(pos + 4), .little);
-    try o.reloc(.eh_frame, .pc32, @backingInt(Section.text), @intCast(start));
+    try o.reloc(.eh_frame, pc32, @backingInt(Section.text), @intCast(start));
     try b.writeInt(u32, @intCast(size), .little);
-    try b.writeAll(&.{ 0, 0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x04 });
-    try b.writeInt(u32, @intCast(size - 5), .little);
-    try b.writeAll(&.{ 0x0c, 7, 8, 0xc6 });
+    if (arm) {
+        // stp fp,lr,[sp,#-16]!; mov fp,sp. CFA stays fp+16 until ldp
+        // restores both registers, one instruction before the end.
+        try b.writeAll(&.{ 0, 0x44, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x44, 0x0d, 29, 0x04 });
+        try b.writeInt(u32, @intCast(size - 12), .little);
+        try b.writeAll(&.{ 0x0c, 31, 0, 0xdd, 0xde });
+    } else {
+        // Match push rbp (1 byte), mov rbp,rsp (3), and the final leave;ret.
+        try b.writeAll(&.{ 0, 0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6, 0x04 });
+        try b.writeInt(u32, @intCast(size - 5), .little);
+        try b.writeAll(&.{ 0x0c, 7, 8, 0xc6 });
+    }
     while (b.end % 8 != 0) try b.writeByte(0);
     length(b, pos);
 }
@@ -317,17 +253,17 @@ fn function(o: *Object, name: m.Str, start: usize) !void {
 fn debugInfo(o: *Object) !void {
     const lines = o.section(.debug_line);
     try lines.writeByte(2);
-    try lines.writeLeb128(o.text().end - o.pc);
+    try lines.writeLeb128(@divExact(o.text().end - o.pc, instruction_bytes));
     try lines.writeAll(&.{ 0, 1, 1 }); // end_sequence
     length(lines, 0);
     // CU: stmt_list (sec_offset), low_pc (addr), high_pc (size), name (string).
     try o.section(.debug_abbrev).writeAll(&.{ 1, 0x11, 0, 0x10, 0x17, 0x11, 1, 0x12, 6, 3, 8, 0, 0, 0 });
     const info = o.section(.debug_info);
     try info.writeAll(&.{ 0, 0, 0, 0, 4, 0 });
-    try o.reloc(.debug_info, .absolute32, @backingInt(Section.debug_abbrev), 0);
+    try o.reloc(.debug_info, absolute32, @backingInt(Section.debug_abbrev), 0);
     try info.writeAll(&.{ 8, 1 });
-    try o.reloc(.debug_info, .absolute32, @backingInt(Section.debug_line), 0);
-    try o.reloc(.debug_info, .absolute, @backingInt(Section.text), 0);
+    try o.reloc(.debug_info, absolute32, @backingInt(Section.debug_line), 0);
+    try o.reloc(.debug_info, absolute, @backingInt(Section.text), 0);
     try info.writeInt(u32, @intCast(o.text().end), .little);
     try info.writeAll("Flint\x00");
     length(info, 0);
@@ -338,7 +274,7 @@ pub fn finish(o: *Object) !m.Str {
     var h = std.mem.zeroes(elf.Elf64_Ehdr);
     h.e_ident[0..7].* = "\x7fELF\x02\x01\x01".*;
     h.e_type = .REL;
-    h.e_machine = @import("target.zig").elf_machine;
+    h.e_machine = if (arm) .AARCH64 else .X86_64;
     h.e_version = 1;
     h.e_ehsize = @sizeOf(elf.Elf64_Ehdr);
     h.e_shoff = h.e_ehsize;
@@ -372,7 +308,7 @@ pub fn finish(o: *Object) !m.Str {
             .symtab => {
                 sh.sh_type = elf.SHT_SYMTAB;
                 sh.sh_link = h.e_shstrndx;
-                sh.sh_info = 5;
+                sh.sh_info = if (arm) 6 else 5;
                 sh.sh_entsize = @sizeOf(elf.Elf64_Sym);
                 sh.sh_addralign = 8;
             },

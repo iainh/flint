@@ -44,7 +44,7 @@ pub const Cache = struct {
     io: std.Io,
     root: ?std.Io.Dir,
     // ROADMAP §0.6: select before starting workers, for both memory and disk.
-    target: Target = .x86_64_linux_gnu,
+    target: Target = Target.host,
     mutex: std.Io.Mutex = .init,
     resident: std.AutoHashMapUnmanaged(Id, []const u8) = .empty,
     size: usize = 0,
@@ -190,7 +190,7 @@ test "disk readers see complete replacements and reject damaged or misplaced rec
     writer.target = .aarch64_linux_musl;
     try t.expect(writer.get(t.allocator, key) == null);
     writer.put(key, "arm");
-    writer.target = .x86_64_linux_gnu;
+    writer.target = Target.host;
     const open = try tmp.dir.openFile(t.io, &path, .{});
     defer open.close(t.io);
     writer.put(key, "new\x00");

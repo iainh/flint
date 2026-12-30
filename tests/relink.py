@@ -13,11 +13,12 @@ import unittest
 # Only the system GCC/binutils layout supplies the dependency records Flint
 # understands. Other drivers still exercise the full-link controls below.
 cc = Path(shutil.which('cc')).resolve()
-version = cc.name.removeprefix('x86_64-linux-gnu-gcc-')
+triple = f'{os.uname().machine}-linux-gnu'
+version = cc.name.removeprefix(f'{triple}-gcc-')
 system_link = unittest.skipUnless(
     version.isdecimal() and int(version) >= 12 and cc.parent == Path('/usr/bin')
-    and (Path('/usr/libexec/gcc/x86_64-linux-gnu') / version / 'collect2').exists()
-    and Path(shutil.which('ld') or '').resolve() == Path('/usr/bin/x86_64-linux-gnu-ld.bfd'),
+    and (Path('/usr/libexec/gcc') / triple / version / 'collect2').exists()
+    and Path(shutil.which('ld') or '').resolve() == Path(f'/usr/bin/{triple}-ld.bfd'),
     'link reuse requires system GCC and GNU ld.bfd')
 
 

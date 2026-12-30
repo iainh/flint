@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 
+from arm64 import RUNNER
 
 ARM64 = '--arm64' in sys.argv
 
@@ -23,7 +24,7 @@ class Stdlib(unittest.TestCase):
             if ARM64:
                 target = 'aarch64-linux-musl'
                 builds = (['--release', '--target', target],)
-                command = ['qemu-aarch64', project / 'build' / target / 'release/probe']
+                command = [*RUNNER, project / 'build' / target / 'release/probe']
             for flags in builds:
                 with self.subTest(flags=flags):
                     p = subprocess.run([FLINT, 'build', *flags], cwd=project,

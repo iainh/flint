@@ -125,7 +125,7 @@ const Boundary = struct {
 
 pub fn runtimeObject(comptime name: Str, target: @import("target.zig").Target) Str {
     return switch (target) {
-        .x86_64_linux_gnu => @embedFile("runtime-" ++ name ++ ".o"),
+        .x86_64_linux_gnu, .aarch64_linux_gnu => @embedFile("runtime-" ++ name ++ ".o"),
         .aarch64_linux_musl => @embedFile("runtime-aarch64-" ++ name ++ ".o"),
     };
 }

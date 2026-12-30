@@ -148,7 +148,7 @@ pub fn build(b: *std.Build) void {
     parity.addArtifactArg(exe);
     parity.addArtifactArg(reference);
     tests.dependOn(&parity.step);
-    const cross = b.step("test-arm64", "Check static ARM64 programs under QEMU and switch back to x86-64");
+    const cross = b.step("test-arm64", "Check static ARM64 programs and switch back to the host ABI");
     for ([_][]const u8{ "tests/arm64.py", "tests/target_switch.py", "tests/generic_tasks.py", "tests/stdlib.py" }) |script| {
         const check = b.addSystemCommand(&.{ "python3", script });
         check.addArtifactArg(exe);

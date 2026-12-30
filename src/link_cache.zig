@@ -57,19 +57,20 @@ pub const Link = struct {
         // Only enable depfiles for the known GNU driver layout. Other
         // distributions and alternative linkers keep their original commands.
         const cc = try systemTool(a, io, path, "cc");
-        const prefix = "/usr/bin/x86_64-linux-gnu-gcc-";
+        const triple = comptime @import("target.zig").Target.host.name();
+        const prefix = "/usr/bin/" ++ triple ++ "-gcc-";
         if (!std.mem.startsWith(u8, cc, prefix)) return error.CustomDriver;
         const version = cc[prefix.len..];
         if (try std.fmt.parseInt(u16, version, 10) < 12) return error.CustomDriver;
         const ld = try systemTool(a, io, path, "ld");
-        if (!std.mem.eql(u8, ld, "/usr/bin/x86_64-linux-gnu-ld.bfd")) return error.CustomDriver;
+        if (!std.mem.eql(u8, ld, "/usr/bin/" ++ triple ++ "-ld.bfd")) return error.CustomDriver;
         try stamp(&h, io, cc);
         try stamp(&h, io, ld);
         try stamp(&h, io, "/proc/self/exe");
-        const gcc = try std.fs.path.join(a, &.{ "/usr/libexec/gcc/x86_64-linux-gnu", version });
+        const gcc = try std.fs.path.join(a, &.{ "/usr/libexec/gcc/" ++ triple, version });
         for ([_]Str{ "collect2", "liblto_plugin.so", "cc1" }) |tool| try stamp(&h, io, try std.fs.path.join(a, &.{ gcc, tool }));
         if (library) for ([_]Str{ "ar", "objcopy", "as" }) |tool| try stamp(&h, io, try systemTool(a, io, path, tool));
-        for ([_]Str{ gcc, "/usr/lib", "/usr/lib/x86_64-linux-gnu", "/usr/local/lib", "/usr/include", "/usr/local/include" }) |dir| try stamp(&h, io, dir);
+        for ([_]Str{ gcc, "/usr/lib", "/usr/lib/" ++ triple, "/usr/local/lib", "/usr/include", "/usr/local/include" }) |dir| try stamp(&h, io, dir);
         field(&h, snapshot.manifest);
         for (snapshot.files) |file| {
             field(&h, file.path);

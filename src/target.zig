@@ -1,12 +1,22 @@
-//! LLVM supports both targets. The native encoder, relocations and unwind
-//! records remain specific to AMD64 (ROADMAP §0.6).
+//! The host ABI selects the runtime and linker. Development instruction
+//! selection depends on the CPU; object packing depends on the file format.
+const builtin = @import("builtin");
+pub const arm64 = builtin.cpu.arch == .aarch64;
 pub const Target = enum {
     x86_64_linux_gnu,
+    aarch64_linux_gnu,
     aarch64_linux_musl,
+
+    pub const host: Target = if (builtin.os.tag != .linux) @compileError("Flint requires Linux") else switch (builtin.cpu.arch) {
+        .x86_64 => .x86_64_linux_gnu,
+        .aarch64 => .aarch64_linux_gnu,
+        else => @compileError("Flint requires x86-64 or ARM64 Linux"),
+    };
 
     pub fn name(self: Target) []const u8 {
         return switch (self) {
             .x86_64_linux_gnu => "x86_64-linux-gnu",
+            .aarch64_linux_gnu => "aarch64-linux-gnu",
             .aarch64_linux_musl => "aarch64-linux-musl",
         };
     }
@@ -22,6 +32,7 @@ pub const Target = enum {
     pub fn triple(self: Target) []const u8 {
         return switch (self) {
             .x86_64_linux_gnu => "x86_64-unknown-linux-gnu",
+            .aarch64_linux_gnu => "aarch64-unknown-linux-gnu",
             .aarch64_linux_musl => "aarch64-unknown-linux-musl",
         };
     }
@@ -31,7 +42,7 @@ pub const Target = enum {
     pub fn abiId(self: Target) []const u8 {
         return switch (self) {
             .x86_64_linux_gnu => comptime Target.x86_64_linux_gnu.name() ++ ":sysv-lp64-word-v3",
-            .aarch64_linux_musl => comptime Target.aarch64_linux_musl.name() ++ ":aapcs64-lp64-word-v3",
+            inline .aarch64_linux_gnu, .aarch64_linux_musl => |t| comptime t.name() ++ ":aapcs64-lp64-word-v3",
         };
     }
 };
@@ -44,7 +55,6 @@ pub const musl_cc = [_][]const u8{
     "zig",          "cc", "-target", Target.aarch64_linux_musl.name(), "-O2",
     "-I.",
 };
-pub const abi_id = Target.x86_64_linux_gnu.abiId();
+pub const abi_id = Target.host.abiId();
 pub const word_bytes = @sizeOf(i64);
 pub const stack_alignment = 16;
-pub const elf_machine = .X86_64;

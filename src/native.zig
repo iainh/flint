@@ -1,15 +1,26 @@
-//! Direct AMD64 emission from verified Owned IR. Instruction encodings:
-//! Intel SDM vol. 2, ch. 2 (REX, ModR/M and SIB) and the opcode tables.
+//! Direct emission from verified Owned IR. AMD64 encodings follow Intel
+//! SDM vol. 2, ch. 2 and the opcode tables. See aarch64.zig for A64.
 const std = @import("std");
 const m = @import("model.zig");
 const tail = @import("tail.zig");
 const tasks = @import("task_abi.zig");
 const cpu = @import("target.zig");
 const Object = @import("object.zig");
+const Fragment = @import("fragment.zig");
 const Cache = @import("cache.zig").Cache;
 const Allocator = std.mem.Allocator;
-const Reg = enum(u8) { ax = 0, cx = 1, dx = 2, si = 6, di = 7, r8, r9, r10, r11 };
-const args = [_]Reg{ .di, .si, .dx, .cx, .r8, .r9 };
+const Arm = @import("aarch64.zig");
+const arm64 = cpu.arm64;
+const Reg = if (arm64) Arm.Reg else enum(u8) { ax = 0, cx = 1, dx = 2, si = 6, di = 7, r8, r9, r10, r11 };
+// Select the calling convention by host ABI, separately from the ISA.
+const args = switch (cpu.Target.host) {
+    .aarch64_linux_gnu => [_]Reg{ .x0, .x1, .x2, .x3, .x4, .x5, .x6, .x7 },
+    .x86_64_linux_gnu => [_]Reg{ .di, .si, .dx, .cx, .r8, .r9 },
+    .aarch64_linux_musl => unreachable, // static release target only
+};
+const temps = if (arm64) [_]Reg{ .x10, .x11 } else [_]Reg{ .r10, .r11 };
+const result: Reg = if (arm64) .x0 else .ax;
+const rhs: Reg = if (arm64) .x1 else .cx;
 const Home = union(enum) { reg: Reg, slot: i32 };
 
 // A region ends at a call or block boundary. Record all uses before
@@ -71,8 +82,8 @@ fn allocate(a: Allocator, p: m.Program, f: m.Function, homes: []Home) !usize {
         region += 1;
     }
 
-    // Linear scan with two caller-saved registers. Keep the ABI argument
-    // registers and rax:rdx free for calls and signed division. A result
+    // Linear scan with two caller-saved registers. Keep the argument and
+    // arithmetic registers free for calls and signed division. A result
     // can reuse an operand's register once both inputs have been loaded.
     var slots: usize = 0;
     region = 1;
@@ -81,11 +92,11 @@ fn allocate(a: Allocator, p: m.Program, f: m.Function, homes: []Home) !usize {
             slots += 1;
             homes[v] = .{ .slot = -@as(i32, @intCast(slots * cpu.word_bytes)) };
         }
-        var until = [_]usize{ 0, 0 };
+        var until: [temps.len]usize = @splat(0);
         for (b.insts, 0..) |inst, i| {
             if (calls(inst)) region += 1;
             const v = inst.out orelse continue;
-            for ([_]Reg{ .r10, .r11 }, &until) |reg, *last| {
+            for (temps, &until) |reg, *last| {
                 if (live[v].region != region or last.* > i) continue;
                 homes[v] = .{ .reg = reg };
                 last.* = live[v].last;
@@ -102,12 +113,16 @@ fn allocate(a: Allocator, p: m.Program, f: m.Function, homes: []Home) !usize {
 
 const Fixup = struct { at: usize, target: usize };
 const Encoder = struct {
-    obj: *Object.Fragment,
+    obj: *Fragment,
     p: m.Program,
     f: m.Function,
     homes: []Home,
     jumps: std.ArrayList(Fixup) = .empty,
     allocator: Allocator,
+
+    fn arm(e: Encoder) Arm {
+        return .{ .obj = e.obj };
+    }
 
     fn pos(e: Encoder) usize {
         return e.obj.text().end;
@@ -120,13 +135,19 @@ const Encoder = struct {
     }
 
     fn imm(e: Encoder, dest: Reg, n: u64) !void {
+        if (arm64) return e.arm().imm(dest, n);
         const r = @backingInt(dest);
         try e.bytes(&.{ 0x48 | (r >> 3), 0xb8 | (r & 7) });
         try e.obj.text().writeInt(u64, n, .little);
     }
 
-    // MOV between a fixed register and either [rbp+disp32] or r10/r11.
-    fn mov(e: Encoder, opcode: u8, reg: Reg, home: Home) !void {
+    // Move between a fixed register and a frame slot or temporary register.
+    fn mov(e: Encoder, read: bool, reg: Reg, home: Home) !void {
+        if (arm64) return switch (home) {
+            .slot => |d| e.arm().memory(read, reg, .fp, d),
+            .reg => |other| if (read) e.arm().move(reg, other) else e.arm().move(other, reg),
+        };
+        const opcode: u8 = if (read) 0x8b else 0x89;
         const r = @backingInt(reg);
         const rex = 0x48 | ((r >> 3) << 2);
         const field = (r & 7) << 3;
@@ -139,10 +160,10 @@ const Encoder = struct {
         }
     }
     fn load(e: Encoder, reg: Reg, v: m.Value) !void {
-        try e.mov(0x8b, reg, e.homes[v]);
+        try e.mov(true, reg, e.homes[v]);
     }
     fn save(e: Encoder, v: m.Value, reg: Reg) !void {
-        try e.mov(0x89, reg, e.homes[v]);
+        try e.mov(false, reg, e.homes[v]);
     }
 
     fn branch(e: Encoder, op: m.Str) !usize {
@@ -155,19 +176,21 @@ const Encoder = struct {
         std.mem.writeInt(i32, e.obj.text().buffered()[at..][0..4], @intCast(delta), .little);
     }
     fn jump(e: *Encoder, target: usize) !void {
-        try e.jumps.append(e.allocator, .{ .at = try e.branch(&.{0xe9}), .target = target });
+        const at = try e.branch(if (arm64) &.{} else &.{0xe9});
+        try e.jumps.append(e.allocator, .{ .at = at, .target = target });
     }
     fn edge(e: *Encoder, to: m.Edge) !void {
         // Block parameters have distinct permanent slots. In the acyclic
         // v0.1 CFG no destination can be a source on its own incoming edge.
         for (to.args, e.f.blocks[to.block].params) |src, dst| {
-            try e.load(.ax, src);
-            try e.save(dst, .ax);
+            try e.load(result, src);
+            try e.save(dst, result);
         }
         try e.jump(to.block);
     }
 
     fn trap(e: Encoder, reason: m.Str) !void {
+        if (arm64) return e.arm().trap(reason);
         try e.bytes(&.{ 0x48, 0x8d, 0x3d }); // lea rdi,[rip+path]
         try e.obj.mark(.path, "");
         try e.bytes(&.{ 0x48, 0xbe }); // movabs rsi,line
@@ -204,9 +227,14 @@ const Encoder = struct {
 
     fn stackArgs(e: Encoder, values: []const m.Value) !void {
         for (values, 0..) |v, i| {
-            try e.load(.ax, v);
-            try e.bytes(&.{ 0x48, 0x89, 0x84, 0x24 }); // mov [rsp+8*i],rax
-            try e.disp(@intCast(cpu.word_bytes * i));
+            try e.load(result, v);
+            const offset: i32 = @intCast(cpu.word_bytes * i);
+            if (arm64) {
+                try e.arm().memory(false, result, .sp, offset);
+            } else {
+                try e.bytes(&.{ 0x48, 0x89, 0x84, 0x24 }); // mov [rsp+8*i],rax
+                try e.disp(offset);
+            }
         }
     }
     fn callArgs(e: Encoder, values: []const m.Value) !void {
@@ -214,17 +242,23 @@ const Encoder = struct {
         try e.stackArgs(values[n..]);
         for (args[0..n], values[0..n]) |reg, v| try e.load(reg, v);
     }
+    fn address(e: Encoder, dest: Reg, kind: Fragment.Kind, data: m.Str) !void {
+        if (arm64) return e.arm().address(dest, kind, data);
+        try e.bytes(&.{ 0x48, 0x8d, 0x05 | (@backingInt(dest) << 3) });
+        try e.obj.mark(kind, data);
+    }
+
     fn instruction(e: Encoder, inst: m.Inst) !void {
         switch (inst.op) {
-            .constant => |n| try e.imm(.ax, @bitCast(n)),
+            .constant => |n| try e.imm(result, @bitCast(n)),
             .neg => |v| {
-                try e.load(.ax, v);
-                try e.checked(&.{ 0x48, 0xf7, 0xd8 });
+                try e.load(result, v);
+                if (arm64) try e.arm().negate() else try e.checked(&.{ 0x48, 0xf7, 0xd8 });
             },
             .binary => |bin| {
-                try e.load(.ax, bin.lhs);
-                try e.load(.cx, bin.rhs);
-                switch (bin.op) {
+                try e.load(result, bin.lhs);
+                try e.load(rhs, bin.rhs);
+                if (arm64) try e.arm().binary(bin.op) else switch (bin.op) {
                     .add => try e.checked(&.{ 0x48, 0x01, 0xc8 }),
                     .sub => try e.checked(&.{ 0x48, 0x29, 0xc8 }),
                     .mul => try e.checked(&.{ 0x48, 0x0f, 0xaf, 0xc1 }),
@@ -243,22 +277,18 @@ const Encoder = struct {
                     },
                 }
             },
-            .literal => |s| {
-                try e.bytes(&.{ 0x48, 0x8d, 0x05 }); // lea rax,[rip+String]
-                try e.obj.mark(.literal, s);
-            },
+            .literal => |s| try e.address(result, .literal, s),
             .call => |c| {
                 try e.callArgs(c.args);
                 if (tasks.dispatch(e.p, e.f, c)) |d| {
-                    if (d.unlimited) try e.imm(.dx, std.math.maxInt(i64));
+                    if (d.unlimited) try e.imm(args[2], std.math.maxInt(i64));
                     if (d.apply) |symbol| {
                         const i = d.arity(c.args.len) - d.count;
-                        // SysV AMD64 §3.2.3: the code pointer is among the
-                        // first four arguments. Only layout bits spill.
-                        try e.bytes(&.{ 0x48, 0x8d, 0x05 | (@backingInt(args[i - 1]) << 3) });
-                        try e.obj.mark(.address, symbol);
+                        // The code pointer is among the first four arguments.
+                        // All four layout flags fit in registers on AAPCS64.
+                        try e.address(args[i - 1], .address, symbol);
                         for (d.flags[0..d.count], i..) |flag, j| {
-                            if (j < args.len) try e.imm(args[j], flag) else {
+                            if (arm64 or j < args.len) try e.imm(args[j], flag) else {
                                 try e.bytes(&.{ 0x48, 0xc7, 0x44, 0x24, @intCast((j - args.len) * cpu.word_bytes) });
                                 try e.disp(@intCast(flag));
                             }
@@ -274,27 +304,26 @@ const Encoder = struct {
                 });
             },
             .make => |box| if (box.args.len == 0) {
-                try e.bytes(&.{ 0x48, 0x8d, 0x05 }); // lea rax,[rip+Box]
-                try e.obj.mark(.singleton, std.mem.asBytes(&box.tag));
+                try e.address(result, .singleton, std.mem.asBytes(&box.tag));
             } else {
                 try e.stackArgs(box.args);
                 var mask: u64 = 0;
                 for (box.args, 0..) |v, i| {
                     if (m.managed(e.f.values[v])) mask |= @as(u64, 1) << @intCast(i);
                 }
-                try e.imm(.di, box.tag);
-                try e.imm(.si, box.args.len);
-                try e.imm(.dx, mask);
-                try e.bytes(&.{ 0x48, 0x89, 0xe1 }); // mov rcx,rsp
+                try e.imm(args[0], box.tag);
+                try e.imm(args[1], box.args.len);
+                try e.imm(args[2], mask);
+                if (arm64) try e.arm().word(0x910003e3) else try e.bytes(&.{ 0x48, 0x89, 0xe1 }); // arg 4 = sp
                 try e.obj.call("fl_make");
             },
             .field => |field| {
-                try e.load(.di, field.base);
-                try e.imm(.si, field.index);
+                try e.load(args[0], field.base);
+                try e.imm(args[1], field.index);
                 try e.obj.call("fl_field");
             },
             .copy, .drop, .tag => |v| {
-                try e.load(.di, v);
+                try e.load(args[0], v);
                 try e.obj.call(switch (inst.op) {
                     .copy => "fl_copy",
                     .drop => "fl_drop",
@@ -302,14 +331,14 @@ const Encoder = struct {
                 });
             },
         }
-        if (inst.out) |v| try e.save(v, .ax);
+        if (inst.out) |v| try e.save(v, result);
     }
 
     fn saveParams(e: Encoder, stack_base: i32) !void {
         for (e.f.blocks[0].params, 0..) |v, i| {
             if (i < args.len) try e.save(v, args[i]) else {
-                try e.mov(0x8b, .ax, .{ .slot = stack_base + @as(i32, @intCast(cpu.word_bytes * (i - args.len))) });
-                try e.save(v, .ax);
+                try e.mov(true, result, .{ .slot = stack_base + @as(i32, @intCast(cpu.word_bytes * (i - args.len))) });
+                try e.save(v, result);
             }
         }
     }
@@ -317,11 +346,14 @@ const Encoder = struct {
     fn function(e: *Encoder, index: usize, frame: usize) !void {
         const labels = try e.allocator.alloc(usize, e.f.blocks.len + 1);
         try e.obj.mark(.row, "");
-        // AMD64 psABI §3.2. After push rbp, rsp is 16-byte aligned. Reserve
-        // outgoing stack arguments once, below spills, so it stays aligned.
-        try e.bytes(&.{ 0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec });
-        try e.disp(@intCast(frame));
-        try e.saveParams(2 * cpu.word_bytes); // saved rbp and return address
+        // Reserve outgoing arguments below spills, keeping SP 16-byte aligned.
+        if (arm64) {
+            try e.arm().prologue(frame);
+        } else {
+            try e.bytes(&.{ 0x55, 0x48, 0x89, 0xe5, 0x48, 0x81, 0xec });
+            try e.disp(@intCast(frame));
+        }
+        try e.saveParams(2 * cpu.word_bytes); // saved frame pointer and return address
         blocks: for (e.f.blocks, 0..) |b, i| {
             labels[i] = e.pos();
             for (b.insts) |inst| {
@@ -331,7 +363,7 @@ const Encoder = struct {
                     continue;
                 }
                 // Stage all operands before overwriting any parameter. The
-                // outgoing area starts at rbp-frame (AMD64 psABI §3.2.2).
+                // outgoing area starts one frame below the frame pointer.
                 // Owned calls transfer references just like edges (model.zig).
                 try e.callArgs(inst.op.call.args);
                 try e.saveParams(-@as(i32, @intCast(frame)));
@@ -342,28 +374,32 @@ const Encoder = struct {
             try e.obj.mark(.row, "");
             switch (b.term) {
                 .ret => |v| {
-                    try e.load(.ax, v);
+                    try e.load(result, v);
                     try e.jump(e.f.blocks.len);
                 },
                 .jump => |to| try e.edge(to),
                 .branch => |br| {
-                    try e.load(.ax, br.cond);
-                    try e.bytes(&.{ 0x48, 0x85, 0xc0 });
-                    const no = try e.branch(&.{ 0x0f, 0x84 });
+                    try e.load(result, br.cond);
+                    // Skip a full-range B on true rather than limiting the
+                    // size of the true edge to the range of CBZ.
+                    if (arm64) try e.arm().word(0xb5000040) else try e.bytes(&.{ 0x48, 0x85, 0xc0 });
+                    const no = try e.branch(if (arm64) &.{} else &.{ 0x0f, 0x84 });
                     try e.edge(br.yes);
-                    e.patch(no, e.pos());
+                    if (arm64) try e.arm().patch(no, e.pos()) else e.patch(no, e.pos());
                     try e.edge(br.no);
                 },
                 .unreachable_case => try e.trap("unreachable case"),
             }
         }
         labels[e.f.blocks.len] = e.pos();
-        try e.bytes(&.{ 0xc9, 0xc3 });
-        for (e.jumps.items) |j| e.patch(j.at, labels[j.target]);
+        if (arm64) try e.arm().epilogue() else try e.bytes(&.{ 0xc9, 0xc3 });
+        for (e.jumps.items) |j| {
+            if (arm64) try e.arm().patch(j.at, labels[j.target]) else e.patch(j.at, labels[j.target]);
+        }
     }
 };
 
-// DESIGN §13, “What makes a caller reusable”: the SysV entry contract
+// DESIGN §13, “What makes a caller reusable”: the entry contract
 // includes ownership, but a box crosses the boundary as one pointer. Only
 // code inspecting or constructing it depends on its tags and field layouts.
 fn shape(t: m.Ty) u8 {
@@ -445,13 +481,13 @@ fn assemble(a: Allocator, p: m.Program, cache: ?*Cache) !m.Str {
         const key = if (cache != null) try fragmentKey(a, p, f) else "";
         if (cache) |c| {
             if (c.get(a, key)) |data| {
-                if (Object.valid(data, rows.items.len)) {
+                if (Fragment.valid(data, rows.items.len)) {
                     try obj.append(f.symbol, data, rows.items);
                     continue;
                 }
             }
         }
-        var fragment = Object.Fragment.init(a);
+        var fragment = Fragment.init(a);
         const homes = try a.alloc(Home, f.values.len);
         const frame = try allocate(a, p, f, homes);
         var e = Encoder{ .obj = &fragment, .p = p, .f = f, .homes = homes, .allocator = a };
@@ -530,7 +566,8 @@ test "C and Flint agree on register and stack arguments, spills and trap locatio
     defer cache.deinit();
     std.mem.swap(m.Function, &functions[0], &functions[1]);
     outer[1].op.call.target.function = 0;
-    inner[2].loc = .{ .path = "moved.fl", .line = 83, .column = 11 };
+    // Both coordinates need more than one A64 move-wide instruction.
+    inner[2].loc = .{ .path = "moved.fl", .line = 65538, .column = 196612 };
     cache.begin(a);
     const object = try emitCached(a, p, &cache);
     try std.testing.expectEqual(0, cache.generations.items.len);
@@ -549,7 +586,7 @@ test "C and Flint agree on register and stack arguments, spills and trap locatio
         \\extern int64_t outer(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);
         \\static int expect_overflow;
         \\void fl_trap(const char *path, int64_t line, int64_t col, const char *why) {
-        \\    exit(!expect_overflow || strcmp(path,"moved.fl") || line != 83 || col != 11 || strcmp(why,"integer overflow"));
+        \\    exit(!expect_overflow || strcmp(path,"moved.fl") || line != 65538 || col != 196612 || strcmp(why,"integer overflow"));
         \\}
         \\int main(void) {
         \\    if (outer(2,19,4,7,8,9,10,20) != 6) return 2;
@@ -620,17 +657,17 @@ test "self calls through nested joins swap register and stack arguments and reta
     const a = arena.allocator();
     var d = m.Diagnostic{ .allocator = a };
     const main = try @import("parser.zig").parse(a, &d, "main", "main.fl",
-        \\fn loop(n: Int, a: Int, b: Int, x: String, y: String, z: String, c: Int, d: Int) -> Int {
+        \\fn loop(n: Int, a: Int, b: Int, x: String, y: String, z: String, u: Int, v: Int, c: Int, d: Int) -> Int {
         \\  case n {
         \\    0 -> case x == "live" { True -> a * 1000 + b * 100 + c * 10 + d False -> 0 }
         \\    _ -> case n > 0 {
-        \\      True -> loop(n - 1, c, d, y, "live", y, a, b)
+        \\      True -> loop(n - 1, c, d, y, "live", y, v, u, a, b)
         \\      False -> -1
         \\    }
         \\  }
         \\}
         \\fn count(n: Int) -> Int { case n { 0 -> 0 _ -> count(n - 1) + 1 } }
-        \\pub fn main() -> Int { loop(100001, 1, 2, "a", "b", "c", 3, 4) - 3412 + count(3) - 3 }
+        \\pub fn main() -> Int { loop(100001, 1, 2, "a", "b", "c", 5, 6, 3, 4) - 3412 + count(3) - 3 }
     );
     const core = try @import("sema.zig").lower(a, &d, &.{main});
     const owned = try @import("ir.zig").own(a, core);

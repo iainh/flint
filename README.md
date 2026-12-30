@@ -1,12 +1,12 @@
 # Flint
 
-Flint runs on x86-64 Linux and builds native executables for x86-64 and ARM64 Linux. Development builds emit x86-64 ELF objects directly and reuse machine code across builds. Release builds optimize the same checked program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
+Flint runs on x86-64 and ARM64 Linux with glibc. On both architectures, development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the whole program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
 
 New to Flint? Follow [Writing Flint](WRITING_FLINT.md) to build a command-line program that converts minutes to hours and minutes.
 
 ## Create your first project
 
-On x86-64 Linux, put the [released `flint` binary](https://github.com/iainh/flint/releases/latest) on your `PATH`. Install Git, a C compiler available as `cc` and the libc development files. You only need Zig to build Flint from source or cross-compile for ARM64.
+Install Git, a C compiler available as `cc` and the libc development files. On x86-64 Linux, put the [released `flint` binary](https://github.com/iainh/flint/releases/latest) on your `PATH`. On ARM64 Linux, [build Flint from source](#run-the-receipt-calculator). Install Clang 15 or later for release builds and C imports.
 
 ```sh
 flint new hello
@@ -89,7 +89,7 @@ In programs that import `flint/task`, standard I/O can block the last CPU worker
 
 ## Serve ten concurrent SQLite lookups
 
-Install Clang and the SQLite development package. From `examples/lookup` on x86-64 Linux, run:
+Install Clang and the SQLite development package. From `examples/lookup`, run:
 
 ```sh
 FLINT_WORKERS=1 flint run -- --self-test
@@ -115,7 +115,7 @@ printf '200\n' | qemu-aarch64 build/aarch64-linux-musl/release/receipt
 
 Expect `tax=26 total=226`. You can copy `receipt` to ARM64 Linux and run it directly. Flint embeds the ARM64 runtime and uses `zig cc` to link musl statically. The first link can take longer while Zig builds its libc cache. The target machine needs neither Flint nor a dynamic loader.
 
-ARM64 supports release executables and scalar C imports from local and musl headers. External link libraries, `--lib` and `flint run` remain host-only. Run `flint build` again to return to x86-64. The host output stays in `build/receipt` and both targets can share the cache directory.
+The `aarch64-linux-musl` target supports release executables and scalar C imports from local and musl headers. External link libraries, `--lib` and `flint run` remain host-only. Run `flint build` without `--target` to return to the host architecture. The host output stays in `build/receipt` and both targets can share the cache directory.
 
 If the project itself is named `aarch64-linux-musl`, the host executable occupies `build/aarch64-linux-musl`. Flint puts the ARM64 executable in `build/.targets/aarch64-linux-musl/release/` instead. If an older cross-build already created a directory at the host path, move it aside before building for the host.
 
@@ -182,7 +182,7 @@ Use `--header` to create the header. Later library builds refresh it even if you
 
 ## Host a Flint clock in SQLite
 
-Install GNU Make, a C compiler, binutils and the SQLite development files. From `examples/clock` on x86-64 Linux, run:
+Install GNU Make, a C compiler, binutils and the SQLite development files. From `examples/clock`, run:
 
 ```sh
 flint build --lib --header
@@ -207,7 +207,7 @@ In `examples/receipt`, run `flint build --timings`, change `13` to `15` in `src/
 
 `checked` counts functions that needed fresh Core checks and lowering. `generated` counts functions that needed machine code. Each build still checks capture contracts, infers and specializes types, verifies IR, inserts ownership operations and assembles an object. Delete `build/.flint-cache` between processes to force a cold build. Treat that directory like other executable build products: only reuse it from trusted sources.
 
-An unchanged development build can skip linking on x86-64 Linux with the [supported system GCC and GNU ld layout](src/link_cache.zig). Flint checks the source, object, tools, system dependencies and published files. A hit leaves output timestamps alone, so Make can reuse a C host too. Look for `link_ns=0` and `bytes_written=0`. Source edits, C imports, custom compiler wrappers, other toolchains and release builds still use a full link. See the [link measurements](bench/linking.md) for timings and limits.
+An unchanged development build can skip linking with the [supported system GCC and GNU ld layout](src/link_cache.zig). Flint checks the source, object, tools, system dependencies and published files. A hit leaves output timestamps alone, so Make can reuse a C host too. Look for `link_ns=0` and `bytes_written=0`. Source edits, C imports, custom compiler wrappers, other toolchains and release builds still use a full link. See the [link measurements](bench/linking.md) for timings and limits.
 
 `check_ns` includes parsing and resolution, imports, callback contracts, specialization and semantic checks. `ownership_ns` includes IR verification on native builds. `publish_ns` includes `link_ns`, the time spent running external link tools. Don't add these subtotals to their parents.
 
@@ -266,7 +266,7 @@ The Zig optimization setting controls the compiler itself. `--release` controls 
 
 The [seven-language comparison](bench/compare/README.md) measures build times, startup and batch throughput against Zig, Rust, OCaml, Gleam, Blood and Roc. See the [tool versions and reproduction command](bench/compare/method.md) to repeat it. Those extra toolchains are optional for Flint development.
 
-Run `zig build test-arm64` with `qemu-aarch64` and `readelf` on `PATH`. To repeat the receipt, signed arithmetic and C calling convention tests on ARM64 hardware, run `python3 tests/arm64.py zig-out/bin/flint --prepare build/arm-checks`. Copy the entire `build/arm-checks` directory to ARM64 Linux, preserving execute permissions, then run `python3 arm-checks/arm64.py --native` there.
+Run `zig build test-arm64` with `readelf` on `PATH`. The static binaries run directly on ARM64. On x86-64, install `qemu-aarch64` too. To repeat the receipt, signed arithmetic and C calling convention tests on another ARM64 machine, run `python3 tests/arm64.py zig-out/bin/flint --prepare build/arm-checks`. Copy the entire `build/arm-checks` directory to ARM64 Linux, preserving execute permissions, then run `python3 arm-checks/arm64.py --native` there.
 
 The separate window tests need raylib, Xvfb, `xauth`, `xdotool`, ImageMagick's `import` and software OpenGL. Run them before releasing:
 

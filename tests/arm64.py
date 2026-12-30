@@ -1,6 +1,6 @@
 """ROADMAP 0.6: python3 tests/arm64.py path/to/flint [--prepare DIR].
 
-By default run under qemu-aarch64. With --prepare, transfer DIR to ARM64
+Run directly on ARM64 or under qemu-aarch64. With --prepare, transfer DIR to ARM64
 Linux instead and run python3 DIR/arm64.py --native there.
 """
 
@@ -17,6 +17,7 @@ from arithmetic import CASES, MAX, MIN
 
 SCRIPT = Path(__file__).resolve()
 TARGET = 'aarch64-linux-musl'
+RUNNER = [] if platform.machine() in ('aarch64', 'arm64') else ['qemu-aarch64']
 OPS = list(dict.fromkeys(expr for expr, _, _, _ in CASES))
 
 
@@ -170,7 +171,7 @@ pub fn main() -> Nil { io.println_int(42) }
         host = project / 'build' / TARGET
         arm = project / 'build' / '.targets' / TARGET / 'release' / TARGET
         check_elf(arm)
-        for command in ([host], ['qemu-aarch64', arm]):
+        for command in ([host], [*RUNNER, arm]):
             output = subprocess.check_output(command, timeout=30)
             if output != b'42\n':
                 raise AssertionError(f'{command}: unexpected output {output!r}')
@@ -207,7 +208,7 @@ def main():
                 shutil.copy(SCRIPT.with_name('arithmetic.py'), directory)
                 return
             check_target_name(args.flint.resolve(), root)
-            run(directory, ['qemu-aarch64'])
+            run(directory, RUNNER)
     print('ARM64 receipt and C ABI checks passed')
 
 

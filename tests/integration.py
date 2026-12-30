@@ -155,27 +155,27 @@ echo 'pub fn main() -> Int { 31 }' > "$SOURCE"
         self.invoke(FLINT, 'run', status=31)
 
     def test_c_abi(self):
-        # System V AMD64 §3.2.3: six integer registers, then stack slots.
+        # Exceed the six SysV AMD64 and eight AAPCS64 integer registers.
         # Distinct weights expose swaps; a nested call keeps a wide value live.
         (self.src / 'maths.fl').write_text('''pub fn twice(x: Int) -> Int { x * 2 }
 ''')
         self.main.write_text('''import maths
-pub fn mix(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int) -> Int {
-  a + maths.twice(b) + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h
+pub fn mix(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int) -> Int {
+  a + maths.twice(b) + 3*c + 4*d + 5*e + 6*f + 7*g + 8*h + 9*i + 10*j
 }
 pub fn main() -> Int {
-  mix(1, 2, 3, 4, 5, 6, 7, 8)
+  mix(1, 2, 3, 4, 5, 6, 7, 8, 2, -1)
 }
 ''')
-        self.compare('', status=204)
+        self.compare('', status=212)
         (self.project / 'caller.c').write_text('''#include <stdint.h>
 extern int64_t fl_main(void);
 extern int64_t fl_main_mix(int64_t, int64_t, int64_t, int64_t,
-                           int64_t, int64_t, int64_t, int64_t);
+                           int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 int main(void) {
     int64_t wide = -(INT64_C(1) << 44);
-    if (fl_main() != 204) return 1;
-    if (fl_main_mix(wide, -2, 3, 4, 5, 6, 7, 8) != wide + 195) return 2;
+    if (fl_main() != 212) return 1;
+    if (fl_main_mix(wide, -2, 3, 4, 5, 6, 7, 8, -3, 5) != wide + 218) return 2;
     return 0;
 }
 ''')

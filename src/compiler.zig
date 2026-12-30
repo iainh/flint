@@ -87,7 +87,7 @@ pub const Session = struct {
 
     pub fn compile(self: *Session, a: Allocator, snapshot: Snapshot, cmd: Action, edit: Overlay) !Report {
         if (self.editor != (cmd == .check) or (!self.editor and (edit.path != null or edit.text != null))) return error.InvalidSession;
-        if (self.cache.target == .aarch64_linux_musl and (cmd != .build or !self.release or self.library)) return error.InvalidTargetMode;
+        if (self.cache.target != Target.host and (self.cache.target != .aarch64_linux_musl or cmd != .build or !self.release or self.library)) return error.InvalidTargetMode;
         self.cache.begin(a);
         self.syntax.parsed = 0;
         const start = now(self.io);
@@ -178,7 +178,7 @@ pub const Session = struct {
         timer.next(&report.publish_ns);
         errdefer report.retry = true;
         const Link = @import("link_cache.zig").Link;
-        const eligible = !self.release and target == .x86_64_linux_gnu and bindings.imports.len == 0 and !bindings.sqlite and !bindings.raylib;
+        const eligible = !self.release and bindings.imports.len == 0 and !bindings.sqlite and !bindings.raylib;
         if (api) |generated| {
             // Without --header, publication depends on whether another build
             // installed a generated header. Keep that decision under the lock.
@@ -216,7 +216,7 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     // DESIGN §§13–14: keep the object, runtime and linker on the same ABI.
     // Cross builds must never replace the executable used by host `run`.
     const dir: m.Str = switch (target) {
-        .x86_64_linux_gnu => "build",
+        .x86_64_linux_gnu, .aarch64_linux_gnu => "build",
         .aarch64_linux_musl => blk: {
             // If build/<target> names the host executable, reserve a directory
             // no project name can claim. Decide before either build exists.
@@ -235,14 +235,14 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     const exe = try std.fs.path.join(a, &.{ stage, "exe" });
     const output = try std.fs.path.join(a, &.{ dir, name });
     const runtime_bytes: m.Str = switch (target) {
-        .x86_64_linux_gnu => @embedFile("runtime.o"),
+        .x86_64_linux_gnu, .aarch64_linux_gnu => @embedFile("runtime.o"),
         .aarch64_linux_musl => @embedFile("runtime-aarch64.o"),
     };
     try cwd.writeFile(io, .{ .sub_path = obj, .data = object });
     try cwd.writeFile(io, .{ .sub_path = runtime, .data = runtime_bytes });
     var argv: std.ArrayList(m.Str) = .empty;
     switch (target) {
-        .x86_64_linux_gnu => try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-pie" }),
+        .x86_64_linux_gnu, .aarch64_linux_gnu => try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-pie" }),
         // Zig supplies musl startup files and libc. A static link needs no
         // target loader or sysroot on the machine running QEMU.
         .aarch64_linux_musl => {
@@ -252,7 +252,7 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     }
     try argv.appendSlice(a, &.{ obj, runtime, "-o", exe });
     const tasks: m.Str = if (!bindings.tasks) "" else switch (target) {
-        .x86_64_linux_gnu => @embedFile("runtime-tasks.o"),
+        .x86_64_linux_gnu, .aarch64_linux_gnu => @embedFile("runtime-tasks.o"),
         .aarch64_linux_musl => @embedFile("runtime-aarch64-tasks.o"),
     };
     if (bindings.tasks) {

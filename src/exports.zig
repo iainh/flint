@@ -2,6 +2,7 @@
 //! the checked signature. Export names aren't part of the cached native ABI.
 const std = @import("std");
 const m = @import("model.zig");
+const Target = @import("target.zig").Target;
 const Snapshot = @import("project.zig").Snapshot;
 const Str = m.Str;
 const Sources = struct { header: Str, adapters: Str, managed: bool };
@@ -67,7 +68,7 @@ pub fn generate(d: *m.Diagnostic, project: Str, modules: []const m.Module, core:
         if (!identifier(name)) return d.fail(decl.loc, "invalid or reserved C export name '{s}'", .{name});
         inline for (m.runtime_modules) |part| {
             for (modules) |other| {
-                if (std.mem.eql(u8, other.path, "<flint/" ++ part ++ ">") and imports(@import("foreign.zig").runtimeObject(part, .x86_64_linux_gnu), name))
+                if (std.mem.eql(u8, other.path, "<flint/" ++ part ++ ">") and imports(@import("foreign.zig").runtimeObject(part, Target.host), name))
                     return d.fail(decl.loc, "reserved C export name '{s}' used by flint/{s}", .{ name, part });
             }
         }
@@ -220,7 +221,7 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, outputs: *c
         try cwd.writeFile(io, .{ .sub_path = host, .data = @embedFile("host.o") });
         try argv.append(a, host);
     }
-    const modules_size = try bindings.sources(a, io, stage, &argv, .x86_64_linux_gnu);
+    const modules_size = try bindings.sources(a, io, stage, &argv, Target.host);
     const headers = try std.fs.path.join(a, &.{ stage, "headers.d" });
     if (link != null) try argv.appendSlice(a, &.{ "-MD", "-MF", headers });
     try runLinkTool(io, argv.items, link_ns);
