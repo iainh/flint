@@ -1,18 +1,45 @@
 # Flint 0.19.2 editor latency
 
-Both servers met the roadmap targets for **warm completion and hover** on every project they support. The slowest completion took 2.46 ms at p95. These requests followed a definition lookup, so they exclude the first index build after an edit. That cost still matters: the first definition in the generated project took 933 ms in Flint.
+After a valid edit in the generated project, the first definition lookup fell from **886 to 4.45 ms in Flint** and **118 to 6.68 ms in Zig**. These times start after diagnostics. Including the check, the same edits took 14.69 ms in Flint and 99.38 ms in Zig.
 
-| Project and server | Completion median / p95 (ms) | Hover median / p95 (ms) | First definition (ms) | Repair p95 (ms) | Peak RSS (KiB) |
-|---|---:|---:|---:|---:|---:|
-| Receipt, `flint lsp` | 0.03 / 0.04 | 0.06 / 0.08 | 0.26 | 0.30 | 4,172 |
-| Receipt, `front --lsp` | 0.10 / 0.15 | 0.08 / 0.09 | 13.34 | 0.71 | 3,604 |
-| Compiler, `flint lsp` | 0.09 / 0.11 | 0.09 / 0.11 | 46.93 | 84.20 | 71,220 |
-| Compiler, `front --lsp` | 0.53 / 0.61 | 0.20 / 0.26 | 487.86 | 44.20 | 30,720 |
-| Generated, `flint lsp` | 0.78 / 0.90 | 0.13 / 0.21 | 107.95 | 82.23 | 158,632 |
-| Generated, `front --lsp` | 2.13 / 2.46 | 0.20 / 0.26 | 932.53 | 8.19 | 102,504 |
-| Directory, `flint lsp` | 1.38 / 1.99 | 0.06 / 0.14 | 22.57 | 27.90 | 86,704 |
+The comparison uses the initial 0.19.2 binaries from `2e42a04` and the revised binaries on identical sources. Each request column shows the median of three valid edits in a separate session, in milliseconds. Peak RSS is the largest of the four session peaks, in KiB. Arrows show before → after.
 
-The [Flint server](../compiler/src/assist.fl) answers completion and signature requests from parsed documents without building the navigation index. The [Zig server](../src/lsp_navigation.zig) builds that index if it’s missing. Neither server met the 10 ms repair target on the compiler. The compiler sources grew between releases, so the two runs measure different workloads.
+| Project and server | Definition | Completion | Semantic tokens | Peak RSS |
+|---|---:|---:|---:|---:|
+| Receipt, `flint lsp` | 0.38 → 0.16 | 0.31 → 0.18 | 0.31 → 0.19 | 4,292 → 4,352 |
+| Receipt, `front --lsp` | 13.70 → 0.99 | 0.19 → 0.22 | 14.71 → 0.90 | 4,008 → 3,564 |
+| Compiler, `flint lsp` | 55.94 → 5.60 | 55.39 → 3.33 | 56.75 → 3.91 | 73,428 → 76,048 |
+| Compiler, `front --lsp` | 401.03 → 10.83 | 1.59 → 1.59 | 448.47 → 11.87 | 51,832 → 41,744 |
+| Generated, `flint lsp` | 117.68 → 6.68 | 127.64 → 7.05 | 125.70 → 6.21 | 158,664 → 128,108 |
+| Generated, `front --lsp` | 885.88 → 4.45 | 2.40 → 2.23 | 856.84 → 4.45 | 170,384 → 127,916 |
+| Directory, `flint lsp` | 23.44 → 22.56 | 25.62 → 26.88 | 28.14 → 25.38 | 86,624 → 86,560 |
+
+The [Flint index](../compiler/src/navigation.fl) reuses checked declarations and drops the edited module’s sites and those of its transitive importers. The [Zig index](../src/navigation.zig) keeps syntax, declarations and UTF-16 positions with each file. Both cache standard library declarations across edits. Document requests avoid walking unrelated bodies. References and call hierarchy still need a project-wide search.
+
+## Changing dependencies still costs more than editing one file
+
+With an unfinished function, generated-project completion fell from 210.67 to 3.02 ms in Flint and from 118.22 to 2.49 ms in Zig. Flint now keeps unchanged parses beyond the first syntax error. Changing an unsaved dependency and its caller can still trigger two expensive checks. The following medians include both notifications, diagnostics and the first definition response, in milliseconds.
+
+| Project and server | Valid edit | Type error | Incomplete | Repair | Saved dependency | Unsaved dependency |
+|---|---:|---:|---:|---:|---:|---:|
+| Compiler, `flint lsp` | 99.61 | 28.41 | 2.69 | 90.86 | 198.29 | 194.26 |
+| Compiler, `front --lsp` | 66.28 | 18.10 | 20.13 | 66.77 | 500.65 | 864.31 |
+| Generated, `flint lsp` | 99.38 | 32.52 | 3.80 | 101.70 | 197.46 | 181.93 |
+| Generated, `front --lsp` | 14.69 | 11.25 | 8.87 | 11.34 | 1,305.94 | 2,222.78 |
+
+## Warm requests meet the targets, but compiler repairs still miss 10 ms
+
+Times are in milliseconds. Launch and the first definition after 21 edit pairs are single observations. The remaining columns use 20 samples each.
+
+| Project and server | Launch | First definition | Warm definition p95 | Completion median / p95 | Hover median / p95 | Repair p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| Receipt, `flint lsp` | 2.98 | 0.35 | 0.07 | 0.06 / 0.08 | 0.06 / 0.06 | 0.27 |
+| Receipt, `front --lsp` | 12.69 | 0.79 | 0.14 | 0.11 / 0.13 | 0.09 / 0.12 | 0.90 |
+| Compiler, `flint lsp` | 120.21 | 18.13 | 0.10 | 0.10 / 0.13 | 0.07 / 0.09 | 90.47 |
+| Compiler, `front --lsp` | 422.21 | 21.26 | 0.36 | 0.52 / 0.56 | 0.26 / 0.30 | 51.44 |
+| Generated, `flint lsp` | 136.41 | 5.72 | 0.10 | 0.49 / 0.64 | 0.06 / 0.11 | 99.99 |
+| Generated, `front --lsp` | 1,013.73 | 6.88 | 0.20 | 2.21 / 2.55 | 0.13 / 0.24 | 8.07 |
+| Directory, `flint lsp` | 93.72 | 24.92 | 0.15 | 1.48 / 1.75 | 0.06 / 0.11 | 26.09 |
 
 ## The 0.19.1 baseline measured navigation and diagnostics
 
@@ -92,8 +119,12 @@ Launch includes GNU time, initialization and the first successful check of `main
 
 After the last repair, the driver requests the same definition 21 times and verifies the destination file and line. It reports the first request separately from the next 20. The targets are `pricing.calculate_tax`, `resolve.manifest`, `part_0.add_0` and `find_user` respectively.
 
-In 0.19.2 the driver then requests completion and hover at the same position, one character into the function name. It checks that each response includes the expected name and discards the first of 21 samples per method. This measures repeated requests in a valid file, not completion after every keystroke.
+The driver then requests completion and hover at the same position, one character into the function name. It checks that each response includes the expected name and discards the first of 21 samples per method.
 
-A failed check can stop before the compiler verifies the whole program. The repair has to finish. These timings don’t isolate individual phases, measure a backlog of edits or cover public signature changes. The [protocol tests](../tests/lsp.py) check multiple unsaved files and recovery separately.
+Three more sessions put definition, completion or semantic tokens first after each edit. Each session cycles three times through a valid edit, a type error, an unfinished function after the target, a repair, a saved dependency change and an unsaved dependency change. The last two cases also edit the caller. Directory has no local dependency, so it skips those cases. The driver moves declarations and adds unique functions to catch stale locations, completions and token ranges.
+
+`check_ms` runs from the first notification through the caller’s diagnostics. `request_ms` measures the next request alone. `edit_to_result_ms` spans both, including any additional checks triggered by a file notification or a second open buffer. The driver writes dependencies to disk outside the timer. It reports all three samples, their median and the maximum request time. Three observations aren’t enough to estimate p95.
+
+A failed check can stop before the compiler verifies the whole program. The repair has to finish. These timings don’t isolate individual phases, measure a backlog of edits or cover public signature changes. The [protocol tests](../tests/lsp.py) change an imported return type without editing the caller and check that hints and definitions update when the dependency opens and closes.
 
 Measured on 30 December 2026 with two available Intel Xeon CPUs at 2.60 GHz, Linux 6.1 x86-64, glibc 2.41, Zig 0.17.1 and Clang 19.1.7.

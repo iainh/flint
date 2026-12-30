@@ -279,7 +279,9 @@ The server finds the nearest manifest for each local file. A project with `src/a
 
 Both servers accept full-document changes and report the first compiler error per project with UTF-16 positions. If your editor supports related locations, a duplicate declaration points back to the first declaration. The servers check for newer versions of the same document between compiler phases and before publishing diagnostics. A request or an edit to another document keeps its place in the queue.
 
-In the unsaved example above, go to definition on `new_tax` to jump to `pricing.fl`. Hover over `tax` to see its inferred type. Both servers also support type definitions, references, occurrence highlighting, document outlines, workspace symbols, direct callers and callees, and folding. They index open projects on the first navigation request after an edit. You can still navigate intact declarations while typing an incomplete function, though some inferred types may be missing.
+In the unsaved example above, go to definition on `new_tax` to jump to `pricing.fl`. Hover over `tax` to see its inferred type. Both servers also support type definitions, references, occurrence highlighting, document outlines, workspace symbols, direct callers and callees, and folding.
+
+Both servers reuse unchanged declarations and standard library data across edits. A request for highlights or hints in one file no longer indexes every function body in the project. Finding all references still searches the whole project, including closed files. You can still navigate intact declarations while typing an incomplete function, though some inferred types may be missing.
 
 Type `pricing.` to complete public functions and constructors. Both servers also complete locals and import paths. Selecting a suggestion from a missing module can add the import and qualify the name in your buffer. Signature help tracks the active argument in nested calls and pipelines. It uses named declarations, so it can’t show the signature of an inferred local callback. An incomplete block can also hide local suggestions if the parser can’t recover its scope.
 
