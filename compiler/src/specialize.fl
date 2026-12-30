@@ -1,0 +1,237 @@
+import core
+import flint/dict
+import flint/int
+import flint/key
+import flint/list
+import flint/result
+import flint/string
+import verify
+
+// src/specialize.zig: Type.bind and Check.substitute. Inference has already
+// solved each use, so matching goes in one direction, from the declaration
+// to the concrete call. A repeated variable must agree at every position.
+fn bind(t: core.Ty, actual: core.Ty, sub: Dict(String, core.Ty)) -> Result(Dict(String, core.Ty), String) {
+  case t {
+    core.Var(name) -> case dict.get(sub, name) {
+      Error(_) -> Ok(dict.insert(sub, name, actual))
+      Ok(old) -> case verify.same(old, actual) {
+        True -> Ok(sub)
+        False -> Error("inconsistent type variable")
+      }
+    }
+    core.Con(name, ts) -> case actual {
+      core.Con(n, xs) -> case name == n {
+        True -> bind_args(ts, xs, sub)
+        False -> Error("wrong type constructor")
+      }
+      _ -> Error("expected data type")
+    }
+    core.Fn(ts, ret) -> case actual {
+      core.Fn(xs, out) -> bind_args([ret, ..ts], [out, ..xs], sub)
+      _ -> Error("expected function type")
+    }
+  }
+}
+
+fn bind_args(ts: List(core.Ty), xs: List(core.Ty), sub: Dict(String, core.Ty)) -> Result(Dict(String, core.Ty), String) {
+  case ts {
+    [] -> case xs { [] -> Ok(sub) _ -> Error("too many arguments") }
+    [t, ..tail] -> case xs {
+      [] -> Error("too few arguments")
+      [x, ..rest] -> {
+        use next <- result.try(bind(t, x, sub))
+        bind_args(tail, rest, next)
+      }
+    }
+  }
+}
+
+fn subst(t: core.Ty, sub: Dict(String, core.Ty)) -> core.Ty {
+  case t {
+    // A variable absent from the signature has no caller constraint, e.g.
+    // the element of a discarded empty list. Zig defaults it to Nil too.
+    core.Var(n) -> case dict.get(sub, n) { Ok(a) -> a Error(_) -> core.Con("Nil", []) }
+    core.Con(_, []) -> t
+    core.Con(n, xs) -> core.Con(n, list.map(xs, fn(x) { subst(x, sub) }))
+    core.Fn(xs, ret) -> core.Fn(list.map(xs, fn(x) { subst(x, sub) }), subst(ret, sub))
+  }
+}
+
+fn params(ps: List(core.Param), sub: Dict(String, core.Ty)) -> List(core.Param) {
+  list.map(ps, fn(p) { case p { core.Param(n, t) -> core.Param(n, subst(t, sub)) } })
+}
+
+fn pattern(p: core.Pat, sub: Dict(String, core.Ty)) -> core.Pat {
+  case p {
+    core.Bind(n, t) -> core.Bind(n, subst(t, sub))
+    core.Tag(i, ps) -> core.Tag(i, list.map(ps, fn(child) { pattern(child, sub) }))
+    _ -> p
+  }
+}
+
+// src/specialize.zig: Check.instance and Instance.emit. Publish the name
+// before queuing its body so recursive references find the same instance.
+// Only the suffix is numeric: identity uses the full signature, not a hash.
+type Instance { Instance(core.Ty, String) }
+type Job { Job(core.Fun, String, Dict(String, core.Ty), List(String)) }
+type Work { Work(Dict(String, List(Instance)), List(Job), Int) }
+type Context { Context(Dict(String, core.Fun), Dict(String, core.Ty), List(String)) }
+type Step(a) { Step(a, Work) }
+
+fn find(xs: List(Instance), sig: core.Ty) -> Result(String, Nil) {
+  case xs {
+    [] -> Error(Nil)
+    [Instance(t, symbol), ..rest] -> case verify.same(t, sig) {
+      True -> Ok(symbol)
+      False -> find(rest, sig)
+    }
+  }
+}
+
+fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(String), String) {
+  case ctx { Context(fs, _, path) -> case dict.get(fs, name) {
+    // Only missing standard functions are intrinsics. Source functions
+    // such as flint/list.map go through exactly the same queue as user code.
+    Error(_) -> case string.starts_with(name, "flint/") {
+      True -> Ok(Step(name, work))
+      False -> Error(string.concat("unknown function: ", name))
+    }
+    Ok(f) -> case work { Work(seen, jobs, id) -> {
+      let instances = case dict.get(seen, name) { Ok(xs) -> xs Error(_) -> [] }
+      case find(instances, sig) {
+        Ok(symbol) -> Ok(Step(symbol, work))
+        Error(_) -> {
+          // Inference rules out polymorphic recursion. Reject growing
+          // cycles in malformed Core instead of filling the queue forever.
+          let cycle = list.fold(path, False, fn(hit, n) { case hit { True -> True False -> n == name } })
+          case cycle {
+            True -> Error(string.concat("polymorphic recursion: ", name))
+            False -> {
+              let scheme = case f { core.Fun(_, ps, ret, _) -> verify.signature(ps, ret) }
+              use sub <- result.try(result.map_error(bind(scheme, sig, dict.new(key.string())), fn(why) {
+                name |> string.concat(": ") |> string.concat(why)
+              }))
+              let symbol = case verify.same(scheme, sig) {
+                True -> name
+                False -> name |> string.concat("$") |> string.concat(int.to_string(id))
+              }
+              let next = dict.insert(seen, name, [Instance(sig, symbol), ..instances])
+              let job = Job(f, symbol, sub, [name, ..path])
+              Ok(Step(symbol, Work(next, [job, ..jobs], id + 1)))
+            }
+          }
+        }
+      }
+    } }
+  } }
+}
+
+// Traverse children left to right, passing newly reserved names to the
+// next sibling. Rebuild lists in reverse to keep wide calls linear.
+fn children(ctx: Context, work: Work, xs: List(a), visit: fn(Context, Work, a) -> Result(Step(a), String)) -> Result(Step(List(a)), String) {
+  let folded = list.fold(xs, Ok(Step([], work)), fn(acc, x) {
+    use state <- result.try(acc)
+    case state { Step(rev, w) -> {
+      use child <- result.try(visit(ctx, w, x))
+      case child { Step(y, next) -> Ok(Step([y, ..rev], next)) }
+    } }
+  })
+  use done <- result.try(folded)
+  case done { Step(rev, w) -> Ok(Step(list.reverse(rev), w)) }
+}
+
+fn arm(ctx: Context, work: Work, a: core.Arm) -> Result(Step(core.Arm), String) {
+  case a { core.Arm(p, body) -> {
+    use out <- result.try(expr(ctx, work, body))
+    case out { Step(b, w) -> case ctx { Context(_, sub, _) -> Ok(Step(core.Arm(pattern(p, sub), b), w)) } }
+  } }
+}
+
+fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), String) {
+  case e { core.Expr(loc, t, node) -> case ctx { Context(_, sub, _) -> {
+    let out = subst(t, sub)
+    let done = fn(n, w) { Ok(Step(core.Expr(loc, out, n), w)) }
+    case node {
+      core.Global(name) -> {
+        use ref <- result.try(request(ctx, work, name, out))
+        case ref { Step(symbol, w) -> done(core.Global(symbol), w) }
+      }
+      core.Direct(name, xs) -> {
+        use args <- result.try(children(ctx, work, xs, expr))
+        case args { Step(ys, w) -> {
+          use ref <- result.try(request(ctx, w, name, core.Fn(list.map(ys, verify.ty), out)))
+          case ref { Step(symbol, next) -> done(core.Direct(symbol, ys), next) }
+        } }
+      }
+      core.Apply(f, xs) -> {
+        use callee <- result.try(expr(ctx, work, f))
+        case callee { Step(g, w) -> {
+          use args <- result.try(children(ctx, w, xs, expr))
+          case args { Step(ys, next) -> done(core.Apply(g, ys), next) }
+        } }
+      }
+      core.Make(tag, xs) -> {
+        use args <- result.try(children(ctx, work, xs, expr))
+        case args { Step(ys, w) -> done(core.Make(tag, ys), w) }
+      }
+      core.Binary(op, x, y) -> {
+        use lhs <- result.try(expr(ctx, work, x))
+        case lhs { Step(a, w) -> {
+          use rhs <- result.try(expr(ctx, w, y))
+          case rhs { Step(b, next) -> done(core.Binary(op, a, b), next) }
+        } }
+      }
+      core.Neg(x) -> {
+        use value <- result.try(expr(ctx, work, x))
+        case value { Step(y, w) -> done(core.Neg(y), w) }
+      }
+      core.Let(n, x, body) -> {
+        use value <- result.try(expr(ctx, work, x))
+        case value { Step(y, w) -> {
+          use inner <- result.try(expr(ctx, w, body))
+          case inner { Step(b, next) -> done(core.Let(n, y, b), next) }
+        } }
+      }
+      core.Lambda(ps, body) -> {
+        use inner <- result.try(expr(ctx, work, body))
+        case inner { Step(b, w) -> done(core.Lambda(params(ps, sub), b), w) }
+      }
+      core.Match(x, arms) -> {
+        use value <- result.try(expr(ctx, work, x))
+        case value { Step(y, w) -> {
+          use cases <- result.try(children(ctx, w, arms, arm))
+          case cases { Step(bs, next) -> done(core.Match(y, bs), next) }
+        } }
+      }
+      _ -> done(node, work)
+    }
+  } } }
+}
+
+fn emit(fs: Dict(String, core.Fun), work: Work, rev: List(core.Fun)) -> Result(List(core.Fun), String) {
+  case work {
+    Work(_, [], _) -> {
+      let functions = list.reverse(rev)
+      use _ <- result.try(verify.check(functions))
+      Ok(functions)
+    }
+    Work(seen, [Job(core.Fun(_, ps, t, body), symbol, sub, path), ..rest], id) -> {
+      case expr(Context(fs, sub, path), Work(seen, rest, id), body) {
+        Error(why) -> Error(why)
+        Ok(Step(b, next)) -> emit(fs, next, [core.Fun(symbol, params(ps, sub), subst(t, sub), b), ..rev])
+      }
+    }
+  }
+}
+
+pub fn run(functions: List(core.Fun)) -> Result(List(core.Fun), String) {
+  use fs <- result.try(verify.index(functions))
+  case dict.get(fs, "main.main") {
+    Error(_) -> Error("missing main.main")
+    Ok(core.Fun(_, ps, t, _)) -> {
+      let empty = Work(dict.new(key.string()), [], 0)
+      use root <- result.try(request(Context(fs, dict.new(key.string()), []), empty, "main.main", verify.signature(ps, t)))
+      case root { Step(_, work) -> emit(fs, work, []) }
+    }
+  }
+}

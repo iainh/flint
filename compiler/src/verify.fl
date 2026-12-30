@@ -1,0 +1,310 @@
+import core
+import flint/dict
+import flint/key
+import flint/list
+import flint/result
+import flint/string
+import syntax
+
+// src/specialize.zig: Type.same. Compare the entire arrow, including its
+// result: two calls with no arguments can still require different code.
+pub fn same(x: core.Ty, y: core.Ty) -> Bool {
+  case x {
+    core.Var(a) -> case y { core.Var(b) -> a == b _ -> False }
+    core.Con(a, xs) -> case y {
+      core.Con(b, ys) -> case a == b { True -> same_args(xs, ys) False -> False }
+      _ -> False
+    }
+    core.Fn(xs, a) -> case y {
+      core.Fn(ys, b) -> case same(a, b) { True -> same_args(xs, ys) False -> False }
+      _ -> False
+    }
+  }
+}
+
+fn same_args(xs: List(core.Ty), ys: List(core.Ty)) -> Bool {
+  case xs {
+    [] -> case ys { [] -> True _ -> False }
+    [x, ..tail] -> case ys {
+      [] -> False
+      [y, ..rest] -> case same(x, y) { True -> same_args(tail, rest) False -> False }
+    }
+  }
+}
+
+pub fn ty(e: core.Expr) -> core.Ty {
+  case e { core.Expr(_, t, _) -> t }
+}
+
+pub fn signature(ps: List(core.Param), t: core.Ty) -> core.Ty {
+  core.Fn(list.map(ps, fn(p) { case p { core.Param(_, a) -> a } }), t)
+}
+
+pub fn index(fs: List(core.Fun)) -> Result(Dict(String, core.Fun), String) {
+  list.fold(fs, Ok(dict.new(key.string())), fn(acc, f) {
+    use table <- result.try(acc)
+    case f {
+      core.Fun(name, _, _, _) -> case dict.get(table, name) {
+        Ok(_) -> Error(string.concat("duplicate Core function: ", name))
+        Error(_) -> Ok(dict.insert(table, name, f))
+      }
+    }
+  })
+}
+
+fn require(valid: Bool, why: String) -> Result(Nil, String) {
+  case valid { True -> Ok(Nil) False -> Error(why) }
+}
+
+fn concrete(t: core.Ty) -> Bool {
+  case t {
+    core.Var(_) -> False
+    core.Fn(args, ret) -> all_concrete([ret, ..args])
+    core.Con(name, args) -> case name {
+      "" -> False
+      "List" -> case args { [a] -> concrete(a) _ -> False }
+      "Result" -> case args { [a, b] -> all_concrete([a, b]) _ -> False }
+      _ -> case scalar(name) { True -> case args { [] -> True _ -> False } False -> all_concrete(args) }
+    }
+  }
+}
+
+fn all_concrete(ts: List(core.Ty)) -> Bool {
+  case ts {
+    [] -> True
+    [t, ..rest] -> case concrete(t) { True -> all_concrete(rest) False -> False }
+  }
+}
+
+fn scalar(name: String) -> Bool {
+  case name { "Int" -> True "Bool" -> True "Nil" -> True "String" -> True _ -> False }
+}
+
+// src/ir.zig: Check.instruction. Bool and Nil share Int's representation
+// but admit fewer constants, including when testing a literal pattern.
+fn number(t: core.Ty, n: Int) -> Result(Nil, String) {
+  require(case t {
+    core.Con("Int", []) -> True
+    core.Con("Nil", []) -> n == 0
+    core.Con("Bool", []) -> case n { 0 -> True 1 -> True _ -> False }
+    _ -> False
+  }, "invalid Core constant")
+}
+
+// Core has no nominal declaration table. The checker owns user-defined
+// layouts. For List and Result we can recover fields from the type alone.
+type Fields { Known(List(core.Ty)) Nominal }
+
+fn fields(t: core.Ty, tag: Int) -> Result(Fields, String) {
+  use _ <- result.try(require(tag >= 0, "negative Core tag"))
+  case t {
+    core.Con("List", [a]) -> case tag {
+      0 -> Ok(Known([]))
+      1 -> Ok(Known([a, t]))
+      _ -> Error("invalid List tag")
+    }
+    core.Con("Result", [a, b]) -> case tag {
+      0 -> Ok(Known([a]))
+      1 -> Ok(Known([b]))
+      _ -> Error("invalid Result tag")
+    }
+    core.Con(name, _) -> case scalar(name) { False -> Ok(Nominal) True -> Error("tag on scalar") }
+    _ -> Error("invalid tagged type")
+  }
+}
+
+type Scope { Scope(Dict(String, core.Fun), List(core.Param)) }
+
+// src/sema.zig: a parameter or pattern can shadow an outer binding, but
+// two names in the same group cannot define the same local.
+fn extend(ps: List(core.Param), env: List(core.Param)) -> Result(List(core.Param), String) {
+  case ps {
+    [] -> Ok(env)
+    [core.Param("_", _), ..rest] -> extend(rest, env)
+    [core.Param(n, t), ..rest] -> {
+      let duplicate = list.fold(rest, False, fn(found, p) {
+        case found { True -> True False -> case p { core.Param(other, _) -> n == other } }
+      })
+      case duplicate {
+        True -> Error(string.concat("duplicate Core binding: ", n))
+        False -> extend(rest, [core.Param(n, t), ..env])
+      }
+    }
+  }
+}
+
+fn local(ps: List(core.Param), name: String, t: core.Ty) -> Result(Nil, String) {
+  case ps {
+    [] -> Error(string.concat("unbound Core local: ", name))
+    [core.Param(n, a), ..rest] -> case n == name {
+      True -> require(same(t, a), "wrong Core local type")
+      False -> local(rest, name, t)
+    }
+  }
+}
+
+fn target(fs: Dict(String, core.Fun), name: String, sig: core.Ty) -> Result(Nil, String) {
+  case dict.get(fs, name) {
+    Ok(core.Fun(_, ps, t, _)) -> require(same(signature(ps, t), sig), string.concat("wrong Core signature: ", name))
+    Error(_) -> require(string.starts_with(name, "flint/"), string.concat("unknown Core function: ", name))
+  }
+}
+
+fn pattern(p: core.Pat, expected: Fields, env: List(core.Param)) -> Result(List(core.Param), String) {
+  case p {
+    core.Bind(n, t) -> {
+      use _ <- result.try(require(concrete(t), "generic pattern"))
+      use _ <- result.try(case expected {
+        Known([a]) -> require(same(t, a), "wrong pattern type")
+        _ -> Ok(Nil)
+      })
+      case n { "_" -> Ok(env) _ -> Ok([core.Param(n, t), ..env]) }
+    }
+    core.Exact(n) -> {
+      use _ <- result.try(case expected { Known([a]) -> number(a, n) _ -> Ok(Nil) })
+      Ok(env)
+    }
+    core.Literal(_) -> {
+      use _ <- result.try(case expected {
+        Known([a]) -> require(same(a, core.Con("String", [])), "wrong string pattern type")
+        _ -> Ok(Nil)
+      })
+      Ok(env)
+    }
+    core.Tag(tag, ps) -> {
+      use args <- result.try(case expected {
+        Known([a]) -> fields(a, tag)
+        _ -> case tag < 0 { True -> Error("negative Core tag") False -> Ok(Nominal) }
+      })
+      patterns(ps, args, env)
+    }
+  }
+}
+
+fn patterns(ps: List(core.Pat), args: Fields, env: List(core.Param)) -> Result(List(core.Param), String) {
+  case ps {
+    [] -> case args { Known([_, .._]) -> Error("missing pattern field") _ -> Ok(env) }
+    [p, ..rest] -> case args {
+      Known([]) -> Error("extra pattern field")
+      Known([a, ..tail]) -> {
+        use next <- result.try(pattern(p, Known([a]), env))
+        patterns(rest, Known(tail), next)
+      }
+      Nominal -> {
+        use next <- result.try(pattern(p, Nominal, env))
+        patterns(rest, Nominal, next)
+      }
+    }
+  }
+}
+
+fn arguments(scope: Scope, xs: List(core.Expr)) -> Result(Nil, String) {
+  case xs {
+    [] -> Ok(Nil)
+    [x, ..rest] -> {
+      use _ <- result.try(expr(scope, x))
+      arguments(scope, rest)
+    }
+  }
+}
+
+fn binary(op: syntax.Op, a: core.Ty, t: core.Ty) -> Result(Nil, String) {
+  let int = core.Con("Int", [])
+  let bool = core.Con("Bool", [])
+  let equality = case op { syntax.Eq -> True syntax.Ne -> True _ -> False }
+  use _ <- result.try(require(case equality {
+    True -> case a { core.Con(name, []) -> scalar(name) _ -> False }
+    False -> same(a, int)
+  }, "invalid Core operands"))
+  require(same(t, case op {
+    syntax.Add -> int syntax.Sub -> int syntax.Mul -> int syntax.Div -> int syntax.Rem -> int
+    _ -> bool
+  }), "wrong binary result")
+}
+
+// src/ir.zig: Check.use and Check.args. In expression Core, lexical scope
+// replaces dominance: a let is visible only in its body, a bind in its arm.
+fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
+  case scope { Scope(fs, env) -> case e { core.Expr(_, t, node) -> {
+    use _ <- result.try(require(concrete(t), "generic Core expression"))
+    case node {
+      core.Number(n) -> number(t, n)
+      core.Text(_) -> require(same(t, core.Con("String", [])), "wrong text type")
+      core.Local(n) -> case n { "_" -> Error("wildcard used as local") _ -> local(env, n, t) }
+      core.Global(n) -> case t { core.Fn(_, _) -> target(fs, n, t) _ -> Error("non-function global") }
+      core.Direct(n, xs) -> {
+        use _ <- result.try(target(fs, n, core.Fn(list.map(xs, ty), t)))
+        arguments(scope, xs)
+      }
+      core.Apply(f, xs) -> {
+        use _ <- result.try(expr(scope, f))
+        use _ <- result.try(require(same(ty(f), core.Fn(list.map(xs, ty), t)), "wrong application signature"))
+        arguments(scope, xs)
+      }
+      core.Make(tag, xs) -> {
+        use args <- result.try(fields(t, tag))
+        use _ <- result.try(case args {
+          Known(ts) -> require(same_args(ts, list.map(xs, ty)), "wrong constructor fields")
+          Nominal -> Ok(Nil)
+        })
+        arguments(scope, xs)
+      }
+      core.Binary(op, x, y) -> {
+        use _ <- result.try(require(same(ty(x), ty(y)), "different operand types"))
+        use _ <- result.try(binary(op, ty(x), t))
+        arguments(scope, [x, y])
+      }
+      core.Neg(x) -> {
+        use _ <- result.try(require(same(t, core.Con("Int", [])), "wrong negation type"))
+        expect(scope, x, t)
+      }
+      core.Let(n, value, body) -> {
+        use _ <- result.try(expr(scope, value))
+        expect(Scope(fs, [core.Param(n, ty(value)), ..env]), body, t)
+      }
+      core.Lambda(ps, body) -> {
+        use _ <- result.try(require(same(t, signature(ps, ty(body))), "wrong lambda signature"))
+        use inner <- result.try(extend(ps, env))
+        expr(Scope(fs, inner), body)
+      }
+      core.Match(x, arms) -> {
+        use _ <- result.try(expr(scope, x))
+        case arms {
+          [] -> Error("empty Core match")
+          _ -> list.fold(arms, Ok(Nil), fn(acc, arm) {
+            use _ <- result.try(acc)
+            case arm { core.Arm(p, body) -> {
+              use bindings <- result.try(pattern(p, Known([ty(x)]), []))
+              use inner <- result.try(extend(bindings, env))
+              expect(Scope(fs, inner), body, t)
+            } }
+          })
+        }
+      }
+    }
+  } } }
+}
+
+fn expect(scope: Scope, e: core.Expr, t: core.Ty) -> Result(Nil, String) {
+  use _ <- result.try(require(same(ty(e), t), "wrong Core result type"))
+  expr(scope, e)
+}
+
+pub fn check(functions: List(core.Fun)) -> Result(Nil, String) {
+  use fs <- result.try(index(functions))
+  use _ <- result.try(case dict.get(fs, "main.main") {
+    Ok(core.Fun(_, [], core.Con("Int", []), _)) -> Ok(Nil)
+    Ok(core.Fun(_, [], core.Con("Nil", []), _)) -> Ok(Nil)
+    _ -> Error("expected main.main() -> Int or Nil")
+  })
+  list.fold(functions, Ok(Nil), fn(acc, f) {
+    use _ <- result.try(acc)
+    case f { core.Fun(name, ps, t, body) -> {
+      use _ <- result.try(require(concrete(signature(ps, t)), string.concat("generic Core function: ", name)))
+      use env <- result.try(extend(ps, []))
+      result.map_error(expect(Scope(fs, env), body, t), fn(reason) {
+        name |> string.concat(": ") |> string.concat(reason)
+      })
+    } }
+  })
+}
