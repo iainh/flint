@@ -76,7 +76,7 @@ const Emitter = struct {
                 for (general, fast) |before, after| {
                     if (!before.unsigned and after.unsigned) break;
                 } else {
-                    try e.function(f, id, general, "");
+                    try e.function(scratch.allocator(), f, id, general, "");
                     continue;
                 }
                 // As in LLVM LoopVersioning, dispatch outside the loop. Both
@@ -92,9 +92,9 @@ const Emitter = struct {
                     try w.writeAll(")\nret i64 %result." ++ path ++ "\n");
                 }
                 try w.writeAll("}\n");
-                try e.function(f, id, fast, ".fast");
-                try e.function(f, id, general, ".slow");
-            } else try e.function(f, id, general, "");
+                try e.function(scratch.allocator(), f, id, fast, ".fast");
+                try e.function(scratch.allocator(), f, id, general, ".slow");
+            } else try e.function(scratch.allocator(), f, id, general, "");
         }
         for (e.imports.keys(), e.imports.values()) |name, arity| {
             try w.print("declare i64 @{s}(", .{name});
@@ -263,33 +263,40 @@ const Emitter = struct {
         }
     }
 
-    fn edge(e: *Emitter, f: m.Function, to: m.Edge) !void {
-        for (to.args, f.blocks[to.block].params) |src, dst|
-            try e.w.print("store i64 %v{d}, ptr %slot{d}\n", .{ src, dst });
-        try e.w.print("br label %b{d}\n", .{to.block});
-    }
+    const Incoming = struct { label: Str, args: []const m.Value };
 
-    fn function(e: *Emitter, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str) !void {
+    fn function(e: *Emitter, a: Allocator, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str) !void {
         e.proofs = proofs;
         const w = e.w;
         try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) "" else "internal ", f.symbol, suffix });
         try e.arguments(f.blocks[0].params);
         try w.writeAll(") {\nb0:\n");
-        // LLVM Kaleidoscope ch. 7: entry allocas with only loads and stores
-        // become phis via mem2reg. Sources are SSA values, so edge moves are
-        // simultaneous even when both arms enter the same block.
-        for (f.blocks[1..]) |b| for (b.params) |v| try w.print("%slot{d} = alloca i64\n", .{v});
         // fl_make copies its input before returning (runtime.c).
         var fields: usize = 0;
         for (f.blocks) |b| for (b.insts) |inst| {
             if (inst.op == .make) fields = @max(fields, inst.op.make.args.len);
         };
         if (fields != 0) try w.print("%fields = alloca i64, i64 {d}\n", .{fields});
-        blocks: for (f.blocks, 0..) |b, i| {
+        // Owned CFGs are acyclic. Record only emitted edges, so a musttail
+        // return contributes neither a phi input nor an orphaned join.
+        const incoming = try a.alloc(std.ArrayList(Incoming), f.blocks.len);
+        @memset(incoming, .empty);
+        blocks: for (try @import("ir.zig").order(a, f)) |i| {
+            const b = f.blocks[i];
             if (i != 0) {
+                const preds = incoming[i].items;
+                if (preds.len == 0) continue;
                 try w.print("b{d}:\n", .{i});
-                for (b.params) |v| try w.print("%v{0d} = load i64, ptr %slot{0d}\n", .{v});
+                for (b.params, 0..) |v, j| {
+                    try w.print("%v{d} = phi i64 ", .{v});
+                    for (preds, 0..) |pred, k| {
+                        if (k != 0) try w.writeByte(',');
+                        try w.print("[%v{d}, %{s}]", .{ pred.args[j], pred.label });
+                    }
+                    try w.writeByte('\n');
+                }
             }
+            const start = e.checks;
             for (b.insts) |inst| {
                 // LangRef §call: musttail requires matching prototypes and
                 // an immediate ret. It guarantees bounded stack even if the
@@ -301,16 +308,28 @@ const Emitter = struct {
                     continue :blocks;
                 }
             }
+            // A guard splits the block. Its last success label, not the
+            // original block label, is the predecessor seen by LLVM.
+            const label = if (e.checks == start) try std.fmt.allocPrint(a, "b{d}", .{i}) else try std.fmt.allocPrint(a, "ok{d}", .{e.checks - 1});
             switch (b.term) {
                 .ret => |v| try w.print("ret i64 %v{d}\n", .{v}),
                 .unreachable_case => try e.trap(b.loc, "unreachable case"),
-                .jump => |to| try e.edge(f, to),
+                .jump => |to| {
+                    try incoming[to.block].append(a, .{ .label = label, .args = to.args });
+                    try w.print("br label %b{d}\n", .{to.block});
+                },
                 .branch => |br| {
                     try w.print("%cond{d} = icmp ne i64 %v{d}, 0\n", .{ i, br.cond });
-                    try w.print("br i1 %cond{0d}, label %yes{0d}, label %no{0d}\nyes{0d}:\n", .{i});
-                    try e.edge(f, br.yes);
-                    try w.print("no{d}:\n", .{i});
-                    try e.edge(f, br.no);
+                    try incoming[br.yes.block].append(a, .{ .label = label, .args = br.yes.args });
+                    // A phi cannot select different values from one label.
+                    // Split just the false edge when both arms enter a join.
+                    if (br.yes.block == br.no.block) {
+                        try w.print("br i1 %cond{0d}, label %b{1d}, label %no{0d}\nno{0d}:\nbr label %b{1d}\n", .{ i, br.no.block });
+                        try incoming[br.no.block].append(a, .{ .label = try std.fmt.allocPrint(a, "no{d}", .{i}), .args = br.no.args });
+                    } else {
+                        try w.print("br i1 %cond{d}, label %b{d}, label %b{d}\n", .{ i, br.yes.block, br.no.block });
+                        try incoming[br.no.block].append(a, .{ .label = label, .args = br.no.args });
+                    }
                 },
             }
         }

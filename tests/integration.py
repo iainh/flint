@@ -144,6 +144,27 @@ pub fn main() -> Nil {
 ''')
         self.compare('42\nhé!hé!\nhé!\na\0x\na\0y\nequal\n-42\n')
 
+    def test_nested_joins(self):
+        # Checked arithmetic splits each inner predecessor before it passes
+        # a string to the join. Keep the original live across both joins.
+        self.main.write_text('''import flint/int
+import flint/io
+import flint/string
+fn show(n: Int) -> Nil {
+  let original = int.to_string(n)
+  let text = case n {
+    0 -> original
+    _ -> case n > 0 {
+      True -> int.to_string(n * 3)
+      False -> int.to_string(n - 5)
+    }
+  }
+  io.println(string.concat(text, original))
+}
+pub fn main() -> Nil { show(4) show(-2) show(0) }
+''')
+        self.compare('124\n-7-2\n00\n')
+
     def test_diagnostics(self):
         for bad, reason in [
             ('fn unused() -> Int { True }', 'Int|Bool|type'),
