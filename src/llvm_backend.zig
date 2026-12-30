@@ -48,8 +48,9 @@ const Emitter = struct {
         const w = e.w;
         try w.print("source_filename = \"flint\"\ntarget triple = \"{s}\"\n", .{target.triple()});
         // LLVM LangRef, parameter attributes: returned describes identity,
-        // not purity. fl_copy writes the count; only tag and raw projection
-        // are read-only (runtime.c). See bench/llvm.md for the comparison.
+        // not purity. fl_copy writes the count. Tag and raw projection only
+        // read live boxes and always terminate (runtime.c), so LLVM may
+        // discard unused reads. Neither is safe to speculate before a guard.
         try w.writeAll(
             \\declare {i64,i1} @llvm.sadd.with.overflow.i64(i64,i64)
             \\declare {i64,i1} @llvm.ssub.with.overflow.i64(i64,i64)
@@ -57,10 +58,10 @@ const Emitter = struct {
             \\declare void @fl_trap(ptr,i64,i64,ptr) cold noreturn
             \\declare i64 @fl_make(i64,i64,i64,ptr nocapture readonly)
             \\declare i64 @fl_field(i64,i64)
-            \\declare i64 @fl_field_borrow(i64,i64) readonly nounwind
+            \\declare i64 @fl_field_borrow(i64,i64) readonly nounwind willreturn
             \\declare i64 @fl_copy(i64 returned)
             \\declare void @fl_drop(i64)
-            \\declare i64 @fl_tag(i64) readonly nounwind
+            \\declare i64 @fl_tag(i64) readonly nounwind willreturn
             \\
         );
         for (e.p.functions, 0..) |f, id| {
@@ -94,8 +95,16 @@ const Emitter = struct {
         }
         for (e.imports.keys(), e.imports.values()) |name, arity| {
             try w.print("declare i64 @{s}(", .{name});
+            // bytes.c shares the String representation without examining it.
+            // The two borrowed readers inspect memory behind integer handles,
+            // so neither readnone nor argmemonly would be valid for them.
+            if (std.mem.eql(u8, name, "fl_bytes_from_string")) {
+                try w.writeAll("i64 returned) readnone nounwind willreturn\n");
+                continue;
+            }
             for (0..arity) |i| try w.writeAll(if (i == 0) "i64" else ",i64");
-            try w.writeAll(")\n");
+            const read = std.mem.eql(u8, name, "fl_str_eq_borrow") or std.mem.eql(u8, name, "fl_bytes_get_or_borrow");
+            try w.writeAll(if (read) ") readonly nounwind willreturn\n" else ")\n");
         }
         // fl_trap takes C strings, not pointers to Flint headers.
         for (e.strings.keys(), 0..) |bytes, i| {
