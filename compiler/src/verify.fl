@@ -168,6 +168,11 @@ fn pattern(p: core.Pat, expected: Fields, env: List(core.Param)) -> Result(List(
       use _ <- result.try(case expected { Known([a]) -> number(a, n) _ -> Ok(Nil) })
       Ok(env)
     }
+    core.Alias(inner, alias) -> {
+      use names <- result.try(pattern(inner, expected, env))
+      pattern(alias, expected, names)
+    }
+    core.Prefix(_, name) -> pattern(core.Bind(name, core.Con("String", [])), expected, env)
     core.Literal(_) -> {
       use _ <- result.try(case expected {
         Known([a]) -> require(same(a, core.Con("String", [])), "wrong string pattern type")

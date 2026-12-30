@@ -63,7 +63,7 @@ fn annotations(ts: lexer.Cursor, decl: Bool, native: Bool, nosuspend: Bool, expo
 
 // src/parser.zig: args and statements. Parentheses allow a trailing comma.
 // A comma in a use binding always introduces another parameter.
-fn items(ts: lexer.Cursor, depth: Int, parens: Bool, item: fn(lexer.Cursor, Int) -> Result(syntax.Parsed(a), syntax.Problem), acc: List(a)) -> Result(syntax.Many(a), syntax.Problem) {
+pub fn items(ts: lexer.Cursor, depth: Int, parens: Bool, item: fn(lexer.Cursor, Int) -> Result(syntax.Parsed(a), syntax.Problem), acc: List(a)) -> Result(syntax.Many(a), syntax.Problem) {
   let done = case parens { True -> syntax.text(ts) == ")" False -> False }
   case done {
     True -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
@@ -138,6 +138,11 @@ pub fn ref(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Ref), sy
     False -> case syntax.text(ts) {
       "@" -> callback(ts, depth + 1)
       "fn" -> callback(ts, depth + 1)
+      "#" -> {
+        use inside <- result.try(syntax.expect(syntax.rest(ts), "("))
+        use nodes <- result.try(items(inside, depth + 1, True, ref, []))
+        syntax.tuple(ts, nodes, syntax.Named)
+      }
       _ -> case syntax.qualified(ts, ".") {
         Error(e) -> Error(e)
         Ok(syntax.Parsed(name, tail)) -> case arguments(tail, depth + 1, ref) {

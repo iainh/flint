@@ -259,6 +259,22 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
         }
       }
     }
+    syntax.Constructor(_, "Alias$", [inner, syntax.PName(loc, name)]) -> {
+      use checked <- result.try(pattern(env, state, inner, t, ps))
+      case checked { Pattern(node, shape, names, next) -> {
+        use bindings <- result.try(bind(env, loc, name, t, names))
+        Ok(Pattern(core.Alias(node, core.Bind(name, t)), shape, bindings, next))
+      } }
+    }
+    syntax.Constructor(at, "Prefix$", [syntax.PString(_, text), syntax.PName(loc, name)]) -> {
+      let str = core.Con("String", [])
+      use next <- result.try(constrain(env, state, at, t, str))
+      use bindings <- result.try(bind(env, loc, name, str, ps))
+      case text {
+        "" -> Ok(Pattern(core.Bind(name, str), coverage.Any, bindings, next))
+        _ -> Ok(Pattern(core.Prefix(text, name), coverage.Tag(0, 0, []), bindings, next))
+      }
+    }
     syntax.Constructor(at, name, args) -> case lookup(env, state, at, name) {
       Error(e) -> Error(e)
       Ok(Use(Global(headers.Scalar(_)), _, _)) -> Error(uncallable(env, at, name))
@@ -287,22 +303,84 @@ fn fields(env: Env, state: State, tag: Int, count: Int, args: List(syntax.Patter
   }
 }
 
-fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty, items: List(syntax.Arm), acc: List(core.Arm), rows: List(List(coverage.Shape))) -> Result(Checked(core.Expr), String) {
+fn valid_guard(e: syntax.Expr) -> Bool {
+  case e {
+    syntax.Integer(_, _) -> True
+    syntax.Text(_, _) -> True
+    syntax.Name(_, _) -> True
+    syntax.Neg(_, x) -> valid_guard(x)
+    syntax.Binary(_, _, x, y) -> valid_guard(x) && valid_guard(y)
+    syntax.Block(_, [syntax.Evaluate(_, x)]) -> valid_guard(x)
+    // Logical operators introduce a match at the operator's location.
+    syntax.Match(syntax.Loc(l, c), x, [syntax.Arm(syntax.PName(syntax.Loc(row, col), "True"), y, _), syntax.Arm(_, z, _)]) ->
+      l == row && c == col && valid_guard(x) && valid_guard(y) && valid_guard(z)
+    _ -> False
+  }
+}
+
+// Compare names independently of field order, ignoring discards on either side.
+fn compatible(env: Env, state: State, at: syntax.Loc, previous: List(core.Param), current: List(core.Param), count: Int) -> Result(State, String) {
+  case current {
+    [] -> case count {
+      0 -> Ok(state)
+      _ -> Error(problem(env, at, "inconsistent alternative bindings"))
+    }
+    [core.Param("_", _), ..rest] -> compatible(env, state, at, previous, rest, count)
+    [core.Param(name, t), ..rest] -> case local(previous, name) {
+      Error(_) -> Error(problem(env, at, "inconsistent alternative bindings"))
+      Ok(old) -> {
+        use next <- result.try(constrain(env, state, at, old, t))
+        compatible(env, next, at, previous, rest, count - 1)
+      }
+    }
+  }
+}
+
+fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty, items: List(syntax.Arm), acc: List(core.Arm), rows: List(List(coverage.Shape)), previous: List(core.Param)) -> Result(Checked(core.Expr), String) {
   case items {
     [] -> case coverage.exhaustive(rows) {
       False -> Error(problem(env, at, "non-exhaustive case"))
       True -> Ok(Checked(core.Expr(at, out, core.Match(subject, list.reverse(acc))), state))
     }
-    [syntax.Arm(p, body), ..rest] -> case rows {
+    [syntax.Arm(p, body, alternative), ..rest] -> case rows {
       [[coverage.Any], .._] -> Error(problem(env, syntax.expr_loc(body), "unreachable case arm"))
       _ -> case pattern(env, state, p, core.ty(subject), []) {
         Error(e) -> Error(e)
-        Ok(Pattern(pat, shape, bindings, next)) -> case expr(extend(env, bindings), next, body) {
-          Error(e) -> Error(e)
-          Ok(Checked(x, after)) -> {
-            use solved <- result.try(constrain(env, after, syntax.expr_loc(body), out, core.ty(x)))
-            arms(env, solved, at, subject, out, rest, [core.Arm(pat, x), ..acc], [[shape], ..rows])
+        Ok(Pattern(pat, shape, bindings, next)) -> {
+          let loc = syntax.expr_loc(body)
+          let checked = case alternative {
+            True -> case acc {
+              [core.Arm(_, prior), .._] -> {
+                let count = list.fold(previous, 0, fn(n, param) { case param { core.Param("_", _) -> n _ -> n + 1 } })
+                use valid <- result.try(compatible(env, next, loc, previous, bindings, count))
+                Ok(Checked(prior, valid))
+              }
+              [] -> Error(problem(env, loc, "missing first alternative"))
+            }
+            False -> {
+              let valid = case body {
+                syntax.Block(_, [syntax.Bind(_, "guard$", test), ..]) -> valid_guard(test)
+                _ -> True
+              }
+              case valid {
+                False -> Error(problem(env, loc, "invalid case guard"))
+                True -> expr(extend(env, bindings), next, body)
+              }
+            }
           }
+          use value <- result.try(checked)
+          case value { Checked(x, after) -> {
+            use solved <- result.try(constrain(env, after, syntax.expr_loc(body), out, core.ty(x)))
+            // A guard can fail even on an otherwise exhaustive pattern.
+            let more = [core.Arm(pat, x), ..acc]
+            case x {
+              core.Expr(pos, _, core.Let("guard$", test, _)) -> {
+                use valid <- result.try(constrain(env, solved, pos, core.Con("Bool", []), core.ty(test)))
+                arms(env, valid, at, subject, out, rest, more, rows, bindings)
+              }
+              _ -> arms(env, solved, at, subject, out, rest, more, [[shape], ..rows], bindings)
+            }
+          } }
         }
       }
     }
@@ -339,7 +417,7 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     syntax.Lambda(at, ps, ret, body) -> lambda(env, state, at, ps, ret, body)
     syntax.Match(at, x, items) -> case expr(env, state, x) {
       Error(error) -> Error(error)
-      Ok(Checked(subject, State(n, s))) -> arms(env, State(n + 1, s), at, subject, core.Var(prefix(n)), items, [], [])
+      Ok(Checked(subject, State(n, s))) -> arms(env, State(n + 1, s), at, subject, core.Var(prefix(n)), items, [], [], [])
     }
   }
 }

@@ -148,6 +148,7 @@ fn params(s: Solution, ps: List(core.Param)) -> List(core.Param) {
 fn pattern(s: Solution, p: core.Pat) -> core.Pat {
   case p {
     core.Bind(n, t) -> core.Bind(n, solve(s, t))
+    core.Alias(inner, alias) -> core.Alias(pattern(s, inner), pattern(s, alias))
     core.Tag(i, fields) -> core.Tag(i, list.map(fields, fn(f) { pattern(s, f) }))
     _ -> p
   }

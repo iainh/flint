@@ -7,6 +7,13 @@ pub fn try(value: Result(a, e), @noescape next: fn(a) -> Result(b, e)) -> Result
   }
 }
 
+pub fn map(value: Result(a, e), @noescape convert: fn(a) -> b) -> Result(b, e) {
+  case value {
+    Ok(x) -> Ok(convert(x))
+    Error(err) -> Error(err)
+  }
+}
+
 pub fn map_error(value: Result(a, e), @noescape convert: fn(e) -> f) -> Result(a, f) {
   case value {
     Ok(x) -> Ok(x)

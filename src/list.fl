@@ -21,6 +21,20 @@ pub fn reverse(items: List(a)) -> List(a) {
   fold(items, [], fn(acc, item) { [item, ..acc] })
 }
 
+pub fn filter(items: List(a), @noescape keep: fn(a) -> Bool) -> List(a) {
+  filter_loop(items, keep, [])
+}
+
+fn filter_loop(items: List(a), @noescape keep: fn(a) -> Bool, acc: List(a)) -> List(a) {
+  case items {
+    [] -> reverse(acc)
+    [item, ..rest] -> {
+      let next = case keep(item) { True -> [item, ..acc] False -> acc }
+      filter_loop(rest, keep, next)
+    }
+  }
+}
+
 pub fn fold_right(items: List(a), initial: b, @noescape step: fn(b, a) -> b) -> b {
   fold(reverse(items), initial, step)
 }

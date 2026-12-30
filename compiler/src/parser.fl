@@ -215,7 +215,8 @@ fn statements(stmts: List(syntax.Stmt), level: Int) -> Depth {
 fn branches(arms: List(syntax.Arm), level: Int) -> Depth {
   case arms {
     [] -> WithinLimit
-    [syntax.Arm(_, body), ..rest] -> case depth(body, level) {
+    [syntax.Arm(_, _, True), ..rest] -> branches(rest, level)
+    [syntax.Arm(_, body, False), ..rest] -> case depth(body, level) {
       WithinLimit -> branches(rest, level)
       problem -> problem
     }

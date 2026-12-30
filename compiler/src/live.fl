@@ -85,6 +85,8 @@ fn bound(p: core.Pat, acc: List(String)) -> List(String) {
   case p {
     core.Bind("_", _) -> acc
     core.Bind(name, _) -> [name, ..acc]
+    core.Alias(inner, alias) -> bound(alias, bound(inner, acc))
+    core.Prefix(_, name) -> case name { "_" -> acc _ -> [name, ..acc] }
     core.Tag(_, fields) -> list.fold(fields, acc, fn(names, f) { bound(f, names) })
     _ -> acc
   }
@@ -93,8 +95,29 @@ fn bound(p: core.Pat, acc: List(String)) -> List(String) {
 fn prune(p: core.Pat, names: Dict(String, core.Expr)) -> core.Pat {
   case p {
     core.Bind(name, t) -> case dict.get(names, name) { Ok(_) -> p Error(_) -> core.Bind("_", t) }
+    core.Alias(inner, alias) -> core.Alias(prune(inner, names), prune(alias, names))
+    core.Prefix(text, name) -> case dict.get(names, name) { Ok(_) -> p Error(_) -> core.Prefix(text, "_") }
     core.Tag(tag, fields) -> core.Tag(tag, list.map(fields, fn(f) { prune(f, names) }))
     _ -> p
+  }
+}
+
+// A failed guard must leave every outer owner available to the next arm.
+// Read copies in the test and release guard-only owners on success.
+fn arm_body(body: core.Expr, live: Live) -> Owned(core.Expr) {
+  case body {
+    core.Expr(at, t, core.Let("guard$", test, then)) -> case expr(then, live) {
+      Owned(y, Live(names, log)) -> case expr(test, Live(names, [])) {
+        Owned(_, Live(all, uses)) -> case expr(test, Live(all, [])) {
+          Owned(condition, _) -> {
+            let success = core.Expr(at, t, core.Drop(added(uses, all, names, []), y))
+            let before = Live(all, list.fold(uses, log, fn(acc, name) { [name, ..acc] }))
+            Owned(core.Expr(at, t, core.Let("guard$", condition, success)), before)
+          }
+        }
+      }
+    }
+    _ -> expr(body, live)
   }
 }
 
@@ -103,7 +126,7 @@ fn arm(a: core.Arm, after: Dict(String, core.Expr)) -> Owned(core.Arm) {
   case a { core.Arm(p, body) -> {
     let ids = bound(p, [])
     let inner = list.fold(ids, after, fn(acc, id) { restore(acc, id, Error(Nil)) })
-    case expr(body, Live(inner, [])) {
+    case arm_body(body, Live(inner, [])) {
       Owned(x, Live(names, log)) -> {
         let outer = list.fold(ids, names, fn(acc, id) { restore(acc, id, dict.get(after, id)) })
         Owned(core.Arm(prune(p, names), x), Live(outer, log))

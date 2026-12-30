@@ -239,8 +239,8 @@ fn variants(ctx: Context, first: String, seen: List(String)) -> List(String) {
 }
 
 fn patterns(ctx: Context, arms: List(syntax.Arm)) -> List(String) {
-  let ok = list.fold(arms, True, fn(valid, arm) { case valid { False -> False True -> case arm { syntax.Arm(p, _) -> simple(p) } } })
-  let seen = list.map(arms, fn(arm) { case arm { syntax.Arm(p, _) -> tag(p) } })
+  let ok = list.fold(arms, True, fn(valid, arm) { case valid { False -> False True -> case arm { syntax.Arm(p, _, _) -> simple(p) } } })
+  let seen = list.map(arms, fn(arm) { case arm { syntax.Arm(p, _, _) -> tag(p) } })
   case ok {
     False -> []
     True -> case seen {
@@ -279,7 +279,7 @@ fn missing(ctx: Context, ts: lexer.Cursor, arms: List(syntax.Arm), result: Strin
   case syntax.text(ts) {
     "case" -> case arms {
       [] -> acc
-      [syntax.Arm(p, body), .._] -> case patterns(ctx, arms) {
+      [syntax.Arm(p, body, _), .._] -> case patterns(ctx, arms) {
         [] -> acc
         names -> case ctx { Context(uri, text, _, _, _) -> {
           let start = case p { syntax.PInt(l, _) -> l syntax.PString(l, _) -> l syntax.PName(l, _) -> l syntax.Constructor(l, _, _) -> l }
@@ -346,7 +346,7 @@ fn visit(q: Query, acc: List(String), e: syntax.Expr, result: String) -> List(St
     }
     syntax.Match(at, x, arms) -> {
       let next = case dict.get(selected, spans.key_at(at)) { Ok(ts) -> missing(ctx, ts, arms, result, acc) _ -> acc }
-      list.fold(arms, visit(q, next, x, ""), fn(items, arm) { case arm { syntax.Arm(_, body) -> visit(q, items, body, result) } })
+      list.fold(arms, visit(q, next, x, ""), fn(items, arm) { case arm { syntax.Arm(_, body, _) -> visit(q, items, body, result) } })
     }
     syntax.Block(_, stmts) -> block(q, acc, stmts, result)
     syntax.Lambda(_, ps, ret, body) -> function(q, acc, ps, ret, body)

@@ -292,7 +292,21 @@ pub fn build(modules: List(syntax.Module)) -> Result(Index, String) {
     dict.insert(acc, name, Data(True, 0))
   })
   let data = dict.insert(scalars, "Array", Data(True, 1))
-  extend(Index(data, dict.new(key.string())), modules)
+  extend(tuples(data, dict.new(key.string()), 0, []), modules)
+}
+
+// One generic field per type parameter. Share the tail of each scheme
+// with the previous arity, up to the ordinary variant field limit.
+fn tuples(data: Dict(String, Data), values: Dict(String, Value), n: Int, vars: List(core.Ty)) -> Index {
+  case n > 64 {
+    True -> Index(data, values)
+    False -> {
+      let name = syntax.tuple_name(n)
+      let value = Value(True, Constructor(0, 1), core.Fn(vars, core.Con(name, vars)))
+      tuples(dict.insert(data, name, Data(True, n)), dict.insert(values, name, value), n + 1,
+        [core.Var(string.concat("t", int.to_string(n))), ..vars])
+    }
+  }
 }
 
 pub fn extend(base: Index, modules: List(syntax.Module)) -> Result(Index, String) {
@@ -300,12 +314,15 @@ pub fn extend(base: Index, modules: List(syntax.Module)) -> Result(Index, String
   collect(index, modules, False)
 }
 
-// Only list syntax and Result cross the built-in module boundary. The
+// List syntax, tuples and Result cross the built-in module boundary. The
 // collection implementations may also destructure their private layouts.
 fn builtin(scope: Scope, name: String) -> Bool {
   case name {
     "Ok" -> True "Error" -> True "List$Nil" -> True "List$Cons" -> True
-    _ -> case upper(name) { True -> trusted(scope) False -> False }
+    _ -> case upper(name) {
+      True -> case string.starts_with(name, "Tuple$") { True -> True False -> trusted(scope) }
+      False -> False
+    }
   }
 }
 

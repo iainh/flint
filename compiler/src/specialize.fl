@@ -67,6 +67,7 @@ fn params(ps: List(core.Param), sub: Dict(String, core.Ty)) -> List(core.Param) 
 fn pattern(p: core.Pat, sub: Dict(String, core.Ty)) -> core.Pat {
   case p {
     core.Bind(n, t) -> core.Bind(n, subst(t, sub))
+    core.Alias(inner, alias) -> core.Alias(pattern(inner, sub), pattern(alias, sub))
     core.Tag(i, ps) -> core.Tag(i, list.map(ps, fn(child) { pattern(child, sub) }))
     _ -> p
   }

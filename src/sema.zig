@@ -424,6 +424,31 @@ const Body = struct {
             .constructor => |k| k.name,
         };
         const args: []const m.Pattern = if (p.data == .constructor) p.data.constructor.args else &.{};
+        if (eq(name, "Alias$")) {
+            const shape = try b.pattern(args[0], v, base, miss);
+            try b.bind(args[1].loc, args[1].data.name, v, base);
+            return shape;
+        }
+        if (eq(name, "Prefix$")) {
+            try b.c.unify(loc, b.ty(v), m.string);
+            const text = args[0].data.string;
+            const suffix = args[1];
+            if (text.len == 0) {
+                try b.bind(suffix.loc, suffix.data.name, v, base);
+                return .{};
+            }
+            const prefix = try b.emit(loc, m.string, .{ .literal = text });
+            const test_args = try b.a.dupe(V, &.{ v, prefix });
+            const test_value = try b.emit(loc, m.boolean, .{ .call = .{ .target = .{ .foreign = "fl_string_starts_with" }, .args = test_args } });
+            try b.guard(loc, test_value, miss);
+            if (!eq(suffix.data.name, "_")) {
+                const n = try b.emit(loc, m.int, .{ .constant = @intCast(text.len) });
+                const tail_args = try b.a.dupe(V, &.{ v, n });
+                const tail = try b.emit(suffix.loc, m.string, .{ .call = .{ .target = .{ .foreign = "fl_suffix" }, .args = tail_args } });
+                try b.bind(suffix.loc, suffix.data.name, tail, base);
+            }
+            return .{ .count = 0 };
+        }
         const k = try b.c.constructor(loc, name);
         const fields = try b.c.fields(k);
         if (fields.len != args.len) return b.c.d.fail(loc, "pattern '{s}' expects {d} fields, got {d}", .{ name, fields.len, args.len });
@@ -455,20 +480,32 @@ const Body = struct {
         const result = try b.c.node(.{ .unknown = loc });
         const jumps = try b.a.alloc(u32, arms.len);
         const rows = try b.a.alloc(Row, arms.len);
+        var covered: usize = 0;
         var miss: List(u32) = .empty;
-        for (arms, jumps, rows, 0..) |arm, *jump, *row, i| {
+        for (arms, jumps, 0..) |arm, *jump, i| {
             const base = b.locals.items.len;
             defer b.locals.shrinkRetainingCapacity(base);
             miss.clearRetainingCapacity();
-            row.* = try b.a.dupe(Pat, &.{try b.pattern(arm.pattern, v, base, &miss)});
-            const out = try b.expr(arm.body);
+            const shape = try b.pattern(arm.pattern, v, base, &miss);
+            const body = arm.body;
+            const stmts = if (body.data == .block) body.data.block else &.{};
+            const guarded = stmts.len == 2 and eq(stmts[0].binding orelse "", "guard$");
+            if (guarded) {
+                const cond = try b.expr(stmts[0].value);
+                try b.c.unify(stmts[0].loc, m.boolean, b.ty(cond));
+                try b.guard(stmts[0].loc, cond, &miss);
+            } else {
+                rows[covered] = try b.a.dupe(Pat, &.{shape});
+                covered += 1;
+            }
+            const out = try b.expr(if (guarded) stmts[1].value else body);
             try b.c.unify(arm.body.loc, result, b.ty(out));
             jump.* = id(b.blocks.items.len);
             try b.finish(arm.body.loc, .{ .jump = .{ .block = undefined, .args = try one(b.a, out) } });
             if (miss.items.len == 0 and i + 1 < arms.len) return b.c.d.fail(arms[i + 1].pattern.loc, "unreachable case arm", .{});
             for (miss.items) |block| b.blocks.items[block].term.branch.no.block = id(b.blocks.items.len);
         }
-        if (!try exhaustive(b.a, rows)) return b.c.d.fail(loc, "non-exhaustive case: missing pattern for {s}", .{b.c.describe(b.ty(v))});
+        if (!try exhaustive(b.a, rows[0..covered])) return b.c.d.fail(loc, "non-exhaustive case: missing pattern for {s}", .{b.c.describe(b.ty(v))});
         if (miss.items.len != 0) try b.finish(loc, .unreachable_case);
         for (jumps) |block| b.blocks.items[block].term.jump.block = id(b.blocks.items.len);
         const param = try b.value(result);

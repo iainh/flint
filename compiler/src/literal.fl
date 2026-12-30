@@ -68,13 +68,64 @@ fn decode(body: String, data: bytes.Bytes, start: Int, i: Int, out: writer.Write
 }
 
 pub fn pattern(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
+  case atom(ts, depth) {
+    Ok(syntax.Parsed(inner, tail)) -> case syntax.text(tail) {
+      "as" -> {
+        let alias = syntax.rest(tail)
+        case syntax.kind(alias) {
+          "name" -> {
+            let name = syntax.PName(syntax.loc(alias), syntax.text(alias))
+            case binding(syntax.text(alias)) {
+              True -> Ok(syntax.Parsed(syntax.Constructor(syntax.loc(ts), "Alias$", [inner, name]), syntax.rest(alias)))
+              False -> Error(syntax.problem(alias, "invalid alias"))
+            }
+          }
+          _ -> Error(syntax.problem(alias, "expected a name"))
+        }
+      }
+      _ -> Ok(syntax.Parsed(inner, tail))
+    }
+    Error(e) -> Error(e)
+  }
+}
+
+pub fn binding(name: String) -> Bool {
+  let c = bytes.get_or(bytes.from_string(name), 0, -1)
+  case c < 65 { True -> True False -> c > 90 }
+}
+
+fn atom(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
   case depth >= 256 {
     True -> Error(syntax.problem(ts, "nesting too deep"))
     False -> case syntax.peek(ts) {
+      lexer.Token(_, "#", _, _, _) -> {
+        use inside <- result.try(syntax.expect(syntax.rest(ts), "("))
+        use nodes <- result.try(fields(inside, depth + 1, []))
+        syntax.tuple(ts, nodes, syntax.Constructor)
+      }
       lexer.Token(_, "[", _, _, _) -> cells(ts, syntax.rest(ts), depth + 1)
       lexer.Token("string", _, l, c, _) -> case string_value(ts) {
         Error(e) -> Error(e)
-        Ok(syntax.Parsed(s, tail)) -> Ok(syntax.Parsed(syntax.PString(syntax.Loc(l, c), s), tail))
+        Ok(syntax.Parsed(s, tail)) -> {
+          let at = syntax.Loc(l, c)
+          let literal = syntax.PString(at, s)
+          case syntax.text(tail) {
+            "<>" -> {
+              let next = syntax.rest(tail)
+              case syntax.kind(next) {
+                "name" -> {
+                  let suffix = syntax.PName(syntax.loc(next), syntax.text(next))
+                  case binding(syntax.text(next)) {
+                    True -> Ok(syntax.Parsed(syntax.Constructor(at, "Prefix$", [literal, suffix]), syntax.rest(next)))
+                    False -> Error(syntax.problem(next, "invalid suffix binding"))
+                  }
+                }
+                _ -> Error(syntax.problem(next, "expected a name"))
+              }
+            }
+            _ -> Ok(syntax.Parsed(literal, tail))
+          }
+        }
       }
       lexer.Token("number", _, _, _, _) -> number_pattern(ts, False)
       lexer.Token(_, "-", _, _, _) -> number_pattern(ts, True)
@@ -135,7 +186,12 @@ fn cells(start: lexer.Cursor, ts: lexer.Cursor, depth: Int) -> Result(syntax.Par
           })
           use parsed <- result.try(case syntax.text(after) {
             ".." -> {
-              use shared <- result.try(pattern(syntax.rest(after), depth))
+              let next = syntax.rest(after)
+              let discard = case syntax.text(next) { "]" -> True "," -> True _ -> False }
+              use shared <- result.try(case discard {
+                True -> Ok(syntax.Parsed(syntax.PName(syntax.loc(next), "_"), next))
+                False -> pattern(next, depth)
+              })
               case shared {
                 syntax.Parsed(node, more) -> {
                   let end = case syntax.text(more) { "," -> syntax.rest(more) _ -> more }

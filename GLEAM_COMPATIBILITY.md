@@ -1,5 +1,11 @@
 # Gleam compatibility
 
+Both compilers now build and run **19/19 focused examples** for 0.20.0. The [runner](tests/gleam.py) supplies public return types and translates library imports. It checks the native results against expected values. Flint only reads `.fl` files.
+
+Both compilers still accept **5/63 complete tour lessons** with those adaptations. Function captures, string patterns, pattern aliases and guards now reach `echo`, bringing the number of lessons blocked there to 18. Multiple subjects and alternative patterns reach `int.random`. The tour checks source acceptance only.
+
+## Historical audit: Flint 0.19.4
+
 Flint 0.19.4 accepted **five of 63 complete lessons** from the [Gleam language tour](https://tour.gleam.run/everything/) after adapting standard library imports and public signatures. Gleam 1.20.0 accepted all 63 originals. Flint passed *Hello world*, *Type checking*, *Assignments*, *Documentation comments* and *Standard library package*.
 
 The 58 rejected lessons don’t represent 58 missing features. For example, Flint accepts recursive functions, but the recursion lesson stops at `echo`. That was the first diagnostic in 14 lessons.

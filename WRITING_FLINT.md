@@ -392,7 +392,7 @@ Add this function to the end of `src/schedule.fl`:
 pub fn first_film(items: List(Item)) -> String {
   case items {
     [] -> "No films scheduled"
-    [Film(title, _), .._] -> title
+    [Film(title, _), ..] -> title
     [Break(_), ..rest] -> first_film(rest)
   }
 }
@@ -420,7 +420,7 @@ The pattern `[first, ..rest]` matches any non-empty list. It gives us the first 
 
 1. The first item in `early` is `Break(10)`. The pattern `[Break(_), ..rest]` ignores the length of the break and names the remaining list `rest`.
 2. `first_film(rest)` calls the same function again. This time the list starts with `Film("The Lake", 95)`.
-3. `[Film(title, _), .._]` keeps the title and ignores both the running time and the remaining items. The function returns `"The Lake"`.
+3. `[Film(title, _), ..]` keeps the title. `_` ignores the running time and `..` ignores the remaining items. The function returns `"The Lake"`.
 
 Calling a function from inside itself is called **recursion**. Each time we skip a break, the list gets shorter. Even if every item is a break, we’ll eventually reach `[]`.
 

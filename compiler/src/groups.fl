@@ -37,7 +37,7 @@ fn edges(names: Set(String), e: syntax.Expr, acc: List(String)) -> List(String) 
     syntax.Unsafe(_, x) -> edges(names, x, acc)
     syntax.Binary(_, _, x, y) -> edges(names, y, edges(names, x, acc))
     syntax.Match(_, x, arms) -> list.fold(arms, edges(names, x, acc), fn(a, arm) {
-      case arm { syntax.Arm(p, body) -> edges(pattern(names, p), body, a) }
+      case arm { syntax.Arm(p, body, _) -> edges(pattern(names, p), body, a) }
     })
     _ -> acc
   }

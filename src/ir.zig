@@ -303,6 +303,13 @@ const Check = struct {
                         for (x.args) |v| try c.expect(v, m.string, false);
                         return;
                     }
+                    const suffix = std.mem.eql(u8, name, "fl_suffix");
+                    if (suffix or std.mem.eql(u8, name, "fl_string_starts_with")) {
+                        if (x.args.len != 2 or ty != (if (suffix) m.string else m.boolean)) return invalid;
+                        try c.expect(x.args[0], m.string, true);
+                        try c.expect(x.args[1], if (suffix) m.int else m.string, true);
+                        return;
+                    }
                     const slice = std.mem.eql(u8, name, "fl_bytes_slice_utf8_or_empty");
                     if (slice or std.mem.eql(u8, name, byte_read)) {
                         if (!slice and c.p.stage != .owned) return invalid;

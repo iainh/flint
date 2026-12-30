@@ -208,6 +208,30 @@ pub fn main() -> Nil {
 ''')
         self.build(FRONT, project, 'probe', [(b'', 0, b'no\nno\nyes\n7\nyes\nsrc/main.fl\n', b'')])
 
+    def test_guard_fallthrough(self):
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/io
+import flint/string
+fn unexpected() -> Bool { io.println("evaluated") True }
+fn pick(s: String, expected: String) -> String {
+  let result = case 2, s {
+    1, "x" <> tail | 2, "π" <> tail if tail == expected && !False -> tail
+    _, "π" <> tail as full -> string.concat(full, tail)
+    _, _ -> expected
+  }
+  string.concat(result, "!")
+}
+pub fn main() -> Nil {
+  let #(x, y) = #(string.concat("π", "ab"), string.concat("a", "b"))
+  io.println(pick(x, y))
+  io.println(pick(x, string.concat(y, "c")))
+  case False && unexpected() || True || unexpected() { True -> Nil False -> io.println("wrong") }
+}
+''')
+                self.build(compiler, project, 'probe', [(b'', 0, 'ab!\nπabab!\n'.encode(), b'')])
+
     def test_shadowed_owner(self):
         # compiler/src/live.fl: the first arm releases what the second uses.
         # Releasing the outer Int as if it were the inner String would crash.
@@ -297,6 +321,13 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
             ('fn main() -> Int { 0 }', b'pub fn main'),
             ('fn plus_one(x) { x + 1 } pub fn main() -> Int { plus_one("x") }', b'type mismatch'),
             ('pub fn main() -> Int { case True { False -> 1 } }', b'non-exhaustive'),
+            ('pub fn main() -> Int { case 1 { n if n > 0 -> n } }', b'non-exhaustive'),
+            ('pub fn main() -> Int { case 1 { n if n -> 2 _ -> 0 } }', b'type mismatch'),
+            ('fn yes() { True } pub fn main() -> Int { case 1 { _ if yes() -> 2 _ -> 0 } }', b'invalid case guard'),
+            ('pub fn main() -> Int { case 1, 2 { _ -> 0 } }', b'wrong number of case patterns'),
+            ('pub fn main() -> Int { case 1 { 1 | n -> 0 } }', b'inconsistent alternative bindings'),
+            ('pub fn main() -> Int { case 1, True { x, _ | _, x -> 0 } }', b'type mismatch'),
+            ('pub fn main() -> Int { let [x] = [1] x }', b'non-exhaustive'),
             ('import flint/task type Box { Box(fn(Int) -> Int) } fn id(x: Int) -> Int { x } '
              'pub fn main() -> Nil { let rows = task.map([Box(id)], fn(_) { 1 }) Nil }', b'shareable'),
             ('pub fn main() -> Int { False }', b'type mismatch'),

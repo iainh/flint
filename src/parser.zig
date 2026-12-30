@@ -76,14 +76,19 @@ pub const Lexer = struct {
                 if (l.rest.len == 0) return l.d.fail(t.loc, "unterminated string", .{});
                 try l.skip();
             },
-            '-', '=', '<', '>', '!', '|' => {
-                const second: u8 = if (start[0] == '-' or start[0] == '|') '>' else '=';
-                if (l.rest.len != 0 and (l.rest[0] == second or (start[0] == '<' and l.rest[0] == '-'))) {
+            '-', '=', '<', '>', '!' => {
+                const second: u8 = if (start[0] == '-') '>' else '=';
+                if (l.rest.len != 0 and (l.rest[0] == second or (start[0] == '<' and (l.rest[0] == '-' or l.rest[0] == '>')))) {
                     try l.skip();
-                } else if (start[0] == '!' or start[0] == '|') return l.d.fail(t.loc, "expected '{c}{c}'", .{ start[0], second });
+                }
+            },
+            '|' => if (l.rest.len != 0 and (l.rest[0] == '>' or l.rest[0] == '|')) try l.skip(),
+            '&' => {
+                if (l.rest.len == 0 or l.rest[0] != '&') return l.d.fail(t.loc, "expected '&&'", .{});
+                try l.skip();
             },
             '.' => if (l.rest.len != 0 and l.rest[0] == '.') try l.skip(),
-            '@', '(', ')', '{', '}', '[', ']', ',', ':', '+', '*', '/', '%' => {},
+            '#', '@', '(', ')', '{', '}', '[', ']', ',', ':', '+', '*', '/', '%' => {},
             else => return l.d.fail(t.loc, "unexpected character", .{}),
         }
         t.text = start[0 .. start.len - l.rest.len];
@@ -272,6 +277,7 @@ const Parser = struct {
         try p.enter();
         defer p.depth -= 1;
         const loc = p.tok.loc;
+        if (try p.take("#")) return p.tuple(loc, model.TypeRef, try p.args(model.TypeRef, typeRef));
         if (p.at("@") or p.at("fn")) {
             const attrs = try p.attributes(false);
             try p.expect("fn");
@@ -399,8 +405,20 @@ const Parser = struct {
             }
             var binding: ?Str = null;
             if (try p.take("let")) {
-                binding = (try p.identifier()).text;
+                const pat = try p.pattern();
                 try p.expect("=");
+                if (pat.data != .name or std.ascii.isUpper(pat.data.name[0]) or std.mem.findScalar(u8, pat.data.name, '.') != null) {
+                    // A single case arm checks irrefutability and scopes the bindings.
+                    try p.enter();
+                    defer p.depth -= 1;
+                    const rhs = try p.expression();
+                    const arms = try p.a.alloc(model.Arm, 1);
+                    arms[0] = .{ .pattern = pat, .body = try p.statements(p.tok.loc) };
+                    const value = try p.node(start, .{ .match = .{ .value = rhs, .arms = arms } });
+                    try stmts.append(p.a, .{ .loc = start, .binding = null, .value = value });
+                    break;
+                }
+                binding = pat.data.name;
             }
             const value = try p.expression();
             try stmts.append(p.a, .{ .loc = start, .binding = binding, .value = value });
@@ -456,7 +474,10 @@ const Parser = struct {
         fields[0] = try item(p);
         if (!p.at("]")) try p.expect(",");
         if (try p.take("..")) {
-            fields[1] = try item(p);
+            fields[1] = if (T == model.Pattern and (p.at("]") or p.at(",")))
+                .{ .loc = p.tok.loc, .data = .{ .name = "_" } }
+            else
+                try item(p);
             _ = try p.take(",");
             try p.expect("]");
         } else {
@@ -469,12 +490,38 @@ const Parser = struct {
         return p.node(loc, .{ .call = .{ .name = "List$Cons", .args = fields } });
     }
 
+    // Each arity has its own unspellable single-variant generic type.
+    fn tuple(p: *Parser, loc: Loc, comptime T: type, fields: []const T) Error!T {
+        if (fields.len > 64) return p.lexer.d.fail(loc, "at most 64 fields per tuple", .{});
+        const name = try std.fmt.allocPrint(p.a, "Tuple${d}", .{fields.len});
+        if (T == model.TypeRef) return .{ .loc = loc, .name = name, .args = fields };
+        if (T == model.Pattern) return .{ .loc = loc, .data = .{ .constructor = .{ .name = name, .args = fields } } };
+        return p.node(loc, .{ .call = .{ .name = name, .args = fields } });
+    }
+
     fn pattern(p: *Parser) Error!model.Pattern {
         try p.enter();
         defer p.depth -= 1;
+        const inner = try p.patternAtom();
+        if (!try p.take("as")) return inner;
+        const alias = try p.identifier();
+        if (std.ascii.isUpper(alias.text[0])) return p.lexer.d.fail(alias.loc, "invalid alias", .{});
+        const fields = try p.a.dupe(model.Pattern, &.{ inner, .{ .loc = alias.loc, .data = .{ .name = alias.text } } });
+        return .{ .loc = inner.loc, .data = .{ .constructor = .{ .name = "Alias$", .args = fields } } };
+    }
+
+    fn patternAtom(p: *Parser) Error!model.Pattern {
         const loc = p.tok.loc;
+        if (try p.take("#")) return p.tuple(loc, model.Pattern, try p.args(model.Pattern, pattern));
         if (try p.take("[")) return p.list(loc, model.Pattern, pattern);
-        if (p.tok.kind == .string) return .{ .loc = loc, .data = .{ .string = try p.string() } };
+        if (p.tok.kind == .string) {
+            const literal: model.Pattern = .{ .loc = loc, .data = .{ .string = try p.string() } };
+            if (!try p.take("<>")) return literal;
+            const suffix = try p.identifier();
+            if (std.ascii.isUpper(suffix.text[0])) return p.lexer.d.fail(suffix.loc, "invalid suffix binding", .{});
+            const fields = try p.a.dupe(model.Pattern, &.{ literal, .{ .loc = suffix.loc, .data = .{ .name = suffix.text } } });
+            return .{ .loc = loc, .data = .{ .constructor = .{ .name = "Prefix$", .args = fields } } };
+        }
         const negative = try p.take("-");
         if (negative or p.tok.kind == .number) return .{ .loc = loc, .data = .{ .int = try p.integer(negative) } };
         const name = try p.qualified(".");
@@ -483,16 +530,48 @@ const Parser = struct {
         return .{ .loc = loc, .data = .{ .constructor = .{ .name = name, .args = fields } } };
     }
 
+    fn subjects(p: *Parser, comptime T: type, comptime item: fn (*Parser) Error!T, count: *usize) Error!T {
+        const loc = p.tok.loc;
+        const first = try item(p);
+        count.* = 1;
+        if (!p.at(",")) return first;
+        var fields: List(T) = .empty;
+        try fields.append(p.a, first);
+        while (try p.take(",")) try fields.append(p.a, try item(p));
+        count.* = fields.items.len;
+        return p.tuple(loc, T, fields.items);
+    }
+
     fn match(p: *Parser) Error!*const Expr {
         const loc = p.tok.loc;
         try p.advance();
-        const value = try p.expression();
+        var arity: usize = undefined;
+        const value = try p.subjects(*const Expr, expression, &arity);
         try p.expect("{");
         var arms: List(model.Arm) = .empty;
         while (!p.at("}")) {
-            const pat = try p.pattern();
+            const first = arms.items.len;
+            while (true) {
+                var count: usize = undefined;
+                const pat = try p.subjects(model.Pattern, pattern, &count);
+                if (count != arity) return p.lexer.d.fail(pat.loc, "wrong number of case patterns", .{});
+                try arms.append(p.a, .{ .pattern = pat, .body = undefined });
+                if (!try p.take("|")) break;
+            }
+            // Downstream passes visit the shared body once per alternative.
+            // Limit nested expansion to ten doublings (see expr.arm_depth).
+            const extra = 24 * @as(usize, std.math.log2_int_ceil(usize, arms.items.len - first));
+            p.depth += extra;
+            defer p.depth -= extra;
+            const guard_loc = p.tok.loc;
+            const condition = if (try p.take("if")) try p.expression() else null;
             try p.expect("->");
-            try arms.append(p.a, .{ .pattern = pat, .body = try p.expression() });
+            var body = try p.expression();
+            if (condition) |test_expr| body = try p.node(guard_loc, .{ .block = try p.a.dupe(model.Statement, &.{
+                .{ .loc = guard_loc, .binding = "guard$", .value = test_expr },
+                .{ .loc = body.loc, .binding = null, .value = body },
+            }) });
+            for (arms.items[first..]) |*arm| arm.body = body;
         }
         if (arms.items.len == 0) return p.lexer.d.fail(p.tok.loc, "expected a case arm", .{});
         try p.advance();
@@ -545,9 +624,49 @@ const Parser = struct {
         return p.node(loc, .{ .call = .{ .name = if (fallible) "task.try_map" else "task.map", .args = try p.a.dupe(*const Expr, &.{ indices, work }) } });
     }
 
+    fn namedCall(p: *Parser, loc: Loc, name: Str, input: ?*const Expr) Error!*const Expr {
+        const args_in = if (p.at("(")) try p.callArgs(name, input != null) else &.{};
+        var hole: ?usize = null;
+        for (args_in, 0..) |arg, i| {
+            if (arg.data != .name or !eql(u8, arg.data.name, "_")) continue;
+            if (hole != null) return p.lexer.d.fail(arg.loc, "only one capture hole is allowed", .{});
+            hole = i;
+        }
+        const index = hole orelse {
+            const values = if (input) |v| try std.mem.concat(p.a, *const Expr, &.{ &.{v}, args_in }) else args_in;
+            return p.node(loc, .{ .call = .{ .name = name, .args = values } });
+        };
+        const at_hole = args_in[index].loc;
+        const values = try p.a.dupe(*const Expr, args_in);
+        values[index] = if (index == 0 and input != null) input.? else try p.node(at_hole, .{ .name = "0capture" });
+        const body = try p.node(loc, .{ .call = .{ .name = name, .args = values } });
+        if (input) |v| {
+            if (index == 0) return body;
+            // DESIGN §14: even a reordered pipe evaluates its input first.
+            return p.node(loc, .{ .block = try p.a.dupe(model.Statement, &.{
+                .{ .loc = at_hole, .binding = "0capture", .value = v },
+                .{ .loc = loc, .binding = null, .value = body },
+            }) });
+        }
+        const params = try p.a.dupe(model.Param, &.{.{ .loc = at_hole, .name = "0capture", .ty = null }});
+        return p.node(loc, .{ .lambda = .{ .params = params, .body = body } });
+    }
+
+    // The two Bool patterns constrain the subject and the constant branch
+    // constrains the result. Only the selected branch evaluates its body.
+    fn logical(p: *Parser, loc: Loc, subject: *const Expr, yes: *const Expr, no: *const Expr) Error!*const Expr {
+        const arms = try p.a.dupe(model.Arm, &.{
+            .{ .pattern = .{ .loc = loc, .data = .{ .name = "True" } }, .body = yes },
+            .{ .pattern = .{ .loc = loc, .data = .{ .name = "False" } }, .body = no },
+        });
+        return p.node(loc, .{ .match = .{ .value = subject, .arms = arms } });
+    }
+
     fn primary(p: *Parser) Error!*const Expr {
         const loc = p.tok.loc;
+        if (try p.take("#")) return p.tuple(loc, *const Expr, try p.args(*const Expr, expression));
         if (try p.take("[")) return p.list(loc, *const Expr, expression);
+        if (try p.take("!")) return p.logical(loc, try p.binary(9), try p.node(loc, .{ .name = "False" }), try p.node(loc, .{ .name = "True" }));
         if (try p.take("-")) {
             // DESIGN §14: negation may trap. Keep the operator except for
             // minInt, whose positive magnitude has no Int representation.
@@ -556,7 +675,7 @@ const Parser = struct {
                 const signed = try p.integer(true);
                 if (signed == std.math.minInt(i64)) return p.node(loc, .{ .int = signed });
                 break :blk try p.node(digits, .{ .int = -signed });
-            } else try p.binary(5);
+            } else try p.binary(9);
             return p.node(loc, .{ .neg = child });
         }
         if (p.at("case")) return p.match();
@@ -580,27 +699,14 @@ const Parser = struct {
                 if (p.tasks and (eql(u8, name, "task.all") or eql(u8, name, "task.try_all")) and try p.take("{"))
                     return p.taskGroup(loc, eql(u8, name, "task.try_all"));
                 if (!p.at("(")) return p.node(loc, .{ .name = name });
-                const values = try p.callArgs(name, false);
-                return p.node(loc, .{ .call = .{ .name = name, .args = values } });
+                return p.namedCall(loc, name, null);
             },
             else => return p.lexer.d.fail(loc, "expected an expression", .{}),
         }
     }
 
     fn expression(p: *Parser) Error!*const Expr {
-        // DESIGN §14: evaluate the pipe input once, before explicit arguments.
-        var value = try p.binary(1);
-        while (try p.take("|>")) {
-            // binary has returned, but explicit arguments can nest more pipes.
-            try p.enter();
-            defer p.depth -= 1;
-            const loc = p.tok.loc;
-            const name = try p.qualified(".");
-            const rest = if (p.at("(")) try p.callArgs(name, true) else &.{};
-            const values = try std.mem.concat(p.a, *const Expr, &.{ &.{value}, rest });
-            value = try p.node(loc, .{ .call = .{ .name = name, .args = values } });
-        }
-        return value;
+        return p.binary(1);
     }
 
     // Precedence climbing (Norvell, "Parsing Expressions by Recursive
@@ -610,12 +716,31 @@ const Parser = struct {
         try p.enter();
         defer p.depth -= 1;
         var lhs = try p.primary();
-        while (operators.get(p.tok.text)) |op| {
+        while (true) {
+            // Gleam compiler-core/src/ast.rs: pipe binds above comparisons
+            // but below addition. Its RHS is a named call, not an expression.
+            if (minimum <= 6 and try p.take("|>")) {
+                const target = p.tok.loc;
+                lhs = try p.namedCall(target, try p.qualified("."), lhs);
+                continue;
+            }
+            if (p.at("||") or p.at("&&")) {
+                const at_op = p.tok.loc;
+                const conjunction = p.at("&&");
+                const precedence: u8 = if (conjunction) 2 else 1;
+                if (precedence < minimum) break;
+                try p.advance();
+                const right = try p.binary(precedence + 1);
+                const constant = try p.node(at_op, .{ .name = if (conjunction) "False" else "True" });
+                lhs = if (conjunction) try p.logical(at_op, lhs, right, constant) else try p.logical(at_op, lhs, constant, right);
+                continue;
+            }
+            const op = operators.get(p.tok.text) orelse break;
             const level: u8 = switch (op) {
-                .eq, .ne => 1,
-                .lt, .le, .gt, .ge => 2,
-                .add, .sub => 3,
-                .mul, .div, .rem => 4,
+                .eq, .ne => 3,
+                .lt, .le, .gt, .ge => 4,
+                .add, .sub => 7,
+                .mul, .div, .rem => 8,
             };
             if (level < minimum) break;
             if (op == .sub) {
@@ -710,6 +835,27 @@ test "operator precedence, associativity and trap locations" {
     try testing.expectEqual(model.Binary.rem, rem.op);
     try testing.expectEqual(model.Binary.div, rem.lhs.data.binary.op);
     try testing.expectEqual(10, rem.lhs.loc.column);
+}
+
+test "logical branches and reordered pipes respect precedence and evaluate the input first" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = model.Diagnostic{ .allocator = a };
+    const m = try parse(a, &d, "m", "m.fl", "fn f(x) { !x || read() + 1 |> sub(other(), _) == 2 && test() }");
+    const disjunction = m.functions[0].body.data.block[0].value.data.match;
+    try testing.expectEqualStrings("x", disjunction.value.data.match.value.data.name);
+    try testing.expectEqualStrings("True", disjunction.arms[0].body.data.name);
+    const conjunction = disjunction.arms[1].body.data.match;
+    try testing.expectEqualStrings("test", conjunction.arms[0].body.data.call.name);
+    try testing.expectEqualStrings("False", conjunction.arms[1].body.data.name);
+    const comparison = conjunction.value.data.binary;
+    try testing.expectEqual(model.Binary.eq, comparison.op);
+    const pipe = comparison.lhs.data.block;
+    try testing.expectEqual(model.Binary.add, pipe[0].value.data.binary.op);
+    const args = pipe[1].value.data.call.args;
+    try testing.expectEqualStrings("other", args[0].data.call.name);
+    try testing.expectEqualStrings(pipe[0].binding.?, args[1].data.name);
 }
 
 test "only a new line followed by a tight negative literal separates expressions" {

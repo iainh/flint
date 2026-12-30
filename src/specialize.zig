@@ -294,8 +294,9 @@ const Check = struct {
         const kind = collection(r.name);
         if (kind == .Trie and !trusted(c.mods[mod].path)) return c.d.fail(r.loc, "private type 'Trie'", .{});
         var name = r.name;
-        if (eq(r.name, "fn") or eq(r.name, "Result") or kind != null) {
-            const arity: usize = if (kind) |k| k.arity() else 2;
+        const tuple = tupleArity(r.name);
+        if (eq(r.name, "fn") or eq(r.name, "Result") or kind != null or tuple != null) {
+            const arity: usize = if (kind) |k| k.arity() else tuple orelse 2;
             if (if (eq(r.name, "fn")) r.args.len == 0 else r.args.len != arity) return c.d.fail(r.loc, "wrong number of type arguments for {s}", .{r.name});
         } else if (std.ascii.isLower(r.name[0]) and std.mem.findScalar(u8, r.name, '.') == null) {
             if (r.args.len != 0) return c.d.fail(r.loc, "'{s}' takes no type arguments", .{r.name});
@@ -361,6 +362,7 @@ const Check = struct {
     // DESIGN §§15–16: use the same scheme for fresh constructor uses and
     // concrete fields. The policy callbacks and trie must agree on k.
     fn ctorSig(c: *Check, name: Str, t: Ty) !Ty {
+        if (tupleArity(name) != null) return c.ty("fn", try std.mem.concat(c.a, Ty, &.{ t.args, &.{t} }));
         const k = t.args[0];
         if (eq(name, "Cons")) return c.ty("fn", &.{ k, t, t });
         if (eq(name, "KeyPolicy")) return c.ty("fn", &.{
@@ -377,10 +379,12 @@ const Check = struct {
     fn lookup(c: *Check, f: *Function, loc: Loc, name: Str) Error!Use {
         // Match only unqualified names in the caller's lexical module. Never
         // install these constructors in scopes visible through imports.
-        if (collectionCtor(c.mods[f.mod].path, name)) |kind| {
-            const args = try c.a.alloc(Ty, kind.arity());
+        const kind = collectionCtor(c.mods[f.mod].path, name);
+        const tuple = tupleArity(name);
+        if (kind != null or tuple != null) {
+            const args = try c.a.alloc(Ty, if (kind) |k| k.arity() else tuple.?);
             for (args) |*arg| arg.* = try c.atom("");
-            const t = try c.ty(@tagName(kind), args);
+            const t = try c.ty(if (kind) |k| @tagName(k) else name, args);
             return .{ .sig = try c.ctorSig(variantName(name), t), .generic_ctor = true };
         }
         if (eq(name, "Ok") or eq(name, "Error")) {
@@ -507,7 +511,7 @@ const Check = struct {
         if (c.collections.get(t)) |id| return id;
         const id = try t.identity(c.a);
         try c.collections.put(c.a, t, id);
-        const names = collection(t.name).?.variants();
+        const names: []const Str = if (collection(t.name)) |kind| kind.variants() else &.{t.name};
         const variants = try c.a.alloc(m.Variant, names.len);
         for (names, variants) |name, *variant| {
             const sig = try c.ctorSig(name, t);
@@ -575,7 +579,7 @@ const Check = struct {
     fn ref(c: *Check, loc: Loc, t: Ty) Error!m.TypeRef {
         if (t.args.len != 0 and c.data.contains(t.name)) return .{ .loc = loc, .name = try fmt(c.a, "{s}{s}", .{ t.name, try c.dataSuffix(t) }) };
         if (eq(t.name, "fn")) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, t)).name}) };
-        if (collection(t.name) != null) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.{s}{s}", .{ t.name, try c.collectionId(loc, t) }) };
+        if (collection(t.name) != null or tupleArity(t.name) != null) return .{ .loc = loc, .name = try fmt(c.a, "0:0closures.{s}{s}", .{ t.name, try c.collectionId(loc, t) }) };
         const args = try c.a.alloc(m.TypeRef, t.args.len);
         for (t.args, args) |v, *r| r.* = try c.ref(loc, v);
         return .{ .name = t.name, .loc = loc, .args = args };
@@ -612,6 +616,10 @@ const Collection = enum {
 fn collection(name: Str) ?Collection {
     return std.meta.stringToEnum(Collection, name);
 }
+fn tupleArity(name: Str) ?usize {
+    if (!std.mem.startsWith(u8, name, "Tuple$")) return null;
+    return std.fmt.parseUnsigned(usize, name[6..], 10) catch null;
+}
 fn trusted(path: Str) bool {
     return eq(path, "<flint/key>") or eq(path, "<flint/dict>") or eq(path, "<flint/set>");
 }
@@ -629,6 +637,21 @@ fn constructor(name: Str) bool {
     const start = if (std.mem.findScalarLast(u8, name, '.')) |dot| dot + 1 else 0;
     return std.ascii.isUpper(name[start]);
 }
+
+fn validGuard(e: Expr) bool {
+    return switch (e.data) {
+        .int, .string, .name => true,
+        .neg => |x| validGuard(x),
+        .binary => |x| validGuard(x.lhs) and validGuard(x.rhs),
+        .block => |xs| xs.len == 1 and xs[0].binding == null and validGuard(xs[0].value),
+        // Only logical operators put their patterns at the operator itself.
+        .match => |x| x.arms.len == 2 and x.arms[0].pattern.loc.line == e.loc.line and
+            x.arms[0].pattern.loc.column == e.loc.column and validGuard(x.value) and
+            validGuard(x.arms[0].body) and validGuard(x.arms[1].body),
+        else => false,
+    };
+}
+
 const Body = struct {
     c: *Check,
     f: *Function,
@@ -666,6 +689,10 @@ const Body = struct {
             .constructor => |k| k.name,
         };
         const args: []const m.Pattern = if (p.data == .constructor) p.data.constructor.args else &.{};
+        if (eq(name, "Alias$") or eq(name, "Prefix$")) {
+            try b.pattern(&args[0], t);
+            return b.bind(args[1].data.name, t);
+        }
         const use = try c.lookup(b.f, p.loc, name);
         if (use.sig.args.len != args.len + 1) return c.d.fail(p.loc, "pattern '{s}' expects {d} fields", .{ name, use.sig.args.len - 1 });
         try c.unify(p.loc, t, use.sig.result());
@@ -760,6 +787,10 @@ const Body = struct {
                 for (stmts) |s| {
                     last = try b.expr(s.value);
                     if (s.binding) |n| {
+                        if (eq(n, "guard$")) {
+                            if (!validGuard(s.value)) return c.d.fail(s.loc, "invalid case guard", .{});
+                            try c.unify(s.loc, try c.atom("Bool"), last.?);
+                        }
                         try b.bind(n, last.?);
                         last = null;
                     }
@@ -769,9 +800,25 @@ const Body = struct {
             .match => |x| {
                 const t = try b.expr(x.value);
                 const result = try c.atom("");
-                for (x.arms) |*arm| {
+                var previous: []const Binding = &.{};
+                for (x.arms, 0..) |*arm, i| {
                     try b.pattern(&arm.pattern, t);
-                    try c.unify(arm.body.loc, result, try b.expr(arm.body));
+                    // Alternatives share one expression and its specialization demands.
+                    const bindings = b.locals.items[base..];
+                    if (i > 0 and x.arms[i - 1].body == arm.body) {
+                        const at = arm.pattern.loc;
+                        if (previous.len != bindings.len) return c.d.fail(at, "inconsistent alternative bindings", .{});
+                        for (previous) |old| {
+                            for (bindings) |new| {
+                                if (!eq(old.name, new.name)) continue;
+                                try c.unify(at, old.ty, new.ty);
+                                break;
+                            } else return c.d.fail(at, "inconsistent alternative bindings", .{});
+                        }
+                    } else {
+                        if (i + 1 < x.arms.len and x.arms[i + 1].body == arm.body) previous = try c.a.dupe(Binding, bindings);
+                        try c.unify(arm.body.loc, result, try b.expr(arm.body));
+                    }
                     b.locals.shrinkRetainingCapacity(base);
                 }
                 return result;
@@ -1128,6 +1175,29 @@ test "editor replays closure, data and generic demands after earlier callers cha
         const warm = try editor.lowerChanged(a, &d, &mods, files, reuse);
         try std.testing.expectEqualDeep(try lower(a, &d, &mods), warm);
     }
+}
+
+test "tuple types, literals and multi-subject cases share concrete layouts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const lib = try parse(a, &d, "lib", "lib.fl",
+        \\pub fn pair(x: a, y: b) -> #(a, b) { #(x, y) }
+    );
+    const main = try parse(a, &d, "main", "main.fl",
+        \\import lib
+        \\pub fn main() -> Int {
+        \\  case lib.pair(1, True), #(2,), #() {
+        \\    #(x, True), #(y), #() -> x + y
+        \\    #(_, False), _, _ -> 0
+        \\  }
+        \\}
+    );
+    const out = try lower(a, &d, &.{ main, lib });
+    _ = try @import("sema.zig").lower(a, &d, out);
+    try std.testing.expectEqual(4, out[2].types.len);
 }
 
 test "imported constructors specialize nested patterns, recursion and phantom results" {

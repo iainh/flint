@@ -1,4 +1,4 @@
-"""Compare language and library features after adapting imports and public signatures."""
+"""Run focused Flint programs and audit tour lessons against Gleam."""
 
 import argparse
 from collections import Counter
@@ -12,30 +12,25 @@ import tempfile
 # Keep each example independent. A parser error must not hide later cases.
 # Reference: https://tour.gleam.run/flow-control/case-expressions/
 SHARED = {
-    'nested_constructor': 'case [Box(3)] { [Box(x)] -> x _ -> 0 }',
-    'named_tail': 'case [1, 2] { [1, ..rest] -> case rest { [x] -> x _ -> 0 } _ -> 0 }',
-    'pipeline': '2 |> add(3)',
-    'closure': 'let inc = fn(x) { add(1, x) }\n  inc(2)',
-    'list_fold': 'list.fold([1, 2], 0, add)',
-}
-
-# Move an example to SHARED once Flint accepts it. These are valid Gleam
-# programs, not specifications for how Flint should diagnose invalid input.
-GAPS = {
-    'multiple_subjects': 'case 1, 2 { 1, 2 -> 3 _, _ -> 0 }',
-    'guard': 'case 3 { n if n > 1 -> n _ -> 0 }',
-    'alternatives': 'case 2 { 1 | 2 -> 3 _ -> 0 }',
-    'pattern_alias': 'case Box(3) { Box(_) as b -> case b { Box(x) -> x } }',
-    'let_pattern': 'let Box(x) = Box(3)\n  x',
-    'string_prefix': 'case "GET /" { "GET " <> path -> case path { "/" -> 3 _ -> 0 } _ -> 0 }',
-    'unnamed_tail': 'case [1, 2] { [1, ..] -> 3 _ -> 0 }',
-    'and': 'case True && False { True -> 0 False -> 3 }',
-    'or': 'case True || False { True -> 3 False -> 0 }',
-    'not': 'case !False { True -> 3 False -> 0 }',
-    'capture': 'let inc = add(1, _)\n  inc(2)',
-    'tuple': 'case #(1, 2) { #(a, b) -> a + b }',
-    'list_filter': 'case list.filter([1, 2], fn(n) { n > 1 }) { [x] -> x _ -> 0 }',
-    'result_map': 'case result.map(Ok(2), fn(n) { n + 1 }) { Ok(x) -> x Error(_) -> 0 }',
+    'nested_constructor': ('case [Box(3)] { [Box(x)] -> x _ -> 0 }', 3),
+    'named_tail': ('case [1, 2] { [1, ..rest] -> case rest { [x] -> x _ -> 0 } _ -> 0 }', 2),
+    'unnamed_tail': ('case [1, 2] { [1, ..] -> 3 _ -> 0 }', 3),
+    'pipeline': ('2 |> add(3)', 5),
+    'closure': ('let inc = fn(x) { add(1, x) }\n  inc(2)', 3),
+    'list_fold': ('list.fold([1, 2], 0, add)', 3),
+    'multiple_subjects': ('case 1, 2 { 1, 2 -> 3 _, _ -> 0 }', 3),
+    'guard': ('case 3 { n if n > 1 -> n _ -> 0 }', 3),
+    'alternatives': ('case 2 { 1 | 2 -> 3 _ -> 0 }', 3),
+    'pattern_alias': ('case Box(3) { Box(_) as b -> case b { Box(x) -> x } }', 3),
+    'let_pattern': ('let Box(x) = Box(3)\n  x', 3),
+    'string_prefix': ('case "GET /" { "GET " <> path -> case path { "/" -> 3 _ -> 0 } _ -> 0 }', 3),
+    'and': ('case True && False { True -> 0 False -> 3 }', 3),
+    'or': ('case True || False { True -> 3 False -> 0 }', 3),
+    'not': ('case !False { True -> 3 False -> 0 }', 3),
+    'capture': ('let inc = add(1, _)\n  inc(2)', 3),
+    'tuple': ('case #(1, 2) { #(a, b) -> a + b }', 3),
+    'list_filter': ('case list.filter([1, 2], fn(n) { n > 1 }) { [x] -> x _ -> 0 }', 2),
+    'result_map': ('case result.map(Ok(2), fn(n) { n + 1 }) { Ok(x) -> x Error(_) -> 0 }', 3),
 }
 
 
@@ -69,17 +64,16 @@ def adapt(source, returns):
 def examples(args):
     if args.tour:
         for path in sorted(args.tour.glob('src/content/chapter*/lesson*/code.gleam')):
-            yield path.parent.name.split('_', 1)[1], path.read_text()
+            yield path.parent.name.split('_', 1)[1], path.read_text(), None
         return
-    for cases in (SHARED, GAPS):
-        for name, body in cases.items():
-            imports = ''.join(f'import gleam/{m}\n' for m in ('list', 'result') if f'{m}.' in body)
-            yield name, (imports + 'type Box { Box(Int) }\n'
-                         'fn add(a: Int, b: Int) -> Int { a + b }\n'
-                         'pub fn main() {\n  ' + body + '\n}\n')
+    for name, (body, value) in SHARED.items():
+        imports = ''.join(f'import gleam/{m}\n' for m in ('list', 'result') if f'{m}.' in body)
+        yield name, (imports + 'type Box { Box(Int) }\n'
+                     'fn add(a: Int, b: Int) -> Int { a + b }\n'
+                     'pub fn main() {\n  ' + body + '\n}\n'), value
 
 
-def check(args, name, source):
+def check(args, name, source, value):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         src = root / 'src'
@@ -103,18 +97,25 @@ def check(args, name, source):
             returns = {key: type_name(fn['return']) for key, fn in api['functions'].items()}
 
         (root / 'flint.toml').write_text(manifest)
-        (src / 'main.fl').write_text('import lesson\npub fn main() -> Int { 0 }\n')
+        entry = ('import lesson\npub fn main() -> Int { 0 }\n' if args.tour else
+                 'import lesson\nimport flint/io\npub fn main() -> Nil { io.println_int(lesson.main()) }\n')
+        (src / 'main.fl').write_text(entry)
         (src / 'lesson.fl').write_text(adapt(source, returns))
-        result = subprocess.run([args.flint, 'check'], cwd=root, text=True,
+        command = 'check' if args.tour else 'build'
+        result = subprocess.run([args.flint, '--' + command if args.front else command], cwd=root, text=True,
                                 capture_output=True, timeout=30)
         if result.returncode == 0:
-            if not args.tour and name in GAPS and not args.strict:
-                return 'FAIL', 'Flint now accepts this example. Move it to SHARED.'
+            if not args.tour:
+                run = subprocess.run([root / 'build/probe'], cwd=root, text=True,
+                                     capture_output=True, timeout=10)
+                expected = f'{value}\n'
+                if run.returncode or run.stdout != expected or run.stderr:
+                    return 'FAIL', f'expected {expected!r}, got {run.stdout!r}, exit {run.returncode}: {run.stderr}'
             return 'PASS', ''
         diagnostic = re.search(r'src/lesson\.fl:(\d+:\d+:.*)', result.stderr)
         if result.returncode != 1 or not diagnostic:
             return 'ERROR', f'Flint exited with {result.returncode}: {result.stderr.strip()}'
-        if not args.strict and (args.tour or name in GAPS):
+        if not args.strict and args.tour:
             return 'GAP', diagnostic[1]
         return 'FAIL', diagnostic[1]
 
@@ -123,12 +124,12 @@ def report(args):
     mode = 'strict' if args.strict else 'baseline'
     if args.tour:
         mode = 'tour, strict' if args.strict else 'tour audit'
-    print(f'Gleam compatibility ({mode})')
+    print(f'Gleam compatibility ({mode}, {args.flint.name})')
     width = 30 if args.tour else 22
     print(f'{"Result":8}{"Feature":{width}}Diagnostic (line:column)')
     counts = Counter()
-    for name, source in examples(args):
-        status, detail = check(args, name, source)
+    for name, source, value in examples(args):
+        status, detail = check(args, name, source, value)
         counts[status] += 1
         label = name.upper() if name in ('and', 'or', 'not') else name.replace('_', ' ').capitalize()
         print(f'{status:8}{label:{width}}{detail}'.rstrip())
@@ -144,6 +145,7 @@ def report(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('flint', type=Path)
+    parser.add_argument('--front', action='store_true', help='the supplied compiler is self-hosted front')
     parser.add_argument('--gleam', type=Path, help='also check every fixture with this Gleam binary')
     parser.add_argument('--tour', type=Path, help='audit a language-tour checkout instead of the small fixtures')
     parser.add_argument('--strict', action='store_true', help='report known gaps as failures')

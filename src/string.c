@@ -24,16 +24,13 @@ Word fl_string_slice(Word text, Word start, Word length) {
     return fl_make(0, 1, 1, &part);
 }
 
-static Word matches(Word text, Word part, int suffix) {
+Word fl_string_ends_with(Word text, Word part) {
     Word len = fl_length(text), n = fl_length(part);
-    Word match = n <= len && !memcmp(fl_bytes(text) + (suffix ? len - n : 0), fl_bytes(part), n);
+    Word match = n <= len && !memcmp(fl_bytes(text) + (len - n), fl_bytes(part), n);
     fl_drop(text);
     fl_drop(part);
     return match;
 }
-
-Word fl_string_starts_with(Word text, Word prefix) { return matches(text, prefix, 0); }
-Word fl_string_ends_with(Word text, Word suffix) { return matches(text, suffix, 1); }
 
 Word fl_string_find(Word text, Word needle) {
     const char *bytes = fl_bytes(text);

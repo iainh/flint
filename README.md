@@ -355,6 +355,21 @@ Use a `flint.toml` with a quoted `name` and optional `version`, as in [receipt](
 
 Every public function needs parameter and return types. Module functions such as `pub fn id(x: a) -> a { x }` can take a different type at each call. A local `let f = id` fixes one type for `f`. Constructors take up to 64 positional fields. Match variants with `case`, including `Ok(value)` and `Error(reason)` for `Result`. The [receipt source](examples/receipt/src/main.fl) shows the I/O, integer and string modules.
 
+Use `let #(code, path) = response` to unpack a tuple. A `let` pattern must match every possible value of its type. For patterns that can fail, use `case`:
+
+```flint
+fn route(method: String, path: String) -> String {
+  case method, path {
+    "GET", "/items/" <> id | "HEAD", "/items/" <> id if id != "" -> id
+    _, _ -> "not found"
+  }
+}
+```
+
+Each alternative must bind the same names at the same types. If the guard fails, matching continues. Guards can use comparisons, arithmetic, `!`, `&&` and `||`, but cannot call functions. The boolean operators `&&` and `||` skip their right operand when the left determines the answer.
+
+Use one `_` in a call to create a function: `let inc = add(1, _)`. In a pipeline, the hole selects the input position: `2 |> sub(9, _)` calls `sub(9, 2)`. Flint evaluates the pipe input first, exactly once.
+
 Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(Tree(a), Tree(a)) }`. A `Tree(String)` has strings at its leaves. Each recursive branch keeps the same element type. Flint rejects definitions that require an unbounded set of types, such as `type Bad(a) { More(Bad(List(a))) }`.
 
 ## Compile a project with the compiler written in Flint
@@ -398,12 +413,13 @@ python3 bench/incremental.py zig-out/bin/flint
 
 The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds.
 
-`zig build test` runs the [Gleam compatibility suite](tests/gleam.py) without requiring Gleam. Each example checks source acceptance, not runtime behaviour. If Flint starts accepting a known gap, move that example from `GAPS` to `SHARED` so a later regression fails the suite. The [language tour audit](GLEAM_COMPATIBILITY.md) covers all 63 lessons and distinguishes complete examples from individual features.
+`zig build test` runs the [Gleam behaviour suite](tests/gleam.py) without requiring Gleam. Both the Zig compiler and the self-hosted stage 3 compiler must build and run all 19 focused `.fl` examples. The runner checks each executable’s output and exit status. The separate [language tour audit](GLEAM_COMPATIBILITY.md) checks source acceptance only.
 
-To check the originals with Gleam, build Flint first and pass the path to Gleam (tested with 1.20.0). The runner rewrites `gleam/` imports to `flint/` and adds missing public return types before checking with Flint. Add `--strict` to report every remaining gap as a failure.
+To check the originals with Gleam, build Flint first and pass the path to Gleam (tested with 1.20.0). Only the test runner translates `gleam/` imports to `flint/` and adds missing public return types. Flint reads `.fl` files only. Add `--strict` to report every remaining gap as a failure.
 
 ```sh
 python3 tests/gleam.py zig-out/bin/flint --gleam "$(command -v gleam)"
+python3 tests/gleam.py compiler/build/front --front
 ```
 
 To repeat the bootstrap check from the extracted archive, run `python3 tests/bootstrap.py ./flint ./front`. The test builds stage 1 with `flint`, then stages 2 and 3 with the preceding `front`. Only `clang` and `ld` are on `PATH` for those two rebuilds. The test compares the LLVM each stage emits for the compiler and runs the same conformance suite on all three stages and the packaged `front`.

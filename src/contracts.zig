@@ -602,6 +602,10 @@ const Frame = struct {
         switch (p.data) {
             .name => |name| if (!constructor(name)) try self.bind(name, v),
             .constructor => |c| {
+                if (eq(c.name, "Alias$")) {
+                    try self.pattern(c.args[0], v);
+                    return self.pattern(c.args[1], v);
+                }
                 // DESIGN §16: the opaque policy preserves the promises checked
                 // at new, even after storage inside a dictionary parameter.
                 const policy = eq(c.name, "KeyPolicy") and eq(self.module.name, "flint/dict") and eq(self.module.path, "<flint/dict>");

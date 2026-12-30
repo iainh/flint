@@ -63,6 +63,8 @@ Word fl_bytes_from_list(Word items);
 Word fl_string_byte_length(Word text);
 Word fl_string_slice(Word text, Word start, Word length);
 Word fl_string_starts_with(Word text, Word prefix);
+Word fl_prefix_borrow(Word text, Word prefix);
+Word fl_suffix(Word text, Word n);
 Word fl_string_ends_with(Word text, Word suffix);
 Word fl_string_find(Word text, Word needle);
 Word fl_string_split(Word text, Word separator);

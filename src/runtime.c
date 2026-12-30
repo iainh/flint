@@ -357,6 +357,27 @@ Word fl_concat(Word a, Word b) {
     return (Word)s;
 }
 
+// Prefix patterns do not require a flint/string import. As with equality,
+// the matcher can borrow a subject that later arms still need.
+Word fl_prefix_borrow(Word text, Word prefix) {
+    String *x = (String *)text, *y = (String *)prefix;
+    return y->len <= x->len && !memcmp(x->bytes, y->bytes, y->len);
+}
+
+Word fl_string_starts_with(Word text, Word prefix) {
+    Word match = fl_prefix_borrow(text, prefix);
+    fl_drop(text);
+    fl_drop(prefix);
+    return match;
+}
+
+// Only called after a successful test, so n ends on a UTF-8 boundary.
+Word fl_suffix(Word text, Word n) {
+    Word tail = fl_literal(fl_bytes(text) + n, fl_length(text) - n);
+    fl_drop(text);
+    return tail;
+}
+
 Word fl_str_eq_borrow(Word a, Word b) {
     String *x = (String *)a, *y = (String *)b;
     return x->len == y->len && !memcmp(x->bytes, y->bytes, x->len);

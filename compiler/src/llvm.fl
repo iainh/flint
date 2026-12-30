@@ -21,7 +21,8 @@ type Job { Job(String, String, List(Local), List(core.Param), core.Expr) }
 type Gen { Gen(Int, List(String), List(String), List(Job), Dict(String, String), String) }
 type Value { Value(Gen, String) }
 type Args { Args(Gen, List(String)) }
-type Bindings { Bindings(Gen, List(Local)) }
+type Projection { Borrowed(Local) Suffix(String, String, Int) }
+type Bindings(a) { Bindings(Gen, List(a)) }
 type Entry { Entry(Gen, Dict(String, Local)) }
 
 fn join(parts: List(String)) -> String {
@@ -315,14 +316,25 @@ fn guard(g: Gen, x: String, expected: String, miss: String) -> Gen {
 
 // DESIGN §14: a failed test must leave the original owner intact, with
 // no outstanding copies. All projections here borrow from the scrutinee.
-fn pattern(g: Gen, p: core.Pat, x: String, tag: String, miss: String, acc: List(Local)) -> Bindings {
+fn pattern(g: Gen, p: core.Pat, x: String, tag: String, miss: String, acc: List(Projection)) -> Bindings(Projection) {
   case p {
     core.Bind("_", _) -> Bindings(g, acc)
-    core.Bind(name, t) -> Bindings(g, [Local(name, t, x), ..acc])
+    core.Bind(name, t) -> Bindings(g, [Borrowed(Local(name, t, x)), ..acc])
+    core.Alias(inner, alias) -> case pattern(g, inner, x, tag, miss, acc) {
+      Bindings(out, names) -> pattern(out, alias, x, tag, miss, names)
+    }
     core.Exact(n) -> Bindings(guard(g, x, num(n), miss), acc)
     core.Literal(text) -> case constant(g, text, True) {
       Value(out, v) -> case call(out, "@fl_str_eq_borrow", [x, v]) {
         Value(end, eq) -> Bindings(guard(end, eq, "1", miss), acc)
+      }
+    }
+    core.Prefix(text, name) -> case constant(g, text, True) {
+      Value(out, v) -> case call(out, "@fl_prefix_borrow", [x, v]) {
+        Value(end, ok) -> {
+          let next = case name { "_" -> acc _ -> [Suffix(name, x, string.byte_length(text)), ..acc] }
+          Bindings(guard(end, ok, "1", miss), next)
+        }
       }
     }
     core.Tag(n, fields) -> case tag {
@@ -334,13 +346,30 @@ fn pattern(g: Gen, p: core.Pat, x: String, tag: String, miss: String, acc: List(
   }
 }
 
-fn projections(g: Gen, fields: List(core.Pat), x: String, miss: String, acc: List(Local), i: Int) -> Bindings {
+fn projections(g: Gen, fields: List(core.Pat), x: String, miss: String, acc: List(Projection), i: Int) -> Bindings(Projection) {
   case fields {
     [] -> Bindings(g, acc)
     [core.Bind("_", _), ..rest] -> projections(g, rest, x, miss, acc, i + 1)
     [p, ..rest] -> case call(g, "@fl_field_borrow", [x, num(i)]) {
       Value(out, v) -> case pattern(out, p, v, "", miss, acc) {
         Bindings(end, more) -> projections(end, rest, x, miss, more, i + 1)
+      }
+    }
+  }
+}
+
+// Delay allocating suffixes until every nested test succeeded. A direct
+// field transfer supplies its own owner; otherwise retain each binding.
+fn prepare(g: Gen, items: List(Projection), slot: Int, acc: List(Local)) -> Bindings(Local) {
+  case items {
+    [] -> Bindings(g, acc)
+    [Borrowed(Local(name, t, v)), ..rest] -> {
+      let next = case slot { -1 -> copy(g, t, v) _ -> Value(g, v) }
+      case next { Value(out, x) -> prepare(out, rest, slot, [Local(name, t, x), ..acc]) }
+    }
+    [Suffix(name, v, n), ..rest] -> case call(g, "@fl_copy", [v]) {
+      Value(out, x) -> case call(out, "@fl_suffix", [x, num(n)]) {
+        Value(end, suffix) -> prepare(end, rest, slot, [Local(name, core.Con("String", []), suffix), ..acc])
       }
     }
   }
@@ -361,6 +390,7 @@ fn transfer(fields: List(core.Pat), i: Int, slot: Int) -> Int {
   case fields {
     [] -> slot
     [core.Tag(_, _), .._] -> -1
+    [core.Alias(_, _), .._] -> -1
     [core.Bind("_", _), ..rest] -> transfer(rest, i + 1, slot)
     [core.Bind(_, t), ..rest] -> case live.managed(t) {
       False -> transfer(rest, i + 1, slot)
@@ -373,21 +403,35 @@ fn transfer(fields: List(core.Pat), i: Int, slot: Int) -> Int {
 fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tag: String, t: core.Ty, miss: String, tail: Bool) -> Value {
   case a {
     core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, tag, miss, []) {
-      Bindings(out, bindings) -> {
-        let slot = case p { core.Tag(_, fields) -> transfer(fields, 0, -1) _ -> -1 }
-        // Both paths keep the projected words valid after consuming x.
-        let released = case slot {
-          -1 -> {
-            let retained = list.fold(bindings, out, fn(state, local) {
-              case local { Local(_, kind, v) -> case copy(state, kind, v) { Value(next, _) -> next } }
-            })
-            drop(retained, t, x)
+      Bindings(out, pending) -> case body {
+        core.Expr(_, _, core.Let("guard$", test, core.Expr(_, _, core.Drop(extra, success)))) -> case prepare(out, pending, -1, []) {
+          Bindings(ready, bindings) -> {
+            let scope = list.fold(bindings, s, extend)
+            case expr(ready, scope, test, False) {
+              Value(next, cond) -> case fresh(next, "accepted") {
+                Value(marked, yes) -> {
+                  // Invert the test so the fallthrough block cleans up only the projections.
+                  let failed = guard(marked, cond, "0", yes)
+                  let clean = list.fold(bindings, failed, fn(state, b) { case b { Local(_, kind, v) -> drop(state, kind, v) } })
+                  let ok = line(clean, join(["br label %", miss, "\n", yes, ":"]))
+                  expr(release(release(drop(ok, t, x), s, unused), scope, extra), scope, success, tail)
+                }
+              }
+            }
           }
-          _ -> case call(out, "@fl_take_field", [x, num(slot)]) { Value(next, _) -> next }
         }
-        // Look up unused names in s: the pattern may bind the same name.
-        let clean = release(released, s, unused)
-        expr(clean, list.fold(bindings, s, extend), body, tail)
+        _ -> {
+          let slot = case p { core.Tag(_, fields) -> transfer(fields, 0, -1) _ -> -1 }
+          case prepare(out, pending, slot, []) { Bindings(ready, bindings) -> {
+            let released = case slot {
+              -1 -> drop(ready, t, x)
+              _ -> case call(ready, "@fl_take_field", [x, num(slot)]) { Value(next, _) -> next }
+            }
+            // Look up unused names in s: the pattern may bind the same name.
+            let clean = release(released, s, unused)
+            expr(clean, list.fold(bindings, s, extend), body, tail)
+          } }
+        }
       }
     }
     _ -> Value(fail(g, "arm without ownership"), "")
@@ -661,6 +705,7 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     "declare i64 @fl_field(i64, i64)",
     "define internal i64 @fl_field_borrow(i64 %x, i64 %i) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%j = add i64 %i, 3\n%q = getelementptr i64, ptr %p, i64 %j\n%r = load i64, ptr %q\nret i64 %r\n}",
     "declare i64 @fl_str_eq(i64, i64)", "declare i64 @fl_str_eq_borrow(i64, i64)",
+    "declare i64 @fl_prefix_borrow(i64, i64)", "declare i64 @fl_suffix(i64, i64)",
     "declare void @fl_trap(ptr, i64, i64, ptr) cold noreturn",
     "@.overflow = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\"",
     "@.div_zero = private unnamed_addr constant [17 x i8] c\"division by zero\\00\"",

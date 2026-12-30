@@ -142,6 +142,10 @@ fn pattern(ctx: Context, scope: Scope, p: syntax.Pattern, checked: core.Pat) -> 
         False -> bind(ctx, scope, at, name, case checked { core.Bind(_, t) -> t _ -> unknown() }, True)
       }
     }
+    syntax.Constructor(_, "Alias$", args) -> {
+      let fields = case checked { core.Alias(inner, alias) -> [inner, alias] _ -> [] }
+      patterns(ctx, scope, args, fields)
+    }
     syntax.Constructor(at, name, args) -> {
       let fields = case checked { core.Tag(_, xs) -> xs _ -> [] }
       patterns(ctx, Scope(names, occurrence(ctx, names, sites, at, name, Read)), args, fields)
@@ -163,7 +167,7 @@ fn patterns(ctx: Context, scope: Scope, args: List(syntax.Pattern), fields: List
 fn branches(ctx: Context, names: Dict(String, String), sites: List(Site), arms: List(syntax.Arm), checked: List(core.Arm)) -> List(Site) {
   case arms {
     [] -> sites
-    [syntax.Arm(p, body), ..rest] -> {
+    [syntax.Arm(p, body, _), ..rest] -> {
       let pat = case checked { [core.Arm(x, _), .._] -> x _ -> core.Exact(0) }
       let tail = case checked { [_, ..xs] -> xs _ -> [] }
       let next = pattern(ctx, Scope(names, sites), p, pat)

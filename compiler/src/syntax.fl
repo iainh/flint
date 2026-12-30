@@ -1,4 +1,5 @@
 import flint/int
+import flint/list
 import flint/string
 import flint/writer
 import lexer
@@ -49,6 +50,19 @@ pub fn expect(ts: lexer.Cursor, s: String) -> Result(lexer.Cursor, Problem) {
   }
 }
 
+// Like Parser.tuple, use one unspellable single-variant type per arity.
+pub fn tuple_name(arity: Int) -> String { string.concat("Tuple$", int.to_string(arity)) }
+
+pub fn tuple(ts: lexer.Cursor, parsed: Many(a), make: fn(Loc, String, List(a)) -> a) -> Result(Parsed(a), Problem) {
+  case parsed { Many(fields, tail) -> {
+    let arity = list.fold(fields, 0, fn(n, _) { n + 1 })
+    case arity > 64 {
+      True -> Error(problem(ts, "at most 64 fields per tuple"))
+      False -> Ok(Parsed(make(loc(ts), tuple_name(arity), fields), tail))
+    }
+  } }
+}
+
 // Like src/model.zig, keep imports, data and functions in separate source
 // order. A location is relative to its module, so no node owns a path.
 pub type Loc { Loc(line: Int, column: Int) }
@@ -88,7 +102,7 @@ pub type Expr {
   Match(Loc, Expr, List(Arm))
 }
 pub type Stmt { Evaluate(Loc, Expr) Bind(Loc, String, Expr) }
-pub type Arm { Arm(Pattern, Expr) }
+pub type Arm { Arm(Pattern, Expr, alternative: Bool) }
 
 pub type Parsed(a) { Parsed(a, lexer.Cursor) }
 pub type Many(a) { Many(List(a), lexer.Cursor) }

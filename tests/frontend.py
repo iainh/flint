@@ -60,7 +60,7 @@ class FrontEnd(unittest.TestCase):
         # Exercise both widths of each operator and distinguish the newline
         # inside a string from the gap after a comment (src/parser.zig).
         (self.src / 'main.fl').write_text('''@(){}[],:+*% / // 🙂
-- -> |> . .. = == < <= <- > >= != "a
+- -> |> | || && . .. = == < <= <- > >= ! != "a
 b" 001"é🙂"fn2"" /name''')
         self.compare(self.project, '--tokens')
 
@@ -74,7 +74,14 @@ pub type Pair(a, b) { Both(left: a, right: b) }
 }''', '''import flint/task
 fn f(x) { task.all { x, x + 1 } }
 fn g(xs) { xs |> task.map_limit(fn(n) { n }, concurrency: 2) }
+fn logic(x) { !False || x + 1 |> sub(9, _) == 2 && !!True }
+fn capture(x) { let f = sub(_, x) x |> map(_, f) |> apply(sub(2, _), _) }
 fn h(xs) { case xs { [x, ..rest] -> [x, x, ..rest] [] -> [] } }
+fn head(xs) { case xs { [x, _, ..,] -> x [x, ..] -> x [] -> 0 } }
+fn pair(p: #(Int, String)) { let #(a, b) = p case a, b {
+  1, "a" <> rest as text | 2, "b" <> rest as text if a > 0 -> #(rest, text)
+  _, _ -> #(b, b)
+} }
 fn i() { 2\n-1 } fn j() { 2\n- 1 }''',
                      'fn f() { "🙂\x00" }\r\nfn g() { use a <- f() use <- g() unsafe { a } }',
                      'fn f() { 1' + ' + 1' * 255 + ' }']:
@@ -122,7 +129,7 @@ fn run(path) {
         self.compare(self.project, '--tree')
 
     def test_errors(self):
-        for data in [b'// \xc0\x80', b'fn f(){"\xf0\x9f"}', b'"unterminated', b'"\\z"', b'!', b'|', b'123x',
+        for data in [b'// \xc0\x80', b'fn f(){"\xf0\x9f"}', b'"unterminated', b'"\\z"', b'&', b'123x',
                      '"é🙂"name'.encode() + b'\xff', '"é🙂'.encode() + b'\\']:
             with self.subTest(data=data):
                 (self.src / 'main.fl').write_bytes(data)
@@ -132,8 +139,10 @@ fn run(path) {
                      'type Box(a,a) { Box(a) }', 'type Box(X) {}', 'type Empty {}', '@bad fn f(){ 1 }',
                      'fn f(@borrow @borrow x){ x }', 'fn f(){ use x <- y x }', 'fn f(){ let n = 1 }',
                      'fn f(){ case 1 {} }', 'fn f(){ [1, ..x, y] }', 'fn f(){ 1 |> }', 'fn f( { !',
-                     '@ex🙂ort', 'fn f(@b!row n) { n }', 'fn f(){ use <- a ! }',
-                     'import flint/task fn f(){ task.all {} ! }',
+                     'fn f(){ [1, ..] }', 'fn f(xs){ case xs { [1, .., x] -> x } }',
+                     '@ex🙂ort', 'fn f(@b&row n) { n }', 'fn f(){ use <- a & }',
+                     'import flint/task fn f(){ task.all {} & }', 'fn f(){ g(_, _) }',
+                     'fn f(){ x |> g(_, _) }', 'fn f(){ True && }', 'fn f(){ ! }',
                      'fn f(){ 1' + ' + 1' * 256 + ' }', 'fn f(){ ' + '(' * 257 + '1' + ')' * 257 + ' }']:
             with self.subTest(source=text[:35]):
                 (self.src / 'main.fl').write_text(text)
@@ -143,9 +152,9 @@ fn run(path) {
         # src/parser.zig: binary peeks past the number for '-' but not '+'.
         # parse calls checkDepth only after function advances past the brace.
         deep = 'fn f(){ 1' + ' + 1' * 256 + ' }'
-        for text, message in [('fn f(){ 1 - 9223372036854775808 ! }', b"expected '!='"),
-                              ('fn f(){ 1 + 9223372036854775808 ! }', b'Int literal out of range'),
-                              (deep, b'nesting too deep'), (deep + ' !', b"expected '!='")]:
+        for text, message in [('fn f(){ 1 - 9223372036854775808 & }', b"expected '&&'"),
+                              ('fn f(){ 1 + 9223372036854775808 & }', b'Int literal out of range'),
+                              (deep, b'nesting too deep'), (deep + ' &', b"expected '&&'")]:
             (self.src / 'main.fl').write_text(text)
             expected = run([REFERENCE], self.project, '--tree')
             self.assertEqual(expected[0], 1)
@@ -248,6 +257,7 @@ if __name__ == '__main__':
                 sys.exit(1)
 
         bootstrap.conformance(flint, fronts)
+        subprocess.run([sys.executable, ROOT / 'tests/gleam.py', fronts[-1], '--front'], check=True)
 
         # The tree dump deliberately omits build metadata. Exercise the same
         # manifest API a code generator consumes, including linker order.

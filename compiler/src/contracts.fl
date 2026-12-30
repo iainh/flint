@@ -622,6 +622,7 @@ fn block(env: Env, stmts: List(syntax.Stmt), expected: syntax.Annotation, state:
 fn pattern(env: Env, p: syntax.Pattern, v: Value) -> Env {
   case p {
     syntax.PName(_, name) -> case constructor(name) { True -> env False -> bind(env, name, v) }
+    syntax.Constructor(_, "Alias$", [inner, alias]) -> pattern(pattern(env, inner, v), alias, v)
     syntax.Constructor(_, name, ps) -> case env {
       Env(_, "flint/dict", _, _, _) -> case name {
         "KeyPolicy" -> unpack(env, ps, scalar(), [])
@@ -650,7 +651,7 @@ fn common(x: Target, y: Target) -> Target {
 fn branches(env: Env, at: syntax.Loc, subject: Value, arms: List(syntax.Arm), expected: syntax.Annotation, state: State, acc: Result(Value, Nil)) -> Result(Eval, String) {
   case arms {
     [] -> case acc { Ok(v) -> Ok(Eval(v, state)) _ -> Ok(Eval(scalar(), state)) }
-    [syntax.Arm(p, e), ..tail] -> case expr(pattern(env, p, subject), e, expected, state) {
+    [syntax.Arm(p, e, _), ..tail] -> case expr(pattern(env, p, subject), e, expected, state) {
       Error(msg) -> Error(msg)
       Ok(Eval(v, next)) -> case acc {
         Error(_) -> branches(env, at, subject, tail, expected, next, Ok(v))
