@@ -12,6 +12,7 @@ import flint/result
 import flint/set
 import flint/string
 import headers
+import lexer
 import parser
 import resolve
 import source
@@ -81,7 +82,10 @@ pub fn documents(cache: Cache) -> List(Document) {
         case tree {
           Ok(m) -> [Document(name, text, m), ..acc]
           Error(_) -> case string.slice(name, 4, string.byte_length(name) - 7) {
-            Ok(id) -> [Document(name, text, parser.recover(id, data)), ..acc]
+            Ok(id) -> {
+              let recovered = lexer.recover(data)
+              [Document(name, recovered, parser.recover(id, bytes.from_string(recovered))), ..acc]
+            }
             Error(_) -> acc
           }
         }

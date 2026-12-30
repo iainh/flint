@@ -268,8 +268,10 @@ class LanguageServer(unittest.TestCase):
 
     def test_incomplete_navigation(self):
         main, caller, dep, callee = self.navigation_project()
-        broken = '\n' + callee + 'fn unfinished() -> Int { "unfinished'
-        for version, text, error in [(3, broken, 'unterminated string'), (4, callee, None)]:
+        broken = 'fn unfinished() -> Int { "unfinished'
+        for version, text, error in [(3, '\n' + callee + broken, 'unterminated string'),
+                                     (4, broken + '\n\n' + callee, 'unterminated string'),
+                                     (5, callee, None)]:
             with self.subTest(version=version):
                 self.change(dep, version, text)
                 self.diagnostics(dep, version, error)

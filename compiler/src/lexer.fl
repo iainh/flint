@@ -1,5 +1,6 @@
 import flint/bytes
 import flint/string
+import flint/writer
 
 // Like Lexer.next in src/parser.zig, keep one token and the position just
 // past it. A saved cursor shares the source bytes, never a chain of tokens.
@@ -8,6 +9,36 @@ pub type Cursor { Cursor(Token, bytes.Bytes, Int, Int, Int) Stopped(Token) }
 
 pub fn scan(source: bytes.Bytes) -> Cursor {
   read(source, 0, 1, 1)
+}
+
+// Only for navigation after a failed parse. Skip a malformed line, keeping
+// line numbers intact for both the recovery parser and the source spans.
+pub fn recover(source: bytes.Bytes) -> String {
+  repair(source, scan(source), 0, 1, writer.new())
+}
+
+fn after(s: bytes.Bytes, i: Int, lines: Int) -> Int {
+  case lines {
+    0 -> i
+    _ -> case bytes.get_or(s, i, -1) {
+      -1 -> i
+      10 -> after(s, i + 1, lines - 1)
+      _ -> after(s, i + 1, lines)
+    }
+  }
+}
+
+fn repair(s: bytes.Bytes, ts: Cursor, offset: Int, line: Int, out: writer.Writer) -> String {
+  case ts {
+    Stopped(Token("error", _, bad_line, _, _)) -> {
+      let begin = after(s, offset, bad_line - line)
+      let end = after(s, begin, 1)
+      let kept = out |> writer.write(spelling(s, offset, begin)) |> writer.write("\n")
+      repair(s, read(s, end, bad_line + 1, 1), end, bad_line + 1, kept)
+    }
+    Stopped(_) -> writer.finish(writer.write(out, spelling(s, offset, bytes.length(s))))
+    _ -> repair(s, next(ts), offset, line, out)
+  }
 }
 
 pub fn next(cursor: Cursor) -> Cursor {
