@@ -67,8 +67,7 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
     while (it.next()) |entry| {
         const p = entry.value_ptr;
         const root = entry.key_ptr.*;
-        const snapshot = p.snapshot(a, root) catch continue;
-        var idx = nav.build(a, &p.session.cache, snapshot, root, wire.fileUri) catch continue;
+        const idx = p.index(root, a) catch continue;
         if (method == .@"workspace/symbol") {
             for (idx.symbols.items) |s| {
                 if (s.external or s.kind == .variable or s.kind == .module or std.ascii.findIgnoreCase(s.name, params.query) == null) continue;

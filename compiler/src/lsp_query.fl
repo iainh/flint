@@ -67,14 +67,27 @@ fn describe(t: core.Ty) -> String {
 type Found { Found(String, navigation.Site) Missing }
 
 fn definition(files: List(navigation.File), id: String) -> Found {
+  // The checker qualifies both globals and local binding IDs with their
+  // owner. Type IDs have one extra colon to separate the two namespaces.
+  let start = case string.starts_with(id, ":") { True -> 1 False -> 0 }
+  case string.find(id, ".") {
+    Error(_) -> Missing
+    Ok(dot) -> case string.slice(id, start, dot - start) {
+      Ok(owner) -> in_module(files, owner, id)
+      Error(_) -> Missing
+    }
+  }
+}
+
+fn in_module(files: List(navigation.File), owner: String, id: String) -> Found {
   case files {
     [] -> Missing
-    [navigation.File(uri, _, sites, _), ..rest] -> {
-      let found = list.fold(sites, Missing, fn(acc, site) { case site {
+    [navigation.File(uri, name, sites, _), ..rest] -> case name == owner {
+      False -> in_module(rest, owner, id)
+      True -> list.fold(sites, Missing, fn(acc, site) { case site {
         navigation.Site(n, _, navigation.Definition(_, _, _, _), _) -> case n == id { True -> Found(uri, site) False -> acc }
         _ -> acc
       } })
-      case found { Missing -> definition(rest, id) _ -> found }
     }
   }
 }

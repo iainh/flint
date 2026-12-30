@@ -1,4 +1,4 @@
-//! Request-local source index. Identity is a declaration, never its spelling.
+//! Per-revision source index. Identity is a declaration, never its spelling.
 //! Walk the parsed trees before specialization erases patterns and closures.
 const std = @import("std");
 const m = @import("model.zig");
@@ -88,7 +88,7 @@ pub const File = struct {
         return file.offsets.get(.{ loc.line, loc.column });
     }
 
-    fn tokenize(file: *File, a: A, d: *m.Diagnostic) !void {
+    fn tokenize(file: *File, a: A, retained: A, d: *m.Diagnostic) !void {
         var lex = parser.Lexer{ .d = d, .rest = file.text, .loc = .{ .path = file.mod.path, .line = 1, .column = 1 } };
         var stack: List(usize) = .empty;
         var pos = Position{ .line = 0, .character = 0 };
@@ -111,7 +111,7 @@ pub const File = struct {
             if (eq(t.text, "}")) if (stack.pop()) |open| {
                 file.tokens.items[open].close = i;
                 const start = file.tokens.items[open].range.start.line;
-                if (start < pos.line) try file.folds.append(a, .{ .startLine = start, .endLine = pos.line });
+                if (start < pos.line) try file.folds.append(retained, .{ .startLine = start, .endLine = pos.line });
             };
         }
     }
@@ -293,7 +293,7 @@ fn cType(t: c.Scalar) Str {
     };
 }
 
-pub fn build(a: A, cache: *@import("cache.zig").Cache, snapshot: project.Snapshot, root: Str, comptime fileUri: anytype) !Index {
+pub fn build(a: A, scratch: A, cache: *@import("cache.zig").Cache, snapshot: project.Snapshot, root: Str, comptime fileUri: anytype) !Index {
     const io = cache.io;
     var idx = Index{ .a = a };
     var d = m.Diagnostic{ .allocator = a };
@@ -301,7 +301,7 @@ pub fn build(a: A, cache: *@import("cache.zig").Cache, snapshot: project.Snapsho
     for (snapshot.files, sources) |file, *mod| mod.* = try parser.parseModule(a, &d, file.path[4 .. file.path.len - 3], file.path, file.text, true);
     const libs: []const c.Library = if (project.parseManifest(&d, snapshot.manifest)) |manifest| c.load(a, &d, manifest.libraries, cache) catch &.{} else |_| &.{};
     const modules = if (@import("foreign.zig").resolve(a, &d, sources, libs)) |bindings| bindings.modules else |_| sources;
-    _ = specialize.analyze(a, &d, modules, &idx.inferred) catch |err| if (err != error.InvalidProgram) return err;
+    _ = specialize.analyze(scratch, &d, modules, &idx.inferred) catch |err| if (err != error.InvalidProgram) return err;
     const dir = try std.process.executableDirPathAlloc(io, a);
     const zero = span(0, 0, 0);
     for (modules, 0..) |resolved, i| {
@@ -341,7 +341,7 @@ pub fn build(a: A, cache: *@import("cache.zig").Cache, snapshot: project.Snapsho
                 }
             };
         } else {
-            try file.tokenize(a, &d);
+            try file.tokenize(scratch, a, &d);
             for (mod.types) |t| {
                 _ = try file.declare(&idx, t.loc, t.name, .type, null);
                 for (t.variants) |v| _ = try file.declare(&idx, v.loc, v.name, .constructor, t.name);
@@ -355,6 +355,10 @@ pub fn build(a: A, cache: *@import("cache.zig").Cache, snapshot: project.Snapsho
         if (file.*.tokens.items.len == 0) continue;
         var walk = Walk{ .idx = &idx, .file = file.* };
         try walk.run();
+        file.*.tokens = .empty;
+        file.*.offsets = .empty;
     }
+    idx.inferred = .empty;
+    idx.a = undefined; // Project storage may move when another root opens.
     return idx;
 }
