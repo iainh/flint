@@ -1,0 +1,278 @@
+//! LSP 3.17, full document synchronization. Each project has one resident
+//! checker. Only open buffers and the previous error survive a request.
+const std = @import("std");
+const flint = @import("flint");
+const wire = @import("lsp_wire.zig");
+const Str = []const u8;
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const Value = std.json.Value;
+const eql = std.mem.eql;
+const heap = std.heap.c_allocator;
+
+const Position = struct { line: usize, character: usize };
+const Diagnostic = struct {
+    range: struct { start: Position, end: Position },
+    severity: u8 = 1,
+    source: Str = "flint",
+    message: Str,
+};
+
+// The lexer counts Unicode scalars starting at one. LSP counts UTF-16
+// units starting at zero. At EOF a diagnostic has an empty range.
+fn diagnostic(text: Str, line: u32, column: u32, message: Str) Diagnostic {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var pos = Position{ .line = 0, .character = 0 };
+    var row = lines.next().?;
+    while (pos.line + 1 < line) : (pos.line += 1) row = lines.next() orelse break;
+    row = std.mem.trimEnd(u8, row, "\r");
+    var scalar: usize = 1;
+    var width: usize = 0;
+    while (row.len > 0) : (scalar += 1) {
+        const n = std.unicode.utf8ByteSequenceLength(row[0]) catch break;
+        if (n > row.len) break;
+        const units: usize = if (n == 4) 2 else 1;
+        if (scalar == column) {
+            width = units;
+            break;
+        }
+        pos.character += units;
+        row = row[n..];
+    }
+    return .{ .message = message, .range = .{ .start = pos, .end = .{ .line = pos.line, .character = pos.character + width } } };
+}
+
+const Document = struct {
+    uri: Str,
+    version: i64,
+    text: Str,
+
+    fn free(doc: Document) void {
+        heap.free(doc.uri);
+        heap.free(doc.text);
+    }
+};
+
+const Project = struct {
+    session: flint.Session,
+    docs: std.StringHashMapUnmanaged(Document) = .empty,
+    previous: ?Str = null,
+
+    fn deinit(p: *Project) void {
+        var it = p.docs.iterator();
+        while (it.next()) |entry| {
+            heap.free(entry.key_ptr.*);
+            entry.value_ptr.free();
+        }
+        p.docs.deinit(heap);
+        if (p.previous) |path| heap.free(path);
+        p.session.deinit();
+    }
+
+    fn publish(p: *Project, a: Allocator, w: *Writer, root: Str, path: Str, errors: []const Diagnostic) !void {
+        const doc = p.docs.get(path);
+        const uri = if (doc) |d| d.uri else try wire.fileUri(a, try std.fs.path.join(a, &.{ root, path }));
+        const method = "textDocument/publishDiagnostics";
+        if (doc) |d| {
+            try wire.send(a, w, .{ .jsonrpc = "2.0", .method = method, .params = .{ .uri = uri, .version = d.version, .diagnostics = errors } });
+        } else {
+            try wire.send(a, w, .{ .jsonrpc = "2.0", .method = method, .params = .{ .uri = uri, .diagnostics = errors } });
+        }
+    }
+
+    fn snapshot(p: *Project, a: Allocator, root: Str) !flint.Snapshot {
+        // Project I/O and Clang's relative header search both use cwd.
+        // Checks run serially and join all parser jobs before switching.
+        try std.process.setCurrentPath(p.session.io, root);
+        var buffers: std.StringHashMapUnmanaged(Str) = .empty;
+        var it = p.docs.iterator();
+        while (it.next()) |entry| try buffers.put(a, entry.key_ptr.*, entry.value_ptr.text);
+        return flint.Snapshot.readWithBuffers(a, p.session.io, buffers);
+    }
+
+    fn check(p: *Project, a: Allocator, w: *Writer, root: Str, changed: ?Str) !void {
+        var path: ?Str = null;
+        var problem: Diagnostic = undefined;
+        if (p.docs.count() != 0) {
+            if (p.snapshot(a, root)) |current| {
+                var api = false;
+                var main = false;
+                for (current.files) |file| {
+                    if (eql(u8, file.path, "src/api.fl")) api = true;
+                    if (eql(u8, file.path, "src/main.fl")) main = true;
+                }
+                p.session.library = api and !main;
+                const result = try p.session.compile(a, current, .check, .{});
+                if (!result.ok) {
+                    path = "flint.toml";
+                    if (result.location) |loc| {
+                        var text = current.manifest;
+                        for (current.files) |file| if (eql(u8, file.path, loc.path)) {
+                            path = file.path;
+                            text = file.text;
+                            break;
+                        };
+                        problem = diagnostic(text, loc.line, loc.column, result.diagnostic);
+                    } else problem = diagnostic("", 1, 1, result.diagnostic);
+                }
+            } else |err| {
+                path = "flint.toml";
+                problem = diagnostic("", 1, 1, @errorName(err));
+            }
+        }
+        // The checker stops at its first error. Clear it even when the next
+        // error belongs to another file or the last buffer just closed.
+        if (p.previous) |old| {
+            if (!eql(u8, old, path orelse "") and !eql(u8, old, changed orelse "")) try p.publish(a, w, root, old, &.{});
+            heap.free(old);
+            p.previous = null;
+        }
+        if (path) |name| {
+            try p.publish(a, w, root, name, &.{problem});
+            p.previous = try heap.dupe(u8, name);
+        }
+        if (changed) |name| if (!eql(u8, name, path orelse "")) try p.publish(a, w, root, name, &.{});
+    }
+};
+
+const Projects = std.StringHashMapUnmanaged(Project);
+const Action = enum { didOpen, didChange, didSave, didClose };
+const Params = struct {
+    textDocument: struct { uri: Str, version: ?i64 = null, text: ?Str = null },
+    contentChanges: []const struct { text: Str, range: ?Value = null } = &.{},
+};
+
+fn update(io: std.Io, a: Allocator, w: *Writer, projects: *Projects, action: Action, params: Params) !void {
+    const doc = params.textDocument;
+    const raw = wire.filePath(a, doc.uri) catch return;
+    const absolute = try std.fs.path.resolveAlloc(a, &.{raw});
+    var root = std.fs.path.dirname(absolute) orelse return;
+    while (!projects.contains(root)) {
+        const manifest = try std.fs.path.join(a, &.{ root, "flint.toml" });
+        std.Io.Dir.accessAbsolute(io, manifest, .{}) catch {
+            root = std.fs.path.dirname(root) orelse return;
+            continue;
+        };
+        break;
+    }
+    const path = std.mem.trimStart(u8, absolute[root.len..], "/");
+    if (!eql(u8, path, "flint.toml") and !(std.mem.startsWith(u8, path, "src/") and std.mem.endsWith(u8, path, ".fl"))) return;
+    if (!projects.contains(root)) {
+        if (action != .didOpen or doc.version == null or doc.text == null) return;
+        try projects.put(heap, try heap.dupe(u8, root), .{ .session = flint.Session.init(io, true) });
+    }
+    const p = projects.getPtr(root).?;
+    switch (action) {
+        .didOpen => {
+            if (p.docs.contains(path)) return;
+            const version = doc.version orelse return;
+            const text = doc.text orelse return;
+            try p.docs.put(heap, try heap.dupe(u8, path), .{ .version = version, .uri = try heap.dupe(u8, doc.uri), .text = try heap.dupe(u8, text) });
+        },
+        .didChange => {
+            const open = p.docs.getPtr(path) orelse return;
+            const version = doc.version orelse return;
+            if (version <= open.version or params.contentChanges.len == 0) return;
+            const last = params.contentChanges[params.contentChanges.len - 1];
+            if (last.range != null) return;
+            const text = try heap.dupe(u8, last.text);
+            heap.free(open.text);
+            open.text = text;
+            open.version = version;
+        },
+        .didClose => {
+            const removed = p.docs.fetchRemove(path) orelse return;
+            heap.free(removed.key);
+            removed.value.free();
+        },
+        .didSave => {},
+    }
+    try p.check(a, w, root, path);
+    if (p.docs.count() == 0) {
+        p.deinit();
+        heap.free(projects.fetchRemove(root).?.key);
+    }
+}
+
+fn reject(a: Allocator, w: *Writer, id: ?Value, code: i32, message: Str) !void {
+    try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = code, .message = message } });
+}
+
+pub fn serve(io: std.Io) !u8 {
+    var in_buf: [8192]u8 = undefined;
+    var out_buf: [4096]u8 = undefined;
+    var input = std.Io.File.stdin().readerStreaming(io, &in_buf);
+    var output = std.Io.File.stdout().writerStreaming(io, &out_buf);
+    const w = &output.interface;
+    var projects: Projects = .empty;
+    defer {
+        var it = projects.iterator();
+        while (it.next()) |entry| {
+            heap.free(entry.key_ptr.*);
+            entry.value_ptr.deinit();
+        }
+        projects.deinit(heap);
+    }
+    var state: enum { fresh, running, shutdown } = .fresh;
+    var register_watch = false;
+    while (true) {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const body = try wire.read(a, &input.interface) orelse return 0;
+        const msg = std.json.parseFromSliceLeaky(Value, a, body, .{}) catch {
+            try reject(a, w, null, -32700, "Parse error");
+            continue;
+        };
+        if (msg != .object) {
+            try reject(a, w, null, -32600, "Invalid request");
+            continue;
+        }
+        const id = msg.object.get("id");
+        const name = msg.object.get("method") orelse continue;
+        if (name != .string) {
+            try reject(a, w, id, -32600, "Invalid method");
+            continue;
+        }
+        const method = name.string;
+        if (id != null) {
+            if (state == .fresh and eql(u8, method, "initialize")) {
+                state = .running;
+                var capability = msg;
+                for ([_]Str{ "params", "capabilities", "workspace", "didChangeWatchedFiles", "dynamicRegistration" }) |key| {
+                    if (capability != .object) break;
+                    capability = capability.object.get(key) orelse break;
+                } else register_watch = capability == .bool and capability.bool;
+                try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = .{ .capabilities = .{
+                    .positionEncoding = "utf-16",
+                    .textDocumentSync = .{ .openClose = true, .change = 1, .save = true },
+                } } });
+            } else if (state == .fresh) {
+                try reject(a, w, id, -32002, "Server not initialized");
+            } else if (state == .shutdown or eql(u8, method, "initialize")) {
+                try reject(a, w, id, -32600, "Invalid request");
+            } else if (eql(u8, method, "shutdown")) {
+                state = .shutdown;
+                try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = null });
+            } else try reject(a, w, id, -32601, "Method not found");
+            continue;
+        }
+        if (eql(u8, method, "exit")) return if (state == .shutdown) 0 else 1;
+        if (state != .running) continue;
+        if (register_watch and eql(u8, method, "initialized")) {
+            register_watch = false;
+            try wire.send(a, w, .{ .jsonrpc = "2.0", .id = "watch", .method = "client/registerCapability", .params = .{ .registrations = .{.{
+                .id = "flint-project",
+                .method = "workspace/didChangeWatchedFiles",
+                .registerOptions = .{ .watchers = .{ .{ .globPattern = "**/flint.toml" }, .{ .globPattern = "**/src/**/*.fl" }, .{ .globPattern = "**/*.h" } } },
+            }} } });
+        } else if (eql(u8, method, "workspace/didChangeWatchedFiles")) {
+            var it = projects.iterator();
+            while (it.next()) |entry| try entry.value_ptr.check(a, w, entry.key_ptr.*, null);
+        } else if (std.mem.cutPrefix(u8, method, "textDocument/")) |suffix| {
+            const action = std.meta.stringToEnum(Action, suffix) orelse continue;
+            const params = std.json.parseFromValueLeaky(Params, a, msg.object.get("params") orelse continue, .{ .ignore_unknown_fields = true }) catch continue;
+            try update(io, a, w, &projects, action, params);
+        }
+    }
+}

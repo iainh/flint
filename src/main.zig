@@ -37,6 +37,7 @@ const overview =
     \\  clean      Remove generated project files
     \\  watch      Rebuild after source changes
     \\  editor     Check unsaved edits over standard input
+    \\  lsp        Run the language server over standard input and output
     \\  interpret  Evaluate the checked program
     \\  core       Print Core IR
     \\  owned      Print Owned IR
@@ -53,7 +54,7 @@ fn help(command: Str) Str {
     if (eql(u8, command, "run")) return "usage: flint run [--release] [-- args...]\n";
     if (eql(u8, command, "watch")) return "usage: flint watch [--stdio] [--lib [--header]]\n";
     inline for (.{ "editor", "check" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ " [--lib]\n";
-    inline for (.{ "clean", "interpret", "core", "owned" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ "\n";
+    inline for (.{ "clean", "interpret", "core", "owned", "lsp" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ "\n";
     return overview;
 }
 
@@ -73,7 +74,7 @@ fn dispatch(init: std.process.Init) !u8 {
     if (args.len < 2) return usage("");
     const command = args[1];
     if (args.len == 2 and eql(u8, command, "--version")) {
-        try std.Io.File.stdout().writeStreamingAll(init.io, "flint 0.18.5\n");
+        try std.Io.File.stdout().writeStreamingAll(init.io, "flint 0.19.0\n");
         return 0;
     }
     if (args.len <= 3 and eql(u8, args[args.len - 1], "--help")) {
@@ -81,6 +82,10 @@ fn dispatch(init: std.process.Init) !u8 {
         if (args.len == 3 and eql(u8, text, overview)) return usage("");
         try std.Io.File.stdout().writeStreamingAll(init.io, text);
         return 0;
+    }
+    if (eql(u8, command, "lsp")) {
+        if (args.len != 2) return unexpected(command, args[2]);
+        return @import("lsp.zig").serve(init.io);
     }
     const new = eql(u8, command, "new");
     if (new or eql(u8, command, "init")) {

@@ -68,6 +68,11 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     const tests = b.step("test", "Run compiler, runtime and integration tests");
     tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = compiler })).step);
+    tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/lsp_wire.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) })).step);
     const runtime_tests = b.addExecutable(.{ .name = "runtime-tests", .root_module = b.createModule(.{
         .target = target,
         .optimize = optimize,
@@ -133,7 +138,7 @@ pub fn build(b: *std.Build) void {
         "tests/tasks.py",         "tests/args.py",          "tests/lookup.py",
         "tests/clock.py",         "tests/projects.py",      "tests/clean.py",
         "tests/relink.py",        "tests/ranges.py",        "tests/generic_types.py",
-        "tests/generic_tasks.py", "tests/stdlib.py",
+        "tests/generic_tasks.py", "tests/stdlib.py",        "tests/lsp.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);

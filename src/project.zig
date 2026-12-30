@@ -21,6 +21,7 @@ const Parsed = struct {
     source: ?Source = null,
     module: anyerror!m.Module = error.Unparsed,
     message: Str = "",
+    location: ?m.Loc = null,
 
     fn parse(self: *Parsed, input: Source) void {
         self.arena.deinit();
@@ -29,6 +30,7 @@ const Parsed = struct {
         var d = m.Diagnostic{ .allocator = a };
         self.module = self.parseOwned(a, &d, input);
         self.message = d.message;
+        self.location = d.location;
     }
 
     fn parseOwned(self: *Parsed, a: Allocator, d: *m.Diagnostic, input: Source) !m.Module {
@@ -68,8 +70,14 @@ pub const Snapshot = struct {
     // Directory iteration order isn't stable. Sort before assigning IDs so
     // neither the printer nor the object depends on checkout creation order.
     pub fn read(a: Allocator, io: std.Io) !Snapshot {
+        return readWithBuffers(a, io, .empty);
+    }
+
+    // Merge all open files in one pass, including new files that haven't
+    // been saved yet. Never read a shadowed file or sort per buffer.
+    pub fn readWithBuffers(a: Allocator, io: std.Io, buffers: std.StringHashMapUnmanaged(Str)) !Snapshot {
         const cwd = std.Io.Dir.cwd();
-        const manifest = try readManifest(a, io);
+        const manifest = buffers.get("flint.toml") orelse try readManifest(a, io);
         var dir = cwd.openDir(io, "src", .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound => return error.MissingSourceDirectory,
             else => return err,
@@ -78,9 +86,18 @@ pub const Snapshot = struct {
         var walker = try dir.walk(a);
         defer walker.deinit();
         var files: std.ArrayList(Source) = .empty;
+        var it = buffers.iterator();
+        while (it.next()) |entry| {
+            const path = entry.key_ptr.*;
+            if (eql(u8, path, "flint.toml")) continue;
+            try validatePath(path);
+            try files.append(a, .{ .path = path, .text = entry.value_ptr.* });
+        }
         while (try walker.next(io)) |e| {
             if (e.kind != .file or !std.mem.endsWith(u8, e.path, ".fl")) continue;
-            try files.append(a, .{ .path = try std.fmt.allocPrint(a, "src/{s}", .{e.path}), .text = try dir.readFileAlloc(io, e.path, a, .limited(std.math.maxInt(u32))) });
+            const path = try std.fmt.allocPrint(a, "src/{s}", .{e.path});
+            if (buffers.contains(path)) continue;
+            try files.append(a, .{ .path = path, .text = try dir.readFileAlloc(io, e.path, a, .limited(std.math.maxInt(u32))) });
         }
         std.mem.sort(Source, files.items, {}, Source.less);
         return .{ .manifest = manifest, .files = files.items };
@@ -92,12 +109,16 @@ pub const Snapshot = struct {
         return true;
     }
 
-    pub fn withOverlay(s: Snapshot, a: Allocator, edit: Overlay) !Snapshot {
-        const path = edit.path orelse return if (edit.text == null) s else error.MissingPath;
-        const text = edit.text orelse return error.MissingText;
+    fn validatePath(path: Str) !void {
         if (!std.mem.startsWith(u8, path, "src/") or !std.mem.endsWith(u8, path, ".fl")) return error.InvalidPath;
         var parts = std.mem.splitScalar(u8, path, '/');
         while (parts.next()) |part| if (part.len == 0 or eql(u8, part, ".") or eql(u8, part, "..")) return error.InvalidPath;
+    }
+
+    pub fn withOverlay(s: Snapshot, a: Allocator, edit: Overlay) !Snapshot {
+        const path = edit.path orelse return if (edit.text == null) s else error.MissingPath;
+        const text = edit.text orelse return error.MissingText;
+        try validatePath(path);
         var files: std.ArrayList(Source) = .empty;
         for (s.files) |file| if (!eql(u8, file.path, path)) try files.append(a, file);
         try files.append(a, .{ .path = path, .text = text });
@@ -132,6 +153,8 @@ pub const Snapshot = struct {
         for (syntax.files, 0..) |slot, i| {
             modules[i] = slot.module catch |err| {
                 d.message = try a.dupe(u8, slot.message);
+                d.location = slot.location;
+                if (d.location) |*loc| loc.path = d.message[0..loc.path.len];
                 return err;
             };
             try ids.put(modules[i].name, i);

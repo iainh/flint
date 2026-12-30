@@ -27,6 +27,7 @@ pub const Action = enum { build, run, interpret, core, owned, check };
 pub const Report = struct {
     ok: bool = true,
     diagnostic: m.Str = "",
+    location: ?m.Loc = null,
     status: u8 = 0,
     parsed: usize = 0,
     functions: usize = 0,
@@ -99,6 +100,7 @@ pub const Session = struct {
             report.ok = false;
             report.status = 1;
             report.diagnostic = if (d.message.len != 0) d.message else @errorName(err);
+            report.location = d.location;
         };
         report.parsed = self.syntax.parsed;
         report.bytes_written += self.cache.bytes_written;
