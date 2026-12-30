@@ -188,9 +188,15 @@ fn box(g: Gen, tag: Int, ts: List(core.Ty), vs: List(String)) -> Value {
   let count = list.fold(ts, 0, fn(n, _) { n + 1 })
   case count > 64 {
     True -> Value(fail(g, "box exceeds 64 fields"), "")
-    False -> {
-      let array = case count { 0 -> Value(g, "null") _ -> assign(g, string.concat("alloca i64, i64 ", num(count))) }
-      case array {
+    False -> case count {
+      // src/llvm_backend.zig: a constructor without fields needs no heap.
+      // The immortal header matches rt.h, so copies and drops ignore it.
+      0 -> {
+        let id = string.concat("@.box", num(tag))
+        let data = join([id, " = private constant [3 x i64] [i64 -1, i64 0, i64 ", num(tag), "], align 8"])
+        Value(once(g, id, data), join(["ptrtoint (ptr ", id, " to i64)"]))
+      }
+      _ -> case assign(g, string.concat("alloca i64, i64 ", num(count))) {
         Value(out, base) -> case store(out, base, vs, 0) {
           Value(end, n) -> assign(end, join(["call i64 @fl_make(i64 ", num(tag), ", i64 ", n, ", i64 ", num(mask(ts)), ", ptr ", base, ")"]))
         }
@@ -203,6 +209,46 @@ fn arithmetic(op: syntax.Op) -> String {
   case op {
     syntax.Add -> "add" syntax.Sub -> "sub" syntax.Mul -> "mul" syntax.Div -> "div" syntax.Rem -> "rem"
     _ -> ""
+  }
+}
+
+// src/llvm_backend.zig: split the block at each check so the optimizer
+// can keep the test in a register and the trap out of the loop.
+fn check(g: Gen, s: Scope, loc: syntax.Loc, bad: String, reason: String) -> Gen {
+  case s { Scope(_, _, path, _) -> case loc { syntax.Loc(l, c) -> case fresh(g, "trap") {
+    Value(out, trap) -> case fresh(out, "ok") {
+      Value(end, ok) -> line(end, join(["br i1 ", bad, ", label %", trap, ", label %", ok, "\n", trap,
+        ":\ncall void @fl_trap(ptr ", path, ", i64 ", num(l), ", i64 ", num(c), ", ptr ", reason,
+        ")\nunreachable\n", ok, ":"]))
+    }
+  } } }
+}
+
+fn overflow(g: Gen, s: Scope, loc: syntax.Loc, op: String, a: String, b: String) -> Value {
+  case assign(g, join(["call {i64,i1} @llvm.s", op, ".with.overflow.i64(i64 ", a, ", i64 ", b, ")"])) {
+    Value(out, pair) -> case assign(out, join(["extractvalue {i64,i1} ", pair, ", 1"])) {
+      Value(next, bad) -> assign(check(next, s, loc, bad, "@.overflow"), join(["extractvalue {i64,i1} ", pair, ", 0"]))
+    }
+  }
+}
+
+// LLVM LangRef: sdiv and srem are undefined for a zero divisor and for
+// MIN/-1. The quotient must trap. The remainder is zero, so divide by one.
+fn division(g: Gen, s: Scope, loc: syntax.Loc, op: String, a: String, b: String) -> Value {
+  let reason = case op { "div" -> "@.div_zero" _ -> "@.rem_zero" }
+  case assign(g, join(["icmp eq i64 ", b, ", 0"])) {
+    Value(out, zero) -> case assign(check(out, s, loc, zero, reason), join(["icmp eq i64 ", b, ", -1"])) {
+      Value(next, minus) -> case op {
+        "div" -> case assign(next, join(["icmp eq i64 ", a, ", -9223372036854775808"])) {
+          Value(more, min) -> case assign(more, join(["and i1 ", min, ", ", minus])) {
+            Value(end, bad) -> assign(check(end, s, loc, bad, "@.overflow"), join(["sdiv i64 ", a, ", ", b]))
+          }
+        }
+        _ -> case assign(next, join(["select i1 ", minus, ", i64 1, i64 ", b])) {
+          Value(end, divisor) -> assign(end, join(["srem i64 ", a, ", ", divisor]))
+        }
+      }
+    }
   }
 }
 
@@ -222,13 +268,10 @@ fn binary(g: Gen, s: Scope, loc: syntax.Loc, op: syntax.Op, t: core.Ty, a: Strin
       }
     }
     // DESIGN §14: keep every check, including overflow in an intermediate
-    // result. The runtime handles the distinct MIN/-1 and MIN%-1 cases.
-    operation -> case s {
-      Scope(_, _, path, _) -> case loc {
-        syntax.Loc(l, c) -> assign(g, join(["call i64 @fl_", operation, "(i64 ", a, ", i64 ", b,
-          ", ptr ", path, ", i64 ", num(l), ", i64 ", num(c), ")"]))
-      }
-    }
+    // result that the program goes on to discard.
+    "div" -> division(g, s, loc, "div", a, b)
+    "rem" -> division(g, s, loc, "rem", a, b)
+    operation -> overflow(g, s, loc, operation, a, b)
   }
 }
 
@@ -497,7 +540,11 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     "declare i64 @fl_make(i64, i64, i64, ptr)", "declare i64 @fl_tag(i64)",
     "declare i64 @fl_field(i64, i64)", "declare i64 @fl_field_borrow(i64, i64)",
     "declare i64 @fl_str_eq(i64, i64)", "declare i64 @fl_str_eq_borrow(i64, i64)",
-    ..list.map(["add", "sub", "mul", "div", "rem"], fn(op) { join(["declare i64 @fl_", op, "(i64, i64, ptr, i64, i64)"]) })]
+    "declare void @fl_trap(ptr, i64, i64, ptr) cold noreturn",
+    "@.overflow = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\"",
+    "@.div_zero = private unnamed_addr constant [17 x i8] c\"division by zero\\00\"",
+    "@.rem_zero = private unnamed_addr constant [18 x i8] c\"remainder by zero\\00\"",
+    ..list.map(["add", "sub", "mul"], fn(op) { join(["declare {i64,i1} @llvm.s", op, ".with.overflow.i64(i64, i64)"]) })]
   let start = Gen(0, [], runtime, [], ["fl_str_eq"], "")
   let generated = list.fold(functions, start, fn(g, f) {
     case live.function(f) {

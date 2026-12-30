@@ -3,39 +3,6 @@
 // src/sema.zig lowers println_int to these two consuming calls.
 Word fl_println_int(Word value) { return fl_println(fl_to_string(value)); }
 
-// src/llvm_backend.zig: check signed arithmetic before using the result.
-// Clang's checked arithmetic builtins define the overflow case, unlike C +,-,*.
-Word fl_add(Word a, Word b, const char *path, Word line, Word col) {
-    Word value;
-    if (__builtin_add_overflow(a, b, &value)) fl_trap(path, line, col, "integer overflow");
-    return value;
-}
-
-Word fl_sub(Word a, Word b, const char *path, Word line, Word col) {
-    Word value;
-    if (__builtin_sub_overflow(a, b, &value)) fl_trap(path, line, col, "integer overflow");
-    return value;
-}
-
-Word fl_mul(Word a, Word b, const char *path, Word line, Word col) {
-    Word value;
-    if (__builtin_mul_overflow(a, b, &value)) fl_trap(path, line, col, "integer overflow");
-    return value;
-}
-
-Word fl_div(Word a, Word b, const char *path, Word line, Word col) {
-    if (!b) fl_trap(path, line, col, "division by zero");
-    if (a == INT64_MIN && b == -1) fl_trap(path, line, col, "integer overflow");
-    return a / b;
-}
-
-Word fl_rem(Word a, Word b, const char *path, Word line, Word col) {
-    if (!b) fl_trap(path, line, col, "remainder by zero");
-    // C11 §6.5.5: even % is undefined when the quotient cannot fit.
-    if (b == -1) return 0;
-    return a % b;
-}
-
 // src/task_map.c gives invoke an owned copy of the closure and one item.
 // Field zero is the uncounted code pointer. Its callee consumes both words
 // and can read the captured environment from the remaining fields.
