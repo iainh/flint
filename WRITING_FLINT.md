@@ -304,6 +304,14 @@ The square brackets make a list. All its elements have the same type. Here thatâ
 
 What would `total([])` give you? Try it in place of `total(evening)`. With no items, `list.fold` never calls the function, so you get the starting value, `0`.
 
+If you only need the total, you can skip building `lengths`. Replace the body of `total` with this line:
+
+```flint
+  list.map_fold(items, 0, minutes, fn(sum, length) { sum + length })
+```
+
+`list.map_fold` calls `minutes` on the first item, adds that length to the total and then moves to the next item. It makes one pass and returns `0` for an empty list. If both functions print, youâ€™ll see their output alternate. Flint never combines separate `list.map` and `list.fold` calls automatically: in the original version, every call to `minutes` finishes before the first addition.
+
 ### Add a short film
 
 Keep the line that defines `evening`. Replace the print call in `main` with these lines:

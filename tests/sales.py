@@ -61,6 +61,16 @@ fn print_map(items: List(Int)) -> Nil {
   io.println(list.fold(words, "L", fn(acc, x) { string.concat(acc, x) }))
 }
 
+fn print_map_fold(items: List(Int)) -> Nil {
+  io.println(list.map_fold(items, "M", fn(x) {
+    io.println_int(x)
+    int.to_string(x)
+  }, fn(acc, word) {
+    io.println(acc)
+    string.concat(acc, word)
+  }))
+}
+
 pub fn main() -> Nil {
   let tail = [2, ..[7, ..[]]]
   let left = [4, ..tail]
@@ -69,13 +79,15 @@ pub fn main() -> Nil {
   print_map([])
   print_map([6])
   print_map(right)
+  print_map_fold([])
+  print_map_fold(left)
   io.println(list.fold_right(right, "R", fn(acc, x) { string.concat(acc, int.to_string(x)) }))
   io.println(digits(tail))
   io.println(digits([]))
 }
 ''')
         self.compare(':724\nL\n6\nL6\n9\n3\n6\n1\n8\n5\n4\n2\n7\n'
-                     'L936185427\nR724581639\n:27\n:\n', pure=True)
+                     'L936185427\nM\n4\nM\n2\nM4\n7\nM42\nM427\nR724581639\n:27\n:\n', pure=True)
 
     def test_deep_traversal(self):
         # Enough frames to overflow the default Linux stack without tail calls.
@@ -91,9 +103,10 @@ pub fn main() -> Nil {
   let xs = range(100000, [])
   let ys = list.map(xs, fn(x) { x + 1 })
   io.println_int(list.fold(ys, 0, fn(sum, x) { sum + x }))
+  io.println_int(list.map_fold(xs, 0, fn(x) { x + 1 }, fn(sum, x) { sum + x }))
 }
 ''')
-        self.compare('5000150000\n', pure=True)
+        self.compare('5000150000\n5000150000\n', pure=True)
 
 
 if __name__ == '__main__':

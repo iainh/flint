@@ -66,9 +66,12 @@ fn visit(graph: Dict(String, List(String)), walk: Walk, name: String) -> Walk {
   } }
 }
 
+fn function_name(f: syntax.Function) -> String {
+  case f { syntax.Function(_, n, _, _, _, _, _) -> n }
+}
+
 pub fn order(items: List(syntax.Function)) -> List(List(syntax.Function)) {
-  let names = list.map(items, fn(f) { case f { syntax.Function(_, n, _, _, _, _, _) -> n } })
-  let all = list.fold(names, set.new(key.string()), set.insert)
+  let all = list.map_fold(items, set.new(key.string()), function_name, set.insert)
   let functions = list.fold(items, dict.new(key.string()), fn(acc, f) {
     case f { syntax.Function(_, n, _, _, _, _, _) -> dict.insert(acc, n, f) }
   })
@@ -81,7 +84,7 @@ pub fn order(items: List(syntax.Function)) -> List(List(syntax.Function)) {
   })
   case graph { Graph(forward, back) -> {
     let start = Walk(set.new(key.string()), [])
-    let pass = list.fold(names, start, fn(w, n) { visit(forward, w, n) })
+    let pass = list.map_fold(items, start, function_name, fn(w, n) { visit(forward, w, n) })
     case pass { Walk(_, roots) -> {
       let groups = list.fold(roots, Groups(set.new(key.string()), []), fn(acc, root) {
         case acc { Groups(seen, result) -> case visit(back, Walk(seen, []), root) {
