@@ -1,0 +1,73 @@
+import flint/bytes
+import flint/fs
+import flint/list
+import flint/path
+import flint/result
+import flint/string
+import lexer
+import parser
+import syntax
+
+// src/sema.zig supplies io and int without source files. Parsing their
+// signatures here lets ordinary name resolution and inference check calls.
+fn declarations(name: String, text: String) -> Result(syntax.Module, String) {
+  parser.library(name, lexer.scan(bytes.from_string(text)))
+}
+
+// src/specialize.zig defines these layouts. Declaration order is part of
+// the C ABI: Result.Ok and the empty list have tag zero. The parser uses
+// unspellable names for list syntax so user constructors cannot shadow it.
+fn builtins() -> Result(syntax.Module, String) {
+  let text = "pub type Result(a, e) { Ok(a) Error(e) }
+    pub type List(a) { Nil Cons(a, List(a)) }
+    pub type Key(k) { KeyPolicy(@no_suspend fn(k, k) -> Bool, @no_suspend fn(k) -> Int) }
+    pub type Dict(k, v) { DictRoot(Key(k), Trie(k, v)) }
+    pub type Trie(k, v) { Empty Branch(Trie(k, v), Trie(k, v)) Entry(Int, k, v, Trie(k, v)) }
+    pub type Set(k) { SetRoot(Dict(k, Bool)) }"
+  use tree <- result.try(declarations("builtin", text))
+  case tree {
+    syntax.Module(name, imports, data, functions) -> {
+      let types = list.map(data, fn(item) {
+        case item {
+          syntax.Data(at, "List", public, params, variants) -> {
+            let renamed = list.map(variants, fn(v) {
+              case v { syntax.Variant(loc, id, fields) -> syntax.Variant(loc, string.concat("List$", id), fields) }
+            })
+            syntax.Data(at, "List", public, params, renamed)
+          }
+          _ -> item
+        }
+      })
+      Ok(syntax.Module(name, imports, types, functions))
+    }
+  }
+}
+
+@native_only pub fn load(root: String, modules: List(syntax.Module)) -> Result(List(syntax.Module), String) {
+  use data <- result.try(builtins())
+  use numbers <- result.try(declarations("int", "@no_suspend pub fn parse(text: String) -> Result(Int, String) {}
+    @no_suspend pub fn to_string(value: Int) -> String {}"))
+  use output <- result.try(declarations("io", "pub fn read_line() -> Result(String, String) {}
+    pub fn print(text: String) -> Nil {}
+    pub fn println(text: String) -> Nil {}
+    pub fn eprintln(text: String) -> Nil {}
+    pub fn println_int(value: Int) -> Nil {}"))
+  read(path.join(root, "src"), ["args", "array", "bytes", "dict", "fs", "key", "list", "path",
+    "process", "result", "set", "string", "task", "writer"], [data, numbers, output, ..modules])
+}
+
+fn read(dir: String, names: List(String), modules: List(syntax.Module)) -> Result(List(syntax.Module), String) {
+  case names {
+    [] -> Ok(modules)
+    [name, ..rest] -> {
+      let file = path.join(dir, string.concat(name, ".fl"))
+      case fs.read(file) {
+        Error(e) -> Error(file |> string.concat(": ") |> string.concat(e))
+        Ok(data) -> case parser.library(name, lexer.scan(data)) {
+          Error(e) -> Error(e)
+          Ok(tree) -> read(dir, rest, [tree, ..modules])
+        }
+      }
+    }
+  }
+}

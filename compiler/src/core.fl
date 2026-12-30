@@ -1,0 +1,24 @@
+import syntax
+
+// Types use canonical module paths, e.g. syntax.Module, flint/bytes.Bytes.
+// Built-in types such as List and Result keep their unqualified names.
+pub type Ty { Con(String, List(Ty)) Var(String) Fn(List(Ty), Ty) }
+pub type Param { Param(String, Ty) }
+pub type Fun { Fun(String, List(Param), Ty, Expr) }
+pub type Expr { Expr(syntax.Loc, Ty, Node) }
+pub type Node {
+  Number(Int)
+  Text(String)
+  Local(String)
+  Global(String)
+  Direct(String, List(Expr))
+  Apply(Expr, List(Expr))
+  Make(Int, List(Expr))
+  Binary(syntax.Op, Expr, Expr)
+  Neg(Expr)
+  Let(String, Expr, Expr)
+  Lambda(List(Param), Expr)
+  Match(Expr, List(Arm))
+}
+pub type Arm { Arm(Pat, Expr) }
+pub type Pat { Bind(String, Ty) Exact(Int) Literal(String) Tag(Int, List(Pat)) }

@@ -54,7 +54,7 @@ fn declarations(ts: lexer.Cursor, name: String, tasks: Bool, imports: List(synta
               Ok(syntax.Parsed(item, tail)) -> declarations(tail, name, tasks, imports, [item, ..data], functions)
             }
           }
-          "fn" -> case function(syntax.rest(start), tasks, public, attrs) {
+          "fn" -> case function(syntax.rest(start), tasks, public, attrs, string.starts_with(name, "flint/")) {
             Error(e) -> Error(e)
             Ok(syntax.Parsed(item, tail)) -> declarations(tail, name, tasks, imports, data, [item, ..functions])
           }
@@ -65,16 +65,26 @@ fn declarations(ts: lexer.Cursor, name: String, tasks: Bool, imports: List(synta
   }
 }
 
-fn function(ts: lexer.Cursor, tasks: Bool, public: Bool, attrs: syntax.Attributes) -> Result(syntax.Parsed(syntax.Function), syntax.Problem) {
+// parse rejects the reserved prefix before reaching declarations. Only
+// the compiler's own library loader can enable public runtime stubs.
+pub fn library(name: String, ts: lexer.Cursor) -> Result(syntax.Module, String) {
+  let id = string.concat("flint/", name)
+  case declarations(ts, id, False, [], [], []) {
+    Ok(tree) -> Ok(tree)
+    Error(issue) -> Error(syntax.diagnostic(id, issue))
+  }
+}
+
+fn function(ts: lexer.Cursor, tasks: Bool, public: Bool, attrs: syntax.Attributes, trusted: Bool) -> Result(syntax.Parsed(syntax.Function), syntax.Problem) {
   case syntax.kind(ts) {
     "name" -> case types.params(syntax.rest(ts), 0) {
       Error(e) -> Error(e)
       Ok(syntax.Many(params, tail)) -> case syntax.text(tail) {
         "->" -> case types.ref(syntax.rest(tail), 0) {
           Error(e) -> Error(e)
-          Ok(syntax.Parsed(ret, body)) -> finish(ts, tasks, public, attrs, params, syntax.Explicit(ret), body)
+          Ok(syntax.Parsed(ret, body)) -> finish(ts, tasks, public, attrs, params, syntax.Explicit(ret), body, trusted)
         }
-        _ -> finish(ts, tasks, public, attrs, params, syntax.Inferred, tail)
+        _ -> finish(ts, tasks, public, attrs, params, syntax.Inferred, tail, trusted)
       }
     }
     _ -> Error(syntax.problem(ts, "expected a name"))
@@ -82,12 +92,15 @@ fn function(ts: lexer.Cursor, tasks: Bool, public: Bool, attrs: syntax.Attribute
 }
 
 fn finish(start: lexer.Cursor, tasks: Bool, public: Bool, attrs: syntax.Attributes, params: List(syntax.Param),
-          annotation: syntax.Annotation, body: lexer.Cursor) -> Result(syntax.Parsed(syntax.Function), syntax.Problem) {
+          annotation: syntax.Annotation, body: lexer.Cursor, trusted: Bool) -> Result(syntax.Parsed(syntax.Function), syntax.Problem) {
   // src/parser.zig accepts a private native stub at the syntax stage.
   // The later foreign import pass checks which modules may supply one.
-  let stub = case attrs {
-    syntax.Attributes(True, True, _) -> public == False
-    _ -> False
+  let stub = case trusted {
+    True -> True
+    False -> case attrs {
+      syntax.Attributes(True, True, _) -> public == False
+      _ -> False
+    }
   }
   case expr.block(body, 0, tasks, stub) {
     Error(e) -> Error(e)
