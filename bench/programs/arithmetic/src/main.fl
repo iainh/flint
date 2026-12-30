@@ -1,0 +1,23 @@
+import flint/int
+import flint/io
+
+fn checksum(n: Int, total: Int) -> Int {
+  case n {
+    0 -> total
+    _ -> {
+      let term = case n % 3 {
+        0 -> 2 * n
+        1 -> n
+        _ -> 3 * n
+      }
+      checksum(n - 1, (total + term) % 1000000007)
+    }
+  }
+}
+
+pub fn main() -> Int {
+  // Each triple contributes (3k + 1) + 3(3k + 2) + 2(3k + 3) = 18k + 13.
+  // For m = 5000000 triples, (9m² + 4m) mod 1000000007 = 18425000.
+  io.println(int.to_string(checksum(15000000, 0)))
+  0
+}

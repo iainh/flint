@@ -1,0 +1,28 @@
+import flint/int
+import flint/io
+import flint/list
+
+fn range(n: Int, items: List(Int)) -> List(Int) {
+  case n {
+    0 -> items
+    _ -> range(n - 1, [n, ..items])
+  }
+}
+
+fn sum_rounds(items: List(Int), round: Int, total: Int) -> Int {
+  case round {
+    0 -> total
+    _ -> {
+      let scaled = list.map(items, fn(item) { item * round })
+      let next = list.fold(scaled, total, fn(acc, item) { acc + item })
+      sum_rounds(items, round - 1, next)
+    }
+  }
+}
+
+pub fn main() -> Int {
+  // Sum of all item × round products: (1 + ... + 1000) × (1 + ... + 650)
+  // = 500500 × 211575 = 105893287500.
+  io.println(int.to_string(sum_rounds(range(1000, []), 650, 0)))
+  0
+}
