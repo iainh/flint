@@ -1,0 +1,532 @@
+import core
+import flint/bytes
+import flint/int
+import flint/key
+import flint/list
+import flint/set
+import flint/string
+import flint/writer
+import intrinsic
+import live
+import syntax
+
+// rt.h: every value crosses a call as a Word. A local names an SSA
+// operand, not a stack slot. Its type decides whether it owns a reference.
+type Local { Local(String, core.Ty, String) }
+type Scope { Scope(Set(String), String, String, List(Local)) }
+type Job { Job(String, String, List(Local), List(core.Param), core.Expr) }
+// Instructions accumulate in reverse order. Keep globals separate so a
+// literal or a lifted lambda can be discovered in the middle of a block.
+type Gen { Gen(Int, List(String), List(String), List(Job), List(String), String) }
+type Value { Value(Gen, String) }
+type Args { Args(Gen, List(String)) }
+type Bindings { Bindings(Gen, List(Local)) }
+
+fn join(parts: List(String)) -> String {
+  writer.finish(list.fold(parts, writer.new(), writer.write))
+}
+
+fn comma(parts: List(String)) -> String {
+  case parts {
+    [] -> ""
+    [x, ..xs] -> writer.finish(list.fold(xs, writer.write(writer.new(), x), fn(w, s) {
+      w |> writer.write(", ") |> writer.write(s)
+    }))
+  }
+}
+
+fn word(s: String) -> String { string.concat("i64 ", s) }
+fn num(i: Int) -> String { int.to_string(i) }
+fn ty(e: core.Expr) -> core.Ty { case e { core.Expr(_, t, _) -> t } }
+fn locals(s: Scope) -> List(Local) { case s { Scope(_, _, _, env) -> env } }
+fn extend(s: Scope, env: List(Local)) -> Scope {
+  case s { Scope(names, self, path, _) -> Scope(names, self, path, env) }
+}
+
+fn line(g: Gen, text: String) -> Gen {
+  case g { Gen(i, code, data, jobs, decls, err) -> Gen(i, [text, ..code], data, jobs, decls, err) }
+}
+
+fn global(g: Gen, text: String) -> Gen {
+  case g { Gen(i, code, data, jobs, decls, err) -> Gen(i, code, [text, ..data], jobs, decls, err) }
+}
+
+fn fail(g: Gen, message: String) -> Gen {
+  case g {
+    Gen(i, code, data, jobs, decls, "") -> Gen(i, code, data, jobs, decls, message)
+    _ -> g
+  }
+}
+
+fn fresh(g: Gen, prefix: String) -> Value {
+  case g {
+    Gen(i, code, data, jobs, decls, err) -> Value(Gen(i + 1, code, data, jobs, decls, err), string.concat(prefix, num(i)))
+  }
+}
+
+fn assign(g: Gen, rhs: String) -> Value {
+  case fresh(g, "%v") { Value(out, v) -> Value(line(out, join([v, " = ", rhs])), v) }
+}
+
+fn call(g: Gen, callee: String, args: List(String)) -> Value {
+  assign(g, join(["call i64 ", callee, "(", comma(list.map(args, word)), ")"]))
+}
+
+fn drop(g: Gen, t: core.Ty, v: String) -> Gen {
+  case live.managed(t) { False -> g True -> line(g, join(["call void @fl_drop(i64 ", v, ")"])) }
+}
+
+fn take(g: Gen, local: Local, after: List(String)) -> Value {
+  case local {
+    Local(name, t, v) -> case live.managed(t) {
+      False -> Value(g, v)
+      True -> case live.has(after, name) { True -> call(g, "@fl_copy", [v]) False -> Value(g, v) }
+    }
+  }
+}
+
+fn lookup(env: List(Local), name: String) -> Result(Local, String) {
+  case env {
+    [] -> Error(string.concat("unknown local: ", name))
+    [Local(n, t, v), ..xs] -> case n == name { True -> Ok(Local(n, t, v)) False -> lookup(xs, name) }
+  }
+}
+
+fn symbol(name: String) -> String {
+  case name { "main.main" -> "@fl_main" _ -> join(["@\"fl.", name, "\""]) }
+}
+
+fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) -> Value {
+  case s {
+    Scope(names, _, _, _) -> case set.contains(names, name) {
+      True -> Value(g, symbol(name))
+      False -> case intrinsic.symbol(name, args, result) {
+        Error(e) -> Value(fail(g, e), "")
+        Ok(c) -> case g {
+          Gen(i, code, data, jobs, decls, err) -> {
+            let callee = string.concat("@", c)
+            case live.has(decls, c) {
+              True -> Value(g, callee)
+              False -> {
+                let declaration = join(["declare i64 ", callee, "(", comma(list.map(args, fn(_) { "i64" })), ")"])
+                Value(Gen(i, code, [declaration, ..data], jobs, [c, ..decls], err), callee)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Escape bytes, not Unicode scalars. LLVM's \XX syntax also handles
+// embedded NULs, double quotes and backslashes without changing length.
+fn hex(n: Int) -> String {
+  case string.slice("0123456789ABCDEF", n, 1) { Ok(s) -> s Error(_) -> "" }
+}
+
+fn escape(b: bytes.Bytes, i: Int, w: writer.Writer) -> String {
+  case bytes.get(b, i) {
+    Error(_) -> writer.finish(w)
+    Ok(x) -> escape(b, i + 1, w |> writer.write("\\") |> writer.write(hex(x / 16)) |> writer.write(hex(x % 16)))
+  }
+}
+
+fn constant(g: Gen, text: String, boxed: Bool) -> Value {
+  case fresh(g, "@s") {
+    Value(out, id) -> {
+      let n = string.byte_length(text)
+      let layout = join(["[", num(n + 1), " x i8]"])
+      let data = join([layout, " c\"", escape(bytes.from_string(text), 0, writer.new()), "\\00\""])
+      let prefix = string.concat(id, " = private unnamed_addr constant ")
+      case boxed {
+        False -> Value(global(out, string.concat(prefix, data)), id)
+        // Immortal header, zero mask and tag, length, then bytes (rt.h).
+        True -> Value(global(out, join([prefix, "{i64,i64,i64,i64,", layout,
+          "} {i64 -1,i64 0,i64 0,i64 ", num(n), ",", data, "}, align 8"])), join(["ptrtoint (ptr ", id, " to i64)"]))
+      }
+    }
+  }
+}
+
+fn arguments(g: Gen, s: Scope, args: List(core.Expr), after: List(String)) -> Args {
+  case args {
+    [] -> Args(g, [])
+    [x, ..xs] -> case expr(g, s, x, list.fold(xs, after, live.before), False) {
+      Value(out, v) -> case arguments(out, s, xs, after) { Args(end, vs) -> Args(end, [v, ..vs]) }
+    }
+  }
+}
+
+// Build from high bits down. The last doubling can set bit 63, which
+// Flint must represent as a negative signed word without overflowing.
+fn mask(ts: List(core.Ty)) -> Int {
+  case ts {
+    [] -> 0
+    [t, ..rest] -> {
+      let m = mask(rest)
+      let shifted = case m >= 4611686018427387904 {
+        True -> -9223372036854775808 + (m - 4611686018427387904) * 2
+        False -> m * 2
+      }
+      case live.managed(t) { True -> shifted + 1 False -> shifted }
+    }
+  }
+}
+
+fn store(g: Gen, base: String, vs: List(String), i: Int) -> Value {
+  case vs {
+    [] -> Value(g, num(i))
+    [v, ..rest] -> case assign(g, join(["getelementptr i64, ptr ", base, ", i64 ", num(i)])) {
+      Value(out, slot) -> store(line(out, join(["store i64 ", v, ", ptr ", slot])), base, rest, i + 1)
+    }
+  }
+}
+
+fn box(g: Gen, tag: Int, ts: List(core.Ty), vs: List(String)) -> Value {
+  let count = list.fold(ts, 0, fn(n, _) { n + 1 })
+  case count > 64 {
+    True -> Value(fail(g, "box exceeds 64 fields"), "")
+    False -> {
+      let array = case count { 0 -> Value(g, "null") _ -> assign(g, string.concat("alloca i64, i64 ", num(count))) }
+      case array {
+        Value(out, base) -> case store(out, base, vs, 0) {
+          Value(end, n) -> assign(end, join(["call i64 @fl_make(i64 ", num(tag), ", i64 ", n, ", i64 ", num(mask(ts)), ", ptr ", base, ")"]))
+        }
+      }
+    }
+  }
+}
+
+fn arithmetic(op: syntax.Op) -> String {
+  case op {
+    syntax.Add -> "add" syntax.Sub -> "sub" syntax.Mul -> "mul" syntax.Div -> "div" syntax.Rem -> "rem"
+    _ -> ""
+  }
+}
+
+fn binary(g: Gen, s: Scope, loc: syntax.Loc, op: syntax.Op, t: core.Ty, a: String, b: String) -> Value {
+  case arithmetic(op) {
+    "" -> case t {
+      core.Con("String", _) -> case call(g, "@fl_str_eq", [a, b]) {
+        Value(out, v) -> case op { syntax.Ne -> assign(out, join(["xor i64 ", v, ", 1"])) _ -> Value(out, v) }
+      }
+      _ -> {
+        let pred = case op {
+          syntax.Eq -> "eq" syntax.Ne -> "ne" syntax.Lt -> "slt" syntax.Le -> "sle" syntax.Gt -> "sgt" _ -> "sge"
+        }
+        case assign(g, join(["icmp ", pred, " i64 ", a, ", ", b])) {
+          Value(out, v) -> assign(out, join(["zext i1 ", v, " to i64"]))
+        }
+      }
+    }
+    // DESIGN §14: keep every check, including overflow in an intermediate
+    // result. The runtime handles the distinct MIN/-1 and MIN%-1 cases.
+    operation -> case s {
+      Scope(_, _, path, _) -> case loc {
+        syntax.Loc(l, c) -> assign(g, join(["call i64 @fl_", operation, "(i64 ", a, ", i64 ", b,
+          ", ptr ", path, ", i64 ", num(l), ", i64 ", num(c), ")"]))
+      }
+    }
+  }
+}
+
+fn guard(g: Gen, x: String, expected: String, miss: String) -> Gen {
+  case assign(g, join(["icmp eq i64 ", x, ", ", expected])) {
+    Value(out, cond) -> case fresh(out, "yes") {
+      Value(end, ok) -> line(end, join(["br i1 ", cond, ", label %", ok, ", label %", miss, "\n", ok, ":"]))
+    }
+  }
+}
+
+// DESIGN §14: a failed test must leave the original owner intact, with
+// no outstanding copies. All projections here borrow from the scrutinee.
+fn pattern(g: Gen, p: core.Pat, x: String, miss: String, acc: List(Local)) -> Bindings {
+  case p {
+    core.Bind("_", _) -> Bindings(g, acc)
+    core.Bind(name, t) -> Bindings(g, [Local(name, t, x), ..acc])
+    core.Exact(n) -> Bindings(guard(g, x, num(n), miss), acc)
+    core.Literal(text) -> case constant(g, text, True) {
+      Value(out, v) -> case call(out, "@fl_str_eq_borrow", [x, v]) {
+        Value(end, eq) -> Bindings(guard(end, eq, "1", miss), acc)
+      }
+    }
+    core.Tag(n, fields) -> case call(g, "@fl_tag", [x]) {
+      Value(out, tag) -> projections(guard(out, tag, num(n), miss), fields, x, miss, acc, 0)
+    }
+  }
+}
+
+fn projections(g: Gen, fields: List(core.Pat), x: String, miss: String, acc: List(Local), i: Int) -> Bindings {
+  case fields {
+    [] -> Bindings(g, acc)
+    [core.Bind("_", _), ..rest] -> projections(g, rest, x, miss, acc, i + 1)
+    [p, ..rest] -> case call(g, "@fl_field_borrow", [x, num(i)]) {
+      Value(out, v) -> case pattern(out, p, v, miss, acc) {
+        Bindings(end, more) -> projections(end, rest, x, miss, more, i + 1)
+      }
+    }
+  }
+}
+
+fn release_missing(g: Gen, env: List(Local), needed: List(String)) -> Gen {
+  list.fold(env, g, fn(out, local) {
+    case local {
+      Local(name, t, v) -> case live.has(needed, name) { True -> out False -> drop(out, t, v) }
+    }
+  })
+}
+
+fn branch(g: Gen, s: Scope, a: core.Arm, x: String, t: core.Ty, miss: String, used: List(String), after: List(String), tail: Bool) -> Value {
+  case a {
+    core.Arm(p, body) -> case pattern(g, p, x, miss, []) {
+      Bindings(out, bindings) -> {
+        let needed = live.free(body)
+        let retained = list.fold(bindings, out, fn(state, local) {
+          case take(state, local, needed) { Value(next, _) -> next }
+        })
+        // fl_copy returns the same word. The borrowed operands can now
+        // name the retained owners even after we release the container.
+        let keep = list.fold(live.arm(a), after, live.add)
+        let clean = list.fold(used, drop(retained, t, x), fn(state, name) {
+          case live.has(keep, name) {
+            True -> state
+            False -> case lookup(locals(s), name) {
+              Error(e) -> fail(state, e)
+              Ok(Local(_, kind, v)) -> drop(state, kind, v)
+            }
+          }
+        })
+        let env = list.fold(bindings, locals(s), fn(xs, item) { [item, ..xs] })
+        let later = list.fold(bindings, after, fn(xs, item) { case item { Local(n, _, _) -> live.without(xs, n) } })
+        expr(clean, extend(s, env), body, later, tail)
+      }
+    }
+  }
+}
+
+// A non-tail match needs one join slot. Tail arms return directly so a
+// recursive call remains adjacent to its ret, even inside nested cases.
+fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, t: core.Ty, used: List(String), after: List(String), slot: String, done: String) -> Value {
+  case items {
+    [] -> case slot {
+      "" -> Value(line(g, "unreachable"), "")
+      _ -> assign(line(g, join(["unreachable\n", done, ":"])), string.concat("load i64, ptr ", slot))
+    }
+    [a, ..rest] -> case fresh(g, "miss") {
+      Value(out, miss) -> case branch(out, s, a, x, t, miss, used, after, slot == "") {
+        Value(end, v) -> {
+          let next = case slot {
+            "" -> end
+            _ -> line(end, join(["store i64 ", v, ", ptr ", slot, "\nbr label %", done]))
+          }
+          branches(line(next, string.concat(miss, ":")), s, rest, x, t, used, after, slot, done)
+        }
+      }
+    }
+  }
+}
+
+fn capture(g: Gen, env: List(Local), names: List(String), after: List(String)) -> Bindings {
+  case names {
+    [] -> Bindings(g, [])
+    [name, ..rest] -> case lookup(env, name) {
+      Error(e) -> Bindings(fail(g, e), [])
+      Ok(Local(n, t, v)) -> case take(g, Local(n, t, v), after) {
+        Value(out, result) -> case capture(out, env, rest, after) {
+          Bindings(end, xs) -> Bindings(end, [Local(n, t, result), ..xs])
+        }
+      }
+    }
+  }
+}
+
+fn lift(g: Gen, s: Scope, params: List(core.Param), body: core.Expr, captures: List(Local)) -> Value {
+  case s {
+    Scope(_, _, path, _) -> case fresh(g, "@lambda") {
+      Value(Gen(i, code, data, jobs, decls, err), id) -> {
+        let job = Job(id, path, captures, params, body)
+        let out = Gen(i, code, data, [job, ..jobs], decls, err)
+        let ts = list.map(captures, fn(item) { case item { Local(_, t, _) -> t } })
+        let vs = list.map(captures, fn(item) { case item { Local(_, _, v) -> v } })
+        let pointer = join(["ptrtoint (ptr ", id, " to i64)"])
+        box(out, 0, [core.Con("Int", []), ..ts], [pointer, ..vs])
+      }
+    }
+  }
+}
+
+// Named function values use the same calling convention as lambdas. The
+// lifted wrapper consumes the empty environment before the direct call.
+fn wrapper(g: Gen, s: Scope, loc: syntax.Loc, name: String, t: core.Ty) -> Value {
+  case t {
+    core.Fn(args, result) -> {
+      let params = parameters(args, 0)
+      let xs = list.map(params, fn(param) { case param { core.Param(n, kind) -> core.Expr(loc, kind, core.Local(n)) } })
+      lift(g, s, params, core.Expr(loc, result, core.Direct(name, xs)), [])
+    }
+    _ -> Value(fail(g, string.concat("expected function: ", name)), "")
+  }
+}
+
+fn parameters(ts: List(core.Ty), i: Int) -> List(core.Param) {
+  case ts { [] -> [] [t, ..rest] -> [core.Param(num(i), t), ..parameters(rest, i + 1)] }
+}
+
+fn simple(g: Gen, s: Scope, e: core.Expr, after: List(String), tail: Bool) -> Value {
+  case e {
+    core.Expr(loc, t, node) -> case node {
+      core.Number(n) -> Value(g, num(n))
+      core.Text(text) -> constant(g, text, True)
+      core.Local(name) -> case lookup(locals(s), name) {
+        Ok(local) -> take(g, local, after)
+        Error(problem) -> Value(fail(g, problem), "")
+      }
+      core.Global(name) -> wrapper(g, s, loc, name, t)
+      core.Lambda(params, body) -> case capture(g, locals(s), live.free(e), after) {
+        Bindings(out, captures) -> lift(out, s, params, body, captures)
+      }
+      core.Apply(f, args) -> case arguments(g, s, [f, ..args], after) {
+        Args(out, [closure, ..vs]) -> case call(out, "@fl_field_borrow", [closure, "0"]) {
+          Value(next, raw) -> case assign(next, join(["inttoptr i64 ", raw, " to ptr"])) {
+            Value(end, ptr) -> call(end, ptr, [closure, ..vs])
+          }
+        }
+        _ -> Value(fail(g, "missing closure"), "")
+      }
+      core.Direct(name, args) -> case arguments(g, s, args, after) {
+        Args(out, vs) -> case target(out, s, name, list.map(args, ty), t) {
+          Value(end, id) -> case s {
+            Scope(_, self, _, _) -> {
+              // DESIGN §14: evaluate all arguments before replacing the
+              // frame. musttail makes this stack bound independent of -O.
+              let recur = case tail { True -> self == name False -> False }
+              case recur {
+                True -> assign(end, join(["musttail call i64 ", id, "(", comma(list.map(vs, word)), ")"]))
+                False -> call(end, id, vs)
+              }
+            }
+          }
+        }
+      }
+      core.Make(tag, fields) -> case arguments(g, s, fields, after) {
+        Args(out, vs) -> box(out, tag, list.map(fields, ty), vs)
+      }
+      core.Binary(op, a, b) -> case expr(g, s, a, live.before(after, b), False) {
+        Value(out, x) -> case expr(out, s, b, after, False) {
+          Value(end, y) -> binary(end, s, loc, op, ty(a), x, y)
+        }
+      }
+      core.Neg(a) -> case expr(g, s, a, after, False) {
+        Value(out, x) -> binary(out, s, loc, syntax.Sub, t, "0", x)
+      }
+      _ -> Value(fail(g, "unexpected control flow"), "")
+    }
+  }
+}
+
+fn expr(g: Gen, s: Scope, e: core.Expr, after: List(String), tail: Bool) -> Value {
+  case e {
+    core.Expr(_, _, core.Let(name, value, body)) -> {
+      let needed = live.free(body)
+      let later = list.fold(live.without(needed, name), after, live.add)
+      case expr(g, s, value, later, False) {
+        Value(out, v) -> {
+          let local = Local(name, ty(value), v)
+          expr(release_missing(out, [local], needed), extend(s, [local, ..locals(s)]), body, live.without(after, name), tail)
+        }
+      }
+    }
+    core.Expr(_, _, core.Match(value, items)) -> {
+      let used = live.arms(items)
+      let later = list.fold(used, after, live.add)
+      case expr(g, s, value, later, False) {
+        Value(out, x) -> case tail {
+          True -> branches(out, s, items, x, ty(value), used, after, "", "")
+          False -> case assign(out, "alloca i64") {
+            Value(next, slot) -> case fresh(next, "done") {
+              Value(end, done) -> branches(end, s, items, x, ty(value), used, after, slot, done)
+            }
+          }
+        }
+      }
+    }
+    _ -> case simple(g, s, e, after, tail) {
+      Value(out, v) -> case tail { False -> Value(out, v) True -> Value(line(out, string.concat("ret i64 ", v)), "") }
+    }
+  }
+}
+
+fn inputs(params: List(core.Param), i: Int) -> List(Local) {
+  case params {
+    [] -> []
+    [core.Param(n, t), ..rest] -> [Local(n, t, string.concat("%a", num(i))), ..inputs(rest, i + 1)]
+  }
+}
+
+fn unpack(g: Gen, captures: List(Local), env: List(Local), i: Int) -> Bindings {
+  case captures {
+    [] -> Bindings(line(g, "call void @fl_drop(i64 %closure)"), env)
+    [Local(n, t, _), ..rest] -> case call(g, "@fl_field", ["%closure", num(i)]) {
+      Value(out, v) -> unpack(out, rest, [Local(n, t, v), ..env], i + 1)
+    }
+  }
+}
+
+fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
+  case job {
+    Job(id, path, captures, params, body) -> {
+      let args = inputs(params, 0)
+      let words = list.map(args, fn(item) { case item { Local(_, _, v) -> word(v) } })
+      let signature = case self { "" -> ["i64 %closure", ..words] _ -> words }
+      let head = line(g, join(["define i64 ", id, "(", comma(signature), ") {"]))
+      let entry = case self { "" -> unpack(head, captures, args, 1) _ -> Bindings(head, args) }
+      case entry {
+        Bindings(out, env) -> {
+          let start = release_missing(out, args, live.free(body))
+          case expr(start, Scope(names, self, path, env), body, [], True) { Value(end, _) -> line(end, "}") }
+        }
+      }
+    }
+  }
+}
+
+fn lifted(g: Gen, names: Set(String)) -> Gen {
+  case g {
+    Gen(i, code, data, [job, ..rest], decls, err) -> lifted(function(Gen(i, code, data, rest, decls, err), names, "", job), names)
+    _ -> g
+  }
+}
+
+fn write(w: writer.Writer, text: String) -> writer.Writer {
+  w |> writer.write(text) |> writer.write("\n")
+}
+
+pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
+  let names = list.fold(functions, set.new(key.string()), fn(acc, f) {
+    case f { core.Fun(name, _, _, _) -> set.insert(acc, name) }
+  })
+  let runtime = ["declare i64 @fl_copy(i64)", "declare void @fl_drop(i64)",
+    "declare i64 @fl_make(i64, i64, i64, ptr)", "declare i64 @fl_tag(i64)",
+    "declare i64 @fl_field(i64, i64)", "declare i64 @fl_field_borrow(i64, i64)",
+    "declare i64 @fl_str_eq(i64, i64)", "declare i64 @fl_str_eq_borrow(i64, i64)",
+    ..list.map(["add", "sub", "mul", "div", "rem"], fn(op) { join(["declare i64 @fl_", op, "(i64, i64, ptr, i64, i64)"]) })]
+  let start = Gen(0, [], runtime, [], ["fl_str_eq"], "")
+  let generated = list.fold(functions, start, fn(g, f) {
+    case f {
+      core.Fun(name, params, _, body) -> {
+        let path = case string.split(name, ".") { [m, .._] -> join(["src/", m, ".fl"]) _ -> name }
+        case constant(g, path, False) {
+          Value(out, id) -> lifted(function(out, names, name, Job(symbol(name), id, [], params, body)), names)
+        }
+      }
+    }
+  })
+  case generated {
+    Gen(_, code, data, _, _, "") -> {
+      let prefix = list.fold(data, writer.new(), write)
+      Ok(writer.finish(list.fold(list.reverse(code), prefix, write)))
+    }
+    Gen(_, _, _, _, _, e) -> Error(e)
+  }
+}

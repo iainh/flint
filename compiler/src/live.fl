@@ -1,0 +1,71 @@
+import core
+import flint/list
+
+// DESIGN §§12, 14. A name live after a use needs a copy. Its last use
+// transfers the owner. Keep lexical names local to their binding scope:
+// a parameter, let or pattern can hide a name from the enclosing function.
+pub fn managed(t: core.Ty) -> Bool {
+  case t {
+    core.Con("Int", _) -> False
+    core.Con("Nil", _) -> False
+    core.Con("Bool", _) -> False
+    _ -> True
+  }
+}
+
+pub fn has(names: List(String), name: String) -> Bool {
+  case names {
+    [] -> False
+    [x, ..xs] -> case x == name { True -> True False -> has(xs, name) }
+  }
+}
+
+pub fn add(names: List(String), name: String) -> List(String) {
+  case has(names, name) { True -> names False -> [name, ..names] }
+}
+
+pub fn without(names: List(String), name: String) -> List(String) {
+  case names {
+    [] -> []
+    [x, ..xs] -> case x == name { True -> xs False -> [x, ..without(xs, name)] }
+  }
+}
+
+fn unbind(names: List(String), p: core.Pat) -> List(String) {
+  case p {
+    core.Bind(name, _) -> without(names, name)
+    core.Tag(_, fields) -> list.fold(fields, names, unbind)
+    _ -> names
+  }
+}
+
+pub fn arm(a: core.Arm) -> List(String) {
+  case a { core.Arm(p, body) -> unbind(free(body), p) }
+}
+
+pub fn arms(items: List(core.Arm)) -> List(String) {
+  list.fold(items, [], fn(acc, a) { list.fold(arm(a), acc, add) })
+}
+
+pub fn before(after: List(String), e: core.Expr) -> List(String) {
+  list.fold(free(e), after, add)
+}
+
+pub fn free(e: core.Expr) -> List(String) {
+  case e {
+    core.Expr(_, _, node) -> case node {
+      core.Local(name) -> [name]
+      core.Direct(_, args) -> list.fold(args, [], before)
+      core.Apply(f, args) -> list.fold(args, free(f), before)
+      core.Make(_, fields) -> list.fold(fields, [], before)
+      core.Binary(_, a, b) -> before(free(b), a)
+      core.Neg(x) -> free(x)
+      core.Let(name, value, body) -> before(without(free(body), name), value)
+      core.Lambda(params, body) -> list.fold(params, free(body), fn(names, param) {
+        case param { core.Param(name, _) -> without(names, name) }
+      })
+      core.Match(x, items) -> before(arms(items), x)
+      _ -> []
+    }
+  }
+}

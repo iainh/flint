@@ -1,24 +1,15 @@
 import core
 import flint/string
-
-// src/model.zig: managed. Specialization leaves just three unboxed types.
-fn managed(t: core.Ty) -> Bool {
-  case t {
-    core.Con("Int", []) -> False
-    core.Con("Bool", []) -> False
-    core.Con("Nil", []) -> False
-    _ -> True
-  }
-}
+import live
 
 // src/task_abi.zig: the pool needs the layout of each slot before and
 // after a callback, including when cancellation leaves a mix of both.
 fn map_symbol(prefix: String, args: List(core.Ty)) -> Result(String, String) {
   case args {
     [_, core.Fn([input], output), .._] -> {
-      let layout = case managed(input) {
-        True -> case managed(output) { True -> "mm" False -> "ms" }
-        False -> case managed(output) { True -> "sm" False -> "ss" }
+      let layout = case live.managed(input) {
+        True -> case live.managed(output) { True -> "mm" False -> "ms" }
+        False -> case live.managed(output) { True -> "sm" False -> "ss" }
       }
       Ok(string.concat(prefix, layout))
     }
@@ -74,7 +65,7 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/path.dirname" -> Ok("fl_path_dirname")
     "flint/process.run" -> Ok("fl_process_run")
     "flint/array.array_new" -> case result {
-      core.Con("Array", [item]) -> case managed(item) {
+      core.Con("Array", [item]) -> case live.managed(item) {
         True -> Ok("fl_array_new_managed")
         False -> Ok("fl_array_new")
       }
