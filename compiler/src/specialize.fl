@@ -260,19 +260,41 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
   } } }
 }
 
-fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(List(core.Fun), String) {
+fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(Step(List(core.Fun)), String) {
   case work {
-    Work(_, [], _) -> {
-      let functions = list.reverse(rev)
-      use _ <- result.try(verify.check(functions))
-      Ok(functions)
-    }
+    Work(_, [], _) -> Ok(Step(rev, work))
     Work(seen, [Job(core.Fun(_, ps, t, body), symbol, sub, path), ..rest], id) -> {
       case expr(Context(fs, sub, path), Work(seen, rest, id), body) {
         Error(why) -> Error(why)
         Ok(Step(b, next)) -> emit(fs, next, [core.Fun(symbol, params(ps, sub), subst(t, sub), b), ..rev])
       }
     }
+  }
+}
+
+// Some rules depend on concrete types, such as which data can cross to a
+// worker. As in src/specialize.zig, check a project function even if main
+// never calls it, with Nil for its type variables. Flint ships and tests
+// the standard library, so check only the parts this project reaches.
+fn unreachable(program: Program, functions: List(core.Fun), work: Work, rev: List(core.Fun)) -> Result(List(core.Fun), String) {
+  case functions {
+    [] -> Ok(rev)
+    [core.Fun(name, ps, t, _), ..rest] -> case work { Work(seen, _, _) -> {
+      let known = case dict.get(seen, name) { Ok(_) -> True Error(_) -> string.starts_with(name, "flint/") }
+      case known {
+        True -> unreachable(program, rest, work, rev)
+        False -> {
+          let sig = subst(verify.signature(ps, t), dict.new(key.string()))
+          case request(Context(program, dict.new(key.string()), []), work, name, sig) {
+            Error(why) -> Error(why)
+            Ok(Step(_, queued)) -> case emit(program, queued, rev) {
+              Error(why) -> Error(why)
+              Ok(Step(more, next)) -> unreachable(program, rest, next, more)
+            }
+          }
+        }
+      }
+    } }
   }
 }
 
@@ -284,7 +306,12 @@ pub fn run(functions: List(core.Fun), modules: Dict(String, syntax.Module)) -> R
       let empty = Work(dict.new(key.string()), [], 0)
       let program = Program(fs, modules)
       use root <- result.try(request(Context(program, dict.new(key.string()), []), empty, "main.main", verify.signature(ps, t)))
-      case root { Step(_, work) -> emit(program, work, []) }
+      use reached <- result.try(case root { Step(_, work) -> emit(program, work, []) })
+      case reached { Step(rev, work) -> {
+        use all <- result.try(unreachable(program, functions, work, rev))
+        use _ <- result.try(verify.check(list.reverse(all)))
+        Ok(list.reverse(rev))
+      } }
     }
   }
 }

@@ -142,6 +142,12 @@ fn unknowns(n: Int, count: Int, acc: List(core.Ty)) -> List(core.Ty) {
   case count { 0 -> acc _ -> unknowns(n, count - 1, [core.Var(string.concat(prefix(n), int.to_string(count))), ..acc]) }
 }
 
+// src/specialize.zig: True, False and Nil are values, not constructors
+// with an empty argument list. Reject parentheses in patterns too.
+fn uncallable(env: Env, at: syntax.Loc, name: String) -> String {
+  problem(env, at, string.concat("unknown name: ", name))
+}
+
 fn call(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target: Callee, sig: core.Ty, state: State) -> Result(Checked(core.Expr), String) {
   case state { State(n, s) -> case unify.root(s, sig) {
     core.Var(_) -> {
@@ -238,7 +244,15 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
     syntax.PName(at, name) -> {
       let ctor = case string.find(name, ".") { Ok(_) -> True Error(_) -> headers.upper(name) }
       case ctor {
-        True -> pattern(env, state, syntax.Constructor(at, name, []), t, ps)
+        True -> case lookup(env, state, at, name) {
+          Ok(Use(Global(headers.Scalar(i)), core.Fn([], out), next)) -> {
+            use solved <- result.try(constrain(env, next, at, t, out))
+            // Nil has one value, so its pattern covers as much as a wildcard.
+            let shape = case name { "Nil" -> coverage.Any _ -> coverage.Tag(i, 2, []) }
+            Ok(Pattern(core.Exact(i), shape, ps, solved))
+          }
+          _ -> pattern(env, state, syntax.Constructor(at, name, []), t, ps)
+        }
         False -> {
           use next <- result.try(bind(env, at, name, t, ps))
           Ok(Pattern(core.Bind(name, t), coverage.Any, next, state))
@@ -247,14 +261,7 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
     }
     syntax.Constructor(at, name, args) -> case lookup(env, state, at, name) {
       Error(e) -> Error(e)
-      Ok(Use(Global(headers.Scalar(i)), core.Fn([], out), next)) -> case args {
-        [] -> {
-          use solved <- result.try(constrain(env, next, at, t, out))
-          let count = case name { "Nil" -> 1 _ -> 2 }
-          Ok(Pattern(core.Exact(i), coverage.Tag(i, count, []), ps, solved))
-        }
-        _ -> Error(problem(env, at, string.concat(name, " expects no fields")))
-      }
+      Ok(Use(Global(headers.Scalar(_)), _, _)) -> Error(uncallable(env, at, name))
       Ok(Use(Global(headers.Constructor(tag, count)), core.Fn(ts, out), next)) -> case headers.length(ts) == headers.length(args) {
         False -> Error(problem(env, at, string.concat("wrong number of fields in pattern: ", name)))
         True -> {
@@ -310,6 +317,7 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     syntax.Name(at, name) -> value(env, state, at, name)
     syntax.Call(at, name, args) -> case lookup(env, state, at, name) {
       Error(error) -> Error(error)
+      Ok(Use(Global(headers.Scalar(_)), _, _)) -> Error(uncallable(env, at, name))
       Ok(Use(target, sig, next)) -> call(env, at, name, args, target, sig, next)
     }
     syntax.Neg(at, x) -> case expr(env, state, x) {

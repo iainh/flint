@@ -88,6 +88,16 @@ fn variable(name: String) -> Bool {
   } }
 }
 
+// src/task_rights.zig confines these to the body of task.scope, which
+// front can't compile. Reject them even in a function nobody calls, as
+// main.fl does for C imports. Only the library's own signatures need them.
+fn confined(scope: Scope, id: String) -> Bool {
+  case scope { Scope(owner, _) -> case owner {
+    "flint/task" -> False
+    _ -> case id { "flint/task.Scope" -> True "flint/task.Handle" -> True _ -> False }
+  } }
+}
+
 type Context { Context(Scope, Dict(String, Data), Result(List(String), Nil)) }
 
 fn refs(ctx: Context, items: List(syntax.Ref)) -> Result(List(core.Ty), String) {
@@ -128,6 +138,10 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
             } _ -> Ok(name) }
             Error(_) -> resolve(scope, at, name)
           }
+        })
+        use _ <- result.try(case confined(scope, id) {
+          True -> Error(issue(scope, at, string.concat("task scopes require the Zig compiler: ", name)))
+          False -> Ok(Nil)
         })
         case id {
           "flint/task.RuntimeFailure" -> case args {
