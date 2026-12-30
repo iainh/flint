@@ -79,6 +79,21 @@ def measure(compiler, project, command, target):
                 loc, = loc
             assert loc['uri'] == dest.as_uri() and name in lines[loc['range']['start']['line']], loc
         print(f'definition first / warm median / p95: {times[0]:.2f} / {median(times[1:]):.2f} / {sorted(times[1:])[18]:.2f} ms')
+        for method in ('completion', 'hover'):
+            times = []
+            for i in range(21):
+                start = perf_counter_ns()
+                send(proc, 'textDocument/' + method, {'textDocument': {'uri': uri}, 'position': position}, id=i + 24)
+                reply = receive(proc)
+                times.append((perf_counter_ns() - start) / 1e6)
+                assert reply['id'] == i + 24, reply
+                result = reply['result']
+                if method == 'completion':
+                    items = result['items'] if isinstance(result, dict) else result
+                    assert any(item['label'] == name for item in items), items
+                else:
+                    assert name in str(result['contents']), result
+            print(f'{method} warm median / p95: {median(times[1:]):.2f} / {sorted(times[1:])[18]:.2f} ms')
         send(proc, 'shutdown', None, id=2)
         assert receive(proc) == {'jsonrpc': '2.0', 'id': 2, 'result': None}
         send(proc, 'exit', None)

@@ -327,7 +327,8 @@ Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved fil
 
 ## 0.19.2 · Complete names and explain types
 
-- [ ] Complete local names, qualified calls, constructors and imports. Offer automatic imports, signature help, semantic tokens and optional inlay hints for inferred types and ownership. Show borrows, transfers and retains. Explain callback contract violations and worker placement restrictions.
+- [x] Complete local names, qualified calls, constructors and imports in [Zig](src/assist.zig) and [Flint](compiler/src/assist.fl). Offer automatic imports and signature help for named calls.
+- [x] Supply semantic tokens and optional inlay hints for inferred types, borrows, transfers and retains. Explain callback contract violations and worker placement restrictions. [Test both servers](tests/lsp.py) against unsaved edits.
 
 ## 0.19.3 · Format Flint source
 

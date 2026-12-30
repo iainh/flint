@@ -244,6 +244,8 @@ vim.lsp.enable('flint')
 
 To use the [server written in Flint](compiler/src/lsp.fl), set `cmd = { 'front', '--lsp' }`.
 
+In insert mode, press `Ctrl-X Ctrl-O` to request completion. To see inferred types and ownership hints in the current buffer, run `:lua vim.lsp.inlay_hint.enable(true, { bufnr = 0 })`. Use `false` to hide them.
+
 ### Helix
 
 Add this to `~/.config/helix/languages.toml` on Linux or to `.helix/languages.toml` for one project:
@@ -265,6 +267,8 @@ language-servers = ["flint"]
 
 To use the server written in Flint, set `command = "front"` and `args = ["--lsp"]`. Run `hx --health flint` to check that Helix finds the executable. Restart Helix, open `examples/receipt/src/main.fl` and press `gd` on `calculate_tax` to jump to `pricing.fl`. Diagnostics and navigation work without a Tree-sitter grammar.
 
+In insert mode, press `Ctrl-X` to request completion. Run `:set-option lsp.display-inlay-hints true` to show hints or use `false` to hide them.
+
 ### Try unsaved changes in either editor
 
 For `front --lsp`, put `front` on your `PATH` or use the absolute path to `compiler/build/front` from a source checkout. This server runs its own parser, checker and verifier without invoking `flint`, Zig or Clang. It checks library bodies but leaves C export ABI validation to `flint`. Use `flint lsp` for C imports and task features that `front` doesn’t support.
@@ -277,7 +281,11 @@ Both servers accept full-document changes and report the first compiler error pe
 
 In the unsaved example above, go to definition on `new_tax` to jump to `pricing.fl`. Hover over `tax` to see its inferred type. Both servers also support type definitions, references, occurrence highlighting, document outlines, workspace symbols, direct callers and callees, and folding. They index open projects on the first navigation request after an edit. You can still navigate intact declarations while typing an incomplete function, though some inferred types may be missing.
 
-For standard library definitions, keep the archive’s `src/` beside the executables or the Zig installation’s `lib/flint/` beside `bin/`. Compiler intrinsics such as `flint/io` have no source file. Only `flint lsp` can jump to an imported C function’s original header. Completion and automated rename aren’t available yet. See the [editor timings](bench/editor.md) and [Tree-sitter setup](tree-sitter-flint).
+Type `pricing.` to complete public functions and constructors. Both servers also complete locals and import paths. Selecting a suggestion from a missing module can add the import and qualify the name in your buffer. Signature help tracks the active argument in nested calls and pipelines. It uses named declarations, so it can’t show the signature of an inferred local callback. An incomplete block can also hide local suggestions if the parser can’t recover its scope.
+
+Editors that support semantic tokens can distinguish types, constructors, functions and variables. Optional hints show inferred types after bindings and ownership before uses. In `string.concat(text, text)`, if this is the last use of `text`, the first argument **retains** a reference and the second **transfers** the original. A **borrow** observes the value without taking ownership. These hints describe source-level uses. The compiler may optimize away copies, and the Zig server omits uncertain transfers across branches and closures.
+
+For standard library definitions, keep the archive’s `src/` beside the executables or the Zig installation’s `lib/flint/` beside `bin/`. Compiler intrinsics such as `flint/io` have no source file. Only `flint lsp` can jump to an imported C function’s original header. Automated rename isn’t available yet. See the [editor timings](bench/editor.md) and [Tree-sitter setup](tree-sitter-flint).
 
 ## Write a project
 

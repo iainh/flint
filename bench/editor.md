@@ -1,4 +1,20 @@
-# Flint 0.19.1 editor latency
+# Flint 0.19.2 editor latency
+
+Both servers met the roadmap targets for **warm completion and hover** on every project they support. The slowest completion took 2.46 ms at p95. These requests followed a definition lookup, so they exclude the first index build after an edit. That cost still matters: the first definition in the generated project took 933 ms in Flint.
+
+| Project and server | Completion median / p95 (ms) | Hover median / p95 (ms) | First definition (ms) | Repair p95 (ms) | Peak RSS (KiB) |
+|---|---:|---:|---:|---:|---:|
+| Receipt, `flint lsp` | 0.03 / 0.04 | 0.06 / 0.08 | 0.26 | 0.30 | 4,172 |
+| Receipt, `front --lsp` | 0.10 / 0.15 | 0.08 / 0.09 | 13.34 | 0.71 | 3,604 |
+| Compiler, `flint lsp` | 0.09 / 0.11 | 0.09 / 0.11 | 46.93 | 84.20 | 71,220 |
+| Compiler, `front --lsp` | 0.53 / 0.61 | 0.20 / 0.26 | 487.86 | 44.20 | 30,720 |
+| Generated, `flint lsp` | 0.78 / 0.90 | 0.13 / 0.21 | 107.95 | 82.23 | 158,632 |
+| Generated, `front --lsp` | 2.13 / 2.46 | 0.20 / 0.26 | 932.53 | 8.19 | 102,504 |
+| Directory, `flint lsp` | 1.38 / 1.99 | 0.06 / 0.14 | 22.57 | 27.90 | 86,704 |
+
+The [Flint server](../compiler/src/assist.fl) answers completion and signature requests from parsed documents without building the navigation index. The [Zig server](../src/lsp_navigation.zig) builds that index if it’s missing. Neither server met the 10 ms repair target on the compiler. The compiler sources grew between releases, so the two runs measure different workloads.
+
+## The 0.19.1 baseline measured navigation and diagnostics
 
 Both servers answered repeated definition requests in under 0.4 ms at p95. **The first request after an edit still builds the index.** On the compiler this took 52 ms in Zig and 361 ms in Flint. Neither server met the 10 ms repair target on the compiler.
 
@@ -75,6 +91,8 @@ The [driver](editor.py) starts each server in turn in a fresh project copy witho
 Launch includes GNU time, initialization and the first successful check of `main.fl`. Each subsequent change sends the full source with an added private function returning `False` instead of an `Int`, or a repair with a new integer. After one warm-up pair the driver measures 20 pairs. Timing includes client JSON encoding, pipe transport and decoding the versioned diagnostic. It excludes editor debounce and rendering. The p95 is the 19th sorted sample. Peak RSS is the highest individual process peak for the session, including children, not their sum.
 
 After the last repair, the driver requests the same definition 21 times and verifies the destination file and line. It reports the first request separately from the next 20. The targets are `pricing.calculate_tax`, `resolve.manifest`, `part_0.add_0` and `find_user` respectively.
+
+In 0.19.2 the driver then requests completion and hover at the same position, one character into the function name. It checks that each response includes the expected name and discards the first of 21 samples per method. This measures repeated requests in a valid file, not completion after every keystroke.
 
 A failed check can stop before the compiler verifies the whole program. The repair has to finish. These timings don’t isolate individual phases, measure a backlog of edits or cover public signature changes. The [protocol tests](../tests/lsp.py) check multiple unsaved files and recovery separately.
 
