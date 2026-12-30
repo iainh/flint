@@ -7,6 +7,7 @@ import flint/fs
 import flint/int
 import flint/io
 import flint/list
+import flint/process
 import flint/result
 import flint/string
 import flint/task
@@ -63,23 +64,57 @@ fn load(files: List(source.Source), manifest: String, serial: Bool) -> Result(Pr
   Ok(Project(config, modules))
 }
 
+// Only the timed build reads the clock. Adjacent stages share a boundary
+// so their durations add up to total_ns without counting report output.
+fn stamp(timed: Bool) -> Int {
+  case timed { True -> process.monotonic_ns() False -> 0 }
+}
+
+fn elapsed(key: String, start: Int, end: Int) -> Nil {
+  io.eprintln(string.concat(key, int.to_string(end - start)))
+}
+
 // The bootstrap compiler accepts application projects only. Reject C
 // manifests before checking so an unused import cannot look supported.
-fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String) -> Result(String, String) {
+fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String, start: Int) -> Result(String, String) {
   case config {
     resolve.Manifest(name, []) -> {
+      let timed = mode == "--timings"
+      let parsed = stamp(timed)
       use root <- result.try(link.root())
       use all <- result.try(library.load(root, modules))
+      let loaded = stamp(timed)
       use generic <- result.try(check.check(all))
+      let checked = stamp(timed)
       use index <- result.try(contracts.check(all))
+      let contracted = stamp(timed)
       use functions <- result.try(specialize.run(generic, index))
+      let specialized = stamp(timed)
       case mode {
         "--check" -> Ok("")
         "--core" -> Ok(dump.program(functions))
         "--llvm" -> llvm.emit(functions)
         _ -> {
+          // emit includes ownership analysis. Charge all staging, Clang
+          // and cleanup to publish, including the final rename.
           use ir <- result.try(llvm.emit(functions))
-          link.build(root, name, ir)
+          let emitted = stamp(timed)
+          use output <- result.try(link.build(root, name, ir))
+          case timed {
+            True -> {
+              let published = process.monotonic_ns()
+              elapsed("parse_ns=", start, parsed)
+              elapsed("library_ns=", parsed, loaded)
+              elapsed("sema_ns=", loaded, checked)
+              elapsed("contracts_ns=", checked, contracted)
+              elapsed("specialize_ns=", contracted, specialized)
+              elapsed("codegen_ns=", specialized, emitted)
+              elapsed("publish_ns=", emitted, published)
+              elapsed("total_ns=", start, published)
+            }
+            False -> Nil
+          }
+          Ok(output)
         }
       }
     }
@@ -87,17 +122,18 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String)
   }
 }
 
-fn project(files: List(source.Source), manifest: String, mode: String) -> Result(String, String) {
+fn project(files: List(source.Source), manifest: String, mode: String, start: Int) -> Result(String, String) {
   case mode {
     "--tokens" -> tokens(files, writer.new())
     _ -> case load(files, manifest, mode == "--serial") {
       Error(e) -> Error(e)
       Ok(Project(config, modules)) -> case mode {
         "--tree" -> Ok(writer.finish(dump.trees(writer.new(), modules)))
-        "--check" -> compile(config, modules, mode)
-        "--core" -> compile(config, modules, mode)
-        "--llvm" -> compile(config, modules, mode)
-        "--build" -> compile(config, modules, mode)
+        "--check" -> compile(config, modules, mode, start)
+        "--core" -> compile(config, modules, mode, start)
+        "--llvm" -> compile(config, modules, mode, start)
+        "--build" -> compile(config, modules, mode, start)
+        "--timings" -> compile(config, modules, mode, start)
         _ -> {
           let count = list.fold(modules, 0, fn(n, _) { n + 1 })
           Ok(string.concat("ok=", string.concat(int.to_string(count), "\n")))
@@ -154,6 +190,8 @@ fn manifest_string(data: bytes.Bytes) -> Result(String, Nil) {
 }
 
 fn run(mode: String) -> Int {
+  // Include manifest and source reads in parse_ns, through project load.
+  let start = stamp(mode == "--timings")
   // src/project.zig readManifest applies the exclusive limit before parsing.
   case fs.read_limit("flint.toml", 1024 * 1024) {
     Error("StreamTooLong") -> { io.eprintln("StreamTooLong") 1 }
@@ -162,7 +200,7 @@ fn run(mode: String) -> Int {
       Error(_) -> { io.eprintln("flint.toml:1:1: invalid UTF-8") 1 }
       Ok(manifest) -> case source.read() {
         Error(e) -> { io.eprintln(e) 1 }
-        Ok(files) -> case project(files, manifest, mode) {
+        Ok(files) -> case project(files, manifest, mode, start) {
           Error(e) -> { io.eprintln(e) 1 }
           Ok(output) -> { io.print(output) 0 }
         }
@@ -182,6 +220,7 @@ fn run(mode: String) -> Int {
     Ok(["--core"]) -> run("--core")
     Ok(["--llvm"]) -> run("--llvm")
     Ok(["--build"]) -> run("--build")
-    _ -> { io.eprintln("usage: front [--serial|--parallel|--tokens|--tree|--check|--core|--llvm|--build]") 2 }
+    Ok(["--build", "--timings"]) -> run("--timings")
+    _ -> { io.eprintln("usage: front [--serial|--parallel|--tokens|--tree|--check|--core|--llvm|--build [--timings]]") 2 }
   }
 }

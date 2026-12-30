@@ -64,6 +64,7 @@ Word fl_path_join(Word left, Word right);
 Word fl_path_basename(Word path);
 Word fl_path_dirname(Word path);
 Word fl_process_run(Word program, Word args);
+Word fl_process_monotonic_ns(void);
 Word fl_writer_new(void);
 Word fl_writer_write(Word buffer, Word text);
 Word fl_writer_finish(Word buffer);

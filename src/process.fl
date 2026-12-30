@@ -7,3 +7,7 @@ pub type Output { Output(Int, bytes.Bytes, bytes.Bytes) }
 // from /dev/null and wait for both streams to close and the child to exit.
 @native_only @no_suspend
 pub fn run(program: String, args: List(String)) -> Result(Output, String) {}
+
+// Only differences between readings are meaningful.
+@native_only @no_suspend
+pub fn monotonic_ns() -> Int {}

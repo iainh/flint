@@ -8,7 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+// Elapsed time includes waits for children and cannot jump with wall time.
+Word fl_process_monotonic_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) fl_trap(__FILE__, __LINE__, 1, "monotonic clock unavailable");
+    return (Word)now.tv_sec * 1000000000 + now.tv_nsec;
+}
 
 typedef struct {
     char *data;
