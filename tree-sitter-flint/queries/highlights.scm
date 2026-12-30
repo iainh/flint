@@ -3,7 +3,7 @@
 (integer) @number
 (string) @string
 (escape_sequence) @escape
-["import" "pub" "type" "fn" "let" "case" "if" "as" "use" "unsafe" "task" "all" "try_all"] @keyword
+["import" "pub" "type" "fn" "let" "case" "if" "as" "echo" "use" "unsafe" "task" "all" "try_all"] @keyword
 ["@" "export" "no_suspend" "native_only" "borrow" "noescape"] @attribute
 ["(" ")" "[" "]" "{" "}"] @punctuation.bracket
 ["," ":" "."] @punctuation.delimiter

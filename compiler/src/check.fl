@@ -393,6 +393,14 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     syntax.Text(at, text) -> Ok(Checked(core.Expr(at, core.Con("String", []), core.Text(text)), state))
     syntax.Unsafe(_, x) -> expr(env, state, x)
     syntax.Name(at, name) -> value(env, state, at, name)
+    syntax.Call(at, "echo$", [x, ..messages]) -> {
+      use checked <- result.try(expr(env, state, x))
+      case checked { Checked(y, next) -> {
+        let args = case messages { [] -> [syntax.Text(at, "")] _ -> messages }
+        use rest <- result.try(arguments(env, next, args, [core.Con("String", [])], [y]))
+        case rest { Checked(xs, solved) -> Ok(Checked(core.Expr(at, core.ty(y), core.Direct("echo$", xs)), solved)) }
+      } }
+    }
     syntax.Call(at, name, args) -> case lookup(env, state, at, name) {
       Error(error) -> Error(error)
       Ok(Use(Global(headers.Scalar(_)), _, _)) -> Error(uncallable(env, at, name))
@@ -503,9 +511,4 @@ pub fn bodies(index: headers.Index, modules: List(syntax.Module), acc: List(core
       bodies(index, rest, next)
     }
   }
-}
-
-pub fn check(modules: List(syntax.Module)) -> Result(List(core.Fun), String) {
-  use index <- result.try(headers.build(modules))
-  bodies(index, modules, [])
 }

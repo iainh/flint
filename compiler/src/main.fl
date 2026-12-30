@@ -15,6 +15,7 @@ import flint/string
 import flint/task
 import flint/writer
 import fmt
+import headers
 import lexer
 import library
 import link
@@ -88,11 +89,12 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String,
       use root <- result.try(link.root())
       use all <- result.try(library.load(root, modules))
       let loaded = stamp(timed)
-      use generic <- result.try(check.check(all))
+      use declarations <- result.try(headers.build(all))
+      use generic <- result.try(check.bodies(declarations, all, []))
       let checked = stamp(timed)
       use index <- result.try(contracts.finish(contracts.empty(contracts.permits_tasks(all)), all, False))
       let contracted = stamp(timed)
-      use functions <- result.try(specialize.run(generic, index))
+      use functions <- result.try(specialize.run(generic, index, declarations))
       let specialized = stamp(timed)
       case mode {
         "--check" -> Ok("")

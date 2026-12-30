@@ -93,6 +93,7 @@ Word fl_parse(Word string);
 Word fl_print(Word string);
 Word fl_println(Word string);
 Word fl_eprintln(Word string);
+Word fl_echo(Word value, Word message, Word location, Word schema);
 Word fl_to_string(Word number);
 Word fl_concat(Word a, Word b);
 Word fl_str_eq_borrow(Word a, Word b);

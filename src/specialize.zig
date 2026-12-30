@@ -591,6 +591,69 @@ const Check = struct {
     }
 };
 
+// Encode before defunctionalization and layout mangling erase source names.
+// Only sums introduce recursion frames; a tuple or list is transparent to R.
+const EchoSum = struct { ty: Ty, parent: ?*const EchoSum };
+
+fn echoSchema(c: *Check, t: Ty) Error!Str {
+    // A small declaration DAG can expand to an exponential tree. Never
+    // pass a partial schema to the runtime if we hit the size limit.
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    writeSchema(c, &w, t, null, 0) catch |err| switch (err) {
+        error.WriteFailed => return "X",
+        else => |e| return e,
+    };
+    return c.a.dupe(u8, w.buffered());
+}
+
+fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, depth: usize) (Error || std.Io.Writer.Error)!void {
+    if (depth >= 64) return w.writeByte('X');
+    if (eq(t.name, "Int")) return w.writeByte('I');
+    if (eq(t.name, "Bool")) return w.writeByte('B');
+    if (eq(t.name, "String")) return w.writeByte('S');
+    if (eq(t.name, "Nil")) return w.writeByte('N');
+    if (eq(t.name, "fn")) return w.print("F{d};", .{t.args.len - 1});
+    if (eq(t.name, "List")) {
+        try w.writeByte('L');
+        return writeSchema(c, w, t.args[0], parent, depth + 1);
+    }
+    if (tupleArity(t.name) != null) {
+        try w.writeByte('T');
+        for (t.args) |field| try writeSchema(c, w, field, parent, depth + 1);
+        return w.writeByte(';');
+    }
+    var enclosing = parent;
+    var index: usize = 0;
+    while (enclosing) |sum| : (index += 1) {
+        if (sum.ty.same(t)) return w.print("R{d};", .{index});
+        enclosing = sum.parent;
+    }
+    const sum = EchoSum{ .ty = t, .parent = parent };
+    if (eq(t.name, "Result")) {
+        try w.writeAll("DOk(");
+        try writeSchema(c, w, t.args[0], &sum, depth + 1);
+        try w.writeAll(")Error(");
+        try writeSchema(c, w, t.args[1], &sum, depth + 1);
+        return w.writeAll(");");
+    }
+    const data = c.data.get(t.name) orelse return w.writeByte('X');
+    if (m.nativeHandle(c.mods[data.mod].path, data.decl.name)) return w.writeByte('X');
+    var sub: Sub = .empty;
+    try data.scheme.bind(c.a, &sub, t);
+    try w.writeByte('D');
+    for (data.decl.variants) |v| {
+        try w.writeAll(v.name);
+        try w.writeByte('(');
+        const sig = c.scopes[data.mod].values.get(v.name).?.sig;
+        for (sig.args[0..v.fields.len]) |field| {
+            try writeSchema(c, w, try c.substitute(field, &sub, true), &sum, depth + 1);
+        }
+        try w.writeByte(')');
+    }
+    try w.writeByte(';');
+}
+
 const Collection = enum {
     List,
     Key,
@@ -724,6 +787,12 @@ const Body = struct {
                 return use.sig;
             },
             .call => |x| {
+                if (eq(x.name, "echo$")) {
+                    const value = try b.expr(x.args[0]);
+                    if (x.args.len == 2) try c.unify(x.args[1].loc, try c.atom("String"), try b.expr(x.args[1]));
+                    try b.f.uses.put(c.a, e, .{ .sig = value });
+                    return value;
+                }
                 const use: Use = if (try b.find(x.name)) |t| .{ .sig = t, .local = true } else try c.lookup(b.f, loc, x.name);
                 if (use.sig.root().name.len == 0) {
                     const args = try c.a.alloc(Ty, x.args.len + 1);
@@ -956,6 +1025,14 @@ const Instance = struct {
             .call => |x| {
                 const use = inst.f.uses.get(e).?;
                 const sig = try c.substitute(use.sig, &inst.sub, true);
+                if (eq(x.name, "echo$")) {
+                    const args = try c.a.alloc(Expr, 4);
+                    args[0] = try inst.expr(c, x.args[0]);
+                    args[1] = if (x.args.len == 2) try inst.expr(c, x.args[1]) else try c.node(loc, .{ .string = "" });
+                    args[2] = try c.node(loc, .{ .string = try fmt(c.a, "{s}:{d}", .{ loc.path, loc.line }) });
+                    args[3] = try c.node(loc, .{ .string = try echoSchema(c, sig) });
+                    return c.node(loc, .{ .call = .{ .name = x.name, .args = args } });
+                }
                 const args = try c.a.alloc(Expr, x.args.len + @as(usize, @intFromBool(use.local)));
                 const name = if (use.local) blk: {
                     args[0] = try c.node(loc, .{ .name = x.name });

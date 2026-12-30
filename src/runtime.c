@@ -474,6 +474,141 @@ Word fl_print(Word string) { return output(stdout, string, 0); }
 Word fl_println(Word string) { return output(stdout, string, 1); }
 Word fl_eprintln(Word string) { return output(stderr, string, 1); }
 
+// Values are untagged words. Only echo sites carry a concrete layout from
+// specialization: L followed by an element, T fields ; or D Name(fields)... ;.
+// Rn; names the nth enclosing D, so recursive types need no runtime registry.
+typedef struct EchoType EchoType;
+struct EchoType { const char *layout; const EchoType *parent; };
+
+static const char *skip_layout(const char *p) {
+    switch (*p++) {
+    case 'L': return skip_layout(p);
+    case 'T':
+        while (*p != ';') p = skip_layout(p);
+        return p + 1;
+    case 'D':
+        while (*p != ';') {
+            p = strchr(p, '(') + 1;
+            while (*p != ')') p = skip_layout(p);
+            p++;
+        }
+        return p + 1;
+    case 'R': case 'F': return strchr(p, ';') + 1;
+    default: return p;
+    }
+}
+
+static void echo_string(Word value) {
+    const unsigned char *s = (const unsigned char *)fl_bytes(value);
+    Word len = fl_length(value);
+    fputc('"', stderr);
+    for (Word i = 0; i < len; i++) {
+        unsigned c = s[i];
+        switch (c) {
+        case '\n': fputs("\\n", stderr); break;
+        case '\r': fputs("\\r", stderr); break;
+        case '\t': fputs("\\t", stderr); break;
+        case '\f': fputs("\\f", stderr); break;
+        case '"': case '\\': fputc('\\', stderr); fputc(c, stderr); break;
+        default:
+            if (c == 0xc2 && i + 1 < len && s[i + 1] < 0xa0) c = s[++i];
+            else if (c >= 32 && c != 127) { fputc(c, stderr); break; }
+            fprintf(stderr, "\\u{%04X}", c);
+        }
+    }
+    fputc('"', stderr);
+}
+
+static void inspect(Word value, const char *p, const EchoType *parent, unsigned depth) {
+    if (depth >= 256) { fputs("...", stderr); return; }
+    switch (*p++) {
+    case 'I': fprintf(stderr, "%" PRId64, value); return;
+    case 'B': fputs(value ? "True" : "False", stderr); return;
+    case 'N': fputs("Nil", stderr); return;
+    case 'S': echo_string(value); return;
+    case 'F': {
+        int n = atoi(p);
+        fputs("//fn(", stderr);
+        for (int i = 0; i < n; i++) {
+            if (i) fputs(", ", stderr);
+            if (i < 26) fputc('a' + i, stderr);
+            else fprintf(stderr, "arg%d", i);
+        }
+        fputs(") { ... }", stderr);
+        return;
+    }
+    case 'L': {
+        // Like Gleam's inspector, display nonempty printable ASCII lists as charlists.
+        int chars = *p == 'I' && fl_tag(value);
+        for (Word xs = value; chars && fl_tag(xs); xs = fl_field_borrow(xs, 1)) {
+            Word n = fl_field_borrow(xs, 0);
+            chars = n >= 32 && n <= 126;
+        }
+        fputs(chars ? "charlist.from_string(\"" : "[", stderr);
+        for (Word xs = value; fl_tag(xs); xs = fl_field_borrow(xs, 1)) {
+            Word item = fl_field_borrow(xs, 0);
+            if (chars) fputc((int)item, stderr);
+            else {
+                if (xs != value) fputs(", ", stderr);
+                inspect(item, p, parent, depth + 1);
+            }
+        }
+        fputs(chars ? "\")" : "]", stderr);
+        return;
+    }
+    case 'R': {
+        for (int i = atoi(p); i > 0; i--) parent = parent->parent;
+        inspect(value, parent->layout, parent->parent, depth);
+        return;
+    }
+    case 'D': case 'T': {
+        EchoType here = {p - 1, parent};
+        char end = ';';
+        if (p[-1] == 'D') {
+            parent = &here;
+            end = ')';
+            for (Word tag = fl_tag(value); tag > 0; tag--) {
+                p = strchr(p, '(') + 1;
+                while (*p != ')') p = skip_layout(p);
+                p++;
+            }
+            const char *name = p;
+            p = strchr(p, '(');
+            fwrite(name, 1, (size_t)(p - name), stderr);
+            if (*++p == ')') return;
+        } else fputc('#', stderr);
+        fputc('(', stderr);
+        for (Word i = 0; *p != end; i++, p = skip_layout(p)) {
+            if (i) fputs(", ", stderr);
+            inspect(fl_field_borrow(value, i), p, parent, depth + 1);
+        }
+        fputc(')', stderr);
+        return;
+    }
+    default: fputs("<opaque>", stderr); return;
+    }
+}
+
+Word fl_echo(Word value, Word message, Word location, Word schema) {
+    // Keep the label and value together even when workers echo concurrently.
+    flockfile(stderr);
+    fwrite(fl_bytes(location), 1, (size_t)fl_length(location), stderr);
+    if (fl_length(message)) {
+        fputc(' ', stderr);
+        fwrite(fl_bytes(message), 1, (size_t)fl_length(message), stderr);
+    }
+    fputc('\n', stderr);
+    inspect(value, fl_bytes(schema), NULL, 0);
+    fputc('\n', stderr);
+    int failed = ferror(stderr) || fflush(stderr) == EOF;
+    funlockfile(stderr);
+    if (failed) fl_trap("runtime", 0, 0, "write failed");
+    fl_drop(message);
+    fl_drop(location);
+    fl_drop(schema);
+    return value;
+}
+
 // C17 §5.1.2.2.1: argv strings live until program termination. Keep the
 // vector read-only after startup and leave argv[0] out of both APIs.
 static int arg_count;

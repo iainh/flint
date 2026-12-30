@@ -298,6 +298,10 @@ const Check = struct {
                 // Only a typed import thunk can cross the C boundary. Its
                 // entry signature describes both sides of the word adapter.
                 .foreign => |name| {
+                    if (std.mem.eql(u8, name, "fl_echo")) {
+                        try c.args(x.args, &.{ ty, m.string, m.string, m.string });
+                        return;
+                    }
                     if (std.mem.eql(u8, name, eq_read)) {
                         if (c.p.stage != .owned or x.args.len != 2 or ty != m.boolean) return invalid;
                         for (x.args) |v| try c.expect(v, m.string, false);

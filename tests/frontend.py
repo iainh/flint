@@ -75,6 +75,7 @@ pub type Pair(a, b) { Both(left: a, right: b) }
 fn f(x) { task.all { x, x + 1 } }
 fn g(xs) { xs |> task.map_limit(fn(n) { n }, concurrency: 2) }
 fn logic(x) { !False || x + 1 |> sub(9, _) == 2 && !!True }
+fn trace(x) { echo x + 1 as "sum" x |> echo as { "input" } |> add(2) |> echo }
 fn capture(x) { let f = sub(_, x) x |> map(_, f) |> apply(sub(2, _), _) }
 fn h(xs) { case xs { [x, ..rest] -> [x, x, ..rest] [] -> [] } }
 fn head(xs) { case xs { [x, _, ..,] -> x [x, ..] -> x [] -> 0 } }
@@ -143,6 +144,7 @@ fn run(path) {
                      '@ex🙂ort', 'fn f(@b&row n) { n }', 'fn f(){ use <- a & }',
                      'import flint/task fn f(){ task.all {} & }', 'fn f(){ g(_, _) }',
                      'fn f(){ x |> g(_, _) }', 'fn f(){ True && }', 'fn f(){ ! }',
+                     'fn f(){ echo }', 'fn f(){ 1 |> echo as }',
                      'fn f(){ 1' + ' + 1' * 256 + ' }', 'fn f(){ ' + '(' * 257 + '1' + ')' * 257 + ' }']:
             with self.subTest(source=text[:35]):
                 (self.src / 'main.fl').write_text(text)

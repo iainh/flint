@@ -21,6 +21,7 @@ fn map_symbol(prefix: String, args: List(core.Ty)) -> Result(String, String) {
 // checking. Never infer a foreign symbol from an arbitrary source name.
 pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(String, String) {
   case name {
+    "echo$" -> Ok("fl_echo")
     "flint/io.read_line" -> Ok("fl_read_line")
     "flint/io.print" -> Ok("fl_print")
     "flint/io.println" -> Ok("fl_println")

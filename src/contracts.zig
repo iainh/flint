@@ -523,6 +523,13 @@ const Frame = struct {
                 return .{ .signature = sig, .loan = child.captured_loan, .shareable = child.shareable, .capture = child.capture, .effects = child.effects, .accepts_loan = accepts };
             },
             .call => |call| {
+                if (eq(call.name, "echo$")) {
+                    const value = try self.eval(call.args[0], expected);
+                    if (call.args.len == 2) _ = try self.expr(call.args[1], null);
+                    // Echo writes synchronously to stderr, just like io.eprintln.
+                    if (self.globals.uses_permits) self.effects.native = true;
+                    return value;
+                }
                 // As in specialize.Body.expr, a local wins over a constructor.
                 const callee = try self.resolve(call.name);
                 if (!callee.local and constructor(call.name)) {

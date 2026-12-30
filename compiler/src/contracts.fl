@@ -573,6 +573,18 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
         }
       } }
     } }
+    syntax.Call(_, "echo$", [x, ..messages]) -> {
+      // Like io.eprintln, synchronous output cannot occupy a CPU permit.
+      let start = case env { Env(World(_, _, permits, _), _, _, _, _) -> include(state, Effects(permits, False)) }
+      use checked <- result.try(eval(env, x, expected, start))
+      case checked { Eval(v, next) -> case messages {
+        [] -> Ok(checked)
+        [message, ..] -> {
+          use printed <- result.try(expr(env, message, syntax.Inferred, next))
+          case printed { Eval(_, done) -> Ok(Eval(v, done)) }
+        }
+      } }
+    }
     syntax.Call(_, name, args) -> case env { Env(_, _, _, depth, locals) -> {
       case resolve(env, locals, depth, name, state) { Eval(callee, next) -> case callee {
         Value(run, t, target, _, _, _, _) -> case is_constructor(locals, name) {

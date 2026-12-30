@@ -208,6 +208,30 @@ pub fn main() -> Nil {
 ''')
         self.build(FRONT, project, 'probe', [(b'', 0, b'no\nno\nyes\n7\nyes\nsrc/main.fl\n', b'')])
 
+    def test_echo(self):
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/trace.fl').write_text('pub fn show(x: a) -> a { echo x }\n')
+                (project / 'src/main.fl').write_text(r'''import trace
+import flint/io
+import flint/string
+type Tree(a) { Leaf(a) Branch(Tree(a), Tree(a)) }
+fn add(a: Int, b: Int) -> Int { a + b }
+pub fn main() -> Nil {
+  let x = echo { io.println("value") 2 } + 3 as { io.println("label") "sum" }
+  io.println_int(x |> echo as "before" |> add(7) |> echo)
+  let text = string.concat("é", "\n\"")
+  let tree = trace.show(Branch(Leaf(text), Leaf("ok")))
+  trace.show(#([True, False], Error(3), Nil, [65, 66]))
+  case tree { Branch(Leaf(a), _) -> io.println(a) _ -> Nil }
+}
+''')
+                expected = ('src/main.fl:7 sum\n5\nsrc/main.fl:8 before\n5\nsrc/main.fl:8\n12\n'
+                            'src/trace.fl:1\nBranch(Leaf("é\\n\\""), Leaf("ok"))\n'
+                            'src/trace.fl:1\n#([True, False], Error(3), Nil, charlist.from_string("AB"))\n')
+                self.build(compiler, project, 'probe', [(b'', 0, 'value\nlabel\n12\né\n"\n'.encode(), expected.encode())])
+
     def test_guard_fallthrough(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):
@@ -321,6 +345,8 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
             ('fn main() -> Int { 0 }', b'pub fn main'),
             ('fn plus_one(x) { x + 1 } pub fn main() -> Int { plus_one("x") }', b'type mismatch'),
             ('pub fn main() -> Int { case True { False -> 1 } }', b'non-exhaustive'),
+            ('pub fn main() -> Int { echo 2 as False }', b'type mismatch'),
+            ('import flint/task\npub fn main() -> Nil { let _ = task.map([1], fn(x) { echo x }) Nil }', b'@native_only'),
             ('pub fn main() -> Int { case 1 { n if n > 0 -> n } }', b'non-exhaustive'),
             ('pub fn main() -> Int { case 1 { n if n -> 2 _ -> 0 } }', b'type mismatch'),
             ('fn yes() { True } pub fn main() -> Int { case 1 { _ if yes() -> 2 _ -> 0 } }', b'invalid case guard'),

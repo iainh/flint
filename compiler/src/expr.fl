@@ -434,8 +434,22 @@ fn logical(loc: syntax.Loc, subject: syntax.Expr, yes: syntax.Expr, no: syntax.E
   syntax.Match(loc, subject, [syntax.Arm(syntax.PName(loc, "True"), yes, False), syntax.Arm(syntax.PName(loc, "False"), no, False)])
 }
 
+fn echo_expr(loc: syntax.Loc, value: syntax.Expr, ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
+  case syntax.text(ts) {
+    "as" -> {
+      use parsed <- result.try(binary(syntax.rest(ts), depth, tasks, 9))
+      case parsed { syntax.Parsed(message, end) -> Ok(syntax.Parsed(syntax.Call(loc, "echo$", [value, message]), end)) }
+    }
+    _ -> Ok(syntax.Parsed(syntax.Call(loc, "echo$", [value]), ts))
+  }
+}
+
 fn primary(ts: lexer.Cursor, depth: Int, tasks: Bool) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
   case syntax.text(ts) {
+    "echo" -> {
+      use parsed <- result.try(expression(syntax.rest(ts), depth, tasks))
+      case parsed { syntax.Parsed(value, rest) -> echo_expr(syntax.loc(ts), value, rest, depth, tasks) }
+    }
     "#" -> {
       use inside <- result.try(syntax.expect(syntax.rest(ts), "("))
       use nodes <- result.try(args(inside, depth, tasks, []))
@@ -548,7 +562,14 @@ fn climb(parsed: Result(syntax.Parsed(syntax.Expr), syntax.Problem), depth: Int,
       _ -> case operator(ts) {
         NotOperator -> parsed
         Pipe -> case minimum <= 6 {
-          True -> climb(named(syntax.rest(ts), depth, tasks, [lhs]), depth, tasks, minimum)
+          True -> {
+            let target = syntax.rest(ts)
+            let step = case syntax.text(target) {
+              "echo" -> echo_expr(syntax.loc(target), lhs, syntax.rest(target), depth, tasks)
+              _ -> named(target, depth, tasks, [lhs])
+            }
+            climb(step, depth, tasks, minimum)
+          }
           False -> parsed
         }
         Logical(level) -> case level < minimum {

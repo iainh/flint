@@ -2,7 +2,9 @@
 
 Both compilers now build and run **19/19 focused examples** for 0.20.0. The [runner](tests/gleam.py) supplies public return types and translates library imports. It checks the native results against expected values. Flint only reads `.fl` files.
 
-Both compilers still accept **5/63 complete tour lessons** with those adaptations. Function captures, string patterns, pattern aliases and guards now reach `echo`, bringing the number of lessons blocked there to 18. Multiple subjects and alternative patterns reach `int.random`. The tour checks source acceptance only.
+Both compilers accept **19/63 complete tour lessons** with those adaptations, up from five before `echo`. The tour runner checks source acceptance only. In a separate execution comparison, all 14 newly accepted lessons produced the same stdout and stderr as Gleam 1.20.0 on JavaScript after removing terminal colour codes and normalizing the filename extension. The comparison discarded `main`’s return value.
+
+The remaining 44 lessons include three that stop at `int.random`: *Case expressions*, *Multiple subjects* and *Alternative patterns*. Other first errors include `int.max`, `bool`, `string.drop_start`, `list.find` and `dict.from_list`.
 
 ## Historical audit: Flint 0.19.4
 

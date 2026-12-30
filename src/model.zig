@@ -46,6 +46,14 @@ pub fn runtimeModule(path: Str) ?Str {
     return null;
 }
 
+// Native handles have placeholder declarations, not inspectable Flint fields.
+pub fn nativeHandle(path: Str, name: Str) bool {
+    const eq = std.mem.eql;
+    return (eq(u8, path, "<sqlite>") and (eq(u8, name, "Connection") or eq(u8, name, "Statement"))) or
+        (eq(u8, path, "<flint/bytes>") and eq(u8, name, "Bytes")) or eq(u8, path, "<flint/writer>") or
+        (eq(u8, path, "<flint/task>") and (eq(u8, name, "Scope") or eq(u8, name, "Handle") or std.mem.startsWith(u8, name, "Handle$")));
+}
+
 pub const Loc = struct { path: Str, line: u32, column: u32 };
 pub const Diagnostic = struct {
     allocator: std.mem.Allocator,

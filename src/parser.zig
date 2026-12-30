@@ -662,8 +662,19 @@ const Parser = struct {
         return p.node(loc, .{ .match = .{ .value = subject, .arms = arms } });
     }
 
+    // Gleam parses the value as a full expression but the optional message
+    // as one operand. A following pipe belongs to the value, not the message.
+    fn echoExpr(p: *Parser, loc: Loc, value: *const Expr) Error!*const Expr {
+        const args_out = if (try p.take("as"))
+            try p.a.dupe(*const Expr, &.{ value, try p.binary(9) })
+        else
+            try p.a.dupe(*const Expr, &.{value});
+        return p.node(loc, .{ .call = .{ .name = "echo$", .args = args_out } });
+    }
+
     fn primary(p: *Parser) Error!*const Expr {
         const loc = p.tok.loc;
+        if (try p.take("echo")) return p.echoExpr(loc, try p.expression());
         if (try p.take("#")) return p.tuple(loc, *const Expr, try p.args(*const Expr, expression));
         if (try p.take("[")) return p.list(loc, *const Expr, expression);
         if (try p.take("!")) return p.logical(loc, try p.binary(9), try p.node(loc, .{ .name = "False" }), try p.node(loc, .{ .name = "True" }));
@@ -721,7 +732,7 @@ const Parser = struct {
             // but below addition. Its RHS is a named call, not an expression.
             if (minimum <= 6 and try p.take("|>")) {
                 const target = p.tok.loc;
-                lhs = try p.namedCall(target, try p.qualified("."), lhs);
+                lhs = if (try p.take("echo")) try p.echoExpr(target, lhs) else try p.namedCall(target, try p.qualified("."), lhs);
                 continue;
             }
             if (p.at("||") or p.at("&&")) {

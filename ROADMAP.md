@@ -359,7 +359,7 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 
 ### 1. Make the compatibility suite measure real programs
 
-- [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. These tests still adapt imports and add public return types. Both compilers accept 5/63 complete adapted lessons; `echo` is now the first error in 18.
+- [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. These tests still adapt imports and add public return types. Both compilers now accept 19/63 complete adapted lessons.
 - [ ] Pin the tour’s `.fl` fixtures and expected outcomes offline. Score inference without injecting signatures. Keep explicitly annotated checks as a separate diagnostic report. Fail on missing fixtures, crashes, unexpected passes and regressions. Split combined examples into independent positive and negative cases.
 - [ ] Check inferred public interfaces, compile and invoke each available `main`, including functions returning values other than `Int` or `Nil`. Compare returned values, output, evaluation order and expected failures with Gleam. Test libraries without `main` through clients. Check random results by range and dictionary contents without assuming iteration order. Keep intentional `panic`, `todo` and assertion failures distinct from compiler failures.
 - [ ] Add cases from [Gleam’s parser](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/parse/tests.rs) and [type checker](https://github.com/gleam-lang/gleam/tree/v1.20.0/compiler-core/src/type_/tests), plus real multi-module projects. Track syntax, type checking, execution, diagnostics and library coverage separately. Publish unsupported cases and differences between Gleam’s JavaScript and Erlang targets.
@@ -373,7 +373,8 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 
 ### 3. Implement expressions and observable behaviour
 
-- [ ] Add `echo` as a value-preserving expression and pipeline step, including `as` messages, source locations and inspection of nested values. Implement `todo`, `panic`, `assert` and `let assert` with optional messages. Evaluate operands once, report the failing expression and test cleanup on failure.
+- [x] Add `echo` as a value-preserving expression and pipeline step, including `as` messages, source locations and inspection of nested values.
+- [ ] Implement `todo`, `panic`, `assert` and `let assert` with optional messages. Evaluate operands once, report the failing expression and test cleanup on failure.
 - [ ] Support separators, binary, octal and hex integers, decimal and scientific floats, negation, dotted arithmetic and comparisons. Test precedence, negative division, remainder, signed zero and precision limits. Return zero for division and remainder by zero throughout the interpreter and native backends. Update [arithmetic](tests/arithmetic.py), [range analysis](tests/ranges.py) and [bootstrap](tests/bootstrap.py) expectations together. Document native integer bounds and diagnose unsupported values rather than silently wrapping.
 - [x] Implement `!`, short-circuit `&&` and `||`, single-hole captures and pipes into a non-first argument. Check skipped effects and reject multiple holes.
 - [ ] Implement Unicode scalar escapes, `<>` concatenation and structural `==`/`!=` for generic data, including nested lists, tuples, variants and bit arrays. Test invalid escapes, deep structures, equal values with distinct storage and consistent dictionary hashes. Specify equality limits for functions and native resources.

@@ -250,6 +250,11 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
       core.Text(_) -> require(same(t, core.Con("String", [])), "wrong text type")
       core.Local(n) -> case n { "_" -> Error("wildcard used as local") _ -> local(env, n, t) }
       core.Global(n) -> case t { core.Fn(_, _) -> target(fs, n, t) _ -> Error("non-function global") }
+      core.Direct("echo$", xs) -> {
+        let text = core.Con("String", [])
+        use _ <- result.try(require(same_args([t, text, text, text], list.map(xs, core.ty)), "wrong echo signature"))
+        arguments(scope, xs)
+      }
       core.Direct(n, xs) -> {
         use _ <- result.try(target(fs, n, core.Fn(list.map(xs, core.ty), t)))
         arguments(scope, xs)

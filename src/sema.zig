@@ -266,6 +266,11 @@ const Body = struct {
         return b.emit(loc, k.ty, .{ .make = .{ .tag = k.tag, .args = vs } });
     }
     fn call(b: *Body, loc: Loc, name: Str, args: []const *const m.Expr) !V {
+        if (eq(name, "echo$")) {
+            const result = try b.c.node(.{ .unknown = loc });
+            const vs = try b.arguments(loc, name, args, &.{ result, m.string, m.string, m.string });
+            return b.emit(loc, result, .{ .call = .{ .target = .{ .foreign = "fl_echo" }, .args = vs } });
+        }
         if (isCtor(name)) return b.construct(loc, name, args);
         if (b.find(name) != null) return b.c.d.fail(loc, "'{s}' is not callable", .{name});
         const q = try b.c.qualify(loc, name);
@@ -784,9 +789,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             const variants = try a.alloc([]const Ty, t.variants.len);
             for (t.variants, variants, 0..) |variant, *fields, tag| {
                 if (variant.fields.len > 64) return d.fail(variant.loc, "at most 64 fields per variant", .{});
-                const handle = (eq(mod.path, "<sqlite>") and (eq(t.name, "Connection") or eq(t.name, "Statement"))) or
-                    (eq(mod.path, "<flint/bytes>") and eq(t.name, "Bytes")) or eq(mod.path, "<flint/writer>") or
-                    (eq(mod.path, "<flint/task>") and (eq(t.name, "Scope") or std.mem.startsWith(u8, t.name, "Handle$")));
+                const handle = m.nativeHandle(mod.path, t.name);
                 try c.declare(variant.loc, variant.name, .{ .public = t.public and !handle, .kind = .{ .ctor = .{ .ty = ty, .tag = id(tag) } } });
                 const ts = try a.alloc(Ty, variant.fields.len);
                 for (variant.fields, ts) |ref, *field| field.* = try c.typeRef(ref);

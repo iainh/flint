@@ -41,6 +41,16 @@ class Integration(unittest.TestCase):
                 self.assertEqual(out, stdout)
                 self.assertRegex(err, rf'\A{stderr}\Z')
 
+    def test_echo_ownership(self):
+        self.main.write_text('''import flint/io
+import flint/string
+pub fn main() -> Nil {
+  let x = string.concat("a", "b")
+  io.println(string.concat(echo x as x, x))
+}
+''')
+        self.compare('abab\n', 'src/main[.]fl:5 ab\n"ab"\n')
+
     def test_byte_fallback(self):
         # Byte offsets include embedded NULs and UTF-8 continuation bytes.
         # The interpreter and both backends must preserve the full fallback.

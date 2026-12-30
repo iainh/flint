@@ -370,6 +370,10 @@ Each alternative must bind the same names at the same types. If the guard fails,
 
 Use one `_` in a call to create a function: `let inc = add(1, _)`. In a pipeline, the hole selects the input position: `2 |> sub(9, _)` calls `sub(9, 2)`. Flint evaluates the pipe input first, exactly once.
 
+Use `echo` to inspect a value without changing it. For example, `items |> echo as "before" |> list.reverse` prints the source file, line number and `before` to stderr, then the list on the next line. It passes the original list to `list.reverse`. In `echo x + 1`, Flint prints the sum. An optional `as` message must be a string and runs after the value.
+
+`echo` prints nested lists, tuples and variants. Native handles and unsupported layouts appear as `<opaque>`. Flint limits the type description to 64 levels and 4,096 bytes, and prints `...` for values nested 256 levels deep. Like `io.eprintln`, `echo` cannot run on CPU workers.
+
 Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(Tree(a), Tree(a)) }`. A `Tree(String)` has strings at its leaves. Each recursive branch keeps the same element type. Flint rejects definitions that require an unbounded set of types, such as `type Bad(a) { More(Bad(List(a))) }`.
 
 ## Compile a project with the compiler written in Flint
