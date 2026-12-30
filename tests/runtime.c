@@ -177,11 +177,21 @@ static void check_lines(void) {
 }
 
 static void check_writer(void) {
+    assert(fl_str_eq(fl_writer_finish(fl_writer_new()), TEXT("")));
     Word prefix = fl_writer_write(fl_writer_new(), TEXT("a\0"));
+    Word snapshot = fl_writer_finish(fl_copy(prefix));
     Word left = fl_writer_write(fl_copy(prefix), TEXT("b"));
     Word right = fl_writer_write(prefix, TEXT("c"));
+    assert(fl_str_eq(snapshot, TEXT("a\0")));
     assert(fl_str_eq(fl_writer_finish(left), TEXT("a\0b")));
     assert(fl_str_eq(fl_writer_finish(right), TEXT("a\0c")));
+    // A finished snapshot may itself be appended to its original writer.
+    Word line = fl_writer_write(fl_writer_new(), TEXT("x"));
+    for (int i = 0; i < 7; ++i) line = fl_writer_write(line, fl_writer_finish(fl_copy(line)));
+    Word doubled = fl_writer_finish(line);
+    assert(fl_length(doubled) == 128 && fl_bytes(doubled)[128] == 0);
+    for (int i = 0; i < 128; ++i) assert(fl_bytes(doubled)[i] == 'x');
+    fl_drop(doubled);
     Word w = fl_writer_new();
     for (int i = 0; i < 100000; ++i) w = fl_writer_write(w, TEXT("xyz"));
     Word text = fl_writer_finish(w);

@@ -238,22 +238,19 @@ Word fl_literal(const char *bytes, Word len) {
     return (Word)s;
 }
 
-// DESIGN §§22–24: the header owns one flat allocation, with no child
-// references. As for Array, an exclusive owner may edit it in place.
-typedef struct {
-    Header header;
-    size_t len, capacity;
-    char bytes[];
-} Writer;
-
-Word fl_writer_new(void) {
-    Writer *w = allocate(sizeof(Writer), 0);
-    w->len = w->capacity = 0;
-    return (Word)w;
+// DESIGN §§22–24: keep a writer in String layout, including its terminator.
+// Append-only growth makes capacity a function of length: round up to a
+// power of two, at least 64 bytes. An empty writer has no spare capacity.
+static size_t writer_capacity(size_t len) {
+    if (!len) return 0;
+    if (len <= 64) return 64;
+    return UINT64_C(1) << (64 - __builtin_clzll(len - 1));
 }
 
+Word fl_writer_new(void) { return (Word)new_string(0); }
+
 Word fl_writer_write(Word buffer, Word text) {
-    Writer *w = (Writer *)buffer;
+    String *w = (String *)buffer;
     String *s = (String *)text;
     if (!s->len) {
         fl_drop(text);
@@ -261,29 +258,30 @@ Word fl_writer_write(Word buffer, Word text) {
     }
     if (s->len > INT64_MAX - w->len) fl_trap("writer", 0, 0, "output too large");
     size_t end = w->len + s->len;
-    if (end > w->capacity || atomic_load_explicit(&w->header.refs, memory_order_acquire) != 1) {
-        // Double on growth, not on a fork. Repeatedly extending the same
-        // saved prefix must not double the capacity of every new snapshot.
-        size_t capacity = w->capacity ? w->capacity : 64;
-        while (capacity < end) capacity *= 2;
-        Writer *next = allocate(sizeof(Writer) + capacity, 0);
-        next->capacity = capacity;
+    if (atomic_load_explicit(&w->header.refs, memory_order_acquire) != 1) {
+        String *next = allocate(sizeof(String) + writer_capacity(end) + 1, 0);
         next->len = w->len;
-        if (w->len) memcpy(next->bytes, w->bytes, w->len);
+        memcpy(next->bytes, w->bytes, w->len);
         fl_drop(buffer);
         w = next;
+    } else if (end > writer_capacity(w->len)) {
+        w = realloc(w, sizeof(String) + writer_capacity(end) + 1);
+        if (!w) fl_trap("writer", 0, 0, "out of memory");
     }
-    memcpy(w->bytes + w->len, s->bytes, s->len);
+    memcpy(w->bytes + w->len, s->bytes, s->len + 1);
     w->len = end;
     fl_drop(text);
     return (Word)w;
 }
 
 Word fl_writer_finish(Word buffer) {
-    Writer *w = (Writer *)buffer;
-    Word result = fl_literal(w->len ? w->bytes : "", (Word)w->len);
-    fl_drop(buffer);
-    return result;
+    // Shared writers still need their spare capacity for later appends.
+    String *w = (String *)buffer;
+    if (atomic_load_explicit(&w->header.refs, memory_order_acquire) == 1 && w->len < writer_capacity(w->len)) {
+        String *trimmed = realloc(w, sizeof(String) + w->len + 1);
+        if (trimmed) return (Word)trimmed;
+    }
+    return buffer;
 }
 
 Word fl_concat(Word a, Word b) {
