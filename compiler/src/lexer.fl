@@ -249,7 +249,9 @@ fn digits(s: bytes.Bytes, begin: Int, i: Int, l: Int, col: Int, newline: Bool, b
             let exp = case following { 45 -> i + 2 _ -> i + 1 }
             digits(s, begin, exp, l, col, newline, 10, Exponent, True)
           }
-          _ -> case letter(b) {
+          // A decimal digit outside the radix is part of the bad literal,
+          // not a second expression for the formatter to separate.
+          _ -> case letter(b) || between(b, 48, 57) {
             True -> bad("unexpected character after integer", l, at, newline)
             False -> Cursor(Token("number", spelling(s, begin, i), l, col, newline), s, i, l, at)
           }

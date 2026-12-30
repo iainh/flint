@@ -187,6 +187,30 @@ pub fn main() -> Nil {
 ''')
                 self.build(compiler, project, 'probe', [(b'', 0, b'no\nyes\n', b'')])
 
+    def test_guarded_failure(self):
+        # Only the unconditional binding proves the second arm unreachable.
+        # The presence of a panic alone says nothing about which input arrives.
+        project = self.project()
+        main = project / 'src/main.fl'
+        source = '''import flint/io
+pub fn main() {
+  case io.read_line() {
+    value if value == Ok("yes") -> Nil
+    _ -> panic as "expected yes"
+  }
+}
+'''
+        for compiler, command in [(FLINT, 'check'), (FRONT, '--check')]:
+            with self.subTest(compiler=compiler):
+                main.write_text(source.replace(' if value == Ok("yes")', ''))
+                err = self.invoke(project, compiler, command, status=1).stderr
+                self.assertIn(b'src/main.fl:5:5: unreachable case arm', err)
+                main.write_text(source)
+                self.build(compiler, project, 'probe', [
+                    (b'yes\n', 0, b'', b''),
+                    (b'no\n', 70, b'', b'src/main.fl:5: panic: expected yes\n'),
+                ])
+
     def test_panic_and_todo(self):
         project = self.project()
         main = project / 'src/main.fl'
@@ -546,6 +570,113 @@ pub fn main() {
                 with self.subTest(compiler=compiler, source=source):
                     err = self.invoke(project, compiler, mode, status=1).stderr
                     self.assertIn(b'main.fl:', err)
+
+    # Original Flint probes based on gleam-lang/gleam v1.20.0, compiler-core/src.
+    def test_gleam_parser(self):
+        # parse/tests.rs: nested_tuples_no_block, with_let_binding3_and_annotation,
+        # list spreads, Unicode escapes, no_eq_after_binding and triple_equals.
+        # Formatting parses without requiring names or types to resolve.
+        for body, diagnostic in [
+            ('let pair = #(8, #("label", 4)) pair.1.0', None),
+            ('let assert [head, ..tail]: List(Int) = rows head', None),
+            ('[9, ..rest]', None),
+            (r'"\u{1F37A}"', None),
+            (r'"\u{110000}"', b'invalid Unicode escape'),
+            ('let amount 42', b"expected '='"),
+            ('[9, ..]', b'expected an expression'),
+            ('[9, ..rest, 7]', b"expected ']'"),
+            ('0b1002', b'unexpected character after integer'),
+            ('0o778', b'unexpected character after integer'),
+            ('1 === 2', b'expected an expression'),
+        ]:
+            for compiler, mode in [(FLINT, 'fmt'), (FRONT, '--fmt')]:
+                with self.subTest(compiler=compiler, body=body):
+                    project = self.project()
+                    (project / 'src/main.fl').write_text('pub fn main() { ' + body + ' }\n')
+                    p = self.invoke(project, compiler, mode, status=1 if diagnostic else 0)
+                    if diagnostic:
+                        self.assertIn(b'main.fl:1:', p.stderr)
+                        self.assertIn(diagnostic, p.stderr)
+
+    def test_gleam_type_checker(self):
+        # type_/tests/{functions,pipes,guards}.rs: out_of_order_generalisation,
+        # pipe_rewrite_with_missing_argument, callback arguments and guard fields.
+        for source, diagnostic in [
+            # The tour leaves these counterexamples commented out. Check each
+            # independently so one rejection cannot hide another.
+            ('import flint/io\npub fn main() { io.println(4) }', b'type mismatch'),
+            ('pub fn main() { let _score = 1000 echo _score }', b'unknown name'),
+            ('pub fn main() { let f = { let degrees = 64 degrees } echo degrees }', b'unknown name'),
+            ('pub fn main() { let ints = [1, 2, 3] echo ["zero", ..ints] }', b'type mismatch'),
+            ('pub fn main() -> String { run(fn() { "ready" }) }\nfn run(f) { f() }', None),
+            ('pub fn main() -> Int { let f = fn(x, y) { fn(z) { x * y + z } }\n'
+             '  let g = 2 |> f(3)\n  g(7) }', None),
+            ('type Gate { Gate(open: Bool) }\ntype Room { Room(gate: Gate) }\n'
+             'pub fn main() -> Int { case Room(Gate(True)) { r if r.gate.open -> 9 _ -> 1 } }', None),
+            ('fn repeat(f: fn(Int) -> Int) { f(4) }\n'
+             'pub fn main() { repeat(fn(s) { s <> "!" }) }', b'type mismatch'),
+            ('pub fn main() { case "abc" { s if s.open -> 9 _ -> 1 } }', b'unknown field'),
+            ('const limit = "10"\npub fn main() { case 4 { n if n > limit -> True _ -> False } }',
+             b'type mismatch'),
+        ]:
+            project = self.project()
+            (project / 'src/main.fl').write_text(source + '\n')
+            for compiler, mode in [(FLINT, 'check'), (FRONT, '--check')]:
+                with self.subTest(compiler=compiler, source=source):
+                    p = self.invoke(project, compiler, mode, status=1 if diagnostic else 0)
+                    if diagnostic:
+                        self.assertIn(b'main.fl:', p.stderr)
+                        self.assertIn(diagnostic, p.stderr)
+
+    def test_shipping_interfaces(self):
+        # Two clients instantiate the same inferred generic interface. Only the
+        # entry point spells out the expected result types of their public APIs.
+        for compiler, mode in [(FLINT, 'check'), (FRONT, '--check')]:
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                src = project / 'src'
+                (src / 'shipping').mkdir()
+                (src / 'shipping/parcel.fl').write_text('''pub type Parcel(a) { Parcel(String, a) }
+pub fn map(parcel, convert) {
+  let Parcel(code, value) = parcel
+  Parcel(code, convert(value))
+}
+''')
+                (src / 'shipping/rates.fl').write_text('''import shipping/parcel
+pub fn quote(weight) {
+  parcel.map(weight, fn(grams) { 300 + grams / 10 })
+}
+''')
+                (src / 'shipping/labels.fl').write_text('''import shipping/parcel.{Parcel, map}
+import flint/int
+pub fn render(price) {
+  let Parcel(code, text) = map(price, int.to_string)
+  code <> ": " <> text <> " cents"
+}
+''')
+                main = src / 'main.fl'
+                imports = '''import shipping/parcel.{type Parcel, Parcel}
+import shipping/rates
+import shipping/labels
+'''
+                main.write_text(imports + '''import flint/io
+pub fn main() {
+  let price: Parcel(Int) = rates.quote(Parcel("P42", 750))
+  let label: String = labels.render(price)
+  io.println(label)
+}
+''')
+                self.build(compiler, project, 'probe', [(b'', 0, b'P42: 375 cents\n', b'')])
+                for body in [
+                    'rates.quote(Parcel("P42", "750"))',
+                    'let price: Parcel(String) = rates.quote(Parcel("P42", 750))',
+                    'let label: Int = labels.render(Parcel("P42", 375))',
+                ]:
+                    with self.subTest(body=body):
+                        main.write_text(imports + 'pub fn main() { ' + body + ' }\n')
+                        err = self.invoke(project, compiler, mode, status=1).stderr
+                        self.assertIn(b'main.fl:', err)
+                        self.assertIn(b'type mismatch', err)
 
     def test_inferred_public_functions(self):
         for compiler in (FLINT, FRONT):

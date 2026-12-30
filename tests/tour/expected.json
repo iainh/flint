@@ -1,0 +1,477 @@
+{
+  "01_hello_world": {
+    "result": "Nil",
+    "stdout": "Hello, Joe!\n",
+    "stderr": [
+      "src/main.fl:3\nNil\n"
+    ]
+  },
+  "02_modules": {
+    "result": "Nil",
+    "stdout": "Hello, Mike!\n!eoJ ,olleH\n",
+    "stderr": [
+      "src/main.fl:3\nNil\n"
+    ]
+  },
+  "03_unqualified_imports": {
+    "result": "Nil",
+    "stdout": "This is qualified\nThis is unqualified\n",
+    "stderr": [
+      "src/main.fl:3\nNil\n"
+    ]
+  },
+  "04_type_checking": {
+    "result": "Nil",
+    "stdout": "My lucky number is:\n",
+    "stderr": [
+      "src/main.fl:3\nNil\n"
+    ]
+  },
+  "05_ints": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:5\n2\nsrc/lesson.fl:6\n4\nsrc/lesson.fl:7\n2\nsrc/lesson.fl:8\n9\nsrc/lesson.fl:9\n1\nsrc/lesson.fl:12\nTrue\nsrc/lesson.fl:13\nFalse\nsrc/lesson.fl:14\nTrue\nsrc/lesson.fl:15\nFalse\nsrc/lesson.fl:18\nTrue\nsrc/lesson.fl:19\nFalse\nsrc/lesson.fl:22\n77\nsrc/lesson.fl:23\n10\nsrc/main.fl:3\n10\n"
+    ]
+  },
+  "06_floats": {
+    "result": "Float",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:5\n2.5\nsrc/lesson.fl:6\n3.5\nsrc/lesson.fl:7\n2\nsrc/lesson.fl:8\n10.5\nsrc/lesson.fl:12\nTrue\nsrc/lesson.fl:13\nFalse\nsrc/lesson.fl:14\nTrue\nsrc/lesson.fl:15\nFalse\nsrc/lesson.fl:18\nTrue\nsrc/lesson.fl:19\nFalse\nsrc/lesson.fl:22\n0\nsrc/lesson.fl:25\n9.5\nsrc/lesson.fl:26\n6\nsrc/main.fl:3\n6\n"
+    ]
+  },
+  "07_number_formats": {
+    "result": "Float",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:3\n1000000\nsrc/lesson.fl:4\n10000.01\nsrc/lesson.fl:7\n15\nsrc/lesson.fl:8\n15\nsrc/lesson.fl:9\n15\nsrc/lesson.fl:12\n70000000\nsrc/lesson.fl:13\n0.0003\nsrc/main.fl:3\n0.0003\n"
+    ]
+  },
+  "08_equality": {
+    "result": "Bool",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:2\nTrue\nsrc/lesson.fl:3\nTrue\nsrc/main.fl:3\nTrue\n"
+    ]
+  },
+  "09_strings": {
+    "result": "Nil",
+    "stdout": "👩‍💻 こんにちは Gleam 🏳️‍🌈\nmulti\n    line\n    string\n😀\n\"X\" marks the spot\nOne Two\n5 4 3 2 1\nabcdef\n",
+    "stderr": [
+      "src/main.fl:3\nNil\n"
+    ]
+  },
+  "10_bools": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:5\nFalse\nsrc/lesson.fl:6\nTrue\nsrc/lesson.fl:7\nFalse\nsrc/lesson.fl:8\nTrue\nsrc/lesson.fl:11\n\"True\"\nsrc/main.fl:3\n\"True\"\n"
+    ]
+  },
+  "11_assignments": {
+    "result": "Nil",
+    "stdout": "Original\nOriginal\nNew\nOriginal\n",
+    "stderr": [
+      "src/main.fl:3\nNil\n"
+    ]
+  },
+  "12_discard_patterns": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/main.fl:3\n1000\n"
+    ]
+  },
+  "13_type_annotations": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/main.fl:3\n1\n"
+    ]
+  },
+  "14_type_imports": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/main.fl:3\n\"\"\n"
+    ]
+  },
+  "15_type_aliases": {
+    "result": "Bool",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:9\nFalse\nsrc/main.fl:3\nFalse\n"
+    ]
+  },
+  "16_blocks": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:11\n17\nsrc/main.fl:3\n17\n"
+    ]
+  },
+  "17_lists": {
+    "result": "List(Int)",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:4\n[1, 2, 3]\nsrc/lesson.fl:7\n[-1, 0, 1, 2, 3]\nsrc/lesson.fl:13\n[1, 2, 3]\nsrc/main.fl:3\n[1, 2, 3]\n"
+    ]
+  },
+  "18_constants": {
+    "result": "Bool",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:6\n[1, 2, 3]\nsrc/lesson.fl:7\nTrue\nsrc/lesson.fl:9\n[1.1, 2.2, 3.3]\nsrc/lesson.fl:10\nTrue\nsrc/main.fl:3\nTrue\n"
+    ]
+  },
+  "19_functions": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:2\n20\nsrc/main.fl:3\n20\n"
+    ]
+  },
+  "20_higher_order_functions": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:3\n3\nsrc/lesson.fl:7\n101\nsrc/main.fl:3\n101\n"
+    ]
+  },
+  "21_anonymous_functions": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:4\n3\nsrc/lesson.fl:7\n4\nsrc/lesson.fl:12\n42\nsrc/main.fl:3\n42\n"
+    ]
+  },
+  "22_function_captures": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:6\n11\nsrc/lesson.fl:7\n11\nsrc/main.fl:3\n11\n"
+    ]
+  },
+  "23_generic_functions": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:9\n12\nsrc/lesson.fl:12\n\"Hello!!\"\nsrc/main.fl:3\n\"Hello!!\"\n"
+    ]
+  },
+  "24_pipelines": {
+    "result": "Nil",
+    "stdout": "Joe\nMike\n312\n",
+    "stderr": [
+      "src/main.fl:3\nNil\n"
+    ]
+  },
+  "25_labelled_arguments": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:3\n5\nsrc/lesson.fl:6\n5\nsrc/lesson.fl:9\n5\nsrc/main.fl:3\n5\n"
+    ]
+  },
+  "26_label_shorthand_syntax": {
+    "result": "Float",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:7\n40\nsrc/lesson.fl:14\n40\nsrc/main.fl:3\n40\n"
+    ]
+  },
+  "27_documentation_comments": {
+    "result": "#(Int, Int)",
+    "stdout": "",
+    "stderr": [
+      "src/main.fl:3\n#(7, 24)\n"
+    ]
+  },
+  "28_deprecations": {
+    "result": "Nil",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:2\nNil\nsrc/lesson.fl:3\nNil\nsrc/main.fl:3\nNil\n"
+    ]
+  },
+  "29_case_expressions": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:5\n0\nsrc/lesson.fl:15\n\"Zero\"\nsrc/main.fl:3\n\"Zero\"\n",
+      "src/lesson.fl:5\n1\nsrc/lesson.fl:15\n\"One\"\nsrc/main.fl:3\n\"One\"\n",
+      "src/lesson.fl:5\n2\nsrc/lesson.fl:15\n\"Other\"\nsrc/main.fl:3\n\"Other\"\n",
+      "src/lesson.fl:5\n3\nsrc/lesson.fl:15\n\"Other\"\nsrc/main.fl:3\n\"Other\"\n",
+      "src/lesson.fl:5\n4\nsrc/lesson.fl:15\n\"Other\"\nsrc/main.fl:3\n\"Other\"\n"
+    ]
+  },
+  "30_variable_patterns": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:12\n\"It is 2\"\nsrc/main.fl:3\n\"It is 2\"\n",
+      "src/lesson.fl:12\n\"It is 3\"\nsrc/main.fl:3\n\"It is 3\"\n",
+      "src/lesson.fl:12\n\"It is 4\"\nsrc/main.fl:3\n\"It is 4\"\n",
+      "src/lesson.fl:12\n\"One\"\nsrc/main.fl:3\n\"One\"\n",
+      "src/lesson.fl:12\n\"Zero\"\nsrc/main.fl:3\n\"Zero\"\n"
+    ]
+  },
+  "31_string_patterns": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:2\n\"Joe\"\nsrc/lesson.fl:3\n\"Mike\"\nsrc/lesson.fl:4\n\"Unknown\"\nsrc/main.fl:3\n\"Unknown\"\n"
+    ]
+  },
+  "32_list_patterns": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:6\n[0, 0]\nsrc/lesson.fl:15\n\"List of 2 elements\"\nsrc/main.fl:3\n\"List of 2 elements\"\n",
+      "src/lesson.fl:6\n[0]\nsrc/lesson.fl:15\n\"Some other list\"\nsrc/main.fl:3\n\"Some other list\"\n",
+      "src/lesson.fl:6\n[1, 1]\nsrc/lesson.fl:15\n\"List of 2 elements\"\nsrc/main.fl:3\n\"List of 2 elements\"\n",
+      "src/lesson.fl:6\n[1]\nsrc/lesson.fl:15\n\"List of just 1\"\nsrc/main.fl:3\n\"List of just 1\"\n",
+      "src/lesson.fl:6\n[2, 2]\nsrc/lesson.fl:15\n\"List of 2 elements\"\nsrc/main.fl:3\n\"List of 2 elements\"\n",
+      "src/lesson.fl:6\n[2]\nsrc/lesson.fl:15\n\"Some other list\"\nsrc/main.fl:3\n\"Some other list\"\n",
+      "src/lesson.fl:6\n[3, 3]\nsrc/lesson.fl:15\n\"List of 2 elements\"\nsrc/main.fl:3\n\"List of 2 elements\"\n",
+      "src/lesson.fl:6\n[3]\nsrc/lesson.fl:15\n\"Some other list\"\nsrc/main.fl:3\n\"Some other list\"\n",
+      "src/lesson.fl:6\n[4, 4]\nsrc/lesson.fl:15\n\"List starting with 4\"\nsrc/main.fl:3\n\"List starting with 4\"\n",
+      "src/lesson.fl:6\n[4]\nsrc/lesson.fl:15\n\"List starting with 4\"\nsrc/main.fl:3\n\"List starting with 4\"\n",
+      "src/lesson.fl:6\n[]\nsrc/lesson.fl:15\n\"Empty list\"\nsrc/main.fl:3\n\"Empty list\"\n"
+    ]
+  },
+  "33_recursion": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:2\n120\nsrc/lesson.fl:3\n5040\nsrc/main.fl:3\n5040\n"
+    ]
+  },
+  "34_tail_calls": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:2\n120\nsrc/lesson.fl:3\n5040\nsrc/main.fl:3\n5040\n"
+    ]
+  },
+  "35_list_recursion": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:3\n285\nsrc/main.fl:3\n285\n"
+    ]
+  },
+  "36_multiple_subjects": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:6\n0\nsrc/lesson.fl:7\n0\nsrc/lesson.fl:15\n\"Both are zero\"\nsrc/main.fl:3\n\"Both are zero\"\n",
+      "src/lesson.fl:6\n0\nsrc/lesson.fl:7\n1\nsrc/lesson.fl:15\n\"First is zero\"\nsrc/main.fl:3\n\"First is zero\"\n",
+      "src/lesson.fl:6\n1\nsrc/lesson.fl:7\n0\nsrc/lesson.fl:15\n\"Second is zero\"\nsrc/main.fl:3\n\"Second is zero\"\n",
+      "src/lesson.fl:6\n1\nsrc/lesson.fl:7\n1\nsrc/lesson.fl:15\n\"Neither are zero\"\nsrc/main.fl:3\n\"Neither are zero\"\n"
+    ]
+  },
+  "37_alternative_patterns": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:5\n0\nsrc/lesson.fl:12\n\"I'm not sure\"\nsrc/main.fl:3\n\"I'm not sure\"\n",
+      "src/lesson.fl:5\n1\nsrc/lesson.fl:12\n\"This is an odd number\"\nsrc/main.fl:3\n\"This is an odd number\"\n",
+      "src/lesson.fl:5\n2\nsrc/lesson.fl:12\n\"This is an even number\"\nsrc/main.fl:3\n\"This is an even number\"\n",
+      "src/lesson.fl:5\n3\nsrc/lesson.fl:12\n\"This is an odd number\"\nsrc/main.fl:3\n\"This is an odd number\"\n",
+      "src/lesson.fl:5\n4\nsrc/lesson.fl:12\n\"This is an even number\"\nsrc/main.fl:3\n\"This is an even number\"\n",
+      "src/lesson.fl:5\n5\nsrc/lesson.fl:12\n\"This is an odd number\"\nsrc/main.fl:3\n\"This is an odd number\"\n",
+      "src/lesson.fl:5\n6\nsrc/lesson.fl:12\n\"This is an even number\"\nsrc/main.fl:3\n\"This is an even number\"\n",
+      "src/lesson.fl:5\n7\nsrc/lesson.fl:12\n\"This is an odd number\"\nsrc/main.fl:3\n\"This is an odd number\"\n",
+      "src/lesson.fl:5\n8\nsrc/lesson.fl:12\n\"This is an even number\"\nsrc/main.fl:3\n\"This is an even number\"\n",
+      "src/lesson.fl:5\n9\nsrc/lesson.fl:12\n\"I'm not sure\"\nsrc/main.fl:3\n\"I'm not sure\"\n"
+    ]
+  },
+  "38_pattern_aliases": {
+    "result": "List(Int)",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:2\n[1, 2, 3]\nsrc/lesson.fl:3\n[1, 2]\nsrc/lesson.fl:4\n[]\nsrc/main.fl:3\n[]\n"
+    ]
+  },
+  "39_guards": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:3\n4\nsrc/lesson.fl:4\n0\nsrc/main.fl:3\n0\n"
+    ]
+  },
+  "40_tuples": {
+    "result": "Float",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:3\n#(1, 2.2, \"three\")\nsrc/lesson.fl:6\n1\nsrc/lesson.fl:7\n2.2\nsrc/main.fl:3\n2.2\n"
+    ]
+  },
+  "41_custom_types": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:9\n\"Mild\"\nsrc/lesson.fl:10\n\"Windy\"\nsrc/main.fl:3\n\"Windy\"\n"
+    ]
+  },
+  "42_records": {
+    "result": "List(lesson.Person)",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:11\n[Person(name: \"Amy\", age: 26, needs_glasses: True), Person(name: \"Jared\", age: 31, needs_glasses: True), Person(name: \"Tom\", age: 28, needs_glasses: False)]\nsrc/main.fl:3\n[Person(name: \"Amy\", age: 26, needs_glasses: True), Person(name: \"Jared\", age: 31, needs_glasses: True), Person(name: \"Tom\", age: 28, needs_glasses: False)]\n"
+    ]
+  },
+  "43_record_accessors": {
+    "result": "String",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:10\n\"Mr Schofield\"\nsrc/lesson.fl:11\n\"Koushiar\"\nsrc/main.fl:3\n\"Koushiar\"\n"
+    ]
+  },
+  "44_record_pattern_matching": {
+    "result": "Nil",
+    "stdout": "Pink\nstrawberry\n",
+    "stderr": [
+      "src/main.fl:3\nNil\n"
+    ]
+  },
+  "45_record_updates": {
+    "result": "lesson.SchoolPerson",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:11\nTeacher(name: \"Mr Dodd\", subject: \"ICT\", floor: 2, room: 2)\nsrc/lesson.fl:12\nTeacher(name: \"Mr Dodd\", subject: \"PE\", floor: 2, room: 6)\nsrc/main.fl:3\nTeacher(name: \"Mr Dodd\", subject: \"PE\", floor: 2, room: 6)\n"
+    ]
+  },
+  "46_generic_custom_types": {
+    "result": "#(lesson.Option(String), lesson.Option(Int))",
+    "stdout": "",
+    "stderr": [
+      "src/main.fl:3\n#(Some(\"Annah\"), Some(10))\n"
+    ]
+  },
+  "47_nil": {
+    "result": "Bool",
+    "stdout": "Hello!\n",
+    "stderr": [
+      "src/lesson.fl:5\nNil\nsrc/lesson.fl:10\nTrue\nsrc/main.fl:3\nTrue\n"
+    ]
+  },
+  "48_results": {
+    "result": "Result(Int, lesson.PurchaseError)",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:4\nError(NotLuckyEnough)\nsrc/lesson.fl:5\nError(NotLuckyEnough)\nsrc/lesson.fl:6\nError(NotLuckyEnough)\nsrc/lesson.fl:7\nError(NotEnoughMoney(required: 5))\nsrc/main.fl:3\nError(NotEnoughMoney(required: 5))\n",
+      "src/lesson.fl:4\nError(NotLuckyEnough)\nsrc/lesson.fl:5\nError(NotLuckyEnough)\nsrc/lesson.fl:6\nOk(0)\nsrc/lesson.fl:7\nError(NotEnoughMoney(required: 5))\nsrc/main.fl:3\nError(NotEnoughMoney(required: 5))\n",
+      "src/lesson.fl:4\nError(NotLuckyEnough)\nsrc/lesson.fl:5\nOk(3)\nsrc/lesson.fl:6\nError(NotLuckyEnough)\nsrc/lesson.fl:7\nError(NotEnoughMoney(required: 5))\nsrc/main.fl:3\nError(NotEnoughMoney(required: 5))\n",
+      "src/lesson.fl:4\nError(NotLuckyEnough)\nsrc/lesson.fl:5\nOk(3)\nsrc/lesson.fl:6\nOk(0)\nsrc/lesson.fl:7\nError(NotEnoughMoney(required: 5))\nsrc/main.fl:3\nError(NotEnoughMoney(required: 5))\n",
+      "src/lesson.fl:4\nOk(5)\nsrc/lesson.fl:5\nError(NotLuckyEnough)\nsrc/lesson.fl:6\nError(NotLuckyEnough)\nsrc/lesson.fl:7\nError(NotEnoughMoney(required: 5))\nsrc/main.fl:3\nError(NotEnoughMoney(required: 5))\n",
+      "src/lesson.fl:4\nOk(5)\nsrc/lesson.fl:5\nError(NotLuckyEnough)\nsrc/lesson.fl:6\nOk(0)\nsrc/lesson.fl:7\nError(NotEnoughMoney(required: 5))\nsrc/main.fl:3\nError(NotEnoughMoney(required: 5))\n",
+      "src/lesson.fl:4\nOk(5)\nsrc/lesson.fl:5\nOk(3)\nsrc/lesson.fl:6\nError(NotLuckyEnough)\nsrc/lesson.fl:7\nError(NotEnoughMoney(required: 5))\nsrc/main.fl:3\nError(NotEnoughMoney(required: 5))\n",
+      "src/lesson.fl:4\nOk(5)\nsrc/lesson.fl:5\nOk(3)\nsrc/lesson.fl:6\nOk(0)\nsrc/lesson.fl:7\nError(NotEnoughMoney(required: 5))\nsrc/main.fl:3\nError(NotEnoughMoney(required: 5))\n"
+    ]
+  },
+  "49_bit_arrays": {
+    "result": "BitArray",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:3\n<<3>>\nsrc/lesson.fl:4\nTrue\nsrc/lesson.fl:7\n<<24, 3>>\nsrc/lesson.fl:10\n<<72, 101, 108, 108, 111, 44, 32, 74, 111, 101, 33>>\nsrc/lesson.fl:15\n<<4, 2>>\nsrc/main.fl:3\n<<4, 2>>\n"
+    ]
+  },
+  "50_standard_library_package": {
+    "result": "Nil",
+    "stdout": "Hello, Joe!\nHello, Mike!\n",
+    "stderr": [
+      "src/main.fl:3\nNil\n"
+    ]
+  },
+  "51_list_module": {
+    "result": "Result(Int, Nil)",
+    "stdout": "=== map ===\n=== filter ===\n=== fold ===\n=== find ===\n",
+    "stderr": [
+      "src/lesson.fl:8\n[0, 2, 4, 6, 8, 10]\nsrc/lesson.fl:11\n[0, 2, 4]\nsrc/lesson.fl:14\n15\nsrc/lesson.fl:17\nOk(4)\nsrc/lesson.fl:18\nError(Nil)\nsrc/main.fl:3\nError(Nil)\n"
+    ]
+  },
+  "52_result_module": {
+    "result": "Result(Int, Nil)",
+    "stdout": "=== map ===\n=== try ===\n=== unwrap ===\n=== pipeline ===\n",
+    "stderr": [
+      "src/lesson.fl:7\nOk(2)\nsrc/lesson.fl:8\nError(1)\nsrc/lesson.fl:11\nOk(1)\nsrc/lesson.fl:12\nError(Nil)\nsrc/lesson.fl:13\nError(Nil)\nsrc/lesson.fl:16\n\"1234\"\nsrc/lesson.fl:17\n\"default\"\nsrc/lesson.fl:23\nOk(16)\nsrc/main.fl:3\nOk(16)\n"
+    ]
+  },
+  "53_dict_module": {
+    "result": "List(#(String, Int))",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:5\n[#(\"Lucy\", 13), #(\"Drew\", 15)]\nsrc/lesson.fl:12\n[#(\"Lucy\", 13), #(\"Bushra\", 16), #(\"Darius\", 14)]\nsrc/main.fl:3\n[#(\"Lucy\", 13), #(\"Bushra\", 16), #(\"Darius\", 14)]\n"
+    ]
+  },
+  "54_option_module": {
+    "result": "lesson.Person",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:11\nPerson(name: \"Al\", pet: Some(\"Nubi\"))\nsrc/lesson.fl:12\nPerson(name: \"Maria\", pet: None)\nsrc/main.fl:3\nPerson(name: \"Maria\", pet: None)\n"
+    ]
+  },
+  "55_opaque_types": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:6\n1\nsrc/lesson.fl:7\n0\nsrc/lesson.fl:8\n0\nsrc/main.fl:3\n0\n"
+    ]
+  },
+  "56_use": {
+    "result": "Result(String, Nil)",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:6\nOk(\"Welcome, alice\")\nsrc/lesson.fl:7\nOk(\"Welcome, alice\")\nsrc/main.fl:3\nOk(\"Welcome, alice\")\n"
+    ]
+  },
+  "57_todo": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:2: todo: I haven't written this code yet!\n"
+    ],
+    "status": 70
+  },
+  "58_panic": {
+    "result": "Nil",
+    "stdout": "Still working on it\nHigh score!\n",
+    "stderr": [
+      "src/lesson.fl:13: panic: Scores should never be negative!\n"
+    ],
+    "status": 70
+  },
+  "59_let_assert": {
+    "result": "Int",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:3\n123\nsrc/lesson.fl:12: assertion failed: [first, ..] = items: List should not be empty\n"
+    ],
+    "status": 70
+  },
+  "60_bool_assert": {
+    "result": "Nil",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:8: assertion failed: add(2, 2) == 5\n"
+    ],
+    "status": 70
+  },
+  "63_external_gleam_fallbacks": {
+    "result": "List(String)",
+    "stdout": "",
+    "stderr": [
+      "src/lesson.fl:14\n[5, 4, 3, 2, 1]\nsrc/lesson.fl:15\n[\"e\", \"d\", \"c\", \"b\", \"a\"]\nsrc/main.fl:3\n[\"e\", \"d\", \"c\", \"b\", \"a\"]\n"
+    ],
+    "reject": "1:2: invalid or repeated function annotation '@external'"
+  },
+  "61_externals": {
+    "reject": "5:1: expected '{'"
+  },
+  "62_multi_target_externals": {
+    "reject": "3:1: expected '{'"
+  }
+}

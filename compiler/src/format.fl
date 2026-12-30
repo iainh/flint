@@ -28,7 +28,7 @@ fn space(kind: String, prev: String, text: String, depth: Int, negative: Bool) -
       "/" -> depth != 0
       _ -> case text {
         ")" -> False "]" -> False ">>" -> False "." -> False "," -> False ":" -> False
-        "(" -> case kind { "name" -> False _ -> prev != "fn" }
+        "(" -> case kind { "name" -> False _ -> prev != "fn" && prev != ")" }
         "}" -> prev != "{"
         "/" -> depth != 0
         _ -> True

@@ -289,14 +289,14 @@ if __name__ == '__main__':
         # The tree dump deliberately omits build metadata. Exercise the same
         # manifest API a code generator consumes, including linker order.
         (stage / 'src/main.fl').write_text(r'''import resolve
-pub fn main() -> Int {
+pub fn main() -> Nil {
   let text = "name='test-app'\n[c.z]\nlink=['z','a','z']\nheaders=['z.h','dir/a.h']\n[c.a]\nheaders=['b.h']\nlink=[]"
   case resolve.manifest(text) {
     Ok(resolve.Manifest("test-app", [
       resolve.Library("z", ["z.h", "dir/a.h"], ["z", "a", "z"]),
       resolve.Library("a", ["b.h"], [])
-    ])) -> 0
-    _ -> 1
+    ])) -> Nil
+    _ -> panic as "unexpected manifest or linker order"
   }
 }''')
         subprocess.run([flint, 'run'], cwd=stage, check=True, timeout=60)

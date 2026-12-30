@@ -8,6 +8,8 @@ import re
 import subprocess
 import tempfile
 
+TOUR = Path(__file__).with_name('tour')
+
 
 # Keep each example independent. A parser error must not hide later cases.
 # Reference: https://tour.gleam.run/flow-control/case-expressions/
@@ -119,6 +121,76 @@ def check(args, name, source, value):
         return 'FAIL', diagnostic[1]
 
 
+def dictionary_order(text):
+    # Only this lesson prints lists of simple (name, score) pairs. Sort each
+    # list independently, retaining duplicates, delimiters and source lines.
+    pair = r'#\("\w+", \d+\)'
+    return re.sub(rf'\[{pair}(?:, {pair})*\]',
+                  lambda m: '[' + ', '.join(sorted(re.findall(pair, m[0]))) + ']', text)
+
+
+def run_lesson(args, name, expected):
+    source = (TOUR / f'{name}.fl').read_text()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src = root / 'src'
+        src.mkdir()
+        (root / 'flint.toml').write_text('name = "probe"\n')
+        (src / 'lesson.fl').write_text(source)
+
+        def compile_lesson(command, entry):
+            (src / 'main.fl').write_text('import lesson\n' + entry)
+            return subprocess.run([args.flint, '--' + command if args.front else command],
+                                  cwd=root, text=True, capture_output=True, timeout=30)
+
+        if 'reject' in expected:
+            result = compile_lesson('check', 'pub fn main() { Nil }\n')
+            if result.returncode != 1 or 'src/lesson.fl:' + expected['reject'] not in result.stderr:
+                return 'FAIL', f'expected foreign declaration rejection, exit {result.returncode}: {result.stderr}'
+            if name != '63_external_gleam_fallbacks':
+                return 'FOREIGN', 'rejected as expected'
+            # Keep line numbers intact when exercising the portable body.
+            (src / 'lesson.fl').write_text('\n' + source.split('\n', 1)[1])
+
+        # Annotate the caller, never the lesson. The compiler must infer the
+        # public type across a module boundary. Echo the actual returned value.
+        expr = {
+            '27_documentation_comments': '#(lesson.twice(3, fn(x) { x + 2 }), lesson.thrice(3, fn(x) { x * 2 }))',
+            '46_generic_custom_types': '#(lesson.name, lesson.level)',
+        }.get(name, 'lesson.main()')
+        entry = f'pub fn main() -> {expected["result"]} {{\n  echo {expr}\n}}\n'
+        if name == '14_type_imports':
+            # Compare the opaque tree by its text, not its native representation.
+            entry = 'import flint/string_tree\npub fn main() -> String { echo string_tree.to_string(lesson.main()) }\n'
+        result = compile_lesson('build', entry)
+        if result.returncode:
+            return 'FAIL', f'build exited with {result.returncode}: {result.stderr}'
+        outputs = expected['stderr']
+        normalize = dictionary_order if name == '53_dict_module' else str
+        allowed = {normalize(text) for text in outputs}
+        for _ in range(10 if len(outputs) > 1 else 1):
+            run = subprocess.run([root / 'build/probe'], cwd=root, capture_output=True, text=True, timeout=10)
+            if (run.returncode != expected.get('status', 0) or run.stdout != expected['stdout']
+                    or normalize(run.stderr) not in allowed):
+                return 'FAIL', f'exit {run.returncode}, stdout {run.stdout!r}, stderr {run.stderr!r}'
+        return 'PASS', ''
+
+
+def pinned_tour(args):
+    expected = json.loads((TOUR / 'expected.json').read_text())
+    names = sorted(path.stem for path in TOUR.glob('*.fl'))
+    if names != sorted(expected) or [name[:3] for name in names] != [f'{i:02}_' for i in range(1, 64)]:
+        raise ValueError('Expected exactly 63 numbered tour fixtures and matching outcomes')
+    counts = Counter()
+    for name in names:
+        status, detail = run_lesson(args, name, expected[name])
+        counts[status] += 1
+        if status != 'PASS':
+            print(f'{status:8}{name}: {detail}')
+    print(f'Tour: {counts["PASS"]} executed, {counts["FOREIGN"]} foreign-only, {counts["FAIL"]} failed')
+    return counts['PASS'] != 61 or counts['FOREIGN'] != 2
+
+
 def report(args):
     mode = 'strict' if args.strict else 'baseline'
     if args.tour:
@@ -140,7 +212,10 @@ def report(args):
     gaps = '' if args.strict else f'{counts["GAP"]} known gaps, '
     print(f'\n{sum(counts.values())} examples: {counts["PASS"]} passed, '
           f'{gaps}{counts["FAIL"]} failed, {counts["ERROR"]} errors')
-    return 1 if counts['FAIL'] or counts['ERROR'] else 0
+    failed = counts['FAIL'] or counts['ERROR']
+    if not args.tour:
+        failed |= pinned_tour(args)
+    return int(bool(failed))
 
 
 if __name__ == '__main__':

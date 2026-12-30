@@ -87,7 +87,7 @@ module.exports = grammar({
         'int', 'float', 'bits', 'bytes', 'signed', 'unsigned', 'big', 'little', 'native',
         'utf8', 'utf16', 'utf32', 'utf8_codepoint', 'utf16_codepoint', 'utf32_codepoint'))),
     tuple: $ => seq('#', args($._expression)),
-    call: $ => prec(10, seq(field('function', $._name), $.arguments)),
+    call: $ => prec.left(10, seq(field('function', choice($._name, $.call, $.field_access, $.parenthesized_expression)), $.arguments)),
     arguments: $ => seq('(', optional(choice(series(choice($._expression, $._labelled)),
       seq($.record_spread, repeat(seq(',', $._labelled)), optional(',')))), ')'),
     _labelled: $ => choice($.concurrency_limit, $.labelled_argument),

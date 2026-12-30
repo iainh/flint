@@ -824,22 +824,29 @@ fn climb(parsed: Result(syntax.Parsed(syntax.Expr), syntax.Problem), depth: Int,
     Error(_) -> parsed
     Ok(syntax.Parsed(lhs, ts)) -> case syntax.peek(ts) {
       lexer.Token("error", message, l, c, _) -> Error(syntax.Problem(l, c, message))
+      lexer.Token(_, "(", _, _, False) -> {
+        // Evaluate the factory once. Only the returned function's arguments
+        // belong inside the capture lambda.
+        let at = syntax.loc(ts)
+        use values <- result.try(args(syntax.rest(ts), depth, tasks, [], True))
+        let step = case values {
+          syntax.Many(xs, end) -> named_call(at, "0callee", [], xs, end)
+        }
+        use call <- result.try(step)
+        case call {
+          syntax.Parsed(body, end) -> {
+            let block = syntax.Block(at, [syntax.Bind(at, "0callee", syntax.Inferred, lhs), syntax.Evaluate(at, body)])
+            climb(Ok(syntax.Parsed(block, end)), depth, tasks, minimum)
+          }
+        }
+      }
       lexer.Token(_, ".", _, _, _) -> {
         let field = syntax.rest(ts)
         let at = syntax.loc(field)
         case syntax.kind(field) {
           "name" | "number" -> {
             let access = syntax.Call(at, "field$", [lhs, syntax.Text(at, syntax.text(field))])
-            let tail = syntax.rest(field)
-            let step = case syntax.text(tail) {
-              "(" -> {
-                use values <- result.try(args(syntax.rest(tail), depth, tasks, [], False))
-                case values { syntax.Many(xs, end) -> Ok(syntax.Parsed(syntax.Block(at, [
-                  syntax.Bind(at, "0field", syntax.Inferred, access), syntax.Evaluate(at, syntax.Call(at, "0field", xs))]), end)) }
-              }
-              _ -> Ok(syntax.Parsed(access, tail))
-            }
-            climb(step, depth, tasks, minimum)
+            climb(Ok(syntax.Parsed(access, syntax.rest(field))), depth, tasks, minimum)
           }
           _ -> Error(syntax.problem(field, "expected a field name or tuple index"))
         }

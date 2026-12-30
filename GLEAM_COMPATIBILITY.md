@@ -1,8 +1,24 @@
 # Gleam compatibility
 
-Both compilers build and run **19/19 focused examples** for 0.20.0 and accept **60/63 complete tour lessons**. The [runner](tests/gleam.py) translates `gleam/` imports to `flint/` and leaves public signatures alone. Flint only reads `.fl` files.
+Both compilers run **19/19 focused examples and 61/63 tour behaviours** for 0.20.0. They accept 60 complete lessons with only imports adapted. The 61st behaviour is the portable fallback in lesson 63. Lessons 61 and 62 require a foreign runtime.
 
-The tour runner checks source acceptance only. Of the eight lessons added since `echo`, *Ints*, *Bools*, *Pipelines*, *List module* and *Result module* also matched Gleam 1.20.0 on JavaScript in a separate execution comparison. We compared stdout and stderr after stripping terminal colours and normalizing the filename extension, discarding `main`’s return value.
+`zig build test` runs the [offline suite](tests/gleam.py) with Zig and the stage 3 Flint compiler. Run `python3 tests/gleam.py zig-out/bin/flint` or `python3 tests/gleam.py compiler/build/front --front` for one compiler. Neither needs Gleam or a network connection.
+
+| Check | What must match |
+|---|---|
+| Syntax | [Parser probes](tests/bootstrap.py) use the formatter to isolate parsing from name resolution. Invalid literals, bindings and spreads must fail at the expected source location. |
+| Types | A separately compiled client constrains the inferred result of each lesson. A four-module shipping project checks generic functions across imports and rejects three incorrectly typed clients. |
+| Execution | The client calls each portable `main` once, or exercises the public functions and constants of lessons 27 and 46. It prints the result with `echo`. We check both output streams and exit status against [pinned outcomes](tests/tour/expected.json). |
+| Diagnostics | Reject proven errors at compile time and check the specific diagnostic and location. For input-dependent failures, run both paths. Lessons 57–60 currently exercise native failure messages and status 70. |
+| Library | [Seven clients](tests/bootstrap.py) exercise the [portable library](#portable-standard-library) independently of the tour. |
+
+Prefer an earlier diagnostic when Flint can prove the error. For example, a catch-all pattern makes the next arm unreachable. Add a guard and that proof no longer holds. The [paired test](tests/bootstrap.py) checks the rejection, then runs the guarded version with both inputs. When a new proof moves a failure to compile time, pin its diagnostic and keep a dynamic case for runtime coverage. An unrelated build error never counts as a pass.
+
+The reference is Gleam 1.20.0 on JavaScript with `gleam_stdlib` 1.3.2. We have not run the tour on Erlang. Lesson 61 calls JavaScript’s `Date`; lesson 62 selects either that implementation or Erlang’s `calendar.local_time`. Lesson 63 selects Erlang’s `lists.reverse` or a portable recursive body on JavaScript. Flint rejects all three foreign declarations, then runs lesson 63 again without its `@external` line. Flint loads only `.fl` files.
+
+## Additional execution comparisons
+
+Before pinning the suite, we compared stdout and stderr separately from the return value. *Ints*, *Bools*, *Pipelines*, *List module* and *Result module* matched after stripping terminal colours and normalizing the filename extension.
 
 *Case expressions*, *Multiple subjects* and *Alternative patterns* use `int.random`. In 100 runs per lesson per compiler, every draw was in range, every possible input occurred and each branch printed the expected message.
 
@@ -18,7 +34,7 @@ Both compilers matched Gleam’s output for *Strings*, *Deprecations* and *Opaqu
 
 Both compilers matched Gleam’s output for *Bit arrays*. The [shared native tests](tests/bit_arrays.fl) also cover unaligned reads, signed fields with dynamic sizes, floating-point formats, UTF encodings and malformed inputs. Integer reads retain the low 64 bits. The [binary library tests](tests/stdlib_binary.fl) cover base16, base64, URL-safe base64, ordering and byte padding.
 
-Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. Lessons 61–62 require foreign targets. Both compilers run lesson 63’s portable body after removing the foreign annotations. It still counts as a rejection in the complete-source total.
+For a source-acceptance audit of a separate upstream checkout, append `--tour ../language-tour` to either command. That mode imports each lesson without running it. It counts lesson 63 as a rejection.
 
 ## Language semantics
 

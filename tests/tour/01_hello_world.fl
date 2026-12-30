@@ -1,0 +1,5 @@
+import flint/io
+
+pub fn main() {
+  io.println("Hello, Joe!")
+}

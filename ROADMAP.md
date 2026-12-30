@@ -360,9 +360,9 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 ### 1. Make the compatibility suite measure real programs
 
 - [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. Both compilers accept 60/63 complete lessons with only the imports adapted. Use `--annotate` separately to compare older compilers.
-- [ ] Pin the tour’s `.fl` fixtures and expected outcomes offline. Fail on missing fixtures, crashes, unexpected passes and regressions. Split combined examples into independent positive and negative cases.
-- [ ] Check inferred public interfaces, compile and invoke each available `main`, including functions returning values other than `Int` or `Nil`. Compare returned values, output, evaluation order and expected failures with Gleam. Test libraries without `main` through clients. Check random results by range and dictionary contents without assuming iteration order. Keep intentional `panic`, `todo` and assertion failures distinct from compiler failures.
-- [ ] Add cases from [Gleam’s parser](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/parse/tests.rs) and [type checker](https://github.com/gleam-lang/gleam/tree/v1.20.0/compiler-core/src/type_/tests), plus real multi-module projects. Track syntax, type checking, execution, diagnostics and library coverage separately. Publish unsupported cases and differences between Gleam’s JavaScript and Erlang targets.
+- [x] Pin [63 `.fl` fixtures and outcomes](tests/tour) offline. Fail on missing fixtures, crashes, unexpected passes and regressions. Test commented counterexamples independently.
+- [x] Run [61 portable tour behaviours](tests/gleam.py) through typed clients, including two libraries without `main`. Compare returned values, output, [evaluation order](tests/semantics_calls.fl) and expected failures. Check random outcomes by range and branch, and dictionary entries without assuming order. Prefer specific compile-time diagnostics for proven errors. Keep runtime coverage for input-dependent failures.
+- [x] Add [parser, type-checker and multi-module probes](tests/bootstrap.py) based on Gleam 1.20.0. [Separate syntax, types, execution, diagnostics and library coverage](GLEAM_COMPATIBILITY.md) and document differences between native Flint, JavaScript and Erlang.
 
 ### 2. Resolve Flint imports and infer public interfaces
 

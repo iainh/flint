@@ -493,13 +493,13 @@ python3 bench/incremental.py zig-out/bin/flint
 
 The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds.
 
-`zig build test` runs the [Gleam behaviour suite](tests/gleam.py) without requiring Gleam. Both the Zig compiler and the self-hosted stage 3 compiler must build and run all 19 focused `.fl` examples. The runner checks each executable’s output and exit status. The separate [language tour audit](GLEAM_COMPATIBILITY.md) checks source acceptance only.
+`zig build test` runs the [Gleam behaviour suite](tests/gleam.py) offline. Both Zig and the self-hosted stage 3 compiler must run all 19 focused examples and [61 portable tour behaviours](GLEAM_COMPATIBILITY.md). The suite checks inferred types, returned values, output and expected failures. It reports the two foreign-only lessons separately.
 
-To check the originals with Gleam, build Flint first and pass the path to Gleam (tested with 1.20.0). Only the test runner translates `gleam/` imports to `flint/` and adds missing public return types. Flint reads `.fl` files only. Add `--strict` to report every remaining gap as a failure.
+Pass `--gleam` to check the 19 original focused examples with Gleam 1.20.0. Use `--tour` with a separate tour checkout for a source-only audit. Only the test runner translates imports, and only `--annotate` supplies missing return types for comparisons with older compilers. Flint reads `.fl` files only.
 
 ```sh
 python3 tests/gleam.py zig-out/bin/flint --gleam "$(command -v gleam)"
-python3 tests/gleam.py compiler/build/front --front
+python3 tests/gleam.py compiler/build/front --front --tour ../language-tour
 ```
 
 To repeat the bootstrap check from the extracted archive, run `python3 tests/bootstrap.py ./flint ./front`. The test builds stage 1 with `flint`, then stages 2 and 3 with the preceding `front`. Only `clang` and `ld` are on `PATH` for those two rebuilds. The test compares the LLVM each stage emits for the compiler and runs the same conformance suite on all three stages and the packaged `front`.

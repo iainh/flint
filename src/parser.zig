@@ -1254,16 +1254,22 @@ const Parser = struct {
         defer p.depth -= 1;
         var lhs = try p.primary();
         while (true) {
+            if (p.at("(") and !p.tok.after_newline) {
+                // Bind the callee outside any capture lambda: factory()(x, _)
+                // calls factory once, but evaluates x on every invocation.
+                const loc = p.tok.loc;
+                lhs = try p.node(loc, .{ .block = try p.a.dupe(model.Statement, &.{
+                    .{ .loc = loc, .binding = "0callee", .value = lhs },
+                    .{ .loc = loc, .binding = null, .value = try p.namedCall(loc, "0callee", null) },
+                }) });
+                continue;
+            }
             if (try p.take(".")) {
                 const key = p.tok;
                 if (key.kind != .number and key.kind != .name) return p.lexer.d.fail(key.loc, "expected a field or tuple index", .{});
                 try p.advance();
                 const name = try std.mem.concat(p.a, u8, &.{ "access$", key.text });
                 lhs = try p.node(key.loc, .{ .call = .{ .name = name, .args = try p.a.dupe(*const Expr, &.{lhs}) } });
-                if (p.at("(")) lhs = try p.node(key.loc, .{ .block = try p.a.dupe(model.Statement, &.{
-                    .{ .loc = key.loc, .binding = "0field", .value = lhs },
-                    .{ .loc = key.loc, .binding = null, .value = try p.namedCall(key.loc, "0field", null) },
-                }) });
                 continue;
             }
             if (minimum <= 5 and p.at("<>")) {

@@ -18,7 +18,7 @@ fn closes(text: Str) bool {
 fn space(prev: parser.Token, text: Str, depth: usize, negative: bool) bool {
     if (negative or is(prev.text, &.{ "(", "[", "<<", ".", "..", "@", "#", "!" })) return false;
     if (is(text, &.{ ")", "]", ">>", ".", ",", ":" })) return false;
-    if (is(text, &.{"("}) and (prev.kind == .name or is(prev.text, &.{"fn"}))) return false;
+    if (is(text, &.{"("}) and (prev.kind == .name or is(prev.text, &.{ "fn", ")" }))) return false;
     if (is(text, &.{"}"}) and is(prev.text, &.{"{"})) return false;
     // At top level a slash can only separate import path components.
     return depth != 0 or !(is(prev.text, &.{"/"}) or is(text, &.{"/"}));
