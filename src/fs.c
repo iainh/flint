@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,32 @@ static Word result(int error, Word value) {
         value = fl_literal(message, strlen(message));
     }
     return fl_make(error != 0, 1, value != 0, &value);
+}
+
+Word fl_fs_executable(void) {
+    // proc_pid_exe(5) resolves symlinks and does not depend on argv[0]
+    // or PATH. readlink(2) writes no terminator and silently truncates.
+    char path[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path);
+    if (n < 0) return result(errno, 0);
+    if ((size_t)n == sizeof path) return result(ENAMETOOLONG, 0);
+    if (!fl_valid_utf8((const unsigned char *)path, n)) return result(EILSEQ, 0);
+    return result(0, fl_literal(path, n));
+}
+
+Word fl_fs_temp_dir(Word prefix) {
+    // mkdtemp(3) creates the directory exclusively with mode 0700. The
+    // caller can rename its output on the same filesystem after linking.
+    int error = check_path(prefix);
+    char path[PATH_MAX];
+    if (!error && fl_length(prefix) > (Word)(sizeof path - sizeof "XXXXXX")) error = ENAMETOOLONG;
+    if (!error) {
+        memcpy(path, fl_bytes(prefix), fl_length(prefix));
+        memcpy(path + fl_length(prefix), "XXXXXX", sizeof "XXXXXX");
+        if (!mkdtemp(path)) error = errno;
+    }
+    fl_drop(prefix);
+    return result(error, error ? 0 : fl_literal(path, strlen(path)));
 }
 
 Word fl_fs_read_limit(Word path, Word limit) {

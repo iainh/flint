@@ -1,0 +1,66 @@
+import flint/bytes
+import flint/fs
+import flint/int
+import flint/list
+import flint/path
+import flint/process
+import flint/result
+import flint/string
+
+// A source build lives at compiler/build/front. The release archive puts
+// front next to compiler/ and src/. Never search the input project for
+// runtime sources: those files will be compiled and linked into the output.
+@native_only pub fn root() -> Result(String, String) {
+  use exe <- result.try(fs.executable())
+  let dir = path.dirname(exe)
+  case path.basename(dir) {
+    "build" -> case path.basename(path.dirname(dir)) {
+      "compiler" -> Ok(path.dirname(path.dirname(dir)))
+      _ -> Ok(dir)
+    }
+    _ -> Ok(dir)
+  }
+}
+
+fn compile(base: String, input: String, output: String) -> Result(Nil, String) {
+  let src = path.join(base, "src")
+  let runtime = list.map(["runtime.c", "bytes.c", "string.c", "fs.c", "path.c", "process.c",
+    "batch.c", "pool.c", "task_map.c"], fn(file) { path.join(src, file) })
+  let flags = ["-O2", "-pthread", "-Wno-override-module", "-I", src, "-o", output, input,
+    path.join(base, "compiler/support.c"), ..runtime]
+  case process.run("clang", flags) {
+    Error(e) -> Error(string.concat("clang: ", e))
+    Ok(process.Output(0, _, _)) -> Ok(Nil)
+    Ok(process.Output(code, _, stderr)) -> {
+      let reason = case bytes.to_string(stderr) { Ok(s) -> s Error(_) -> "invalid UTF-8 in diagnostics" }
+      Error("clang exited with " |> string.concat(int.to_string(code)) |> string.concat(": ") |> string.concat(reason))
+    }
+  }
+}
+
+// Like src/compiler.zig, stage on the destination filesystem and publish
+// with rename(2). A failed link must not replace a working executable, even
+// when the running compiler is rebuilding itself.
+@native_only pub fn build(base: String, name: String, ir: String) -> Result(String, String) {
+  // A concurrent build may already have created build/. Creating the
+  // private directory below it checks that the parent is usable either way.
+  fs.mkdir("build")
+  case fs.temp_dir("build/.front-") {
+    Error(e) -> Error(string.concat("build: ", e))
+    Ok(dir) -> {
+      let input = path.join(dir, "program.ll")
+      let output = path.join(dir, "program")
+      let status = case fs.write(input, bytes.from_string(ir)) {
+        Error(e) -> Error(e)
+        Ok(_) -> case compile(base, input, output) {
+          Error(e) -> Error(e)
+          Ok(_) -> fs.rename(output, path.join("build", name))
+        }
+      }
+      fs.remove(input)
+      fs.remove(output)
+      fs.remove(dir)
+      case status { Ok(_) -> Ok("") Error(e) -> Error(e) }
+    }
+  }
+}

@@ -29,6 +29,15 @@ pub fn entries(path: String) -> Result(List(String), String) {}
 @native_only @no_suspend
 pub fn entries_with_suffix(path: String, suffix: String) -> Result(List(String), String) {}
 
+// Linux resolves the running binary independently of the working directory.
+@native_only @no_suspend
+pub fn executable() -> Result(String, String) {}
+
+// Create a private directory by appending six random characters to prefix.
+// The caller owns the directory and must remove it when finished.
+@native_only @no_suspend
+pub fn temp_dir(prefix: String) -> Result(String, String) {}
+
 // Create one directory. Its parent must already exist.
 @native_only @no_suspend
 pub fn mkdir(path: String) -> Result(Nil, String) {}
