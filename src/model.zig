@@ -3,6 +3,35 @@
 const std = @import("std");
 pub const Str = []const u8;
 
+// Resident editor snapshots outlive both the build arena and individual
+// parser arenas. Copy acyclic trees, including all borrowed source slices.
+pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) {
+    const T = @TypeOf(x);
+    var out = x;
+    switch (@typeInfo(T)) {
+        .pointer => |p| {
+            if (p.size == .one) {
+                const item = try a.create(p.child);
+                item.* = try own(a, x.*);
+                return item;
+            }
+            if (p.child == u8 or p.child == u32) return a.dupe(p.child, x);
+            const items = try a.alloc(p.child, x.len);
+            for (items, x) |*item, v| item.* = try own(a, v);
+            return items;
+        },
+        .optional => if (x) |v| return try own(a, v),
+        .@"struct" => inline for (comptime std.meta.fieldNames(T)) |f| {
+            @field(out, f) = try own(a, @field(x, f));
+        },
+        .@"union" => switch (x) {
+            inline else => |v, tag| return @unionInit(T, @tagName(tag), try own(a, v)),
+        },
+        else => {},
+    }
+    return out;
+}
+
 // Dependants precede dependencies so foreign.resolve can load the closure
 // of a project's imports in one pass. io and int are compiler intrinsics.
 pub const embedded_modules = .{ "args", "lookup", "task", "result", "set", "dict", "key", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };

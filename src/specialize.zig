@@ -78,6 +78,122 @@ const Type = struct {
 const Binding = struct { name: Str, ty: Ty };
 const Lambda = struct { base: usize, captures: List(Binding) = .empty };
 const Use = struct { sig: Ty, target: ?*Function = null, local: bool = false, generic_ctor: bool = false, captures: []const Binding = &.{} };
+
+// A replayed type and a freshly inferred one need not share any nodes.
+// Index concrete demands structurally, preserving first-use emission order
+// without scanning every preceding layout on every replayed reference.
+const Concrete = struct {
+    pub fn hash(ctx: Concrete, t: Ty) u32 {
+        var h = std.hash.Wyhash.hash(t.args.len, t.name);
+        for (t.args) |arg| h = (h ^ ctx.hash(arg)) *% 0x100000001b3;
+        return @truncate(h);
+    }
+    pub fn eql(_: Concrete, t: Ty, u: Ty, _: usize) bool {
+        return t.same(u);
+    }
+};
+
+// Concrete definitions have exactly one instance. Its body is reusable, but
+// its requests for generic instances, closure variants and layouts must run
+// again in order: another module may now be the first (or only) other user.
+const Target = struct { mod: usize, name: Str };
+const Demand = struct { target: Target, depth: usize };
+const Event = union(enum) {
+    call: struct { target: Target, sig: Ty },
+    data: Ty,
+    collection: struct { loc: Loc, ty: Ty },
+    family: struct { loc: Loc, sig: Ty },
+    closure: struct { sig: Ty, variant: m.Variant, arm: m.Arm },
+};
+const Plan = struct {
+    demands: []const Demand,
+    events: []const Event,
+    output: []const m.FnDecl,
+
+    fn emit(plan: Plan, c: *Check, mod: usize) !void {
+        for (plan.events) |event| switch (event) {
+            .call => |x| _ = try c.instance(c.target(x.target), x.sig),
+            .data => |t| _ = try c.dataSuffix(t),
+            .collection => |x| _ = try c.collectionId(x.loc, x.ty),
+            .family => |x| _ = try c.family(x.loc, x.sig),
+            .closure => |x| {
+                const fam = try c.family(x.variant.loc, x.sig);
+                try fam.variants.append(c.a, x.variant);
+                try fam.arms.append(c.a, x.arm);
+            },
+        };
+        try c.scopes[mod].output.appendSlice(c.a, plan.output);
+    }
+};
+
+// Plan contains only trees (including fully substituted types), never links
+// to a Function, a unification graph or a parser arena. Copy all leaves too:
+// navigation can replace a file between two identical checks.
+const own = m.own;
+const Files = @FieldType(@import("project.zig").Snapshot, "files");
+
+pub const Editor = struct {
+    const max_bytes = 64 * 1024 * 1024;
+    const Entry = struct {
+        name: Str,
+        text: ?Str,
+        plans: []?Plan,
+        importers: List(usize) = .empty,
+    };
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    entries: []Entry = &.{},
+
+    pub fn clear(self: *Editor) void {
+        self.arena.deinit();
+        self.* = .{};
+    }
+
+    // A single successful generation, not a history of edits. Module order
+    // identifies targets; embedded sources are fixed by this executable.
+    pub fn unchanged(self: *Editor, a: A, modules: []const m.Module, files: Files) !?[]const bool {
+        if (modules.len != self.entries.len or modules.len == 0) return null;
+        const mask = try a.alloc(bool, modules.len);
+        var dirty: List(usize) = .empty;
+        for (modules, self.entries, 0..) |mod, entry, i| {
+            if (!eq(mod.name, entry.name) or (entry.text != null) != (i < files.len)) return null;
+            mask[i] = if (entry.text) |text| eq(text, files[i].text) else true;
+            if (!mask[i]) try dirty.append(a, i);
+        }
+        // Edges in a changed file can differ, but every still-clean
+        // importer has exactly the edges it had in the saved generation.
+        while (dirty.pop()) |i| for (self.entries[i].importers.items) |j| {
+            if (!mask[j]) continue;
+            mask[j] = false;
+            try dirty.append(a, j);
+        };
+        return if (std.mem.findScalar(bool, mask, true) != null) mask else null;
+    }
+
+    pub fn lowerChanged(self: *Editor, a: A, d: *m.Diagnostic, modules: []const m.Module, files: Files, reuse: ?[]const bool) ![]const m.Module {
+        if (reuse != null) return run(a, d, modules, null, null, self, reuse);
+        self.clear();
+        errdefer self.clear();
+        const storage = self.arena.allocator();
+        var ids: std.StringHashMapUnmanaged(usize) = .empty;
+        self.entries = try storage.alloc(Entry, modules.len);
+        for (modules, self.entries, 0..) |mod, *entry, i| {
+            try ids.put(a, mod.name, i);
+            entry.* = .{
+                .name = try own(storage, mod.name),
+                .text = if (i < files.len) try own(storage, files[i].text) else null,
+                .plans = try storage.alloc(?Plan, mod.functions.len),
+            };
+            @memset(entry.plans, null);
+        }
+        for (modules, 0..) |mod, i| for (mod.imports) |imp| {
+            if (ids.get(imp.name)) |j| try self.entries[j].importers.append(storage, i);
+        };
+        const out = try run(a, d, modules, null, null, self, null);
+        if (self.arena.queryCapacity() > max_bytes) self.clear();
+        return out;
+    }
+};
+
 const Function = struct {
     mod: usize,
     decl: m.FnDecl,
@@ -89,6 +205,14 @@ const Function = struct {
     low: usize = 0,
     done: bool = false,
     instances: List(Instance) = .empty,
+    polymorphic: bool = false,
+    demands: List(Demand) = .empty,
+    save: ?*?Plan = null,
+    cached: ?Plan = null,
+
+    fn id(f: *Function) Target {
+        return .{ .mod = f.mod, .name = f.decl.name };
+    }
 };
 const Decl = struct { loc: Loc, public: bool, sig: Ty, target: ?*Function = null };
 const Scope = struct {
@@ -108,13 +232,18 @@ const Check = struct {
     stack: List(*Function) = .empty,
     serial: usize = 0,
     inference_depth: usize = 0,
-    families: List(*Family) = .empty,
-    collections: List(struct { ty: Ty, id: Str }) = .empty,
+    families: std.array_hash_map.Custom(Ty, *Family, Concrete, true) = .empty,
+    collections: std.array_hash_map.Custom(Ty, Str, Concrete, true) = .empty,
     types: List(m.TypeDecl) = .empty,
     data: std.StringHashMapUnmanaged(Data) = .empty,
-    instances: List(DataInstance) = .empty,
+    instances: std.array_hash_map.Custom(Ty, DataInstance, Concrete, true) = .empty,
     edges: List(Edge) = .empty,
     work: List(Instance) = .empty,
+    events: ?*List(Event) = null,
+
+    fn target(c: *Check, id: Target) *Function {
+        return c.scopes[id.mod].values.get(id.name).?.target.?;
+    }
 
     fn ty(c: *Check, name: Str, args: []const Ty) !Ty {
         const t = try c.a.create(Type);
@@ -270,6 +399,11 @@ const Check = struct {
             var sub: Sub = .empty;
             return .{ .sig = try c.substitute(decl.sig, &sub, false), .generic_ctor = true };
         };
+        if (f.save != null and g.polymorphic) {
+            // A local edge can share provisional variables with this body.
+            // Imported groups cannot recurse back across the import DAG.
+            if (g.mod == f.mod) f.save = null else try f.demands.append(c.a, .{ .target = g.id(), .depth = c.inference_depth });
+        }
         const fresh = g.index == 0;
         // A fully concrete signature has no variables to generalize. Check
         // its body in lower's outer loop rather than growing the stack for
@@ -286,6 +420,20 @@ const Check = struct {
     // Tarjan's lowlink rule: a back edge sees the provisional monomorphic
     // signature. Pop (and generalize) the entire group at its oldest member.
     fn infer(c: *Check, f: *Function) Error!void {
+        if (f.cached) |plan| {
+            // Preserve the traversal order and the depth bound of lookup,
+            // even if a changed earlier caller no longer visits this group.
+            std.debug.assert(c.inference_depth == 0);
+            for (plan.demands) |demand| {
+                const g = c.target(demand.target);
+                if (g.index != 0) continue;
+                c.inference_depth = demand.depth;
+                defer c.inference_depth = 0;
+                try c.infer(g);
+            }
+            f.done = true;
+            return;
+        }
         if (f.decl.body.data == .block and f.decl.body.data.block.len == 0) {
             const path = c.mods[f.mod].path;
             const name = f.decl.name;
@@ -331,6 +479,8 @@ const Check = struct {
         }
     }
     fn instance(c: *Check, f: *Function, sig: Ty) !Str {
+        // Concrete targets are already in the initial work list.
+        if (c.events) |events| if (f.polymorphic) try events.append(c.a, .{ .call = .{ .target = f.id(), .sig = sig } });
         for (f.instances.items) |inst| if (inst.sig.same(sig)) return inst.name;
         const name = if (f.sig.generic()) try fmt(c.a, "0spec{s}{s}", .{ try sig.identity(c.a), f.decl.name }) else f.decl.name;
         const inst = Instance{ .f = f, .sig = sig, .name = name };
@@ -339,19 +489,24 @@ const Check = struct {
         return name;
     }
     fn family(c: *Check, loc: Loc, sig: Ty) !*Family {
-        for (c.families.items) |fam| if (fam.sig.same(sig)) return fam;
+        if (c.events) |events| try events.append(c.a, .{ .family = .{ .loc = loc, .sig = sig } });
+        if (c.families.get(sig)) |fam| return fam;
         const fam = try c.a.create(Family);
         const id = try sig.identity(c.a);
         fam.* = .{ .sig = sig, .loc = loc, .name = try fmt(c.a, "Closure{s}", .{id}), .apply = try fmt(c.a, "apply{s}", .{id}) };
-        try c.families.append(c.a, fam);
+        try c.families.put(c.a, sig, fam);
         return fam;
     }
     // Intern before resolving fields: lists and tries refer back to their
     // own sum, and keys introduce closure families for both callbacks.
     fn collectionId(c: *Check, loc: Loc, t: Ty) Error!Str {
-        for (c.collections.items) |old| if (old.ty.same(t)) return old.id;
+        const recording = c.events;
+        if (recording) |events| try events.append(c.a, .{ .collection = .{ .loc = loc, .ty = t } });
+        c.events = null;
+        defer c.events = recording;
+        if (c.collections.get(t)) |id| return id;
         const id = try t.identity(c.a);
-        try c.collections.append(c.a, .{ .ty = t, .id = id });
+        try c.collections.put(c.a, t, id);
         const names = collection(t.name).?.variants();
         const variants = try c.a.alloc(m.Variant, names.len);
         for (names, variants) |name, *variant| {
@@ -387,9 +542,10 @@ const Check = struct {
         }
     }
     fn dataSuffix(c: *Check, t: Ty) !Str {
-        for (c.instances.items) |old| if (old.ty.same(t)) return old.suffix;
+        if (c.events) |events| try events.append(c.a, .{ .data = t });
+        if (c.instances.get(t)) |old| return old.suffix;
         const suffix = try fmt(c.a, "${s}", .{try t.identity(c.a)});
-        try c.instances.append(c.a, .{ .ty = t, .suffix = suffix });
+        try c.instances.put(c.a, t, .{ .ty = t, .suffix = suffix });
         return suffix;
     }
     fn emitData(c: *Check, inst: DataInstance) !void {
@@ -721,6 +877,7 @@ const Instance = struct {
         const target = try fmt(c.a, "0:{s}.{s}", .{ c.mods[inst.f.mod].name, lifted });
         try fam.variants.append(c.a, .{ .loc = loc, .name = tag, .fields = fields });
         try fam.arms.append(c.a, .{ .pattern = .{ .loc = loc, .data = .{ .constructor = .{ .name = tag, .args = patterns } } }, .body = try c.node(loc, .{ .call = .{ .name = target, .args = args } }) });
+        if (c.events) |events| try events.append(c.a, .{ .closure = .{ .sig = sig, .variant = fam.variants.getLast(), .arm = fam.arms.getLast() } });
         return c.node(loc, .{ .call = .{ .name = try fmt(c.a, "0:0closures.{s}", .{tag}), .args = values } });
     }
     // Maranget (2007), as in sema.exhaustive: preserve each nested column
@@ -820,6 +977,10 @@ fn describeType(a: A, buf: *List(u8), ty: Ty, depth: usize) !void {
 }
 
 pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, focus: ?Str) ![]const m.Module {
+    return run(a, d, modules, inferred, focus, null, null);
+}
+
+fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, focus: ?Str, editor: ?*Editor, reuse: ?[]const bool) ![]const m.Module {
     std.debug.assert(focus == null or inferred != null);
     var c = Check{ .a = a, .d = d, .mods = modules, .scopes = try a.alloc(Scope, modules.len), .inferred = inferred };
     const out = try a.alloc(m.Module, modules.len + 1);
@@ -845,7 +1006,7 @@ pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*In
             }
             const scheme = try c.ty(name, params);
             try c.data.put(a, name, .{ .mod = i, .decl = t, .scheme = scheme });
-            if (params.len == 0) try c.instances.append(a, .{ .ty = scheme, .suffix = "" });
+            if (params.len == 0) try c.instances.put(a, scheme, .{ .ty = scheme, .suffix = "" });
         }
     }
     for (modules, c.scopes, 0..) |mod, *scope, i| {
@@ -865,7 +1026,7 @@ pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*In
                 try scope.values.put(a, v.name, .{ .loc = v.loc, .sig = try c.ty("fn", args), .public = t.public });
             }
         }
-        for (mod.functions) |decl| {
+        for (mod.functions, 0..) |decl, j| {
             if (constructor(decl.name)) return d.fail(decl.loc, "function names cannot start with an uppercase letter", .{});
             if (scope.values.get(decl.name)) |old| {
                 d.original = old.loc;
@@ -874,6 +1035,12 @@ pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*In
             const f = try a.create(Function);
             f.* = .{ .mod = i, .decl = decl, .sig = undefined };
             f.sig = try c.signature(f, decl.params, decl.result, decl.public);
+            if (editor) |base| {
+                f.polymorphic = f.sig.generic();
+                if (reuse) |mask| {
+                    if (mask[i]) f.cached = base.entries[i].plans[j];
+                } else if (!f.polymorphic) f.save = &base.entries[i].plans[j];
+            }
             if (inferred) |types| try types.put(a, decl.name.ptr, f.sig.result());
             try scope.values.put(a, decl.name, .{ .loc = decl.loc, .sig = f.sig, .public = decl.public, .target = f });
             try functions.append(a, f);
@@ -900,7 +1067,22 @@ pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*In
         };
         while (next < c.work.items.len) : (next += 1) {
             var inst = c.work.items[next];
+            const f = inst.f;
+            if (f.cached) |plan| {
+                try plan.emit(&c, f.mod);
+                continue;
+            }
+            var events: List(Event) = .empty;
+            const output = &c.scopes[f.mod].output;
+            const start = output.items.len;
+            if (f.save != null) c.events = &events;
+            defer c.events = null;
             try inst.emit(&c);
+            if (f.save) |slot| {
+                if (editor.?.arena.queryCapacity() > Editor.max_bytes) continue;
+                const plan = Plan{ .demands = f.demands.items, .events = events.items, .output = output.items[start..] };
+                slot.* = try own(editor.?.arena.allocator(), plan);
+            }
         }
     }
     // A callback field can introduce an arrow whose result in turn needs
@@ -908,17 +1090,44 @@ pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*In
     var dispatch: List(m.FnDecl) = .empty;
     var i: usize = 0;
     var j: usize = 0;
-    while (i < c.instances.items.len or j < c.families.items.len) {
-        while (i < c.instances.items.len) : (i += 1) try c.emitData(c.instances.items[i]);
-        while (j < c.families.items.len) : (j += 1) try c.families.items[j].emit(&c, &dispatch);
+    while (i < c.instances.count() or j < c.families.count()) {
+        while (i < c.instances.count()) : (i += 1) try c.emitData(c.instances.values()[i]);
+        while (j < c.families.count()) : (j += 1) try c.families.values()[j].emit(&c, &dispatch);
     }
     for (c.scopes, 0..) |scope, k| {
         out[k].functions = scope.output.items;
         out[k].types = scope.types.items;
     }
-    if (c.families.items.len == 0 and c.collections.items.len == 0) return out[0..modules.len];
+    if (c.families.count() == 0 and c.collections.count() == 0) return out[0..modules.len];
     out[modules.len] = .{ .name = "0closures", .path = "<closures>", .imports = &.{}, .types = c.types.items, .functions = dispatch.items };
     return out;
+}
+
+test "editor replays closure, data and generic demands after earlier callers change" {
+    var editor: Editor = .{};
+    defer editor.clear();
+    const project = @import("project.zig");
+    const lib = "pub type Box(a) { Box(a) } pub fn id(x: a) -> a { x }";
+    const keep = "import lib pub fn keep(x: Int) -> fn(Int) -> Int { lib.Box(x) fn(y) { lib.id(x + y) } }";
+    const before = "import lib fn first() -> fn(Int) -> Int { lib.Box(1) lib.id(True) fn(x) { x } }";
+    const after = "import lib fn first() -> String { lib.id(\"new\") }";
+    for ([_]Str{ before, after, before }, 0..) |source, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var d: m.Diagnostic = .{ .allocator = a };
+        const files: Files = &.{
+            .{ .path = "src/first.fl", .text = source },
+            .{ .path = "src/keep.fl", .text = keep },
+            .{ .path = "src/lib.fl", .text = lib },
+        };
+        var mods: [3]m.Module = undefined;
+        for (files, &mods) |file, *mod| mod.* = try project.parseSource(a, &d, file.path, try a.dupe(u8, file.text));
+        const reuse = try editor.unchanged(a, &mods, files);
+        if (i != 0) try std.testing.expect(reuse.?[1] and editor.entries[1].plans[0] != null);
+        const warm = try editor.lowerChanged(a, &d, &mods, files, reuse);
+        try std.testing.expectEqualDeep(try lower(a, &d, &mods), warm);
+    }
 }
 
 test "imported constructors specialize nested patterns, recursion and phantom results" {

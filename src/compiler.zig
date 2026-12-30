@@ -3,6 +3,7 @@ const m = @import("model.zig");
 const project = @import("project.zig");
 const foreign = @import("foreign.zig");
 const cimport = @import("cimport.zig");
+const specialize = @import("specialize.zig");
 const sema = @import("sema.zig");
 const ir = @import("ir.zig");
 const interpreter = @import("interpreter.zig");
@@ -79,6 +80,7 @@ pub const Session = struct {
     cancellation: ?struct { context: *anyopaque, poll: *const fn (*anyopaque) bool } = null,
     syntax: project.Syntax = .{},
     embedded: foreign.Embedded = .{},
+    frontend: specialize.Editor = .{},
     editor: bool,
     cache_checks: bool = true,
     library: bool = false,
@@ -87,9 +89,12 @@ pub const Session = struct {
     run_args: []const m.Str = &.{},
 
     pub fn init(io: std.Io, editor: bool) Session {
-        return .{ .io = io, .editor = editor, .cache = Cache.init(io, !editor) };
+        var cache = Cache.init(io, !editor);
+        if (editor) cache.editor_core = .{};
+        return .{ .io = io, .editor = editor, .cache = cache };
     }
     pub fn deinit(self: *Session) void {
+        self.frontend.clear();
         self.embedded.arena.deinit();
         self.syntax.deinit();
         self.cache.deinit();
@@ -159,11 +164,18 @@ pub const Session = struct {
         try self.checkpoint();
         // Check promises before specializing: a particular caller can have
         // fewer captures or effects than the public contract permits.
+        // Imported C signatures and library permit policy are not determined
+        // by the source graph. Keep those requests on the full path.
+        const incremental = self.editor and self.cache_checks and !self.library and libs.len == 0;
+        const reuse = if (incremental) try self.frontend.unchanged(a, bindings.modules, snapshot.files) else null;
         if (bindings.tasks) try @import("task_rights.zig").check(a, d, bindings.modules);
-        try @import("contracts.zig").check(a, d, bindings.modules, self.library);
+        try @import("contracts.zig").checkChanged(a, d, bindings.modules, self.library, reuse);
         try self.checkpoint();
         timer.next(&report.specialize_ns);
-        const modules = try @import("specialize.zig").lower(a, d, bindings.modules);
+        const modules = if (incremental)
+            try self.frontend.lowerChanged(a, d, bindings.modules, snapshot.files, reuse)
+        else
+            try specialize.lower(a, d, bindings.modules);
         try self.checkpoint();
         timer.next(&report.sema_ns);
         const core = try sema.check(a, d, modules, if (self.cache_checks) &self.cache else null, self.library);

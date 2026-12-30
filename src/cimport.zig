@@ -7,6 +7,8 @@ const Target = @import("target.zig").Target;
 const Allocator = std.mem.Allocator;
 const Str = m.Str;
 const eql = std.mem.eql;
+const probes = @import("c_probes.zig");
+pub const Probes = probes.Probes;
 
 pub const Library = struct {
     target: Target,
@@ -70,12 +72,17 @@ pub fn revision(a: Allocator, io: std.Io, manifest: Str) ![32]u8 {
 }
 
 fn dependencyKey(tmp: Allocator, io: std.Io, d: *m.Diagnostic, target: Target, section: project.CSection) ![32]u8 {
+    return transcriptKey(try clang(tmp, io, d, target, section, preprocess));
+}
+
+const preprocess = &.{ "-E", "-v", "-frewrite-includes" };
+
+fn transcriptKey(pp: std.process.RunResult) [32]u8 {
     // Clang's -v reports the driver version, cc1 flags, target and search
     // order. Replaying -E also rechecks negative probes (__has_include and
     // shadowing). Rewrite includes rather than expanding tokens: keep macro
     // definitions and whitespace, since even columns are cached facts.
     // https://clang.llvm.org/docs/CommandGuide/clang.html
-    const pp = try clang(tmp, io, d, target, section, &.{ "-E", "-v", "-frewrite-includes" });
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("flint-c-import-v1\x00");
     hash.update(pp.stderr);
@@ -90,9 +97,30 @@ fn declarations(a: Allocator, d: *m.Diagnostic, cache: *Cache, section: project.
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const key = try dependencyKey(tmp, cache.io, d, cache.target, section);
+    // Only the editor has a memory-only cache. Watch, command-line checks
+    // and post-link validation always run the full Clang search.
+    const driver = if (cache.root == null) probes.recipe(tmp, cache.io, cache.target, section.headers) catch null else null;
+    const slot = if (driver) |id| &cache.c_probes.slots[id[0] % cache.c_probes.slots.len] else null;
+    if (slot) |s| if (s.*) |*entry| {
+        if (entry.valid(tmp, cache.io, driver.?)) return importKey(a, tmp, d, cache, section, entry.key, false);
+        entry.deinit();
+        s.* = null;
+    };
+    const pp = try clang(tmp, cache.io, d, cache.target, section, preprocess);
+    const key = transcriptKey(pp);
+    var pending = if (driver) |id| probes.capture(tmp, cache.io, id, section.headers, pp, key) catch null else null;
+    errdefer if (pending) |*entry| entry.deinit();
+    // Capture between two matching Clang searches. Never associate a
+    // changed header's bytes with an earlier successful transcript.
+    const lib = try importKey(a, tmp, d, cache, section, key, pending != null);
+    if (slot) |s| s.* = pending;
+    return lib;
+}
+
+fn importKey(a: Allocator, tmp: Allocator, d: *m.Diagnostic, cache: *Cache, section: project.CSection, key: [32]u8, verify: bool) !Library {
     var lib = Library{ .target = cache.target, .name = section.name, .headers = section.headers, .link = section.link, .loc = section.loc, .key = key, .functions = &.{} };
     if (cache.get(a, &key)) |bytes| {
+        if (verify) try lib.validate(tmp, cache.io);
         lib.functions = try std.json.parseFromSliceLeaky([]const Function, a, bytes, .{});
         return lib;
     }
@@ -294,4 +322,48 @@ test "C cache rechecks transitive headers and negative include probes without ed
     try t.expectEqual(2, added.len);
     try t.expectEqualStrings("reset", added[0].name);
     try t.expectEqual(Scalar.void, added[0].result);
+    try dir.dir.deleteFile(t.io, "optional.h");
+    try t.expectEqual(1, (try declarations(a, &d, &editor, section)).functions.len);
+    try dir.dir.deleteFile(t.io, "width.h");
+    try t.expectError(error.InvalidProgram, declarations(a, &d, &editor, section));
+}
+
+test "editor Clang probes recheck quoted shadows, absent nested paths and same-size edits" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    var cache = Cache.init(t.io, false);
+    defer cache.deinit();
+    const api =
+        \\#include "stdarg.h"
+        \\#if __has_include("local/enable.h")
+        \\void enabled(void);
+        \\#endif
+        \\int before(void);
+    ;
+    try dir.dir.createDir(t.io, "local", .default_dir);
+    try dir.dir.writeFile(t.io, .{ .sub_path = "api.h", .data = api });
+    const path = try dir.dir.realPathFileAlloc(t.io, "api.h", a);
+    const section = project.CSection{ .name = "api", .headers = &.{path}, .loc = .{ .path = "flint.toml", .line = 1, .column = 1 } };
+    const first = try declarations(a, &d, &cache, section);
+    try t.expectEqualStrings("before", first.functions[0].name);
+    try dir.dir.writeFile(t.io, .{ .sub_path = "stdarg.h", .data = "int shadow(void);" });
+    const shadow = try declarations(a, &d, &cache, section);
+    try t.expectEqualStrings("shadow", shadow.functions[0].name);
+    if (probes.recipe(a, t.io, Target.host, section.headers)) |id| {
+        const slot = cache.c_probes.slots[id[0] % cache.c_probes.slots.len];
+        try t.expect(slot != null and slot.?.valid(a, t.io, id));
+        try t.expect(!slot.?.valid(a, t.io, try probes.recipe(a, t.io, Target.host, &.{ path, "other.h" })));
+    } else |_| {} // Custom drivers always replay Clang.
+    try dir.dir.writeFile(t.io, .{ .sub_path = "stdarg.h", .data = "int edited(void);" });
+    try t.expectEqualStrings("edited", (try declarations(a, &d, &cache, section)).functions[0].name);
+    try dir.dir.writeFile(t.io, .{ .sub_path = "local/enable.h", .data = "" });
+    try t.expectEqualStrings("enabled", (try declarations(a, &d, &cache, section)).functions[1].name);
+    try dir.dir.deleteFile(t.io, "stdarg.h");
+    try t.expectEqualStrings("enabled", (try declarations(a, &d, &cache, section)).functions[0].name);
+    try t.expectEqual(0, cache.bytes_written);
 }

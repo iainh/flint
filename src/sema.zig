@@ -777,20 +777,23 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
     }
     const functions = try a.alloc(m.Function, c.signatures.items.len);
     const symbols = function_symbols.items;
-    const queries = if (cache) |store| try Query.load(&c, store, modules, symbols, functions) else null;
+    const resident = if (cache) |store| if (store.editor_core) |*snapshot| snapshot else null else null;
+    const hits = if (resident) |snapshot| try snapshot.load(&c, modules, functions) else null;
+    const queries = if (resident == null and cache != null) try Query.load(&c, cache.?, modules, symbols, functions) else null;
     var i: usize = 0;
     for (modules) |mod| {
         c.scope = c.scopes.getPtr(mod.name).?;
         for (mod.functions) |f| {
             defer i += 1;
+            if (hits) |reuse| if (reuse[i]) continue;
             if (queries) |qs| {
                 if (qs[i].hit) {
                     // Visibility belongs to this declaration, not the cached body.
                     functions[i].public = f.public;
                     continue;
                 }
-                cache.?.checked(symbols[i], "no matching Core for body and dependencies");
             }
+            if (cache) |store| store.checked(symbols[i], "no matching Core for body and dependencies");
             const sig = c.signatures.items[i];
             var b = Body{ .a = a, .c = &c };
             const params = try a.alloc(V, f.params.len);
@@ -844,6 +847,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
         for (@constCast(fields)) |*field| field.* = try c.concrete(field.*);
     };
     for (functions, 0..) |*f, index| {
+        if (hits) |reuse| if (reuse[index]) continue; // Resident types are already concrete.
         f.result = try c.concrete(f.result);
         for (@constCast(f.values)) |*t| t.* = try c.concrete(t.*);
         if (queries) |qs| if (qs[index].hit) continue; // Equality is already resolved.
@@ -862,6 +866,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
         for (group.members.items) |member| try w.function(c.types.items, functions[member], qs[member].locations.items);
         cache.?.put(group.key.items, w.bytes.items);
     };
+    if (resident) |snapshot| try snapshot.save(modules, functions, c.types.items[nominal_count..], hits.?);
     return .{ .types = c.types.items, .functions = functions };
 }
 

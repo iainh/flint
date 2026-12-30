@@ -4,7 +4,7 @@
 const std = @import("std");
 const m = @import("model.zig");
 const Str = m.Str;
-const Error = error{ InvalidProgram, OutOfMemory };
+const Error = error{ InvalidProgram, OutOfMemory, PrivateDependency };
 
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
@@ -90,6 +90,7 @@ const Function = struct {
     decl: *const m.FnDecl,
     signature: m.TypeRef,
     effects: Effects,
+    reused: bool,
 
     fn keyConstructor(f: Function) bool {
         return eq(f.module.name, "flint/key") and eq(f.module.path, "<flint/key>") and eq(f.decl.name, "new");
@@ -122,15 +123,22 @@ const Globals = struct {
 };
 
 pub fn check(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module, library: bool) !void {
+    return checkChanged(allocator, d, modules, library, null);
+}
+
+// Only private functions infer effects. Every legal edge across a module
+// boundary reads a declared contract, so a dependency-closed set of previously
+// checked modules needs its signatures but not its bodies or signal graph.
+pub fn checkChanged(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module, library: bool, reuse: ?[]const bool) Error!void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var functions: std.ArrayList(Function) = .empty;
     var globals: Globals = .{};
     var sqlite_path: ?Str = null;
-    for (modules) |*module| for (module.functions) |*f| {
+    for (modules, 0..) |*module, i| for (module.functions) |*f| {
         const private = !f.public and f.export_name == null;
-        try functions.append(a, .{ .module = module, .decl = f, .signature = try signature(a, f.loc, f.params, f.result, null), .effects = .{
+        try functions.append(a, .{ .module = module, .decl = f, .reused = if (reuse) |mask| mask[i] else false, .signature = try signature(a, f.loc, f.params, f.result, null), .effects = .{
             .native = f.native_only,
             .suspends = f.public and !f.no_suspend and f.export_name == null,
             .placement = if (private and !f.native_only) try Signal.create(a) else null,
@@ -153,6 +161,7 @@ pub fn check(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.
     var pending: std.ArrayList(*Signal) = .empty;
     const rows = [_]Effects{ .{}, .{ .native = true }, .{ .suspends = true }, .{ .native = true, .suspends = true } };
     for (functions.items) |*f| for (if (f.forwards()) &rows else rows[0..1]) |row| {
+        if (f.reused) continue;
         if (f.task() and f.decl.body.data == .block and f.decl.body.data.block.len == 0) continue;
         var frame: Frame = .{ .a = a, .d = d, .globals = &globals, .modules = modules, .sqlite_path = sqlite_path, .module = f.module };
         defer frame.locals.deinit(a);
@@ -164,7 +173,12 @@ pub fn check(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.
             if (f.forwards() and p.noescape) value.effects = row;
             try frame.bind(p.name, value);
         }
-        try frame.body(decl.body, decl.result);
+        frame.body(decl.body, decl.result) catch |err| {
+            // An illegal reference to a private helper can still affect
+            // which diagnostic precedes the visibility error in specialize.
+            if (err == error.PrivateDependency) return checkChanged(allocator, d, modules, library, null);
+            return err;
+        };
         var bound = if (f.forwards()) row else f.effects;
         if (bound.placement) |s| {
             try s.infer(a, &pending, frame.effects.native, frame.effects.placement);
@@ -389,12 +403,15 @@ const Frame = struct {
             return v;
         }
         const module, const member = qualified(self.module, name);
-        if (self.globals.functions.getPtr(module)) |members| if (members.get(member)) |f| return .{
-            .function = f,
-            .signature = f.signature,
-            .shareable = true,
-            .effects = f.effects,
-            .accepts_loan = f.decl.params.len == 1 and f.decl.params[0].borrowed,
+        if (self.globals.functions.getPtr(module)) |members| if (members.get(member)) |f| {
+            if (f.reused and !f.decl.public) return error.PrivateDependency;
+            return .{
+                .function = f,
+                .signature = f.signature,
+                .shareable = true,
+                .effects = f.effects,
+                .accepts_loan = f.decl.params.len == 1 and f.decl.params[0].borrowed,
+            };
         };
         // DESIGN §19: synchronous stdio can still block the last permit.
         // Infer placement through helpers regardless of @no_suspend.
@@ -624,6 +641,23 @@ fn expectContract(source: Str, diagnostic: ?Str) !void {
         try std.testing.expectError(error.InvalidProgram, check(a, &d, &modules, false));
         try std.testing.expect(std.mem.find(u8, d.message, message) != null);
     } else try check(a, &d, &modules, false);
+}
+
+test "private references into reused modules preserve the first contract diagnostic" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d: m.Diagnostic = .{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const modules = [_]m.Module{
+        try parse(a, &d, "dep", "dep.fl", "pub fn wait() -> Int { 1 } fn helper() -> Int { wait() }"),
+        try parse(a, &d, "main", "main.fl", "import dep @no_suspend pub fn main() -> Int { dep.helper() }"),
+    };
+    try std.testing.expectError(error.InvalidProgram, check(a, &d, &modules, false));
+    const expected = d.message;
+    d = .{ .allocator = a };
+    try std.testing.expectError(error.InvalidProgram, checkChanged(a, &d, &modules, false, &.{ true, false }));
+    try std.testing.expectEqualStrings(expected, d.message);
 }
 
 test "SQLite statement cleanup cannot suspend through a local alias" {

@@ -55,6 +55,8 @@ pub const Cache = struct {
     mutex: std.Io.Mutex = .init,
     resident: std.AutoHashMapUnmanaged(Id, []const u8) = .empty,
     size: usize = 0,
+    c_probes: @import("cimport.zig").Probes = .{},
+    editor_core: ?@import("resident_core.zig").Snapshot = null,
 
     arena: ?Allocator = null,
     checks: std.ArrayList(Event) = .empty,
@@ -66,6 +68,8 @@ pub const Cache = struct {
     }
 
     pub fn deinit(self: *Cache) void {
+        self.c_probes.deinit();
+        if (self.editor_core) |*snapshot| snapshot.arena.deinit();
         self.clear();
         self.resident.deinit(storage);
     }
