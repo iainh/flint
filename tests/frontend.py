@@ -236,11 +236,14 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp) / 'compiler'
         shutil.copytree(ROOT / 'compiler', stage, ignore=shutil.ignore_patterns('build'))
+        (stage.parent / 'src').symlink_to(ROOT / 'src')
         for flags in ([], ['--release']):
             subprocess.run([flint, 'build', *flags], cwd=stage, check=True, timeout=180)
             FRONT = [stage / 'build/front']
             if not unittest.main(argv=[sys.argv[0]], exit=False).result.wasSuccessful():
                 sys.exit(1)
+
+        subprocess.run([sys.executable, ROOT / 'tests/bootstrap.py', flint, *FRONT], check=True)
 
         # The tree dump deliberately omits build metadata. Exercise the same
         # manifest API a code generator consumes, including linker order.
