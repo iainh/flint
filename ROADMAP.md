@@ -1,8 +1,8 @@
 # Flint roadmap
 
-**Flint 0.14.0 supports generic data and structured tasks.** Next, build the standard library needed to write the compiler in Flint.
+**Flint 0.20 targets Gleam language behaviour in `.fl` files.** Use Gleam as the reference for syntax, types and execution. Keep Flint’s own project layout, `flint/` imports and native toolchain.
 
-Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source and keep the earlier examples working.
+Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source. Update earlier examples as the language evolves.
 
 Run each example from its directory under `examples/` on Linux x86-64 unless stated otherwise. `flint run` builds the current sources before launching the native executable. Test from an empty cache first. From 0.2 on, repeat after edits and a compiler restart. From 0.4 on, compare development and release builds wherever both are available.
 
@@ -348,6 +348,65 @@ Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved fil
 - [x] [Promote checked dependencies](compiler/src/editor.fl) when returning to a caller. [Reuse verified specializations](compiler/src/specialize.fl) while concrete calls match, and recheck worker transfers against current type definitions.
 - [x] Keep [checked Core](src/resident_core.zig) in memory for editor sessions. Reuse [contracts](src/contracts.zig) and [specialization plans](src/specialize.zig) for unchanged dependencies. [Check header contents and include candidates](src/c_probes.zig) before skipping Clang.
 - [x] [Measure](bench/editor.md) unchanged text and the first two caller edits after changing an unsaved dependency. [Test](tests/lsp.py) changes to visibility, suspension, worker transfers and result types.
+
+## 0.20.0 · Match Gleam behaviour in native Flint programs
+
+Start with the [63-lesson audit](GLEAM_COMPATIBILITY.md), pinned to Gleam 1.20.0 and `gleam_stdlib` 1.3.2. On 0.19.6, `flint check` and `front --check` accepted the same **5/19 focused examples and 5/63 lessons** after [the runner](tests/gleam.py) rewrote imports and supplied public return types. With the same imported `.fl` wrapper but unchanged source, both accepted **0/19 and 1/63**. Only *Documentation comments* passed. The wrapper never calls the lesson.
+
+The release target is **19/19 focused examples and 61/63 lesson behaviours** on both compilers, including the portable fallback in lesson 63. Report the two foreign-only lessons separately. Passing the tour alone doesn’t establish language compatibility.
+
+**Flint only loads `.fl` files.** Don’t load `.gleam` files, resolve Gleam packages or add a compatibility mode. Migrate the self-hosted compiler, tools, library, examples, benchmarks, tests and documentation with each breaking change. Remove superseded APIs and compiler paths. Keep Flint-specific extensions for native capabilities such as C interop and structured tasks.
+
+### 1. Make the compatibility suite measure real programs
+
+- [ ] Pin `.fl` fixtures and expected outcomes offline. Translate standard library imports to `flint/` in the test harness. Score inference without injecting signatures. Keep explicitly annotated checks as a separate diagnostic report. Fail on missing fixtures, crashes, unexpected passes and regressions. Split combined examples into independent positive and negative cases. `echo` alone was the first error in 14 lessons.
+- [ ] Check inferred public interfaces, compile and invoke each available `main`, including functions returning values other than `Int` or `Nil`. Compare returned values, output, evaluation order and expected failures with Gleam. Test libraries without `main` through clients. Check random results by range and dictionary contents without assuming iteration order. Keep intentional `panic`, `todo` and assertion failures distinct from compiler failures.
+- [ ] Add cases from [Gleam’s parser](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/parse/tests.rs) and [type checker](https://github.com/gleam-lang/gleam/tree/v1.20.0/compiler-core/src/type_/tests), plus real multi-module projects. Track syntax, type checking, execution, diagnostics and library coverage separately. Publish unsupported cases and differences between Gleam’s JavaScript and Erlang targets.
+
+### 2. Resolve Flint imports and infer public interfaces
+
+- [ ] Handle aliases, discarded qualifiers, selective imports of values, constructors and types, renames, qualified access, collisions and visibility in `.fl` modules. Test nested paths and reject ambiguous names.
+- [ ] Infer omitted public parameters and returns, including recursive groups, higher-order functions and unconstrained generic results. Support local annotations, type holes where permitted, transparent generic aliases and private or public constants. Check constant dependencies, cycles, spreads, concatenation and record updates. Invalidate callers when an inferred interface changes.
+- [ ] Match Gleam’s `main` rules. Migrate programs that rely on an integer return value for process status to explicit exit handling. Preserve ownership, worker and C ABI checks.
+- [ ] Preserve module and declaration docs (`////`, `///`), implement `@deprecated` warnings and `@internal` visibility, and test reserved names, shadowing and unused discards. Match the value of a block ending in a binding.
+
+### 3. Implement expressions and observable behaviour
+
+- [ ] Add `echo` as a value-preserving expression and pipeline step, including `as` messages, source locations and inspection of nested values. Implement `todo`, `panic`, `assert` and `let assert` with optional messages. Evaluate operands once, report the failing expression and test cleanup on failure.
+- [ ] Support separators, binary, octal and hex integers, decimal and scientific floats, negation, dotted arithmetic and comparisons. Test precedence, negative division, remainder, signed zero and precision limits. Return zero for division and remainder by zero throughout the interpreter and native backends. Update [arithmetic](tests/arithmetic.py), [range analysis](tests/ranges.py) and [bootstrap](tests/bootstrap.py) expectations together. Document native integer bounds and diagnose unsupported values rather than silently wrapping.
+- [ ] Implement `!`, short-circuit `&&` and `||`, Unicode scalar escapes, `<>` and structural `==`/`!=` for generic data, including nested lists, tuples, variants and bit arrays. Test skipped effects, invalid escapes, deep structures, equal values with distinct storage and consistent dictionary hashes. Specify equality limits for functions and native resources.
+- [ ] Support declaration labels distinct from parameter names, reordered and shorthand arguments, constructor labels and single-hole captures. Check duplicate, unknown and missing arguments. Test non-first-slot pipes, anonymous functions, returned functions, `|> echo` and [Gleam’s arity rules](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/type_/pipe.rs). Test side effects at capture creation and invocation.
+- [ ] Complete `use` with bare functions, zero or multiple bindings, annotations and destructuring. Check callback arity and scope. Exercise callbacks invoked zero, once or repeatedly, including escaping closures and nested `use`.
+
+### 4. Complete data types and pattern matching
+
+- [ ] Add tuples in types, expressions and patterns, including nested numeric access. Implement labelled record construction, field access on known receivers, fields common to variants, variant narrowing and immutable updates. Test generic fields, shorthand, spreads, inaccessible fields and updates that would invalidate the type. Hide opaque constructors, fields and patterns outside the defining module.
+- [ ] Support exhaustive `let` destructuring, unnamed list tails, record rests, string prefix and suffix bindings, `as` aliases, multiple subjects, alternatives and guards. Require compatible bindings across alternatives. Check guard restrictions, redundant arms and missing cases. A failed guard must continue matching, and a guarded arm alone cannot prove coverage.
+- [ ] Implement bit arrays in expressions, constants and patterns. Cover unaligned segments, concatenation, binary tails, sizes and units, signed integers, floats, byte order, UTF strings and codepoints. Test dynamic sizes, invalid encodings, truncation, short input and out-of-bounds reads on both architectures.
+
+### 5. Supply the Gleam library surface and define native boundaries
+
+Use the [1.3.2 public API](https://hexdocs.pm/gleam_stdlib/1.3.2/) as the behavioural reference for `flint/` modules. Change `int.parse` to return `Result(Int, Nil)` and construct any needed error messages at the call site. Replace two-argument `string.concat` with `<>` or `string.append` and use `string.concat` for lists.
+
+- [ ] Cover the tour’s scalar and text APIs: `io.println`, `bool.to_string`, `int.{parse, to_string, max, clamp, random, absolute_value, remainder}`, `float.{max, ceiling}`, `string.{append, reverse, drop_start, drop_end}`, `bytes_tree.new` and `string_tree.new`. Test grapheme clusters rather than byte offsets.
+- [ ] Cover `list.{map, fold, filter, find, repeat}`, `result.{try, map, unwrap}`, `option.{type Option, Some, None}` and `dict.{from_list, to_list, insert, delete}`. Match labels, callback order, early exit and duplicate keys. Migrate dictionaries and sets from explicit [key policies](src/key.fl) to structural equality and hashing. Check callers that rely on custom equality before replacing their policies.
+- [ ] Implement the portable APIs across all 19 pinned modules. Finish the modules above and cover `bit_array`, `dynamic`, `dynamic/decode`, `function`, `order`, `pair`, `set` and `uri`. Compare every exported name, type, label and constructor with the reference. Run portable library tests and list each target-specific exception. Keep package-manager and VM compatibility separate from language support.
+- [ ] Test the portable function body from lesson 63 in Flint. Classify lessons 61–62 as foreign-only. Keep native bindings explicit through Flint’s C interface. Don’t implement Erlang or JavaScript target selection or linking.
+
+### 6. Optimize the work behind pipelines
+
+Both [Zig](src/parser.zig) and [Flint](compiler/src/expr.fl) already lower simple pipes to calls. On 0.19.6, `x |> plus(3) |> plus(7)` and `plus(plus(x, 3), 7)` with runtime input produced byte-identical Zig Core, Owned IR and release executables, and identical self-hosted LLVM before and after `opt -O2`. LLVM inlined both calls and kept the two overflow checks. Use ordinary calls as the control. No special pipeline instruction is needed.
+
+- [ ] Lower reordered pipes through a single temporary for the input. Turn immediately applied captures into direct calls where safe. Specialize known callbacks and preserve tail calls. Compare indirect calls, closure allocations and retain/release counts against equivalent handwritten code.
+- [ ] Benchmark `map`/`filter`/`fold` fusion against [explicit `map_fold`](bench/bootstrap.md). The earlier large-list test used 61.2 MiB versus 31.4 MiB. Fusion interleaves callbacks. Require proof that effects, traps and termination cannot change, otherwise keep eager stages. `@noescape` alone is insufficient.
+- [ ] Lower known `Result` and `Option` chains to branches and SSA joins when intermediate boxes cannot escape. Compare with hand-written `case`. Test early errors, skipped callbacks and cleanup. Don’t assume arbitrary `use` callbacks run once.
+- [ ] Share tag, length and prefix tests across match arms without reordering guards. Eliminate temporary tuples and records when only fields escape. Compare chained `<>` with one sized allocation and aligned bit segments with bounds-checked loads. Keep general paths for aliases, unaligned input and escaping values.
+- [ ] Require matched before/after runs on both compilers. Record allocation counts, peak memory, runtime, code size, clean builds and edit latency. Include effectful and failing controls. Keep only measured wins that preserve behaviour, regardless of whether the source uses pipes or nested calls.
+
+### 7. Ship both compilers and tools together
+
+- [ ] Extend the interpreter, native backends, both formatters and language servers, Tree-sitter and editor integrations alongside each feature. Check formatting round trips, diagnostics, completion, rename and navigation across aliases, labels and patterns. Test stale interfaces after unsaved edits.
+- [ ] Run the portable corpus in development and release builds on x86-64 and ARM64. Build the migrated compiler with the updated Zig compiler, then rebuild without Zig and compare stages 2 and 3. Run the migrated examples and publish the compatibility matrix with the release. Keep every native exception visible rather than counting skipped tests as passes.
 
 ## What measurements can change
 
