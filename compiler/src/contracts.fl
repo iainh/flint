@@ -1,0 +1,606 @@
+import flint/bytes
+import flint/dict
+import flint/key
+import flint/list
+import flint/set
+import flint/string
+import syntax
+
+// DESIGN §19, src/contracts.zig (Signal, Effects). Each bit can only grow.
+// Revisit bodies until neither bit changes, starting private cycles at the
+// least solution. Public signatures are promises, even for empty bodies.
+type Effects { Effects(Bool, Bool) }
+type Target { Target(String, String, List(syntax.Param), syntax.Annotation, Bool) Indirect }
+type Global { Global(Target, Effects) }
+type World { World(Dict(String, Global), Dict(String, syntax.Module), Bool) }
+type Job { Job(String, List(syntax.Import), syntax.Function) }
+
+fn either(x: Bool, y: Bool) -> Bool { case x { True -> True False -> y } }
+fn both(x: Bool, y: Bool) -> Bool { case x { True -> y False -> False } }
+fn pure() -> Effects { Effects(False, False) }
+fn join(x: Effects, y: Effects) -> Effects {
+  case x { Effects(a, b) -> case y { Effects(c, d) -> Effects(either(a, c), either(b, d)) } }
+}
+fn conflict(x: Effects, bound: Effects) -> String {
+  case x { Effects(a, b) -> case bound {
+    Effects(False, _) -> case a {
+      True -> " requires @native_only placement in a worker-safe context"
+      False -> case bound { Effects(_, False) -> suspension(b) _ -> "" }
+    }
+    Effects(_, False) -> suspension(b)
+    _ -> ""
+  } }
+}
+fn suspension(b: Bool) -> String { case b { True -> " may suspend in a @no_suspend context" False -> "" } }
+fn qualified(owner: String, name: String) -> String { owner |> string.concat(".") |> string.concat(name) }
+fn forward(owner: String, params: List(syntax.Param)) -> Bool {
+  case either(owner == "flint/list", owner == "flint/result") {
+    False -> False
+    True -> list.fold(params, False, fn(acc, p) { case p { syntax.Param(_, _, _, n, _) -> either(acc, n) } })
+  }
+}
+
+pub fn check(modules: List(syntax.Module)) -> Result(Nil, String) {
+  let index = list.fold(modules, dict.new(key.string()), fn(acc, m) {
+    case m { syntax.Module(owner, _, _, _) -> dict.insert(acc, owner, m) }
+  })
+  let jobs = list.fold(modules, [], fn(acc, m) {
+    case m { syntax.Module(owner, imports, _, fs) -> list.fold(fs, acc, fn(tail, f) { [Job(owner, imports, f), ..tail] }) }
+  })
+  let globals = list.fold(jobs, dict.new(key.string()), fn(acc, job) {
+    case job {
+      Job(owner, _, syntax.Function(_, name, public, syntax.Attributes(native, sync, symbol), ps, ret, _)) -> {
+        let suspends = case symbol { syntax.PrivateSymbol -> both(public, sync == False) _ -> False }
+        let target = Target(owner, name, ps, ret, forward(owner, ps))
+        dict.insert(acc, qualified(owner, name), Global(target, Effects(native, suspends)))
+      }
+    }
+  })
+  // library.load includes task even in a serial program. Only an import
+  // enables worker permits; synthetic io is synchronous in either mode.
+  let permits = list.fold(modules, False, fn(acc, m) {
+    case m { syntax.Module(_, imports, _, _) -> list.fold(imports, acc, fn(found, i) {
+      case i { syntax.Import(_, "flint/task") -> True _ -> found }
+    }) }
+  })
+  let ordered = list.reverse(jobs)
+  solve(ordered, ordered, World(globals, index, permits), False)
+}
+
+fn solve(all: List(Job), jobs: List(Job), world: World, changed: Bool) -> Result(Nil, String) {
+  case jobs {
+    [] -> case changed { True -> solve(all, all, world, False) False -> Ok(Nil) }
+    [Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol), ps, ret, body)), ..tail] -> {
+      let id = qualified(owner, name)
+      let env = Env(world, owner, imports, 0, [])
+      let private = case symbol { syntax.PrivateSymbol -> public == False _ -> False }
+      let bound = Effects(either(native, private), both(sync == False, case symbol { syntax.PrivateSymbol -> True _ -> False }))
+      case world { World(globals, modules, permits) -> case dict.get(globals, id) {
+        Ok(Global(Target(m, f, params, result_type, forwards), old)) -> {
+          // list and result inherit exactly their @noescape argument's row.
+          // Check the helper itself against every possible caller promise.
+          let rows = case forwards { True -> [pure(), Effects(True, False), Effects(False, True), Effects(True, True)] False -> [bound] }
+          case check_rows(rows, env, at, name, ps, ret, body, forwards) {
+            Error(e) -> Error(e)
+            Ok(actual) -> case either(forwards, conflict(actual, old) == "") {
+              True -> solve(all, tail, world, changed)
+              False -> {
+                let next = Global(Target(m, f, params, result_type, forwards), join(old, actual))
+                solve(all, tail, World(dict.insert(globals, id, next), modules, permits), True)
+              }
+            }
+          }
+        }
+        _ -> Error(string.concat("missing contract for ", id))
+      } }
+    }
+  }
+}
+
+fn check_rows(rows: List(Effects), env: Env, at: syntax.Loc, name: String, ps: List(syntax.Param), ret: syntax.Annotation, body: syntax.Expr, forwards: Bool) -> Result(Effects, String) {
+  case rows {
+    [] -> Ok(pure())
+    [row, ..tail] -> {
+      let frame = parameters(env, ps, [], forwards, row)
+      case check_body(frame, body, ret) {
+        Error(e) -> Error(e)
+        Ok(State(actual, _)) -> case conflict(actual, row) {
+          "" -> case tail { [] -> Ok(actual) _ -> check_rows(tail, env, at, name, ps, ret, body, forwards) }
+          reason -> Error(diagnostic(env, at, quote(name) |> string.concat(reason)))
+        }
+      }
+    }
+  }
+}
+
+// src/contracts.zig: typed, signature and nested. Missing types have the
+// ordinary worker-safe, possibly suspending bound. Reverse the comparison
+// at every input; results keep their direction (DESIGN §19).
+fn callback(t: syntax.Annotation) -> Bool {
+  case t { syntax.Explicit(syntax.Callback(_, _, _, _, _)) -> True _ -> False }
+}
+fn effects(t: syntax.Annotation) -> Effects {
+  case t { syntax.Explicit(syntax.Callback(_, n, s, _, _)) -> Effects(n, s == False) _ -> Effects(False, True) }
+}
+fn inputs(t: syntax.Annotation) -> List(syntax.Ref) {
+  case t { syntax.Explicit(syntax.Callback(_, _, _, args, _)) -> args _ -> [] }
+}
+fn output(t: syntax.Annotation) -> syntax.Annotation {
+  case t { syntax.Explicit(syntax.Callback(_, _, _, _, r)) -> syntax.Explicit(r) _ -> syntax.Inferred }
+}
+fn first(ts: List(syntax.Ref)) -> syntax.Annotation { case ts { [t, .._] -> syntax.Explicit(t) [] -> syntax.Inferred } }
+fn rest(ts: List(syntax.Ref)) -> List(syntax.Ref) { case ts { [_, ..tail] -> tail [] -> [] } }
+fn prefer(t: syntax.Annotation, fallback: syntax.Annotation) -> syntax.Annotation { case t { syntax.Inferred -> fallback _ -> t } }
+fn ref(t: syntax.Annotation) -> syntax.Ref { case t { syntax.Explicit(r) -> r _ -> syntax.Named(syntax.Loc(0, 0), "", []) } }
+fn arguments(ps: List(syntax.Param), ts: List(syntax.Ref)) -> List(syntax.Ref) {
+  case ps {
+    [] -> []
+    [syntax.Param(_, _, _, _, t), ..tail] -> [ref(prefer(t, first(ts))), ..arguments(tail, rest(ts))]
+  }
+}
+fn signature(ps: List(syntax.Param), ts: List(syntax.Ref), ret: syntax.Annotation) -> syntax.Annotation {
+  syntax.Explicit(syntax.Callback(syntax.Loc(0, 0), False, False, arguments(ps, ts), ref(ret)))
+}
+fn compare(x: syntax.Annotation, y: syntax.Annotation) -> String {
+  case either(callback(x), callback(y)) {
+    False -> ""
+    True -> case conflict(effects(x), effects(y)) { "" -> nested(x, y) reason -> reason }
+  }
+}
+fn nested(x: syntax.Annotation, y: syntax.Annotation) -> String {
+  case compare_inputs(inputs(x), inputs(y)) { "" -> compare(output(x), output(y)) reason -> reason }
+}
+fn compare_inputs(xs: List(syntax.Ref), ys: List(syntax.Ref)) -> String {
+  let done = case xs { [] -> case ys { [] -> True _ -> False } _ -> False }
+  case done {
+    True -> ""
+    False -> case compare(first(ys), first(xs)) { "" -> compare_inputs(rest(xs), rest(ys)) reason -> reason }
+  }
+}
+
+// A match can select either callback. Intersect their accepted inputs,
+// union their possible outputs, and retain nested promises for later calls.
+fn merge(x: syntax.Annotation, y: syntax.Annotation, wider: Bool) -> syntax.Annotation {
+  case either(callback(x), callback(y)) {
+    False -> prefer(x, y)
+    True -> case effects(x) { Effects(a, b) -> case effects(y) { Effects(c, d) -> {
+      let n = case wider { True -> either(a, c) False -> both(a, c) }
+      let s = case wider { True -> either(b, d) False -> both(b, d) }
+      let args = merge_inputs(inputs(x), inputs(y), wider == False)
+      syntax.Explicit(syntax.Callback(syntax.Loc(0, 0), n, s == False, args, ref(merge(output(x), output(y), wider))))
+    } } }
+  }
+}
+fn merge_inputs(xs: List(syntax.Ref), ys: List(syntax.Ref), wider: Bool) -> List(syntax.Ref) {
+  case xs {
+    [] -> case ys { [] -> [] _ -> merge_inputs(ys, [], wider) }
+    [x, ..tail] -> [ref(merge(syntax.Explicit(x), first(ys), wider)), ..merge_inputs(tail, rest(ys), wider)]
+  }
+}
+
+// src/contracts.zig: Frame.resolve and Value. A value describes what a
+// later invocation can do. State accumulates only work already evaluated.
+// A capture crosses every intervening lambda up to its binding depth.
+type Transfer { Shareable Unknown NativeCapture }
+fn combine(x: Transfer, y: Transfer) -> Transfer { case x { Shareable -> y _ -> x } }
+type Value { Value(Effects, syntax.Annotation, Target, String, Transfer, List(Value), String) }
+type Binding { Binding(String, Int, Value) }
+type Env { Env(World, String, List(syntax.Import), Int, List(Binding)) }
+type Capture { Capture(Int, String, Transfer) }
+type State { State(Effects, List(Capture)) }
+type Eval { Eval(Value, State) }
+fn quote(name: String) -> String { "'" |> string.concat(name) |> string.concat("'") }
+fn diagnostic(env: Env, at: syntax.Loc, message: String) -> String {
+  case env { Env(_, owner, _, _, _) -> case at { syntax.Loc(l, c) ->
+    syntax.diagnostic("src/" |> string.concat(owner) |> string.concat(".fl"), syntax.Problem(l, c, message))
+  } }
+}
+fn witness(a: String, b: String) -> String { case a { "" -> b _ -> a } }
+fn plain(e: Effects, safe: Transfer) -> Value { Value(e, syntax.Inferred, Indirect, "", safe, [], "") }
+fn scalar() -> Value { plain(pure(), Shareable) }
+fn include(state: State, e: Effects) -> State { case state { State(old, cs) -> State(join(old, e), cs) } }
+fn bind(env: Env, name: String, v: Value) -> Env {
+  case name {
+    "_" -> env
+    _ -> case env { Env(w, m, imports, depth, locals) -> Env(w, m, imports, depth, [Binding(name, depth, v), ..locals]) }
+  }
+}
+fn imported(imports: List(syntax.Import), alias: String) -> String {
+  case imports {
+    [] -> alias
+    [syntax.Import(_, path), ..tail] -> case either(path == alias, string.ends_with(path, string.concat("/", alias))) {
+      True -> path
+      False -> imported(tail, alias)
+    }
+  }
+}
+type Member { Member(String, String) }
+fn member(m: String, imports: List(syntax.Import), name: String) -> Member {
+  case string.split(name, ".") { [alias, f] -> Member(imported(imports, alias), f) _ -> Member(m, name) }
+}
+fn constructor(name: String) -> Bool {
+  let f = case string.split(name, ".") { [_, id] -> id _ -> name }
+  let c = bytes.get_or(bytes.from_string(f), 0, 0)
+  both(c >= 65, c <= 90)
+}
+fn global(env: Env, name: String) -> Value {
+  case env { Env(World(globals, _, permits), owner, imports, _, _) -> case member(owner, imports, name) {
+    Member("flint/io", _) -> plain(Effects(permits, False), Unknown)
+    Member(m, f) -> case dict.get(globals, qualified(m, f)) {
+      Ok(Global(Target(mod, id, ps, ret, forwards), e)) -> Value(e, signature(ps, [], ret), Target(mod, id, ps, ret, forwards), "", Shareable, [], "")
+      _ -> plain(Effects(string.starts_with(m, "c/"), False), case constructor(name) { True -> Shareable False -> Unknown })
+    }
+  } }
+}
+fn resolve(env: Env, locals: List(Binding), depth: Int, name: String, state: State) -> Eval {
+  case locals {
+    [] -> Eval(global(env, name), state)
+    [Binding(id, level, v), ..tail] -> case id == name {
+      False -> resolve(env, tail, depth, name, state)
+      True -> case level == depth {
+        True -> Eval(v, state)
+        False -> case v { Value(Effects(native, _), _, _, loan, safe, _, _) -> case state {
+          State(e, cs) -> Eval(v, State(e, [Capture(level, loan, case native { True -> NativeCapture False -> safe }), ..cs]))
+        } }
+      }
+    }
+  }
+}
+
+// DESIGN §§16–18: prove that every reachable field is shareable. Visit
+// recursive definitions once, but inspect actual type arguments at each use.
+type Item { Item(String, List(syntax.Import), List(String), syntax.Ref) }
+fn fields(owner: String, imports: List(syntax.Import), vars: List(String), ts: List(syntax.Ref), work: List(Item)) -> List(Item) {
+  list.fold(ts, work, fn(acc, t) { [Item(owner, imports, vars, t), ..acc] })
+}
+fn definition(ds: List(syntax.Data), name: String) -> Result(syntax.Data, Nil) {
+  case ds {
+    [] -> Error(Nil)
+    [d, ..tail] -> case d { syntax.Data(_, id, _, _, _) -> case id == name { True -> Ok(d) False -> definition(tail, name) } }
+  }
+}
+fn shareable(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(String)) -> Bool {
+  case work {
+    [] -> True
+    [Item(_, _, _, syntax.Callback(_, _, _, _, _)), .._] -> False
+    [Item(owner, imports, vars, syntax.Named(_, name, args)), ..tail] -> {
+      let next = fields(owner, imports, vars, args, tail)
+      let known = list.fold(["Int", "Bool", "Nil", "String", "Result", "List", "Dict", "Set", "Key", "Array", ..vars], False,
+        fn(found, id) { either(found, name == id) })
+      case known {
+        True -> shareable(modules, next, seen)
+        False -> case member(owner, imports, name) {
+          Member("flint/task", id) -> case id { "Failure" -> shareable(modules, next, seen) _ -> False }
+          Member("sqlite", "Connection") -> False
+          Member("sqlite", "Statement") -> False
+          Member(m, id) -> {
+            let k = qualified(m, id)
+            case set.contains(seen, k) {
+              True -> shareable(modules, next, seen)
+              False -> case dict.get(modules, m) {
+                Error(_) -> False
+                Ok(syntax.Module(_, uses, ds, _)) -> case definition(ds, id) {
+                  Error(_) -> False
+                  Ok(syntax.Data(_, _, _, params, variants)) -> {
+                    let more = list.fold(variants, next, fn(acc, v) { case v { syntax.Variant(_, _, ts) -> fields(m, uses, params, ts, acc) } })
+                    shareable(modules, more, set.insert(seen, k))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+fn declared(env: Env, t: syntax.Annotation, e: Effects, loan: String) -> Value {
+  case env { Env(World(_, modules, _), owner, imports, _, _) -> {
+    let safe = case t {
+      syntax.Explicit(syntax.Named(_, "task$item", _)) -> True
+      syntax.Explicit(r) -> shareable(modules, [Item(owner, imports, [], r)], set.new(key.string()))
+      _ -> False
+    }
+    Value(e, t, Indirect, loan, case safe { True -> Shareable False -> Unknown }, [], "")
+  } }
+}
+fn parameters(env: Env, ps: List(syntax.Param), ts: List(syntax.Ref), forwards: Bool, row: Effects) -> Env {
+  case ps {
+    [] -> env
+    [syntax.Param(_, name, borrowed, noescape, hint), ..tail] -> {
+      let t = prefer(hint, first(ts))
+      let e = case both(forwards, noescape) { True -> row False -> effects(t) }
+      let loan = case either(borrowed, noescape) { True -> name False -> "" }
+      parameters(bind(env, name, declared(env, t, e, loan)), tail, rest(ts), forwards, row)
+    }
+  }
+}
+
+fn escape(loan: String, dest: String) -> String {
+  case loan {
+    "" -> ""
+    _ -> "borrowed or @noescape value " |> string.concat(quote(loan)) |> string.concat(" escapes through ")
+      |> string.concat(dest) |> string.concat(" (possibly captured by a closure)")
+  }
+}
+fn nested_error(reason: String) -> String { case reason { "" -> "" _ -> string.concat("'nested callback'", reason) } }
+fn erased(v: Value) -> String {
+  case v { Value(_, t, _, _, _, _, bad) -> nested_error(witness(bad, nested(t, syntax.Inferred))) }
+}
+fn check_body(env: Env, body: syntax.Expr, ret: syntax.Annotation) -> Result(State, String) {
+  case expr(env, body, ret, State(pure(), [])) {
+    Error(e) -> Error(e)
+    Ok(Eval(v, state)) -> case v { Value(Effects(native, _), _, _, loan, _, _, _) -> {
+      // DESIGN §§14–15: a known scalar return copies bits out of its owner.
+      let issue = case ret {
+        syntax.Explicit(syntax.Named(_, "Int", _)) -> ""
+        syntax.Explicit(syntax.Named(_, "Bool", _)) -> ""
+        _ -> escape(loan, "return")
+      }
+      let lost = case callback(ret) {
+        True -> ""
+        False -> case native {
+          True -> "returning a native-only callback requires an explicit @native_only function type"
+          False -> erased(v)
+        }
+      }
+      case witness(issue, lost) { "" -> Ok(state) reason -> Error(diagnostic(env, syntax.expr_loc(body), reason)) }
+    } }
+  }
+}
+fn expr(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> Result(Eval, String) {
+  let value = eval(env, e, expected, state)
+  case callback(expected) {
+    False -> value
+    True -> case value {
+      Error(msg) -> Error(msg)
+      Ok(Eval(Value(actual, t, _, _, _, _, _), _)) -> case conflict(actual, effects(expected)) {
+        "" -> case nested(t, expected) {
+          "" -> value
+          bad -> Error(diagnostic(env, syntax.expr_loc(e), nested_error(bad)))
+        }
+        bad -> Error(diagnostic(env, syntax.expr_loc(e), string.concat("'callback'", bad)))
+      }
+    }
+  }
+}
+fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> Result(Eval, String) {
+  case e {
+    syntax.Integer(_, _) -> Ok(Eval(scalar(), state))
+    syntax.Text(_, _) -> Ok(Eval(scalar(), state))
+    syntax.Name(at, name) -> case env { Env(_, _, _, depth, locals) -> {
+      let found = resolve(env, locals, depth, name, state)
+      case found { Eval(Value(_, _, target, _, _, _, _), _) -> case restricted(target) {
+        True -> Error(diagnostic(env, at, string.concat(name, " must be called directly")))
+        False -> Ok(found)
+      } }
+    } }
+    syntax.Unsafe(_, inner) -> expr(env, inner, expected, state)
+    syntax.Neg(_, inner) -> case expr(env, inner, syntax.Inferred, state) {
+      Error(msg) -> Error(msg)
+      Ok(Eval(_, next)) -> Ok(Eval(scalar(), next))
+    }
+    syntax.Binary(_, _, x, y) -> case expr(env, x, syntax.Inferred, state) {
+      Error(msg) -> Error(msg)
+      Ok(Eval(_, next)) -> case expr(env, y, syntax.Inferred, next) {
+        Error(msg) -> Error(msg)
+        Ok(Eval(_, done)) -> Ok(Eval(scalar(), done))
+      }
+    }
+    syntax.Block(_, stmts) -> block(env, stmts, expected, state)
+    syntax.Match(at, subject, arms) -> case expr(env, subject, syntax.Inferred, state) {
+      Error(msg) -> Error(msg)
+      Ok(Eval(v, next)) -> branches(env, at, v, arms, expected, next, Error(Nil))
+    }
+    syntax.Lambda(_, ps, ret, body) -> case env { Env(w, m, imports, depth, locals) -> {
+      let ts = inputs(expected)
+      let result_type = prefer(ret, output(expected))
+      let child = parameters(Env(w, m, imports, depth + 1, locals), ps, ts, False, pure())
+      case check_body(child, body, result_type) {
+        Error(msg) -> Error(msg)
+        Ok(State(run, cs)) -> {
+          let sig = signature(ps, ts, result_type)
+          Ok(close(cs, depth, Value(run, sig, Indirect, "", Shareable, [], ""), state))
+        }
+      }
+    } }
+    syntax.Call(_, name, args) -> case env { Env(_, _, _, depth, locals) -> {
+      case resolve(env, locals, depth, name, state) { Eval(callee, next) -> case callee {
+        Value(run, t, target, _, _, _, _) -> case both(constructor(name), local(locals, name) == False) {
+          True -> construct(env, args, next, scalar())
+          False -> {
+            let ps = case target { Target(_, _, params, _, _) -> params _ -> [] }
+            let start = case target { Target(_, _, _, _, True) -> next _ -> include(next, run) }
+            call(env, name, args, target, ps, inputs(t), output(t), start, scalar())
+          }
+        }
+      } }
+    } }
+  }
+}
+fn local(locals: List(Binding), name: String) -> Bool {
+  case locals { [] -> False [Binding(id, _, _), ..tail] -> case id == name { True -> True False -> local(tail, name) } }
+}
+fn close(cs: List(Capture), depth: Int, v: Value, state: State) -> Eval {
+  case cs {
+    [] -> Eval(v, state)
+    [Capture(level, loan, safe), ..tail] -> case v { Value(e, t, _, old, ok, _, _) -> {
+      let next = case level < depth {
+        False -> state
+        True -> case state { State(run, outer) -> State(run, [Capture(level, loan, safe), ..outer]) }
+      }
+      close(tail, depth, Value(e, t, Indirect, witness(old, loan), combine(ok, safe), [], ""), next)
+    } }
+  }
+}
+fn block(env: Env, stmts: List(syntax.Stmt), expected: syntax.Annotation, state: State) -> Result(Eval, String) {
+  case stmts {
+    [] -> Ok(Eval(scalar(), state))
+    [syntax.Evaluate(_, e)] -> expr(env, e, expected, state)
+    [syntax.Evaluate(_, e), ..tail] -> case expr(env, e, syntax.Inferred, state) {
+      Error(msg) -> Error(msg)
+      Ok(Eval(_, next)) -> block(env, tail, expected, next)
+    }
+    [syntax.Bind(_, name, e), ..tail] -> case expr(env, e, syntax.Inferred, state) {
+      Error(msg) -> Error(msg)
+      Ok(Eval(v, next)) -> block(bind(env, name, v), tail, expected, next)
+    }
+  }
+}
+fn pattern(env: Env, p: syntax.Pattern, v: Value) -> Env {
+  case p {
+    syntax.PName(_, name) -> case constructor(name) { True -> env False -> bind(env, name, v) }
+    syntax.Constructor(_, name, ps) -> case env {
+      Env(_, "flint/dict", _, _, _) -> case name {
+        "KeyPolicy" -> unpack(env, ps, scalar(), [])
+        _ -> case v { Value(_, _, _, _, _, vs, _) -> unpack(env, ps, v, vs) }
+      }
+      _ -> case v { Value(_, _, _, _, _, vs, _) -> unpack(env, ps, v, vs) }
+    }
+    _ -> env
+  }
+}
+fn unpack(env: Env, ps: List(syntax.Pattern), fallback: Value, vs: List(Value)) -> Env {
+  case ps {
+    [] -> env
+    [p, ..tail] -> case vs {
+      [] -> unpack(pattern(env, p, fallback), tail, fallback, [])
+      [v, ..more] -> unpack(pattern(env, p, v), tail, fallback, more)
+    }
+  }
+}
+fn common(x: Target, y: Target) -> Target {
+  case x { Target(m, f, _, _, _) -> case y {
+    Target(n, g, _, _, _) -> case both(m == n, f == g) { True -> x False -> Indirect }
+    _ -> Indirect
+  } _ -> Indirect }
+}
+fn branches(env: Env, at: syntax.Loc, subject: Value, arms: List(syntax.Arm), expected: syntax.Annotation, state: State, acc: Result(Value, Nil)) -> Result(Eval, String) {
+  case arms {
+    [] -> case acc { Ok(v) -> Ok(Eval(v, state)) _ -> Ok(Eval(scalar(), state)) }
+    [syntax.Arm(p, e), ..tail] -> case expr(pattern(env, p, subject), e, expected, state) {
+      Error(msg) -> Error(msg)
+      Ok(Eval(v, next)) -> case acc {
+        Error(_) -> branches(env, at, subject, tail, expected, next, Ok(v))
+        Ok(Value(a, x, f, loan, safe, _, bad)) -> case v { Value(b, y, g, other, ok, _, issue) -> case witness(bad, issue) {
+          "" -> {
+            let joined = Value(join(a, b), merge(x, y, True), common(f, g), witness(loan, other), combine(safe, ok), [], "")
+            branches(env, at, subject, tail, expected, next, Ok(joined))
+          }
+          reason -> Error(diagnostic(env, at, nested_error(reason)))
+        } }
+      }
+    }
+  }
+}
+
+// Local destructuring recovers exact fields. A join or a call loses that
+// precision, so remember one incompatible nested callback until erasure.
+fn construct(env: Env, args: List(syntax.Expr), state: State, box: Value) -> Result(Eval, String) {
+  case box { Value(run, _, _, loan, safe, vs, bad) -> case args {
+    [] -> Ok(Eval(Value(run, syntax.Inferred, Indirect, loan, safe, list.reverse(vs), bad), state))
+    [arg, ..tail] -> case expr(env, arg, syntax.Inferred, state) {
+      Error(msg) -> Error(msg)
+      Ok(Eval(v, next)) -> case v { Value(e, t, _, other, ok, _, issue) -> {
+        let lost = witness(bad, witness(issue, nested(t, syntax.Inferred)))
+        construct(env, tail, next, Value(join(run, e), syntax.Inferred, Indirect, witness(loan, other), combine(safe, ok), [v, ..vs], lost))
+      } }
+    }
+  } }
+}
+fn restricted(target: Target) -> Bool {
+  case target {
+    Target("flint/key", "new", _, _, _) -> True
+    Target("flint/lookup", "exchange", _, _, _) -> True
+    Target("flint/task", name, _, _, _) -> case name {
+      "map" -> True "map_limit" -> True "try_map" -> True "try_map_limit" -> True "start" -> True _ -> False
+    }
+    _ -> False
+  }
+}
+// src/contracts.zig: a nested worker may capture the outer item because
+// specialization checks the concrete map input. Mark only task's own `a`,
+// never a caller's generic parameter with the same spelling.
+fn task_slot(target: Target, t: syntax.Annotation) -> syntax.Annotation {
+  case target {
+    Target("flint/task", "scope", _, _, _) -> case t {
+      syntax.Explicit(syntax.Callback(at, _, sync, args, ret)) -> syntax.Explicit(syntax.Callback(at, True, sync, args, ret))
+      _ -> t
+    }
+    Target("flint/task", _, _, _, _) -> case t {
+      syntax.Explicit(syntax.Callback(at, n, s, [syntax.Named(loc, "a", [])], ret)) ->
+        syntax.Explicit(syntax.Callback(at, n, s, [syntax.Named(loc, "task$item", [])], ret))
+      _ -> t
+    }
+    _ -> t
+  }
+}
+// src/contracts.zig: Frame.eval. Only a direct parameter can promise not
+// to retain a loan. Workers join before returning, whereas Key stores its
+// callbacks. A scope body runs on the caller and inherits its placement.
+fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: List(syntax.Param), ts: List(syntax.Ref), ret: syntax.Annotation, state: State, stored: Value) -> Result(Eval, String) {
+  case args {
+    [] -> case target {
+      Target("flint/list", "reverse", _, _, _) -> Ok(Eval(stored, state))
+      Target("flint/key", "new", _, _, _) -> Ok(Eval(scalar(), state))
+      Target("flint/task", "start", _, _, _) -> Ok(Eval(plain(effects(ret), Unknown), state))
+      Target("flint/task", "await", _, _, _) -> Ok(Eval(scalar(), state))
+      _ -> case restricted(target) {
+        True -> Ok(Eval(scalar(), state))
+        False -> {
+          // Unqualified result types refer to the callee's declarations.
+          let owner = case target {
+            Indirect -> env
+            Target(m, _, _, _, _) -> case env { Env(World(globals, modules, permits), _, _, _, _) -> case dict.get(modules, m) {
+              Ok(syntax.Module(_, imports, _, _)) -> Env(World(globals, modules, permits), m, imports, 0, [])
+              _ -> env
+            } }
+          }
+          Ok(Eval(declared(owner, ret, effects(ret), ""), state))
+        }
+      }
+    }
+    [arg, ..tail] -> {
+      let scope = case target { Target("flint/task", "scope", _, _, _) -> True _ -> False }
+      let key_new = case target { Target("flint/key", "new", _, _, _) -> True _ -> False }
+      let lends = case ps { [syntax.Param(_, _, b, n, _), .._] -> either(b, n) _ -> False }
+      let forwards = case target {
+        Target(_, _, _, _, True) -> case ps { [syntax.Param(_, _, _, n, _), .._] -> n _ -> False }
+        _ -> False
+      }
+      let slot = case forwards { True -> syntax.Inferred False -> task_slot(target, first(ts)) }
+      let worker = both(restricted(target), both(key_new == False, callback(slot)))
+      case expr(env, arg, slot, state) {
+        Error(msg) -> Error(msg)
+        Ok(Eval(v, next)) -> case v { Value(e, _, _, loan, safe, _, _) -> {
+          let transfer = case either(worker, key_new) {
+            True -> case safe {
+              Shareable -> ""
+              NativeCapture -> "'captured callback' requires @native_only placement; expected shareable captures"
+              Unknown -> string.concat(name, " requires a callback with proven shareable captures")
+            }
+            False -> ""
+          }
+          let lost = case callback(slot) {
+            True -> ""
+            False -> case both(forwards == False, conflict(e, Effects(False, True)) != "") {
+              True -> string.concat("cannot erase @native_only placement through ", quote(name))
+              False -> erased(v)
+            }
+          }
+          let leak = case either(lends, either(scope, worker)) { True -> "" False -> escape(loan, name) }
+          case witness(transfer, witness(lost, leak)) {
+            "" -> {
+              let after = case either(forwards, scope) { True -> include(next, e) False -> next }
+              let more = case ps { [] -> [] [_, ..remaining] -> remaining }
+              // Reverse reorders callbacks without invoking them. Preserve
+              // the union of their effects, not their head/tail positions.
+              call(env, name, tail, target, more, rest(ts), ret, after, plain(e, safe))
+            }
+            reason -> Error(diagnostic(env, syntax.expr_loc(arg), reason))
+          }
+        } }
+      }
+    }
+  }
+}
