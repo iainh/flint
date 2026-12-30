@@ -829,13 +829,16 @@ fn climb(parsed: Result(syntax.Parsed(syntax.Expr), syntax.Problem), depth: Int,
         // belong inside the capture lambda.
         let at = syntax.loc(ts)
         use values <- result.try(args(syntax.rest(ts), depth, tasks, [], True))
-        let step = case values {
-          syntax.Many(xs, end) -> named_call(at, "0callee", [], xs, end)
-        }
-        use call <- result.try(step)
-        case call {
-          syntax.Parsed(body, end) -> {
-            let block = syntax.Block(at, [syntax.Bind(at, "0callee", syntax.Inferred, lhs), syntax.Evaluate(at, body)])
+        case values {
+          syntax.Many(xs, end) -> {
+            use call <- result.try(named_call(at, "0callee", [], xs, end))
+            // f(other(), _)(input()) evaluates input before other, just
+            // like the reordered pipe. A second hole still creates a closure.
+            let block = case lhs, call, labels.labelled(xs) {
+              syntax.Lambda(_, [syntax.Param(_, "0capture", _, _, _, _)], _, _),
+              syntax.Parsed(syntax.Call(_, _, [arg]), _), False -> syntax.apply_pipe(arg, lhs)
+              _, syntax.Parsed(body, _), _ -> syntax.Block(at, [syntax.Bind(at, "0callee", syntax.Inferred, lhs), syntax.Evaluate(at, body)])
+            }
             climb(Ok(syntax.Parsed(block, end)), depth, tasks, minimum)
           }
         }

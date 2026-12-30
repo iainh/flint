@@ -1,5 +1,63 @@
 # Flint compiler comparison
 
+## Immediate captures cost the same as direct calls in 0.20
+
+For the loop below, `sub(n, _)(acc)`, `acc |> sub(n, _)` and `sub(n, acc)` produce identical Zig Owned IR, identical self-hosted LLVM and byte-identical release executables within each compiler. Previously Zig built a closure and dispatched on its tag. `front` allocated an environment and called through a function pointer. Both now call `sub` directly. The [effect trace](../tests/semantics_calls.fl) and [failing input](../tests/bootstrap.py) check why the temporary matters: the input runs once, before the other argument.
+
+| Before → after, medians unless noted | `flint` | Self-built `front` |
+|---|---:|---:|
+| 2 million iterations, ms | 24.20 → 3.07 | 29.88 → 2.99 |
+| Runtime p95, ms | 28.14 → 3.76 | 39.18 → 3.20 |
+| Allocations at 100,000 iterations | 100,007 → 7 | 100,007 → 7 |
+| Peak RSS, KiB | 1,674 → 1,706 | 1,736 → 1,784 |
+| Executable bytes | 166,184 → 166,152 | 148,496 → 148,464 |
+| Clean build, ms | 135.83 → 136.65 | 164.65 → 160.40 |
+| Editor error / repair, ms | 0.47 / 0.69 → 0.50 / 0.74 | 0.46 / 0.76 → 0.46 / 0.74 |
+
+This measures a loop that creates a capture on every iteration. Peak memory did not improve: the old loop dropped each closure before the next iteration. A separate `choose(x, _)(x)` probe with a runtime string retained the one copy needed to pass `x` twice, but removed the closure field read and closure drop. Valgrind found no leaks in either version. A tail-position `loop(n - 1, _)(acc + 1)` completed two million calls on a 256 KiB stack with both compilers.
+
+```flint
+import flint/int
+import flint/io
+fn sub(a: Int, b: Int) -> Int { a - b }
+fn loop(n: Int, acc: Int) -> Int {
+  case n {
+    0 -> acc
+    _ -> loop(n - 1, sub(n, _)(acc))
+  }
+}
+pub fn main() {
+  let assert Ok(text) = io.read_line()
+  let assert Ok(n) = int.parse(text)
+  io.println_int(loop(n, 0))
+}
+```
+
+Compare against the proof-checking milestone immediately before this change. Linux x86-64, two workers, Zig 0.17.1 ReleaseFast, Clang 19.1.7, prebuilt runtime. Shuffle variants with seed 20, discard one warm-up and measure five clean release builds and 20 runs including GNU time startup. Input `2000000` must print `-1000000`. Measure allocations separately with Valgrind and input `100000`. For editor latency alternate `False` and `acc` in the application argument over stdio, discarding the first pair and timing 20 pairs through diagnostics.
+
+## Explicit map_reduce saves two intermediate lists
+
+On the same setup, compare the [list benchmark](programs/lists/src/main.fl) with `sum_rounds(range(650000, []), 1, 0)` and either `next` binding below in place of `scaled` and `next`. Both must print `105625325000`. The single pass saves 1,462,500 allocations per run. This requires a source change.
+
+```flint
+let next = items |> list.map(fn(x) { x * round }) |> list.filter(fn(x) { x % 2 == 0 }) |> list.fold(total, fn(a, x) { a + x })
+
+// Single pass: decide whether to add the transformed value inside the reducer.
+let next = list.map_reduce(items, total, fn(x) { x * round }, fn(a, x) {
+  case x % 2 == 0 { True -> a + x False -> a }
+})
+```
+
+| Eager stages → single pass | `flint` | Self-built `front` |
+|---|---:|---:|
+| Median runtime, ms | 98.73 → 44.93 | 91.64 → 44.26 |
+| Runtime p95, ms | 114.70 → 49.84 | 113.59 → 58.06 |
+| Median peak RSS, KiB | 62,666 → 32,196 | 62,710 → 32,228 |
+| Valgrind allocations | 2,112,503 → 650,003 | 2,112,503 → 650,003 |
+| Executable bytes | 236,376 → 235,944 | 148,912 → 148,656 |
+
+Both compilers kept the eager order. On `[1, 2]`, printing `x` in the mapper and `x + 10` in the predicate gave `1, 2, 11, 12` in stages and `1, 11, 2, 12` in one pass. When mapping the second item and filtering the first both panic, the stages fail in the mapper and the single pass fails in the predicate. A compiler needs more than a non-escaping callback to justify that change.
+
 ## 0.18.5 halves the time for repeated list mapping and folding
 
 The [unchanged program](programs/lists/src/main.fl) took 52% less time with `flint` and 59% less with `front`. Both compilers borrow live callback environments where safe, transfer fields from dying boxes and inline tag and field reads. The program still builds a list before folding it. Only the explicit [map_fold](../src/list.fl) version avoids that list and roughly halves peak memory on the large input.

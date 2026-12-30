@@ -473,11 +473,16 @@ pub fn main() -> Nil {
   case io.read_line() {
     Ok("empty") -> io.println(first([]))
     Ok("wrong") -> { assert subject(2) == 3 as reason() }
+    Ok("capture") -> io.println_int(add(subject(7), _)(first([])))
     _ -> { let assert [n] = [42] io.println_int(n) }
   }
 }
+fn add(x, y) { x + y }
 ''')
         cases = [(b'', 0, b'subject\n42\n', b''),
+                 # Failing input stops before the capture body prints a third time.
+                 (b'capture\n', 70, b'subject\nsubject\nmessage\n',
+                  'src/main.fl:5: assertion failed: [x, ..] = subject(xs): expected 😀\n'.encode()),
                  (b'empty\n', 70, b'subject\nsubject\nmessage\n',
                   'src/main.fl:5: assertion failed: [x, ..] = subject(xs): expected 😀\n'.encode()),
                  (b'wrong\n', 70, b'subject\nsubject\nmessage\n',

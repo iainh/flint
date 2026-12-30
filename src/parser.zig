@@ -1255,12 +1255,23 @@ const Parser = struct {
         var lhs = try p.primary();
         while (true) {
             if (p.at("(") and !p.tok.after_newline) {
+                const loc = p.tok.loc;
+                const call = try p.namedCall(loc, "0callee", null);
+                // f(other(), _)(input()) has the same evaluation order as
+                // input() |> f(other(), _). Bind the input before the body,
+                // never splice it at the hole after other() has run.
+                if (lhs.data == .lambda and lhs.data.lambda.params.len == 1 and
+                    eql(u8, lhs.data.lambda.params[0].name, "0capture") and
+                    call.data == .call and call.data.call.args.len == 1 and call.data.call.labels.len == 0)
+                {
+                    lhs = try Expr.applyPipe(p.a, call.data.call.args[0], lhs);
+                    continue;
+                }
                 // Bind the callee outside any capture lambda: factory()(x, _)
                 // calls factory once, but evaluates x on every invocation.
-                const loc = p.tok.loc;
                 lhs = try p.node(loc, .{ .block = try p.a.dupe(model.Statement, &.{
                     .{ .loc = loc, .binding = "0callee", .value = lhs },
-                    .{ .loc = loc, .binding = null, .value = try p.namedCall(loc, "0callee", null) },
+                    .{ .loc = loc, .binding = null, .value = call },
                 }) });
                 continue;
             }

@@ -84,6 +84,13 @@ pub fn main() -> Nil {
   assert subtract(4) == 7
   assert subtract(9) == 2
   assert fs.read(file) == Ok(bytes.from_string("accifxymbb"))
+  // Immediate application evaluates its input once, before the body. A
+  // second hole defers the body until the resulting function is called.
+  assert sub(mark(file, "d", 9), _)(mark(file, "i", 2)) == 7
+  let deferred = sub(mark(file, "e", 8), _)(_)
+  assert fs.read(file) == Ok(bytes.from_string("accifxymbbid"))
+  assert deferred(3) == 5
+  assert fs.read(file) == Ok(bytes.from_string("accifxymbbide"))
   assert fs.remove(file) == Ok(Nil)
   assert fs.remove(dir) == Ok(Nil)
   Nil
