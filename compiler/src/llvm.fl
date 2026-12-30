@@ -28,16 +28,16 @@ fn join(parts: List(String)) -> String {
   writer.finish(list.fold(parts, writer.new(), writer.write))
 }
 
-fn comma(parts: List(String)) -> String {
+fn comma(parts: List(a), emit: fn(writer.Writer, a) -> writer.Writer) -> String {
   case parts {
     [] -> ""
-    [x, ..xs] -> writer.finish(list.fold(xs, writer.write(writer.new(), x), fn(w, s) {
-      w |> writer.write(", ") |> writer.write(s)
+    [x, ..xs] -> writer.finish(list.fold(xs, emit(writer.new(), x), fn(w, item) {
+      emit(writer.write(w, ", "), item)
     }))
   }
 }
 
-fn word(s: String) -> String { string.concat("i64 ", s) }
+fn word(w: writer.Writer, s: String) -> writer.Writer { w |> writer.write("i64 ") |> writer.write(s) }
 fn num(i: Int) -> String { int.to_string(i) }
 fn locals(s: Scope) -> Dict(String, Local) { case s { Scope(_, _, _, env) -> env } }
 fn extend(s: Scope, local: Local) -> Scope {
@@ -73,7 +73,7 @@ fn assign(g: Gen, rhs: String) -> Value {
 }
 
 fn call(g: Gen, callee: String, args: List(String)) -> Value {
-  assign(g, join(["call i64 ", callee, "(", comma(list.map(args, word)), ")"]))
+  assign(g, join(["call i64 ", callee, "(", comma(args, word), ")"]))
 }
 
 fn drop(g: Gen, t: core.Ty, v: String) -> Gen {
@@ -112,7 +112,8 @@ fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) 
         Error(e) -> Value(fail(g, e), "")
         Ok(c) -> {
           let callee = string.concat("@", c)
-          let declaration = join(["declare i64 ", callee, "(", comma(list.map(args, fn(_) { "i64" })), ")"])
+          let types = comma(args, fn(w, _) { writer.write(w, "i64") })
+          let declaration = join(["declare i64 ", callee, "(", types, ")"])
           Value(once(g, c, declaration), callee)
         }
       }
@@ -447,7 +448,7 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
               // frame. musttail makes this stack bound independent of -O.
               let recur = case tail { True -> self == name False -> False }
               case recur {
-                True -> assign(end, join(["musttail call i64 ", id, "(", comma(list.map(vs, word)), ")"]))
+                True -> assign(end, join(["musttail call i64 ", id, "(", comma(vs, word), ")"]))
                 False -> call(end, id, vs)
               }
             }
@@ -514,9 +515,12 @@ fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
   case job {
     Job(id, path, captures, params, body) -> {
       let args = inputs(params, 0)
-      let words = list.map(args, fn(item) { case item { Local(_, _, v) -> word(v) } })
-      let signature = case self { "" -> ["i64 %closure", ..words] _ -> words }
-      let head = line(g, join(["define i64 ", id, "(", comma(signature), ") {"]))
+      let signature = comma(args, fn(w, item) { case item { Local(_, _, v) -> word(w, v) } })
+      let prefix = case self {
+        "" -> case args { [] -> "i64 %closure" _ -> "i64 %closure, " }
+        _ -> ""
+      }
+      let head = line(g, join(["define i64 ", id, "(", prefix, signature, ") {"]))
       let bound = list.fold(args, dict.new(key.string()), define)
       let entry = case self { "" -> unpack(head, captures, bound, 1) _ -> Entry(head, bound) }
       case entry {
