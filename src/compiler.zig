@@ -23,6 +23,7 @@ pub const validProjectName = project.validProjectName;
 pub const readManifest = project.readManifest;
 pub const parseManifest = project.parseManifest;
 pub const Diagnostic = m.Diagnostic;
+pub const Warning = m.Warning;
 pub const headerStart = exports.header_start;
 pub const cacheMagic = @import("cache.zig").magic;
 pub const headerRevision = cimport.revision;
@@ -31,6 +32,7 @@ pub const Action = enum { build, run, interpret, core, owned, check };
 pub const Report = struct {
     ok: bool = true,
     diagnostic: m.Str = "",
+    warnings: []const m.Warning = &.{},
     location: ?m.Loc = null,
     original: ?m.Loc = null,
     status: u8 = 0,
@@ -87,6 +89,8 @@ pub const Session = struct {
     header: bool = false,
     release: bool = false,
     run_args: []const m.Str = &.{},
+    // `run` replaces this process and never returns a report on success.
+    on_warning: ?*const fn (Warning) void = null,
 
     pub fn init(io: std.Io, editor: bool) Session {
         var cache = Cache.init(io, !editor);
@@ -121,6 +125,7 @@ pub const Session = struct {
             report.location = d.location;
             report.original = d.original;
         };
+        report.warnings = d.warnings.items;
         report.parsed = self.syntax.parsed;
         report.bytes_written += self.cache.bytes_written;
         report.checked = try symbols(a, self.cache.checks.items);
@@ -158,6 +163,7 @@ pub const Session = struct {
         const libs = try cimport.load(a, d, manifest.libraries, &self.cache);
         var bindings = try foreign.resolve(a, d, sources, libs, &self.embedded);
         bindings.modules = try @import("declarations.zig").resolve(a, d, bindings.modules);
+        if (self.on_warning) |emit| for (d.warnings.items) |warning| emit(warning);
         // A shared library can be unloaded while the process-wide workers
         // are asleep in its code. Require a lifetime owner before embedding.
         if (bindings.tasks and self.library) return d.fail(.{ .path = "flint.toml", .line = 1, .column = 1 }, "flint/task requires an executable", .{});

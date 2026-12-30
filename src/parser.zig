@@ -30,6 +30,21 @@ fn radix(text: Str) u8 {
     };
 }
 
+// Starts at the 'u'. Only 1–6 hex digits (no separators) and scalar values.
+fn unicodeEscape(text: Str) ?struct { scalar: u21, len: usize } {
+    if (!std.mem.startsWith(u8, text, "u{")) return null;
+    var scalar: u24 = 0;
+    for (text[2..], 2..) |c, i| {
+        if (c == '}') {
+            if (i == 2 or scalar > 0x10ffff or !std.unicode.utf8ValidCodepoint(@intCast(scalar))) return null;
+            return .{ .scalar = @intCast(scalar), .len = i + 1 };
+        }
+        if (i == 8) return null;
+        scalar = scalar * 16 + (std.fmt.charToDigit(c, 16) catch return null);
+    }
+    return null;
+}
+
 pub const Lexer = struct {
     rest: Str,
     loc: Loc,
@@ -83,7 +98,7 @@ pub const Lexer = struct {
             'a'...'z', 'A'...'Z', '_' => {
                 while (l.rest.len != 0 and (std.ascii.isAlphanumeric(l.rest[0]) or l.rest[0] == '_')) try l.skip();
                 t.kind = .name;
-                inline for (.{ "import", "pub", "type", "const", "fn", "case", "let", "use", "unsafe" }) |word| {
+                inline for (.{ "import", "pub", "opaque", "type", "const", "fn", "case", "let", "assert", "use", "unsafe" }) |word| {
                     if (eql(u8, start[0 .. start.len - l.rest.len], word)) t.kind = .symbol;
                 }
             },
@@ -111,6 +126,11 @@ pub const Lexer = struct {
                     if (l.rest[0] == '\\') {
                         const escape = l.loc;
                         try l.skip();
+                        if (l.rest.len != 0 and l.rest[0] == 'u') {
+                            const code = unicodeEscape(l.rest) orelse return l.d.fail(escape, "invalid Unicode escape", .{});
+                            for (0..code.len) |_| try l.skip();
+                            continue;
+                        }
                         if (l.rest.len == 0 or std.mem.indexOfScalar(u8, "nrt\\\"", l.rest[0]) == null)
                             return l.d.fail(escape, "invalid string escape", .{});
                     }
@@ -217,19 +237,25 @@ const Declarations = struct {
             if (eql(u8, path_name, "flint/task") or p.tasks.len > 0) p.tasks = decls.imports.items;
             return;
         }
-        const annotated = p.at("@");
         const attrs = try p.attributes(true);
+        const fn_only = attrs.native_only or attrs.no_suspend or attrs.export_name != null;
         const public = try p.take("pub");
-        if (!annotated and try p.take("type")) {
-            try decls.types.append(p.a, try p.typeDecl(public));
-        } else if (!annotated and try p.take("const")) {
+        if (!fn_only and (p.at("opaque") or p.at("type"))) {
+            const is_opaque = try p.take("opaque");
+            try p.expect("type");
+            var t = try p.typeDecl(public);
+            if (is_opaque and t.alias != null) return p.lexer.d.fail(t.loc, "type aliases cannot be opaque", .{});
+            t.is_opaque = is_opaque;
+            t.deprecated = attrs.deprecated;
+            try decls.types.append(p.a, t);
+        } else if (!fn_only and try p.take("const")) {
             const name = try p.identifier();
             if (!std.ascii.isLower(name.text[0])) return p.lexer.d.fail(name.loc, "expected a lowercase constant name", .{});
             const ty = if (try p.take(":")) try p.typeRef() else null;
             try p.expect("=");
             const body = try p.expression();
             try p.checkDepth(body, 0);
-            try decls.functions.append(p.a, .{ .loc = name.loc, .name = name.text, .public = public, .constant = true, .no_suspend = true, .params = &.{}, .result = ty, .body = body });
+            try decls.functions.append(p.a, .{ .loc = name.loc, .name = name.text, .public = public, .deprecated = attrs.deprecated, .constant = true, .no_suspend = true, .params = &.{}, .result = ty, .body = body });
         } else if (try p.take("fn")) {
             const decl = try p.function(public, attrs);
             try p.checkDepth(decl.body, 0);
@@ -324,7 +350,7 @@ const Parser = struct {
         return items.items;
     }
 
-    const Attributes = struct { native_only: bool = false, no_suspend: bool = false, export_name: ?Str = null };
+    const Attributes = struct { native_only: bool = false, no_suspend: bool = false, export_name: ?Str = null, deprecated: ?Str = null };
 
     // DESIGN §15 and the suspension and placement contracts apply to both
     // functions and callback slots. Only declarations can name a C export.
@@ -336,6 +362,11 @@ const Parser = struct {
                 attrs.native_only = true;
             } else if (eql(u8, attr.text, "no_suspend") and !attrs.no_suspend) {
                 attrs.no_suspend = true;
+            } else if (declaration and eql(u8, attr.text, "deprecated") and attrs.deprecated == null) {
+                try p.expect("(");
+                if (p.tok.kind != .string) return p.lexer.d.fail(p.tok.loc, "expected a deprecation message", .{});
+                attrs.deprecated = try p.string();
+                try p.expect(")");
             } else if (declaration and eql(u8, attr.text, "export") and attrs.export_name == null) {
                 try p.expect("(");
                 try p.expect("c");
@@ -418,10 +449,13 @@ const Parser = struct {
         try p.expect("{");
         var variants: List(model.Variant) = .empty;
         while (!p.at("}")) {
+            const attrs = try p.attributes(true);
+            if (attrs.native_only or attrs.no_suspend or attrs.export_name != null)
+                return p.lexer.d.fail(p.tok.loc, "invalid variant annotation", .{});
             const tag = try p.identifier();
             const fields: []const model.TypeRef = if (p.at("(")) try p.args(model.TypeRef, field) else &.{};
             try p.checkLabels(fields);
-            try variants.append(p.a, .{ .loc = tag.loc, .name = tag.text, .fields = fields });
+            try variants.append(p.a, .{ .loc = tag.loc, .name = tag.text, .fields = fields, .deprecated = attrs.deprecated });
         }
         if (variants.items.len == 0) return p.lexer.d.fail(p.tok.loc, "expected a variant", .{});
         try p.advance();
@@ -466,6 +500,7 @@ const Parser = struct {
             .loc = name.loc,
             .name = name.text,
             .public = public,
+            .deprecated = attrs.deprecated,
             .params = params,
             .result = if (try p.take("->")) try p.typeRef() else null,
             .body = try p.block(eql(u8, name.loc.path, "<flint/task>") or eql(u8, name.loc.path, "<flint/lookup>") or attrs.no_suspend and ((!public and attrs.native_only) or
@@ -493,10 +528,28 @@ const Parser = struct {
         return body;
     }
 
+    // Only the failure arm evaluates the message. Keep the original spelling
+    // of the failed test, including any operators lowered to calls or cases.
+    fn assertionFailure(p: *Parser, loc: Loc, source: Str) Error!*const Expr {
+        const length = source.len -| (p.lexer.rest.len + p.tok.text.len);
+        const test_text = std.mem.trim(u8, source[0..length], " \t\r\n");
+        const message = if (try p.take("as")) try p.binary(9) else try p.node(loc, .{ .string = "" });
+        const values = try p.a.dupe(*const Expr, &.{ try p.node(loc, .{ .string = test_text }), message });
+        return p.node(loc, .{ .call = .{ .name = "assert$", .args = values } });
+    }
+
     fn statements(p: *Parser, loc: Loc) Error!*const Expr {
         var stmts: List(model.Statement) = .empty;
         while (!p.at("}")) {
             const start = p.tok.loc;
+            const source = p.lexer.rest;
+            if (try p.take("assert")) {
+                const condition = try p.expression();
+                const failure = try p.assertionFailure(start, source);
+                const value = try p.logical(start, condition, try p.node(start, .{ .name = "Nil" }), failure);
+                try stmts.append(p.a, .{ .loc = start, .binding = null, .value = value });
+                continue;
+            }
             // DESIGN §§14–15: use adds a final callback containing everything
             // up to the enclosing brace, including any subsequent use.
             if (try p.take("use")) {
@@ -522,21 +575,34 @@ const Parser = struct {
             var binding: ?Str = null;
             var ty: ?model.TypeRef = null;
             if (try p.take("let")) {
+                const assertion_source = p.lexer.rest;
+                const asserted = try p.take("assert");
                 const pat = try p.pattern();
                 if (try p.take(":")) ty = try p.typeRef();
                 try p.expect("=");
-                if (pat.data != .name or std.ascii.isUpper(pat.data.name[0]) or std.mem.findScalar(u8, pat.data.name, '.') != null) {
+                if (asserted or pat.data != .name or std.ascii.isUpper(pat.data.name[0]) or std.mem.findScalar(u8, pat.data.name, '.') != null) {
                     // A single case arm checks irrefutability and scopes the bindings.
                     try p.enter();
                     defer p.depth -= 1;
                     var rhs = try p.expression();
+                    const failure = if (asserted) try p.assertionFailure(start, assertion_source) else null;
                     const final = p.at("}");
                     if (ty != null or final) {
                         try stmts.append(p.a, .{ .loc = start, .binding = "subject$", .ty = ty, .value = rhs });
                         rhs = try p.node(start, .{ .name = "subject$" });
                     }
-                    const arms = try p.a.alloc(model.Arm, 1);
-                    arms[0] = .{ .pattern = pat, .body = if (final) rhs else try p.statements(p.tok.loc) };
+                    const arms = try p.a.alloc(model.Arm, if (asserted) 2 else 1);
+                    var body = if (final) rhs else try p.statements(p.tok.loc);
+                    if (failure) |fail| {
+                        // An irrefutable assertion is legal. Keep its failure
+                        // arm type checked even when the optimizer removes it.
+                        body = try p.node(start, .{ .block = try p.a.dupe(model.Statement, &.{
+                            .{ .loc = start, .binding = "guard$", .value = try p.node(start, .{ .name = "True" }) },
+                            .{ .loc = body.loc, .binding = null, .value = body },
+                        }) });
+                        arms[1] = .{ .pattern = .{ .loc = start, .data = .{ .name = "_" } }, .body = fail };
+                    }
+                    arms[0] = .{ .pattern = pat, .body = body };
                     const value = try p.node(start, .{ .match = .{ .value = rhs, .arms = arms } });
                     try stmts.append(p.a, .{ .loc = start, .binding = null, .value = value });
                     break;
@@ -556,20 +622,27 @@ const Parser = struct {
         try p.advance();
         if (std.mem.findScalar(u8, raw, '\\') == null) return raw;
         const buf = try p.a.alloc(u8, raw.len);
-        var escaped = false;
         var n: usize = 0;
-        for (raw) |c| {
-            if (!escaped and c == '\\') {
-                escaped = true;
+        var i: usize = 0;
+        while (i < raw.len) : (i += 1) {
+            if (raw[i] != '\\') {
+                buf[n] = raw[i];
+                n += 1;
                 continue;
             }
-            buf[n] = if (escaped) switch (c) {
+            i += 1;
+            if (raw[i] == 'u') {
+                const code = unicodeEscape(raw[i..]).?; // Validated by Lexer.next.
+                n += std.unicode.utf8Encode(code.scalar, buf[n..]) catch unreachable;
+                i += code.len - 1;
+                continue;
+            }
+            buf[n] = switch (raw[i]) {
                 'n' => '\n',
                 'r' => '\r',
                 't' => '\t',
-                else => c,
-            } else c;
-            escaped = false;
+                else => raw[i],
+            };
             n += 1;
         }
         return buf[0..n];
@@ -1017,6 +1090,25 @@ const Parser = struct {
 };
 
 const testing = std.testing;
+
+test "Unicode escapes decode scalars in strings and patterns and diagnose the backslash" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = model.Diagnostic{ .allocator = a };
+    const m = try parse(a, &d, "m", "m.fl",
+        \\fn f() { case "\u{0}\u{1F600}\u{10ffff}" { "\u{000000}😀\u{10FFFF}" -> "\\u{41}" } }
+    );
+    const match = m.functions[0].body.data.block[0].value.data.match;
+    try testing.expectEqualStrings("\x00😀\u{10ffff}", match.value.data.string);
+    try testing.expectEqualStrings(match.value.data.string, match.arms[0].pattern.data.string);
+    try testing.expectEqualStrings("\\u{41}", match.arms[0].body.data.string);
+    for ([_]Str{ "1", "{}", "{D800}", "{dfff}", "{110000}", "{0000001}", "{1_2}", "{12" }) |bad| {
+        const source = try std.mem.concat(a, u8, &.{ "const x = \"😀\\u", bad, "\"" });
+        try testing.expectError(error.InvalidProgram, parse(a, &d, "m", "m.fl", source));
+        try testing.expectEqualStrings("m.fl:1:13: invalid Unicode escape", d.message);
+    }
+}
 
 test "module declarations, qualified names and braced case arms" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

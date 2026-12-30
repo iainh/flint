@@ -392,13 +392,19 @@ fn example() {
 
 `name:` is shorthand for `name: name`. Put positional arguments first. Labelled arguments can follow in any order, but Flint evaluates them in declaration order. An update evaluates its base once and leaves the original unchanged. In a pattern, `..` skips the remaining fields. Tuple indices start at zero, so the example returns `5`.
 
+Use `pub opaque type Box(a) { Wrap(value: a) }` to export the type while keeping its representation private. Only the defining module can construct, unpack or update a `Box` or read its fields. Export functions such as `new` and `read` for callers.
+
+Put `@deprecated("Use new instead")` before a function, constant, type or individual variant. The compiler and editor warn at each use without rejecting the program. Deprecate either the whole type or individual variants, not both.
+
 `Int` ranges from −9,223,372,036,854,775,808 to 9,223,372,036,854,775,807. Write `1_000`, `0b1111`, `0o17` or `0xF`. Out-of-range literals fail to compile and integer overflow traps at runtime. `Float` uses IEEE 754 binary64. Write a decimal point even with an exponent (`3.0e-4`) and use dotted operators such as `+.`, `*.`, `/.` and `<=.`. Import `flint/float` for `float.max` and `float.ceiling`. The operators `/`, `%` and `/.` return zero for a zero divisor. Use `int.remainder` to get `Error(Nil)` instead.
 
 `==` and `!=` compare the contents of lists, tuples, records and variants, including nested values. `-0.0 == 0.0` is true. Functions and native handles have no structural equality, even inside a record.
 
 `int.parse` returns `Result(Int, Nil)`. Use `result.unwrap(int.parse(text), 0)` for a default or match `Error(Nil)` to report a problem. `string.drop_start`, `string.drop_end` and `string.reverse` count Unicode grapheme clusters, so combining accents stay with their letters. `string.byte_length` and `string.slice` still use bytes.
 
-Use `let #(code, path) = response` to unpack a tuple. A `let` pattern must match every possible value of its type. For patterns that can fail, use `case`:
+In strings and string patterns, `"\u{1F600}"` means `"😀"`. Use one to six hexadecimal digits for a Unicode scalar. Flint rejects surrogate values and values above `10FFFF`.
+
+Use `let #(code, path) = response` to unpack a tuple. A `let` pattern must match every possible value of its type. For a mismatch you want to handle, use `case`:
 
 ```flint
 fn route(method: String, path: String) -> String {
@@ -410,6 +416,8 @@ fn route(method: String, path: String) -> String {
 ```
 
 Each alternative must bind the same names at the same types. If the guard fails, matching continues. Guards can use comparisons, arithmetic, `!`, `&&` and `||`, but cannot call functions. The boolean operators `&&` and `||` skip their right operand when the left determines the answer.
+
+Use `let assert [first, ..] = items as "expected an item"` when a mismatch should stop the program. Use `assert first > 0` to check a boolean condition. Both forms evaluate the subject once and the optional `as` message only on failure. A failed assertion prints the file, line, expression and any message to stderr and exits with status 70.
 
 Use one `_` in a call to create a function: `let inc = add(1, _)`. In a pipeline, the hole selects the input position: `2 |> sub(9, _)` calls `sub(9, 2)`. Flint evaluates the pipe input first, exactly once.
 

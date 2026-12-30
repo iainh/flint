@@ -68,6 +68,13 @@ b" 001"é🙂"fn2"" /name
     def test_syntax(self):
         # Include constructs the compiler sources need not use themselves.
         for text in [r'''// café 🙂
+@deprecated("Use Box instead")
+pub opaque type Hidden { Hidden(value: String) }
+fn unpack(xs) {
+  let assert [first, ..]: List(String) = xs as "empty"
+  assert first == "\u{1f600}" as "unexpected"
+  first
+}
 pub type Pair(a, b) { Both(left: a, right: b) }
 @export(c, "test") @no_suspend pub fn f(@borrow x: Int, @noescape k: @no_suspend fn(Int) -> Int) -> Int {
   let s = "é\n\"\\\r\t"
@@ -156,6 +163,8 @@ fn run(path) {
                      'fn f(){ echo }', 'fn f(){ 1 |> echo as }',
                      'fn f(){ 1__0 }', 'fn f(){ 0x }', 'fn f(){ 0o8 }', 'fn f(){ 1.0e- }',
                      'fn f(){ 0x8000_0000_0000_0000 }', 'fn f(){ 1.0e999 }',
+                     r'fn f(){ "\u{}" }', r'fn f(){ "é\u{D800}" }', r'fn f(){ "\u{110000}" }',
+                     r'fn f(){ "\u{0000000}" }', r'fn f(){ "\u{abc" }', 'fn f(){ assert }',
                      'fn f(){ 1' + ' + 1' * 256 + ' }', 'fn f(){ ' + '(' * 257 + '1' + ')' * 257 + ' }']:
             with self.subTest(source=text[:35]):
                 (self.src / 'main.fl').write_text(text)

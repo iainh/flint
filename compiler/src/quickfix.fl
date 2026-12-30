@@ -36,12 +36,15 @@ fn member(m: syntax.Module, name: String, local: Bool) -> Bool {
     let fun = list.fold(functions, False, fn(found, f) { case f { syntax.Function(_, n, public, _, _, _, _) ->
       case n == name { True -> case local { True -> True False -> public } False -> found }
     } })
-    list.fold(data, fun, fn(found, d) { case d { syntax.Data(_, n, public, _, variants, _) ->
+    list.fold(data, fun, fn(found, d) { case d { syntax.Data(_, n, syntax.TypeInfo(public, hidden, _), _, variants, _) ->
       case case local { True -> True False -> public } {
         False -> found
         True -> case n == name {
           True -> True
-          False -> list.fold(variants, found, fn(acc, v) { case v { syntax.Variant(_, tag, _, _) -> case tag == name { True -> True False -> acc } } })
+          False -> case hidden && !local {
+            True -> found
+            False -> list.fold(variants, found, fn(acc, v) { case v { syntax.Variant(_, tag, _, _, _) -> case tag == name { True -> True False -> acc } } })
+          }
         }
       }
     } })
@@ -217,12 +220,12 @@ fn variants(ctx: Context, first: String, seen: List(String)) -> List(String) {
     let prefix = case parts { [alias, _] -> string.concat(alias, ".") _ -> "" }
     list.fold(modules, [], fn(out, m) { case m { syntax.Module(id, _, data, _) -> case target == id {
       False -> out
-      True -> list.fold(data, out, fn(items, d) { case d { syntax.Data(_, _, public, _, vs, _) -> {
-        let names = list.map(vs, fn(v) { case v { syntax.Variant(_, n, _, _) -> string.concat(prefix, n) } })
-        let visible = case target == owner { True -> True False -> public }
+      True -> list.fold(data, out, fn(items, d) { case d { syntax.Data(_, _, syntax.TypeInfo(public, hidden, _), _, vs, _) -> {
+        let names = list.map(vs, fn(v) { case v { syntax.Variant(_, n, _, _, _) -> string.concat(prefix, n) } })
+        let visible = target == owner || public && !hidden
         case case visible { True -> has(names, first) False -> False } {
           False -> items
-          True -> list.fold_right(vs, items, fn(xs, v) { case v { syntax.Variant(_, n, fields, _) -> {
+          True -> list.fold_right(vs, items, fn(xs, v) { case v { syntax.Variant(_, n, fields, _, _) -> {
             let name = string.concat(prefix, n)
             case has(seen, name) {
               True -> xs
@@ -371,7 +374,7 @@ pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, f
       case state { Scan(Selection(start, end, selected), used, items) -> case m { syntax.Module(_, _, data, functions) -> {
         let q = Query(ctx, selected)
         let types = list.fold(data, unused(ctx, used, start, end, items), fn(xs, t) { case t { syntax.Data(_, _, _, _, vs, _) ->
-          list.fold(vs, xs, fn(ys, v) { case v { syntax.Variant(_, _, fields, _) -> list.fold(fields, ys, fn(zs, x) { ref(q, zs, x) }) } })
+          list.fold(vs, xs, fn(ys, v) { case v { syntax.Variant(_, _, fields, _, _) -> list.fold(fields, ys, fn(zs, x) { ref(q, zs, x) }) } })
         } })
         list.fold(functions, types, fn(xs, f) { case f { syntax.Function(_, _, _, _, ps, ret, body) -> function(q, xs, ps, ret, body) } })
       } } }

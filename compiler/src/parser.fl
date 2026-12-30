@@ -116,7 +116,7 @@ fn members(ts: lexer.Cursor, acc: List(syntax.Member)) -> Result(syntax.Many(syn
   }
 }
 
-fn constant(ts: lexer.Cursor, tasks: List(syntax.Import), public: Bool) -> Result(syntax.Parsed(Item), syntax.Problem) {
+fn constant(ts: lexer.Cursor, tasks: List(syntax.Import), public: Bool, status: syntax.Deprecation) -> Result(syntax.Parsed(Item), syntax.Problem) {
   let name = syntax.text(ts)
   case syntax.kind(ts) == "name" && literal.binding(name) && !string.starts_with(name, "_") {
     True -> {
@@ -127,7 +127,7 @@ fn constant(ts: lexer.Cursor, tasks: List(syntax.Import), public: Bool) -> Resul
         case parsed { syntax.Parsed(body, tail) -> case depth(body, 0) {
           TooDeep(syntax.Loc(l, c)) -> Error(syntax.Problem(l, c, "nesting too deep"))
           WithinLimit -> {
-            let attrs = syntax.Attributes(False, True, syntax.Constant)
+            let attrs = syntax.Attributes(False, True, syntax.Constant, status)
             Ok(syntax.Parsed(Function(syntax.Function(syntax.loc(ts), name, public, attrs, [], t, body)), tail))
           }
         } }
@@ -164,16 +164,17 @@ fn declaration(ts: lexer.Cursor, name: String, tasks: List(syntax.Import)) -> Re
         let public = syntax.text(after) == "pub"
         let start = case public { True -> syntax.rest(after) False -> after }
         case syntax.text(start) {
-          "const" -> case syntax.text(ts) {
-            "@" -> Error(syntax.problem(start, "expected a declaration"))
-            _ -> constant(syntax.rest(start), tasks, public)
-          }
-          "type" -> case syntax.text(ts) {
-            "@" -> Error(syntax.problem(start, "expected a declaration"))
-            _ -> case types.declaration(syntax.rest(start), public) {
-              Error(e) -> Error(e)
-              Ok(syntax.Parsed(item, tail)) -> Ok(syntax.Parsed(Data(item), tail))
+          "const" | "type" | "opaque" -> case attrs {
+            syntax.Attributes(False, False, syntax.PrivateSymbol, status) -> case syntax.text(start) {
+              "const" -> constant(syntax.rest(start), tasks, public, status)
+              keyword -> {
+                let hidden = keyword == "opaque"
+                use next <- result.try(syntax.expect(case hidden { True -> syntax.rest(start) False -> start }, "type"))
+                use parsed <- result.try(types.declaration(next, syntax.TypeInfo(public, hidden, status)))
+                case parsed { syntax.Parsed(item, tail) -> Ok(syntax.Parsed(Data(item), tail)) }
+              }
             }
+            _ -> Error(syntax.problem(start, "expected a declaration"))
           }
           "fn" -> case function(syntax.rest(start), tasks, public, attrs, string.starts_with(name, "flint/")) {
             Error(e) -> Error(e)
@@ -219,7 +220,7 @@ fn finish(start: lexer.Cursor, tasks: List(syntax.Import), public: Bool, attrs: 
   let stub = case trusted {
     True -> True
     False -> case attrs {
-      syntax.Attributes(True, True, _) -> public == False
+      syntax.Attributes(True, True, _, _) -> public == False
       _ -> False
     }
   }

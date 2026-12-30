@@ -326,6 +326,9 @@ const Check = struct {
                         }
                         return;
                     }
+                    if (std.mem.eql(u8, name, "fl_assert_fail")) {
+                        return c.args(x.args, &.{ m.string, m.string, m.string });
+                    }
                     if (std.mem.eql(u8, name, "fl_echo")) {
                         try c.args(x.args, &.{ ty, m.string, m.string, m.string });
                         return;

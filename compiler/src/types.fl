@@ -14,10 +14,10 @@ fn invalid(ts: lexer.Cursor, target: String) -> syntax.Problem {
 
 // src/parser.zig: attributes. Only a declaration can export a C symbol.
 pub fn attributes(ts: lexer.Cursor, declaration: Bool) -> Result(syntax.Parsed(syntax.Attributes), syntax.Problem) {
-  annotations(ts, declaration, False, False, syntax.PrivateSymbol)
+  annotations(ts, declaration, False, False, syntax.PrivateSymbol, syntax.Current)
 }
 
-fn annotations(ts: lexer.Cursor, decl: Bool, native: Bool, nosuspend: Bool, exports: syntax.Export) -> Result(syntax.Parsed(syntax.Attributes), syntax.Problem) {
+fn annotations(ts: lexer.Cursor, decl: Bool, native: Bool, nosuspend: Bool, exports: syntax.Export, status: syntax.Deprecation) -> Result(syntax.Parsed(syntax.Attributes), syntax.Problem) {
   case syntax.text(ts) {
     "@" -> {
       let attr = syntax.rest(ts)
@@ -25,11 +25,27 @@ fn annotations(ts: lexer.Cursor, decl: Bool, native: Bool, nosuspend: Bool, expo
       case syntax.peek(attr) {
         lexer.Token("name", "native_only", _, _, _) -> case native {
           True -> Error(invalid(attr, "function"))
-          False -> annotations(tail, decl, True, nosuspend, exports)
+          False -> annotations(tail, decl, True, nosuspend, exports, status)
         }
         lexer.Token("name", "no_suspend", _, _, _) -> case nosuspend {
           True -> Error(invalid(attr, "function"))
-          False -> annotations(tail, decl, native, True, exports)
+          False -> annotations(tail, decl, native, True, exports, status)
+        }
+        lexer.Token("name", "deprecated", _, _, _) -> case decl && status == syntax.Current {
+          False -> Error(invalid(attr, "function"))
+          True -> {
+            use message <- result.try(syntax.expect(tail, "("))
+            case syntax.kind(message) {
+              "string" -> {
+                use parsed <- result.try(literal.string_value(message))
+                case parsed { syntax.Parsed(value, after) -> {
+                  use rest <- result.try(syntax.expect(after, ")"))
+                  annotations(rest, decl, native, nosuspend, exports, syntax.Deprecated(value))
+                } }
+              }
+              _ -> Error(syntax.problem(message, "expected a deprecation message"))
+            }
+          }
         }
         lexer.Token("name", "export", _, _, _) -> case exports {
           syntax.PrivateSymbol -> case decl {
@@ -44,7 +60,7 @@ fn annotations(ts: lexer.Cursor, decl: Bool, native: Bool, nosuspend: Bool, expo
                   Ok(syntax.Parsed(value, after)) -> {
                     let close = case syntax.text(after) { "," -> syntax.rest(after) _ -> after }
                     use rest <- result.try(syntax.expect(close, ")"))
-                    annotations(rest, decl, native, nosuspend, syntax.Exported(value))
+                    annotations(rest, decl, native, nosuspend, syntax.Exported(value), status)
                   }
                 }
                 _ -> Error(syntax.problem(name, "expected an export name string"))
@@ -57,7 +73,7 @@ fn annotations(ts: lexer.Cursor, decl: Bool, native: Bool, nosuspend: Bool, expo
         _ -> Error(syntax.problem(attr, "expected a name"))
       }
     }
-    _ -> Ok(syntax.Parsed(syntax.Attributes(native, nosuspend, exports), ts))
+    _ -> Ok(syntax.Parsed(syntax.Attributes(native, nosuspend, exports, status), ts))
   }
 }
 
@@ -202,7 +218,7 @@ fn arguments(ts: lexer.Cursor, depth: Int, item: fn(lexer.Cursor, Int) -> Result
 fn callback(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Ref), syntax.Problem) {
   case attributes(ts, False) {
     Error(e) -> Error(e)
-    Ok(syntax.Parsed(syntax.Attributes(native, nosuspend, _), keyword)) -> {
+    Ok(syntax.Parsed(syntax.Attributes(native, nosuspend, _, _), keyword)) -> {
       use open <- result.try(syntax.expect(keyword, "fn"))
       use start <- result.try(syntax.expect(open, "("))
       case items(start, depth, True, ref, []) {
@@ -233,7 +249,7 @@ fn field(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(Field), syntax.Pr
 
 // Like Parser.typeDecl in src/parser.zig, preserve declaration order even
 // though duplicate detection uses a set.
-pub fn declaration(ts: lexer.Cursor, public: Bool) -> Result(syntax.Parsed(syntax.Data), syntax.Problem) {
+pub fn declaration(ts: lexer.Cursor, info: syntax.TypeInfo) -> Result(syntax.Parsed(syntax.Data), syntax.Problem) {
   case syntax.peek(ts) {
     lexer.Token("name", name, l, c, _) -> {
       let tail = syntax.rest(ts)
@@ -244,9 +260,12 @@ pub fn declaration(ts: lexer.Cursor, public: Bool) -> Result(syntax.Parsed(synta
       case header {
         Error(e) -> Error(e)
         Ok(syntax.Many(names, open)) -> case syntax.text(open) {
-          "=" -> {
-            use parsed <- result.try(ref(syntax.rest(open), 0))
-            case parsed { syntax.Parsed(t, rest) -> Ok(syntax.Parsed(syntax.Data(syntax.Loc(l, c), name, public, names, [], syntax.Explicit(t)), rest)) }
+          "=" -> case info.hidden {
+            True -> Error(syntax.problem(ts, "type aliases cannot be opaque"))
+            False -> {
+              use parsed <- result.try(ref(syntax.rest(open), 0))
+              case parsed { syntax.Parsed(t, rest) -> Ok(syntax.Parsed(syntax.Data(syntax.Loc(l, c), name, info, names, [], syntax.Explicit(t)), rest)) }
+            }
           }
           _ -> {
             use start <- result.try(syntax.expect(open, "{"))
@@ -254,7 +273,7 @@ pub fn declaration(ts: lexer.Cursor, public: Bool) -> Result(syntax.Parsed(synta
               "}" -> Error(syntax.problem(start, "expected a variant"))
               _ -> case variants(start, []) {
                 Error(e) -> Error(e)
-                Ok(syntax.Many(tags, rest)) -> Ok(syntax.Parsed(syntax.Data(syntax.Loc(l, c), name, public, names, tags, syntax.Inferred), rest))
+                Ok(syntax.Many(tags, rest)) -> Ok(syntax.Parsed(syntax.Data(syntax.Loc(l, c), name, info, names, tags, syntax.Inferred), rest))
               }
             }
           }
@@ -300,8 +319,21 @@ fn type_params(ts: lexer.Cursor, seen: Set(String), acc: List(String)) -> Result
 }
 
 fn variants(ts: lexer.Cursor, acc: List(syntax.Variant)) -> Result(syntax.Many(syntax.Variant), syntax.Problem) {
+  case syntax.text(ts) {
+    "}" -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
+    "@" -> {
+      use parsed <- result.try(attributes(ts, True))
+      case parsed {
+        syntax.Parsed(syntax.Attributes(False, False, syntax.PrivateSymbol, status), tail) -> variant(tail, acc, status)
+        syntax.Parsed(_, tail) -> Error(syntax.problem(tail, "invalid variant annotation"))
+      }
+    }
+    _ -> variant(ts, acc, syntax.Current)
+  }
+}
+
+fn variant(ts: lexer.Cursor, acc: List(syntax.Variant), status: syntax.Deprecation) -> Result(syntax.Many(syntax.Variant), syntax.Problem) {
   case syntax.peek(ts) {
-    lexer.Token(_, "}", _, _, _) -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
     lexer.Token("name", name, l, c, _) -> case arguments(syntax.rest(ts), 0, field) {
       Error(e) -> Error(e)
       Ok(syntax.Many(fields, tail)) -> {
@@ -310,7 +342,7 @@ fn variants(ts: lexer.Cursor, acc: List(syntax.Variant)) -> Result(syntax.Many(s
         } }, []))
         let ts = list.map(fields, fn(f) { case f { Field(_, t) -> t } })
         let labels = list.map(fields, fn(f) { case f { Field(label, _) -> label } })
-        variants(tail, [syntax.Variant(syntax.Loc(l, c), name, ts, labels), ..acc])
+        variants(tail, [syntax.Variant(syntax.Loc(l, c), name, ts, labels, status), ..acc])
       }
     }
     _ -> Error(syntax.problem(ts, "expected a name"))

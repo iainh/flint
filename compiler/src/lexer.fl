@@ -111,11 +111,13 @@ fn word_kind(text: String) -> String {
   case text {
     "import" -> "symbol"
     "pub" -> "symbol"
+    "opaque" -> "symbol"
     "type" -> "symbol"
     "const" -> "symbol"
     "fn" -> "symbol"
     "case" -> "symbol"
     "let" -> "symbol"
+    "assert" -> "symbol"
     "use" -> "symbol"
     "unsafe" -> "symbol"
     _ -> "name"
@@ -201,13 +203,39 @@ fn escape(b: Int) -> Bool {
   case b { 110 -> True 114 -> True 116 -> True 92 -> True 34 -> True _ -> False }
 }
 
+pub fn unicode_escape(s: bytes.Bytes, slash: Int) -> Result(bytes.Rune, Nil) {
+  case bytes.get_or(s, slash + 2, -1) {
+    123 -> hex_scalar(s, slash + 3, 0, 0)
+    _ -> Error(Nil)
+  }
+}
+
+fn hex_scalar(s: bytes.Bytes, i: Int, n: Int, count: Int) -> Result(bytes.Rune, Nil) {
+  case bytes.get_or(s, i, -1) {
+    125 -> case count > 0 && n <= 1114111 && !between(n, 55296, 57343) {
+      True -> Ok(bytes.Rune(n, i + 1))
+      False -> Error(Nil)
+    }
+    b -> case count < 6 && digit(b) < 16 {
+      True -> hex_scalar(s, i + 1, n * 16 + digit(b), count + 1)
+      False -> Error(Nil)
+    }
+  }
+}
+
 fn quoted(s: bytes.Bytes, i: Int, l: Int, c: Int, begin: Int, row: Int, column: Int, newline: Bool) -> Cursor {
   case bytes.get_or(s, i, -1) {
     -1 -> bad("unterminated string", row, column, newline)
     34 -> Cursor(Token("string", spelling(s, begin, i + 1), row, column, newline), s, i + 1, l, c + 1)
-    92 -> case escape(bytes.get_or(s, i + 1, -1)) {
-      True -> quoted(s, i + 2, l, c + 2, begin, row, column, newline)
-      False -> bad("invalid string escape", l, c, newline)
+    92 -> case bytes.get_or(s, i + 1, -1) {
+      117 -> case unicode_escape(s, i) {
+        Ok(bytes.Rune(_, end)) -> quoted(s, end, l, c + end - i, begin, row, column, newline)
+        Error(_) -> bad("invalid Unicode escape", l, c, newline)
+      }
+      b -> case escape(b) {
+        True -> quoted(s, i + 2, l, c + 2, begin, row, column, newline)
+        False -> bad("invalid string escape", l, c, newline)
+      }
     }
     10 -> quoted(s, i + 1, l + 1, 1, begin, row, column, newline)
     b -> case b < 128 {

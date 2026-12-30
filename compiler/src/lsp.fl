@@ -127,7 +127,7 @@ fn frame(input: Input, wait: Bool) -> Input {
 }
 
 type Doc { Doc(String, String, Int, String) }
-type Project { Project(String, List(Doc), editor.Cache, String) }
+type Project { Project(String, List(Doc), editor.Cache, List(String)) }
 type Revision { Current(navigation.Snapshot) Stale(navigation.Snapshot) }
 type Views { Views(Dict(String, Revision), List(navigation.File)) }
 type State { Fresh Running(Bool, Bool, Views) Shutdown }
@@ -204,16 +204,30 @@ fn explain(reason: String) -> String {
   case help { "" -> reason _ -> join([reason, "\n", help]) }
 }
 
+fn warnings(root: String, docs: List(Doc), cache: editor.Cache) -> List(String) {
+  let files = editor.checked_documents(cache)
+  let notices = navigation.deprecations(list.map(files, fn(f) { case f { editor.Document(_, _, m) -> m } }))
+  list.fold(files, [], fn(acc, f) { case f { editor.Document(file, text, m) -> case navigation.warnings(notices, m) {
+    [] -> acc
+    items -> {
+      let layout = spans.read(text)
+      let messages = list.map(items, fn(item) { case item {
+        navigation.Warning(at, name, message) -> {
+          let range = lsp_query.range(spans.name(layout, at, name))
+          join(["{\"source\":\"flint\",\"severity\":2,\"tags\":[2],\"range\":", range, ",\"message\":", json.quote(message), "}"])
+        }
+      } })
+      publish(root, docs, file, lsp_query.separated(messages, ","))
+      [file, ..acc]
+    }
+  } } })
+}
+
 fn finish(project: Project, changed: String, report: editor.Report, enabled: Bool) -> Project {
   case project { Project(root, docs, _, previous) -> {
     case report { editor.Report(next, outcome) -> {
-      let current = case outcome { Ok(_) -> "" Error(editor.Issue(file, _, _, _, _)) -> file }
-      case previous { "" -> Nil _ -> case previous == current {
-        True -> Nil
-        False -> case previous == changed { True -> Nil False -> publish(root, docs, previous, "") }
-      } }
-      case outcome {
-        Ok(_) -> Nil
+      let current = case outcome {
+        Ok(_) -> warnings(root, docs, next)
         Error(editor.Issue(file, text, line, col, reason)) -> {
           let first = case enabled { True -> editor.original(next, file, line, col, reason) False -> editor.None }
           let extra = case first {
@@ -226,11 +240,16 @@ fn finish(project: Project, changed: String, report: editor.Report, enabled: Boo
           }
           publish(root, docs, file, join(["{\"source\":\"flint\",\"severity\":1,\"range\":", editor_path.range(text, line, col),
             ",\"message\":", json.quote(explain(reason)), extra, "}"]))
+          [file]
         }
       }
-      case changed { "" -> Nil _ -> case changed == current {
-        True -> Nil False -> publish(root, docs, changed, "")
-      } }
+      let stale = list.filter(previous, fn(file) { file != changed })
+      list.fold_right([changed, ..stale], Nil, fn(_, file) {
+        case file == "" || list.fold(current, False, fn(found, path) { found || path == file }) {
+          True -> Nil
+          False -> publish(root, docs, file, "")
+        }
+      })
       Project(root, docs, next, current)
     } }
   } }
@@ -364,7 +383,7 @@ fn update(method: String, params: json.Value, projects: List(Project), stdlib: L
       True -> case string.ends_with(file, ".fl") { True -> Ok(Nil) False -> Error(Nil) }
     }
   })
-  let project = list.fold(projects, Project(root, [], editor.empty(), ""), fn(acc, p) {
+  let project = list.fold(projects, Project(root, [], editor.empty(), []), fn(acc, p) {
     case p { Project(dir, _, _, _) -> case dir == root { True -> p False -> acc } }
   })
   case project { Project(_, docs, cache, previous) -> {

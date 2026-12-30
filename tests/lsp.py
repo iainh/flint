@@ -133,7 +133,7 @@ class LanguageServer(unittest.TestCase):
             'textDocument': {'uri': path.as_uri(), 'version': version},
             'contentChanges': [{'text': text}]})
 
-    def diagnostics(self, path, version, error=None, *, full=False):
+    def diagnostics(self, path, version, error=None, *, full=False, severity=1):
         expected = f'{path.name} v{version}: {error or "clear"}'
         for message in self.messages(expected):
             if message.get('method') != 'textDocument/publishDiagnostics':
@@ -147,7 +147,7 @@ class LanguageServer(unittest.TestCase):
                 if error is None:
                     return
             elif error and error in items[0]['message']:
-                self.assertEqual(items[0]['severity'], 1)
+                self.assertEqual(items[0]['severity'], severity)
                 return items[0] if full else items[0]['range']
 
     def request(self, method, **params):
@@ -541,12 +541,13 @@ class LanguageServer(unittest.TestCase):
 
     def test_qualified_completion(self):
         main, caller, dep, callee = self.navigation_project()
-        self.change(dep, 3, callee + 'fn secret() -> Int { 1 }\ntype Hidden { HiddenBand }\n')
+        self.change(dep, 3, callee + 'fn secret() -> Int { 1 }\ntype Hidden { HiddenBand }\n'
+                    'pub opaque type Token { HiddenToken(Int) }\n')
         self.diagnostics(dep, 3)
         marked = caller.split('price.choose')[0] + 'price.|'
         labels = {item['label'].removeprefix('price.') for item in self.complete(main, 3, marked)}
         self.assertTrue({'choose', 'score', 'High', 'Low'} <= labels, labels)
-        self.assertFalse({'original', 'points', 'secret', 'HiddenBand'} & labels, labels)
+        self.assertFalse({'original', 'points', 'secret', 'HiddenBand', 'HiddenToken'} & labels, labels)
         items = self.complete(main, 4, caller.replace('price.choose', 'price.ch|oose'))
         choice = next(item for item in items if item['label'] == 'choose')
         self.assertEqual(choice['textEdit'], {'range': token(caller, 'choose'), 'newText': 'choose'})
@@ -633,6 +634,17 @@ class LanguageServer(unittest.TestCase):
             signature = result['signatures'][0]
             self.assertEqual(signature['parameters'][1]['label'], parameter)
             self.assertEqual(result['activeParameter'], 1)
+
+    def test_deprecation_clears_after_edit(self):
+        main = self.src / 'main.fl'
+        source = ('@deprecated("Use current instead") fn old() { 1 }\n'
+                  'fn current() { 2 }\npub fn main() { old() }\n')
+        self.open(main, 1, source)
+        warning = self.diagnostics(main, 1, 'Use current instead', full=True, severity=2)
+        self.assertEqual(warning['range'], token(source, 'old', 1))
+        self.assertIn(2, warning['tags'])
+        self.change(main, 2, source.replace('{ old() }', '{ current() }'))
+        self.diagnostics(main, 2)
 
     def test_duplicate_location(self):
         main = self.src / 'main.fl'

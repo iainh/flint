@@ -119,14 +119,15 @@ fn members(m: syntax.Module, local: Bool) -> List(Member) {
       let visible = case local { True -> True False -> public }
       case visible { True -> [Member(name, Function(ps, ret)), ..acc] False -> acc }
     } } })
-    list.fold(data, values, fn(acc, d) { case d { syntax.Data(_, ty, public, vars, variants, _) -> {
+    list.fold(data, values, fn(acc, d) { case d { syntax.Data(_, ty, syntax.TypeInfo(public, hidden, _), vars, all, _) -> {
+      let variants = case local || !hidden { True -> all False -> [] }
       let visible = case local { True -> True False -> public }
       case visible {
         False -> acc
         True -> {
           let out = case vars { [] -> ty _ -> lsp_query.join([ty, "(", lsp_query.separated(vars, ", "), ")"]) }
-          let tags = list.fold(variants, acc, fn(a, v) { case v { syntax.Variant(_, name, fields, labels) -> [Member(name, Constructor(fields, labels, out)), ..a] } })
-          case list.fold(variants, False, fn(found, v) { case v { syntax.Variant(_, n, _, _) -> case n == ty { True -> True False -> found } } }) {
+          let tags = list.fold(variants, acc, fn(a, v) { case v { syntax.Variant(_, name, fields, labels, _) -> [Member(name, Constructor(fields, labels, out)), ..a] } })
+          case list.fold(variants, False, fn(found, v) { case v { syntax.Variant(_, n, _, _, _) -> case n == ty { True -> True False -> found } } }) {
             True -> tags False -> [Member(ty, TypeName), ..tags]
           }
         }

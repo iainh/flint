@@ -201,7 +201,7 @@ pub const File = struct {
             if (try file.declare(idx, t.loc, t.name, .type, null)) |s| s.public = t.public;
             for (t.variants) |v| {
                 const s = try file.declare(idx, v.loc, v.name, .constructor, t.name) orelse continue;
-                s.public = t.public;
+                s.public = t.constructorsPublic();
                 if (v.fields.len == 0) continue;
                 const i = file.at(v.loc).?;
                 var depth: usize = 0;
@@ -232,6 +232,7 @@ pub const File = struct {
         var docs: Str = "";
         if (kind == .function or kind == .type or kind == .constant) {
             var start = i -| 1;
+            if (start > 0 and eq(tokens[start - 1].text, "opaque")) start -= 1;
             if (start > 0 and eq(tokens[start - 1].text, "pub")) start -= 1;
             extent.start = tokens[start].range.start;
             for (tokens[i..]) |token| {
@@ -330,6 +331,7 @@ const Walk = struct {
             if (target != w.file) break;
         };
         const s = (if (kind == .type) target.types.get(key) else target.values.get(key)) orelse return;
+        if (target != w.file and !s.public) return;
         try w.record(s, tokens[i].range, kind == .call);
         w.idx.occurrences.items[w.idx.occurrences.items.len - 1].aliased = !eq(tokens[i].text, key);
     }
@@ -422,6 +424,7 @@ const Walk = struct {
             for (imp.members) |item| {
                 const at = file.at(item.loc) orelse continue;
                 const sym = (if (item.is_type) target.types.get(item.name) else target.values.get(item.name)) orelse continue;
+                if (!sym.public) continue;
                 try w.record(sym, file.tokens.items[at].range, false);
             }
         }

@@ -5,6 +5,7 @@ import flint/list
 import flint/result
 import flint/string
 import flint/writer
+import unicode
 
 // Preserve the spelling of numbers, including request IDs outside Int range.
 pub type Value {
@@ -245,18 +246,7 @@ fn unicode(s: bytes.Bytes, i: Int) -> Result(Escape, Nil) {
 }
 
 fn scalar(n: Int, end: Int) -> Result(Escape, Nil) {
-  let octets = case n < 128 {
-    True -> [n]
-    False -> case n < 2048 {
-      True -> [192 + n / 64, 128 + n % 64]
-      False -> case n < 65536 {
-        True -> [224 + n / 4096, 128 + n / 64 % 64, 128 + n % 64]
-        False -> [240 + n / 262144, 128 + n / 4096 % 64, 128 + n / 64 % 64, 128 + n % 64]
-      }
-    }
-  }
-  use raw <- result.try(bytes.from_list(octets))
-  use text <- result.try(bytes.to_string(raw))
+  use text <- result.try(unicode.encode(n))
   Ok(Escape(text, end))
 }
 

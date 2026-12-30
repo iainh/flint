@@ -1,3 +1,4 @@
+import flint/bytes
 import flint/list
 import flint/result
 import flint/string
@@ -20,21 +21,60 @@ pub fn block(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), allow_stu
   }
 }
 
-type Binding { Simple(syntax.Stmt) Destructure(syntax.Pattern, syntax.Annotation, syntax.Expr) }
+type Binding { Simple(syntax.Stmt) Destructure(syntax.Pattern, syntax.Annotation, syntax.Expr, List(syntax.Arm)) }
+
+fn trim_test(data: bytes.Bytes, begin: Int, end: Int) -> String {
+  case begin >= end {
+    True -> ""
+    False -> case bytes.get_or(data, begin, -1) {
+      32 | 9 | 10 | 13 -> trim_test(data, begin + 1, end)
+      _ -> case bytes.get_or(data, end - 1, -1) {
+        32 | 9 | 10 | 13 -> trim_test(data, begin, end - 1)
+        _ -> result.unwrap(result.try(bytes.slice(data, begin, end - begin), bytes.to_string), "")
+      }
+    }
+  }
+}
+
+// Only the failure branch evaluates the optional message.
+fn failure(start: lexer.Cursor, tail: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
+  let at = syntax.loc(start)
+  let keyword = case syntax.text(start) { "let" -> syntax.rest(start) _ -> start }
+  let source = case keyword, tail {
+    lexer.Cursor(_, data, begin, _, _), lexer.Cursor(_, _, end, _, _) -> trim_test(data, begin, end - string.byte_length(syntax.text(tail)))
+    _, _ -> ""
+  }
+  use parsed <- result.try(case syntax.text(tail) {
+    "as" -> binary(syntax.rest(tail), depth, tasks, 9)
+    _ -> Ok(syntax.Parsed(syntax.Text(at, ""), tail))
+  })
+  case parsed { syntax.Parsed(message, rest) -> Ok(syntax.Parsed(syntax.Call(at, "assert$", [syntax.Text(at, source), message]), rest)) }
+}
 
 // Keep result.try continuations out of the tail call between statements.
 fn binding(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(syntax.Parsed(Binding), syntax.Problem) {
-  let next = syntax.rest(ts)
+  let keyword = syntax.rest(ts)
+  let asserted = syntax.text(keyword) == "assert"
+  let next = case asserted { True -> syntax.rest(keyword) False -> keyword }
   use parsed <- result.try(literal.pattern(next, depth))
   case parsed { syntax.Parsed(pat, after) -> {
-    let simple = case pat { syntax.PName(_, name) -> literal.binding(name) && syntax.text(next) == name _ -> False }
+    let simple = !asserted && case pat { syntax.PName(_, name) -> literal.binding(name) && syntax.text(next) == name _ -> False }
     use hint <- result.try(types.annotation(after, depth))
     case hint { syntax.Parsed(t, equal) -> {
       use rhs <- result.try(syntax.expect(equal, "="))
       use subject <- result.try(expression(rhs, case simple { True -> depth False -> depth + 1 }, tasks))
       case subject { syntax.Parsed(x, tail) -> case simple {
         True -> Ok(syntax.Parsed(Simple(syntax.Bind(syntax.loc(ts), syntax.text(next), t, x)), tail))
-        False -> Ok(syntax.Parsed(Destructure(pat, t, x), tail))
+        False -> case asserted {
+          False -> Ok(syntax.Parsed(Destructure(pat, t, x, []), tail))
+          True -> {
+            use parsed_failure <- result.try(failure(ts, tail, depth, tasks))
+            case parsed_failure { syntax.Parsed(fail, end) -> {
+              let fallback = syntax.Arm(syntax.PName(syntax.loc(ts), "_"), fail, False)
+              Ok(syntax.Parsed(Destructure(pat, t, x, [fallback]), end))
+            } }
+          }
+        }
       } }
     } }
   } }
@@ -55,10 +95,21 @@ fn statements(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, tasks: List(syn
         }
       }
     }
+    "assert" -> case expression(syntax.rest(ts), depth, tasks) {
+      Error(e) -> Error(e)
+      Ok(syntax.Parsed(test, tail)) -> case failure(ts, tail, depth, tasks) {
+        Error(e) -> Error(e)
+        Ok(syntax.Parsed(fail, rest)) -> {
+          let at = syntax.loc(ts)
+          let value = logical(at, test, syntax.Name(at, "Nil"), fail)
+          statements(start, rest, depth, tasks, [syntax.Evaluate(at, value), ..rev])
+        }
+      }
+    }
     "let" -> case binding(ts, depth, tasks) {
       Error(e) -> Error(e)
       Ok(syntax.Parsed(Simple(stmt), tail)) -> statements(start, tail, depth, tasks, [stmt, ..rev])
-      Ok(syntax.Parsed(Destructure(pat, t, x), tail)) -> {
+      Ok(syntax.Parsed(Destructure(pat, t, x, fallback), tail)) -> {
         // A final pattern returns the whole subject, not a rebuilt
         // value. Bind it once before checking the exhaustive match.
         let at = syntax.loc(ts)
@@ -71,7 +122,12 @@ fn statements(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, tasks: List(syn
           False -> statements(tail, tail, depth + 1, tasks, [])
         })
         case rest { syntax.Parsed(body, end) -> {
-          let value = syntax.Match(at, case save { True -> saved False -> x }, [syntax.Arm(pat, body, False)])
+          // Keep the message type checked even on an irrefutable assertion.
+          let success = case fallback {
+            [] -> body
+            _ -> syntax.Block(at, [syntax.Bind(at, "guard$", syntax.Inferred, syntax.Name(at, "True")), syntax.Evaluate(syntax.expr_loc(body), body)])
+          }
+          let value = syntax.Match(at, case save { True -> saved False -> x }, [syntax.Arm(pat, success, False), ..fallback])
           Ok(syntax.Parsed(syntax.Block(syntax.loc(start), list.reverse([syntax.Evaluate(at, value), ..prefix])), end))
         } }
       }

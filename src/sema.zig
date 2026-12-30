@@ -263,6 +263,10 @@ const Body = struct {
             const vs = try b.arguments(loc, name, args, &.{ m.string, m.string });
             return b.emit(loc, m.string, .{ .call = .{ .target = .{ .builtin = .concat }, .args = vs } });
         }
+        if (eq(name, "assert$")) {
+            const vs = try b.arguments(loc, name, args, &.{ m.string, m.string, m.string });
+            return b.emit(loc, try b.c.node(.{ .unknown = loc }), .{ .call = .{ .target = .{ .foreign = "fl_assert_fail" }, .args = vs } });
+        }
         if (eq(name, "echo$")) {
             const result = try b.c.node(.{ .unknown = loc });
             const vs = try b.arguments(loc, name, args, &.{ result, m.string, m.string, m.string });
@@ -837,7 +841,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             for (t.variants, variants, 0..) |variant, *fields, tag| {
                 if (variant.fields.len > 64) return d.fail(variant.loc, "at most 64 fields per variant", .{});
                 const handle = m.nativeHandle(mod.path, t.name);
-                try c.declare(variant.loc, variant.name, .{ .public = t.public and !handle, .kind = .{ .ctor = .{ .ty = ty, .tag = id(tag) } } });
+                try c.declare(variant.loc, variant.name, .{ .public = t.constructorsPublic() and !handle, .kind = .{ .ctor = .{ .ty = ty, .tag = id(tag) } } });
                 const ts = try a.alloc(Ty, variant.fields.len);
                 for (variant.fields, ts) |ref, *field| field.* = try c.typeRef(ref);
                 fields.* = ts;

@@ -788,6 +788,22 @@ static void inspect(Word value, const char *p, const EchoType *parent, unsigned 
     }
 }
 
+_Noreturn Word fl_assert_fail(Word test, Word message, Word location) {
+    flockfile(stderr);
+    fprintf(stderr, "%s: assertion failed: ", fl_bytes(location));
+    fwrite(fl_bytes(test), 1, (size_t)fl_length(test), stderr);
+    if (fl_length(message)) {
+        fputs(": ", stderr);
+        fwrite(fl_bytes(message), 1, (size_t)fl_length(message), stderr);
+    }
+    fputc('\n', stderr);
+    funlockfile(stderr);
+    fl_drop(test);
+    fl_drop(message);
+    fl_drop(location);
+    exit(70);
+}
+
 Word fl_echo(Word value, Word message, Word location, Word schema) {
     // Keep the label and value together even when workers echo concurrently.
     flockfile(stderr);

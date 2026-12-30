@@ -21,6 +21,7 @@ import library
 import link
 import llvm
 import lsp
+import navigation
 import parser
 import resolve
 import source
@@ -91,6 +92,16 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String,
       let loaded = stamp(timed)
       use declarations <- result.try(headers.build(all))
       use solved <- result.try(check.bodies(declarations, all, dict.new(key.string()), False))
+      let notices = navigation.deprecations(all)
+      list.fold(modules, Nil, fn(_, m) { case m { syntax.Module(owner, _, _, _) -> {
+        let file = "src/" |> string.concat(owner) |> string.concat(".fl")
+        list.fold(navigation.warnings(notices, m), Nil, fn(_, warning) { case warning {
+          navigation.Warning(syntax.Loc(l, c), name, message) -> {
+            let column = case string.find(name, ".") { Ok(i) -> c + i + 1 _ -> c }
+            io.eprintln(syntax.diagnostic(file, syntax.Problem(l, column, string.concat("warning: ", message))))
+          }
+        } })
+      } } })
       let generic = case solved { check.Solved(_, fs) -> check.ordered(all, fs) }
       let checked = stamp(timed)
       use index <- result.try(contracts.finish(contracts.empty(contracts.permits_tasks(all)), all, False))

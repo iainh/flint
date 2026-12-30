@@ -9,6 +9,9 @@ module.exports = grammar({
   word: $ => $.identifier,
   extras: $ => [/\s/, $.comment, $.doc_comment],
   externals: $ => [$._subtract],
+  // A deprecated declaration can be a function, constant or type until
+  // the token following its optional visibility modifier.
+  conflicts: $ => [[$.type_declaration, $.constant_declaration, $.function_declaration]],
   inline: $ => [$._part],
 
   rules: {
@@ -22,7 +25,7 @@ module.exports = grammar({
     // Tree-sitter excludes NUL from negated classes. Flint strings allow it.
     // Inside quotes, // and /// are text even when a comment would match more bytes.
     string: $ => seq('"', repeat(choice(token.immediate(prec(2, /[^"\\]+/)), token.immediate(/\x00/), $.escape_sequence)), '"'),
-    escape_sequence: _ => token.immediate(/\\[nrt"\\]/),
+    escape_sequence: _ => token.immediate(/\\([nrt"\\]|u\{[0-9a-fA-F]{1,6}\})/),
     import: $ => seq('import', repeat(seq($.identifier, '/')), field('name', $.identifier),
       optional(seq('.', '{', series($.import_item), '}')), optional(seq('as', field('alias', $.identifier)))),
     import_item: $ => seq(optional('type'), field('name', $.identifier), optional(seq('as', field('alias', $.identifier)))),
@@ -32,13 +35,14 @@ module.exports = grammar({
     _name: $ => choice($._part, $.qualified_name),
     qualified_name: $ => prec.right(12, seq(field('module', $._part), '.', repeat(seq(field('module', $._part), '.')), field('name', $._part))),
 
-    type_declaration: $ => seq(optional('pub'), 'type', field('name', $.identifier),
+    deprecated: $ => seq('@', 'deprecated', '(', $.string, ')'),
+    type_declaration: $ => seq(optional($.deprecated), optional('pub'), optional('opaque'), 'type', field('name', $.identifier),
       optional(seq('(', series($.type_parameter), ')')),
       choice(seq('{', repeat1($.variant), '}'), seq('=', field('alias', $._type)))),
-    constant_declaration: $ => seq(optional('pub'), 'const', field('name', $.identifier),
+    constant_declaration: $ => seq(optional($.deprecated), optional('pub'), 'const', field('name', $.identifier),
       optional(seq(':', field('type', $._type))), '=', field('value', $._expression)),
     type_parameter: _ => /[a-z][a-zA-Z_0-9]*/,
-    variant: $ => seq(field('name', $.identifier), optional(args($.variant_field))),
+    variant: $ => seq(optional($.deprecated), field('name', $.identifier), optional(args($.variant_field))),
     variant_field: $ => seq(optional(seq(field('label', $.identifier), ':')), $._type),
     _type: $ => choice($.named_type, $.function_type, $.tuple_type),
     tuple_type: $ => seq('#', args($._type)),
@@ -50,14 +54,15 @@ module.exports = grammar({
     parameter_attribute: _ => seq('@', choice('borrow', 'noescape')),
     parameter: $ => seq(repeat($.parameter_attribute), optional(field('label', $.identifier)), field('name', $.identifier),
       optional(seq(':', field('type', $._type)))),
-    function_declaration: $ => seq(repeat(choice($.contract, $.export)), optional('pub'),
+    function_declaration: $ => seq(repeat(choice($.contract, $.export, $.deprecated)), optional('pub'),
       'fn', field('name', $.identifier), $._signature, field('body', $.block)),
     _signature: $ => seq($.parameters, optional(seq('->', field('result', $._type)))),
     parameters: $ => args($.parameter),
     lambda: $ => seq('fn', $._signature, field('body', $.block)),
-    block: $ => seq('{', repeat(choice($.let_statement, $.use_statement, $._expression)), '}'),
-    let_statement: $ => seq('let', field('name', $._pattern),
-      optional(seq(':', field('type', $._type))), '=', field('value', $._expression)),
+    block: $ => seq('{', repeat(choice($.let_statement, $.assert_statement, $.use_statement, $._expression)), '}'),
+    assert_statement: $ => seq('assert', field('condition', $._expression), optional($._echo_message)),
+    let_statement: $ => seq('let', choice($._binding, seq('assert', $._binding, optional($._echo_message)))),
+    _binding: $ => seq(field('name', $._pattern), optional(seq(':', field('type', $._type))), '=', field('value', $._expression)),
     use_statement: $ => seq('use', optional(seq($.parameter, repeat(seq(',', $.parameter)))),
       '<-', choice($.call, $.pipeline)),
 

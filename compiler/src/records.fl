@@ -49,7 +49,7 @@ fn bindings(ts: List(core.Ty), i: Int, slot: Int) -> List(core.Pat) {
 // Project via a match so live.fl handles retaining the result and dropping
 // the receiver exactly as for a hand-written destructuring pattern.
 type Projection { Projection(Field, List(core.Arm)) }
-pub fn access(index: headers.Index, at: syntax.Loc, x: core.Expr, t: core.Ty, known: Int, label: String) -> Result(core.Expr, String) {
+pub fn access(index: headers.Index, scope: headers.Scope, at: syntax.Loc, x: core.Expr, t: core.Ty, known: Int, label: String) -> Result(core.Expr, String) {
   let missing = string.concat("unknown field or tuple index: ", label)
   case t {
     core.Con(id, args) -> case index { headers.Index(data, values) -> case dict.get(data, id) {
@@ -58,7 +58,7 @@ pub fn access(index: headers.Index, at: syntax.Loc, x: core.Expr, t: core.Ty, kn
         use done <- result.try(list.fold(tags, Ok(Projection(Unknown, [])), fn(acc, name) {
           use previous <- result.try(acc)
           case dict.get(values, name) {
-            Ok(headers.Value(_, headers.Constructor(tag, _), core.Fn(ts, core.Con(_, params)), names)) -> case known >= 0 && known != tag {
+            Ok(headers.Value(public, headers.Constructor(tag, _), core.Fn(ts, core.Con(_, params)), names)) -> case !headers.visible(scope, name, public) || known >= 0 && known != tag {
               True -> acc
               False -> case find(names, ts, label, 0, slot) {
                 Unknown -> Error(missing)

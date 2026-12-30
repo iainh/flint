@@ -31,7 +31,7 @@ fn builtins() -> Result(syntax.Module, String) {
         case item {
           syntax.Data(at, "List", public, params, variants, alias) -> {
             let renamed = list.map(variants, fn(v) {
-              case v { syntax.Variant(loc, id, fields, labels) -> syntax.Variant(loc, string.concat("List$", id), fields, labels) }
+              case v { syntax.Variant(loc, id, fields, labels, status) -> syntax.Variant(loc, string.concat("List$", id), fields, labels, status) }
             })
             syntax.Data(at, "List", public, params, renamed, alias)
           }

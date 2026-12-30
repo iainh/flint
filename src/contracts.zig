@@ -551,6 +551,10 @@ const Frame = struct {
                     // and the union of the possible callback restrictions.
                     return box;
                 }
+                if (eq(call.name, "assert$")) {
+                    _ = try self.expr(call.args[1], null);
+                    return .{ .shareable = true };
+                }
                 if (eq(call.name, "echo$")) {
                     const value = try self.eval(call.args[0], expected);
                     if (call.args.len == 2) _ = try self.expr(call.args[1], null);

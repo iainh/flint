@@ -19,12 +19,14 @@ import syntax
 // Values use the checker's qualified names. A separate namespace keeps
 // type Box distinct from its constructor Box. Locals belong to a binding
 // site, not to the spelling of the variable or its enclosing function.
-pub type Role { Definition(String, Int, spans.Span, String, inferred: Bool) Read Call(String) Compare Owned(String) Visible }
+pub type Warning { Warning(syntax.Loc, String, String) }
+pub type Role { Definition(String, Int, spans.Span, String, inferred: Bool) Read Call(String) Compare Owned(String) Visible Deprecated(Warning) }
 // Persistent scopes are shared by sites. A binding sees the environment
 // before it is introduced, so rename can check both directions of capture.
 pub type Site { Site(String, spans.Span, Role, core.Ty, Dict(String, String)) }
 pub type File { File(String, String, List(Site), List(spans.Span)) }
-type Context { Context(headers.Scope, spans.Layout, String, Dict(Int, core.Expr)) }
+type Mode { Typed(Dict(Int, core.Expr)) Warnings(Dict(String, String)) }
+type Context { Context(headers.Scope, spans.Layout, String, Mode) }
 type Scope { Scope(Dict(String, String), List(Site)) }
 
 fn unknown() -> core.Ty { core.Var("") }
@@ -50,20 +52,33 @@ fn solved(acc: Dict(Int, core.Expr), e: core.Expr) -> Dict(Int, core.Expr) {
 }
 
 fn typed(ctx: Context, at: syntax.Loc) -> Result(core.Expr, Nil) {
-  case ctx { Context(_, _, _, table) -> dict.get(table, spans.key_at(at)) }
+  case ctx { Context(_, _, _, Typed(table)) -> dict.get(table, spans.key_at(at)) _ -> Error(Nil) }
 }
 
 fn global(ctx: Context, at: syntax.Loc, name: String) -> String {
   case ctx { Context(scope, _, _, _) -> case headers.resolve(scope, at, name) { Ok(id) -> id _ -> "" } }
 }
 
+fn reference(ctx: Context, acc: List(Site), id: String, at: syntax.Loc, name: String, role: Role, t: core.Ty, names: Dict(String, String)) -> List(Site) {
+  case ctx {
+    Context(_, layout, _, Typed(_)) -> [Site(id, spans.name(layout, at, name), role, t, names), ..acc]
+    Context(_, _, _, Warnings(messages)) -> case dict.get(messages, id) {
+      Error(_) -> acc
+      Ok(reason) -> {
+        let message = "'" |> string.concat(name) |> string.concat("' is deprecated: ") |> string.concat(reason)
+        [Site(id, spans.Span(0, 0, 0, 0), Deprecated(Warning(at, name, message)), t, names), ..acc]
+      }
+    }
+  }
+}
+
 fn ref(ctx: Context, acc: List(Site), t: syntax.Ref) -> List(Site) {
   case t {
     syntax.Callback(_, _, _, args, ret) -> ref(ctx, list.fold(args, acc, fn(a, x) { ref(ctx, a, x) }), ret)
-    syntax.Named(at, name, args) -> case ctx { Context(scope, layout, _, _) -> {
+    syntax.Named(at, name, args) -> case ctx { Context(scope, _, _, _) -> {
       let id = case headers.resolve_member(scope, at, name, True) { Ok(target) -> target _ -> "" }
-      let site = Site(string.concat(":", id), spans.name(layout, at, name), Read, core.Con(id, []), dict.new(key.string()))
-      list.fold(args, [site, ..acc], fn(a, x) { ref(ctx, a, x) })
+      let sites = reference(ctx, acc, string.concat(":", id), at, name, Read, core.Con(id, []), dict.new(key.string()))
+      list.fold(args, sites, fn(a, x) { ref(ctx, a, x) })
     } }
   }
 }
@@ -121,7 +136,7 @@ fn occurrence(ctx: Context, names: Dict(String, String), sites: List(Site), at: 
     "List$Nil" -> sites
     "subject$" -> sites
     "concat$" -> sites
-    _ -> case ctx { Context(_, layout, _, _) -> {
+    _ -> {
       let id = case dict.get(names, name) { Ok(local) -> local _ -> global(ctx, at, name) }
       let checked = typed(ctx, at)
       let t = case checked { Ok(x) -> core.ty(x) _ -> unknown() }
@@ -130,8 +145,8 @@ fn occurrence(ctx: Context, names: Dict(String, String), sites: List(Site), at: 
         Ok(x) -> ownership(x, role)
         _ -> role
       }
-      [Site(id, spans.name(layout, at, name), use_role, t, names), ..sites]
-    } }
+      reference(ctx, sites, id, at, name, use_role, t, names)
+    }
   }
 }
 
@@ -219,12 +234,82 @@ fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
   } }
 }
 
+// Index once per project. No reference walk is needed in the common case
+// where there are no deprecated declarations.
+pub type Notices { Notices(Dict(String, String)) None }
+
+fn notice(index: Notices, id: String, message: String) -> Notices {
+  let previous = case index { None -> dict.new(key.string()) Notices(old) -> old }
+  Notices(dict.insert(previous, id, message))
+}
+
+pub fn deprecations(modules: List(syntax.Module)) -> Notices {
+  list.fold(modules, None, fn(index, m) { case m { syntax.Module(owner, _, data, functions) -> {
+    let types = list.fold(data, index, fn(acc, d) { case d {
+      syntax.Data(_, name, syntax.TypeInfo(_, _, status), _, tags, _) -> {
+        let next = case status {
+          syntax.Current -> acc
+          syntax.Deprecated(message) -> notice(acc, string.concat(":", headers.qualify(owner, name)), message)
+        }
+        list.fold(tags, next, fn(a, v) { case v { syntax.Variant(_, tag, _, _, own) -> case own, status {
+          syntax.Deprecated(message), _ | _, syntax.Deprecated(message) -> notice(a, headers.qualify(owner, tag), message)
+          _, _ -> a
+        } } })
+      }
+    } })
+    list.fold(functions, types, fn(acc, f) { case f {
+      syntax.Function(_, name, _, syntax.Attributes(_, _, _, syntax.Deprecated(message)), _, _, _) -> notice(acc, headers.qualify(owner, name), message)
+      _ -> acc
+    } })
+  } } })
+}
+
+// Use the navigation scope walk, not the lowered program: imports, local
+// shadowing and annotations are still available, but specialization cannot
+// cause a warning to be reported more than once.
+pub fn warnings(index: Notices, m: syntax.Module) -> List(Warning) {
+  case index {
+    None -> []
+    Notices(messages) -> case m { syntax.Module(owner, imports, data, functions) -> case headers.scope(owner, imports) {
+      Error(_) -> []
+      Ok(scope) -> {
+        let ctx = Context(scope, spans.read(""), owner, Warnings(messages))
+        let types = list.fold(data, [], fn(acc, d) { case d { syntax.Data(_, _, _, _, variants, alias) ->
+          list.fold(variants, annotation(ctx, acc, alias), fn(sites, v) { case v { syntax.Variant(_, _, fields, _, _) ->
+            list.fold(fields, sites, fn(a, x) { ref(ctx, a, x) })
+          } })
+        } })
+        let sites = list.fold(functions, types, fn(acc, f) { case f { syntax.Function(_, _, _, _, ps, ret, body) -> {
+          let params = parameters(ctx, Scope(dict.new(key.string()), acc), ps, [])
+          case params { Scope(names, refs) -> visit(ctx, Scope(names, annotation(ctx, refs, ret)), body) }
+        } } })
+        unique_warnings(sites, set.new(key.int()), [])
+      }
+    } }
+  }
+}
+
+// Alternative patterns share an arm body and hence its source positions.
+fn unique_warnings(sites: List(Site), seen: Set(Int), acc: List(Warning)) -> List(Warning) {
+  case sites {
+    [] -> acc
+    [Site(_, _, Deprecated(Warning(at, _, _) as warning), _, _), ..tail] -> {
+      let k = spans.key_at(at)
+      case set.contains(seen, k) {
+        True -> unique_warnings(tail, seen, acc)
+        False -> unique_warnings(tail, set.insert(seen, k), [warning, ..acc])
+      }
+    }
+    [_, ..tail] -> unique_warnings(tail, seen, acc)
+  }
+}
+
 // A repaired prefix ends in a synthetic name. Reuse the same scope walk as
 // references, including shadowing, case patterns and desugared use callbacks.
 pub fn locals(f: syntax.Function, marker: String) -> List(String) {
   case f { syntax.Function(_, _, _, _, ps, _, body) -> {
     let empty = dict.new(key.string())
-    let ctx = Context(headers.Scope("", empty), spans.read(""), "", dict.new(key.int()))
+    let ctx = Context(headers.Scope("", empty), spans.read(""), "", Typed(dict.new(key.int())))
     let sites = visit(ctx, parameters(ctx, Scope(empty, []), ps, []), body)
     let names = list.fold_right(sites, empty, fn(acc, site) { case site {
       Site(name, _, Visible, _, env) -> case name == marker { True -> env False -> acc }
@@ -249,12 +334,12 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
   case solved_types { check.Solved(index, saved) -> case m { syntax.Module(owner, imports, data, functions) -> {
     let layout = spans.read(text)
     let scope = case headers.scope(owner, imports) { Ok(s) -> s _ -> headers.Scope(owner, dict.new(key.string())) }
-    let ctx = Context(scope, layout, "", dict.new(key.int()))
+    let ctx = Context(scope, layout, "", Typed(dict.new(key.int())))
     let types = list.fold(data, [], fn(acc, d) { case d { syntax.Data(at, name, _, _, variants, alias) -> {
       let id = headers.qualify(owner, name)
       let ty = core.Con(id, [])
       let decl = definition(layout, at, string.concat(":", id), name, 10, ty)
-      list.fold(variants, annotation(ctx, [decl, ..acc], alias), fn(sites, v) { case v { syntax.Variant(loc, tag, fields, _) -> {
+      list.fold(variants, annotation(ctx, [decl, ..acc], alias), fn(sites, v) { case v { syntax.Variant(loc, tag, fields, _, _) -> {
         let ctor = definition(layout, loc, headers.qualify(owner, tag), tag, 22, ty)
         list.fold(fields, [ctor, ..sites], fn(a, x) { ref(ctx, a, x) })
       } } })
@@ -274,16 +359,27 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
       }
       let empty = dict.new(key.int())
       let table = case fun { Ok(f) -> case live.function(f) { core.Fun(_, _, _, x) -> solved(empty, x) } _ -> empty }
-      let local = Context(scope, layout, id, table)
+      let local = Context(scope, layout, id, Typed(table))
       let decl = case attrs {
-        syntax.Attributes(_, _, syntax.Constant) -> definition(layout, at, id, name, 14, case ty { core.Fn([], out) -> out _ -> ty })
+        syntax.Attributes(_, _, syntax.Constant, _) -> definition(layout, at, id, name, 14, case ty { core.Fn([], out) -> out _ -> ty })
         _ -> definition(layout, at, id, name, 12, ty)
       }
       let start = Scope(dict.new(key.string()), annotation(local, [decl, ..acc], ret))
       let ts = case ty { core.Fn(args, _) -> args _ -> [] }
       visit(local, parameters(local, start, ps, ts), body)
     } } })
-    case layout { spans.Layout(_, _, _, folds) -> File(uri, owner, list.reverse(sites), folds) }
+    // On a failed body check, syntax alone can still resolve a qualified
+    // name. Do not link inaccessible constructors to their definitions.
+    let visible = case index { headers.Index(_, values) -> list.fold(sites, [], fn(acc, site) { case site {
+      Site(id, _, _, _, _) -> case dict.get(values, id) {
+        Ok(headers.Value(False, headers.Constructor(_, _), _, _)) -> case headers.visible(scope, id, False) {
+          True -> [site, ..acc]
+          False -> acc
+        }
+        _ -> [site, ..acc]
+      }
+    } }) }
+    case layout { spans.Layout(_, _, _, folds) -> File(uri, owner, visible, folds) }
   } } }
 }
 

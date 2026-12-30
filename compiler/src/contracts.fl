@@ -48,7 +48,7 @@ fn forward(owner: String, params: List(syntax.Param)) -> Bool {
 fn exports(jobs: List(Job), library: Bool, found: Bool) -> Result(Bool, String) {
   case jobs {
     [] -> Ok(found)
-    [Job(owner, _, syntax.Function(at, _, public, syntax.Attributes(_, _, syntax.Exported(_)), _, _, _)), ..rest] -> {
+    [Job(owner, _, syntax.Function(at, _, public, syntax.Attributes(_, _, syntax.Exported(_), _), _, _, _)), ..rest] -> {
       let reason = case library { False -> "C exports require the Zig compiler" True -> "C exports must be public" }
       case both(library, public) {
         True -> exports(rest, library, True)
@@ -101,7 +101,7 @@ pub fn extend(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Re
   let values = case base { Snapshot(World(v, _, _, _), _) -> v }
   let globals = list.fold(jobs, values, fn(acc, job) {
     case job {
-      Job(owner, _, syntax.Function(_, name, public, syntax.Attributes(native, sync, symbol), ps, ret, _)) -> {
+      Job(owner, _, syntax.Function(_, name, public, syntax.Attributes(native, sync, symbol, _), ps, ret, _)) -> {
         let suspends = case symbol { syntax.PrivateSymbol -> both(public, sync == False) _ -> False }
         let target = Target(owner, name, ps, ret, forward(owner, ps))
         // Reads share the declared signature across callers and solver rounds.
@@ -208,7 +208,7 @@ fn check_job(job: Job, world: World) -> Result(Checked, String) {
   case job {
     Job("main", imports, syntax.Function(at, "main", False, _, _, _, _)) ->
       Error(diagnostic(Env(world, "main", imports, 0, []), at, "expected pub fn main() -> Int or Nil"))
-    Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol), ps, ret, body)) -> {
+    Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol, _), ps, ret, body)) -> {
       let id = qualified(owner, name)
       let env = Env(world, owner, imports, 0, [])
       let private = case symbol { syntax.PrivateSymbol -> public == False _ -> False }
@@ -538,7 +538,7 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
                   Error(_) -> Error(Nil)
                   Ok(syntax.Data(_, _, _, params, variants, alias)) -> {
                     let start = case alias { syntax.Inferred -> next syntax.Explicit(t) -> [Item(m, uses, params, t), ..next] }
-                    let more = list.fold(variants, start, fn(acc, v) { case v { syntax.Variant(_, _, ts, _) -> fields(m, uses, params, ts, acc) } })
+                    let more = list.fold(variants, start, fn(acc, v) { case v { syntax.Variant(_, _, ts, _, _) -> fields(m, uses, params, ts, acc) } })
                     prove(modules, more, set.insert(seen, k))
                   }
                 }
@@ -683,6 +683,10 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
       use receiver <- result.try(expr(env, x, syntax.Inferred, state))
       case receiver { Eval(v, next) -> Ok(Eval(project(v, label), next)) }
     }
+    syntax.Call(_, "assert$", [_, message]) -> {
+      use checked <- result.try(expr(env, message, syntax.Inferred, state))
+      case checked { Eval(_, next) -> Ok(Eval(scalar(), next)) }
+    }
     syntax.Call(_, "echo$", [x, ..messages]) -> {
       // Like io.eprintln, synchronous output cannot occupy a CPU permit.
       let start = case env { Env(World(_, _, permits, _), _, _, _, _) -> include(state, Effects(permits, False)) }
@@ -809,7 +813,7 @@ fn field_names(env: Env, name: String) -> List(String) {
       Error(_) -> []
       Ok(syntax.Module(_, _, data, _)) -> list.fold(data, [], fn(acc, d) { case d {
         syntax.Data(_, _, _, _, tags, _) -> list.fold(tags, acc, fn(old, v) { case v {
-          syntax.Variant(_, n, _, names) -> case n == id { True -> names False -> old }
+          syntax.Variant(_, n, _, names, _) -> case n == id { True -> names False -> old }
         } })
       } })
     }

@@ -187,6 +187,68 @@ pub fn main() -> Nil {
 ''')
                 self.build(compiler, project, 'probe', [(b'', 0, b'no\nyes\n', b'')])
 
+    def test_assertions(self):
+        project = self.project()
+        (project / 'src/main.fl').write_text(r'''import flint/io
+fn reason() { io.println("message") "expected \u{1f600}" }
+fn subject(x) { io.println("subject") x }
+fn first(xs: List(a)) -> a {
+  let assert [x, ..] = subject(xs) as reason()
+  x
+}
+pub fn main() -> Nil {
+  let assert value = first(["😀"]) as reason()
+  assert value == "\u{1F600}" as reason()
+  case io.read_line() {
+    Ok("empty") -> io.println(first([]))
+    Ok("wrong") -> { assert subject(2) == 3 as reason() }
+    _ -> { let assert [n] = [42] io.println_int(n) }
+  }
+}
+''')
+        cases = [(b'', 0, b'subject\n42\n', b''),
+                 (b'empty\n', 70, b'subject\nsubject\nmessage\n',
+                  'src/main.fl:5: assertion failed: [x, ..] = subject(xs): expected 😀\n'.encode()),
+                 (b'wrong\n', 70, b'subject\nsubject\nmessage\n',
+                  'src/main.fl:13: assertion failed: subject(2) == 3: expected 😀\n'.encode())]
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.build(compiler, project, 'probe', cases)
+        for stdin, status, stdout, stderr in cases:
+            p = self.invoke(project, FLINT, 'interpret', stdin=stdin, status=status)
+            self.assertEqual((p.stdout, p.stderr), (stdout, stderr))
+
+    def test_opaque_and_deprecated(self):
+        project = self.project()
+        (project / 'src/box.fl').write_text('''pub opaque type Box(a) { Wrap(value: a) }
+pub fn new(x) { Wrap(x) }
+@deprecated("Use new instead") pub fn old(x) { new(x) }
+pub fn read(box: Box(a)) -> a { box.value }
+pub type Color { @deprecated("Use Green") Red Green }
+''')
+        main = project / 'src/main.fl'
+        for compiler, command in [(FLINT, 'check'), (FRONT, '--check')]:
+            with self.subTest(compiler=compiler):
+                main.write_text('''import box.{type Box, old as wrap}
+pub fn main() -> Int {
+  let b: Box(Int) = wrap(7)
+  let wrap = box.new
+  assert b == wrap(7)
+  assert case box.Red { box.Red -> True box.Green -> False }
+  box.read(b)
+}
+''')
+                warning = self.invoke(project, compiler, command).stderr
+                self.assertIn(b'src/main.fl:3:', warning)
+                self.assertEqual(warning.count(b'Use new instead'), 1, warning)
+                self.assertEqual(warning.count(b'Use Green'), 2, warning)
+                self.build(compiler, project, 'probe', [(b'', 7, b'', b'')])
+            for expr in ('box.Wrap(2)', 'b.value', 'box.Wrap(..b, value: 2)',
+                         'case b { box.Wrap(x) -> x }'):
+                with self.subTest(compiler=compiler, expr=expr):
+                    main.write_text('import box\npub fn main() { let b = box.new(1) let _ = ' + expr + ' 0 }')
+                    self.invoke(project, compiler, command, status=1)
+
     def test_numbers_and_structural_equality(self):
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/float
@@ -508,6 +570,9 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
             ('fn plus_one(x) { x + 1 } pub fn main() -> Int { plus_one("x") }', b'type mismatch'),
             ('pub fn main() -> Int { case True { False -> 1 } }', b'non-exhaustive'),
             ('pub fn main() -> Int { echo 2 as False }', b'type mismatch'),
+            ('pub fn main() { assert 1 }', b'type mismatch'),
+            ('pub fn main() { assert True as 1 }', b'type mismatch'),
+            ('pub fn main() { let assert x = 1 as False x }', b'type mismatch'),
             ('import flint/task\npub fn main() -> Nil { let _ = task.map([1], fn(x) { echo x }) Nil }', b'@native_only'),
             ('pub fn main() -> Int { case 1 { n if n > 0 -> n } }', b'non-exhaustive'),
             ('pub fn main() -> Int { case 1 { n if n -> 2 _ -> 0 } }', b'type mismatch'),

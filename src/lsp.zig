@@ -36,6 +36,7 @@ const Diagnostic = struct {
     relatedInformation: []const Related = &.{},
 
     pub fn jsonStringify(d: Diagnostic, out: *std.json.Stringify) !void {
+        if (d.severity == 2) return out.write(.{ .range = d.range, .severity = d.severity, .source = d.source, .message = d.message, .tags = [_]u32{2} });
         if (d.relatedInformation.len == 0) return out.write(.{ .range = d.range, .severity = d.severity, .source = d.source, .message = d.message });
         try out.write(.{ .range = d.range, .severity = d.severity, .source = d.source, .message = d.message, .relatedInformation = d.relatedInformation });
     }
@@ -91,7 +92,7 @@ const Project = struct {
     session: flint.Session,
     stats: ?CheckStats = null,
     docs: std.StringHashMapUnmanaged(Document) = .empty,
-    previous: ?Str = null,
+    previous: std.ArrayList(Str) = .empty,
     related: bool,
     navigation: ?flint.navigation.Index = null,
     manifest: ?Str = null,
@@ -108,7 +109,8 @@ const Project = struct {
             entry.value_ptr.free();
         }
         p.docs.deinit(heap);
-        if (p.previous) |path| heap.free(path);
+        for (p.previous.items) |path| heap.free(path);
+        p.previous.deinit(heap);
         p.session.deinit();
     }
 
@@ -162,6 +164,7 @@ const Project = struct {
         p.manifest = null;
         var path: ?Str = null;
         var problem: Diagnostic = undefined;
+        var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Diagnostic)) = .empty;
         const start = std.Io.Timestamp.now(p.session.io, .awake);
         var stats: CheckStats = .{};
         if (p.docs.count() != 0) {
@@ -178,6 +181,18 @@ const Project = struct {
                     else => return err,
                 };
                 stats.ok = result.ok;
+                for (result.warnings) |warning| {
+                    const loc = warning.loc;
+                    for (current.files) |file| {
+                        if (!eql(u8, file.path, loc.path)) continue;
+                        var note = diagnostic(file.text, loc.line, loc.column, warning.message);
+                        note.severity = 2;
+                        note.range.end.character = note.range.start.character + warning.width;
+                        const group = try groups.getOrPutValue(a, file.path, .empty);
+                        try group.value_ptr.append(a, note);
+                        break;
+                    }
+                }
                 stats.parsedFiles = result.parsed;
                 stats.checked = result.checked.len;
                 stats.reason = if (stats.checked == 0)
@@ -213,18 +228,23 @@ const Project = struct {
         if (p.session.cancellation) |c| if (c.poll(c.context)) return;
         stats.elapsedNs = @intCast(start.durationTo(std.Io.Timestamp.now(p.session.io, .awake)).toNanoseconds());
         p.stats = stats;
-        // The checker stops at its first error. Clear it even when the next
-        // error belongs to another file or the last buffer just closed.
-        if (p.previous) |old| {
-            if (!eql(u8, old, path orelse "") and !eql(u8, old, changed orelse "")) try p.publish(a, w, root, old, &.{});
-            heap.free(old);
-            p.previous = null;
-        }
+        // Publication replaces all diagnostics for a file, including warnings
+        // added or removed by an edit to a different module.
         if (path) |name| {
-            try p.publish(a, w, root, name, &.{problem});
-            p.previous = try heap.dupe(u8, name);
+            const group = try groups.getOrPutValue(a, name, .empty);
+            try group.value_ptr.insert(a, 0, problem);
         }
-        if (changed) |name| if (!eql(u8, name, path orelse "")) try p.publish(a, w, root, name, &.{});
+        for (p.previous.items) |old| {
+            if (!groups.contains(old) and !eql(u8, old, changed orelse "")) try p.publish(a, w, root, old, &.{});
+        }
+        for (p.previous.items) |old| heap.free(old);
+        p.previous.clearRetainingCapacity();
+        try p.previous.ensureTotalCapacity(heap, groups.count());
+        for (groups.keys(), groups.values()) |name, group| {
+            try p.publish(a, w, root, name, group.items);
+            p.previous.appendAssumeCapacity(try heap.dupe(u8, name));
+        }
+        if (changed) |name| if (!groups.contains(name)) try p.publish(a, w, root, name, &.{});
     }
 };
 

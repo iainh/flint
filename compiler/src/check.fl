@@ -451,9 +451,9 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
 
 fn access(env: Env, state: State, at: syntax.Loc, receiver: syntax.Expr, field: String) -> Result(Checked(core.Expr), String) {
   use checked <- result.try(expr(env, state, receiver))
-  case checked { Checked(x, State(n, s)) -> case env { Env(index, _, _, _, _) -> {
+  case checked { Checked(x, State(n, s)) -> case env { Env(index, scope, _, _, _) -> {
     let t = unify.root(s, core.ty(x))
-    case records.access(index, at, x, t, known(env, x), field) {
+    case records.access(index, scope, at, x, t, known(env, x), field) {
       Error(e) -> Error(problem(env, at, e))
       Ok(y) -> Ok(Checked(y, State(n, s)))
     }
@@ -497,6 +497,13 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     }
     syntax.Call(at, "field$", [x, syntax.Text(_, field)]) -> access(env, state, at, x, field)
     syntax.Call(at, name, [syntax.Call(_, "spread$", [base]), ..args]) -> update(env, state, at, name, base, args)
+    syntax.Call(at, "assert$", args) -> {
+      let text = core.Con("String", [])
+      use checked <- result.try(arguments(env, state, args, [text, text], []))
+      case checked { Checked(xs, State(n, s)) ->
+        Ok(Checked(core.Expr(at, core.Var(prefix(n)), core.Direct("assert$", xs)), State(n + 1, s)))
+      }
+    }
     syntax.Call(at, "echo$", [x, ..messages]) -> {
       use checked <- result.try(expr(env, state, x))
       case checked { Checked(y, next) -> {
@@ -680,7 +687,7 @@ pub fn partial(index: headers.Index, scope: headers.Scope, items: List(syntax.Fu
 fn exports(scope: headers.Scope, items: List(syntax.Function), solved: Solved) -> Result(Solved, String) {
   case items {
     [] -> Ok(solved)
-    [syntax.Function(at, name, _, syntax.Attributes(_, _, syntax.Exported(_)), _, _, _), ..rest] -> case solved {
+    [syntax.Function(at, name, _, syntax.Attributes(_, _, syntax.Exported(_), _), _, _, _), ..rest] -> case solved {
       Solved(index, _) -> {
         use value <- result.try(headers.lookup(index, scope, at, name))
         case value { headers.Value(_, _, t, _) -> case verify.concrete(t) {

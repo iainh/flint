@@ -7,6 +7,7 @@ import flint/string
 import flint/writer
 import lexer
 import syntax
+import unicode
 
 // Accumulate below zero so minInt need never fit as a positive Int.
 // The lexer already validated digits and separator placement.
@@ -75,7 +76,7 @@ pub fn string_value(ts: lexer.Cursor) -> Result(syntax.Parsed(String), syntax.Pr
   }
 }
 
-// Copy each unescaped run once. Skip both bytes of an escape so a
+// Copy each unescaped run once. Skip the whole escape so a
 // literal backslash followed by n doesn't become a newline.
 fn decode(body: String, data: bytes.Bytes, start: Int, i: Int, out: writer.Writer) -> Result(String, Nil) {
   case bytes.get(data, i) {
@@ -84,18 +85,17 @@ fn decode(body: String, data: bytes.Bytes, start: Int, i: Int, out: writer.Write
       Error(_) -> Error(Nil)
     }
     Ok(92) -> case string.slice(body, start, i - start) {
-      Ok(run) -> {
-        let next = case string.slice(body, i + 1, 1) {
-          Ok("n") -> "\n"
-          Ok("r") -> "\r"
-          Ok("t") -> "\t"
-          Ok("\\") -> "\\"
-          Ok("\"") -> "\""
-          _ -> ""
+      Ok(run) -> case bytes.get_or(data, i + 1, -1) {
+        117 -> case lexer.unicode_escape(data, i) {
+          Ok(bytes.Rune(n, end)) -> case unicode.encode(n) {
+            Ok(text) -> decode(body, data, end, end, out |> writer.write(run) |> writer.write(text))
+            Error(_) -> Error(Nil)
+          }
+          Error(_) -> Error(Nil)
         }
-        case next {
+        b -> case case b { 110 -> "\n" 114 -> "\r" 116 -> "\t" 92 -> "\\" 34 -> "\"" _ -> "" } {
           "" -> Error(Nil)
-          _ -> decode(body, data, i + 2, i + 2, out |> writer.write(run) |> writer.write(next))
+          next -> decode(body, data, i + 2, i + 2, out |> writer.write(run) |> writer.write(next))
         }
       }
       Error(_) -> Error(Nil)

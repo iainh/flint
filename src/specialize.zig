@@ -805,7 +805,7 @@ const Body = struct {
             return t.args[i];
         }
         const data = c.data.get(t.name) orelse return c.d.fail(e.loc, "unknown field '{s}' on {s}", .{ key, t.displayName() });
-        if ((data.mod != b.f.mod and !data.decl.public) or m.nativeHandle(c.mods[data.mod].path, data.decl.name)) return c.d.fail(e.loc, "private type '{s}'", .{data.decl.name});
+        if ((data.mod != b.f.mod and !data.decl.constructorsPublic()) or m.nativeHandle(c.mods[data.mod].path, data.decl.name)) return c.d.fail(e.loc, "private type '{s}'", .{data.decl.name});
         const tag = b.known(receiver);
         var projection: ?Projection = null;
         var field: ?Ty = null;
@@ -948,8 +948,9 @@ const Body = struct {
             },
             .call => |x| {
                 if (std.mem.startsWith(u8, x.name, "access$")) return b.access(e, x.name[7..], x.args[0]);
-                if (eq(x.name, "echo$")) {
-                    const value = try b.expr(x.args[0]);
+                if (eq(x.name, "echo$") or eq(x.name, "assert$")) {
+                    // Failure never returns, so its type comes from the successful arm.
+                    const value = if (eq(x.name, "assert$")) try c.atom("") else try b.expr(x.args[0]);
                     if (x.args.len == 2) try c.unify(x.args[1].loc, try c.atom("String"), try b.expr(x.args[1]));
                     try b.f.uses.put(c.a, e, .{ .sig = value });
                     return value;
@@ -1236,12 +1237,13 @@ const Instance = struct {
                         .{ .loc = loc, .binding = null, .value = result },
                     }) });
                 }
-                if (eq(x.name, "echo$")) {
-                    const args = try c.a.alloc(Expr, 4);
+                if (eq(x.name, "echo$") or eq(x.name, "assert$")) {
+                    const echo = eq(x.name, "echo$");
+                    const args = try c.a.alloc(Expr, if (echo) 4 else 3);
                     args[0] = try inst.expr(c, x.args[0]);
                     args[1] = if (x.args.len == 2) try inst.expr(c, x.args[1]) else try c.node(loc, .{ .string = "" });
                     args[2] = try c.node(loc, .{ .string = try fmt(c.a, "{s}:{d}", .{ loc.path, loc.line }) });
-                    args[3] = try c.node(loc, .{ .string = try schema(c, sig, null) });
+                    if (echo) args[3] = try c.node(loc, .{ .string = try schema(c, sig, null) });
                     return c.node(loc, .{ .call = .{ .name = x.name, .args = args } });
                 }
                 const constant = use.target != null and use.target.?.decl.constant;
@@ -1380,7 +1382,7 @@ fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, 
                 const args = try a.alloc(Ty, v.fields.len + 1);
                 for (v.fields, 0..) |field, j| args[j] = try c.annotation(i, null, result.args, field);
                 args[v.fields.len] = result;
-                try scope.values.put(a, v.name, .{ .loc = v.loc, .sig = try c.ty("fn", args), .public = t.public });
+                try scope.values.put(a, v.name, .{ .loc = v.loc, .sig = try c.ty("fn", args), .public = t.constructorsPublic() });
             }
         }
         for (mod.functions, 0..) |decl, j| {
@@ -1541,6 +1543,61 @@ test "tuple types, literals and multi-subject cases share concrete layouts" {
     const out = try lower(a, &d, &.{ main, lib });
     _ = try @import("sema.zig").lower(a, &d, out);
     try std.testing.expectEqual(4, out[2].types.len);
+}
+
+test "opaque types expose the type but not the representation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const lib = try parse(a, &d, "lib", "lib.fl",
+        \\pub opaque type Box(a) { Box(value: a) }
+        \\pub fn new(x: a) -> Box(a) { Box(x) }
+        \\pub fn read(x: Box(a)) -> a { x.value }
+    );
+    const main = try parse(a, &d, "main", "main.fl",
+        \\import lib.{type Box}
+        \\pub fn main() { let x: Box(Int) = lib.new(0) lib.read(x) }
+    );
+    _ = try lower(a, &d, &.{ main, lib });
+    for ([_]Str{
+        "import lib.{Box}",
+        "import lib fn f() { lib.Box(1) }",
+        "import lib fn f() { case lib.new(1) { lib.Box(x) -> x } }",
+        "import lib fn f() { lib.new(1).value }",
+        "import lib fn f() { lib.Box(..lib.new(1), value: 2) }",
+    }) |source| {
+        const bad = try parse(a, &d, "bad", "bad.fl", source);
+        try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{ bad, lib }));
+        try std.testing.expect(std.mem.find(u8, d.message, "private") != null);
+    }
+}
+
+test "deprecations warn at source uses, not imports or shadowed locals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const lib = try parse(a, &d, "lib", "lib.fl",
+        \\@deprecated("use Int") pub type Old = Int
+        \\@deprecated("use zero") pub const n = 0
+        \\@deprecated("use id") pub fn old(x) { x }
+        \\fn local() { old(n) }
+    );
+    const main = try parse(a, &d, "main", "main.fl",
+        \\import lib.{type Old, old as f, n}
+        \\fn shadow(n) { n }
+        \\pub fn main() -> Old { f(lib.n) }
+    );
+    _ = try lower(a, &d, &.{ main, lib });
+    try std.testing.expectEqual(5, d.warnings.items.len);
+    try std.testing.expectEqualStrings("'Old' is deprecated: use Int", d.warnings.items[0].message);
+    try std.testing.expectEqualStrings("'f' is deprecated: use id", d.warnings.items[1].message);
+    try std.testing.expectEqualStrings("'lib.n' is deprecated: use zero", d.warnings.items[2].message);
+    try std.testing.expectEqual(3, d.warnings.items[2].loc.line);
+    try std.testing.expectEqual(4, d.warnings.items[3].loc.line);
 }
 
 test "imported constructors specialize nested patterns, recursion and phantom results" {

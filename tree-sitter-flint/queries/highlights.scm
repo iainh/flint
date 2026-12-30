@@ -4,8 +4,8 @@
 (float) @number
 (string) @string
 (escape_sequence) @escape
-["import" "pub" "type" "const" "fn" "let" "case" "if" "as" "echo" "use" "unsafe" "task" "all" "try_all"] @keyword
-["@" "export" "no_suspend" "native_only" "borrow" "noescape"] @attribute
+["import" "pub" "opaque" "type" "const" "fn" "let" "assert" "case" "if" "as" "echo" "use" "unsafe" "task" "all" "try_all"] @keyword
+["@" "export" "deprecated" "no_suspend" "native_only" "borrow" "noescape"] @attribute
 ["(" ")" "[" "]" "{" "}"] @punctuation.bracket
 ["," ":" "."] @punctuation.delimiter
 ["=" "->" "<-" "|>" ".." "-" "!" "|" "<>" "#"] @operator

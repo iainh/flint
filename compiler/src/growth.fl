@@ -90,7 +90,7 @@ pub fn check(data: List(syntax.Data), qualify: fn(String) -> String, fields: fn(
     case t {
       syntax.Data(_, _, _, [], _, _) -> g
       syntax.Data(_, owner, _, params, variants, _) -> list.fold(variants, g, fn(acc, v) {
-        case v { syntax.Variant(at, name, _, _) -> list.fold(fields(qualify(name)), acc, fn(out, x) { visit(out, qualify(owner), params, at, x) }) }
+        case v { syntax.Variant(at, name, _, _, _) -> list.fold(fields(qualify(name)), acc, fn(out, x) { visit(out, qualify(owner), params, at, x) }) }
       })
     }
   })

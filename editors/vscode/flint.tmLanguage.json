@@ -8,10 +8,10 @@
       "name": "string.quoted.double.flint",
       "begin": "\"",
       "end": "\"",
-      "patterns": [{ "name": "constant.character.escape.flint", "match": "\\\\[nrt\"\\\\]" }]
+      "patterns": [{ "name": "constant.character.escape.flint", "match": "\\\\(?:[nrt\"\\\\]|u\\{[0-9a-fA-F]{1,6}\\})" }]
     },
-    { "name": "storage.modifier.flint", "match": "@(?:borrow|noescape|no_suspend|native_only|export)\\b" },
-    { "name": "keyword.control.flint", "match": "\\b(?:import|as|pub|type|const|fn|let|case|use|unsafe)\\b" },
+    { "name": "storage.modifier.flint", "match": "@(?:borrow|noescape|no_suspend|native_only|export|deprecated)\\b" },
+    { "name": "keyword.control.flint", "match": "\\b(?:import|as|pub|opaque|type|const|fn|let|assert|case|use|unsafe)\\b" },
     { "name": "keyword.control.flint", "match": "\\btask\\.(?:all|try_all)(?=\\s*\\{)" },
     { "name": "constant.numeric.float.flint", "match": "\\b[0-9](?:_?[0-9])*\\.(?:_?[0-9])*(?:e-?(?:_?[0-9])+)?" },
     { "name": "constant.numeric.integer.flint", "match": "\\b(?:0[bB](?:_?[01])+|0[oO](?:_?[0-7])+|0[xX](?:_?[0-9a-fA-F])+|[0-9](?:_?[0-9])*)\\b" },

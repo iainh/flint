@@ -92,7 +92,7 @@ fn trusted(scope: Scope) -> Bool {
   }
 }
 
-fn visible(scope: Scope, id: String, public: Bool) -> Bool {
+pub fn visible(scope: Scope, id: String, public: Bool) -> Bool {
   case public { True -> True False -> case scope {
     Scope(owner, _) -> string.starts_with(id, string.concat(owner, "."))
   } }
@@ -280,7 +280,7 @@ fn declare(index: Index, scope: Scope, at: syntax.Loc, name: String, value: Valu
 fn variants(index: Index, ctx: Context, ret: core.Ty, public: Bool, items: List(syntax.Variant), tag: Int, count: Int) -> Result(Index, String) {
   case items {
     [] -> Ok(index)
-    [syntax.Variant(at, name, fields, labels), ..rest] -> case ctx { Context(scope, _, _) -> case upper(name) {
+    [syntax.Variant(at, name, fields, labels, _), ..rest] -> case ctx { Context(scope, _, _) -> case upper(name) {
       False -> Error(issue(scope, at, "variant names must start with an uppercase letter"))
       True -> case length(fields) > 64 {
         True -> Error(issue(scope, at, "at most 64 fields per variant"))
@@ -297,15 +297,23 @@ fn variants(index: Index, ctx: Context, ret: core.Ty, public: Bool, items: List(
 
 fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions: List(syntax.Function), first: Bool) -> Result(Index, String) {
   case index { Index(data, values) -> case scope { Scope(owner, _) -> case types {
-    [syntax.Data(at, name, public, vars, tags, alias), ..rest] -> {
+    [syntax.Data(at, _, syntax.TypeInfo(False, True, _), _, _, _), ..] -> Error(issue(scope, at, "opaque types must be public"))
+    [syntax.Data(at, name, syntax.TypeInfo(public, hidden, status), vars, tags, alias), ..rest] -> {
       let id = qualify(owner, name)
       let count = length(tags)
       use next <- result.try(case first {
         True -> case dict.get(data, id) {
           Ok(_) -> Error(issue(scope, at, string.concat("duplicate type: ", name)))
           Error(_) -> {
+            use _ <- result.try(case status {
+              syntax.Current -> Ok(Nil)
+              syntax.Deprecated(_) -> case list.find(tags, fn(v: syntax.Variant) { v.deprecation != syntax.Current }) {
+                Ok(syntax.Variant(loc, _, _, _, _)) -> Error(issue(scope, loc, "custom type already deprecated"))
+                Error(_) -> Ok(Nil)
+              }
+            })
             let definition = case alias {
-              syntax.Inferred -> Nominal(list.map(tags, fn(v) { case v { syntax.Variant(_, n, _, _) -> qualify(owner, n) } }))
+              syntax.Inferred -> Nominal(list.map(tags, fn(v) { case v { syntax.Variant(_, n, _, _, _) -> qualify(owner, n) } }))
               syntax.Explicit(t) -> Alias(scope, vars, t)
             }
             Ok(Index(dict.insert(data, id, Data(public, length(vars), definition)), values))
@@ -319,7 +327,7 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
               let params = list.map(vars, core.Var)
               let ctx = Context(scope, data, Bound(vars, params, 0))
               case alias {
-                syntax.Inferred -> variants(index, ctx, core.Con(id, params), public, tags, 0, count)
+                syntax.Inferred -> variants(index, ctx, core.Con(id, params), public && !hidden, tags, 0, count)
                 syntax.Explicit(t) -> {
                   use expanded <- result.try(ref(ctx, t))
                   case upper(name) {
@@ -347,7 +355,7 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
             let id = qualify(owner, name)
             let required = case body { syntax.Block(_, []) -> True _ -> False }
             use t <- result.try(signature(index, scope, at, "?" |> string.concat(id) |> string.concat(":"), required, ps, ret))
-            let target = case attrs { syntax.Attributes(_, _, syntax.Constant) -> Constant(id) _ -> Function(id) }
+            let target = case attrs { syntax.Attributes(_, _, syntax.Constant, _) -> Constant(id) _ -> Function(id) }
             use next <- result.try(declare(index, scope, at, name, Value(public, target, t, syntax.labels(ps))))
             declarations(next, scope, [], rest, False)
           }

@@ -150,13 +150,13 @@ fn expr(w: writer.Writer, e: syntax.Expr) -> writer.Writer {
 
 fn variant(w: writer.Writer, v: syntax.Variant) -> writer.Writer {
   case v {
-    syntax.Variant(loc, name, fields, _) -> close(list.fold(fields, start(w, "variant", loc, name), ref))
+    syntax.Variant(loc, name, fields, _, _) -> close(list.fold(fields, start(w, "variant", loc, name), ref))
   }
 }
 
 fn data(w: writer.Writer, t: syntax.Data) -> writer.Writer {
   case t {
-    syntax.Data(loc, name, public, params, variants, alias) -> {
+    syntax.Data(loc, name, syntax.TypeInfo(public, _, _), params, variants, alias) -> {
       let head = start(w, "type", loc, name) |> flag("pub", public)
       let out = list.fold(params, head, fn(acc, p) { close(record(acc, "type_param", 0, 0, p)) })
       close(list.fold(variants, annotation(out, alias), variant))
@@ -166,7 +166,7 @@ fn data(w: writer.Writer, t: syntax.Data) -> writer.Writer {
 
 fn declaration(w: writer.Writer, f: syntax.Function) -> writer.Writer {
   case f {
-    syntax.Function(loc, name, public, syntax.Attributes(native_only, no_suspend, symbol), params, result, body) -> {
+    syntax.Function(loc, name, public, syntax.Attributes(native_only, no_suspend, symbol, _), params, result, body) -> {
       let head = start(w, "fn", loc, name) |> flag("pub", public) |> flags(native_only, no_suspend)
       let out = case symbol {
         syntax.PrivateSymbol -> head

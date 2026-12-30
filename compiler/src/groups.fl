@@ -115,7 +115,7 @@ pub fn order(items: List(syntax.Function), scope: headers.Scope) -> List(List(sy
     let name = function_name(f)
     let next = set.insert(acc, name)
     case f {
-      syntax.Function(_, _, _, syntax.Attributes(_, _, syntax.Constant), _, _, _) -> case scope { headers.Scope(_, imports) -> case dict.get(imports, name) {
+      syntax.Function(_, _, _, syntax.Attributes(_, _, syntax.Constant, _), _, _, _) -> case scope { headers.Scope(_, imports) -> case dict.get(imports, name) {
         Ok(_) -> next
         Error(_) -> set.insert(next, string.concat(name, "."))
       } }

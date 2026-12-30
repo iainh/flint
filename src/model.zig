@@ -55,8 +55,10 @@ pub fn nativeHandle(path: Str, name: Str) bool {
 }
 
 pub const Loc = struct { path: Str, line: u32, column: u32 };
+pub const Warning = struct { loc: Loc, width: usize, message: Str };
 pub const Diagnostic = struct {
     allocator: std.mem.Allocator,
+    warnings: std.ArrayList(Warning) = .empty,
     message: Str = "",
     location: ?Loc = null,
     original: ?Loc = null,
@@ -94,18 +96,25 @@ pub const TypeDecl = struct {
     loc: Loc,
     name: Str,
     public: bool,
+    is_opaque: bool = false,
+    deprecated: ?Str = null,
     // DESIGN §15: binding position determines which argument replaces each
     // variable, even when no constructor field mentions it.
     params: []const Str = &.{},
     variants: []const Variant,
     alias: ?TypeRef = null,
+
+    pub fn constructorsPublic(t: TypeDecl) bool {
+        return t.public and !t.is_opaque;
+    }
 };
-pub const Variant = struct { loc: Loc, name: Str, fields: []const TypeRef };
+pub const Variant = struct { loc: Loc, name: Str, fields: []const TypeRef, deprecated: ?Str = null };
 pub const Param = struct { loc: Loc, name: Str, label: Str = "", ty: ?TypeRef, borrowed: bool = false, noescape: bool = false };
 pub const FnDecl = struct {
     loc: Loc,
     name: Str,
     public: bool,
+    deprecated: ?Str = null,
     params: []const Param,
     result: ?TypeRef,
     body: *const Expr,

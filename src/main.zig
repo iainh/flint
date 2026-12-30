@@ -70,6 +70,11 @@ fn unexpected(command: Str, arg: Str) u8 {
     return 2;
 }
 
+fn printWarning(warning: flint.Warning) void {
+    const loc = warning.loc;
+    std.debug.print("{s}:{d}:{d}: warning: {s}\n", .{ loc.path, loc.line, loc.column, warning.message });
+}
+
 fn dispatch(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
@@ -203,6 +208,7 @@ fn dispatch(init: std.process.Init) !u8 {
         }
         session.cache.target = selected;
     }
+    session.on_warning = printWarning;
     const result = try session.compile(a, try flint.Snapshot.read(a, init.io), cmd, .{});
     if (!result.ok) std.debug.print("{s}\n", .{result.diagnostic});
     if (timings) {
@@ -288,6 +294,7 @@ fn serve(session: *flint.Session) !void {
 // Compare complete revisions, not mtimes. Atomic editor saves, missed
 // notifications and file removals all have the same recovery path.
 fn watch(session: *flint.Session) !void {
+    session.on_warning = printWarning;
     var previous: ?flint.Snapshot = null;
     var headers: ?[32]u8 = null;
     var saved = std.heap.ArenaAllocator.init(std.heap.page_allocator);

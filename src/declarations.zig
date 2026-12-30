@@ -17,7 +17,7 @@ fn member(mod: *const m.Module, name: Str, is_type: bool) ?bool {
     for (mod.types) |t| {
         if (is_type) {
             if (eq(t.name, name)) return t.public;
-        } else for (t.variants) |v| if (eq(v.name, name)) return t.public and !m.nativeHandle(mod.path, t.name);
+        } else for (t.variants) |v| if (eq(v.name, name)) return t.constructorsPublic() and !m.nativeHandle(mod.path, t.name);
     }
     if (!is_type) for (mod.functions) |f| if (eq(f.name, name)) return f.public;
     return null;
@@ -36,15 +36,14 @@ const Scope = struct {
     mod: *const m.Module,
     types: std.StringHashMapUnmanaged(Name) = .empty,
     values: std.StringHashMapUnmanaged(Name) = .empty,
-    aliases: bool = false,
+    deprecated: std.StringHashMapUnmanaged(Str) = .empty,
+    needs_resolution: bool = false,
 
-    fn lookupType(s: *Scope, name: Str) ?Name {
-        if (std.mem.findScalar(u8, name, '.')) |dot| {
-            for (s.mod.imports) |imp| if (eq(imp.qualifier() orelse continue, name[0..dot]))
-                return .{ .path = imp.name, .name = name[dot + 1 ..] };
-            return null;
-        }
-        return s.types.get(name);
+    fn qualified(s: *Scope, name: Str) ?Name {
+        const dot = std.mem.findScalar(u8, name, '.') orelse return null;
+        for (s.mod.imports) |imp| if (eq(imp.qualifier() orelse continue, name[0..dot]))
+            return .{ .path = imp.name, .name = name[dot + 1 ..] };
+        return null;
     }
 };
 
@@ -53,9 +52,19 @@ pub fn resolve(a: A, d: *m.Diagnostic, modules: []const m.Module) Error![]const 
     const scopes = try a.alloc(Scope, modules.len);
     for (modules, scopes) |*mod, *s| {
         s.* = .{ .mod = mod };
-        for (mod.types) |t| if (t.alias != null) {
-            s.aliases = true;
-            break;
+        for (mod.types) |t| {
+            if (t.is_opaque and !t.public) return d.fail(t.loc, "opaque types must be public", .{});
+            if (t.alias != null or t.deprecated != null) s.needs_resolution = true;
+            for (t.variants) |v| {
+                if (v.deprecated != null and t.deprecated != null) return d.fail(v.loc, "custom type already deprecated", .{});
+                const msg = v.deprecated orelse t.deprecated orelse continue;
+                s.needs_resolution = true;
+                try s.deprecated.put(a, v.name, msg);
+            }
+        }
+        for (mod.functions) |f| if (f.deprecated) |msg| {
+            s.needs_resolution = true;
+            try s.deprecated.put(a, f.name, msg);
         };
         try r.index.put(a, mod.name, s);
     }
@@ -83,10 +92,10 @@ pub fn resolve(a: A, d: *m.Diagnostic, modules: []const m.Module) Error![]const 
     }
     const out = try a.dupe(m.Module, modules);
     for (scopes, out) |*s, *mod| {
-        if (!mod.named_args and !s.aliases and s.values.count() == 0 and s.types.count() == 0) {
+        if (!mod.named_args and !s.needs_resolution and s.values.count() == 0 and s.types.count() == 0) {
             for (mod.imports) |imp| {
                 if (imp.alias != null) break;
-                if (r.index.get(imp.name)) |other| if (other.aliases) break;
+                if (r.index.get(imp.name)) |other| if (other.needs_resolution) break;
             } else continue;
         }
         r.scope = s;
@@ -162,12 +171,14 @@ const Resolver = struct {
         const args = try r.a.dupe(Ref, ref.args);
         out.args = args;
         for (args) |*arg| arg.* = try r.expandInner(s, arg.*, sub);
-        const imported = s.lookupType(ref.name);
+        const imported = s.types.get(ref.name) orelse s.qualified(ref.name);
         const q = imported orelse Name{ .path = s.mod.name, .name = ref.name };
         const target = r.index.get(q.path) orelse return out;
         for (target.mod.types) |*decl| {
             if (!eq(decl.name, q.name)) continue;
             if (s != target and !decl.public) return r.d.fail(ref.loc, "private type '{s}'", .{ref.name});
+            // The alias RHS is checked once at its declaration, not for each expansion.
+            if (sub == null) if (decl.deprecated) |msg| try r.warn(ref.loc, ref.name, msg);
             if (decl.alias) |rhs| {
                 if (decl.params.len != args.len) return r.d.fail(ref.loc, "wrong number of type arguments for {s}: expected {d}, got {d}", .{ ref.name, decl.params.len, args.len });
                 for (r.active.items) |prev| if (prev == decl) return r.d.fail(ref.loc, "cyclic type alias '{s}'", .{decl.name});
@@ -198,10 +209,26 @@ const Resolver = struct {
         f.body = try r.expr(f.body);
     }
 
-    fn value(r: *Resolver, name: Str) !Str {
-        const q = r.scope.values.get(name) orelse return name;
+    fn warn(r: *Resolver, loc: m.Loc, name: Str, msg: Str) !void {
+        // Identifiers are ASCII. Mark only the member, not its qualifier.
+        const prefix = if (std.mem.findScalarLast(u8, name, '.')) |i| i + 1 else 0;
+        var at = loc;
+        at.column += @intCast(prefix);
+        try r.d.warnings.append(r.d.allocator, .{ .loc = at, .width = name.len - prefix, .message = try fmt(r.d.allocator, "'{s}' is deprecated: {s}", .{ name, msg }) });
+    }
+
+    fn value(r: *Resolver, loc: m.Loc, name: Str) !Str {
+        const imported = r.scope.values.get(name);
+        const q = imported orelse r.scope.qualified(name);
+        const message = if (q) |item|
+            if (r.index.get(item.path)) |target| target.deprecated.get(item.name) else null
+        else
+            r.scope.deprecated.get(name);
+        if (imported == null and message == null) return name;
         for (r.locals.items) |n| if (eq(n, name)) return name;
-        return fmt(r.a, "0:{s}.{s}", .{ q.path, q.name });
+        if (message) |msg| try r.warn(loc, name, msg);
+        if (imported) |item| return fmt(r.a, "0:{s}.{s}", .{ item.path, item.name });
+        return name;
     }
 
     // Normalize before contract checking so loan and callback checks see
@@ -210,12 +237,13 @@ const Resolver = struct {
         var scope = r.scope;
         var local = name;
         if (std.mem.findScalar(u8, name, '.')) |dot| {
-            const path = if (std.mem.startsWith(u8, name, "0:")) name[2..dot] else if (scope.lookupType(name)) |q| q.path else return r.d.fail(loc, "unknown module '{s}'", .{name[0..dot]});
+            const path = if (std.mem.startsWith(u8, name, "0:")) name[2..dot] else if (scope.qualified(name)) |q| q.path else return r.d.fail(loc, "unknown module '{s}'", .{name[0..dot]});
             scope = r.index.get(path) orelse return r.d.fail(loc, "'{s}' has no labelled arguments", .{name});
             local = name[dot + 1 ..];
         } else for (r.locals.items) |n| if (eq(n, name)) return r.d.fail(loc, "local '{s}' has no labelled arguments", .{name});
         for (scope.mod.types) |t| for (t.variants) |v| {
             if (!eq(v.name, local)) continue;
+            if (scope != r.scope and !t.constructorsPublic()) return r.d.fail(loc, "private declaration '{s}'", .{name});
             const labels = try r.a.alloc(Str, v.fields.len);
             for (v.fields, labels) |field, *label| label.* = field.label;
             if (update and (labels.len == 0 or labels[labels.len - 1].len == 0)) break;
@@ -286,10 +314,10 @@ const Resolver = struct {
     fn pattern(r: *Resolver, p: *m.Pattern) Error!void {
         switch (p.data) {
             .name => |*n| if (std.ascii.isUpper(n.*[0]) or std.mem.findScalar(u8, n.*, '.') != null) {
-                n.* = try r.value(n.*);
+                n.* = try r.value(p.loc, n.*);
             } else try r.locals.append(r.a, n.*),
             .constructor => |*k| {
-                k.name = try r.value(k.name);
+                k.name = try r.value(p.loc, k.name);
                 const rest = k.rest;
                 const args = try r.order(m.Pattern, p.loc, k);
                 if (rest and (eq(k.name, "True") or eq(k.name, "False") or eq(k.name, "Nil"))) {
@@ -315,9 +343,9 @@ const Resolver = struct {
                 const local = for (r.locals.items) |n| {
                     if (eq(n, prefix)) break true;
                 } else false;
-                if (local or r.scope.lookupType(name) == null and (r.scope.values.contains(prefix) or member(r.scope.mod, prefix, false) != null)) {
+                if (local or r.scope.qualified(name) == null and (r.scope.values.contains(prefix) or member(r.scope.mod, prefix, false) != null)) {
                     const receiver = try r.a.create(m.Expr);
-                    receiver.* = .{ .loc = e.loc, .data = .{ .name = try r.value(prefix) } };
+                    receiver.* = .{ .loc = e.loc, .data = .{ .name = try r.value(e.loc, prefix) } };
                     const access = try r.a.create(m.Expr);
                     access.* = .{ .loc = e.loc, .data = .{ .call = .{ .name = try fmt(r.a, "access${s}", .{name[dot + 1 ..]}), .args = try r.a.dupe(Expr, &.{receiver}) } } };
                     if (e.data == .name) return access;
@@ -334,9 +362,9 @@ const Resolver = struct {
         }
         switch (out.data) {
             .int, .float, .string => {},
-            .name => |*n| n.* = try r.value(n.*),
+            .name => |*n| n.* = try r.value(e.loc, n.*),
             .call => |*k| {
-                k.name = try r.value(k.name);
+                k.name = try r.value(e.loc, k.name);
                 const args = try r.order(Expr, e.loc, k);
                 k.args = args;
                 for (args) |*arg| arg.* = try r.expr(arg.*);
