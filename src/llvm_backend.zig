@@ -86,7 +86,7 @@ const Emitter = struct {
                 // copies recurse directly, so neither repeats the sign test.
                 // Dots cannot occur in Flint identifiers or C import names.
                 const params = f.blocks[0].params;
-                try w.print("define i64 @{s}(", .{f.symbol});
+                try w.print("define {s}i64 @{s}(", .{ linkage(f), f.symbol });
                 try e.arguments(params);
                 try w.print(") {{\n%ok = icmp sge i64 %v{d}, 0\nbr i1 %ok, label %fast, label %slow\n", .{counter});
                 inline for (.{ "fast", "slow" }) |path| {
@@ -270,10 +270,15 @@ const Emitter = struct {
 
     const Incoming = struct { label: Str, args: []const m.Value };
 
+    fn linkage(f: m.Function) Str {
+        // lookup.c calls the private task trampoline from a separate object.
+        return if (f.public or std.mem.eql(u8, f.symbol, "fl_invoke_map")) "" else "internal ";
+    }
+
     fn function(e: *Emitter, a: Allocator, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str) !void {
         e.proofs = proofs;
         const w = e.w;
-        try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) "" else "internal ", f.symbol, suffix });
+        try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) linkage(f) else "internal ", f.symbol, suffix });
         try e.arguments(f.blocks[0].params);
         try w.writeAll(") {\nb0:\n");
         // fl_make copies its input before returning (runtime.c).
@@ -372,7 +377,9 @@ test "only a proved countdown earns unsigned remainder and a signed fallback" {
     try std.testing.expectEqual(2, std.mem.count(u8, ir, "srem i64"));
     try std.testing.expectEqual(2, std.mem.count(u8, ir, "udiv i64"));
     try std.testing.expectEqual(2, std.mem.count(u8, ir, "call {i64,i1} @llvm.sadd.with.overflow"));
-    try std.testing.expectEqual(2, std.mem.count(u8, ir, "define internal"));
+    try std.testing.expectEqual(2, std.mem.count(u8, ir, "define internal i64 @fl_main_count."));
+    try std.testing.expect(std.mem.find(u8, ir, "define internal i64 @fl_main_plain(") != null);
+    try std.testing.expect(std.mem.find(u8, ir, "define i64 @fl_main(") != null);
 }
 
 test "optimized object preserves match tail calls, embedded bytes and checked arithmetic" {

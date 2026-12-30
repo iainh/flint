@@ -558,7 +558,9 @@ fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
         "" -> case args { [] -> "i64 %closure" _ -> "i64 %closure, " }
         _ -> ""
       }
-      let head = line(g, join(["define i64 ", id, "(", prefix, signature, ") {"]))
+      // front builds one executable. Only the runtime calls in from C.
+      let linkage = case self { "main.main" -> "define i64 " _ -> "define internal i64 " }
+      let head = line(g, join([linkage, id, "(", prefix, signature, ") {"]))
       let bound = list.fold(args, dict.new(key.string()), define)
       let entry = case self { "" -> unpack(head, captures, bound, 1) _ -> Entry(head, bound) }
       case entry {

@@ -783,7 +783,11 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
         for (mod.functions) |f| {
             defer i += 1;
             if (queries) |qs| {
-                if (qs[i].hit) continue;
+                if (qs[i].hit) {
+                    // Visibility belongs to this declaration, not the cached body.
+                    functions[i].public = f.public;
+                    continue;
+                }
                 cache.?.checked(symbols[i], "no matching Core for body and dependencies");
             }
             const sig = c.signatures.items[i];
@@ -830,7 +834,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             }
             try c.unify(result_expr.loc, sig.result, b.ty(out));
             try b.finish(result_expr.loc, .{ .ret = out });
-            functions[i] = .{ .symbol = symbols[i], .values = b.values.items, .blocks = b.blocks.items, .result = sig.result };
+            functions[i] = .{ .symbol = symbols[i], .public = f.public, .values = b.values.items, .blocks = b.blocks.items, .result = sig.result };
         }
     }
     // Freeze the arena-owned slices only after all callers have contributed

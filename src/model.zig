@@ -95,7 +95,7 @@ pub fn managed(t: Ty) bool {
 pub const Type = struct { name: Str, variants: []const []const Ty = &.{} };
 pub const Program = struct { types: []const Type, functions: []const Function, stage: enum { core, owned } = .core };
 pub const Value = u32;
-pub const Function = struct { symbol: Str, result: Ty, values: []const Ty, blocks: []const Block };
+pub const Function = struct { symbol: Str, public: bool = false, result: Ty, values: []const Ty, blocks: []const Block };
 // Block 0 parameters are the function arguments. IDs are unique within a
 // function. Dominating definitions are visible in successors. No CFG loops
 // yet: recursion uses calls. Edge arguments move simultaneously.
