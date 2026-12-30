@@ -18,7 +18,7 @@ pub fn check(modules: List(syntax.Module), manifest: Manifest) -> Result(Nil, St
   })
   // src/model.zig embedded_modules, plus io.
   let builtins = ["args", "bool", "bytes_tree", "lookup", "option", "string_tree", "task", "result", "set", "dict", "key", "list", "array",
-    "fs", "process", "path", "bytes", "string", "writer", "io", "int"]
+    "fs", "process", "path", "bytes", "string", "writer", "io", "int", "float"]
   let index = list.fold(builtins, sources, fn(acc, name) {
     dict.insert(acc, string.concat("flint/", name), Done)
   })

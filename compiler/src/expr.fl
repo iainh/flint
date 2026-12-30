@@ -1,4 +1,3 @@
-import flint/int
 import flint/list
 import flint/result
 import flint/string
@@ -505,12 +504,18 @@ fn lambda(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(sy
 fn negative(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
   let next = syntax.rest(ts)
   case syntax.kind(next) {
-    "number" -> {
-      use parsed <- result.try(literal.integer(next, True))
-      case parsed {
-        syntax.Parsed(signed, rest) -> case signed {
-          -9223372036854775808 -> Ok(syntax.Parsed(syntax.Integer(syntax.loc(ts), signed), rest))
-          _ -> Ok(syntax.Parsed(syntax.Neg(syntax.loc(ts), syntax.Integer(syntax.loc(next), -signed)), rest))
+    "number" -> case literal.floating(next) {
+      True -> {
+        use bits <- result.try(literal.float_bits(next, False))
+        Ok(syntax.Parsed(syntax.Neg(syntax.loc(ts), syntax.Floating(syntax.loc(next), bits)), syntax.rest(next)))
+      }
+      False -> {
+        use parsed <- result.try(literal.integer(next, True))
+        case parsed {
+          syntax.Parsed(signed, rest) -> case signed {
+            -9223372036854775808 -> Ok(syntax.Parsed(syntax.Integer(syntax.loc(ts), signed), rest))
+            _ -> Ok(syntax.Parsed(syntax.Neg(syntax.loc(ts), syntax.Integer(syntax.loc(next), -signed)), rest))
+          }
         }
       }
     }
@@ -572,11 +577,15 @@ fn primary(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(s
       }
     }
     _ -> case syntax.kind(ts) {
-      // The token is already known to be a number. Build the expression
-      // directly, leaving signed bounds and patterns to literal.integer.
-      "number" -> case int.parse(syntax.text(ts)) {
-        Ok(n) -> Ok(syntax.Parsed(syntax.Integer(syntax.loc(ts), n), syntax.rest(ts)))
-        Error(_) -> Error(syntax.problem(ts, "Int literal out of range"))
+      "number" -> case literal.floating(ts) {
+        True -> {
+          use bits <- result.try(literal.float_bits(ts, False))
+          Ok(syntax.Parsed(syntax.Floating(syntax.loc(ts), bits), syntax.rest(ts)))
+        }
+        False -> {
+          use parsed <- result.try(literal.integer(ts, False))
+          case parsed { syntax.Parsed(n, rest) -> Ok(syntax.Parsed(syntax.Integer(syntax.loc(ts), n), rest)) }
+        }
       }
       "string" -> {
         use parsed <- result.try(literal.string_value(ts))
@@ -626,12 +635,20 @@ fn operator(ts: lexer.Cursor) -> Operator {
     "<=" -> Op(syntax.Le, 4)
     ">" -> Op(syntax.Gt, 4)
     ">=" -> Op(syntax.Ge, 4)
+    "<." -> Op(syntax.FLt, 4)
+    "<=." -> Op(syntax.FLe, 4)
+    ">." -> Op(syntax.FGt, 4)
+    ">=." -> Op(syntax.FGe, 4)
     "<>" -> Concat
     "|>" -> Pipe
     "+" -> Op(syntax.Add, 7)
     "-" -> Op(syntax.Sub, 7)
     "*" -> Op(syntax.Mul, 8)
     "/" -> Op(syntax.Div, 8)
+    "+." -> Op(syntax.FAdd, 7)
+    "-." -> Op(syntax.FSub, 7)
+    "*." -> Op(syntax.FMul, 8)
+    "/." -> Op(syntax.FDiv, 8)
     "%" -> Op(syntax.Rem, 8)
     _ -> NotOperator
   }

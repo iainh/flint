@@ -17,7 +17,8 @@ module.exports = grammar({
     doc_comment: $ => seq(token(prec(1, /\/\/\/\/? ?/)), $.doc_text),
     doc_text: _ => token.immediate(/[^\r\n]*/),
     identifier: _ => /[a-zA-Z_][a-zA-Z_0-9]*/,
-    integer: _ => /[0-9]+/,
+    integer: _ => /0[bB](_?[01])+|0[oO](_?[0-7])+|0[xX](_?[0-9a-fA-F])+|[0-9](_?[0-9])*/,
+    float: _ => /[0-9](_?[0-9])*\.(_?[0-9])*(e-?(_?[0-9])+)?/,
     // Tree-sitter excludes NUL from negated classes. Flint strings allow it.
     // Inside quotes, // and /// are text even when a comment would match more bytes.
     string: $ => seq('"', repeat(choice(token.immediate(prec(2, /[^"\\]+/)), token.immediate(/\x00/), $.escape_sequence)), '"'),
@@ -61,7 +62,7 @@ module.exports = grammar({
       '<-', choice($.call, $.pipeline)),
 
     _expression: $ => $._operand,
-    _operand: $ => choice($._name, $.integer, $.string, $.list, $.tuple, $.pipeline, $.call, $.lambda, $.block,
+    _operand: $ => choice($._name, $.integer, $.float, $.string, $.list, $.tuple, $.pipeline, $.call, $.lambda, $.block,
       $.unsafe_block, $.task_group, $.case_expression, $.parenthesized_expression,
       $.negation, $.binary_expression, $.echo_expression, $.field_access),
     field_access: $ => prec.left(11, seq(field('receiver', $._operand),
@@ -86,18 +87,19 @@ module.exports = grammar({
     negation: $ => prec(9, seq(choice('-', '!'), $._operand)),
     binary_expression: $ => choice(...[
       ['||'], ['&&'],
-      ['==', '!='], ['<', '<=', '>', '>='], ['+', alias($._subtract, '-'), '<>'], ['*', '/', '%'],
+      ['==', '!='], ['<', '<=', '>', '>=', '<.', '<=.', '>.', '>=.'],
+      ['+', alias($._subtract, '-'), '<>', '+.', '-.'], ['*', '/', '%', '*.', '/.'],
     ].map((operators, i) => prec.left(i < 4 ? i + 1 : i + 2, seq(field('left', $._operand),
       field('operator', operators.length === 1 ? operators[0] : choice(...operators)), field('right', $._operand))))),
 
     case_expression: $ => seq('case', field('subject', $._expression), repeat(seq(',', field('subject', $._expression))), '{', repeat1($.case_arm), '}'),
     case_arm: $ => seq($._patterns, repeat(seq('|', $._patterns)), optional(seq('if', field('guard', $._expression))), '->', field('body', $._expression)),
     _patterns: $ => seq(field('pattern', $._pattern), repeat(seq(',', field('pattern', $._pattern)))),
-    _pattern: $ => choice($._name, $.constructor_pattern, $.list_pattern, $.string, $.integer, $.negative_pattern, $.tuple_pattern, $.prefix_pattern, $.alias_pattern),
+    _pattern: $ => choice($._name, $.constructor_pattern, $.list_pattern, $.string, $.integer, $.float, $.negative_pattern, $.tuple_pattern, $.prefix_pattern, $.alias_pattern),
     tuple_pattern: $ => seq('#', args($._pattern)),
     prefix_pattern: $ => seq($.string, '<>', $.identifier),
     alias_pattern: $ => seq($._pattern, 'as', $.identifier),
-    negative_pattern: $ => seq('-', $.integer),
+    negative_pattern: $ => seq('-', choice($.integer, $.float)),
     constructor_pattern: $ => seq(field('name', $._name), '(', optional(seq(choice('..',
       seq($._pattern_arg, repeat(seq(',', $._pattern_arg)), optional(seq(',', '..')))), optional(','))), ')'),
     _pattern_arg: $ => choice($._pattern, $.labelled_pattern),

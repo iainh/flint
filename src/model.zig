@@ -34,13 +34,13 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 
 // Dependants precede dependencies so foreign.resolve can load the closure
 // of a project's imports in one pass. Only io has no source module.
-pub const embedded_modules = .{ "args", "bool", "bytes_tree", "int", "lookup", "option", "string_tree", "task", "result", "set", "dict", "key", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };
+pub const embedded_modules = .{ "args", "bool", "bytes_tree", "float", "int", "lookup", "option", "string_tree", "task", "result", "set", "dict", "key", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };
 
 // Only compiler-provided files can declare these word-ABI entry points.
 // A project's src/bytes.fl must never acquire the runtime's privileges.
 pub const runtime_modules = .{ "bytes", "string", "fs", "path", "process" };
 pub fn runtimeModule(path: Str) ?Str {
-    inline for (runtime_modules ++ .{ "args", "int", "writer" }) |name| {
+    inline for (runtime_modules ++ .{ "args", "float", "int", "writer" }) |name| {
         if (std.mem.eql(u8, path, "<flint/" ++ name ++ ">")) return name;
     }
     return null;
@@ -115,12 +115,42 @@ pub const FnDecl = struct {
     export_name: ?Str = null,
 };
 pub const Binary = enum { add, sub, mul, div, rem, eq, ne, lt, le, gt, ge };
+// Dotted operators become runtime calls before reaching word IR.
+pub const Operator = enum {
+    add,
+    sub,
+    mul,
+    div,
+    rem,
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+    fadd,
+    fsub,
+    fmul,
+    fdiv,
+    flt,
+    fle,
+    fgt,
+    fge,
+
+    pub fn floatSymbol(op: Operator) ?Str {
+        return switch (op) {
+            inline .fadd, .fsub, .fmul, .fdiv, .flt, .fle, .fgt, .fge => |f| "fl_float_" ++ @tagName(f)[1..],
+            else => null,
+        };
+    }
+};
 // Qualified names use dots; constructors without fields are names. Blocks
 // evaluate left to right. A null binding discards an intermediate result.
 pub const Expr = struct {
     loc: Loc,
     data: union(enum) {
         int: i64,
+        float: i64,
         string: Str,
         name: Str,
         call: struct {
@@ -132,7 +162,13 @@ pub const Expr = struct {
             projection: ?struct { index: u32, check_tag: bool } = null,
         },
         neg: *const Expr,
-        binary: struct { op: Binary, lhs: *const Expr, rhs: *const Expr },
+        binary: struct {
+            op: Operator,
+            lhs: *const Expr,
+            rhs: *const Expr,
+            // Preserve the concrete type even if both sides only construct Ok.
+            schema: ?struct { ty: TypeRef, layout: Str } = null,
+        },
         block: []const Statement,
         unsafe_block: *const Expr,
         lambda: struct { params: []const Param, body: *const Expr, result: ?TypeRef = null },
@@ -143,20 +179,27 @@ pub const Statement = struct { loc: Loc, binding: ?Str, ty: ?TypeRef = null, val
 pub const Arm = struct { pattern: Pattern, body: *const Expr };
 pub const Pattern = struct { loc: Loc, data: union(enum) {
     int: i64,
+    float: i64,
     string: Str,
     name: Str,
     constructor: struct { name: Str, args: []const Pattern, labels: []const Str = &.{}, rest: bool = false },
 } };
 
-// Each Ty indexes Program.types. The first four indices are fixed. All
+// Each Ty indexes Program.types. The first five indices are fixed. All
 // subsequent entries describe boxes, including Result (Ok=0, Error=1).
 pub const Ty = u32;
 pub const int: Ty = 0;
 pub const boolean: Ty = 1;
 pub const nil: Ty = 2;
 pub const string: Ty = 3;
+pub const float: Ty = 4;
+pub const primitives = [_]Str{ "Int", "Bool", "Nil", "String", "Float" };
+pub fn primitive(name: Str) ?Ty {
+    for (primitives, 0..) |n, i| if (std.mem.eql(u8, name, n)) return @intCast(i);
+    return null;
+}
 pub fn managed(t: Ty) bool {
-    return t >= string;
+    return t == string or t > float;
 }
 pub const Type = struct { name: Str, variants: []const []const Ty = &.{} };
 pub const Program = struct { types: []const Type, functions: []const Function, stage: enum { core, owned } = .core };

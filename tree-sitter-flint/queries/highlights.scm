@@ -1,6 +1,7 @@
 (comment) @comment
 (doc_comment) @comment.documentation
 (integer) @number
+(float) @number
 (string) @string
 (escape_sequence) @escape
 ["import" "pub" "type" "const" "fn" "let" "case" "if" "as" "echo" "use" "unsafe" "task" "all" "try_all"] @keyword

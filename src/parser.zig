@@ -14,12 +14,43 @@ pub const Token = struct {
     text: Str,
     after_newline: bool,
     kind: enum { name, number, string, symbol, eof },
+
+    fn isFloat(t: Token) bool {
+        return t.kind == .number and std.mem.findScalar(u8, t.text, '.') != null;
+    }
 };
+
+fn radix(text: Str) u8 {
+    if (text.len < 2 or text[0] != '0') return 10;
+    return switch (std.ascii.toLower(text[1])) {
+        'x' => 16,
+        'b' => 2,
+        'o' => 8,
+        else => 10,
+    };
+}
 
 pub const Lexer = struct {
     rest: Str,
     loc: Loc,
     d: *model.Diagnostic,
+    after_dot: bool = false,
+
+    // A separator must be followed by a digit, even just after a prefix,
+    // decimal point or exponent marker.
+    fn digits(l: *Lexer, base: u8, required: bool) Error!void {
+        const start = l.rest.len;
+        while (l.rest.len != 0) {
+            const separator = l.rest[0] == '_';
+            if (separator) try l.skip();
+            if (l.rest.len == 0 or (std.fmt.charToDigit(l.rest[0], base) catch null) == null) {
+                if (separator) return l.d.fail(l.loc, "expected a digit after '_'", .{});
+                break;
+            }
+            try l.skip();
+        }
+        if (required and l.rest.len == start) return l.d.fail(l.loc, "expected a digit", .{});
+    }
 
     // Advance by one scalar, including in comments, so columns don't depend
     // on how many bytes a character takes in UTF-8.
@@ -58,8 +89,20 @@ pub const Lexer = struct {
             },
             '0'...'9' => {
                 t.kind = .number;
-                while (l.rest.len != 0 and std.ascii.isDigit(l.rest[0])) try l.skip();
-                if (l.rest.len != 0 and (std.ascii.isAlphabetic(l.rest[0]) or l.rest[0] == '_'))
+                const base = radix(start);
+                if (base != 10) try l.skip();
+                try l.digits(base, base != 10);
+                // In t.0.1 the two indices are separate projections.
+                if (!l.after_dot and base == 10 and l.rest.len != 0 and l.rest[0] == '.' and !std.mem.startsWith(u8, l.rest, "..")) {
+                    try l.skip();
+                    try l.digits(10, false);
+                    if (l.rest.len != 0 and l.rest[0] == 'e') {
+                        try l.skip();
+                        if (l.rest.len != 0 and l.rest[0] == '-') try l.skip();
+                        try l.digits(10, true);
+                    }
+                }
+                if (l.rest.len != 0 and std.ascii.isAlphanumeric(l.rest[0]))
                     return l.d.fail(l.loc, "unexpected character after integer", .{});
             },
             '"' => {
@@ -81,6 +124,11 @@ pub const Lexer = struct {
                 if (l.rest.len != 0 and (l.rest[0] == second or (start[0] == '<' and (l.rest[0] == '-' or l.rest[0] == '>')))) {
                     try l.skip();
                 }
+                if (l.rest.len != 0 and l.rest[0] == '.' and switch (start[0]) {
+                    '-' => start.len - l.rest.len == 1,
+                    '<', '>' => start.len - l.rest.len == 1 or start[1] == '=',
+                    else => false,
+                }) try l.skip();
             },
             '|' => if (l.rest.len != 0 and (l.rest[0] == '>' or l.rest[0] == '|')) try l.skip(),
             '&' => {
@@ -88,10 +136,12 @@ pub const Lexer = struct {
                 try l.skip();
             },
             '.' => if (l.rest.len != 0 and l.rest[0] == '.') try l.skip(),
-            '#', '@', '(', ')', '{', '}', '[', ']', ',', ':', '+', '*', '/', '%' => {},
+            '+', '*', '/' => if (l.rest.len != 0 and l.rest[0] == '.') try l.skip(),
+            '#', '@', '(', ')', '{', '}', '[', ']', ',', ':', '%' => {},
             else => return l.d.fail(t.loc, "unexpected character", .{}),
         }
         t.text = start[0 .. start.len - l.rest.len];
+        l.after_dot = eql(u8, t.text, ".");
         return t;
     }
 
@@ -209,7 +259,7 @@ const Parser = struct {
     fn checkDepth(p: *Parser, e: *const Expr, depth: usize) Error!void {
         if (depth > max_depth) return p.lexer.d.fail(e.loc, "nesting too deep", .{});
         switch (e.data) {
-            .int, .string, .name => {},
+            .int, .float, .string, .name => {},
             .neg, .unsafe_block => |child| try p.checkDepth(child, depth + 1),
             .lambda => |f| try p.checkDepth(f.body, depth + 1),
             .call => |call| for (call.args) |arg| try p.checkDepth(arg, depth + 1),
@@ -525,10 +575,30 @@ const Parser = struct {
         return buf[0..n];
     }
 
+    fn floatBits(p: *Parser, negative: bool) Error!i64 {
+        const t = p.tok;
+        const text = if (std.mem.findScalar(u8, t.text, '_') != null) blk: {
+            const buf = try p.a.alloc(u8, t.text.len);
+            var n: usize = 0;
+            for (t.text) |ch| {
+                if (ch == '_') continue;
+                buf[n] = ch;
+                n += 1;
+            }
+            break :blk buf[0..n];
+        } else t.text;
+        const value = std.fmt.parseFloat(f64, text) catch return p.lexer.d.fail(t.loc, "invalid Float literal", .{});
+        if (!std.math.isFinite(value)) return p.lexer.d.fail(t.loc, "Float literal out of range", .{});
+        try p.advance();
+        return @bitCast(if (negative) -value else value);
+    }
+
     fn integer(p: *Parser, negative: bool) Error!i64 {
         const t = p.tok;
         if (t.kind != .number) return p.lexer.d.fail(t.loc, "expected an integer", .{});
-        const magnitude = std.fmt.parseUnsigned(u64, t.text, 10) catch return p.lexer.d.fail(t.loc, "Int literal out of range", .{});
+        const base = radix(t.text);
+        const digits = if (base == 10) t.text else std.mem.trimStart(u8, t.text[2..], "_");
+        const magnitude = std.fmt.parseUnsigned(u64, digits, base) catch return p.lexer.d.fail(t.loc, "Int literal out of range", .{});
         const signed: i128 = if (negative) -@as(i128, magnitude) else magnitude;
         const value = std.math.cast(i64, signed) orelse return p.lexer.d.fail(t.loc, "Int literal out of range", .{});
         try p.advance();
@@ -596,6 +666,7 @@ const Parser = struct {
             return .{ .loc = loc, .data = .{ .constructor = .{ .name = "Prefix$", .args = fields } } };
         }
         const negative = try p.take("-");
+        if (p.tok.isFloat()) return .{ .loc = loc, .data = .{ .float = try p.floatBits(negative) } };
         if (negative or p.tok.kind == .number) return .{ .loc = loc, .data = .{ .int = try p.integer(negative) } };
         const name = try p.qualified(".");
         if (!p.at("(")) return .{ .loc = loc, .data = .{ .name = name } };
@@ -815,6 +886,7 @@ const Parser = struct {
             // minInt, whose positive magnitude has no Int representation.
             const child = if (p.tok.kind == .number) blk: {
                 const digits = p.tok.loc;
+                if (p.tok.isFloat()) break :blk try p.node(digits, .{ .float = try p.floatBits(false) });
                 const signed = try p.integer(true);
                 if (signed == std.math.minInt(i64)) return p.node(loc, .{ .int = signed });
                 break :blk try p.node(digits, .{ .int = -signed });
@@ -835,7 +907,7 @@ const Parser = struct {
             return e;
         }
         switch (p.tok.kind) {
-            .number => return p.node(loc, .{ .int = try p.integer(false) }),
+            .number => return p.node(loc, if (p.tok.isFloat()) .{ .float = try p.floatBits(false) } else .{ .int = try p.integer(false) }),
             .string => return p.node(loc, .{ .string = try p.string() }),
             .name => {
                 var name = (try p.identifier()).text;
@@ -913,9 +985,9 @@ const Parser = struct {
             const op = operators.get(p.tok.text) orelse break;
             const level: u8 = switch (op) {
                 .eq, .ne => 3,
-                .lt, .le, .gt, .ge => 4,
-                .add, .sub => 7,
-                .mul, .div, .rem => 8,
+                .lt, .le, .gt, .ge, .flt, .fle, .fgt, .fge => 4,
+                .add, .sub, .fadd, .fsub => 7,
+                .mul, .div, .rem, .fmul, .fdiv => 8,
             };
             if (level < minimum) break;
             if (op == .sub) {
@@ -936,10 +1008,11 @@ const Parser = struct {
         return lhs;
     }
 
-    const operators = std.StaticStringMap(model.Binary).initComptime(.{
-        .{ "+", .add }, .{ "-", .sub }, .{ "*", .mul }, .{ "/", .div }, .{ "%", .rem },
-        .{ "==", .eq }, .{ "!=", .ne }, .{ "<", .lt },  .{ "<=", .le }, .{ ">", .gt },
-        .{ ">=", .ge },
+    const operators = std.StaticStringMap(model.Operator).initComptime(.{
+        .{ "+", .add },  .{ "-", .sub },   .{ "*", .mul },   .{ "/", .div },   .{ "%", .rem },
+        .{ "==", .eq },  .{ "!=", .ne },   .{ "<", .lt },    .{ "<=", .le },   .{ ">", .gt },
+        .{ ">=", .ge },  .{ "+.", .fadd }, .{ "-.", .fsub }, .{ "*.", .fmul }, .{ "/.", .fdiv },
+        .{ "<.", .flt }, .{ "<=.", .fle }, .{ ">.", .fgt },  .{ ">=.", .fge },
     });
 };
 
@@ -997,18 +1070,18 @@ test "operator precedence, associativity and trap locations" {
     var d = model.Diagnostic{ .allocator = a };
     const m = try parse(a, &d, "m", "m.fl", "fn f(x) {\r\n  -x + 8 / 4 % 3 >= 0 == True }");
     const eq = m.functions[0].body.data.block[0].value.data.binary;
-    try testing.expectEqual(model.Binary.eq, eq.op);
+    try testing.expectEqual(model.Operator.eq, eq.op);
     try testing.expectEqualStrings("True", eq.rhs.data.name);
-    try testing.expectEqual(model.Binary.ge, eq.lhs.data.binary.op);
+    try testing.expectEqual(model.Operator.ge, eq.lhs.data.binary.op);
     const sum = eq.lhs.data.binary.lhs;
-    try testing.expectEqual(model.Binary.add, sum.data.binary.op);
+    try testing.expectEqual(model.Operator.add, sum.data.binary.op);
     try testing.expectEqual(2, sum.loc.line);
     try testing.expectEqual(6, sum.loc.column);
     try testing.expectEqual(3, sum.data.binary.lhs.loc.column);
     try testing.expectEqualStrings("x", sum.data.binary.lhs.data.neg.data.name);
     const rem = sum.data.binary.rhs.data.binary;
-    try testing.expectEqual(model.Binary.rem, rem.op);
-    try testing.expectEqual(model.Binary.div, rem.lhs.data.binary.op);
+    try testing.expectEqual(model.Operator.rem, rem.op);
+    try testing.expectEqual(model.Operator.div, rem.lhs.data.binary.op);
     try testing.expectEqual(10, rem.lhs.loc.column);
 }
 
@@ -1025,9 +1098,9 @@ test "logical branches and reordered pipes respect precedence and evaluate the i
     try testing.expectEqualStrings("test", conjunction.arms[0].body.data.call.name);
     try testing.expectEqualStrings("False", conjunction.arms[1].body.data.name);
     const comparison = conjunction.value.data.binary;
-    try testing.expectEqual(model.Binary.eq, comparison.op);
+    try testing.expectEqual(model.Operator.eq, comparison.op);
     const pipe = comparison.lhs.data.block;
-    try testing.expectEqual(model.Binary.add, pipe[0].value.data.binary.op);
+    try testing.expectEqual(model.Operator.add, pipe[0].value.data.binary.op);
     const args = pipe[1].value.data.call.args;
     try testing.expectEqualStrings("other", args[0].data.call.name);
     try testing.expectEqualStrings(pipe[0].binding.?, args[1].data.name);
@@ -1059,10 +1132,10 @@ test "only a new line followed by a tight negative literal separates expressions
     try testing.expectEqual(8, stmts.len);
     try testing.expectEqualStrings("count", stmts[0].value.data.call.name);
     try testing.expectEqual(1, stmts[1].value.data.neg.data.int);
-    for (stmts[2..5]) |stmt| try testing.expectEqual(model.Binary.sub, stmt.value.data.binary.op);
+    for (stmts[2..5]) |stmt| try testing.expectEqual(model.Operator.sub, stmt.value.data.binary.op);
     const sum = stmts[5].value.data.call.args[0].data.binary;
-    try testing.expectEqual(model.Binary.add, sum.op);
-    try testing.expectEqual(model.Binary.sub, sum.lhs.data.binary.op);
+    try testing.expectEqual(model.Operator.add, sum.op);
+    try testing.expectEqual(model.Operator.sub, sum.lhs.data.binary.op);
     try testing.expectEqualStrings("count", sum.lhs.data.binary.lhs.data.call.name);
     try testing.expectEqual(std.math.minInt(i64), stmts[7].value.data.int);
 }
@@ -1084,7 +1157,7 @@ test "signed Int boundaries in patterns and expressions, including negating minI
     try testing.expectEqual(std.math.minInt(i64), arms[1].pattern.data.int);
     try testing.expectEqual(std.math.minInt(i64), arms[1].body.data.neg.data.int);
     try testing.expectEqual(-1, arms[2].pattern.data.int);
-    try testing.expectEqual(model.Binary.sub, arms[3].body.data.binary.op);
+    try testing.expectEqual(model.Operator.sub, arms[3].body.data.binary.op);
 }
 
 test "use scopes the remainder of the block and pipes prepend the input once" {
@@ -1117,7 +1190,7 @@ test "use scopes the remainder of the block and pipes prepend the input once" {
     try testing.expectEqual(1, check.args.len);
     const convert = check.args[0].data.call;
     try testing.expectEqual(2, convert.args.len);
-    try testing.expectEqual(model.Binary.add, convert.args[0].data.binary.op);
+    try testing.expectEqual(model.Operator.add, convert.args[0].data.binary.op);
     try testing.expectEqual(2, convert.args[1].data.int);
     const tail = next.args[1].data.lambda;
     try testing.expectEqualStrings("_", tail.params[0].name);

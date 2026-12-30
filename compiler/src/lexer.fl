@@ -46,6 +46,7 @@ pub fn next(cursor: Cursor) -> Cursor {
     // A terminal cursor has no source to advance. Matching its constructor
     // also avoids allocating two string literals for every token.
     Stopped(_) -> cursor
+    Cursor(Token(_, ".", _, _, _), s, i, l, c) -> start(s, i, l, c, False, False, True)
     Cursor(_, s, i, l, c) -> read(s, i, l, c)
   }
 }
@@ -53,7 +54,7 @@ pub fn next(cursor: Cursor) -> Cursor {
 // Only the gap between tokens counts for after_newline, never a line
 // break inside a string. Speculative lookahead must not raise an error.
 fn read(s: bytes.Bytes, offset: Int, line: Int, col: Int) -> Cursor {
-  start(s, offset, line, col, False, False)
+  start(s, offset, line, col, False, False, False)
 }
 
 fn spelling(s: bytes.Bytes, i: Int, stop: Int) -> String {
@@ -65,29 +66,30 @@ fn spelling(s: bytes.Bytes, i: Int, stop: Int) -> String {
 
 // Zig std.ascii.isWhitespace accepts space and bytes 9 through 13. Only
 // LF ends a comment or resets the column (src/parser.zig, Lexer.skip).
-fn start(s: bytes.Bytes, i: Int, l: Int, c: Int, comment: Bool, newline: Bool) -> Cursor {
+fn start(s: bytes.Bytes, i: Int, l: Int, c: Int, comment: Bool, newline: Bool, projection: Bool) -> Cursor {
   // Direct get_or reads can borrow s. No byte can equal -1, even NUL.
   let b = bytes.get_or(s, i, -1)
   case b {
     -1 -> Stopped(Token("eof", "", l, c, newline))
-    10 -> start(s, i + 1, l + 1, 1, False, True)
+    10 -> start(s, i + 1, l + 1, 1, False, True, projection)
     _ -> case comment {
       True -> case b < 128 {
-        True -> start(s, i + 1, l, c + 1, True, newline)
+        True -> start(s, i + 1, l, c + 1, True, newline, projection)
         False -> case bytes.decode(s, i) {
-          Ok(bytes.Rune(_, end)) -> start(s, end, l, c + 1, True, newline)
+          Ok(bytes.Rune(_, end)) -> start(s, end, l, c + 1, True, newline, projection)
           Error(_) -> bad("source is not valid UTF-8", l, c, newline)
         }
       }
       False -> case b {
         47 -> case bytes.get_or(s, i + 1, -1) {
-          47 -> start(s, i + 2, l, c + 2, True, newline)
+          47 -> start(s, i + 2, l, c + 2, True, newline, projection)
+          46 -> symbol(s, i, l, c, newline, "/.")
           _ -> symbol(s, i, l, c, newline, "/")
         }
-        32 -> start(s, i + 1, l, c + 1, False, newline)
+        32 -> start(s, i + 1, l, c + 1, False, newline, projection)
         _ -> case between(b, 9, 13) {
-          True -> start(s, i + 1, l, c + 1, False, newline)
-          False -> token(s, b, i, l, c, newline)
+          True -> start(s, i + 1, l, c + 1, False, newline, projection)
+          False -> token(s, b, i, l, c, newline, projection)
         }
       }
     }
@@ -126,19 +128,60 @@ fn bad(reason: String, l: Int, c: Int, newline: Bool) -> Cursor {
 
 // Identifiers and decimal digits are ASCII. The byte distance is also
 // the column advance, so the scan needs only one running position.
-fn word(s: bytes.Bytes, begin: Int, i: Int, l: Int, col: Int, newline: Bool, number: Bool) -> Cursor {
+fn word(s: bytes.Bytes, begin: Int, i: Int, l: Int, col: Int, newline: Bool) -> Cursor {
   let b = bytes.get_or(s, i, -1)
+  case between(b, 48, 57) || letter(b) {
+    True -> word(s, begin, i + 1, l, col, newline)
+    False -> {
+      let raw = spelling(s, begin, i)
+      Cursor(Token(word_kind(raw), raw, l, col, newline), s, i, l, col + (i - begin))
+    }
+  }
+}
+
+pub fn radix(s: bytes.Bytes, i: Int) -> Int {
+  case bytes.get_or(s, i, -1) {
+    48 -> case bytes.get_or(s, i + 1, -1) { 88 | 120 -> 16 66 | 98 -> 2 79 | 111 -> 8 _ -> 10 }
+    _ -> 10
+  }
+}
+
+pub fn digit(b: Int) -> Int {
   case between(b, 48, 57) {
-    True -> word(s, begin, i + 1, l, col, newline, number)
-    False -> case letter(b) {
-      True -> case number {
-        True -> bad("unexpected character after integer", l, col + (i - begin), newline)
-        False -> word(s, begin, i + 1, l, col, newline, False)
+    True -> b - 48
+    False -> case between(b, 65, 70) { True -> b - 55 False -> case between(b, 97, 102) { True -> b - 87 False -> 16 } }
+  }
+}
+
+type Part { Whole Fraction Exponent Index }
+
+// A separator is valid only before a digit. A projection index cannot
+// consume a decimal point: t.0.1 is two projections, not a float.
+fn digits(s: bytes.Bytes, begin: Int, i: Int, l: Int, col: Int, newline: Bool, base: Int, part: Part, required: Bool) -> Cursor {
+  let b = bytes.get_or(s, i, -1)
+  let at = col + (i - begin)
+  let following = bytes.get_or(s, i + 1, -1)
+  case digit(b) < base {
+    True -> digits(s, begin, i + 1, l, col, newline, base, part, False)
+    False -> case b {
+      95 -> case digit(following) < base {
+        True -> digits(s, begin, i + 2, l, col, newline, base, part, False)
+        False -> bad("expected a digit after '_'", l, at + 1, newline)
       }
-      False -> {
-        let raw = spelling(s, begin, i)
-        let kind = case number { True -> "number" False -> word_kind(raw) }
-        Cursor(Token(kind, raw, l, col, newline), s, i, l, col + (i - begin))
+      _ -> case required {
+        True -> bad("expected a digit", l, at, newline)
+        False -> case part {
+          Whole if b == 46 && base == 10 && following != 46 ->
+            digits(s, begin, i + 1, l, col, newline, 10, Fraction, False)
+          Fraction if b == 101 -> {
+            let exp = case following { 45 -> i + 2 _ -> i + 1 }
+            digits(s, begin, exp, l, col, newline, 10, Exponent, True)
+          }
+          _ -> case letter(b) {
+            True -> bad("unexpected character after integer", l, at, newline)
+            False -> Cursor(Token("number", spelling(s, begin, i), l, col, newline), s, i, l, at)
+          }
+        }
       }
     }
   }
@@ -146,7 +189,7 @@ fn word(s: bytes.Bytes, begin: Int, i: Int, l: Int, col: Int, newline: Bool, num
 
 // Completion can start in the middle of an identifier, even before a digit.
 pub fn word_end(s: bytes.Bytes, i: Int) -> Int {
-  case word(s, i, i, 1, 1, False, False) {
+  case word(s, i, i, 1, 1, False) {
     Cursor(_, _, end, _, _) -> end
     _ -> i
   }
@@ -177,11 +220,15 @@ fn quoted(s: bytes.Bytes, i: Int, l: Int, c: Int, begin: Int, row: Int, column: 
   }
 }
 
-fn token(s: bytes.Bytes, b: Int, i: Int, l: Int, c: Int, newline: Bool) -> Cursor {
+fn token(s: bytes.Bytes, b: Int, i: Int, l: Int, c: Int, newline: Bool, projection: Bool) -> Cursor {
   case letter(b) {
-    True -> word(s, i, i + 1, l, c, newline, False)
+    True -> word(s, i, i + 1, l, c, newline)
     False -> case between(b, 48, 57) {
-      True -> word(s, i, i + 1, l, c, newline, True)
+      True -> {
+        let base = radix(s, i)
+        let first = case base { 10 -> i + 1 _ -> i + 2 }
+        digits(s, i, first, l, c, newline, base, case projection { True -> Index False -> Whole }, base != 10)
+      }
       False -> case b {
         34 -> quoted(s, i + 1, l, c + 1, i, l, c, newline)
         _ -> case b < 128 {
@@ -221,6 +268,10 @@ fn punctuation(s: bytes.Bytes, b: Int, i: Int, l: Int, c: Int, newline: Bool) ->
     "" -> case b {
       38 -> bad("expected '&&'", l, c, newline)
       _ -> bad("unexpected character", l, c, newline)
+    }
+    "+" | "-" | "*" | "<" | ">" | "<=" | ">=" -> case bytes.get_or(s, i + string.byte_length(text), -1) {
+      46 -> symbol(s, i, l, c, newline, string.concat(text, "."))
+      _ -> symbol(s, i, l, c, newline, text)
     }
     _ -> symbol(s, i, l, c, newline, text)
   }

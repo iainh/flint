@@ -23,7 +23,7 @@ printf '200\n' | flint run
 
 Expect `tax=26 total=226`. Input `-199` gives `tax=-25 total=-224` because division truncates towards zero. Input `oops` reports invalid input and exits non-zero.
 
-**Signed 64-bit arithmetic checks are mandatory in development and release.** Test overflow in addition, subtraction, negation and multiplication, including an intermediate product whose quotient would fit. Division and remainder by zero must trap at the offending expression. Dividing the minimum `Int` by −1 must trap, but its remainder is zero. Check that −7 % 3 gives −1 and test the nearest valid inputs around each overflow.
+**Signed 64-bit arithmetic checks are mandatory in development and release.** Test overflow in addition, subtraction, negation and multiplication, including an intermediate product whose quotient would fit. Division and remainder by zero return zero after evaluating both operands. Dividing the minimum `Int` by −1 must trap, but its remainder is zero. Check that −7 % 3 gives −1 and test the nearest valid inputs around each overflow.
 
 ## 0.2 · Rebuild the calculator after a rate change
 
@@ -359,7 +359,7 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 
 ### 1. Make the compatibility suite measure real programs
 
-- [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. Both compilers accept 45/63 complete lessons with only the imports adapted. Use `--annotate` separately to compare older compilers.
+- [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. Both compilers accept 51/63 complete lessons with only the imports adapted. Use `--annotate` separately to compare older compilers.
 - [ ] Pin the tour’s `.fl` fixtures and expected outcomes offline. Fail on missing fixtures, crashes, unexpected passes and regressions. Split combined examples into independent positive and negative cases.
 - [ ] Check inferred public interfaces, compile and invoke each available `main`, including functions returning values other than `Int` or `Nil`. Compare returned values, output, evaluation order and expected failures with Gleam. Test libraries without `main` through clients. Check random results by range and dictionary contents without assuming iteration order. Keep intentional `panic`, `todo` and assertion failures distinct from compiler failures.
 - [ ] Add cases from [Gleam’s parser](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/parse/tests.rs) and [type checker](https://github.com/gleam-lang/gleam/tree/v1.20.0/compiler-core/src/type_/tests), plus real multi-module projects. Track syntax, type checking, execution, diagnostics and library coverage separately. Publish unsupported cases and differences between Gleam’s JavaScript and Erlang targets.
@@ -377,9 +377,10 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 
 - [x] Add `echo` as a value-preserving expression and pipeline step, including `as` messages, source locations and inspection of nested values.
 - [ ] Implement `todo`, `panic`, `assert` and `let assert` with optional messages. Evaluate operands once, report the failing expression and test cleanup on failure.
-- [ ] Support separators, binary, octal and hex integers, decimal and scientific floats, negation, dotted arithmetic and comparisons. Test precedence, negative division, remainder, signed zero and precision limits. Return zero for division and remainder by zero throughout the interpreter and native backends. Update [arithmetic](tests/arithmetic.py), [range analysis](tests/ranges.py) and [bootstrap](tests/bootstrap.py) expectations together. Document native integer bounds and diagnose unsupported values rather than silently wrapping.
+- [x] Support separators, binary, octal and hex integers, decimal and scientific floats, negative literals, dotted arithmetic and comparisons. Test precedence, negative division, remainder, signed zero and precision limits. Return zero for division and remainder by zero throughout the interpreter and native backends. Update [arithmetic](tests/arithmetic.py), [range analysis](tests/ranges.py) and [bootstrap](tests/bootstrap.py) expectations together. Document native integer bounds and diagnose unsupported values rather than silently wrapping.
 - [x] Implement `!`, short-circuit `&&` and `||`, single-hole captures and pipes into a non-first argument. Check skipped effects and reject multiple holes.
-- [ ] Implement Unicode scalar escapes, `<>` concatenation and structural `==`/`!=` for generic data, including nested lists, tuples, variants and bit arrays. Test invalid escapes, deep structures, equal values with distinct storage and consistent dictionary hashes. Specify equality limits for functions and native resources.
+- [x] Support `<>` concatenation and structural `==`/`!=` for generic data, including nested lists, tuples, variants and bytes. Test deep structures and equal values with distinct storage. Reject functions and native handles.
+- [ ] Implement Unicode scalar escapes and reject invalid escapes. Extend equality to bit arrays and test consistent dictionary hashes.
 - [x] Support declaration labels distinct from parameter names, reordered and shorthand arguments and constructor labels. Check duplicate, unknown and missing arguments. Evaluate reordered arguments in declaration order.
 - [ ] Test anonymous functions, returned functions, `|> echo` and [Gleam’s arity rules](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/type_/pipe.rs). Test side effects at capture creation and invocation.
 - [ ] Complete `use` with bare functions, zero or multiple bindings, annotations and destructuring. Check callback arity and scope. Exercise callbacks invoked zero, once or repeatedly, including escaping closures and nested `use`.
@@ -398,7 +399,8 @@ Use the [1.3.2 public API](https://hexdocs.pm/gleam_stdlib/1.3.2/) as the behavi
 
 - [x] Implement positional `io.println`, `bool.to_string`, `int.{parse, to_string, max, min, clamp, random, absolute_value, remainder}`, `string.{append, reverse, drop_start, drop_end}`, `list.{map, fold, filter, find, repeat}` and `result.{try, map, unwrap}`. Return `Error(Nil)` for invalid integers. Test grapheme boundaries and early exit from `list.find`.
 - [x] Add `bytes_tree.new`, `string_tree.new` and `option.{type Option, Some, None}`.
-- [ ] Add `float.{max, ceiling}` and `dict.{from_list, to_list, insert, delete}`. Match labels, callback order and duplicate keys. Migrate dictionaries and sets from explicit [key policies](src/key.fl) to structural equality and hashing. Check callers that rely on custom equality before replacing their policies.
+- [x] Add `float.{max, ceiling}`.
+- [ ] Add `dict.{from_list, to_list, insert, delete}`. Match labels, callback order and duplicate keys. Migrate dictionaries and sets from explicit [key policies](src/key.fl) to structural equality and hashing. Check callers that rely on custom equality before replacing their policies.
 - [ ] Implement the portable APIs across all 19 pinned modules. Finish the modules above and cover `bit_array`, `dynamic`, `dynamic/decode`, `function`, `order`, `pair`, `set` and `uri`. Compare every exported name, type, label and constructor with the reference. Run portable library tests and list each target-specific exception. Keep package-manager and VM compatibility separate from language support.
 - [ ] Test the portable function body from lesson 63 in Flint. Classify lessons 61–62 as foreign-only. Keep native bindings explicit through Flint’s C interface. Don’t implement Erlang or JavaScript target selection or linking.
 

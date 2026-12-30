@@ -330,10 +330,10 @@ const Check = struct {
             }
             return slot.value_ptr.*;
         } else {
-            for ([_]Str{ "Int", "String", "Bool", "Nil" }) |n| if (eq(n, r.name)) {
+            if (m.primitive(r.name) != null) {
                 if (r.args.len != 0) return c.d.fail(r.loc, "'{s}' takes no type arguments", .{r.name});
-                return c.atom(n);
-            };
+                return c.atom(r.name);
+            }
             const q = try c.resolve(mod, r.loc, r.name);
             // Before typed failures, ChildFailed always held an Int.
             if (eq(q.path, "flint/task") and eq(q.name, "RuntimeFailure")) {
@@ -617,32 +617,33 @@ const Check = struct {
 // Only sums introduce recursion frames; a tuple or list is transparent to R.
 const EchoSum = struct { ty: Ty, parent: ?*const EchoSum };
 
-fn echoSchema(c: *Check, t: Ty) Error!Str {
+fn schema(c: *Check, t: Ty, equality: ?m.Loc) Error!Str {
     // A small declaration DAG can expand to an exponential tree. Never
     // pass a partial schema to the runtime if we hit the size limit.
     var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    writeSchema(c, &w, t, null, 0) catch |err| switch (err) {
-        error.WriteFailed => return "X",
+    writeSchema(c, &w, t, null, 0, equality) catch |err| switch (err) {
+        error.WriteFailed => return if (equality) |loc| c.d.fail(loc, "equality schema too large", .{}) else "X",
         else => |e| return e,
     };
     return c.a.dupe(u8, w.buffered());
 }
 
-fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, depth: usize) (Error || std.Io.Writer.Error)!void {
-    if (depth >= 64) return w.writeByte('X');
+fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, depth: usize, equality: ?m.Loc) (Error || std.Io.Writer.Error)!void {
+    if (depth >= 64) return if (equality) |loc| c.d.fail(loc, "equality schema too deep", .{}) else w.writeByte('X');
     if (eq(t.name, "Int")) return w.writeByte('I');
+    if (eq(t.name, "Float")) return w.writeByte('G');
     if (eq(t.name, "Bool")) return w.writeByte('B');
     if (eq(t.name, "String")) return w.writeByte('S');
     if (eq(t.name, "Nil")) return w.writeByte('N');
-    if (eq(t.name, "fn")) return w.print("F{d};", .{t.args.len - 1});
+    if (eq(t.name, "fn")) return if (equality) |loc| c.d.fail(loc, "equality is not defined for functions", .{}) else w.print("F{d};", .{t.args.len - 1});
     if (eq(t.name, "List")) {
         try w.writeByte('L');
-        return writeSchema(c, w, t.args[0], parent, depth + 1);
+        return writeSchema(c, w, t.args[0], parent, depth + 1, equality);
     }
     if (tupleArity(t.name) != null) {
         try w.writeByte('T');
-        for (t.args) |field| try writeSchema(c, w, field, parent, depth + 1);
+        for (t.args) |field| try writeSchema(c, w, field, parent, depth + 1, equality);
         return w.writeByte(';');
     }
     var enclosing = parent;
@@ -654,13 +655,20 @@ fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, dep
     const sum = EchoSum{ .ty = t, .parent = parent };
     if (eq(t.name, "Result")) {
         try w.writeAll("DOk(");
-        try writeSchema(c, w, t.args[0], &sum, depth + 1);
+        try writeSchema(c, w, t.args[0], &sum, depth + 1, equality);
         try w.writeAll(")Error(");
-        try writeSchema(c, w, t.args[1], &sum, depth + 1);
+        try writeSchema(c, w, t.args[1], &sum, depth + 1, equality);
         return w.writeAll(");");
     }
-    const data = c.data.get(t.name) orelse return w.writeByte('X');
-    if (m.nativeHandle(c.mods[data.mod].path, data.decl.name)) return w.writeByte('X');
+    const data = c.data.get(t.name) orelse return if (equality) |loc| c.d.fail(loc, "equality is not defined for {s}", .{t.displayName()}) else w.writeByte('X');
+    const path = c.mods[data.mod].path;
+    if (m.nativeHandle(path, data.decl.name)) {
+        if (equality) |loc| {
+            if (eq(path, "<flint/bytes>")) return w.writeByte('Y');
+            return c.d.fail(loc, "equality is not defined for {s}", .{t.displayName()});
+        }
+        return w.writeByte('X');
+    }
     var sub: Sub = .empty;
     try data.scheme.bind(c.a, &sub, t);
     try w.writeByte('D');
@@ -670,7 +678,7 @@ fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, dep
         const sig = c.scopes[data.mod].values.get(v.name).?.sig;
         for (sig.args[0..v.fields.len], v.fields) |field, ref| {
             if (ref.label.len != 0) try w.print(":{s}:", .{ref.label});
-            try writeSchema(c, w, try c.substitute(field, &sub, true), &sum, depth + 1);
+            try writeSchema(c, w, try c.substitute(field, &sub, true), &sum, depth + 1, equality);
         }
         try w.writeByte(')');
     }
@@ -738,7 +746,7 @@ fn patternTag(p: m.Pattern) ?Str {
 
 fn validGuard(e: Expr) bool {
     return switch (e.data) {
-        .int, .string, .name => true,
+        .int, .float, .string, .name => true,
         .call => |x| std.mem.startsWith(u8, x.name, "access$") and validGuard(x.args[0]),
         .neg => |x| validGuard(x),
         .binary => |x| validGuard(x.lhs) and validGuard(x.rhs),
@@ -866,6 +874,7 @@ const Body = struct {
     fn pattern(b: *Body, p: *const m.Pattern, t: Ty) Error!void {
         const c = b.c;
         const name = switch (p.data) {
+            .float => return c.unify(p.loc, t, try c.atom("Float")),
             .int, .string => return c.unify(p.loc, t, try c.atom(if (p.data == .int) "Int" else "String")),
             .name => |n| if (constructor(n)) n else return b.bind(n, t),
             .constructor => |k| k.name,
@@ -916,14 +925,15 @@ const Body = struct {
         const base = b.locals.items.len;
         defer b.locals.shrinkRetainingCapacity(base);
         if (b.f.decl.constant) switch (e.data) {
-            .int, .string, .name => {},
-            .neg => |x| if (x.data != .int) return c.d.fail(loc, "expected a constant literal", .{}),
+            .int, .float, .string, .name => {},
+            .neg => |x| if (x.data != .int and x.data != .float) return c.d.fail(loc, "expected a constant literal", .{}),
             .call => |x| if (!constructor(x.name) and !eq(x.name, "concat$")) return c.d.fail(loc, "function calls are not allowed in a constant", .{}),
             else => return c.d.fail(loc, "expected a constant expression", .{}),
         };
         switch (e.data) {
             .unsafe_block => |x| return b.expr(x),
             .int => return c.atom("Int"),
+            .float => return c.atom("Float"),
             .string => return c.atom("String"),
             .name => |n| {
                 if (try b.find(n)) |t| return t;
@@ -988,6 +998,7 @@ const Body = struct {
                 return sig;
             },
             .neg => |x| {
+                if (x.data == .float) return c.atom("Float");
                 const t = try c.atom("Int");
                 try c.unify(x.loc, t, try b.expr(x));
                 return t;
@@ -997,15 +1008,16 @@ const Body = struct {
                 const right = try b.expr(x.rhs);
                 if (x.op == .eq or x.op == .ne) {
                     try c.unify(loc, left, right);
-                    if (left.root().rigid) return c.d.fail(loc, "equality is not defined for a generic type variable", .{});
+                    // Choose a schema only after the caller fixes type variables.
+                    try b.f.uses.put(c.a, e, .{ .sig = left });
                     return c.atom("Bool");
                 }
-                const int = try c.atom("Int");
-                try c.unify(x.lhs.loc, int, left);
-                try c.unify(x.rhs.loc, int, right);
+                const number = try c.atom(if (x.op.floatSymbol() != null) "Float" else "Int");
+                try c.unify(x.lhs.loc, number, left);
+                try c.unify(x.rhs.loc, number, right);
                 return switch (x.op) {
-                    .lt, .gt, .le, .ge => c.atom("Bool"),
-                    else => int,
+                    .lt, .gt, .le, .ge, .flt, .fgt, .fle, .fge => c.atom("Bool"),
+                    else => number,
                 };
             },
             .block => |stmts| {
@@ -1185,7 +1197,7 @@ const Instance = struct {
         const loc = e.loc;
         switch (e.data) {
             .unsafe_block => |x| return inst.expr(c, x),
-            .int, .string => return e,
+            .int, .float, .string => return e,
             .name, .lambda => {
                 const use = inst.f.uses.get(e) orelse return e;
                 if (use.target != null and use.target.?.decl.constant) {
@@ -1229,7 +1241,7 @@ const Instance = struct {
                     args[0] = try inst.expr(c, x.args[0]);
                     args[1] = if (x.args.len == 2) try inst.expr(c, x.args[1]) else try c.node(loc, .{ .string = "" });
                     args[2] = try c.node(loc, .{ .string = try fmt(c.a, "{s}:{d}", .{ loc.path, loc.line }) });
-                    args[3] = try c.node(loc, .{ .string = try echoSchema(c, sig) });
+                    args[3] = try c.node(loc, .{ .string = try schema(c, sig, null) });
                     return c.node(loc, .{ .call = .{ .name = x.name, .args = args } });
                 }
                 const constant = use.target != null and use.target.?.decl.constant;
@@ -1246,7 +1258,17 @@ const Instance = struct {
                 return c.node(loc, .{ .call = .{ .name = name, .args = args } });
             },
             .neg => |x| return c.node(loc, .{ .neg = try inst.expr(c, x) }),
-            .binary => |x| return c.node(loc, .{ .binary = .{ .op = x.op, .lhs = try inst.expr(c, x.lhs), .rhs = try inst.expr(c, x.rhs) } }),
+            .binary => |x| {
+                var op = x;
+                if (inst.f.uses.get(e)) |use| {
+                    const t = try c.substitute(use.sig, &inst.sub, true);
+                    if (m.primitive(t.name) == null)
+                        op.schema = .{ .layout = try schema(c, t, loc), .ty = try c.ref(loc, t) };
+                }
+                op.lhs = try inst.expr(c, x.lhs);
+                op.rhs = try inst.expr(c, x.rhs);
+                return c.node(loc, .{ .binary = op });
+            },
             .match => |x| {
                 const value = try inst.expr(c, x.value);
                 const arms = try c.a.dupe(m.Arm, x.arms);
@@ -1279,7 +1301,7 @@ pub const Inferred = std.AutoHashMapUnmanaged([*]const u8, Ty);
 pub fn managed(types: Inferred, name: Str) bool {
     const ty = types.get(name.ptr) orelse return false;
     const t = ty.root();
-    return !t.variable() and !eq(t.name, "Int") and !eq(t.name, "Bool") and !eq(t.name, "Nil");
+    return !t.variable() and m.managed(m.primitive(t.name) orelse return true);
 }
 
 pub fn describe(a: A, types: Inferred, name: Str) !?Str {
@@ -1331,8 +1353,7 @@ fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, 
                 d.original = old.decl.loc;
                 return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
             }
-            if (collection(t.name) != null) return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
-            for ([_]Str{ "Int", "String", "Bool", "Nil", "Result" }) |n| if (eq(n, t.name)) return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
+            if (collection(t.name) != null or m.primitive(t.name) != null or eq(t.name, "Result")) return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
             const params = try a.alloc(Ty, t.params.len);
             for (t.params, params, 0..) |n, *param, j| {
                 for (t.params[0..j]) |prev| if (eq(n, prev)) return d.fail(t.loc, "duplicate type parameter '{s}'", .{n});
@@ -1550,7 +1571,7 @@ test "imported constructors specialize nested patterns, recursion and phantom re
     const out = try lower(a, &d, &.{ main, lib });
     const p = try @import("sema.zig").lower(a, &d, out);
     try std.testing.expectEqual(4, out[1].types.len);
-    const tags = p.types[4].variants[0];
+    const tags = p.types[5].variants[0];
     try std.testing.expect(tags[0] != tags[1]);
     try std.testing.expectEqualStrings("a", lib.types[0].variants[0].fields[0].name);
 }
@@ -1648,6 +1669,29 @@ test "fresh module instances, rigid signatures and monomorphic locals" {
     }
 }
 
+test "cached generic equality tracks variant order even when the type name is unchanged" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    var cache = @import("cache.zig").Cache.init(std.testing.io, false);
+    defer cache.deinit();
+    const source =
+        \\fn same(x: a, y: a) -> Bool { x == y }
+        \\pub fn main() { same(X(1.0), X(2.0)) 0 }
+        \\
+    ;
+    // F and X here are constructor names, not unsupported field codes.
+    for ([_]Str{ "type Tree(a) { Fork(Tree(a), Tree(a)) X(a) }", "type Tree(a) { X(a) Fork(Tree(a), Tree(a)) }" }, [_]Str{ "DFork(R0;R0;)X(G);", "DX(G)Fork(R0;R0;);" }) |decl, layout| {
+        cache.begin(a);
+        const main = try @import("parser.zig").parse(a, &d, "main", "main.fl", try std.mem.concat(a, u8, &.{ source, decl }));
+        const p = try @import("sema.zig").lowerCached(a, &d, try lower(a, &d, &.{main}), &cache);
+        const same = p.functions[1].blocks[0];
+        try std.testing.expectEqualStrings(layout, same.insts[0].op.literal);
+        try std.testing.expectEqualStrings("fl_equal", same.insts[1].op.call.target.foreign);
+    }
+}
+
 test "list patterns specialize per element type without changing cached syntax" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1671,8 +1715,8 @@ test "list patterns specialize per element type without changing cached syntax" 
     defer cache.deinit();
     cache.begin(a);
     const p = try sema.lowerCached(a, &d, try lower(a, &d, &.{ main, lib }), &cache);
-    try std.testing.expectEqual(7, p.types.len); // Four primitives and three list families.
-    for (p.types[4..], 4..) |t, i| {
+    try std.testing.expectEqual(8, p.types.len); // Five primitives and three list families.
+    for (p.types[5..], 5..) |t, i| {
         try std.testing.expectEqual(0, t.variants[0].len);
         try std.testing.expectEqual(2, t.variants[1].len);
         try std.testing.expectEqual(i, t.variants[1][1]);

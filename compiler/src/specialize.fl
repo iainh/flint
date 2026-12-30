@@ -92,11 +92,11 @@ type Record {
   Record(Dict(String, List(Proof)), Dict(String, List(Proof)), Dict(String, core.Fun), List(core.Fun), List(Call))
 }
 type Memo {
-  Build(headers.Index)
+  Build
   Inspect(Dict(String, core.Fun), Result(Record, Nil), List(Edge), List(Call))
 }
 type Work { Work(Dict(String, List(Instance)), List(Job), Int, Memo) }
-type Program { Program(Dict(String, core.Fun), Dict(String, syntax.Module)) }
+type Program { Program(Dict(String, core.Fun), Layout) }
 type Context { Context(Program, Dict(String, core.Ty), List(String)) }
 type Step(a) { Step(a, Work) }
 
@@ -111,16 +111,22 @@ fn distance(stack: List(core.Ty), t: core.Ty, n: Int) -> Result(Int, Nil) {
 }
 
 type Layout { Layout(Dict(String, syntax.Module), Dict(String, headers.Value)) }
-type Schema { Schema(writer.Writer, Int) Overflow }
+type Schema { Schema(writer.Writer, Int, Bool) Invalid(String) }
+
+// Echo can print an opaque placeholder. Equality must reject an unsupported
+// field before emission, even inside a variant not constructed at this site.
+fn opaque(s: Schema, reason: String) -> Schema {
+  case s { Schema(_, _, True) -> Invalid(reason) _ -> append(s, "X") }
+}
 
 // Bound the whole expansion as well as its depth: two fields per level
 // can make even a small acyclic declaration graph exponentially large.
 fn append(s: Schema, text: String) -> Schema {
   case s {
-    Overflow -> Overflow
-    Schema(w, left) -> {
+    Invalid(_) -> s
+    Schema(w, left, comparing) -> {
       let remaining = left - string.byte_length(text)
-      case remaining < 0 { True -> Overflow False -> Schema(writer.write(w, text), remaining) }
+      case remaining < 0 { True -> Invalid("equality schema too large") False -> Schema(writer.write(w, text), remaining, comparing) }
     }
   }
 }
@@ -129,7 +135,7 @@ fn schema_fields(fields: List(core.Ty), names: List(String), s: Schema, emit: fn
   case fields {
     [] -> append(s, ")")
     [field, ..rest] -> case names {
-      [] -> Overflow
+      [] -> Invalid("invalid constructor labels")
       [label, ..tail] -> {
         let prefix = case label { "" -> s _ -> s |> append(":") |> append(label) |> append(":") }
         schema_fields(rest, tail, emit(prefix, field), emit)
@@ -140,18 +146,18 @@ fn schema_fields(fields: List(core.Ty), names: List(String), s: Schema, emit: fn
 
 fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), stack: List(core.Ty), depth: Int, s: Schema) -> Schema {
   case ds {
-    [] -> append(s, "X")
+    [] -> opaque(s, "equality is not defined for this type")
     [syntax.Data(_, id, _, vars, tags, _), ..rest] -> case id == name {
       False -> variants(layout, owner, name, rest, stack, depth, s)
       True -> case stack {
         [core.Con(_, args), .._] -> case bind_args(list.map(vars, core.Var), args, dict.new(key.string())) {
-          Error(_) -> Overflow
+          Error(_) -> Invalid("invalid type arguments")
           Ok(sub) -> {
             // Module order supplies the tags; the header index supplies the
             // constructor's resolved field types, including imported types.
             let values = case layout { Layout(_, table) -> table }
             let data = list.fold(tags, append(s, "D"), fn(acc, tag) { case acc {
-              Overflow -> Overflow
+              Invalid(_) -> acc
               _ -> case tag { syntax.Variant(_, label, _, _) -> case dict.get(values, headers.qualify(owner, label)) {
                 Ok(headers.Value(_, headers.Constructor(_, _), core.Fn(fields, _), names)) -> {
                   let start = acc |> append(label) |> append("(")
@@ -159,13 +165,13 @@ fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), 
                     schema(layout, subst(field, sub), stack, depth, buf)
                   })
                 }
-                _ -> Overflow
+                _ -> Invalid("invalid constructor layout")
               } }
             } })
-            case tags { [] -> append(s, "X") _ -> append(data, ";") }
+            case tags { [] -> opaque(s, "equality is not defined for this type") _ -> append(data, ";") }
           }
         }
-        _ -> Overflow
+        _ -> Invalid("invalid data layout")
       }
     }
   }
@@ -173,19 +179,22 @@ fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), 
 
 fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schema) -> Schema {
   case s {
-    Overflow -> Overflow
-    _ -> case depth {
-      0 -> append(s, "X")
+    Invalid(_) -> s
+    Schema(_, _, comparing) -> case depth {
+      0 -> opaque(s, "equality schema too deep")
       _ -> case t {
         core.Con("Int", []) -> append(s, "I")
+        core.Con("Float", []) -> append(s, "G")
         core.Con("Bool", []) -> append(s, "B")
         core.Con("String", []) -> append(s, "S")
         core.Con("Nil", []) -> append(s, "N")
-        core.Con("flint/bytes.Bytes", _) -> append(s, "X")
-        core.Con("flint/writer.Writer", _) -> append(s, "X")
-        core.Con("flint/task.Scope", _) -> append(s, "X")
-        core.Con("flint/task.Handle", _) -> append(s, "X")
-        core.Fn(args, _) -> s |> append("F") |> append(int.to_string(headers.length(args))) |> append(";")
+        core.Con("flint/bytes.Bytes", _) -> append(s, case comparing { True -> "Y" False -> "X" })
+        core.Con("flint/writer.Writer", _) | core.Con("flint/task.Scope", _) | core.Con("flint/task.Handle", _) ->
+          opaque(s, "equality is not defined for native handles")
+        core.Fn(args, _) -> case comparing {
+          True -> Invalid("equality is not defined for functions")
+          False -> s |> append("F") |> append(int.to_string(headers.length(args))) |> append(";")
+        }
         core.Con("List", [a]) -> schema(layout, a, stack, depth - 1, append(s, "L"))
         core.Con(name, args) -> case string.starts_with(name, "Tuple$") {
           True -> append(list.fold(args, append(s, "T"), fn(buf, a) { schema(layout, a, stack, depth - 1, buf) }), ";")
@@ -196,14 +205,14 @@ fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schem
               case parts {
                 [owner, id] -> case layout { Layout(modules, _) -> case dict.get(modules, owner) {
                   Ok(syntax.Module(_, _, ds, _)) -> variants(layout, owner, id, ds, [t, ..stack], depth - 1, s)
-                  _ -> append(s, "X")
+                  _ -> opaque(s, "equality is not defined for this type")
                 } }
-                _ -> append(s, "X")
+                _ -> opaque(s, "equality is not defined for this type")
               }
             }
           }
         }
-        _ -> append(s, "X")
+        _ -> opaque(s, "equality is not defined for this type")
       }
     }
   }
@@ -218,10 +227,10 @@ fn echo_args(ctx: Context, work: Work, loc: syntax.Loc, t: core.Ty, value: core.
   let line = case loc { syntax.Loc(l, _) -> int.to_string(l) }
   let location = "src/" |> string.concat(path) |> string.concat(".fl:") |> string.concat(line)
   let description = case work {
-    Work(_, _, _, Build(headers.Index(_, values))) -> case ctx { Context(Program(_, modules), _, _) ->
-      case schema(Layout(modules, values), t, [], 64, Schema(writer.new(), 4096)) {
-        Schema(w, _) -> writer.finish(w)
-        Overflow -> "X"
+    Work(_, _, _, Build) -> case ctx { Context(Program(_, layout), _, _) ->
+      case schema(layout, t, [], 64, Schema(writer.new(), 4096, False)) {
+        Schema(w, _, _) -> writer.finish(w)
+        Invalid(_) -> "X"
       }
     }
     // Editor inspection verifies the signature but never emits code.
@@ -241,7 +250,7 @@ fn find(xs: List(Instance), sig: core.Ty) -> Result(String, Nil) {
 }
 
 fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(String), String) {
-  case ctx { Context(Program(fs, modules), _, path) -> case dict.get(fs, name) {
+  case ctx { Context(Program(fs, Layout(modules, _)), _, path) -> case dict.get(fs, name) {
     // Only missing standard functions are intrinsics. Source functions
     // such as flint/list.map go through exactly the same queue as user code.
     Error(_) -> case sig {
@@ -295,11 +304,17 @@ fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(
   } }
 }
 
+fn trace(work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Work {
+  case work {
+    Work(seen, jobs, id, Inspect(base, record, edges, calls)) ->
+      Work(seen, jobs, id, Inspect(base, record, edges, [Call(loc, name, sig), ..calls]))
+    _ -> work
+  }
+}
+
 fn reference(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Result(Step(String), String) {
   case request(ctx, work, name, sig) {
-    Ok(Step(symbol, Work(seen, jobs, id, Inspect(base, record, edges, calls)))) ->
-      Ok(Step(symbol, Work(seen, jobs, id, Inspect(base, record, edges, [Call(loc, name, sig), ..calls]))))
-    Ok(step) -> Ok(step)
+    Ok(Step(symbol, next)) -> Ok(Step(symbol, trace(next, loc, name, sig)))
     Error(reason) -> Error(located(ctx, loc, reason))
   }
 }
@@ -314,15 +329,13 @@ fn located(ctx: Context, loc: syntax.Loc, reason: String) -> String {
   }
 }
 
-// src/sema.zig compares the four built-in scalar types after resolving
-// each instance. An inferred operand can be an Int at one call and a List
-// at another, so checking the generic body alone would reject both.
-fn comparable(op: syntax.Op, t: core.Ty) -> Bool {
-  case op {
-    syntax.Eq -> verify.primitive(t)
-    syntax.Ne -> verify.primitive(t)
-    _ -> True
-  }
+// A generic comparison can use scalar instructions at one call and a
+// recursive layout at another. Never pass a partial layout to fl_equal.
+fn comparison(ctx: Context, loc: syntax.Loc, t: core.Ty) -> Result(String, String) {
+  case ctx { Context(Program(_, layout), _, _) -> case schema(layout, t, [], 64, Schema(writer.new(), 4096, True)) {
+    Invalid(reason) -> Error(located(ctx, loc, reason))
+    Schema(w, _, _) -> Ok(writer.finish(w))
+  } }
 }
 
 // Traverse children left to right, passing newly reserved names to the
@@ -397,9 +410,21 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
         use lhs <- result.try(expr(ctx, work, x))
         case lhs { Step(a, w) -> {
           use rhs <- result.try(expr(ctx, w, y))
-          case rhs { Step(b, next) -> case comparable(op, core.ty(a)) {
-            True -> done(core.Binary(op, a, b), next)
-            False -> Error(located(ctx, loc, "equality is not defined for this type"))
+          case rhs { Step(b, next) -> case op {
+            syntax.Eq | syntax.Ne -> case verify.primitive(core.ty(a)) {
+              True -> done(core.Binary(op, a, b), next)
+              False -> {
+                use description <- result.try(comparison(ctx, loc, core.ty(a)))
+                let text = core.Expr(loc, core.Con("String", []), core.Text(description))
+                let call = core.Direct("equal$", [a, b, text])
+                let result_node = case op {
+                  syntax.Ne -> core.Binary(syntax.Eq, core.Expr(loc, out, call), core.Expr(loc, out, core.Number(0)))
+                  _ -> call
+                }
+                done(result_node, trace(next, loc, "equal$", core.ty(a)))
+              }
+            }
+            _ -> done(core.Binary(op, a, b), next)
           } }
         } }
       }
@@ -438,6 +463,10 @@ fn lookup(xs: List(Proof), sig: core.Ty) -> Result(List(Call), Nil) {
 fn replay(ctx: Context, work: Work, calls: List(Call)) -> Result(Work, String) {
   case calls {
     [] -> Ok(work)
+    [Call(loc, "equal$", t), ..rest] -> case comparison(ctx, loc, t) {
+      Error(e) -> Error(e)
+      Ok(_) -> replay(ctx, work, rest)
+    }
     [Call(loc, name, sig), ..rest] -> case request(ctx, work, name, sig) {
       Error(e) -> Error(located(ctx, loc, e))
       Ok(Step(_, next)) -> replay(ctx, next, rest)
@@ -452,6 +481,7 @@ fn save(record: Record, name: String, sig: core.Ty, calls: List(Call)) -> Record
     let checks = list.fold(calls, workers, fn(acc, c) { case c { Call(_, target, _) -> case target {
       "flint/task.map" -> [c, ..acc]
       "flint/task.map_limit" -> [c, ..acc]
+      "equal$" -> [c, ..acc]
       _ -> acc
     } } })
     Record(old, proofs, verified, fresh, checks)
@@ -565,8 +595,8 @@ fn start(program: Program, library: Bool, initial: Work) -> Result(Step(List(cor
 
 pub fn run(functions: List(core.Fun), modules: Dict(String, syntax.Module), declarations: headers.Index) -> Result(List(core.Fun), String) {
   use fs <- result.try(verify.index(functions))
-  let program = Program(fs, modules)
-  use reached <- result.try(start(program, False, Work(dict.new(key.string()), [], 0, Build(declarations))))
+  let program = case declarations { headers.Index(_, values) -> Program(fs, Layout(modules, values)) }
+  use reached <- result.try(start(program, False, Work(dict.new(key.string()), [], 0, Build)))
   case reached { Step(rev, work) -> {
     use all <- result.try(unreachable(program, functions, work, rev))
     case all { Step(done, _) -> {
@@ -655,9 +685,9 @@ fn reuse(program: Program, base: Dict(String, core.Fun), edits: List(core.Fun), 
 // A cache also accepts a superset of the old dependency-closed base, if
 // all old modules (including stdlib) and their resolution are unchanged.
 // A new partition retains proofs but rebuilds reachability and signatures.
-pub fn inspect(project: List(syntax.Module), stable: List(syntax.Module), base: Dict(String, core.Fun), edits: List(core.Fun), modules: Dict(String, syntax.Module), library: Bool, cache: Cache) -> Result(Cache, String) {
+pub fn inspect(project: List(syntax.Module), stable: List(syntax.Module), base: Dict(String, core.Fun), edits: List(core.Fun), modules: Dict(String, syntax.Module), declarations: headers.Index, library: Bool, cache: Cache) -> Result(Cache, String) {
   use fs <- result.try(verify.extend_index(base, edits))
-  let program = Program(fs, modules)
+  let program = case declarations { headers.Index(_, values) -> Program(fs, Layout(modules, values)) }
   let names = fn(acc, m) { case m { syntax.Module(name, _, _, _) -> [name, ..acc] } }
   let order = list.fold(stable, [case library { True -> ":lib" False -> ":main" }, ..list.fold(project, [], names)], names)
   let hit = case cache {

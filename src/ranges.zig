@@ -63,7 +63,7 @@ fn arithmetic(p: *Proof, op: m.Binary, x: Range, y: Range) Range {
             // both exclude MIN/-1, even though Flint defines MIN % -1 as 0.
             p.safe = y.excludesZero() and !(l == min and a <= -1 and b >= -1);
             p.unsigned = l >= 0 and a > 0;
-            if (a == 0 and b == 0) return .{};
+            if (a == 0 and b == 0) return .{ .lo = 0, .hi = 0 };
             if (op == .rem) {
                 // Truncating remainder has the dividend's sign or is zero,
                 // and its magnitude is bounded by |x| and strictly by |y|.
@@ -72,8 +72,8 @@ fn arithmetic(p: *Proof, op: m.Binary, x: Range, y: Range) Range {
             }
             // Division is monotone in each operand for a fixed sign of the
             // other. Include the inner endpoints on either side of zero.
-            var lo: i128 = max;
-            var hi: i128 = min;
+            var lo: i128 = if (y.excludesZero()) max else 0;
+            var hi: i128 = if (y.excludesZero()) min else 0;
             for ([_]i128{ a, -1, 1, b }) |d| {
                 if (d == 0 or d < a or d > b) continue;
                 lo = @min(lo, @divTrunc(l, d), @divTrunc(h, d));

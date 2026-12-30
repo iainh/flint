@@ -95,9 +95,9 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                             // Their ABI consumes copies of Core's borrowed inputs.
                             inline for (.{
                                 .{"writer_new"},
-                                .{ "int_random", "array_length", "bytes_from_string", "bytes_to_string", "bytes_from_list", "bytes_length", "string_byte_length", "string_reverse", "string_hash", "writer_finish", "path_basename", "path_dirname" },
-                                .{ "array_new", "array_new_managed", "array_get", "bytes_get", "bytes_decode", "string_drop_start", "string_drop_end", "string_starts_with", "suffix", "string_ends_with", "string_find", "string_split", "writer_write", "path_join" },
-                                .{ "array_set", "array_set_or_keep", "bytes_get_or", "bytes_slice", "bytes_slice_utf8_or_empty", "string_slice" },
+                                .{ "float_neg", "float_ceiling", "float_literal_bits", "int_random", "array_length", "bytes_from_string", "bytes_to_string", "bytes_from_list", "bytes_length", "string_byte_length", "string_reverse", "string_hash", "writer_finish", "path_basename", "path_dirname" },
+                                .{ "float_add", "float_sub", "float_mul", "float_div", "float_lt", "float_le", "float_gt", "float_ge", "float_eq", "float_ne", "array_new", "array_new_managed", "array_get", "bytes_get", "bytes_decode", "string_drop_start", "string_drop_end", "string_starts_with", "suffix", "string_ends_with", "string_find", "string_split", "writer_write", "path_join" },
+                                .{ "equal", "array_set", "array_set_or_keep", "bytes_get_or", "bytes_slice", "bytes_slice_utf8_or_empty", "string_slice" },
                                 .{"echo"},
                             }, 0..) |names, arity| {
                                 const Fn = switch (arity) {
@@ -159,8 +159,8 @@ fn arithmetic(op: m.Binary, x: i128, y: i128, loc: m.Loc) i64 {
         .add => x + y,
         .sub => x - y,
         .mul => x * y,
-        .div => if (y == 0) trap(loc, "division by zero") else @divTrunc(x, y),
-        .rem => if (y == 0) trap(loc, "remainder by zero") else @rem(x, y),
+        .div => if (y == 0) 0 else @divTrunc(x, y),
+        .rem => if (y == 0) 0 else @rem(x, y),
         .eq => @intFromBool(x == y),
         .ne => @intFromBool(x != y),
         .lt => @intFromBool(x < y),

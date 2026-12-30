@@ -392,6 +392,10 @@ fn example() {
 
 `name:` is shorthand for `name: name`. Put positional arguments first. Labelled arguments can follow in any order, but Flint evaluates them in declaration order. An update evaluates its base once and leaves the original unchanged. In a pattern, `..` skips the remaining fields. Tuple indices start at zero, so the example returns `5`.
 
+`Int` ranges from −9,223,372,036,854,775,808 to 9,223,372,036,854,775,807. Write `1_000`, `0b1111`, `0o17` or `0xF`. Out-of-range literals fail to compile and integer overflow traps at runtime. `Float` uses IEEE 754 binary64. Write a decimal point even with an exponent (`3.0e-4`) and use dotted operators such as `+.`, `*.`, `/.` and `<=.`. Import `flint/float` for `float.max` and `float.ceiling`. The operators `/`, `%` and `/.` return zero for a zero divisor. Use `int.remainder` to get `Error(Nil)` instead.
+
+`==` and `!=` compare the contents of lists, tuples, records and variants, including nested values. `-0.0 == 0.0` is true. Functions and native handles have no structural equality, even inside a record.
+
 `int.parse` returns `Result(Int, Nil)`. Use `result.unwrap(int.parse(text), 0)` for a default or match `Error(Nil)` to report a problem. `string.drop_start`, `string.drop_end` and `string.reverse` count Unicode grapheme clusters, so combining accents stay with their letters. `string.byte_length` and `string.slice` still use bytes.
 
 Use `let #(code, path) = response` to unpack a tuple. A `let` pattern must match every possible value of its type. For patterns that can fail, use `case`:

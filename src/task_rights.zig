@@ -92,7 +92,7 @@ const Check = struct {
                 try c.ordinary(p.loc, k.name);
                 for (k.args) |arg| try c.pattern(arg);
             },
-            .int, .string => {},
+            .int, .float, .string => {},
         }
     }
 
@@ -155,7 +155,7 @@ const Check = struct {
 
     fn expr(c: *Check, e: *const m.Expr) Error!void {
         switch (e.data) {
-            .int, .string => {},
+            .int, .float, .string => {},
             .name => |name| try c.ordinary(e.loc, name),
             .neg, .unsafe_block => |inner| try c.expr(inner),
             .binary => |b| {

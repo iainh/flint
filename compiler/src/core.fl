@@ -29,7 +29,7 @@ pub type Node {
   Closure(List(Expr), List(Param), Expr)
 }
 pub type Arm { Arm(Pat, Expr) }
-pub type Pat { Bind(String, Ty) Exact(Int) Literal(String) Prefix(String, String) Tag(Int, List(Pat)) Alias(Pat, Pat) }
+pub type Pat { Bind(String, Ty) Exact(Int) Floating(Int) Literal(String) Prefix(String, String) Tag(Int, List(Pat)) Alias(Pat, Pat) }
 
 pub fn ty(e: Expr) -> Ty { case e { Expr(_, t, _) -> t } }
 

@@ -216,8 +216,7 @@ fn lambda(env: Env, state: State, at: syntax.Loc, ps: List(syntax.Param), ret: s
 }
 
 fn binary(env: Env, state: State, at: syntax.Loc, op: syntax.Op, x: core.Expr, y: core.Expr) -> Result(Checked(core.Expr), String) {
-  let number = core.Con("Int", [])
-  let boolean = core.Con("Bool", [])
+  let number = core.Con(syntax.operand_type(op), [])
   let equality = case op { syntax.Eq -> True syntax.Ne -> True _ -> False }
   use next <- result.try(case equality {
     True -> constrain(env, state, at, core.ty(x), core.ty(y))
@@ -226,12 +225,8 @@ fn binary(env: Env, state: State, at: syntax.Loc, op: syntax.Op, x: core.Expr, y
       constrain(env, first, right, number, u)
     } } }
   })
-  let after = case equality {
-    False -> next
-    True -> case next { State(n, s) -> State(n, unify.equality(s, at, core.ty(x))) }
-  }
-  let t = case op { syntax.Add -> number syntax.Sub -> number syntax.Mul -> number syntax.Div -> number syntax.Rem -> number _ -> boolean }
-  Ok(Checked(core.Expr(at, t, core.Binary(op, x, y)), after))
+  let t = core.Con(syntax.result_type(op), [])
+  Ok(Checked(core.Expr(at, t, core.Binary(op, x, y)), next))
 }
 
 // Collect the bindings before nesting them. A frame per statement would
@@ -276,6 +271,10 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
     syntax.PInt(at, i) -> {
       use next <- result.try(constrain(env, state, at, t, core.Con("Int", [])))
       Ok(Pattern(core.Exact(i), coverage.Tag(0, 0, []), ps, next))
+    }
+    syntax.PFloat(at, bits) -> {
+      use next <- result.try(constrain(env, state, at, t, core.Con("Float", [])))
+      Ok(Pattern(core.Floating(bits), coverage.Tag(0, 0, []), ps, next))
     }
     syntax.PString(at, text) -> {
       use next <- result.try(constrain(env, state, at, t, core.Con("String", [])))
@@ -356,6 +355,7 @@ fn fields(env: Env, state: State, tag: Int, count: Int, args: List(syntax.Patter
 fn valid_guard(e: syntax.Expr) -> Bool {
   case e {
     syntax.Integer(_, _) -> True
+    syntax.Floating(_, _) -> True
     syntax.Text(_, _) -> True
     syntax.Name(_, _) -> True
     syntax.Call(_, "field$", [x, _]) -> valid_guard(x)
@@ -488,6 +488,7 @@ fn update(env: Env, state: State, at: syntax.Loc, name: String, base: syntax.Exp
 fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), String) {
   case e {
     syntax.Integer(at, i) -> Ok(Checked(core.Expr(at, core.Con("Int", []), core.Number(i)), state))
+    syntax.Floating(at, bits) -> Ok(Checked(core.Expr(at, core.Con("Float", []), core.Number(bits)), state))
     syntax.Text(at, text) -> Ok(Checked(core.Expr(at, core.Con("String", []), core.Text(text)), state))
     syntax.Unsafe(_, x) -> expr(env, state, x)
     syntax.Name(at, name) -> case selection(env, at, name) {
@@ -526,7 +527,7 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     syntax.Neg(at, x) -> case expr(env, state, x) {
       Error(error) -> Error(error)
       Ok(Checked(y, next)) -> {
-        let number = core.Con("Int", [])
+        let number = case x { syntax.Floating(_, _) -> core.Con("Float", []) _ -> core.Con("Int", []) }
         use solved <- result.try(constrain(env, next, syntax.expr_loc(x), number, core.ty(y)))
         Ok(Checked(core.Expr(at, number, core.Neg(y)), solved))
       }
@@ -576,8 +577,10 @@ fn selection(env: Env, at: syntax.Loc, name: String) -> Result(syntax.Expr, Nil)
 fn constant(env: Env, e: syntax.Expr) -> Result(Nil, String) {
   case env { Env(index, scope, _, group, _) -> case e {
     syntax.Integer(_, _) -> Ok(Nil)
+    syntax.Floating(_, _) -> Ok(Nil)
     syntax.Text(_, _) -> Ok(Nil)
     syntax.Neg(_, syntax.Integer(_, _)) -> Ok(Nil)
+    syntax.Neg(_, syntax.Floating(_, _)) -> Ok(Nil)
     syntax.Name(at, name) -> case set.contains(group, name) {
       True -> Error(problem(env, at, string.concat("cyclic constant: ", name)))
       False -> case selection(env, at, name) {
@@ -601,10 +604,7 @@ fn constant(env: Env, e: syntax.Expr) -> Result(Nil, String) {
 
 fn functions(index: headers.Index, scope: headers.Scope, group: Set(String), items: List(syntax.Function), state: State, acc: List(core.Fun)) -> Result(Checked(List(core.Fun)), String) {
   case items {
-    [] -> case state { State(_, s) -> case unify.validate(s) {
-      Ok(_) -> Ok(Checked(acc, state))
-      Error(at) -> Error(headers.issue(scope, at, "equality is not defined for this type"))
-    } }
+    [] -> Ok(Checked(acc, state))
     [syntax.Function(at, name, _, _, ps, _, body), ..rest] -> case headers.lookup(index, scope, at, name) {
       Error(e) -> Error(e)
       Ok(headers.Value(_, target, core.Fn(ts, ret), _)) -> {

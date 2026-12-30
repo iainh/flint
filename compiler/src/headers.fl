@@ -378,7 +378,7 @@ fn collect(index: Index, modules: List(syntax.Module), first: Bool) -> Result(In
 }
 
 pub fn build(modules: List(syntax.Module)) -> Result(Index, String) {
-  let scalars = list.fold(["Int", "Bool", "Nil", "String"], dict.new(key.string()), fn(acc, name) {
+  let scalars = list.fold(["Int", "Float", "Bool", "Nil", "String"], dict.new(key.string()), fn(acc, name) {
     dict.insert(acc, name, Data(True, 0, Nominal([])))
   })
   let data = dict.insert(scalars, "Array", Data(True, 1, Nominal([])))

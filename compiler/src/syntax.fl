@@ -103,13 +103,24 @@ pub fn type_argument(vars: List(String), args: List(a), name: String) -> Result(
 
 pub type Pattern {
   PInt(Loc, Int)
+  PFloat(Loc, Int)
   PString(Loc, String)
   PName(Loc, String)
   Constructor(Loc, String, List(Pattern))
 }
-pub type Op { Eq Ne Lt Le Gt Ge Add Sub Mul Div Rem }
+pub type Op { Eq Ne Lt Le Gt Ge Add Sub Mul Div Rem FAdd FSub FMul FDiv FLt FLe FGt FGe }
+
+pub fn operand_type(op: Op) -> String {
+  case op { FAdd | FSub | FMul | FDiv | FLt | FLe | FGt | FGe -> "Float" _ -> "Int" }
+}
+
+pub fn result_type(op: Op) -> String {
+  case op { Add | Sub | Mul | Div | Rem | FAdd | FSub | FMul | FDiv -> operand_type(op) _ -> "Bool" }
+}
+
 pub type Expr {
   Integer(Loc, Int)
+  Floating(Loc, Int)
   Text(Loc, String)
   Name(Loc, String)
   Call(Loc, String, List(Expr))
@@ -135,6 +146,7 @@ pub fn loc(ts: lexer.Cursor) -> Loc {
 pub fn expr_loc(e: Expr) -> Loc {
   case e {
     Integer(at, _) -> at
+    Floating(at, _) -> at
     Text(at, _) -> at
     Name(at, _) -> at
     Call(at, _, _) -> at

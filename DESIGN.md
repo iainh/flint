@@ -1122,9 +1122,9 @@ Read [column text and its byte length](https://www.sqlite.org/c3ref/column_blob.
 
 ### Compare backends at arithmetic boundaries
 
-Signed `Int` addition, subtraction, multiplication and negation trap on overflow. Division truncates towards zero and traps on zero or the minimum `Int` divided by −1. These semantics are mandatory in development and release, even when a later operation would bring the result back into range. The compiler may remove a check it proves redundant. Section 6's proposed switch to disable checks doesn't apply. Test both backends and modes at each boundary and its nearest valid neighbour, with optional diagnostics off as well as on.
+Signed `Int` addition, subtraction, multiplication and negation trap on overflow. Division truncates towards zero and traps on the minimum `Int` divided by −1. These semantics are mandatory in development and release, even when a later operation would bring the result back into range. The compiler may remove a check it proves redundant. Section 6's proposed switch to disable checks doesn't apply. Test both backends and modes at each boundary and its nearest valid neighbour, with optional diagnostics off as well as on.
 
-Remainder (`%`) follows truncating division: −7 % 3 is −1. A zero divisor traps. The minimum `Int` modulo −1 is zero. Handle that pair before emitting x86-64 `idiv` or LLVM `srem` so an unrepresentable quotient doesn't break a representable remainder.
+Remainder (`%`) follows truncating division: −7 % 3 is −1. A zero divisor gives zero for `/`, `%` and `/.`, including negative floating-point zero. Both operands still evaluate. The minimum `Int` modulo −1 is zero. Handle that pair before emitting x86-64 `idiv` or LLVM `srem` so an unrepresentable quotient doesn't break a representable remainder.
 
 For `amount * 15 / 100`, check multiplication even if the final result would fit. The section 13 emitter used `imul`, `jo` and `idiv`. Separate LLVM IR used [`llvm.smul.with.overflow.i64`](https://llvm.org/docs/LangRef.html#arithmetic-with-overflow-intrinsics), a conditional trap and `sdiv`. At `-O2`, LLVM replaced division by 100 with multiplication and shifts but kept the overflow branch.
 

@@ -209,10 +209,6 @@ const Encoder = struct {
         e.patch(ok, e.pos());
     }
     fn divide(e: Encoder, rem: bool) !void {
-        try e.bytes(&.{ 0x48, 0x85, 0xc9 }); // test rcx,rcx
-        const nonzero = try e.branch(&.{ 0x0f, 0x85 });
-        try e.trap(if (rem) "remainder by zero" else "division by zero");
-        e.patch(nonzero, e.pos());
         // IDIV raises #DE for MIN/-1 even when only the remainder is
         // wanted. Reduce all divisions by -1 to checked negation or zero.
         try e.bytes(&.{ 0x48, 0x83, 0xf9, 0xff });
@@ -220,8 +216,14 @@ const Encoder = struct {
         if (rem) try e.bytes(&.{ 0x31, 0xc0 }) else try e.checked(&.{ 0x48, 0xf7, 0xd8 });
         const done = try e.branch(&.{0xe9});
         e.patch(ordinary, e.pos());
+        try e.bytes(&.{ 0x48, 0x85, 0xc9 }); // test rcx,rcx
+        const nonzero = try e.branch(&.{ 0x0f, 0x85 });
+        try e.bytes(&.{ 0x31, 0xc0 }); // xor eax,eax
+        const zero = try e.branch(&.{0xe9});
+        e.patch(nonzero, e.pos());
         try e.bytes(&.{ 0x48, 0x99, 0x48, 0xf7, 0xf9 }); // cqo; idiv rcx
         if (rem) try e.bytes(&.{ 0x48, 0x89, 0xd0 });
+        e.patch(zero, e.pos());
         e.patch(done, e.pos());
     }
 
@@ -403,7 +405,7 @@ const Encoder = struct {
 // includes ownership, but a box crosses the boundary as one pointer. Only
 // code inspecting or constructing it depends on its tags and field layouts.
 fn shape(t: m.Ty) u8 {
-    return @intCast(@min(t, m.string + 1));
+    return @intCast(@min(t, m.float + 1));
 }
 
 fn abi(w: *std.Io.Writer, f: m.Function) !void {
@@ -429,7 +431,7 @@ fn layout(w: *std.Io.Writer, ty: m.Type) !void {
 fn fragmentKey(a: Allocator, p: m.Program, f: m.Function) !m.Str {
     var buf = std.Io.Writer.Allocating.init(a);
     const w = &buf.writer;
-    try w.writeAll("native-v3:" ++ cpu.abi_id ++ ":");
+    try w.writeAll("native-v4:" ++ cpu.abi_id ++ ":");
     try abi(w, f);
     try w.writeInt(u32, @intCast(f.values.len), .little);
     for (f.values) |t| try w.writeByte(shape(t));
@@ -509,17 +511,17 @@ test "box layout belongs to its constructor, not the forwarding caller's ABI" {
     var cache = Cache.init(std.testing.io, false);
     defer cache.deinit();
     const loc = m.Loc{ .path = "box.fl", .line = 1, .column = 1 };
-    var types = [_]m.Type{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Box", .variants = &.{&.{}} } };
+    var types = [_]m.Type{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Float" }, .{ .name = "Box", .variants = &.{&.{}} } };
     const p = m.Program{ .stage = .owned, .types = &types, .functions = &.{
-        .{ .symbol = "box", .result = 4, .values = &.{4}, .blocks = &.{.{ .loc = loc, .insts = &.{
+        .{ .symbol = "box", .result = 5, .values = &.{5}, .blocks = &.{.{ .loc = loc, .insts = &.{
             .{ .loc = loc, .out = 0, .op = .{ .make = .{ .tag = 0, .args = &.{} } } },
         }, .term = .{ .ret = 0 } }} },
-        .{ .symbol = "forward", .result = 4, .values = &.{4}, .blocks = &.{.{ .loc = loc, .insts = &.{
+        .{ .symbol = "forward", .result = 5, .values = &.{5}, .blocks = &.{.{ .loc = loc, .insts = &.{
             .{ .loc = loc, .out = 0, .op = .{ .call = .{ .target = .{ .function = 0 }, .args = &.{} } } },
         }, .term = .{ .ret = 0 } }} },
     } };
     _ = try emitCached(a, p, &cache);
-    types[4].variants = &.{ &.{}, &.{m.string} };
+    types[5].variants = &.{ &.{}, &.{m.string} };
     cache.begin(a);
     try std.testing.expectEqualSlices(u8, try emit(a, p), try emitCached(a, p, &cache));
     try std.testing.expectEqual(1, cache.generations.items.len);
@@ -608,10 +610,10 @@ test "packed functions share immutable strings and fieldless boxes by value" {
     const second = m.Inst{ .loc = loc, .out = 0, .op = .{ .make = .{ .tag = 1, .args = &.{} } } };
     var functions: [5]m.Function = undefined;
     inline for (&functions, .{ "text1", "first", "second", "text2", "again" }, .{ text, first, second, text, first }) |*f, name, inst| {
-        const ty: m.Ty = if (inst.op == .literal) m.string else 4;
+        const ty: m.Ty = if (inst.op == .literal) m.string else 5;
         f.* = .{ .symbol = name, .result = ty, .values = &.{ty}, .blocks = &.{.{ .loc = loc, .insts = &.{inst}, .term = .{ .ret = 0 } }} };
     }
-    const p = m.Program{ .stage = .owned, .types = &.{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Box", .variants = &.{ &.{}, &.{} } } }, .functions = &functions };
+    const p = m.Program{ .stage = .owned, .types = &.{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Float" }, .{ .name = "Box", .variants = &.{ &.{}, &.{} } } }, .functions = &functions };
     var cache = Cache.init(std.testing.io, false);
     defer cache.deinit();
     _ = try emitCached(a, p, &cache);

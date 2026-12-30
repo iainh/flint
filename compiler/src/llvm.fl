@@ -249,19 +249,25 @@ fn overflow(g: Gen, s: Scope, loc: syntax.Loc, op: String, a: String, b: String)
 }
 
 // LLVM LangRef: sdiv and srem are undefined for a zero divisor and for
-// MIN/-1. The quotient must trap. The remainder is zero, so divide by one.
+// MIN/-1. Select a safe divisor before either instruction; a zero divisor
+// yields zero, while MIN/-1 traps only for the quotient.
 fn division(g: Gen, s: Scope, loc: syntax.Loc, op: String, a: String, b: String) -> Value {
-  let reason = case op { "div" -> "@.div_zero" _ -> "@.rem_zero" }
   case assign(g, join(["icmp eq i64 ", b, ", 0"])) {
-    Value(out, zero) -> case assign(check(out, s, loc, zero, reason), join(["icmp eq i64 ", b, ", -1"])) {
+    Value(out, zero) -> case assign(out, join(["icmp eq i64 ", b, ", -1"])) {
       Value(next, minus) -> case op {
         "div" -> case assign(next, join(["icmp eq i64 ", a, ", -9223372036854775808"])) {
           Value(more, min) -> case assign(more, join(["and i1 ", min, ", ", minus])) {
-            Value(end, bad) -> assign(check(end, s, loc, bad, "@.overflow"), join(["sdiv i64 ", a, ", ", b]))
+            Value(end, bad) -> case assign(check(end, s, loc, bad, "@.overflow"), join(["select i1 ", zero, ", i64 1, i64 ", b])) {
+              Value(safe, divisor) -> case assign(safe, join(["sdiv i64 ", a, ", ", divisor])) {
+                Value(done, q) -> assign(done, join(["select i1 ", zero, ", i64 0, i64 ", q]))
+              }
+            }
           }
         }
-        _ -> case assign(next, join(["select i1 ", minus, ", i64 1, i64 ", b])) {
-          Value(end, divisor) -> assign(end, join(["srem i64 ", a, ", ", divisor]))
+        _ -> case assign(next, join(["or i1 ", zero, ", ", minus])) {
+          Value(more, special) -> case assign(more, join(["select i1 ", special, ", i64 1, i64 ", b])) {
+            Value(end, divisor) -> assign(end, join(["srem i64 ", a, ", ", divisor]))
+          }
         }
       }
     }
@@ -306,6 +312,19 @@ fn binary(g: Gen, s: Scope, loc: syntax.Loc, op: syntax.Op, a: String, b: String
   }
 }
 
+fn float_binary(g: Gen, op: syntax.Op, a: String, b: String) -> Value {
+  let name = case op {
+    syntax.FAdd -> "fl_float_add" syntax.FSub -> "fl_float_sub"
+    syntax.FMul -> "fl_float_mul" syntax.FDiv -> "fl_float_div"
+    syntax.FLt -> "fl_float_lt" syntax.FLe -> "fl_float_le"
+    syntax.FGt -> "fl_float_gt" syntax.FGe -> "fl_float_ge"
+    syntax.Eq -> "fl_float_eq" syntax.Ne -> "fl_float_ne"
+    _ -> ""
+  }
+  let callee = string.concat("@", name)
+  call(once(g, name, join(["declare i64 ", callee, "(i64, i64)"])), callee, [a, b])
+}
+
 fn guard(g: Gen, x: String, expected: String, miss: String) -> Gen {
   case assign(g, join(["icmp eq i64 ", x, ", ", expected])) {
     Value(out, cond) -> case fresh(out, "yes") {
@@ -324,6 +343,9 @@ fn pattern(g: Gen, p: core.Pat, x: String, tag: String, miss: String, acc: List(
       Bindings(out, names) -> pattern(out, alias, x, tag, miss, names)
     }
     core.Exact(n) -> Bindings(guard(g, x, num(n), miss), acc)
+    core.Floating(bits) -> case float_binary(g, syntax.Eq, x, num(bits)) {
+      Value(end, eq) -> Bindings(guard(end, eq, "1", miss), acc)
+    }
     core.Literal(text) -> case constant(g, text, True) {
       Value(out, v) -> case call(out, "@fl_str_eq_borrow", [x, v]) {
         Value(end, eq) -> Bindings(guard(end, eq, "1", miss), acc)
@@ -564,12 +586,18 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         }
         _ -> case expr(g, s, a, False) {
           Value(out, x) -> case expr(out, s, b, False) {
-            Value(end, y) -> binary(end, s, loc, op, x, y)
+            Value(end, y) -> case core.ty(a) {
+              core.Con("Float", []) -> float_binary(end, op, x, y)
+              _ -> binary(end, s, loc, op, x, y)
+            }
           }
         }
       }
       core.Neg(a) -> case expr(g, s, a, False) {
-        Value(out, x) -> binary(out, s, loc, syntax.Sub, "0", x)
+        Value(out, x) -> case t {
+          core.Con("Float", []) -> call(once(out, "fl_float_neg", "declare i64 @fl_float_neg(i64)"), "@fl_float_neg", [x])
+          _ -> binary(out, s, loc, syntax.Sub, "0", x)
+        }
       }
       _ -> Value(fail(g, "unexpected control flow"), "")
     }
@@ -708,8 +736,6 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     "declare i64 @fl_prefix_borrow(i64, i64)", "declare i64 @fl_suffix(i64, i64)",
     "declare void @fl_trap(ptr, i64, i64, ptr) cold noreturn",
     "@.overflow = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\"",
-    "@.div_zero = private unnamed_addr constant [17 x i8] c\"division by zero\\00\"",
-    "@.rem_zero = private unnamed_addr constant [18 x i8] c\"remainder by zero\\00\"",
     ..list.map(["add", "sub", "mul"], fn(op) { join(["declare {i64,i1} @llvm.s", op, ".with.overflow.i64(i64, i64)"]) })]
   let start = Gen(0, [], runtime, [], dict.insert(dict.new(key.string()), "fl_str_eq", "fl_str_eq"), "")
   let generated = list.fold(functions, start, fn(g, f) {

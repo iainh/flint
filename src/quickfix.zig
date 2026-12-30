@@ -21,6 +21,7 @@ fn point(pos: nav.Position) nav.Range {
 }
 
 fn placeholder(name: Str) Str {
+    if (eq(name, "Float")) return "0.0";
     if (eq(name, "String")) return "\"\"";
     if (eq(name, "Bool")) return "False";
     if (eq(name, "Nil")) return "Nil";
@@ -117,7 +118,7 @@ const Fixes = struct {
         if (!q.selected(t.range) or !eq(t.text, name)) return;
         if (is_type) {
             if (!std.ascii.isUpper(name[0]) or q.file.types.contains(name) or q.file.values.contains(name)) return;
-            for ([_]Str{ "Int", "String", "Bool", "Nil", "List", "Result", "Set", "Key", "Dict", "Trie" }) |builtin| if (eq(name, builtin)) return;
+            for ([_]Str{ "Int", "Float", "String", "Bool", "Nil", "List", "Result", "Set", "Key", "Dict", "Trie" }) |builtin| if (eq(name, builtin)) return;
         } else {
             if (!std.ascii.isLower(name[0]) or q.file.values.contains(name)) return;
             for (q.idx.occurrences.items) |occ| if (eq(occ.location.uri, q.file.uri) and occ.location.range.contains(t.range.start)) return;
@@ -185,6 +186,7 @@ const Fixes = struct {
         const value = switch (m.arms[0].body.data) {
             .string => "\"\"",
             .int => "0",
+            .float => "0.0",
             .name => |n| if (eq(n, "True") or eq(n, "False")) "False" else if (eq(n, "Nil")) "Nil" else placeholder(result),
             else => placeholder(result),
         };

@@ -20,5 +20,5 @@ CASES = [
     ('x / y', MIN + 1, -1, MAX), ('x / y', MIN, -1, 'integer overflow'),
     ('x / y', MIN, -2, 2**62), ('x % y', MIN, -1, 0),
     ('x / y', -7, 3, -2), ('x % y', -7, 3, -1),
-    ('x / y', 7, 0, 'division by zero'), ('x % y', 7, 0, 'remainder by zero'),
+    ('x / y', 7, 0, 0), ('x % y', 7, 0, 0),
 ]

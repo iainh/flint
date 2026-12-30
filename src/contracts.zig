@@ -152,7 +152,7 @@ pub fn checkChanged(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []c
                 f = decl;
             }
             const name = f.result.?.name;
-            if (!eq(name, "Int") and !eq(name, "Bool") and !eq(name, "Nil")) globals.uses_permits = true;
+            if (!eq(name, "Int") and !eq(name, "Float") and !eq(name, "Bool") and !eq(name, "Nil")) globals.uses_permits = true;
         };
         const private = !f.public and f.export_name == null;
         try functions.append(a, .{ .module = module, .decl = f, .reused = if (reuse) |mask| mask[i] else false, .signature = try signature(a, f.loc, f.params, f.result, null), .effects = .{
@@ -361,7 +361,7 @@ const Frame = struct {
             // the corresponding parameter can recur at any nesting depth.
             for (item.params) |param| if (eq(t.name, param)) continue :next;
             for (t.args) |arg| try work.append(self.a, .{ .ty = arg, .params = item.params });
-            for ([_]Str{ "Int", "Bool", "Nil", "String", "List", "Array", "Dict", "Set", "Key", "Result" }) |name| {
+            for ([_]Str{ "Int", "Float", "Bool", "Nil", "String", "List", "Array", "Dict", "Set", "Key", "Result" }) |name| {
                 if (!eq(name, t.name)) continue;
                 continue :next;
             }
@@ -434,7 +434,7 @@ const Frame = struct {
         // Infer placement through helpers regardless of @no_suspend.
         const blocking_io = eq(module, "flint/io") and self.globals.uses_permits;
         return .{
-            .shareable = constructor(name) or eq(name, "concat$") or eq(module, "flint/int") or eq(module, "flint/string"),
+            .shareable = constructor(name) or eq(name, "concat$") or eq(module, "flint/int") or eq(module, "flint/float") or eq(module, "flint/string"),
             .effects = .{ .native = blocking_io or std.mem.startsWith(u8, module, "c/") },
         };
     }
@@ -444,7 +444,7 @@ const Frame = struct {
         // DESIGN §§14–15: a checked scalar result copies the bits out of a
         // borrowed record. It cannot keep its owner, unlike a returned closure.
         // For inferred results we have no such proof before specialization.
-        if (result == null or (!eq(result.?.name, "Int") and !eq(result.?.name, "Bool")))
+        if (result == null or (!eq(result.?.name, "Int") and !eq(result.?.name, "Float") and !eq(result.?.name, "Bool")))
             try value.independent(self.d, e.loc, "return");
         if (typed(result).signature == null) {
             if (value.effects.native) return self.d.fail(e.loc, "returning a native-only callback requires an explicit @native_only function type", .{});
@@ -466,7 +466,7 @@ const Frame = struct {
 
     fn eval(self: *Frame, e: *const m.Expr, expected: ?m.TypeRef) Error!Value {
         switch (e.data) {
-            .int, .string => return .{ .shareable = true },
+            .int, .float, .string => return .{ .shareable = true },
             .name => |name| {
                 const v = try self.resolve(name);
                 // Ordinary function types cannot carry the storage restriction

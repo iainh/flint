@@ -27,7 +27,7 @@ const Window = struct {
         switch (e.data) {
             // minInt is one node for two tokens, unlike ordinary negation.
             .int => |value| if (value == std.math.minInt(i64)) return null,
-            .string, .name => {},
+            .float, .string, .name => {},
             .neg => |child| n += w.visit(child) orelse return null,
             .binary => |b| {
                 const left = w.visit(b.lhs);

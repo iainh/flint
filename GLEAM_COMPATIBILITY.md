@@ -1,6 +1,6 @@
 # Gleam compatibility
 
-Both compilers build and run **19/19 focused examples** for 0.20.0 and accept **45/63 complete tour lessons**. The [runner](tests/gleam.py) translates `gleam/` imports to `flint/` and leaves public signatures alone. Flint only reads `.fl` files.
+Both compilers build and run **19/19 focused examples** for 0.20.0 and accept **51/63 complete tour lessons**. The [runner](tests/gleam.py) translates `gleam/` imports to `flint/` and leaves public signatures alone. Flint only reads `.fl` files.
 
 The tour runner checks source acceptance only. Of the eight lessons added since `echo`, *Ints*, *Bools*, *Pipelines*, *List module* and *Result module* also matched Gleam 1.20.0 on JavaScript in a separate execution comparison. We compared stdout and stderr after stripping terminal colours and normalizing the filename extension, discarding `main`’s return value.
 
@@ -10,7 +10,9 @@ Imports, annotations, aliases and constants brought another 11 lessons into the 
 
 Labelled arguments and records added seven lessons. Both compilers matched Gleam’s output for *Labelled arguments*, *Records*, *Record accessors*, *Record pattern matching* and *Record updates*. In 100 runs each of *List patterns* and *Results* per compiler, every message matched the generated list and each purchase returned a valid success or error.
 
-Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. Of the 18 remaining lessons, *Label shorthand syntax* and *Tuples* still need floats despite support for shorthand and tuple indexing. *Constants* also needs structural list equality.
+Both compilers matched Gleam’s output for *Floats*, *Number formats*, *Equality*, *Constants*, *Label shorthand syntax* and *Tuples*. Flint uses signed 64-bit integers and binary64 floats. It rejects equality on functions and native handles, including inside data structures. It compares `Bytes` by content. The compiler limits comparison layouts to 64 levels and 4,096 bytes. These limits apply to the type description, not the length of a list or recursive value.
+
+Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. The 12 remaining lessons cover Unicode string escapes, deprecations, bit arrays, dictionaries, opaque types, `todo`, `panic`, two assertion forms and three external-function examples.
 
 ## Historical audit: Flint 0.19.4
 

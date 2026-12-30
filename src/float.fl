@@ -1,0 +1,8 @@
+@no_suspend pub fn max(a: Float, b: Float) -> Float {
+  case a >. b { True -> a False -> b }
+}
+
+@no_suspend pub fn ceiling(x: Float) -> Float {}
+
+// The self-hosted parser stores binary64 literals as one Core word.
+@no_suspend pub fn literal_bits(text: String) -> Result(Int, Nil) {}

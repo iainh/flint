@@ -182,7 +182,7 @@ fn valid_name(name: String, kind: Int) -> Bool {
       False -> False
       True -> case kind {
         10 -> case name {
-          "Int" -> False "String" -> False "Bool" -> False "Nil" -> False "Result" -> False
+          "Int" -> False "Float" -> False "String" -> False "Bool" -> False "Nil" -> False "Result" -> False
           "List" -> False "Key" -> False "Dict" -> False "Trie" -> False "Set" -> False "Array" -> False
           _ -> headers.upper(name)
         }

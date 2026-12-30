@@ -260,6 +260,7 @@ fn depth(e: syntax.Expr, level: Int) -> Depth {
         problem -> problem
       }
       syntax.Integer(_, _) -> WithinLimit
+      syntax.Floating(_, _) -> WithinLimit
       syntax.Text(_, _) -> WithinLimit
       syntax.Name(_, _) -> WithinLimit
     }

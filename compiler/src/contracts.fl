@@ -484,6 +484,7 @@ fn expand(scope: Home, t: syntax.Ref, vars: List(String), args: List(syntax.Ref)
               let resolved = expand(Home(modules, m, uses), rhs, params, list.map(fields, child))
               case resolved {
                 syntax.Named(_, "Int", _) -> resolved
+                syntax.Named(_, "Float", _) -> resolved
                 syntax.Named(_, "Bool", _) -> resolved
                 syntax.Named(_, _, _) -> t
                 arrow -> arrow
@@ -509,6 +510,7 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
       let next = fields(owner, imports, vars, args, tail)
       let known = case name {
         "Int" -> True
+        "Float" -> True
         "Bool" -> True
         "Nil" -> True
         "String" -> True
@@ -604,6 +606,7 @@ fn check_body(env: Env, body: syntax.Expr, ret: syntax.Annotation, refs: List(St
       // DESIGN §§14–15: a known scalar return copies bits out of its owner.
       let issue = case ret {
         syntax.Explicit(syntax.Named(_, "Int", _)) -> ""
+        syntax.Explicit(syntax.Named(_, "Float", _)) -> ""
         syntax.Explicit(syntax.Named(_, "Bool", _)) -> ""
         _ -> escape(loan, "return")
       }
@@ -637,6 +640,7 @@ fn expr(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
 fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> Result(Eval, String) {
   case e {
     syntax.Integer(_, _) -> Ok(Eval(scalar(), state))
+    syntax.Floating(_, _) -> Ok(Eval(scalar(), state))
     syntax.Text(_, _) -> Ok(Eval(scalar(), state))
     syntax.Name(at, name) -> case env { Env(_, _, _, depth, locals) -> {
       let found = resolve(env, locals, depth, name, state)

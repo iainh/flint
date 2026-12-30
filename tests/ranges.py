@@ -73,8 +73,8 @@ def cases():
             expected = trap(expr, '-' if expr == '-x' else expr[2], expected)
         yield expr, x, y, expected
     yield '(x + 1) / y', MAX, 0, trap('(x + 1) / y', '+')
-    yield '(x + 1) / y', MAX - 1, 0, trap('(x + 1) / y', '/', 'division by zero')
-    yield 'x / y + (x + 1)', MAX, 0, trap('x / y + (x + 1)', '/', 'division by zero')
+    yield '(x + 1) / y', MAX - 1, 0, 0
+    yield 'x / y + (x + 1)', MAX, 0, trap('x / y + (x + 1)', '+ 1')
 
     # The narrow arm cannot bound the value arriving from the other arm.
     rng = random.Random(13)

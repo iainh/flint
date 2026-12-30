@@ -73,7 +73,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, modules: []const m.Module) Error![]const 
                 if (visible == null) return d.fail(item.loc, "unknown {s} '{s}.{s}'", .{ kind, imp.name, item.name });
                 if (!visible.?) return d.fail(item.loc, "private {s} '{s}.{s}'", .{ kind, imp.name, item.name });
                 const names = if (item.is_type) &s.types else &s.values;
-                const reserved: []const Str = if (item.is_type) &.{ "Int", "Bool", "Nil", "String", "Result", "List", "Array", "Key", "Dict", "Set", "Trie" } else &.{ "True", "False", "Nil", "Ok", "Error" };
+                const reserved: []const Str = if (item.is_type) &.{ "Int", "Float", "Bool", "Nil", "String", "Result", "List", "Array", "Key", "Dict", "Set", "Trie" } else &.{ "True", "False", "Nil", "Ok", "Error" };
                 for (reserved) |n| if (eq(n, item.alias)) return d.fail(item.loc, "duplicate {s} '{s}'", .{ kind, item.alias });
                 if (names.contains(item.alias) or member(s.mod, item.alias, item.is_type) != null)
                     return d.fail(item.loc, "duplicate {s} '{s}'", .{ kind, item.alias });
@@ -333,7 +333,7 @@ const Resolver = struct {
             }
         }
         switch (out.data) {
-            .int, .string => {},
+            .int, .float, .string => {},
             .name => |*n| n.* = try r.value(n.*),
             .call => |*k| {
                 k.name = try r.value(k.name);

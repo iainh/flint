@@ -1983,7 +1983,7 @@ $ printf '2\n' | flint run
 400
 ```
 
-Now run `printf '0\n' | flint run`, then `echo $?`. Flint reports `division by zero` and the shell prints `70`. This is a **trap**. The program stops at the division. Both operands were integers, so checking their types couldn’t tell us that the divisor would be zero.
+Now run `printf '0\n' | flint run`, then `echo $?`. Both commands print `0`. Division by zero gives zero, so the desk silently offers a free ticket. Checking the types couldn’t tell us that the group size was invalid.
 
 Where could you reject a group size of zero and give the customer a useful message? Try replacing the `Ok(hour)` branch of `main` with this one:
 
@@ -1995,6 +1995,8 @@ Where could you reject a group size of zero and give the customer a useful messa
 ```
 
 Try `0` and `2` again. Zero now gives `Enter at least one person` and status `1`. Two still gives `400`. We checked the value before dividing. A `case` around the answer would be too late.
+
+To see a **trap**, change `800 / people` to `800 * people` and try `printf '9223372036854775807\n' | flint run`. That input fits in an `Int`, but the product does not. Flint stops at the multiplication and reports `integer overflow`. Run `echo $?` to see status `70`.
 
 Restore the original `src/main.fl` from [Testing your programs](#testing-your-programs) and run `sh test.sh` before moving on.
 

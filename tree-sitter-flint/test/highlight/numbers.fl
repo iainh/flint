@@ -1,0 +1,7 @@
+fn example(x: Float) {
+  let mask = 0x_FF
+//           ^ number
+  case x { 0.0 -> 1.0 -1.5 -> 2.0 _ -> x -. 1_000.5e-3 }
+//             ^ operator
+//                                          ^ number
+}

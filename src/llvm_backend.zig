@@ -49,7 +49,7 @@ const Emitter = struct {
         if (f.public or !std.mem.startsWith(u8, f.symbol, std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"}))) return false;
         const params = f.blocks[0].params;
         const env = f.values[params[0]];
-        if (env <= m.string or f.result == env) return false;
+        if (env <= m.float or f.result == env) return false;
         for (params[1..]) |v| if (f.values[v] == env) return false;
         for (f.blocks) |b| for (b.insts) |inst| {
             if (inst.out) |v| if (f.values[v] == env) return false;
@@ -226,19 +226,21 @@ const Emitter = struct {
                     v, if (proof.unsigned) "u" else "s", @tagName(b.op), b.lhs, b.rhs,
                 });
                 const rem = b.op == .rem;
-                try w.print("%bad{d} = icmp eq i64 %v{d}, 0\n", .{ e.checks, b.rhs });
-                try e.guard(inst.loc, if (rem) "remainder by zero" else "division by zero");
+                try w.print("%zero{d} = icmp eq i64 %v{d}, 0\n", .{ v, b.rhs });
                 // LangRef §sdiv and §srem both exclude MIN/-1. Modulo
                 // either sign of one is zero, so select a safe divisor first.
                 try w.print("%minus{d} = icmp eq i64 %v{d}, -1\n", .{ v, b.rhs });
                 if (rem) {
-                    try w.print("%den{0d} = select i1 %minus{0d}, i64 1, i64 %v{1d}\n", .{ v, b.rhs });
+                    try w.print("%special{0d} = or i1 %zero{0d}, %minus{0d}\n", .{v});
+                    try w.print("%den{0d} = select i1 %special{0d}, i64 1, i64 %v{1d}\n", .{ v, b.rhs });
                     try w.print("%v{0d} = srem i64 %v{1d}, %den{0d}\n", .{ v, b.lhs });
                 } else {
                     try w.print("%min{d} = icmp eq i64 %v{d}, -9223372036854775808\n", .{ v, b.lhs });
                     try w.print("%bad{0d} = and i1 %min{1d}, %minus{1d}\n", .{ e.checks, v });
                     try e.guard(inst.loc, "integer overflow");
-                    try w.print("%v{d} = sdiv i64 %v{d}, %v{d}\n", .{ v, b.lhs, b.rhs });
+                    try w.print("%den{0d} = select i1 %zero{0d}, i64 1, i64 %v{1d}\n", .{ v, b.rhs });
+                    try w.print("%quot{0d} = sdiv i64 %v{1d}, %den{0d}\n", .{ v, b.lhs });
+                    try w.print("%v{0d} = select i1 %zero{0d}, i64 0, i64 %quot{0d}\n", .{v});
                 }
             },
             else => {

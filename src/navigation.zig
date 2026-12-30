@@ -105,7 +105,7 @@ pub const Index = struct {
         if (token.kind != .name or !eq(token.text, name) or eq(name, "_")) return false;
         if (std.ascii.isUpper(name[0]) != (s.kind == .type or s.kind == .constructor)) return false;
         if (s.kind == .type) {
-            for ([_]Str{ "Int", "String", "Bool", "Nil", "Result", "List", "Key", "Dict", "Trie", "Set", "Array" }) |builtin| if (eq(name, builtin)) return false;
+            for ([_]Str{ "Int", "Float", "String", "Bool", "Nil", "Result", "List", "Key", "Dict", "Trie", "Set", "Array" }) |builtin| if (eq(name, builtin)) return false;
         }
         if (s.kind == .constructor) {
             for ([_]Str{ "True", "False", "Nil", "Ok", "Error" }) |builtin| if (eq(name, builtin)) return false;
@@ -407,7 +407,7 @@ const Walk = struct {
                     w.locals.shrinkRetainingCapacity(base);
                 }
             },
-            .int, .string => {},
+            .int, .float, .string => {},
         }
     }
 

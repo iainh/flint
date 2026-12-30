@@ -76,7 +76,11 @@
     },
     "integer": {
       "type": "PATTERN",
-      "value": "[0-9]+"
+      "value": "0[bB](_?[01])+|0[oO](_?[0-7])+|0[xX](_?[0-9a-fA-F])+|[0-9](_?[0-9])*"
+    },
+    "float": {
+      "type": "PATTERN",
+      "value": "[0-9](_?[0-9])*\\.(_?[0-9])*(e-?(_?[0-9])+)?"
     },
     "string": {
       "type": "SEQ",
@@ -1449,6 +1453,10 @@
         },
         {
           "type": "SYMBOL",
+          "name": "float"
+        },
+        {
+          "type": "SYMBOL",
           "name": "string"
         },
         {
@@ -2331,6 +2339,22 @@
                     {
                       "type": "STRING",
                       "value": ">="
+                    },
+                    {
+                      "type": "STRING",
+                      "value": "<."
+                    },
+                    {
+                      "type": "STRING",
+                      "value": "<=."
+                    },
+                    {
+                      "type": "STRING",
+                      "value": ">."
+                    },
+                    {
+                      "type": "STRING",
+                      "value": ">=."
                     }
                   ]
                 }
@@ -2382,6 +2406,14 @@
                     {
                       "type": "STRING",
                       "value": "<>"
+                    },
+                    {
+                      "type": "STRING",
+                      "value": "+."
+                    },
+                    {
+                      "type": "STRING",
+                      "value": "-."
                     }
                   ]
                 }
@@ -2428,6 +2460,14 @@
                     {
                       "type": "STRING",
                       "value": "%"
+                    },
+                    {
+                      "type": "STRING",
+                      "value": "*."
+                    },
+                    {
+                      "type": "STRING",
+                      "value": "/."
                     }
                   ]
                 }
@@ -2617,6 +2657,10 @@
         },
         {
           "type": "SYMBOL",
+          "name": "float"
+        },
+        {
+          "type": "SYMBOL",
           "name": "negative_pattern"
         },
         {
@@ -2742,8 +2786,17 @@
           "value": "-"
         },
         {
-          "type": "SYMBOL",
-          "name": "integer"
+          "type": "CHOICE",
+          "members": [
+            {
+              "type": "SYMBOL",
+              "name": "integer"
+            },
+            {
+              "type": "SYMBOL",
+              "name": "float"
+            }
+          ]
         }
       ]
     },

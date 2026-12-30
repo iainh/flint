@@ -41,7 +41,7 @@ fn function(w: W, f: anytype) error{WriteFailed}!void {
 fn tree(w: W, node: anytype) error{WriteFailed}!void {
     var buf: [32]u8 = undefined;
     const value: m.Str = switch (node.data) {
-        .int => |n| std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable,
+        .int, .float => |n| std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable,
         .name, .string => |s| s,
         else => if (@TypeOf(node) == m.Pattern) node.data.constructor.name else switch (node.data) {
             .binary => |b| @tagName(b.op),
@@ -60,7 +60,7 @@ fn tree(w: W, node: anytype) error{WriteFailed}!void {
             if (k.rest) try leaf(w, "rest", none, "");
         }
     } else switch (node.data) {
-        .int, .string, .name => {},
+        .int, .float, .string, .name => {},
         .neg, .unsafe_block => |e| try tree(w, e.*),
         .call => |call| for (call.args, 0..) |e, i| {
             if (call.labels.len != 0 and call.labels[i].len != 0) try leaf(w, "label", none, call.labels[i]);

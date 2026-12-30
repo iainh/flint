@@ -86,7 +86,7 @@ pub fn main() -> Nil {
   let y = read()
   io.println_int(case op {
 ''' + arms + '''
-    _ -> 0
+    _ -> case [#(x, -0.0, 1.2e2 /. 2.0)] == [#(y, 0.0, 60.0)] { True -> 1 False -> 0 }
   })
 }
 fn countdown(n: Int, acc: Int) -> Int {
@@ -150,6 +150,8 @@ def run(directory, runner):
     # DESIGN §§13–14: self-tail calls reuse the frame, but the decrement
     # and accumulator still trap at their own operators in release builds.
     op = len(OPS)
+    check('maths', '-1\n7\n7\n', '1\n')
+    check('maths', '-1\n7\n8\n', '0\n')
     check('maths', f'{op}\n{MIN}\n0\n', '', 70, rf'(?:.*/)?main\.fl:{21 + op}:22: integer overflow\n')
     check('maths', f'{op}\n1\n{MAX}\n', '', 70, rf'(?:.*/)?main\.fl:{21 + op}:31: integer overflow\n')
     check('maths', f'{op}\n0\n-9\n', '-9\n')

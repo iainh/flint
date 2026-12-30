@@ -117,7 +117,7 @@ const Boundary = struct {
                 for (arms) |*arm| arm.body = try b.lower(arm.body, allowed);
                 x.arms = arms;
             },
-            .int, .string => return e,
+            .int, .float, .string => return e,
         }
         return out;
     }

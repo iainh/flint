@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <sys/random.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stddef.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -457,6 +458,63 @@ invalid:
     return fl_make(1, 1, 0, &(Word){0});
 }
 
+// Keep the compiler's one-word calling convention even on ABIs with separate
+// floating point registers. memcpy is a bit cast, not a numeric conversion.
+static double as_float(Word bits) {
+    double x;
+    memcpy(&x, &bits, sizeof x);
+    return x;
+}
+
+static Word float_bits(double x) {
+    Word bits;
+    memcpy(&bits, &x, sizeof bits);
+    return bits;
+}
+
+Word fl_float_add(Word a, Word b) { return float_bits(as_float(a) + as_float(b)); }
+Word fl_float_sub(Word a, Word b) { return float_bits(as_float(a) - as_float(b)); }
+Word fl_float_mul(Word a, Word b) { return float_bits(as_float(a) * as_float(b)); }
+Word fl_float_div(Word a, Word b) { return as_float(b) == 0 ? 0 : float_bits(as_float(a) / as_float(b)); }
+Word fl_float_lt(Word a, Word b) { return as_float(a) < as_float(b); }
+Word fl_float_le(Word a, Word b) { return as_float(a) <= as_float(b); }
+Word fl_float_gt(Word a, Word b) { return as_float(a) > as_float(b); }
+Word fl_float_ge(Word a, Word b) { return as_float(a) >= as_float(b); }
+Word fl_float_eq(Word a, Word b) { return as_float(a) == as_float(b); }
+Word fl_float_ne(Word a, Word b) { return as_float(a) != as_float(b); }
+Word fl_float_neg(Word a) { return float_bits(-as_float(a)); }
+Word fl_float_ceiling(Word a) {
+    double x = as_float(a);
+    if (!(x > -0x1p52 && x < 0x1p52) || x == 0) return a;
+    double whole = (Word)x;
+    return float_bits(whole < x ? whole + 1 : whole);
+}
+
+Word fl_float_literal_bits(Word text) {
+    const char *src = fl_bytes(text);
+    size_t len = fl_length(text), n = 0;
+    char *buf = malloc(len + 1);
+    if (!buf) fl_trap("runtime", 0, 0, "out of memory");
+    for (size_t i = 0; i < len; i++) {
+        if (src[i] == '_') {
+            if (!i || i + 1 == len || src[i + 1] < '0' || src[i + 1] > '9' ||
+                !strchr("0123456789.e-", src[i - 1])) goto invalid;
+        } else if (strchr("0123456789.-+eE", src[i])) buf[n++] = src[i];
+        else goto invalid;
+    }
+    buf[n] = 0;
+    char *end;
+    double x = strtod(buf, &end);
+    if (!n || end != buf + n || !isfinite(x)) goto invalid;
+    free(buf);
+    fl_drop(text);
+    return fl_make1(0, 0, float_bits(x));
+invalid:
+    free(buf);
+    fl_drop(text);
+    return fl_make1(1, 0, 0);
+}
+
 Word fl_int_random(Word limit) {
     if (!limit) return 0;
     uint64_t width = limit < 0 ? -(uint64_t)limit : (uint64_t)limit;
@@ -489,7 +547,7 @@ Word fl_print(Word string) { return output(stdout, string, 0); }
 Word fl_println(Word string) { return output(stdout, string, 1); }
 Word fl_eprintln(Word string) { return output(stderr, string, 1); }
 
-// Values are untagged words. Only echo sites carry a concrete layout from
+// Values are untagged words. Echo and equality carry a concrete layout from
 // specialization: L followed by an element, T fields ; or D Name(fields)... ;.
 // A labelled field prefixes its layout with :label:.
 // Rn; names the nth enclosing D, so recursive types need no runtime registry.
@@ -513,6 +571,123 @@ static const char *skip_layout(const char *p) {
     case 'R': case 'F': return strchr(p, ';') + 1;
     default: return p;
     }
+}
+
+// Resolve recursion against the finite type layout, never the depth of a value.
+static void resolve_refs(const char *root, const char *p, const EchoType *parent, const char **refs) {
+    if (*p == ':') p = strchr(p + 1, ':') + 1;
+    while (*p == 'L') p++;
+    if (*p == 'R') {
+        for (int i = atoi(p + 1); i > 0; i--) parent = parent->parent;
+        refs[p - root] = parent->layout;
+    } else if (*p == 'D' || *p == 'T') {
+        EchoType here = {p, parent};
+        int sum = *p++ == 'D';
+        while (*p != ';') {
+            if (sum) p = strchr(p, '(') + 1;
+            while (*p != (sum ? ')' : ';')) {
+                resolve_refs(root, p, sum ? &here : parent, refs);
+                p = skip_layout(p);
+            }
+            if (sum) p++;
+        }
+    }
+}
+
+Word fl_equal(Word a, Word b, Word schema) {
+    typedef struct { Word x, y; const char *layout; } Pair;
+    const char *root = fl_bytes(schema);
+    const char **refs = NULL;
+    Pair local[32] = {{a, b, root}}, *stack = local;
+    size_t used = 1, capacity = 32;
+    Word equal = 1;
+    while (used && equal) {
+        Pair pair = stack[--used];
+        Word x = pair.x, y = pair.y;
+        const char *p = pair.layout;
+        if (*p == ':') p = strchr(p + 1, ':') + 1;
+        if (*p == 'R') {
+            if (!refs) {
+                refs = malloc(fl_length(schema) * sizeof(*refs));
+                if (!refs) fl_trap("runtime", 0, 0, "out of memory");
+                resolve_refs(root, root, NULL, refs);
+            }
+            p = refs[p - root];
+        }
+        switch (*p++) {
+        case 'G': equal = fl_float_eq(x, y); break;
+        case 'S': case 'Y': equal = fl_str_eq_borrow(x, y); break;
+        case 'L': case 'D': case 'T': {
+            char kind = p[-1];
+            if (kind != 'T' && fl_tag(x) != fl_tag(y)) { equal = 0; break; }
+            if (kind == 'L' && !fl_tag(x)) break;
+            if (kind == 'D') {
+                for (Word tag = fl_tag(x); tag > 0; tag--) {
+                    p = strchr(p, '(') + 1;
+                    while (*p != ')') p = skip_layout(p);
+                    p++;
+                }
+                p = strchr(p, '(') + 1;
+            }
+            size_t start = used;
+            for (Word i = 0; kind == 'L' ? i < 2 : *p != (kind == 'D' ? ')' : ';'); i++) {
+                if (used == capacity) {
+                    capacity *= 2;
+                    Pair *next = malloc(capacity * sizeof(Pair));
+                    if (!next) fl_trap("runtime", 0, 0, "out of memory");
+                    memcpy(next, stack, used * sizeof(Pair));
+                    if (stack != local) free(stack);
+                    stack = next;
+                }
+                stack[used++] = (Pair){fl_field_borrow(x, i), fl_field_borrow(y, i), p};
+                if (kind != 'L') p = skip_layout(p);
+                else if (!i) p--;
+            }
+            // Visit the head before the tail, keeping flat lists constant-space.
+            for (size_t i = 0; i < (used - start) / 2; i++) {
+                Pair tmp = stack[start + i];
+                stack[start + i] = stack[used - 1 - i];
+                stack[used - 1 - i] = tmp;
+            }
+            break;
+        }
+        default: equal = x == y; break;
+        }
+    }
+    if (stack != local) free(stack);
+    free(refs);
+    fl_drop(a);
+    fl_drop(b);
+    fl_drop(schema);
+    return equal;
+}
+
+static void echo_float(double x) {
+    if (x == 0) { fputc('0', stderr); return; }
+    if (isnan(x)) { fputs("NaN", stderr); return; }
+    if (x < 0) { fputc('-', stderr); x = -x; }
+    if (isinf(x)) { fputs("Infinity", stderr); return; }
+    // Find the shortest round-tripping significand, then apply the inspector's
+    // decimal-point and exponent conventions independently of printf's %g.
+    char buf[40];
+    for (int n = 0; n <= 16; n++) {
+        snprintf(buf, sizeof buf, "%.*e", n, x);
+        if (strtod(buf, NULL) == x) break;
+    }
+    char *e = strchr(buf, 'e');
+    int exp = atoi(e + 1);
+    *e = 0;
+    if (exp < -6 || exp >= 21) {
+        fprintf(stderr, "%s%se%d", buf, e == buf + 1 ? ".0" : "", exp);
+        return;
+    }
+    if (buf[1] == '.') memmove(buf + 1, buf + 2, strlen(buf + 2) + 1);
+    int digits = (int)strlen(buf);
+    for (int i = exp < 0 ? exp : 0; i <= exp || i < digits; i++) {
+        if (i == exp + 1) fputc('.', stderr);
+        fputc(i < 0 || i >= digits ? '0' : buf[i], stderr);
+    }
+    if (x >= 0x1p53) fputs(".0", stderr);
 }
 
 static void echo_string(Word value) {
@@ -540,6 +715,7 @@ static void inspect(Word value, const char *p, const EchoType *parent, unsigned 
     if (depth >= 256) { fputs("...", stderr); return; }
     switch (*p++) {
     case 'I': fprintf(stderr, "%" PRId64, value); return;
+    case 'G': echo_float(as_float(value)); return;
     case 'B': fputs(value ? "True" : "False", stderr); return;
     case 'N': fputs("Nil", stderr); return;
     case 'S': echo_string(value); return;

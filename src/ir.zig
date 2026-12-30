@@ -91,9 +91,9 @@ fn countedValues(a: Allocator, f: m.Function, ids: []const usize) !Set {
 }
 
 pub fn verify(allocator: Allocator, p: m.Program) !void {
-    if (p.types.len < 4) return invalid;
+    if (p.types.len <= m.float) return invalid;
     for (p.types, 0..) |t, i| {
-        if ((i <= m.string) != (t.variants.len == 0)) return invalid;
+        if ((i <= m.float) != (t.variants.len == 0)) return invalid;
         for (t.variants) |fields| {
             if (fields.len > 64) return invalid;
             for (fields) |ty| if (ty >= p.types.len) return invalid;
@@ -274,7 +274,7 @@ const Check = struct {
         const ty = c.f.values[out];
         switch (i.op) {
             .constant => |k| switch (ty) {
-                m.int => {},
+                m.int, m.float => {},
                 m.boolean => if (k != 0 and k != 1) return invalid,
                 m.nil => if (k != 0) return invalid,
                 else => return invalid,
@@ -298,6 +298,34 @@ const Check = struct {
                 // Only a typed import thunk can cross the C boundary. Its
                 // entry signature describes both sides of the word adapter.
                 .foreign => |name| {
+                    if (std.mem.eql(u8, name, "fl_equal")) {
+                        if (ty != m.boolean or x.args.len != 3) return invalid;
+                        const t = try c.use(x.args[0], true);
+                        if (t <= m.float) return invalid;
+                        try c.expect(x.args[1], t, true);
+                        try c.expect(x.args[2], m.string, true);
+                        return;
+                    }
+                    if (std.mem.startsWith(u8, name, "fl_float_")) {
+                        const op = name["fl_float_".len..];
+                        if (std.mem.eql(u8, op, "literal_bits")) {
+                            try c.args(x.args, &.{m.string});
+                            const t = c.p.types[ty];
+                            if (!std.mem.eql(u8, t.name, "Result") or t.variants.len != 2 or !std.mem.eql(Ty, t.variants[0], &.{m.int}) or !std.mem.eql(Ty, t.variants[1], &.{m.nil})) return invalid;
+                        } else if (std.mem.eql(u8, op, "neg") or std.mem.eql(u8, op, "ceiling")) {
+                            if (ty != m.float) return invalid;
+                            try c.args(x.args, &.{m.float});
+                        } else {
+                            const result = switch (std.meta.stringToEnum(m.Binary, op) orelse return invalid) {
+                                .add, .sub, .mul, .div => m.float,
+                                .rem => return invalid,
+                                else => m.boolean,
+                            };
+                            if (ty != result) return invalid;
+                            try c.args(x.args, &.{ m.float, m.float });
+                        }
+                        return;
+                    }
                     if (std.mem.eql(u8, name, "fl_echo")) {
                         try c.args(x.args, &.{ ty, m.string, m.string, m.string });
                         return;
@@ -358,7 +386,7 @@ const Check = struct {
                 try c.args(x.args, try c.fields(ty, x.tag));
                 try c.tags.put(a, out, x.tag);
             },
-            .tag => |v| if (try c.use(v, false) <= m.string or ty != m.int) return invalid,
+            .tag => |v| if (try c.use(v, false) <= m.float or ty != m.int) return invalid,
             .field => |x| {
                 const t = try c.use(x.base, false);
                 if (x.borrowed and (c.p.stage != .owned or !m.managed(ty) or c.lender(x.base) != null)) return invalid;
@@ -663,7 +691,7 @@ fn operands(w: *std.Io.Writer, args: []const V, types: ?[]const Ty) !void {
 }
 
 const loc0 = m.Loc{ .path = "test", .line = 1, .column = 1 };
-const types0 = [_]m.Type{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Result", .variants = &.{ &.{m.int}, &.{m.string} } } };
+const types0 = [_]m.Type{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Float" }, .{ .name = "Result", .variants = &.{ &.{m.int}, &.{m.string} } } };
 
 test "a borrowed string needs its box until the last read and cannot be transferred" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -680,7 +708,7 @@ test "a borrowed string needs its box until the last read and cannot be transfer
     const p = m.Program{ .stage = .owned, .types = &types, .functions = &.{.{
         .symbol = "compare",
         .result = m.boolean,
-        .values = &.{ 5, m.string, m.boolean, m.string },
+        .values = &.{ 6, m.string, m.boolean, m.string },
         .blocks = &blocks,
     }} };
     try verify(a, p);
@@ -743,7 +771,7 @@ test "guarded projection forwards the owner only where needed and drops after bo
         .{ .loc = loc0, .insts = &.{.{ .loc = loc0, .out = 4, .op = .{ .field = .{ .base = 0, .tag = 0, .index = 0 } } }}, .term = .{ .ret = 4 } },
         .{ .loc = loc0, .insts = &.{}, .term = .{ .branch = .{ .cond = 3, .yes = .{ .block = 2 }, .no = .{ .block = 1 } } } },
     };
-    const p = m.Program{ .types = &types0, .functions = &.{.{ .symbol = "unwrap", .values = &.{ 4, 0, 0, 1, 0 }, .result = 0, .blocks = &blocks }} };
+    const p = m.Program{ .types = &types0, .functions = &.{.{ .symbol = "unwrap", .values = &.{ 5, 0, 0, 1, 0 }, .result = 0, .blocks = &blocks }} };
     const bs = (try own(a, p)).functions[0].blocks;
     try std.testing.expectEqual(bs[2].params[0], bs[2].insts[1].op.drop);
     try std.testing.expect(bs[bs[3].term.branch.no.block].insts[0].op == .drop);
@@ -799,7 +827,7 @@ test "a join needs a drop if even one incoming constructor has fields" {
         .{ .loc = loc0, .insts = (&other)[0..1], .term = .{ .jump = .{ .block = 2, .args = &.{3} } } },
         .{ .loc = loc0, .params = &.{4}, .insts = &.{}, .term = .{ .ret = 1 } },
     };
-    var p = m.Program{ .types = &types, .functions = &.{.{ .symbol = "choose", .values = &.{ m.boolean, m.int, 5, 5, 5 }, .result = m.int, .blocks = &blocks }} };
+    var p = m.Program{ .types = &types, .functions = &.{.{ .symbol = "choose", .values = &.{ m.boolean, m.int, 6, 6, 6 }, .result = m.int, .blocks = &blocks }} };
     try std.testing.expectEqual(0, (try own(a, p)).functions[0].blocks[2].insts.len);
     other.op.make = .{ .tag = 1, .args = &.{1} };
     try std.testing.expectEqual(4, (try own(a, p)).functions[0].blocks[2].insts[0].op.drop);
@@ -815,7 +843,7 @@ test "print stable local IDs, escaped strings and last uses" {
         .{ .loc = loc0, .out = 0, .op = .{ .literal = "a\n\x00" } },
         .{ .loc = loc0, .out = 1, .op = .{ .call = .{ .target = .{ .builtin = .concat }, .args = &.{ 0, 0 } } } },
     }, .term = .{ .ret = 0 } }};
-    const p = m.Program{ .types = types0[0..4], .functions = &.{.{ .symbol = "twice", .values = &.{ 3, 3 }, .result = 3, .blocks = &blocks }} };
+    const p = m.Program{ .types = types0[0..5], .functions = &.{.{ .symbol = "twice", .values = &.{ 3, 3 }, .result = 3, .blocks = &blocks }} };
     var out = std.Io.Writer.Allocating.init(a);
     try print(try own(a, p), &out.writer);
     try std.testing.expectEqualStrings(
@@ -824,6 +852,7 @@ test "print stable local IDs, escaped strings and last uses" {
         \\type t1 Bool
         \\type t2 Nil
         \\type t3 String
+        \\type t4 Float
         \\fn @twice -> t3
         \\  b0():
         \\    %0:t3 = literal "a\n\x00"

@@ -156,7 +156,7 @@ fn stub(ctx: Context, ts: lexer.Cursor, name: String, n: Int, is_type: Bool, res
     False -> acc
     True -> {
       let valid = case is_type {
-        True -> case has(["Int", "String", "Bool", "Nil", "List", "Result", "Set", "Key", "Dict", "Trie"], name) { True -> False False -> headers.upper(name) }
+        True -> case has(["Int", "Float", "String", "Bool", "Nil", "List", "Result", "Set", "Key", "Dict", "Trie"], name) { True -> False False -> headers.upper(name) }
         False -> case headers.upper(name) {
           True -> False
           False -> case ts {
@@ -282,9 +282,10 @@ fn missing(ctx: Context, ts: lexer.Cursor, arms: List(syntax.Arm), result: Strin
       [syntax.Arm(p, body, _), .._] -> case patterns(ctx, arms) {
         [] -> acc
         names -> case ctx { Context(uri, text, _, _, _) -> {
-          let start = case p { syntax.PInt(l, _) -> l syntax.PString(l, _) -> l syntax.PName(l, _) -> l syntax.Constructor(l, _, _) -> l }
+          let start = case p { syntax.PInt(l, _) | syntax.PFloat(l, _) | syntax.PString(l, _) | syntax.PName(l, _) | syntax.Constructor(l, _, _) -> l }
           let value = case body {
             syntax.Text(_, _) -> "\"\"" syntax.Integer(_, _) -> "0"
+            syntax.Floating(_, _) -> "0.0"
             syntax.Name(_, "True") -> "False" syntax.Name(_, "False") -> "False" syntax.Name(_, "Nil") -> "Nil"
             _ -> placeholder(result)
           }

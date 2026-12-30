@@ -109,8 +109,8 @@ pub fn binary(a: Arm, op: m.Binary) !void {
             try a.guard(.eq, "integer overflow");
         },
         .div, .rem => {
-            try a.word(0xf100003f); // cmp x1,#0
-            try a.guard(.ne, if (op == .rem) "remainder by zero" else "division by zero");
+            // SDIV returns zero for a zero divisor. MSUB would instead
+            // preserve the dividend, so clear it on that path.
             if (op == .div) {
                 // Only MIN - 1 overflows. Test it only when the divisor is -1.
                 try a.word(0xb100043f); // cmn x1,#1
@@ -119,6 +119,8 @@ pub fn binary(a: Arm, op: m.Binary) !void {
                 try a.word(0x9ac10c00); // sdiv x0,x0,x1
             } else {
                 // SDIV wraps MIN/-1, so MSUB still gives remainder zero.
+                try a.word(0xf100003f); // cmp x1,#0
+                try a.word(0x9a8003e0); // csel x0,xzr,x0,eq
                 try a.word(0x9ac10c02); // sdiv x2,x0,x1
                 try a.word(0x9b018040); // msub x0,x2,x1,x0
             }

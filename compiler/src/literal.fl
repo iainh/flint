@@ -1,4 +1,5 @@
 import flint/bytes
+import flint/float
 import flint/int
 import flint/list
 import flint/result
@@ -7,14 +8,50 @@ import flint/writer
 import lexer
 import syntax
 
-// src/runtime.c's fl_parse accumulates below zero. Give it the sign up
-// front so -9223372036854775808 never needs to fit as a positive Int.
+// Accumulate below zero so minInt need never fit as a positive Int.
+// The lexer already validated digits and separator placement.
+fn accumulate(s: bytes.Bytes, i: Int, base: Int, n: Int, limit: Int) -> Result(Int, Nil) {
+  case bytes.get_or(s, i, -1) {
+    -1 -> Ok(n)
+    95 -> accumulate(s, i + 1, base, n, limit)
+    b -> {
+      let d = lexer.digit(b)
+      case n < (limit + d) / base {
+        True -> Error(Nil)
+        False -> accumulate(s, i + 1, base, n * base - d, limit)
+      }
+    }
+  }
+}
+
+fn parse_int(text: String, negative: Bool) -> Result(Int, Nil) {
+  let data = bytes.from_string(text)
+  let base = lexer.radix(data, 0)
+  let plain = case string.find(text, "_") { Error(_) -> True _ -> False }
+  case base == 10 && plain {
+    True -> int.parse(case negative { True -> string.concat("-", text) False -> text })
+    False -> {
+      let limit = case negative { True -> -9223372036854775808 False -> -9223372036854775807 }
+      use n <- result.try(accumulate(data, case base { 10 -> 0 _ -> 2 }, base, 0, limit))
+      Ok(case negative { True -> n False -> -n })
+    }
+  }
+}
+
+pub fn floating(ts: lexer.Cursor) -> Bool {
+  case string.find(syntax.text(ts), ".") { Ok(_) -> True Error(_) -> False }
+}
+
+pub fn float_bits(ts: lexer.Cursor, negative: Bool) -> Result(Int, syntax.Problem) {
+  let text = syntax.text(ts)
+  let signed = case negative { True -> string.concat("-", text) False -> text }
+  result.map_error(float.literal_bits(signed), fn(_) { syntax.problem(ts, "Float literal out of range") })
+}
+
 pub fn integer(ts: lexer.Cursor, negative: Bool) -> Result(syntax.Parsed(Int), syntax.Problem) {
   case syntax.kind(ts) {
     "number" -> {
-      let digits = syntax.text(ts)
-      let signed = case negative { True -> string.concat("-", digits) False -> digits }
-      case int.parse(signed) {
+      case parse_int(syntax.text(ts), negative) {
         Ok(n) -> Ok(syntax.Parsed(n, syntax.rest(ts)))
         Error(_) -> Error(syntax.problem(ts, "Int literal out of range"))
       }
@@ -146,9 +183,15 @@ fn atom(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Pattern), s
 // Errors point to the digits, but the pattern starts at the sign.
 fn number_pattern(ts: lexer.Cursor, negative: Bool) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
   let digits = case negative { True -> syntax.rest(ts) False -> ts }
-  case integer(digits, negative) {
-    Error(e) -> Error(e)
-    Ok(syntax.Parsed(n, tail)) -> Ok(syntax.Parsed(syntax.PInt(syntax.loc(ts), n), tail))
+  case syntax.kind(digits) == "number" && floating(digits) {
+    True -> {
+      use bits <- result.try(float_bits(digits, negative))
+      Ok(syntax.Parsed(syntax.PFloat(syntax.loc(ts), bits), syntax.rest(digits)))
+    }
+    False -> case integer(digits, negative) {
+      Error(e) -> Error(e)
+      Ok(syntax.Parsed(n, tail)) -> Ok(syntax.Parsed(syntax.PInt(syntax.loc(ts), n), tail))
+    }
   }
 }
 

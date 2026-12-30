@@ -19,10 +19,14 @@ bool tree_sitter_flint_external_scanner_scan(void *state, TSLexer *lexer, const 
     lexer->advance(lexer, false);
     lexer->mark_end(lexer);
     lexer->result_symbol = 0;
-    if (lexer->lookahead == '>' || (newline && iswdigit(lexer->lookahead))) return false;
+    if (lexer->lookahead == '>' || lexer->lookahead == '.' || (newline && iswdigit(lexer->lookahead))) return false;
     while (iswspace(lexer->lookahead)) lexer->advance(lexer, false);
     if (!iswdigit(lexer->lookahead)) return true;
-    do lexer->advance(lexer, false); while (iswdigit(lexer->lookahead));
+    while (iswalnum(lexer->lookahead) || lexer->lookahead == '_' || lexer->lookahead == '.') {
+        bool exponent = lexer->lookahead == 'e';
+        lexer->advance(lexer, false);
+        if (exponent && lexer->lookahead == '-') lexer->advance(lexer, false);
+    }
     while (iswspace(lexer->lookahead)) lexer->advance(lexer, false);
     if (lexer->lookahead != '-') return true;
     lexer->advance(lexer, false);

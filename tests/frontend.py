@@ -61,7 +61,8 @@ class FrontEnd(unittest.TestCase):
         # inside a string from the gap after a comment (src/parser.zig).
         (self.src / 'main.fl').write_text('''@(){}[],:+*% / // 🙂
 - -> |> | || && . .. = == < <= <- > >= ! != "a
-b" 001"é🙂"fn2"" /name''')
+b" 001"é🙂"fn2"" /name
++. -. *. /. <. <=. >. >=. 1. 1._2 7.0e-2 1_000 0x_Ff 0O17 0B10_01''')
         self.compare(self.project, '--tokens')
 
     def test_syntax(self):
@@ -72,6 +73,10 @@ pub type Pair(a, b) { Both(left: a, right: b) }
   let s = "é\n\"\\\r\t"
   case x { 0 -> 1 -2 -> -9223372036854775808 _ -> 3 - 2 - 1 * 4 / 2 % 3 }
 }''', '''import flint/task
+fn numbers(x) {
+  let limits = #(-0x8000_0000_0000_0000, 0x7fff_ffff_ffff_ffff, 0b101, 0O7)
+  case x { 0.0 -> -1.2e-3 -1.5 -> 1.0e_2 _ -> 1.2 +. x *. 1.0e-999 }
+}
 fn f(x) { task.all { x, x + 1 } }
 fn g(xs) { xs |> task.map_limit(fn(n) { n }, concurrency: 2) }
 fn logic(x) { !False || x + 1 |> sub(9, _) == 2 && !!True }
@@ -149,6 +154,8 @@ fn run(path) {
                      'import flint/task fn f(){ task.all {} & }', 'fn f(){ g(_, _) }',
                      'fn f(){ x |> g(_, _) }', 'fn f(){ True && }', 'fn f(){ ! }',
                      'fn f(){ echo }', 'fn f(){ 1 |> echo as }',
+                     'fn f(){ 1__0 }', 'fn f(){ 0x }', 'fn f(){ 0o8 }', 'fn f(){ 1.0e- }',
+                     'fn f(){ 0x8000_0000_0000_0000 }', 'fn f(){ 1.0e999 }',
                      'fn f(){ 1' + ' + 1' * 256 + ' }', 'fn f(){ ' + '(' * 257 + '1' + ')' * 257 + ' }']:
             with self.subTest(source=text[:35]):
                 (self.src / 'main.fl').write_text(text)

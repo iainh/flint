@@ -187,6 +187,40 @@ pub fn main() -> Nil {
 ''')
                 self.build(compiler, project, 'probe', [(b'', 0, b'no\nyes\n', b'')])
 
+    def test_numbers_and_structural_equality(self):
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/float
+import flint/io
+type Chain { Done(String) Deeper(next: Chain, n: Int) }
+fn chain(n: Int, acc: Chain) -> Chain {
+  case n { 0 -> acc _ -> chain(n - 1, Deeper(acc, n)) }
+}
+fn same(x: a, y: a) -> Bool { x == y }
+const offset = -1.2e-3
+pub fn main() -> Nil {
+  let a = chain(10000, Done("a" <> "b"))
+  let b = chain(10_000, Done("ab"))
+  let x = [#(a, -0.0)]
+  let y = [#(b, 0.0)]
+  io.println(case same(x, y) && x != [] && a != Done("ab") && b != chain(10000, Done("ac")) {
+    True -> "equal" False -> "wrong"
+  })
+  io.println_int(0x_FF + 0O17 + 0b10_01)
+  io.println(case offset {
+    -0.0012 if 1.0 +. 3.0 *. 2.0 >=. 7.0 && 2.0 /. -0.0 == 0.0 -> "matched"
+    _ -> "wrong"
+  })
+  io.println(case float.ceiling(-2.6) == -2.0 && float.max(1.1, 1.2) <. 1.3 && 0.1 +. 0.2 != 0.3 {
+    True -> "rounded" False -> "wrong"
+  })
+}
+''')
+        expected = b'equal\n279\nmatched\nrounded\n'
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.build(compiler, project, 'probe', [(b'', 0, expected, b'')])
+        self.assertEqual(self.invoke(project, FLINT, 'interpret').stdout, expected)
+
     def test_string_comparison_ownership(self):
         # The last y moves. The block consumes the outer x before returning
         # the inner one, so the left x needs its own reference too.
@@ -444,13 +478,12 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
 }
 ''')
             self.build(compiler, project, 'probe', [])
-            for op, x, y, expected in cases + [('/', 1, 0, None), ('%', 1, 0, None)]:
+            for op, x, y, expected in cases + [('/', 1, 0, 0), ('%', 1, 0, 0)]:
                 with self.subTest(compiler=compiler, op=op, x=x, y=y):
                     p = self.invoke(project, project / 'build/probe', op, str(x), str(y),
                                     status=70 if expected is None else 0)
                     self.assertEqual(p.stdout, b'' if expected is None else b'%d\n' % expected)
-                    reason = {('/', 0): b'division by zero', ('%', 0): b'remainder by zero'}.get((op, y), b'integer overflow')
-                    self.assertEqual(p.stderr.endswith(b': ' + reason + b'\n'), expected is None)
+                    self.assertEqual(p.stderr.endswith(b': integer overflow\n'), expected is None)
 
     def test_rejected(self):
         # src/contracts.zig: suspension propagates through private helpers;
@@ -467,8 +500,7 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
             ('import flint/task\ntype Box { Box(fn(Int) -> Int) } fn id(x: Int) -> Int { x }\n'
              'fn f() { let rows = task.map([Box(id)], fn(_) { 1 }) Nil }' + end, b'shareable'),
             ('import flint/task\nfn f(s: task.Scope) -> task.Scope { s }' + end, b'task.Scope'),
-            ('fn same(x, y) { x == y }\nfn f() { same([1], [2]) }' + end, b'equality is not defined'),
-            ('fn same(x: a, y: a) -> Bool { x == y }' + end, b'equality is not defined'),
+            ('fn f(x: List(fn(Int) -> Int)) { x == x }' + end, b'equality is not defined'),
             ('fn f() { True() }' + end, b'unknown name'),
             ('fn f(x: Bool) { case x { True() -> 1 _ -> 0 } }' + end, b'unknown name'),
             ('fn f() { case Nil { Nil -> 1 _ -> 0 } }' + end, b'unreachable case arm'),

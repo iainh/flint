@@ -77,7 +77,7 @@ fn all_concrete(ts: List(core.Ty)) -> Bool {
 }
 
 fn scalar(name: String) -> Bool {
-  case name { "Int" -> True "Bool" -> True "Nil" -> True "String" -> True _ -> False }
+  case name { "Int" | "Float" | "Bool" | "Nil" | "String" -> True _ -> False }
 }
 
 pub fn primitive(t: core.Ty) -> Bool {
@@ -89,6 +89,7 @@ pub fn primitive(t: core.Ty) -> Bool {
 fn number(t: core.Ty, n: Int) -> Result(Nil, String) {
   require(case t {
     core.Con("Int", []) -> True
+    core.Con("Float", []) -> True
     core.Con("Nil", []) -> n == 0
     core.Con("Bool", []) -> case n { 0 -> True 1 -> True _ -> False }
     _ -> False
@@ -165,7 +166,18 @@ fn pattern(p: core.Pat, expected: Fields, env: List(core.Param)) -> Result(List(
       case n { "_" -> Ok(env) _ -> Ok([core.Param(n, t), ..env]) }
     }
     core.Exact(n) -> {
-      use _ <- result.try(case expected { Known([a]) -> number(a, n) _ -> Ok(Nil) })
+      use _ <- result.try(case expected {
+        Known([core.Con("Float", [])]) -> Error("wrong integer pattern type")
+        Known([a]) -> number(a, n)
+        _ -> Ok(Nil)
+      })
+      Ok(env)
+    }
+    core.Floating(_) -> {
+      use _ <- result.try(case expected {
+        Known([a]) -> require(same(a, core.Con("Float", [])), "wrong float pattern type")
+        _ -> Ok(Nil)
+      })
       Ok(env)
     }
     core.Alias(inner, alias) -> {
@@ -218,17 +230,12 @@ fn arguments(scope: Scope, xs: List(core.Expr)) -> Result(Nil, String) {
 }
 
 fn binary(op: syntax.Op, a: core.Ty, t: core.Ty) -> Result(Nil, String) {
-  let int = core.Con("Int", [])
-  let bool = core.Con("Bool", [])
   let equality = case op { syntax.Eq -> True syntax.Ne -> True _ -> False }
   use _ <- result.try(require(case equality {
     True -> primitive(a)
-    False -> same(a, int)
+    False -> same(a, core.Con(syntax.operand_type(op), []))
   }, "invalid Core operands"))
-  require(same(t, case op {
-    syntax.Add -> int syntax.Sub -> int syntax.Mul -> int syntax.Div -> int syntax.Rem -> int
-    _ -> bool
-  }), "wrong binary result")
+  require(same(t, core.Con(syntax.result_type(op), [])), "wrong binary result")
 }
 
 // src/ir.zig: Check.use and Check.args. In expression Core, lexical scope
@@ -255,6 +262,14 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
         use _ <- result.try(require(same_args([t, text, text, text], list.map(xs, core.ty)), "wrong echo signature"))
         arguments(scope, xs)
       }
+      core.Direct("equal$", xs) -> {
+        use _ <- result.try(require(case xs {
+          [core.Expr(_, core.Con(_, _) as a, _), y, core.Expr(_, core.Con("String", []), core.Text(_))] ->
+            !primitive(a) && same(a, core.ty(y)) && same(t, core.Con("Bool", []))
+          _ -> False
+        }, "wrong equality signature"))
+        arguments(scope, xs)
+      }
       core.Direct(n, xs) -> {
         use _ <- result.try(target(fs, n, core.Fn(list.map(xs, core.ty), t)))
         arguments(scope, xs)
@@ -278,7 +293,7 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
         arguments(scope, [x, y])
       }
       core.Neg(x) -> {
-        use _ <- result.try(require(same(t, core.Con("Int", [])), "wrong negation type"))
+        use _ <- result.try(require(case t { core.Con("Int", []) | core.Con("Float", []) -> True _ -> False }, "wrong negation type"))
         expect(scope, x, t)
       }
       core.Lambda(ps, body) -> {

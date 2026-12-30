@@ -21,11 +21,6 @@ fn id(i: usize) u32 {
 fn one(a: A, x: u32) ![]const u32 {
     return a.dupe(u32, &.{x});
 }
-fn primitive(name: Str) ?Ty {
-    for (primitives, 0..) |n, i| if (eq(name, n)) return id(i);
-    return null;
-}
-const primitives = [_]Str{ "Int", "Bool", "Nil", "String" };
 const Scope = struct {
     imports: Map(Str) = .empty,
     types: Map(Named) = .empty,
@@ -134,7 +129,7 @@ const Check = struct {
             return c.node(.{ .result = .{ x, y } });
         }
         if (ref.args.len != 0) return c.d.fail(ref.loc, "'{s}' takes no type arguments", .{ref.name});
-        if (primitive(ref.name)) |t| return t;
+        if (m.primitive(ref.name)) |t| return t;
         const q = try c.qualify(ref.loc, ref.name);
         const scope = if (q.module) |name| c.scopes.getPtr(name) else c.scope;
         if (scope) |s| if (s.types.get(q.name)) |decl| {
@@ -302,6 +297,7 @@ const Body = struct {
         const loc = e.loc;
         switch (e.data) {
             .int => |n| return b.emit(loc, m.int, .{ .constant = n }),
+            .float => |bits| return b.emit(loc, m.float, .{ .constant = bits }),
             .string => |s| return b.emit(loc, m.string, .{ .literal = s }),
             .name => |name| {
                 if (eq(name, "Nil")) return b.emit(loc, m.nil, .{ .constant = 0 });
@@ -334,6 +330,7 @@ const Body = struct {
             .lambda => return b.c.d.fail(loc, "unresolved closure type", .{}),
             .neg => |x| {
                 const v = try b.expr(x);
+                if (x.data == .float) return b.emit(loc, m.float, .{ .call = .{ .target = .{ .foreign = "fl_float_neg" }, .args = try one(b.a, v) } });
                 try b.c.unify(x.loc, m.int, b.ty(v));
                 return b.emit(loc, m.int, .{ .neg = v });
             },
@@ -341,9 +338,27 @@ const Body = struct {
                 const l = try b.expr(x.lhs);
                 const r = try b.expr(x.rhs);
                 if (x.op == .eq or x.op == .ne) {
-                    const same = try b.equal(loc, l, r);
+                    const same = if (x.schema) |schema| blk: {
+                        const t = try b.c.typeRef(schema.ty);
+                        try b.c.unify(loc, t, b.ty(l));
+                        try b.c.unify(loc, t, b.ty(r));
+                        const layout = try b.emit(loc, m.string, .{ .literal = schema.layout });
+                        break :blk try b.emit(loc, m.boolean, .{ .call = .{ .target = .{ .foreign = "fl_equal" }, .args = try b.a.dupe(V, &.{ l, r, layout }) } });
+                    } else if (x.op == .ne and b.c.root(b.ty(l)) == m.float) {
+                        try b.c.unify(loc, m.float, b.ty(r));
+                        return b.emit(loc, m.boolean, .{ .call = .{ .target = .{ .foreign = "fl_float_ne" }, .args = try b.a.dupe(V, &.{ l, r }) } });
+                    } else try b.equal(loc, l, r);
                     if (x.op == .eq) return same;
                     return b.equal(loc, same, try b.emit(loc, m.boolean, .{ .constant = 0 }));
+                }
+                if (x.op.floatSymbol()) |name| {
+                    try b.c.unify(x.lhs.loc, m.float, b.ty(l));
+                    try b.c.unify(x.rhs.loc, m.float, b.ty(r));
+                    const result = switch (x.op) {
+                        .flt, .fle, .fgt, .fge => m.boolean,
+                        else => m.float,
+                    };
+                    return b.emit(loc, result, .{ .call = .{ .target = .{ .foreign = name }, .args = try b.a.dupe(V, &.{ l, r }) } });
                 }
                 try b.c.unify(x.lhs.loc, m.int, b.ty(l));
                 try b.c.unify(x.rhs.loc, m.int, b.ty(r));
@@ -351,7 +366,8 @@ const Body = struct {
                     .lt, .le, .gt, .ge => m.boolean,
                     else => m.int,
                 };
-                return b.emit(loc, result, .{ .binary = .{ .op = x.op, .lhs = l, .rhs = r } });
+                const op = std.meta.stringToEnum(m.Binary, @tagName(x.op)).?;
+                return b.emit(loc, result, .{ .binary = .{ .op = op, .lhs = l, .rhs = r } });
             },
             .block => |stmts| {
                 const base = b.locals.items.len;
@@ -426,8 +442,13 @@ const Body = struct {
     fn pattern(b: *Body, p: m.Pattern, v: V, base: usize, miss: *List(u32)) Error!Pat {
         const loc = p.loc;
         const name = switch (p.data) {
-            .int, .string => {
-                const lit = if (p.data == .int) try b.emit(loc, m.int, .{ .constant = p.data.int }) else try b.emit(loc, m.string, .{ .literal = p.data.string });
+            .int, .float, .string => {
+                const lit = switch (p.data) {
+                    .int => |n| try b.emit(loc, m.int, .{ .constant = n }),
+                    .float => |bits| try b.emit(loc, m.float, .{ .constant = bits }),
+                    .string => |s| try b.emit(loc, m.string, .{ .literal = s }),
+                    else => unreachable,
+                };
                 try b.guard(loc, try b.equal(loc, v, lit), miss);
                 return .{ .count = 0 };
             },
@@ -590,7 +611,7 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // rt.h and the C shims own these spellings. LLVM LangRef §Identifiers:
     // paths are arbitrary bytes, but we emit unquoted names and C identifiers.
     if (eq(mod, "flint/task") and std.mem.startsWith(u8, name, "invoke_")) return std.fmt.allocPrint(a, "fl_{s}", .{name});
-    inline for (m.runtime_modules ++ .{ "args", "writer" }) |reserved| {
+    inline for (m.runtime_modules ++ .{ "args", "float", "writer" }) |reserved| {
         if (eq(mod, reserved)) return std.fmt.allocPrint(a, "fl_0{x}_{s}", .{ mod, name });
     }
     const runtime = eq(mod, "task") or eq(mod, "invoke") or eq(mod, "group") or eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
@@ -711,6 +732,10 @@ const Query = struct {
             return;
         }
         switch (@typeInfo(T)) {
+            .optional => {
+                try q.inputs.write(x != null);
+                if (x) |v| try syntax(queries, i, c, v);
+            },
             .@"struct" => inline for (comptime std.meta.fieldNames(T)) |field| try syntax(queries, i, c, @field(x, field)),
             .@"union" => {
                 try q.inputs.write(std.meta.activeTag(x));
@@ -750,7 +775,7 @@ const Query = struct {
         }
         for (queries, 0..) |*q, i| {
             const group = &queries[root(queries, i)];
-            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v4\x00");
+            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v5\x00");
             try group.members.append(a, i);
             var hash: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(q.inputs.bytes.items, &hash, .{});
@@ -779,7 +804,7 @@ pub fn lowerCached(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: *Ca
 
 pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, library: bool) !m.Program {
     var c = Check{ .a = a, .d = d };
-    for (primitives) |name| _ = try c.named(name);
+    for (m.primitives) |name| _ = try c.named(name);
     var main_loc = Loc{ .path = "src/main.fl", .line = 1, .column = 1 };
     var main_index: ?u32 = null;
     // Allocate all nominal identities before resolving fields (recursive ADTs).
@@ -789,7 +814,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
         if (c.scopes.contains(mod.name) or isStd(mod.name)) return d.fail(loc, "duplicate module '{s}'", .{mod.name});
         var scope = Scope{};
         for (mod.types) |t| {
-            if (primitive(t.name) != null or eq(t.name, "Result") or scope.types.contains(t.name)) return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
+            if (m.primitive(t.name) != null or eq(t.name, "Result") or scope.types.contains(t.name)) return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
             const full = try std.fmt.allocPrint(a, "{s}.{s}", .{ mod.name, t.name });
             try scope.types.put(a, t.name, .{ .ty = try c.named(full), .public = t.public });
         }
@@ -922,6 +947,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             const t = f.values[x.lhs];
             if (t == m.string) {
                 inst.op = .{ .call = .{ .target = .{ .builtin = .str_eq }, .args = try a.dupe(V, &.{ x.lhs, x.rhs }) } };
+            } else if (t == m.float) {
+                inst.op = .{ .call = .{ .target = .{ .foreign = "fl_float_eq" }, .args = try a.dupe(V, &.{ x.lhs, x.rhs }) } };
             } else if (m.managed(t)) return d.fail(inst.loc, "equality is not defined for {s}", .{c.types.items[t].name});
         };
     }

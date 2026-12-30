@@ -11,6 +11,7 @@ import syntax
 pub fn managed(t: core.Ty) -> Bool {
   case t {
     core.Con("Int", _) -> False
+    core.Con("Float", _) -> False
     core.Con("Nil", _) -> False
     core.Con("Bool", _) -> False
     _ -> True
