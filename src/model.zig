@@ -34,7 +34,7 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 
 // Dependants precede dependencies so foreign.resolve can load the closure
 // of a project's imports in one pass. Only io has no source module.
-pub const embedded_modules = .{ "args", "bool", "int", "lookup", "task", "result", "set", "dict", "key", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };
+pub const embedded_modules = .{ "args", "bool", "bytes_tree", "int", "lookup", "option", "string_tree", "task", "result", "set", "dict", "key", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };
 
 // Only compiler-provided files can declare these word-ABI entry points.
 // A project's src/bytes.fl must never acquire the runtime's privileges.
@@ -68,7 +68,19 @@ pub const Diagnostic = struct {
     }
 };
 pub const Module = struct { name: Str, path: Str, imports: []const Import, types: []const TypeDecl, functions: []const FnDecl };
-pub const Import = struct { loc: Loc, name: Str };
+pub const Import = struct {
+    loc: Loc,
+    name: Str,
+    alias: ?Str = null,
+    members: []const Member = &.{},
+
+    pub const Member = struct { loc: Loc, name: Str, alias: Str, is_type: bool };
+
+    pub fn qualifier(imp: Import) ?Str {
+        const n = imp.alias orelse std.fs.path.basename(imp.name);
+        return if (n[0] == '_') null else n;
+    }
+};
 // DESIGN §15: fn(a, b) -> c stores [a, b, c] under the name "fn".
 pub const TypeRef = struct {
     loc: Loc,
@@ -85,6 +97,7 @@ pub const TypeDecl = struct {
     // variable, even when no constructor field mentions it.
     params: []const Str = &.{},
     variants: []const Variant,
+    alias: ?TypeRef = null,
 };
 pub const Variant = struct { loc: Loc, name: Str, fields: []const TypeRef };
 pub const Param = struct { loc: Loc, name: Str, ty: ?TypeRef, borrowed: bool = false, noescape: bool = false };
@@ -95,6 +108,7 @@ pub const FnDecl = struct {
     params: []const Param,
     result: ?TypeRef,
     body: *const Expr,
+    constant: bool = false,
     native_only: bool = false,
     no_suspend: bool = false,
     export_name: ?Str = null,
@@ -114,7 +128,7 @@ pub const Expr = struct { loc: Loc, data: union(enum) {
     lambda: struct { params: []const Param, body: *const Expr, result: ?TypeRef = null },
     match: struct { value: *const Expr, arms: []const Arm },
 } };
-pub const Statement = struct { loc: Loc, binding: ?Str, value: *const Expr };
+pub const Statement = struct { loc: Loc, binding: ?Str, ty: ?TypeRef = null, value: *const Expr };
 pub const Arm = struct { pattern: Pattern, body: *const Expr };
 pub const Pattern = struct { loc: Loc, data: union(enum) {
     int: i64,

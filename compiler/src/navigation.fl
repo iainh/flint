@@ -60,8 +60,8 @@ fn global(ctx: Context, at: syntax.Loc, name: String) -> String {
 fn ref(ctx: Context, acc: List(Site), t: syntax.Ref) -> List(Site) {
   case t {
     syntax.Callback(_, _, _, args, ret) -> ref(ctx, list.fold(args, acc, fn(a, x) { ref(ctx, a, x) }), ret)
-    syntax.Named(at, name, args) -> case ctx { Context(_, layout, _, _) -> {
-      let id = global(ctx, at, name)
+    syntax.Named(at, name, args) -> case ctx { Context(scope, layout, _, _) -> {
+      let id = case headers.resolve_member(scope, at, name, True) { Ok(target) -> target _ -> "" }
       let site = Site(string.concat(":", id), spans.name(layout, at, name), Read, core.Con(id, []), dict.new(key.string()))
       list.fold(args, [site, ..acc], fn(a, x) { ref(ctx, a, x) })
     } }
@@ -119,6 +119,8 @@ fn occurrence(ctx: Context, names: Dict(String, String), sites: List(Site), at: 
   case name {
     "List$Cons" -> sites
     "List$Nil" -> sites
+    "subject$" -> sites
+    "concat$" -> sites
     _ -> case ctx { Context(_, layout, _, _) -> {
       let id = case dict.get(names, name) { Ok(local) -> local _ -> global(ctx, at, name) }
       let checked = typed(ctx, at)
@@ -205,9 +207,10 @@ fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
     syntax.Block(_, stmts) -> {
       let end = list.fold(stmts, scope, fn(env, stmt) { case env { Scope(locals, _) -> case stmt {
         syntax.Evaluate(_, x) -> Scope(locals, visit(ctx, env, x))
-        syntax.Bind(at, name, x) -> {
+        syntax.Bind(at, name, hint, x) -> {
           let t = case typed(ctx, at) { Ok(core.Expr(_, _, core.Let(_, v, _))) -> core.ty(v) _ -> unknown() }
-          bind(ctx, Scope(locals, visit(ctx, env, x)), at, name, t, True)
+          let next = Scope(locals, annotation(ctx, visit(ctx, env, x), hint))
+          case name { "subject$" -> next _ -> bind(ctx, next, at, name, t, case hint { syntax.Inferred -> True _ -> False }) }
         }
       } } })
       case end { Scope(_, found) -> found }
@@ -247,11 +250,11 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
     let layout = spans.read(text)
     let scope = case headers.scope(owner, imports) { Ok(s) -> s _ -> headers.Scope(owner, dict.new(key.string())) }
     let ctx = Context(scope, layout, "", dict.new(key.int()))
-    let types = list.fold(data, [], fn(acc, d) { case d { syntax.Data(at, name, _, _, variants) -> {
+    let types = list.fold(data, [], fn(acc, d) { case d { syntax.Data(at, name, _, _, variants, alias) -> {
       let id = headers.qualify(owner, name)
       let ty = core.Con(id, [])
       let decl = definition(layout, at, string.concat(":", id), name, 10, ty)
-      list.fold(variants, [decl, ..acc], fn(sites, v) { case v { syntax.Variant(loc, tag, fields) -> {
+      list.fold(variants, annotation(ctx, [decl, ..acc], alias), fn(sites, v) { case v { syntax.Variant(loc, tag, fields) -> {
         let ctor = definition(layout, loc, headers.qualify(owner, tag), tag, 22, ty)
         list.fold(fields, [ctor, ..sites], fn(a, x) { ref(ctx, a, x) })
       } } })
@@ -262,7 +265,7 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
       [] -> check.partial(index, scope, functions)
       _ -> saved
     }
-    let sites = list.fold(functions, types, fn(acc, f) { case f { syntax.Function(at, name, _, _, ps, ret, body) -> {
+    let sites = list.fold(functions, types, fn(acc, f) { case f { syntax.Function(at, name, _, attrs, ps, ret, body) -> {
       let id = headers.qualify(owner, name)
       let fun = dict.get(checked, id)
       let ty = case fun {
@@ -272,7 +275,10 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
       let empty = dict.new(key.int())
       let table = case fun { Ok(f) -> case live.function(f) { core.Fun(_, _, _, x) -> solved(empty, x) } _ -> empty }
       let local = Context(scope, layout, id, table)
-      let decl = definition(layout, at, id, name, 12, ty)
+      let decl = case attrs {
+        syntax.Attributes(_, _, syntax.Constant) -> definition(layout, at, id, name, 14, case ty { core.Fn([], out) -> out _ -> ty })
+        _ -> definition(layout, at, id, name, 12, ty)
+      }
       let start = Scope(dict.new(key.string()), annotation(local, [decl, ..acc], ret))
       let ts = case ty { core.Fn(args, _) -> args _ -> [] }
       visit(local, parameters(local, start, ps, ts), body)
@@ -346,7 +352,7 @@ pub fn search(snapshot: Snapshot, owner: String) -> Snapshot {
       True -> acc
       False -> case case owner {
         "" -> True
-        _ -> list.fold(imports, name == owner, fn(found, imp) { case found { True -> True False -> case imp { syntax.Import(_, path) -> path == owner } } })
+        _ -> list.fold(imports, name == owner, fn(found, imp) { case found { True -> True False -> case imp { syntax.Import(_, path, _, _) -> path == owner } } })
       } {
         True -> [materialize(root, d, index), ..acc]
         False -> acc

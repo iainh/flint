@@ -1,0 +1,3 @@
+pub type StringTree { StringTree(List(String)) }
+
+@no_suspend pub fn new() -> StringTree { StringTree([]) }

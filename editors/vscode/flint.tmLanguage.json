@@ -11,7 +11,7 @@
       "patterns": [{ "name": "constant.character.escape.flint", "match": "\\\\[nrt\"\\\\]" }]
     },
     { "name": "storage.modifier.flint", "match": "@(?:borrow|noescape|no_suspend|native_only|export)\\b" },
-    { "name": "keyword.control.flint", "match": "\\b(?:import|pub|type|fn|let|case|use|unsafe)\\b" },
+    { "name": "keyword.control.flint", "match": "\\b(?:import|as|pub|type|const|fn|let|case|use|unsafe)\\b" },
     { "name": "keyword.control.flint", "match": "\\btask\\.(?:all|try_all)(?=\\s*\\{)" },
     { "name": "constant.numeric.integer.flint", "match": "\\b[0-9]+\\b" },
     { "name": "entity.name.type.flint", "match": "\\b[A-Z]\\w*" },

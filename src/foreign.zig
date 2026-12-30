@@ -230,7 +230,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
                 } else if (lookup) return d.fail(imp.loc, "flint/lookup requires [c.sqlite]", .{});
             }
             if (std.mem.startsWith(u8, imp.name, "c/")) for (imports) |*item| {
-                if (eq(u8, item.lib.name, imp.name[2..])) try b.imports.put(a, item.lib.name, item);
+                if (eq(u8, item.lib.name, imp.name[2..])) try b.imports.put(a, imp.qualifier() orelse continue, item);
             };
         }
         var mod = source;

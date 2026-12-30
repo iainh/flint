@@ -83,6 +83,16 @@ class Incremental(unittest.TestCase):
         self.assertGreater(report['link_ns'], 0)
         self.compare(EDITED)
 
+    def test_imported_constants(self):
+        self.main.write_text('import pricing.{type Rate, rate as tax}\nimport flint/io\n'
+                             'pub fn main() { let n: Rate = tax io.println_int(n) }\n')
+        for value in (13, 15, 13):
+            self.pricing.write_text(f'pub type Rate = Int\npub const rate = base\nconst base = {value}\n')
+            self.invoke(FLINT, 'build')
+            self.compare(f'{value}\n')
+        self.pricing.write_text('pub type Rate = Bool\npub const rate = 13\n')
+        self.rejected('type mismatch')
+
     def test_restart(self):
         cold = self.timed()
         # Check the receipt and its imported functions without tying restart

@@ -82,6 +82,17 @@ class Formatter(unittest.TestCase):
         self.assertEqual(self.invoke(), [])
         self.assertEqual(self.main.read_text(), formatted)
 
+    def test_declarations(self):
+        self.main.write_text('import flint/option.{type Option as Maybe,Some} as opt\n'
+                             'type Answer=Maybe(Int)\nconst value:Answer=Some(42)\n'
+                             'fn get(){let result:opt.Option(_)=value}')
+        self.assertEqual(self.invoke(), ['src/main.fl'])
+        self.assertEqual(self.main.read_text(),
+                         'import flint/option.{ type Option as Maybe, Some } as opt\n'
+                         'type Answer = Maybe(Int)\nconst value: Answer = Some(42)\n'
+                         'fn get() { let result: opt.Option(_) = value }\n')
+        self.assertEqual(self.invoke(), [])
+
     def test_newline_minus(self):
         # After a newline, -1 starts a new expression but - 1 continues subtraction.
         for minus in ('-1', '- 1'):

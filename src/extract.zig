@@ -102,6 +102,7 @@ fn selectable(file: *nav.File, start: usize, end: usize) bool {
     }
     w.end = i;
     outer: for (file.mod.functions) |f| {
+        if (f.constant) continue;
         for (f.params) |p| if (p.borrowed or p.noescape) continue :outer;
         _ = w.visit(f.body);
         if (w.found) return true;

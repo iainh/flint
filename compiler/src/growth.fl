@@ -1,3 +1,4 @@
+import core
 import flint/dict
 import flint/key
 import flint/list
@@ -15,16 +16,16 @@ fn slot(owner: String, name: String) -> String {
   owner |> string.concat(".") |> string.concat(name)
 }
 
-fn contains(t: syntax.Ref, param: String) -> Bool {
+pub fn contains(t: core.Ty, param: String) -> Bool {
   let visit = fn(hit, x) { case hit { True -> True False -> contains(x, param) } }
   case t {
-    syntax.Named(_, name, []) -> name == param
-    syntax.Named(_, _, args) -> list.fold(args, False, visit)
-    syntax.Callback(_, _, _, args, ret) -> list.fold([ret, ..args], False, visit)
+    core.Var(name) -> name == param
+    core.Con(_, args) -> list.fold(args, False, visit)
+    core.Fn(args, ret) -> list.fold([ret, ..args], False, visit)
   }
 }
 
-fn connect(g: Graph, owner: String, params: List(String), target: String, slots: List(String), args: List(syntax.Ref), at: syntax.Loc) -> Graph {
+fn connect(g: Graph, owner: String, params: List(String), target: String, slots: List(String), args: List(core.Ty), at: syntax.Loc) -> Graph {
   case slots {
     [] -> g
     [dest, ..tail] -> case args {
@@ -34,7 +35,7 @@ fn connect(g: Graph, owner: String, params: List(String), target: String, slots:
           case contains(arg, p) {
             False -> acc
             True -> case acc { Graph(types, edges) -> {
-              let nested = case arg { syntax.Named(_, _, []) -> False _ -> True }
+              let nested = case arg { core.Var(_) -> False _ -> True }
               Graph(types, [Edge(slot(owner, p), slot(target, dest), nested, at), ..edges])
             } }
           }
@@ -45,11 +46,12 @@ fn connect(g: Graph, owner: String, params: List(String), target: String, slots:
   }
 }
 
-fn visit(g: Graph, owner: String, params: List(String), t: syntax.Ref) -> Graph {
-  let descend = fn(acc, child) { visit(acc, owner, params, child) }
+fn visit(g: Graph, owner: String, params: List(String), at: syntax.Loc, t: core.Ty) -> Graph {
+  let descend = fn(acc, child) { visit(acc, owner, params, at, child) }
   case t {
-    syntax.Callback(_, _, _, args, ret) -> list.fold([ret, ..args], g, descend)
-    syntax.Named(at, name, args) -> case g { Graph(types, _) -> {
+    core.Var(_) -> g
+    core.Fn(args, ret) -> list.fold([ret, ..args], g, descend)
+    core.Con(name, args) -> case g { Graph(types, _) -> {
       let inner = list.fold(args, g, descend)
       case dict.get(types, name) {
         Error(_) -> inner
@@ -78,15 +80,17 @@ fn solve(edges: List(Edge), remaining: List(Edge), depths: Dict(String, Int)) ->
   }
 }
 
-pub fn check(data: List(syntax.Data)) -> Result(Nil, syntax.Loc) {
+// Inspect expanded fields: R(Id(a)) need not grow, while R(Alias(a))
+// can hide a larger argument behind a name imported from another module.
+pub fn check(data: List(syntax.Data), qualify: fn(String) -> String, fields: fn(String) -> List(core.Ty)) -> Result(Nil, syntax.Loc) {
   let types = list.fold(data, dict.new(key.string()), fn(d, t) {
-    case t { syntax.Data(_, name, _, params, _) -> dict.insert(d, name, params) }
+    case t { syntax.Data(_, name, _, params, _, _) -> dict.insert(d, qualify(name), params) }
   })
   let graph = list.fold(data, Graph(types, []), fn(g, t) {
     case t {
-      syntax.Data(_, _, _, [], _) -> g
-      syntax.Data(_, owner, _, params, variants) -> list.fold(variants, g, fn(acc, v) {
-        case v { syntax.Variant(_, _, fields) -> list.fold(fields, acc, fn(out, x) { visit(out, owner, params, x) }) }
+      syntax.Data(_, _, _, [], _, _) -> g
+      syntax.Data(_, owner, _, params, variants, _) -> list.fold(variants, g, fn(acc, v) {
+        case v { syntax.Variant(at, name, _) -> list.fold(fields(qualify(name)), acc, fn(out, x) { visit(out, qualify(owner), params, at, x) }) }
       })
     }
   })

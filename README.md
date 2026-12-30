@@ -353,6 +353,23 @@ Press `gra` in Neovim or `Space a` in Helix for code actions. Both servers offer
 
 Use a `flint.toml` with a quoted `name` and optional `version`, as in [receipt](examples/receipt/flint.toml). Put `pub fn main() -> Int` or `pub fn main() -> Nil` in `src/main.fl`. An `Int` sets the process exit status. `Nil` means success. Import `src/shop/price.fl` as `import shop/price` and call its public functions as `price.name(...)`.
 
+Use `as` to rename a module or a selected name. Import a type with `type` and its constructors separately. For example, this program prints `Ada`:
+
+```flint
+import flint/io.{println as show} as _
+import flint/option.{type Option as Maybe, Some, None}
+
+type Guest = Maybe(String)
+const guest: Guest = Some("Ada")
+
+pub fn main() {
+  let name: Maybe(_) = guest
+  case name { Some(text) -> show(text) None -> show("Visitor") }
+}
+```
+
+`as _` drops the module qualifier and keeps the selected names. `Guest` is another name for `Option(String)`, so it needs no conversion. The `_` in `Maybe(_)` asks Flint to infer the element type. A block ending in `let` returns the assigned value, even when the pattern unpacks it. Use `pub const` or `pub type` to make a constant or alias available to importers.
+
 Flint infers omitted parameter and return types, including on public functions and `main`. Module functions such as `pub fn id(x) { x }` can take a different type at each call. A local `let f = id` fixes one type for `f`. Constructors take up to 64 positional fields. Match variants with `case`, including `Ok(value)` and `Error(reason)` for `Result`. The [receipt source](examples/receipt/src/main.fl) shows the I/O, integer and string modules.
 
 `int.parse` returns `Result(Int, Nil)`. Use `result.unwrap(int.parse(text), 0)` for a default or match `Error(Nil)` to report a problem. `string.drop_start`, `string.drop_end` and `string.reverse` count Unicode grapheme clusters, so combining accents stay with their letters. `string.byte_length` and `string.slice` still use bytes.

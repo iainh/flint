@@ -26,7 +26,7 @@ pub const Range = struct {
 };
 pub const Location = struct { uri: Str, range: Range };
 pub const Fold = struct { startLine: usize, endLine: usize };
-pub const Kind = enum(u8) { module = 2, constructor = 9, type = 10, function = 12, variable = 13 };
+pub const Kind = enum(u8) { module = 2, constructor = 9, type = 10, function = 12, variable = 13, constant = 14 };
 pub const Symbol = struct {
     name: Str,
     kind: Kind,
@@ -43,7 +43,7 @@ pub const Symbol = struct {
     public: bool = false,
     parent: ?*Symbol = null,
 };
-pub const Occurrence = struct { symbol: *Symbol, location: Location, caller: ?*Symbol = null, declaration: bool = false, ownership: ?enum { borrow, retain, transfer } = null, scope: ?*Symbol = null };
+pub const Occurrence = struct { symbol: *Symbol, location: Location, caller: ?*Symbol = null, declaration: bool = false, aliased: bool = false, ownership: ?enum { borrow, retain, transfer } = null, scope: ?*Symbol = null };
 const Token = struct { text: Str, start: usize, range: Range, close: ?usize = null };
 
 fn span(line: usize, col: usize, len: usize) Range {
@@ -118,7 +118,7 @@ pub const Index = struct {
             if (!eq(other.module, s.module)) continue;
             if (hit.declaration and eq(other.name, name)) {
                 if (other.kind == s.kind and s.kind != .variable) return false;
-                if (s.kind == .variable and other.kind == .function) return false;
+                if ((other.kind == .function or other.kind == .constant) and s.kind != .type) return false;
                 if (s.kind == .variable and other.kind == .variable) {
                     var parent = other.parent;
                     while (parent) |p| : (parent = p.parent) if (p == s) return false;
@@ -141,7 +141,11 @@ pub const Index = struct {
             const target = idx.files.get(path) orelse (idx.files.get(s.module) orelse return null).imports.get(path) orelse return null;
             return target.types.get(base[dot + 1 ..]);
         }
-        return (idx.files.get(s.module) orelse return null).types.get(base);
+        const file = idx.files.get(s.module) orelse return null;
+        for (file.mod.imports) |imp| for (imp.members) |item| {
+            if (item.is_type and eq(item.alias, base)) return (idx.files.get(imp.name) orelse return null).types.get(item.name);
+        };
+        return file.types.get(base);
     }
 };
 
@@ -213,7 +217,7 @@ pub const File = struct {
             }
         }
         for (file.mod.functions) |f| {
-            if (try file.declare(idx, f.loc, f.name, .function, if (f.result) |r| r.name else null)) |s| s.public = f.public;
+            if (try file.declare(idx, f.loc, f.name, if (f.constant) .constant else .function, if (f.result) |r| r.name else null)) |s| s.public = f.public;
         }
     }
 
@@ -226,15 +230,21 @@ pub const File = struct {
         var extent = r;
         var detail = name;
         var docs: Str = "";
-        if (kind == .function or kind == .type) {
+        if (kind == .function or kind == .type or kind == .constant) {
             var start = i -| 1;
             if (start > 0 and eq(tokens[start - 1].text, "pub")) start -= 1;
             extent.start = tokens[start].range.start;
-            for (tokens[i..]) |token| if (eq(token.text, "{")) {
+            for (tokens[i..]) |token| {
+                if (eq(token.text, "=")) {
+                    const line = file.text[tokens[start].start..];
+                    detail = line[0 .. std.mem.findScalar(u8, line, '\n') orelse line.len];
+                    break;
+                }
+                if (!eq(token.text, "{")) continue;
                 detail = std.mem.trimEnd(u8, file.text[tokens[start].start..token.start], " \r\t\n");
                 if (token.close) |end| extent.end = tokens[end].range.end;
                 break;
-            };
+            }
             var before = file.text[0..tokens[start].start];
             before = before[0 .. std.mem.findScalarLast(u8, before, '\n') orelse 0];
             var lines = std.mem.splitBackwardsScalar(u8, before, '\n');
@@ -310,8 +320,18 @@ const Walk = struct {
             }
         }
         if (i >= tokens.len or !eq(tokens[i].text, key)) return;
+        if (target == w.file) for (w.file.mod.imports) |imp| {
+            for (imp.members) |item| {
+                if (item.is_type != (kind == .type) or !eq(item.alias, key)) continue;
+                target = w.idx.files.get(imp.name) orelse return;
+                key = item.name;
+                break;
+            }
+            if (target != w.file) break;
+        };
         const s = (if (kind == .type) target.types.get(key) else target.values.get(key)) orelse return;
         try w.record(s, tokens[i].range, kind == .call);
+        w.idx.occurrences.items[w.idx.occurrences.items.len - 1].aliased = !eq(tokens[i].text, key);
     }
 
     fn annotation(w: *Walk, ty: m.TypeRef) !void {
@@ -372,8 +392,9 @@ const Walk = struct {
             },
             .lambda => |f| try w.function(f.params, f.result, f.body),
             .block => |stmts| for (stmts) |s| {
+                if (s.ty) |ty| try w.annotation(ty);
                 try w.expr(s.value);
-                if (s.binding) |n| try w.bind(s.loc, n, null);
+                if (s.binding) |n| try w.bind(s.loc, n, if (s.ty) |ty| ty.name else null);
             },
             .match => |x| {
                 try w.expr(x.value);
@@ -398,8 +419,16 @@ const Walk = struct {
             const i = file.at(imp.loc) orelse continue;
             const last = i + 2 * std.mem.countScalar(u8, imp.name, '/');
             if (last < file.tokens.items.len) try w.record(target.module, .{ .start = file.tokens.items[i].range.start, .end = file.tokens.items[last].range.end }, false);
+            for (imp.members) |item| {
+                const at = file.at(item.loc) orelse continue;
+                const sym = (if (item.is_type) target.types.get(item.name) else target.values.get(item.name)) orelse continue;
+                try w.record(sym, file.tokens.items[at].range, false);
+            }
         }
-        for (file.mod.types) |t| for (t.variants) |v| for (v.fields) |field| try w.annotation(field);
+        for (file.mod.types) |t| {
+            if (t.alias) |ref| try w.annotation(ref);
+            for (t.variants) |v| for (v.fields) |field| try w.annotation(field);
+        }
         for (file.mod.functions) |f| {
             w.caller = file.values.get(f.name);
             try w.function(f.params, f.result, f.body);
@@ -501,12 +530,12 @@ pub const Declarations = struct {
             // changes. Override it only in this view, never in the cache.
             var copied = false;
             for (decls.symbols) |s| {
-                if (s.kind == .function) if (try specialize.describe(idx.a, idx.inferred, s.name)) |ty| {
+                if (s.kind == .function or s.kind == .constant) if (try specialize.describe(idx.a, idx.inferred, s.name)) |ty| {
                     if (!copied) file.values = try file.values.clone(idx.a);
                     copied = true;
                     var updated = s.*;
                     updated.ty = ty;
-                    if (s.ty == null) updated.detail = try fmt(idx.a, "{s} -> {s}", .{ s.detail, ty });
+                    if (s.kind == .constant) updated.detail = try fmt(idx.a, "const {s}: {s}", .{ s.name, ty }) else if (s.ty == null) updated.detail = try fmt(idx.a, "{s} -> {s}", .{ s.detail, ty });
                     const replacement = try idx.add(updated);
                     if (decls.file.values.get(s.name) == s) try file.values.put(idx.a, s.name, replacement);
                     continue;
@@ -575,7 +604,7 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
         while (i < sources.items.len) : (i += 1) {
             for (sources.items[i].imports) |imp| {
                 const slot = available.get(imp.name) orelse continue;
-                if (i == 0 and !target.?.qualifiers.contains(std.fs.path.basename(imp.name))) continue;
+                if (i == 0 and imp.members.len == 0 and !target.?.qualifiers.contains(imp.qualifier() orelse continue)) continue;
                 if ((try seen.getOrPut(scratch, imp.name)).found_existing) continue;
                 const mod = slot.module catch (try Declarations.local(slot, root, fileUri)).file.mod;
                 try sources.append(scratch, mod);
@@ -648,7 +677,7 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
         if (file.*.tokens.items.len == 0) continue;
         for (file.*.mod.imports) |imp| {
             const imported = idx.files.get(imp.name) orelse continue;
-            try file.*.imports.put(a, std.fs.path.basename(imp.name), imported);
+            try file.*.imports.put(a, imp.qualifier() orelse continue, imported);
         }
         if (focus) |name| if (!eq(file.*.mod.name, name)) continue;
         var walk = Walk{ .idx = &idx, .file = file.* };

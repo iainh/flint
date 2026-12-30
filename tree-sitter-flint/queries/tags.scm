@@ -1,4 +1,5 @@
 (function_declaration name: (identifier) @name) @definition.function
+(constant_declaration name: (identifier) @name) @definition.constant
 (type_declaration name: (identifier) @name) @definition.type
 (variant name: (identifier) @name) @definition.constructor
 (import name: (identifier) @name) @reference.module

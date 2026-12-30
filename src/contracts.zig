@@ -17,7 +17,8 @@ fn constructor(name: Str) bool {
 
 fn qualified(owner: *const m.Module, name: Str) struct { Str, Str } {
     if (std.mem.findScalar(u8, name, '.')) |dot| {
-        for (owner.imports) |imp| if (eq(std.fs.path.basename(imp.name), name[0..dot]))
+        if (std.mem.startsWith(u8, name, "0:")) return .{ name[2..dot], name[dot + 1 ..] };
+        for (owner.imports) |imp| if (eq(imp.qualifier() orelse continue, name[0..dot]))
             return .{ imp.name, name[dot + 1 ..] };
     }
     return .{ owner.name, name };
@@ -335,7 +336,7 @@ const Frame = struct {
     // The expected type of a use continuation comes from the provider's
     // declaration, so resolve unqualified handles in that file, not the caller.
     fn handle(self: *Frame, t: m.TypeRef) bool {
-        if (eq(t.name, "sqlite.Connection") or eq(t.name, "sqlite.Statement")) return true;
+        if (eq(t.name, "sqlite.Connection") or eq(t.name, "sqlite.Statement") or eq(t.name, "0:sqlite.Connection") or eq(t.name, "0:sqlite.Statement")) return true;
         if (!eq(t.name, "Connection") and !eq(t.name, "Statement")) return false;
         return self.sqlite_path != null and eq(self.sqlite_path.?, t.loc.path);
     }
@@ -415,6 +416,11 @@ const Frame = struct {
         const module, const member = qualified(self.module, name);
         if (self.globals.functions.getPtr(module)) |members| if (members.get(member)) |f| {
             if (f.reused and !f.decl.public) return error.PrivateDependency;
+            if (f.decl.constant) {
+                var value = typed(f.decl.result);
+                value.shareable = true;
+                return value;
+            }
             return .{
                 .function = f,
                 .signature = f.signature,
@@ -427,7 +433,7 @@ const Frame = struct {
         // Infer placement through helpers regardless of @no_suspend.
         const blocking_io = eq(module, "flint/io") and self.globals.uses_permits;
         return .{
-            .shareable = constructor(name) or eq(module, "flint/int") or eq(module, "flint/string"),
+            .shareable = constructor(name) or eq(name, "concat$") or eq(module, "flint/int") or eq(module, "flint/string"),
             .effects = .{ .native = blocking_io or std.mem.startsWith(u8, module, "c/") },
         };
     }
@@ -479,11 +485,8 @@ const Frame = struct {
                 defer self.locals.shrinkRetainingCapacity(base);
                 var last: Value = .{};
                 for (stmts, 0..) |s, i| {
-                    last = try self.expr(s.value, if (i + 1 == stmts.len and s.binding == null) expected else null);
-                    if (s.binding) |name| {
-                        try self.bind(name, last);
-                        last = .{};
-                    }
+                    last = try self.expr(s.value, s.ty orelse if (i + 1 == stmts.len) expected else null);
+                    if (s.binding) |name| try self.bind(name, last);
                 }
                 return last;
             },

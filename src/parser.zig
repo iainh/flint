@@ -52,7 +52,7 @@ pub const Lexer = struct {
             'a'...'z', 'A'...'Z', '_' => {
                 while (l.rest.len != 0 and (std.ascii.isAlphanumeric(l.rest[0]) or l.rest[0] == '_')) try l.skip();
                 t.kind = .name;
-                inline for (.{ "import", "pub", "type", "fn", "case", "let", "use", "unsafe" }) |word| {
+                inline for (.{ "import", "pub", "type", "const", "fn", "case", "let", "use", "unsafe" }) |word| {
                     if (eql(u8, start[0 .. start.len - l.rest.len], word)) t.kind = .symbol;
                 }
             },
@@ -132,7 +132,7 @@ pub fn parseModule(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: 
         decls.parseOne(&p) catch |err| {
             if (!recover or err != error.InvalidProgram) return err;
             if (p.tok.loc.line == first.line and p.tok.loc.column == first.column) try p.advance();
-            while (p.tok.kind != .eof and !p.at("import") and !p.at("pub") and !p.at("type") and !p.at("fn") and !p.at("@")) try p.advance();
+            while (p.tok.kind != .eof and !p.at("import") and !p.at("pub") and !p.at("type") and !p.at("const") and !p.at("fn") and !p.at("@")) try p.advance();
         };
     }
     return .{ .name = name, .path = path, .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items };
@@ -147,14 +147,39 @@ const Declarations = struct {
         if (try p.take("import")) {
             const loc = p.tok.loc;
             const path_name = try p.qualified("/");
-            if (eql(u8, path_name, "flint/task")) p.tasks = true;
-            return decls.imports.append(p.a, .{ .loc = loc, .name = path_name });
+            var members: List(model.Import.Member) = .empty;
+            if (try p.take(".")) {
+                try p.expect("{");
+                while (!p.at("}")) {
+                    const is_type = try p.take("type");
+                    const item = try p.identifier();
+                    const alias = if (try p.take("as")) try p.identifier() else item;
+                    if ((is_type and !std.ascii.isUpper(item.text[0])) or alias.text[0] == '_' or std.ascii.isUpper(item.text[0]) != std.ascii.isUpper(alias.text[0]))
+                        return p.lexer.d.fail(alias.loc, "invalid import alias '{s}'", .{alias.text});
+                    try members.append(p.a, .{ .loc = item.loc, .name = item.text, .alias = alias.text, .is_type = is_type });
+                    if (!try p.take(",")) break;
+                }
+                try p.expect("}");
+            }
+            const alias = if (try p.take("as")) try p.identifier() else null;
+            if (alias) |n| if (std.ascii.isUpper(n.text[0])) return p.lexer.d.fail(n.loc, "invalid module alias '{s}'", .{n.text});
+            try decls.imports.append(p.a, .{ .loc = loc, .name = path_name, .alias = if (alias) |n| n.text else null, .members = members.items });
+            if (eql(u8, path_name, "flint/task") or p.tasks.len > 0) p.tasks = decls.imports.items;
+            return;
         }
         const annotated = p.at("@");
         const attrs = try p.attributes(true);
         const public = try p.take("pub");
         if (!annotated and try p.take("type")) {
             try decls.types.append(p.a, try p.typeDecl(public));
+        } else if (!annotated and try p.take("const")) {
+            const name = try p.identifier();
+            if (!std.ascii.isLower(name.text[0])) return p.lexer.d.fail(name.loc, "expected a lowercase constant name", .{});
+            const ty = if (try p.take(":")) try p.typeRef() else null;
+            try p.expect("=");
+            const body = try p.expression();
+            try p.checkDepth(body, 0);
+            try decls.functions.append(p.a, .{ .loc = name.loc, .name = name.text, .public = public, .constant = true, .no_suspend = true, .params = &.{}, .result = ty, .body = body });
         } else if (try p.take("fn")) {
             const decl = try p.function(public, attrs);
             try p.checkDepth(decl.body, 0);
@@ -168,7 +193,7 @@ const Parser = struct {
     lexer: Lexer,
     tok: Token,
     depth: usize = 0,
-    tasks: bool = false,
+    tasks: []const model.Import = &.{},
     recover: bool = false,
 
     const max_depth = 256;
@@ -317,6 +342,10 @@ const Parser = struct {
             }
             try p.expect(")");
         }
+        if (try p.take("=")) {
+            if (!std.ascii.isUpper(name.text[0])) return p.lexer.d.fail(name.loc, "expected an uppercase type name", .{});
+            return .{ .loc = name.loc, .name = name.text, .public = public, .params = params.keys(), .variants = &.{}, .alias = try p.typeRef() };
+        }
         try p.expect("{");
         var variants: List(model.Variant) = .empty;
         while (!p.at("}")) {
@@ -404,16 +433,23 @@ const Parser = struct {
                 break;
             }
             var binding: ?Str = null;
+            var ty: ?model.TypeRef = null;
             if (try p.take("let")) {
                 const pat = try p.pattern();
+                if (try p.take(":")) ty = try p.typeRef();
                 try p.expect("=");
                 if (pat.data != .name or std.ascii.isUpper(pat.data.name[0]) or std.mem.findScalar(u8, pat.data.name, '.') != null) {
                     // A single case arm checks irrefutability and scopes the bindings.
                     try p.enter();
                     defer p.depth -= 1;
-                    const rhs = try p.expression();
+                    var rhs = try p.expression();
+                    const final = p.at("}");
+                    if (ty != null or final) {
+                        try stmts.append(p.a, .{ .loc = start, .binding = "subject$", .ty = ty, .value = rhs });
+                        rhs = try p.node(start, .{ .name = "subject$" });
+                    }
                     const arms = try p.a.alloc(model.Arm, 1);
-                    arms[0] = .{ .pattern = pat, .body = try p.statements(p.tok.loc) };
+                    arms[0] = .{ .pattern = pat, .body = if (final) rhs else try p.statements(p.tok.loc) };
                     const value = try p.node(start, .{ .match = .{ .value = rhs, .arms = arms } });
                     try stmts.append(p.a, .{ .loc = start, .binding = null, .value = value });
                     break;
@@ -421,9 +457,9 @@ const Parser = struct {
                 binding = pat.data.name;
             }
             const value = try p.expression();
-            try stmts.append(p.a, .{ .loc = start, .binding = binding, .value = value });
+            try stmts.append(p.a, .{ .loc = start, .binding = binding, .ty = ty, .value = value });
         }
-        if (stmts.items.len == 0 or stmts.items[stmts.items.len - 1].binding != null)
+        if (stmts.items.len == 0)
             return p.lexer.d.fail(p.tok.loc, "expected a final expression", .{});
         return p.node(loc, .{ .block = stmts.items });
     }
@@ -578,8 +614,19 @@ const Parser = struct {
         return p.node(loc, .{ .match = .{ .value = value, .arms = arms.items } });
     }
 
+    fn taskMember(p: *Parser, name: Str) Str {
+        for (p.tasks) |imp| {
+            if (!eql(u8, imp.name, "flint/task")) continue;
+            if (std.mem.findScalar(u8, name, '.')) |dot| {
+                if (eql(u8, name[0..dot], imp.qualifier() orelse continue)) return name[dot + 1 ..];
+            } else for (imp.members) |item| if (!item.is_type and eql(u8, item.alias, name)) return item.name;
+        }
+        return "";
+    }
+
     fn callArgs(p: *Parser, name: Str, piped: bool) Error![]const *const Expr {
-        if (!p.tasks or !(eql(u8, name, "task.map_limit") or eql(u8, name, "task.try_map_limit")))
+        const task = p.taskMember(name);
+        if (!(eql(u8, task, "map_limit") or eql(u8, task, "try_map_limit")))
             return p.args(*const Expr, expression);
         // DESIGN §17 requires a labelled limit even when piping the list.
         try p.expect("(");
@@ -600,7 +647,7 @@ const Parser = struct {
     // All arms return the same type, so fixed groups can
     // share map's admission, cancellation and capture checks without a
     // second scheduler. The final arm covers the last generated index.
-    fn taskGroup(p: *Parser, loc: Loc, fallible: bool) Error!*const Expr {
+    fn taskGroup(p: *Parser, loc: Loc, name: Str) Error!*const Expr {
         var arms: List(model.Arm) = .empty;
         while (!p.at("}")) {
             const at_loc = p.tok.loc;
@@ -621,7 +668,8 @@ const Parser = struct {
         const params = try p.a.dupe(model.Param, &.{.{ .loc = loc, .name = "0index", .ty = null }});
         const body = try p.node(loc, .{ .match = .{ .value = try p.node(loc, .{ .name = "0index" }), .arms = arms.items } });
         const work = try p.node(loc, .{ .lambda = .{ .params = params, .body = body } });
-        return p.node(loc, .{ .call = .{ .name = if (fallible) "task.try_map" else "task.map", .args = try p.a.dupe(*const Expr, &.{ indices, work }) } });
+        const map = try std.mem.concat(p.a, u8, &.{ name[0 .. name.len - 3], "map" });
+        return p.node(loc, .{ .call = .{ .name = map, .args = try p.a.dupe(*const Expr, &.{ indices, work }) } });
     }
 
     fn namedCall(p: *Parser, loc: Loc, name: Str, input: ?*const Expr) Error!*const Expr {
@@ -707,8 +755,13 @@ const Parser = struct {
             .string => return p.node(loc, .{ .string = try p.string() }),
             .name => {
                 const name = try p.qualified(".");
-                if (p.tasks and (eql(u8, name, "task.all") or eql(u8, name, "task.try_all")) and try p.take("{"))
-                    return p.taskGroup(loc, eql(u8, name, "task.try_all"));
+                if (p.at("{") and std.mem.findScalar(u8, name, '.') != null) {
+                    const task = p.taskMember(name);
+                    if (eql(u8, task, "all") or eql(u8, task, "try_all")) {
+                        try p.advance();
+                        return p.taskGroup(loc, name);
+                    }
+                }
                 if (!p.at("(")) return p.node(loc, .{ .name = name });
                 return p.namedCall(loc, name, null);
             },
@@ -728,6 +781,13 @@ const Parser = struct {
         defer p.depth -= 1;
         var lhs = try p.primary();
         while (true) {
+            if (minimum <= 5 and p.at("<>")) {
+                const loc = p.tok.loc;
+                try p.advance();
+                const rhs = try p.binary(6);
+                lhs = try p.node(loc, .{ .call = .{ .name = "concat$", .args = try p.a.dupe(*const Expr, &.{ lhs, rhs }) } });
+                continue;
+            }
             // Gleam compiler-core/src/ast.rs: pipe binds above comparisons
             // but below addition. Its RHS is a named call, not an expression.
             if (minimum <= 6 and try p.take("|>")) {
@@ -1060,7 +1120,7 @@ test "invalid input reports the offending source location" {
         .{ "\"abc", "1:10: unterminated string" },
         .{ "\n\"é\xff\"", "2:3: source is not valid UTF-8" },
         .{ "case x {\n  True 1", "2:8: expected '->'" },
-        .{ "let x = 1", "1:20: expected a final expression" },
+        .{ "let x =", "1:18: expected an expression" },
         .{ "use x <- 1 x", "1:19: expected a call after '<-'" },
         .{ "use x <- f()", "1:23: expected a final expression" },
         .{ "fn(x: @no_suspend Int) { x }", "1:28: expected 'fn'" },

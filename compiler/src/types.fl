@@ -117,17 +117,22 @@ fn parameter(ts: lexer.Cursor, depth: Int, borrowed: Bool, noescape: Bool) -> Re
       }
     }
     lexer.Token("name", name, l, c, _) -> {
-      let tail = syntax.rest(ts)
-      let loc = syntax.Loc(l, c)
-      case syntax.text(tail) {
-        ":" -> case ref(syntax.rest(tail), depth) {
-          Error(e) -> Error(e)
-          Ok(syntax.Parsed(t, rest)) -> Ok(syntax.Parsed(syntax.Param(loc, name, borrowed, noescape, syntax.Explicit(t)), rest))
-        }
-        _ -> Ok(syntax.Parsed(syntax.Param(loc, name, borrowed, noescape, syntax.Inferred), tail))
+      case annotation(syntax.rest(ts), depth) {
+        Error(e) -> Error(e)
+        Ok(syntax.Parsed(t, rest)) -> Ok(syntax.Parsed(syntax.Param(syntax.Loc(l, c), name, borrowed, noescape, t), rest))
       }
     }
     _ -> Error(syntax.problem(ts, "expected a name"))
+  }
+}
+
+pub fn annotation(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Annotation), syntax.Problem) {
+  case syntax.text(ts) {
+    ":" -> {
+      use parsed <- result.try(ref(syntax.rest(ts), depth))
+      case parsed { syntax.Parsed(t, rest) -> Ok(syntax.Parsed(syntax.Explicit(t), rest)) }
+    }
+    _ -> Ok(syntax.Parsed(syntax.Inferred, ts))
   }
 }
 
@@ -211,13 +216,19 @@ pub fn declaration(ts: lexer.Cursor, public: Bool) -> Result(syntax.Parsed(synta
       }
       case header {
         Error(e) -> Error(e)
-        Ok(syntax.Many(names, open)) -> {
-          use start <- result.try(syntax.expect(open, "{"))
-          case syntax.text(start) {
-            "}" -> Error(syntax.problem(start, "expected a variant"))
-            _ -> case variants(start, []) {
-              Error(e) -> Error(e)
-              Ok(syntax.Many(tags, rest)) -> Ok(syntax.Parsed(syntax.Data(syntax.Loc(l, c), name, public, names, tags), rest))
+        Ok(syntax.Many(names, open)) -> case syntax.text(open) {
+          "=" -> {
+            use parsed <- result.try(ref(syntax.rest(open), 0))
+            case parsed { syntax.Parsed(t, rest) -> Ok(syntax.Parsed(syntax.Data(syntax.Loc(l, c), name, public, names, [], syntax.Explicit(t)), rest)) }
+          }
+          _ -> {
+            use start <- result.try(syntax.expect(open, "{"))
+            case syntax.text(start) {
+              "}" -> Error(syntax.problem(start, "expected a variant"))
+              _ -> case variants(start, []) {
+                Error(e) -> Error(e)
+                Ok(syntax.Many(tags, rest)) -> Ok(syntax.Parsed(syntax.Data(syntax.Loc(l, c), name, public, names, tags, syntax.Inferred), rest))
+              }
             }
           }
         }

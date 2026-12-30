@@ -129,7 +129,7 @@ fn visit(w: Window, e: syntax.Expr) -> Match {
         syntax.Lambda(_, ps, _, x) -> body(w, ps, x)
         syntax.Block(_, stmts) -> list.fold(stmts, Outside, fn(acc, stmt) { case stmt {
           syntax.Evaluate(_, x) -> combine(acc, visit(w, x))
-          syntax.Bind(_, _, x) -> combine(acc, visit(w, x))
+          syntax.Bind(_, _, _, x) -> combine(acc, visit(w, x))
         } })
         syntax.Match(_, subject, arms) -> list.fold(arms, combine(Outside, visit(w, subject)), fn(acc, arm) {
           case arm { syntax.Arm(_, x, _) -> combine(acc, visit(w, x)) }

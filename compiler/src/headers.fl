@@ -13,8 +13,9 @@ import syntax
 // then collect signatures before checking bodies. The module path survives
 // in Core; only the source spelling depends on the caller's imports.
 pub type Scope { Scope(String, Dict(String, String)) }
-pub type Data { Data(Bool, Int) }
-pub type Target { Function(String) Constructor(Int, Int) Scalar(Int) }
+pub type Definition { Nominal Alias(Scope, List(String), syntax.Ref) Expanding }
+pub type Data { Data(Bool, Int, Definition) }
+pub type Target { Function(String) Constant(String) Constructor(Int, Int) Scalar(Int) }
 pub type Value { Value(Bool, Target, core.Ty) }
 pub type Index { Index(Dict(String, Data), Dict(String, Value)) }
 
@@ -30,15 +31,30 @@ pub fn issue(scope: Scope, at: syntax.Loc, message: String) -> String {
   } }
 }
 
+// Module qualifiers, values and types have independent namespaces.
+fn member_key(is_type: Bool, alias: String) -> String {
+  string.concat(case is_type { True -> ":" False -> "." }, alias)
+}
+
 fn imports(scope: Scope, items: List(syntax.Import)) -> Result(Scope, String) {
   case items {
     [] -> Ok(scope)
-    [syntax.Import(at, path), ..rest] -> case scope { Scope(owner, names) -> {
-      let alias = list.fold(string.split(path, "/"), path, fn(_, part) { part })
-      case dict.get(names, alias) {
+    [syntax.Import(at, path, alias, members), ..rest] -> case scope { Scope(owner, names) -> {
+      use modules <- result.try(case dict.get(names, alias) {
         Ok(_) -> Error(issue(scope, at, string.concat("duplicate import: ", alias)))
-        Error(_) -> imports(Scope(owner, dict.insert(names, alias, path)), rest)
-      }
+        Error(_) -> Ok(case string.starts_with(alias, "_") { True -> names False -> dict.insert(names, alias, path) })
+      })
+      use next <- result.try(list.fold(members, Ok(modules), fn(acc, item) {
+        use table <- result.try(acc)
+        case item { syntax.Member(loc, is_type, name, short) -> {
+          let k = member_key(is_type, short)
+          case dict.get(table, k) {
+            Ok(_) -> Error(issue(scope, loc, string.concat("duplicate import: ", short)))
+            Error(_) -> Ok(dict.insert(table, k, qualify(path, name)))
+          }
+        } }
+      }))
+      imports(Scope(owner, next), rest)
     } }
   }
 }
@@ -48,8 +64,15 @@ pub fn scope(name: String, items: List(syntax.Import)) -> Result(Scope, String) 
 }
 
 pub fn resolve(scope: Scope, at: syntax.Loc, name: String) -> Result(String, String) {
+  resolve_member(scope, at, name, False)
+}
+
+pub fn resolve_member(scope: Scope, at: syntax.Loc, name: String, is_type: Bool) -> Result(String, String) {
   case scope { Scope(owner, names) -> case string.split(name, ".") {
-    [_] -> Ok(qualify(owner, name))
+    [_] -> case dict.get(names, member_key(is_type, name)) {
+      Ok(id) -> Ok(id)
+      Error(_) -> Ok(qualify(owner, name))
+    }
     [alias, member] -> case dict.get(names, alias) {
       Ok("flint/builtin") -> Error(issue(scope, at, "private module flint/builtin"))
       Ok(path) -> Ok(qualify(path, member))
@@ -98,7 +121,21 @@ fn confined(scope: Scope, id: String) -> Bool {
   } }
 }
 
-type Context { Context(Scope, Dict(String, Data), Result(List(String), Nil)) }
+type Variables { Free Bound(List(String), List(core.Ty), Int) }
+type Context { Context(Scope, Dict(String, Data), Variables) }
+
+// Count shared arguments at each occurrence: a short chain of aliases
+// can otherwise build an exponentially large type for unification.
+fn budget(t: core.Ty, left: Int, depth: Int) -> Int {
+  case left <= 0 || depth >= 256 {
+    True -> -1
+    False -> case t {
+      core.Var(_) -> left - 1
+      core.Con(_, args) -> list.fold(args, left - 1, fn(n, x) { budget(x, n, depth + 1) })
+      core.Fn(args, out) -> list.fold([out, ..args], left - 1, fn(n, x) { budget(x, n, depth + 1) })
+    }
+  }
+}
 
 fn refs(ctx: Context, items: List(syntax.Ref)) -> Result(List(core.Ty), String) {
   case items {
@@ -118,25 +155,28 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
       use out <- result.try(ref(ctx, ret))
       Ok(core.Fn(params, out))
     }
-    syntax.Named(at, name, args) -> case ctx { Context(scope, data, bound) -> case variable(name) {
+    syntax.Named(at, name, args) -> case ctx { Context(scope, data, bound) -> case variable(name) || string.starts_with(name, "_") {
       True -> case args {
         [] -> case bound {
-          Error(_) -> Ok(core.Var(name))
-          Ok(names) -> case list.fold(names, False, fn(found, n) { case found { True -> True False -> n == name } }) {
-            True -> Ok(core.Var(name))
-            False -> Error(issue(scope, at, string.concat("unbound type variable: ", name)))
+          Free -> case string.starts_with(name, "_") {
+            False -> Ok(core.Var(name))
+            True -> case at { syntax.Loc(l, c) -> Ok(core.Var("?hole:" |> string.concat(int.to_string(l)) |> string.concat(":") |> string.concat(int.to_string(c)))) }
+          }
+          Bound(names, ts, _) -> case syntax.type_argument(names, ts, name) {
+            Ok(t) -> Ok(t)
+            Error(_) -> Error(issue(scope, at, string.concat("unbound type variable: ", name)))
           }
         }
         _ -> Error(issue(scope, at, string.concat("type variable takes no arguments: ", name)))
       }
       False -> {
         use id <- result.try(case string.find(name, ".") {
-          Ok(_) -> resolve(scope, at, name)
+          Ok(_) -> resolve_member(scope, at, name, True)
           Error(_) -> case dict.get(data, name) {
             Ok(_) -> case name { "Trie" -> case trusted(scope) {
               True -> Ok(name) False -> Error(issue(scope, at, "private type 'Trie'"))
             } _ -> Ok(name) }
-            Error(_) -> resolve(scope, at, name)
+            Error(_) -> resolve_member(scope, at, name, True)
           }
         })
         use _ <- result.try(case confined(scope, id) {
@@ -150,13 +190,32 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
           }
           _ -> case dict.get(data, id) {
             Error(_) -> Error(issue(scope, at, string.concat("unknown type: ", name)))
-            Ok(Data(public, arity)) -> case visible(scope, id, public) {
+            Ok(Data(public, arity, definition)) -> case visible(scope, id, public) {
               False -> Error(issue(scope, at, string.concat("private type: ", name)))
               True -> case length(args) == arity {
                 False -> Error(issue(scope, at, string.concat("wrong number of type arguments for ", name)))
                 True -> {
                   use fields <- result.try(refs(ctx, args))
-                  Ok(core.Con(id, fields))
+                  case definition {
+                    Nominal -> Ok(core.Con(id, fields))
+                    Expanding -> Error(issue(scope, at, string.concat("cyclic type alias: ", name)))
+                    Alias(home, vars, body) -> {
+                      // Resolve actuals in the caller, then switch to the
+                      // defining scope. Only the alias body can form a cycle.
+                      let depth = case bound { Free -> 0 Bound(_, _, n) -> n }
+                      case depth >= 256 {
+                        True -> Error(issue(scope, at, "type alias expansion too deep"))
+                        False -> {
+                          let visiting = dict.insert(data, id, Data(public, arity, Expanding))
+                          use t <- result.try(ref(Context(home, visiting, Bound(vars, fields, depth + 1)), body))
+                          case budget(t, 65536, 0) < 0 {
+                            True -> Error(issue(scope, at, "type alias expansion too deep"))
+                            False -> Ok(t)
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -177,9 +236,13 @@ fn annotation(ctx: Context, a: syntax.Annotation, id: String, at: syntax.Loc, re
   }
 }
 
+pub fn local_type(index: Index, scope: Scope, t: syntax.Ref) -> Result(core.Ty, String) {
+  case index { Index(data, _) -> ref(Context(scope, data, Free), t) }
+}
+
 pub fn signature(index: Index, scope: Scope, at: syntax.Loc, prefix: String, required: Bool, ps: List(syntax.Param), ret: syntax.Annotation) -> Result(core.Ty, String) {
   case index { Index(data, _) -> {
-    let ctx = Context(scope, data, Error(Nil))
+    let ctx = Context(scope, data, Free)
     use args <- result.try(parameters(ctx, prefix, required, ps, 0))
     use t <- result.try(annotation(ctx, ret, string.concat(prefix, "out"), at, required))
     Ok(core.Fn(args, t))
@@ -234,19 +297,38 @@ fn variants(index: Index, ctx: Context, ret: core.Ty, public: Bool, items: List(
 
 fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions: List(syntax.Function), first: Bool) -> Result(Index, String) {
   case index { Index(data, values) -> case scope { Scope(owner, _) -> case types {
-    [syntax.Data(at, name, public, vars, tags), ..rest] -> {
+    [syntax.Data(at, name, public, vars, tags, alias), ..rest] -> {
       let id = qualify(owner, name)
       let count = length(tags)
       use next <- result.try(case first {
         True -> case dict.get(data, id) {
           Ok(_) -> Error(issue(scope, at, string.concat("duplicate type: ", name)))
-          Error(_) -> Ok(Index(dict.insert(data, id, Data(public, length(vars))), values))
+          Error(_) -> {
+            let definition = case alias { syntax.Inferred -> Nominal syntax.Explicit(t) -> Alias(scope, vars, t) }
+            Ok(Index(dict.insert(data, id, Data(public, length(vars), definition)), values))
+          }
         }
         False -> {
           let duplicate = case owner { "flint/builtin" -> False _ -> case dict.get(data, name) { Ok(_) -> True Error(_) -> False } }
           case duplicate {
             True -> Error(issue(scope, at, string.concat("duplicate type: ", name)))
-            False -> variants(index, Context(scope, data, Ok(vars)), core.Con(id, list.map(vars, fn(n) { core.Var(n) })), public, tags, 0, count)
+            False -> {
+              let params = list.map(vars, core.Var)
+              let ctx = Context(scope, data, Bound(vars, params, 0))
+              case alias {
+                syntax.Inferred -> variants(index, ctx, core.Con(id, params), public, tags, 0, count)
+                syntax.Explicit(t) -> {
+                  use expanded <- result.try(ref(ctx, t))
+                  case upper(name) {
+                    False -> Error(issue(scope, at, "type aliases must start with an uppercase letter"))
+                    True -> case list.filter(vars, fn(v) { !growth.contains(expanded, v) }) {
+                      [] -> Ok(index)
+                      [unused, ..] -> Error(issue(scope, at, string.concat("unused type parameter: ", unused)))
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       })
@@ -256,13 +338,14 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
       True -> Ok(index)
       False -> case functions {
         [] -> Ok(index)
-        [syntax.Function(at, name, public, _, ps, ret, body), ..rest] -> case upper(name) {
+        [syntax.Function(at, name, public, attrs, ps, ret, body), ..rest] -> case upper(name) {
           True -> Error(issue(scope, at, "function names cannot start with an uppercase letter"))
           False -> {
             let id = qualify(owner, name)
             let required = case body { syntax.Block(_, []) -> True _ -> False }
             use t <- result.try(signature(index, scope, at, "?" |> string.concat(id) |> string.concat(":"), required, ps, ret))
-            use next <- result.try(declare(index, scope, at, name, Value(public, Function(id), t)))
+            let target = case attrs { syntax.Attributes(_, _, syntax.Constant) -> Constant(id) _ -> Function(id) }
+            use next <- result.try(declare(index, scope, at, name, Value(public, target, t)))
             declarations(next, scope, [], rest, False)
           }
         }
@@ -279,7 +362,10 @@ fn collect(index: Index, modules: List(syntax.Module), first: Bool) -> Result(In
       use next <- result.try(declarations(index, env, types, functions, first))
       case first {
         True -> collect(next, rest, first)
-        False -> case growth.check(types) {
+        False -> case growth.check(types, fn(id) { qualify(name, id) }, fn(id) { case next { Index(_, values) -> case dict.get(values, id) {
+          Ok(Value(_, Constructor(_, _), core.Fn(fields, _))) -> fields
+          _ -> []
+        } } }) {
           Ok(_) -> collect(next, rest, first)
           Error(at) -> Error(issue(env, at, "expanding recursive type"))
         }
@@ -290,9 +376,9 @@ fn collect(index: Index, modules: List(syntax.Module), first: Bool) -> Result(In
 
 pub fn build(modules: List(syntax.Module)) -> Result(Index, String) {
   let scalars = list.fold(["Int", "Bool", "Nil", "String"], dict.new(key.string()), fn(acc, name) {
-    dict.insert(acc, name, Data(True, 0))
+    dict.insert(acc, name, Data(True, 0, Nominal))
   })
-  let data = dict.insert(scalars, "Array", Data(True, 1))
+  let data = dict.insert(scalars, "Array", Data(True, 1, Nominal))
   extend(tuples(data, dict.new(key.string()), 0, []), modules)
 }
 
@@ -304,7 +390,7 @@ fn tuples(data: Dict(String, Data), values: Dict(String, Value), n: Int, vars: L
     False -> {
       let name = syntax.tuple_name(n)
       let value = Value(True, Constructor(0, 1), core.Fn(vars, core.Con(name, vars)))
-      tuples(dict.insert(data, name, Data(True, n)), dict.insert(values, name, value), n + 1,
+      tuples(dict.insert(data, name, Data(True, n, Nominal)), dict.insert(values, name, value), n + 1,
         [core.Var(string.concat("t", int.to_string(n))), ..vars])
     }
   }
@@ -312,7 +398,51 @@ fn tuples(data: Dict(String, Data), values: Dict(String, Value), n: Int, vars: L
 
 pub fn extend(base: Index, modules: List(syntax.Module)) -> Result(Index, String) {
   use index <- result.try(collect(base, modules, True))
-  collect(index, modules, False)
+  use complete <- result.try(collect(index, modules, False))
+  // Check even unused selections once all declarations are available.
+  use _ <- result.try(list.fold(modules, Ok(Nil), fn(acc, m) { case m {
+    syntax.Module(owner, imports, _, _) -> list.fold(imports, acc, fn(result_so_far, i) { case i {
+      syntax.Import(_, _, _, []) -> result_so_far
+      syntax.Import(_, path, _, members) -> {
+        use _ <- result.try(result_so_far)
+        use env <- result.try(scope(owner, imports))
+        list.fold(members, Ok(Nil), fn(previous, item) {
+          use _ <- result.try(previous)
+          selected(complete, env, owner, path, item)
+        })
+      }
+    } })
+  } }))
+  Ok(complete)
+}
+
+fn selected(index: Index, env: Scope, owner: String, path: String, item: syntax.Member) -> Result(Nil, String) {
+  case index { Index(data, values) -> case item { syntax.Member(at, is_type, name, alias) -> {
+    let local = qualify(owner, alias)
+    case is_type {
+      True -> case dict.get(data, local) {
+        Ok(_) -> Error(issue(env, at, string.concat("duplicate type: ", alias)))
+        Error(_) -> case dict.get(data, alias) {
+          Ok(_) -> Error(issue(env, at, string.concat("duplicate type: ", alias)))
+          Error(_) -> case dict.get(data, qualify(path, name)) {
+            Ok(Data(True, _, _)) -> Ok(Nil)
+            Ok(_) -> Error(issue(env, at, string.concat("private type: ", name)))
+            Error(_) -> case path == "flint/task" && name == "RuntimeFailure" {
+              True -> Ok(Nil)
+              False -> Error(issue(env, at, string.concat("unknown type: ", name)))
+            }
+          }
+        }
+      }
+      False -> case reserved(alias) || case dict.get(values, local) { Ok(_) -> True Error(_) -> False } {
+        True -> Error(issue(env, at, string.concat("duplicate declaration: ", alias)))
+        False -> {
+          use _ <- result.try(lookup(index, env, at, alias))
+          Ok(Nil)
+        }
+      }
+    }
+  } } }
 }
 
 // List syntax, tuples and Result cross the built-in module boundary. The

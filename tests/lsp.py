@@ -762,6 +762,21 @@ class LanguageServer(unittest.TestCase):
         self.send('textDocument/didSave', {'textDocument': {'uri': main.as_uri()}})
         self.diagnostics(main, 9, 'latest')
 
+    def test_imported_constant_and_alias_edits(self):
+        main = self.src / 'main.fl'
+        dep = self.src / 'config.fl'
+        main.write_text('import config.{type Size, width as w}\n'
+                        'pub fn main() { let n: Size = w n + 1 }\n')
+        good = 'pub type Size = Int\npub const width = 7\n'
+        self.open(dep, 1, good)
+        self.diagnostics(dep, 1)
+        for version, bad in [(2, good.replace('Int', 'Bool')), (4, good.replace('7', 'True'))]:
+            self.change(dep, version, bad)
+            self.diagnostics(main, None, 'type mismatch')
+            self.change(dep, version + 1, good)
+            self.diagnostics(main, None)
+            self.diagnostics(dep, version + 1)
+
     def test_inferred_dependency_edits(self):
         main = self.src / 'main.fl'
         middle = self.src / 'middle.fl'

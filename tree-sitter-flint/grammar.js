@@ -12,7 +12,7 @@ module.exports = grammar({
   inline: $ => [$._part],
 
   rules: {
-    source_file: $ => repeat(choice($.import, $.type_declaration, $.function_declaration)),
+    source_file: $ => repeat(choice($.import, $.type_declaration, $.constant_declaration, $.function_declaration)),
     comment: _ => token(seq('//', /[^\n]*/)),
     doc_comment: $ => seq(token(prec(1, /\/\/\/\/? ?/)), $.doc_text),
     doc_text: _ => token.immediate(/[^\r\n]*/),
@@ -22,7 +22,9 @@ module.exports = grammar({
     // Inside quotes, // and /// are text even when a comment would match more bytes.
     string: $ => seq('"', repeat(choice(token.immediate(prec(2, /[^"\\]+/)), token.immediate(/\x00/), $.escape_sequence)), '"'),
     escape_sequence: _ => token.immediate(/\\[nrt"\\]/),
-    import: $ => seq('import', repeat(seq($.identifier, '/')), field('name', $.identifier)),
+    import: $ => seq('import', repeat(seq($.identifier, '/')), field('name', $.identifier),
+      optional(seq('.', '{', series($.import_item), '}')), optional(seq('as', field('alias', $.identifier)))),
+    import_item: $ => seq(optional('type'), field('name', $.identifier), optional(seq('as', field('alias', $.identifier)))),
     // Task syntax uses contextual names, not reserved words.
     _part: $ => choice($.identifier, alias('task', $.identifier), alias('all', $.identifier),
       alias('try_all', $.identifier), alias('concurrency', $.identifier)),
@@ -30,7 +32,10 @@ module.exports = grammar({
     qualified_name: $ => seq(field('module', $._part), '.', repeat(seq(field('module', $._part), '.')), field('name', $._part)),
 
     type_declaration: $ => seq(optional('pub'), 'type', field('name', $.identifier),
-      optional(seq('(', series($.type_parameter), ')')), '{', repeat1($.variant), '}'),
+      optional(seq('(', series($.type_parameter), ')')),
+      choice(seq('{', repeat1($.variant), '}'), seq('=', field('alias', $._type)))),
+    constant_declaration: $ => seq(optional('pub'), 'const', field('name', $.identifier),
+      optional(seq(':', field('type', $._type))), '=', field('value', $._expression)),
     type_parameter: _ => /[a-z][a-zA-Z_0-9]*/,
     variant: $ => seq(field('name', $.identifier), optional(args($.variant_field))),
     variant_field: $ => seq(optional(seq(field('label', $.identifier), ':')), $._type),
@@ -50,7 +55,8 @@ module.exports = grammar({
     parameters: $ => args($.parameter),
     lambda: $ => seq('fn', $._signature, field('body', $.block)),
     block: $ => seq('{', repeat(choice($.let_statement, $.use_statement, $._expression)), '}'),
-    let_statement: $ => seq('let', field('name', $._pattern), '=', field('value', $._expression)),
+    let_statement: $ => seq('let', field('name', $._pattern),
+      optional(seq(':', field('type', $._type))), '=', field('value', $._expression)),
     use_statement: $ => seq('use', optional(seq($.parameter, repeat(seq(',', $.parameter)))),
       '<-', choice($.call, $.pipeline)),
 
@@ -73,7 +79,7 @@ module.exports = grammar({
     negation: $ => prec(9, seq(choice('-', '!'), $._operand)),
     binary_expression: $ => choice(...[
       ['||'], ['&&'],
-      ['==', '!='], ['<', '<=', '>', '>='], ['+', alias($._subtract, '-')], ['*', '/', '%'],
+      ['==', '!='], ['<', '<=', '>', '>='], ['+', alias($._subtract, '-'), '<>'], ['*', '/', '%'],
     ].map((operators, i) => prec.left(i < 4 ? i + 1 : i + 2, seq(field('left', $._operand),
       field('operator', operators.length === 1 ? operators[0] : choice(...operators)), field('right', $._operand))))),
 

@@ -102,7 +102,7 @@ fn annotate(a: A, w: *Writer, id: Value, method: Method, idx: *nav.Index, uri: S
                 .type => 0,
                 .constructor => 1,
                 .function => 2,
-                .variable => 3,
+                .variable, .constant => 3,
                 .module => 4,
             };
             const delta = r.start.line - prev.line;
@@ -205,14 +205,14 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
                 .@"textDocument/definition" => return send(a, w, id, s.location),
                 .@"textDocument/typeDefinition" => return send(a, w, id, if (idx.typeDefinition(s)) |ty| ty.location else null),
                 .@"textDocument/prepareRename", .@"textDocument/rename" => {
-                    if (!idx.editable(s)) return send(a, w, id, null);
+                    if (hit.aliased or !idx.editable(s)) return send(a, w, id, null);
                     if (method == .@"textDocument/prepareRename") return send(a, w, id, .{ .range = hit.location.range, .placeholder = s.name });
                     try idx.search(p.storage.allocator(), s);
                     if (!idx.canRename(a, s, params.newName)) return send(a, w, id, null);
                     const Edit = @import("actions.zig").Edit;
                     var groups: std.StringArrayHashMapUnmanaged(List(Edit)) = .empty;
                     for (idx.occurrences.items) |ref| {
-                        if (ref.symbol != s) continue;
+                        if (ref.symbol != s or ref.aliased) continue;
                         const group = try groups.getOrPut(a, ref.location.uri);
                         if (!group.found_existing) group.value_ptr.* = .empty;
                         try group.value_ptr.append(a, .{ .range = ref.location.range, .newText = params.newName });

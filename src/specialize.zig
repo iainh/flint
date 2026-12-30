@@ -199,6 +199,7 @@ const Function = struct {
     decl: m.FnDecl,
     sig: Ty,
     vars: std.StringHashMapUnmanaged(Ty) = .empty,
+    holes: std.AutoHashMapUnmanaged([*]const u8, Ty) = .empty,
     uses: std.AutoHashMapUnmanaged(Expr, Use) = .empty,
     generic_patterns: std.AutoHashMapUnmanaged(*const m.Pattern, Ty) = .empty,
     index: usize = 0,
@@ -284,13 +285,24 @@ const Check = struct {
     }
     fn resolve(c: *Check, mod: usize, loc: Loc, name: Str) !struct { mod: ?usize, name: Str, path: Str } {
         const dot = std.mem.findScalar(u8, name, '.') orelse return .{ .mod = mod, .name = name, .path = c.mods[mod].name };
-        for (c.mods[mod].imports) |imp| if (eq(std.fs.path.basename(imp.name), name[0..dot])) {
+        if (std.mem.startsWith(u8, name, "0:")) {
+            const path = name[2..dot];
+            for (c.mods, 0..) |other, i| if (eq(other.name, path)) return .{ .mod = i, .name = name[dot + 1 ..], .path = path };
+            return .{ .mod = null, .name = name[dot + 1 ..], .path = path };
+        }
+        for (c.mods[mod].imports) |imp| if (eq(imp.qualifier() orelse continue, name[0..dot])) {
             for (c.mods, 0..) |other, i| if (eq(other.name, imp.name)) return .{ .mod = i, .name = name[dot + 1 ..], .path = imp.name };
             return .{ .mod = null, .name = name[dot + 1 ..], .path = imp.name };
         };
         return c.d.fail(loc, "unknown module '{s}'", .{name[0..dot]});
     }
     fn annotation(c: *Check, mod: usize, f: ?*Function, params: []const Ty, r: m.TypeRef) Error!Ty {
+        if (r.name[0] == '_' and r.args.len == 0 and f != null) {
+            // A hole is fresh per token, even when alias substitution repeats it.
+            const slot = try f.?.holes.getOrPut(c.a, r.name.ptr);
+            if (!slot.found_existing) slot.value_ptr.* = try c.atom("");
+            return slot.value_ptr.*;
+        }
         const kind = collection(r.name);
         if (kind == .Trie and !trusted(c.mods[mod].path)) return c.d.fail(r.loc, "private type 'Trie'", .{});
         var name = r.name;
@@ -323,7 +335,7 @@ const Check = struct {
             }
             name = try fmt(c.a, "0:{s}.{s}", .{ q.path, q.name });
             const data = c.data.get(name) orelse return c.d.fail(r.loc, "unknown type '{s}'", .{r.name});
-            if (data.mod != mod and !data.decl.public) return c.d.fail(r.loc, "private type '{s}'", .{r.name});
+            if (data.mod != mod and !data.decl.public and !std.mem.startsWith(u8, r.name, "0:")) return c.d.fail(r.loc, "private type '{s}'", .{r.name});
             if (data.scheme.args.len != r.args.len) return c.d.fail(r.loc, "wrong number of type arguments for {s}: expected {d}, got {d}", .{ r.name, data.scheme.args.len, r.args.len });
         }
         const args = try c.a.alloc(Ty, r.args.len);
@@ -372,6 +384,10 @@ const Check = struct {
         return c.ty("fn", &.{t}); // Nil, Empty or the opaque array box.
     }
     fn lookup(c: *Check, f: *Function, loc: Loc, name: Str) Error!Use {
+        if (eq(name, "concat$")) {
+            const string = try c.atom("String");
+            return .{ .sig = try c.ty("fn", &.{ string, string, string }) };
+        }
         // Match only unqualified names in the caller's lexical module. Never
         // install these constructors in scopes visible through imports.
         const kind = collectionCtor(c.mods[f.mod].path, name);
@@ -404,10 +420,12 @@ const Check = struct {
             if (g.mod == f.mod) f.save = null else try f.demands.append(c.a, .{ .target = g.id(), .depth = c.inference_depth });
         }
         const fresh = g.index == 0;
+        const constant_edge = f.decl.constant and g.decl.constant;
+        if (constant_edge and !fresh and !g.done) return c.d.fail(loc, "cyclic constant '{s}'", .{name});
         // A fully concrete signature has no variables to generalize. Check
         // its body in lower's outer loop rather than growing the stack for
         // every edge of an annotated caller-first chain.
-        if (fresh and !g.sig.generic()) return .{ .sig = g.sig, .target = g };
+        if (fresh and !g.sig.generic() and (!constant_edge or g.cached != null)) return .{ .sig = g.sig, .target = g };
         if (fresh) try c.infer(g);
         if (!g.done) {
             f.low = @min(f.low, if (fresh) g.low else g.index);
@@ -767,6 +785,12 @@ const Body = struct {
         defer c.inference_depth -= 1;
         const base = b.locals.items.len;
         defer b.locals.shrinkRetainingCapacity(base);
+        if (b.f.decl.constant) switch (e.data) {
+            .int, .string, .name => {},
+            .neg => |x| if (x.data != .int) return c.d.fail(loc, "expected a constant literal", .{}),
+            .call => |x| if (!constructor(x.name) and !eq(x.name, "concat$")) return c.d.fail(loc, "function calls are not allowed in a constant", .{}),
+            else => return c.d.fail(loc, "expected a constant expression", .{}),
+        };
         switch (e.data) {
             .unsafe_block => |x| return b.expr(x),
             .int => return c.atom("Int"),
@@ -779,6 +803,7 @@ const Body = struct {
                     return use.sig.result();
                 }
                 try b.f.uses.put(c.a, e, use);
+                if (use.target != null and use.target.?.decl.constant) return use.sig.result();
                 return use.sig;
             },
             .call => |x| {
@@ -789,12 +814,14 @@ const Body = struct {
                     return value;
                 }
                 const use: Use = if (try b.find(x.name)) |t| .{ .sig = t, .local = true } else try c.lookup(b.f, loc, x.name);
-                if (use.sig.root().name.len == 0) {
+                // A constant's nullary accessor returns the callable value.
+                const callable = if (use.target != null and use.target.?.decl.constant) use.sig.result() else use.sig;
+                if (callable.root().name.len == 0) {
                     const args = try c.a.alloc(Ty, x.args.len + 1);
                     for (args) |*t| t.* = try c.atom("");
-                    try c.unify(loc, use.sig, try c.ty("fn", args));
+                    try c.unify(loc, callable, try c.ty("fn", args));
                 }
-                const sig = use.sig.root();
+                const sig = callable.root();
                 if (!eq(sig.name, "fn")) return c.d.fail(loc, "'{s}' is not callable", .{x.name});
                 if (sig.args.len != x.args.len + 1) {
                     // foreign.zig marks uppercase C names with an unspellable
@@ -850,13 +877,13 @@ const Body = struct {
                 var last: ?Ty = null;
                 for (stmts) |s| {
                     last = try b.expr(s.value);
+                    if (s.ty) |r| try c.unify(s.value.loc, try c.annotation(b.f.mod, b.f, &.{}, r), last.?);
                     if (s.binding) |n| {
                         if (eq(n, "guard$")) {
                             if (!validGuard(s.value)) return c.d.fail(s.loc, "invalid case guard", .{});
                             try c.unify(s.loc, try c.atom("Bool"), last.?);
                         }
                         try b.bind(n, last.?);
-                        last = null;
                     }
                 }
                 return last orelse c.atom("Nil");
@@ -1011,6 +1038,10 @@ const Instance = struct {
             .int, .string => return e,
             .name, .lambda => {
                 const use = inst.f.uses.get(e) orelse return e;
+                if (use.target != null and use.target.?.decl.constant) {
+                    const sig = try c.substitute(use.sig, &inst.sub, true);
+                    return c.node(loc, .{ .call = .{ .name = try callee(c, loc, e.data.name, use, sig), .args = &.{} } });
+                }
                 if (use.generic_ctor and use.sig.args.len == 1) {
                     const t = try c.substitute(use.sig.result(), &inst.sub, true);
                     return c.node(loc, .{ .name = try c.ctorRef(loc, e.data.name, t) });
@@ -1028,10 +1059,15 @@ const Instance = struct {
                     args[3] = try c.node(loc, .{ .string = try echoSchema(c, sig) });
                     return c.node(loc, .{ .call = .{ .name = x.name, .args = args } });
                 }
-                const args = try c.a.alloc(Expr, x.args.len + @as(usize, @intFromBool(use.local)));
-                const name = if (use.local) blk: {
-                    args[0] = try c.node(loc, .{ .name = x.name });
-                    break :blk try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, sig)).apply});
+                const constant = use.target != null and use.target.?.decl.constant;
+                const args = try c.a.alloc(Expr, x.args.len + @as(usize, @intFromBool(use.local or constant)));
+                const name = if (use.local or constant) blk: {
+                    args[0] = if (constant)
+                        try c.node(loc, .{ .call = .{ .name = try callee(c, loc, x.name, use, sig), .args = &.{} } })
+                    else
+                        try c.node(loc, .{ .name = x.name });
+                    const callable = if (constant) sig.result() else sig;
+                    break :blk try fmt(c.a, "0:0closures.{s}", .{(try c.family(loc, callable)).apply});
                 } else try callee(c, loc, x.name, use, sig);
                 for (x.args, args[args.len - x.args.len ..]) |v, *arg| arg.* = try inst.expr(c, v);
                 return c.node(loc, .{ .call = .{ .name = name, .args = args } });
@@ -1049,7 +1085,10 @@ const Instance = struct {
             },
             .block => |stmts| {
                 const out = try c.a.dupe(m.Statement, stmts);
-                for (out) |*s| s.value = try inst.expr(c, s.value);
+                for (out) |*s| {
+                    s.ty = null;
+                    s.value = try inst.expr(c, s.value);
+                }
                 return c.node(loc, .{ .block = out });
             },
         }
@@ -1096,7 +1135,11 @@ fn describeType(a: A, buf: *List(u8), ty: Ty, depth: usize) !void {
 }
 
 pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, focus: ?Str) ![]const m.Module {
-    return run(a, d, modules, inferred, focus, null, null);
+    return run(a, d, try @import("declarations.zig").resolve(a, d, modules), inferred, focus, null, null);
+}
+
+pub fn lowerResolved(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Module {
+    return run(a, d, modules, null, null, null, null);
 }
 
 fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, focus: ?Str, editor: ?*Editor, reuse: ?[]const bool) ![]const m.Module {
@@ -1125,12 +1168,13 @@ fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, 
             }
             const scheme = try c.ty(name, params);
             try c.data.put(a, name, .{ .mod = i, .decl = t, .scheme = scheme });
-            if (params.len == 0) try c.instances.put(a, scheme, .{ .ty = scheme, .suffix = "" });
+            if (params.len == 0 and t.alias == null) try c.instances.put(a, scheme, .{ .ty = scheme, .suffix = "" });
         }
     }
     for (modules, c.scopes, 0..) |mod, *scope, i| {
         for (mod.types) |t| {
             const result = c.data.get(try fmt(a, "0:{s}.{s}", .{ mod.name, t.name })).?.scheme;
+            if (t.alias) |r| _ = try c.annotation(i, null, result.args, r);
             for (t.variants) |v| {
                 if (!constructor(v.name)) return d.fail(v.loc, "variant names must start with an uppercase letter", .{});
                 if (v.fields.len > 64) return d.fail(v.loc, "at most 64 fields per variant", .{});
@@ -1338,6 +1382,33 @@ test "imported constructors specialize nested patterns, recursion and phantom re
     try std.testing.expectEqualStrings("a", lib.types[0].variants[0].fields[0].name);
 }
 
+test "alias parameters retain caller types and each hole's identity across modules" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const lib = try parse(a, &d, "lib/data", "data.fl",
+        \\pub type Box(a) { Box(a) }
+        \\type Hidden(a) = #(Box(a), a)
+        \\pub type Pair(a) = Hidden(a)
+    );
+    const prefix =
+        \\import lib/data.{type Pair, Box as Wrap} as _
+        \\type Box { Local }
+        \\fn pair() -> Pair(Box) { let #(Wrap(_), _): Pair(_) = #(Wrap(Local), Local) }
+        \\pub fn main() { 0 }
+        \\
+    ;
+    const good = try parse(a, &d, "main", "main.fl", prefix);
+    const out = try lower(a, &d, &.{ good, lib });
+    _ = try @import("sema.zig").lower(a, &d, out);
+    try std.testing.expectEqual(1, out[1].types.len);
+    const bad = try parse(a, &d, "main", "main.fl", prefix ++ "fn bad() { let _: Pair(_) = #(Wrap(1), True) }");
+    try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{ bad, lib }));
+    try std.testing.expect(std.mem.find(u8, d.message, "type mismatch") != null);
+}
+
 test "generic declarations reject growing cycles and invalid unused schemes" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1351,6 +1422,8 @@ test "generic declarations reject growing cycles and invalid unused schemes" {
         .{ "type Box(a) { Box(Box(a, a)) }", "wrong number" },
         .{ "type Box(a) { Box(a) } type Box { Other }", "duplicate type" },
         .{ "type A(a) { Same } type B(b) { Same }", "duplicate declaration" },
+        .{ "const a: Int = b const b: Int = a", "cyclic constant" },
+        .{ "type A(a) = B(List(a)) type B(a) = A(a)", "cyclic type alias" },
         .{ "import lib\nfn bad(x: lib.Box(Int)) { x }", "private type" },
         .{ "import lib\nfn bad() { lib.Box(1) }", "private declaration" },
         .{ "type T(a) { T(T(List(a))) }", "expanding recursive type" },

@@ -359,18 +359,19 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 
 ### 1. Make the compatibility suite measure real programs
 
-- [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. Both compilers accept 27/63 complete lessons with only the imports adapted. Use `--annotate` separately to compare older compilers.
+- [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. Both compilers accept 38/63 complete lessons with only the imports adapted. Use `--annotate` separately to compare older compilers.
 - [ ] Pin the tour’s `.fl` fixtures and expected outcomes offline. Fail on missing fixtures, crashes, unexpected passes and regressions. Split combined examples into independent positive and negative cases.
 - [ ] Check inferred public interfaces, compile and invoke each available `main`, including functions returning values other than `Int` or `Nil`. Compare returned values, output, evaluation order and expected failures with Gleam. Test libraries without `main` through clients. Check random results by range and dictionary contents without assuming iteration order. Keep intentional `panic`, `todo` and assertion failures distinct from compiler failures.
 - [ ] Add cases from [Gleam’s parser](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/parse/tests.rs) and [type checker](https://github.com/gleam-lang/gleam/tree/v1.20.0/compiler-core/src/type_/tests), plus real multi-module projects. Track syntax, type checking, execution, diagnostics and library coverage separately. Publish unsupported cases and differences between Gleam’s JavaScript and Erlang targets.
 
 ### 2. Resolve Flint imports and infer public interfaces
 
-- [ ] Handle aliases, discarded qualifiers, selective imports of values, constructors and types, renames, qualified access, collisions and visibility in `.fl` modules. Test nested paths and reject ambiguous names.
+- [x] Handle aliases, discarded qualifiers, selective imports of values, constructors and types, renames, qualified access, collisions and visibility in `.fl` modules. Test nested paths and reject ambiguous names.
 - [x] Infer omitted public parameters and returns, including recursive groups, higher-order functions and unconstrained generic results. Invalidate callers when an inferred interface changes.
-- [ ] Support local annotations, type holes where permitted, transparent generic aliases and private or public constants. Check constant dependencies, cycles, spreads, concatenation and record updates.
+- [x] Support local annotations, type holes, transparent generic aliases and private or public constants. Check constant dependencies, cycles, list spreads, concatenation and function values. A block ending in `let` returns the assigned value.
+- [ ] Support record updates in constants alongside record expressions. Preserve field labels in `echo` output.
 - [ ] Match Gleam’s `main` rules. Migrate programs that rely on an integer return value for process status to explicit exit handling. Preserve ownership, worker and C ABI checks.
-- [ ] Preserve module and declaration docs (`////`, `///`), implement `@deprecated` warnings and `@internal` visibility, and test reserved names, shadowing and unused discards. Match the value of a block ending in a binding.
+- [ ] Preserve module and declaration docs (`////`, `///`), implement `@deprecated` warnings and `@internal` visibility, and test reserved names, shadowing and unused discards.
 
 ### 3. Implement expressions and observable behaviour
 
@@ -394,7 +395,8 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 Use the [1.3.2 public API](https://hexdocs.pm/gleam_stdlib/1.3.2/) as the behavioural reference for `flint/` modules. Replace two-argument `string.concat` with `<>` or `string.append` and use `string.concat` for lists.
 
 - [x] Implement positional `io.println`, `bool.to_string`, `int.{parse, to_string, max, min, clamp, random, absolute_value, remainder}`, `string.{append, reverse, drop_start, drop_end}`, `list.{map, fold, filter, find, repeat}` and `result.{try, map, unwrap}`. Return `Error(Nil)` for invalid integers. Test grapheme boundaries and early exit from `list.find`.
-- [ ] Add `float.{max, ceiling}`, `bytes_tree.new`, `string_tree.new`, `option.{type Option, Some, None}` and `dict.{from_list, to_list, insert, delete}`. Match labels, callback order and duplicate keys. Migrate dictionaries and sets from explicit [key policies](src/key.fl) to structural equality and hashing. Check callers that rely on custom equality before replacing their policies.
+- [x] Add `bytes_tree.new`, `string_tree.new` and `option.{type Option, Some, None}`.
+- [ ] Add `float.{max, ceiling}` and `dict.{from_list, to_list, insert, delete}`. Match labels, callback order and duplicate keys. Migrate dictionaries and sets from explicit [key policies](src/key.fl) to structural equality and hashing. Check callers that rely on custom equality before replacing their policies.
 - [ ] Implement the portable APIs across all 19 pinned modules. Finish the modules above and cover `bit_array`, `dynamic`, `dynamic/decode`, `function`, `order`, `pair`, `set` and `uri`. Compare every exported name, type, label and constructor with the reference. Run portable library tests and list each target-specific exception. Keep package-manager and VM compatibility separate from language support.
 - [ ] Test the portable function body from lesson 63 in Flint. Classify lessons 61–62 as foreign-only. Keep native bindings explicit through Flint’s C interface. Don’t implement Erlang or JavaScript target selection or linking.
 

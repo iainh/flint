@@ -27,7 +27,7 @@ const Item = struct {
 const Parameter = struct { label: Str };
 const Signature = struct { label: Str, parameters: []const Parameter };
 const Help = struct { signatures: [1]Signature, activeSignature: usize = 0, activeParameter: usize };
-const Frame = struct { close: u8, name: Str, qualifier: Str, argument: usize, has_let: bool = false };
+const Frame = struct { close: u8, name: Str, qualifier: Str, argument: usize };
 
 // These are compiler intrinsics without a source module (specialize.builtin).
 const Builtin = struct { path: Str, name: Str, detail: Str };
@@ -99,9 +99,7 @@ pub const Cursor = struct {
                 ',' => if (frames.items.len > 0) {
                     frames.items[frames.items.len - 1].argument += 1;
                 },
-                else => if (frames.items.len > 0 and eq(t.text, "let")) {
-                    frames.items[frames.items.len - 1].has_let = true;
-                },
+                else => {},
             }
             @memmove(prev[1..], prev[0..3]);
             prev[0] = t.text;
@@ -122,7 +120,7 @@ pub const Cursor = struct {
     }
 
     pub fn imported(c: Cursor, alias: Str) ?Str {
-        for (c.file.mod.imports) |imp| if (eq(basename(imp.name), alias)) return imp.name;
+        for (c.file.mod.imports) |imp| if (eq(imp.qualifier() orelse continue, alias)) return imp.name;
         return null;
     }
 
@@ -134,8 +132,6 @@ pub const Cursor = struct {
         var i = c.frames.len;
         while (i > 0) {
             i -= 1;
-            // A let binding cannot be the final statement in a block.
-            if (c.frames[i].has_let) try text.appendSlice(c.a, "\nNil");
             try text.append(c.a, c.frames[i].close);
         }
         return nav.localsAt(c.a, text.items, head.len);
@@ -159,7 +155,12 @@ pub const Cursor = struct {
 
     fn module(c: Cursor, items: *List(Item), path: Str, file: ?*nav.File) !void {
         if (file == c.file) return;
-        const alias = basename(path);
+        var alias = basename(path);
+        for (c.file.mod.imports) |imp| {
+            if (!eq(imp.name, path)) continue;
+            alias = imp.qualifier() orelse return;
+            if (c.qualifier.len == 0 or eq(alias, c.qualifier)) break;
+        }
         const existing = c.imported(alias);
         if (c.importing) {
             if (existing == null or eq(c.prefix, path)) try c.offer(items, path, 9, path, null);
@@ -203,6 +204,13 @@ pub const Cursor = struct {
             }
             var values = c.file.values.valueIterator();
             while (values.next()) |s| if (!seen.contains(s.*.name)) try c.offer(&items, s.*.name, if (s.*.kind == .function) 3 else 4, s.*.detail, null);
+            for (c.file.mod.imports) |imp| for (imp.members) |item| {
+                if (seen.contains(item.alias)) continue;
+                if (idx.files.get(imp.name)) |file| {
+                    const sym = (if (item.is_type) file.types.get(item.name) else file.values.get(item.name)) orelse continue;
+                    if (sym.public) try c.offer(&items, item.alias, if (item.is_type) 7 else if (sym.kind == .function) 3 else 4, sym.detail, null);
+                } else for (builtins) |b| if (eq(imp.name, b.path) and eq(item.name, b.name)) try c.offer(&items, item.alias, 3, b.detail, null);
+            };
             for (builtins) |b| if (b.path.len == 0) try c.offer(&items, b.name, 4, b.detail, null);
         }
         var files = idx.files.iterator();

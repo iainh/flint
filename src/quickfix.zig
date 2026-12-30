@@ -73,7 +73,7 @@ const Fixes = struct {
             try used.put(q.a, t.text, {});
             const member = ts[i + 2];
             if (!q.selected(.{ .start = t.range.start, .end = member.range.end })) continue;
-            for (q.file.mod.imports) |imp| if (eq(basename(imp.name), t.text)) continue :outer;
+            for (q.file.mod.imports) |imp| if (eq(imp.qualifier() orelse continue, t.text)) continue :outer;
             var files = q.idx.files.valueIterator();
             while (files.next()) |f| {
                 if (f.* == q.file or !eq(basename(f.*.mod.name), t.text)) continue;
@@ -90,7 +90,7 @@ const Fixes = struct {
             }
         }
         for (q.file.mod.imports) |imp| {
-            if (used.contains(basename(imp.name))) continue;
+            if (imp.alias != null or imp.members.len != 0 or used.contains(basename(imp.name))) continue;
             const i = q.token(imp.loc) orelse continue;
             if (i == 0) continue;
             const last = i + 2 * std.mem.count(u8, imp.name, "/");
@@ -110,6 +110,9 @@ const Fixes = struct {
 
     fn stub(q: *Fixes, loc: anytype, name: Str, count: usize, is_type: bool, result: Str) !void {
         if (name.len == 0 or std.mem.findScalar(u8, name, '.') != null) return;
+        for (q.file.mod.imports) |imp| for (imp.members) |item| {
+            if (item.is_type == is_type and eq(item.alias, name)) return;
+        };
         const t = q.file.tokens.items[q.token(loc) orelse return];
         if (!q.selected(t.range) or !eq(t.text, name)) return;
         if (is_type) {

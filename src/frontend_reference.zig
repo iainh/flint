@@ -62,6 +62,7 @@ fn tree(w: W, node: anytype) error{WriteFailed}!void {
         },
         .block => |stmts| for (stmts) |s| {
             try start(w, "stmt", s.loc, s.binding orelse "");
+            if (s.ty) |t| try ref(w, t);
             try tree(w, s.value.*);
             try w.writeAll(".\n");
         },
@@ -84,6 +85,7 @@ fn module(w: W, mod: m.Module) !void {
         try start(w, "type", t.loc, t.name);
         if (t.public) try leaf(w, "pub", none, "");
         for (t.params) |p| try leaf(w, "type_param", none, p);
+        if (t.alias) |r| try ref(w, r);
         for (t.variants) |v| {
             try start(w, "variant", v.loc, v.name);
             for (v.fields) |field| try ref(w, field);
@@ -95,6 +97,7 @@ fn module(w: W, mod: m.Module) !void {
         try start(w, "fn", f.loc, f.name);
         if (f.public) try leaf(w, "pub", none, "");
         try flags(w, f);
+        if (f.constant) try leaf(w, "const", none, "");
         if (f.export_name) |s| try leaf(w, "export", none, s);
         try function(w, f);
         try w.writeAll(".\n");

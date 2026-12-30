@@ -3,7 +3,7 @@
 (integer) @number
 (string) @string
 (escape_sequence) @escape
-["import" "pub" "type" "fn" "let" "case" "if" "as" "echo" "use" "unsafe" "task" "all" "try_all"] @keyword
+["import" "pub" "type" "const" "fn" "let" "case" "if" "as" "echo" "use" "unsafe" "task" "all" "try_all"] @keyword
 ["@" "export" "no_suspend" "native_only" "borrow" "noescape"] @attribute
 ["(" ")" "[" "]" "{" "}"] @punctuation.bracket
 ["," ":" "."] @punctuation.delimiter
@@ -12,6 +12,7 @@
 (import (identifier) @module)
 (qualified_name module: (identifier) @module)
 (function_declaration name: (identifier) @function)
+(constant_declaration name: (identifier) @constant)
 (parameter name: (identifier) @variable.parameter)
 (let_statement name: (identifier) @variable)
 (call function: (identifier) @function.call)
@@ -20,6 +21,7 @@
 (pipeline target: (qualified_name name: (identifier) @function.call))
 ((identifier) @constructor (#match? @constructor "^[A-Z]"))
 (type_declaration name: (identifier) @type)
+(import_item "type" (identifier) @type)
 (type_parameter) @type.parameter
 (named_type name: (identifier) @type)
 (named_type name: (qualified_name name: (identifier) @type))

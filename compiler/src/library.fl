@@ -29,11 +29,11 @@ fn builtins() -> Result(syntax.Module, String) {
     syntax.Module(name, imports, data, functions) -> {
       let types = list.map(data, fn(item) {
         case item {
-          syntax.Data(at, "List", public, params, variants) -> {
+          syntax.Data(at, "List", public, params, variants, alias) -> {
             let renamed = list.map(variants, fn(v) {
               case v { syntax.Variant(loc, id, fields) -> syntax.Variant(loc, string.concat("List$", id), fields) }
             })
-            syntax.Data(at, "List", public, params, renamed)
+            syntax.Data(at, "List", public, params, renamed, alias)
           }
           _ -> item
         }
@@ -50,8 +50,8 @@ fn builtins() -> Result(syntax.Module, String) {
     pub fn println(text: String) -> Nil {}
     pub fn eprintln(text: String) -> Nil {}
     pub fn println_int(value: Int) -> Nil {}"))
-  read(path.join(root, "src"), ["args", "array", "bool", "bytes", "dict", "fs", "int", "key", "list", "path",
-    "process", "result", "set", "string", "task", "writer"], [data, output, ..modules])
+  read(path.join(root, "src"), ["args", "array", "bool", "bytes", "bytes_tree", "dict", "fs", "int", "key", "list",
+    "option", "path", "process", "result", "set", "string", "string_tree", "task", "writer"], [data, output, ..modules])
 }
 
 fn read(dir: String, names: List(String), modules: List(syntax.Module)) -> Result(List(syntax.Module), String) {

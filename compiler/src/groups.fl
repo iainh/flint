@@ -21,7 +21,7 @@ fn pattern(names: Set(String), p: syntax.Pattern) -> Set(String) {
 fn block(names: Set(String), xs: List(syntax.Stmt), acc: List(String)) -> List(String) {
   case xs {
     [] -> acc
-    [syntax.Bind(_, n, x), ..rest] -> block(set.delete(names, n), rest, edges(names, x, acc))
+    [syntax.Bind(_, n, _, x), ..rest] -> block(set.delete(names, n), rest, edges(names, x, acc))
     [syntax.Evaluate(_, x), ..rest] -> block(names, rest, edges(names, x, acc))
   }
 }
@@ -83,7 +83,7 @@ pub fn modules(items: List(syntax.Module), partial: Bool) -> List(syntax.Module)
     case m { syntax.Module(name, _, _, _) -> dict.insert(acc, name, m) }
   })
   let graph = list.fold(pending, dict.new(key.string()), fn(acc, m) { case m {
-    syntax.Module(name, imports, _, _) -> dict.insert(acc, name, list.map(imports, fn(i) { case i { syntax.Import(_, n) -> n } }))
+    syntax.Module(name, imports, _, _) -> dict.insert(acc, name, list.map(imports, fn(i) { case i { syntax.Import(_, n, _, _) -> n } }))
   } })
   let pass = list.fold(pending, Walk(set.new(key.string()), []), fn(w, m) {
     case m { syntax.Module(name, _, _, _) -> visit(graph, w, name) }

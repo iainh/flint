@@ -111,7 +111,7 @@ fn arm(w: writer.Writer, a: syntax.Arm) -> writer.Writer {
 fn stmt(w: writer.Writer, s: syntax.Stmt) -> writer.Writer {
   case s {
     syntax.Evaluate(loc, value) -> start(w, "stmt", loc, "") |> expr(value) |> close()
-    syntax.Bind(loc, name, value) -> start(w, "stmt", loc, name) |> expr(value) |> close()
+    syntax.Bind(loc, name, t, value) -> start(w, "stmt", loc, name) |> annotation(t) |> expr(value) |> close()
   }
 }
 
@@ -141,10 +141,10 @@ fn variant(w: writer.Writer, v: syntax.Variant) -> writer.Writer {
 
 fn data(w: writer.Writer, t: syntax.Data) -> writer.Writer {
   case t {
-    syntax.Data(loc, name, public, params, variants) -> {
+    syntax.Data(loc, name, public, params, variants, alias) -> {
       let head = start(w, "type", loc, name) |> flag("pub", public)
       let out = list.fold(params, head, fn(acc, p) { close(record(acc, "type_param", 0, 0, p)) })
-      close(list.fold(variants, out, variant))
+      close(list.fold(variants, annotation(out, alias), variant))
     }
   }
 }
@@ -155,6 +155,7 @@ fn declaration(w: writer.Writer, f: syntax.Function) -> writer.Writer {
       let head = start(w, "fn", loc, name) |> flag("pub", public) |> flags(native_only, no_suspend)
       let out = case symbol {
         syntax.PrivateSymbol -> head
+        syntax.Constant -> flag(head, "const", True)
         syntax.Exported(s) -> close(record(head, "export", 0, 0, s))
       }
       function(out, params, result, body)
@@ -167,7 +168,7 @@ pub fn trees(w: writer.Writer, modules: List(syntax.Module)) -> writer.Writer {
     case m {
       syntax.Module(name, imports, types, functions) -> {
         let head = list.fold(imports, record(acc, "module", 1, 1, name), fn(out, imp) {
-          case imp { syntax.Import(loc, path) -> close(start(out, "import", loc, path)) }
+          case imp { syntax.Import(loc, path, _, _) -> close(start(out, "import", loc, path)) }
         })
         close(list.fold(functions, list.fold(types, head, data), declaration))
       }

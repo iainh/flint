@@ -115,7 +115,7 @@ fn members(m: syntax.Module, local: Bool) -> List(Member) {
       let visible = case local { True -> True False -> public }
       case visible { True -> [Member(name, Function(ps, ret)), ..acc] False -> acc }
     } } })
-    list.fold(data, values, fn(acc, d) { case d { syntax.Data(_, ty, public, vars, variants) -> {
+    list.fold(data, values, fn(acc, d) { case d { syntax.Data(_, ty, public, vars, variants, _) -> {
       let visible = case local { True -> True False -> public }
       case visible {
         False -> acc
@@ -184,7 +184,7 @@ fn complete(modules: List(syntax.Module), scope: headers.Scope, alias: String, p
       syntax.Module("flint/builtin", _, _, _) -> acc
       syntax.Module(target, _, _, _) -> {
         let local = target == owner
-        let short = path.basename(target)
+        let short = case dict.get(imports, alias) { Ok(id) -> case id == target { True -> alias False -> path.basename(target) } _ -> path.basename(target) }
         let imported = dict.get(imports, short)
         let available = case local { True -> True False -> case imported { Ok(id) -> id == target _ -> True } }
         let include = case alias { "" -> available _ -> case local { True -> False False -> case short == alias { True -> available False -> False } } }

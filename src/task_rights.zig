@@ -17,11 +17,15 @@ pub fn check(a: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module) 
             if (!eq(mod.path, "<flint/task>")) return d.fail(.{ .path = mod.path, .line = 1, .column = 1 }, "flint/task is compiler-owned", .{});
             continue;
         }
+        c.imports = mod.imports;
         for (mod.imports) |imp| {
             if (eq(imp.name, "flint/task")) break;
         } else continue;
 
-        for (mod.types) |ty| for (ty.variants) |variant| for (variant.fields) |field| try c.annotation(field);
+        for (mod.types) |ty| {
+            if (ty.alias) |ref| try c.annotation(ref);
+            for (ty.variants) |variant| for (variant.fields) |field| try c.annotation(field);
+        }
         for (mod.functions) |f| {
             for (f.params) |p| if (p.ty) |ty| try c.annotation(ty);
             if (f.result) |ty| try c.annotation(ty);
@@ -39,12 +43,21 @@ const Right = struct {
 const Check = struct {
     a: std.mem.Allocator,
     d: *m.Diagnostic,
+    imports: []const m.Import = &.{},
     rights: std.ArrayList(Right) = .empty,
     // Earlier entries are visible for diagnostics but belong to outer bodies.
     boundary: usize = 0,
 
+    fn task(c: *Check, name: Str, member: Str) bool {
+        const dot = std.mem.findScalar(u8, name, '.') orelse return false;
+        if (!eq(name[dot + 1 ..], member)) return false;
+        if (eq(name[0..dot], "0:flint/task")) return true;
+        for (c.imports) |imp| if (eq(imp.name, "flint/task") and eq(imp.qualifier() orelse continue, name[0..dot])) return true;
+        return false;
+    }
+
     fn annotation(c: *Check, ty: m.TypeRef) Error!void {
-        if (eq(ty.name, "task.Scope") or eq(ty.name, "task.Handle"))
+        if (c.task(ty.name, "Scope") or c.task(ty.name, "Handle"))
             return c.d.fail(ty.loc, "'{s}' is confined to the task.scope body", .{ty.name});
         for (ty.args) |arg| try c.annotation(arg);
     }
@@ -59,9 +72,9 @@ const Check = struct {
     }
 
     fn ordinary(c: *Check, loc: m.Loc, name: Str) Error!void {
-        if (eq(name, "task.RawScope") or eq(name, "task.RawHandle"))
+        if (c.task(name, "RawScope") or c.task(name, "RawHandle"))
             return c.d.fail(loc, "opaque task constructor '{s}' is private", .{name});
-        if (eq(name, "task.scope") or eq(name, "task.start") or eq(name, "task.await") or eq(name, "task.discard"))
+        if (c.task(name, "scope") or c.task(name, "start") or c.task(name, "await") or c.task(name, "discard"))
             return c.d.fail(loc, "'{s}' must be called directly", .{name});
         if (c.find(name)) |i| {
             if (i < c.boundary) return c.d.fail(loc, "cannot capture task right '{s}'", .{name});
@@ -94,7 +107,7 @@ const Check = struct {
         for (l.params) |p| {
             try c.binding(p.loc, p.name);
             if (p.ty) |ty| {
-                if (!scope or !eq(ty.name, "task.Scope") or ty.args.len != 0) try c.annotation(ty);
+                if (!scope or !c.task(ty.name, "Scope") or ty.args.len != 0) try c.annotation(ty);
             }
             if (scope and !eq(p.name, "_")) try c.rights.append(c.a, .{ .name = p.name, .loc = p.loc, .state = .scope });
         }
@@ -124,9 +137,10 @@ const Check = struct {
         const base = c.rights.items.len;
         defer c.rights.shrinkRetainingCapacity(base);
         for (stmts) |s| {
+            if (s.ty) |ty| try c.annotation(ty);
             if (s.binding) |name| try c.binding(s.loc, name);
             const e = s.value;
-            if (e.data == .call and eq(e.data.call.name, "task.start")) {
+            if (e.data == .call and c.task(e.data.call.name, "start")) {
                 const args = e.data.call.args;
                 if (s.binding == null or eq(s.binding.?, "_") or args.len != 2 or args[1].data != .lambda or args[1].data.lambda.params.len != 0)
                     return c.d.fail(e.loc, "expected let handle = task.start(scope, fn() {{ ... }})", .{});
@@ -152,16 +166,16 @@ const Check = struct {
             .block => |stmts| try c.block(stmts),
             .call => |call| {
                 const args = call.args;
-                if (eq(call.name, "task.scope")) {
+                if (c.task(call.name, "scope")) {
                     if (args.len != 1 or args[0].data != .lambda or args[0].data.lambda.params.len != 1)
                         return c.d.fail(e.loc, "task.scope requires a direct fn(scope) callback", .{});
                     return c.callback(args[0], true);
                 }
-                if (eq(call.name, "task.await") or eq(call.name, "task.discard")) {
+                if (c.task(call.name, "await") or c.task(call.name, "discard")) {
                     if (args.len != 1) return c.d.fail(e.loc, "'{s}' expects one task handle", .{call.name});
                     return c.useRight(args[0], false);
                 }
-                if (eq(call.name, "task.start")) return c.d.fail(e.loc, "bind task.start directly with let", .{});
+                if (c.task(call.name, "start")) return c.d.fail(e.loc, "bind task.start directly with let", .{});
                 try c.ordinary(e.loc, call.name);
                 for (args) |arg| try c.expr(arg);
             },

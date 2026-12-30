@@ -128,7 +128,7 @@ fn append(s: Schema, text: String) -> Schema {
 fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), stack: List(core.Ty), depth: Int, s: Schema) -> Schema {
   case ds {
     [] -> append(s, "X")
-    [syntax.Data(_, id, _, vars, tags), ..rest] -> case id == name {
+    [syntax.Data(_, id, _, vars, tags, _), ..rest] -> case id == name {
       False -> variants(layout, owner, name, rest, stack, depth, s)
       True -> case stack {
         [core.Con(_, args), .._] -> case bind_args(list.map(vars, core.Var), args, dict.new(key.string())) {

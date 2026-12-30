@@ -1,0 +1,5 @@
+import flint/bytes
+
+pub type BytesTree { BytesTree(List(bytes.Bytes)) }
+
+@no_suspend pub fn new() -> BytesTree { BytesTree([]) }

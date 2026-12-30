@@ -264,6 +264,10 @@ const Body = struct {
         return b.emit(loc, k.ty, .{ .make = .{ .tag = k.tag, .args = vs } });
     }
     fn call(b: *Body, loc: Loc, name: Str, args: []const *const m.Expr) !V {
+        if (eq(name, "concat$")) {
+            const vs = try b.arguments(loc, name, args, &.{ m.string, m.string });
+            return b.emit(loc, m.string, .{ .call = .{ .target = .{ .builtin = .concat }, .args = vs } });
+        }
         if (eq(name, "echo$")) {
             const result = try b.c.node(.{ .unknown = loc });
             const vs = try b.arguments(loc, name, args, &.{ result, m.string, m.string, m.string });
@@ -335,9 +339,9 @@ const Body = struct {
                 var last: ?V = null;
                 for (stmts) |s| {
                     last = try b.expr(s.value);
+                    if (s.ty) |r| try b.c.unify(r.loc, try b.c.typeRef(r), b.ty(last.?));
                     if (s.binding) |name| {
                         try b.bind(s.loc, name, last.?, b.locals.items.len);
-                        last = null;
                     }
                 }
                 return last orelse b.emit(loc, m.nil, .{ .constant = 0 });
@@ -777,7 +781,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
         c.scope = c.scopes.getPtr(mod.name).?;
         for (mod.imports) |imp| {
             if (!isStd(imp.name) and !c.scopes.contains(imp.name)) return d.fail(imp.loc, "unknown module '{s}'", .{imp.name});
-            const alias = std.fs.path.basename(imp.name);
+            const alias = imp.qualifier() orelse continue;
             if (c.scope.imports.contains(alias)) return d.fail(imp.loc, "duplicate import '{s}'", .{alias});
             try c.scope.imports.put(a, alias, imp.name);
         }
@@ -801,7 +805,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             const params = try a.alloc(Ty, f.params.len);
             for (f.params, params) |p, *t| t.* = try c.annotation(p.loc, p.ty);
             const result = try c.annotation(f.loc, f.result);
-            if (!library and eq(mod.name, "main") and eq(f.name, "main")) {
+            if (!library and !f.constant and eq(mod.name, "main") and eq(f.name, "main")) {
                 if (!f.public or params.len != 0) return d.fail(f.loc, "expected pub fn main() -> Int or Nil", .{});
                 main_loc = f.loc;
                 main_index = index;

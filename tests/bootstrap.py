@@ -208,6 +208,57 @@ pub fn main() -> Nil {
 ''')
         self.build(FRONT, project, 'probe', [(b'', 0, b'no\nno\nyes\n7\nyes\nsrc/main.fl\n', b'')])
 
+    def test_imports_aliases_and_constants(self):
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/shop').mkdir()
+                (project / 'src/shop/prices.fl').write_text('''pub type Price(a) { Price(a) }
+pub type Row(a) = #(Price(a), String)
+pub const row: Row(Int) = #(Price(amount), "a" <> suffix)
+const suffix = "b"
+const amount = 41
+pub const rows = [row, ..more]
+const more = [row]
+pub const make = Price
+pub fn add(n) { n + 1 }
+''')
+                (project / 'src/main.fl').write_text('''import shop/prices.{type Row as Pair, Price as Cost, add as inc, row as item} as p
+import flint/io.{println, println_int as print_number} as _
+type Line = Pair(Int)
+const local: Line = item
+const next = inc
+fn read() { println("once") local }
+fn final() { let #(Cost(_), _): Pair(_) = read() }
+pub fn main() {
+  let #(Cost(n), label): p.Row(Int) = final()
+  let Cost(answer): p.Price(Int) = p.make(next(n))
+  println(label)
+  print_number(p.add(answer))
+  let inc = fn(x) { x - 1 }
+  print_number(inc(n))
+  case p.rows { [_, #(Cost(x), _)] -> print_number(x) _ -> println("bad") }
+}
+''')
+                self.build(compiler, project, 'probe', [(b'', 0, b'once\nab\n43\n40\n41\n', b'')])
+
+    def test_invalid_declarations(self):
+        project = self.project()
+        (project / 'src/lib.fl').write_text('pub const answer = 42\nconst secret = 1\ntype Hidden = Int\n')
+        for source in [
+            'import lib.{secret}', 'import lib.{type Hidden}', 'import lib.{missing}',
+            'import lib.{answer} const answer = 2', 'import lib as _ fn f() { lib.answer }',
+            'import lib as a import flint/io as a', 'type Loop = Other type Other = Loop',
+            'type Pair(a) = #(a, a) fn f(x: Pair(Int, String)) { x }',
+            'fn f() { let _: Int = False }', 'fn f() { let #(x, _): #(Int, Int) = #(1, True) x }',
+            'const a = b const b = a', 'const x: Bool = 1', 'fn f() { 2 } const x = f()',
+        ]:
+            (project / 'src/main.fl').write_text(source + '\npub fn main() { 0 }\n')
+            for compiler, mode in [(FLINT, 'check'), (FRONT, '--check')]:
+                with self.subTest(compiler=compiler, source=source):
+                    err = self.invoke(project, compiler, mode, status=1).stderr
+                    self.assertIn(b'main.fl:', err)
+
     def test_inferred_public_functions(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):
@@ -398,6 +449,11 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
              'pub fn main() -> Int { 0 }', b'type mismatch'),
             ('pub fn wait() -> Int { 1 }\nfn helper() { wait() }\n'
              '@no_suspend pub fn main() -> Int { helper() }', b'@no_suspend'),
+            ('pub const main = 1', b'pub fn main'),
+            ('pub fn wait() -> Int { 1 } const run = wait '
+             '@no_suspend pub fn main() -> Int { run() }', b'@no_suspend'),
+            ('@native_only @no_suspend fn local() -> Int { 1 } const run = local '
+             'pub fn main() -> Int { run() }', b'@native_only'),
             # The effect appears after both callers have been checked. Follow
             # the alias through a cycle and a forwarded callback respectively.
             ('@no_suspend pub fn main() -> Int { let alias = hop alias(1) }\n'

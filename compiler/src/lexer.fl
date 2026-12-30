@@ -110,6 +110,7 @@ fn word_kind(text: String) -> String {
     "import" -> "symbol"
     "pub" -> "symbol"
     "type" -> "symbol"
+    "const" -> "symbol"
     "fn" -> "symbol"
     "case" -> "symbol"
     "let" -> "symbol"

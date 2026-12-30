@@ -59,7 +59,7 @@ pub fn original(cache: Cache, file: String, line: Int, col: Int, reason: String)
     Ok(Parsed(_, Ok(syntax.Module(_, _, data, functions)))) -> {
       let prefix = syntax.diagnostic(file, syntax.Problem(line, col, ""))
       let first = case string.starts_with(reason, string.concat(prefix, "duplicate type: ")) {
-        True -> list.fold_right(data, None, fn(acc, d) { case d { syntax.Data(at, n, _, _, _) ->
+        True -> list.fold_right(data, None, fn(acc, d) { case d { syntax.Data(at, n, _, _, _, _) ->
           case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> acc }
         } })
         False -> case string.starts_with(reason, string.concat(prefix, "duplicate declaration: ")) {
@@ -68,7 +68,7 @@ pub fn original(cache: Cache, file: String, line: Int, col: Int, reason: String)
             let fs = list.fold_right(functions, None, fn(acc, f) { case f { syntax.Function(at, n, _, _, _, _, _) ->
               case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> acc }
             } })
-            list.fold_right(data, fs, fn(acc, d) { case d { syntax.Data(_, _, _, _, vs) ->
+            list.fold_right(data, fs, fn(acc, d) { case d { syntax.Data(_, _, _, _, vs, _) ->
               list.fold_right(vs, acc, fn(out, v) { case v { syntax.Variant(at, n, _) ->
                 case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> out }
               } })
@@ -162,7 +162,7 @@ fn invalidate(edges: Dict(String, List(String)), todo: List(String), seen: Set(S
 pub fn affected(modules: List(syntax.Module), changed: List(String)) -> Set(String) {
   let edges = list.fold(modules, dict.new(key.string()), fn(acc, m) { case m {
     syntax.Module(owner, imports, _, _) -> list.fold(imports, acc, fn(es, i) { case i {
-      syntax.Import(_, name) -> dict.insert(es, name, [owner, ..readers(es, name)])
+      syntax.Import(_, name, _, _) -> dict.insert(es, name, [owner, ..readers(es, name)])
     } })
   } })
   invalidate(edges, changed, set.new(key.string()))

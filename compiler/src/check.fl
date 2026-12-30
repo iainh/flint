@@ -115,6 +115,7 @@ fn value(env: Env, state: State, at: syntax.Loc, name: String) -> Result(Checked
     Error(e) -> Error(e)
     Ok(Use(Local(id), t, next)) -> Ok(Checked(core.Expr(at, t, core.Local(id)), next))
     Ok(Use(Global(headers.Function(id)), t, next)) -> Ok(Checked(core.Expr(at, t, core.Global(id)), next))
+    Ok(Use(Global(headers.Constant(id)), core.Fn([], t), next)) -> Ok(Checked(core.Expr(at, t, core.Direct(id, [])), next))
     Ok(Use(Global(headers.Scalar(i)), core.Fn([], t), next)) -> Ok(Checked(core.Expr(at, t, core.Number(i)), next))
     Ok(Use(Global(headers.Constructor(tag, _)), core.Fn(args, ret), next)) -> Ok(Checked(constructor(at, tag, args, ret, [], []), next))
     _ -> Error(problem(env, at, "invalid constructor signature"))
@@ -164,6 +165,7 @@ fn call(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target:
           let node = case target {
             Local(id) -> core.Apply(core.Expr(at, sig, core.Local(id)), xs)
             Global(headers.Function(id)) -> core.Direct(id, xs)
+            Global(headers.Constant(id)) -> core.Apply(core.Expr(at, sig, core.Direct(id, [])), xs)
             Global(headers.Constructor(tag, _)) -> core.Make(tag, xs)
             Global(headers.Scalar(i)) -> core.Number(i)
           }
@@ -219,12 +221,27 @@ fn block(env: Env, state: State, at: syntax.Loc, items: List(syntax.Stmt), steps
       Error(e) -> Error(e)
       Ok(Checked(last, next)) -> Ok(Checked(core.sequence(steps, last), next))
     }
-    [syntax.Evaluate(loc, x), ..rest] -> block(env, state, at, [syntax.Bind(loc, "_", x), ..rest], steps)
-    [syntax.Bind(loc, name, x), ..rest] -> case expr(env, state, x) {
+    [syntax.Evaluate(loc, x), ..rest] -> block(env, state, at, [syntax.Bind(loc, "_", syntax.Inferred, x), ..rest], steps)
+    [syntax.Bind(loc, name, hint, x), ..rest] -> case expr(env, state, x) {
       Error(e) -> Error(e)
-      Ok(Checked(value, next)) -> case bind(env, loc, name, core.ty(value), []) {
-        Error(e) -> Error(e)
-        Ok(bindings) -> block(extend(env, bindings), next, at, rest, [core.Step(loc, name, value), ..steps])
+      Ok(Checked(value, next)) -> {
+        let checked = case hint {
+          syntax.Inferred -> Ok(next)
+          syntax.Explicit(t) -> case env { Env(index, scope, _, _) -> {
+            use expected <- result.try(headers.local_type(index, scope, t))
+            constrain(env, next, loc, expected, core.ty(value))
+          } }
+        }
+        case checked {
+          Error(e) -> Error(e)
+          Ok(solved) -> case rest {
+            [] -> Ok(Checked(core.sequence(steps, value), solved))
+            _ -> case bind(env, loc, name, core.ty(value), []) {
+              Error(e) -> Error(e)
+              Ok(bindings) -> block(extend(env, bindings), solved, at, rest, [core.Step(loc, name, value), ..steps])
+            }
+          }
+        }
       }
     }
   }
@@ -360,7 +377,7 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
             }
             False -> {
               let valid = case body {
-                syntax.Block(_, [syntax.Bind(_, "guard$", test), ..]) -> valid_guard(test)
+                syntax.Block(_, [syntax.Bind(_, "guard$", _, test), ..]) -> valid_guard(test)
                 _ -> True
               }
               case valid {
@@ -402,9 +419,14 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
         case rest { Checked(xs, solved) -> Ok(Checked(core.Expr(at, core.ty(y), core.Direct("echo$", xs)), solved)) }
       } }
     }
+    syntax.Call(at, "concat$", args) -> {
+      let t = core.Con("String", [])
+      call(env, at, "<>", args, Global(headers.Function("flint/string.concat")), core.Fn([t, t], t), state)
+    }
     syntax.Call(at, name, args) -> case lookup(env, state, at, name) {
       Error(error) -> Error(error)
       Ok(Use(Global(headers.Scalar(_)), _, _)) -> Error(uncallable(env, at, name))
+      Ok(Use(Global(headers.Constant(id)), core.Fn([], t), next)) -> call(env, at, name, args, Global(headers.Constant(id)), t, next)
       Ok(Use(target, sig, next)) -> call(env, at, name, args, target, sig, next)
     }
     syntax.Neg(at, x) -> case expr(env, state, x) {
@@ -431,6 +453,31 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
   }
 }
 
+// Constants share dependency ordering with functions. An edge back into
+// the current strongly connected component is a constant cycle.
+fn constant(env: Env, e: syntax.Expr) -> Result(Nil, String) {
+  case env { Env(index, scope, _, group) -> case e {
+    syntax.Integer(_, _) -> Ok(Nil)
+    syntax.Text(_, _) -> Ok(Nil)
+    syntax.Neg(_, syntax.Integer(_, _)) -> Ok(Nil)
+    syntax.Name(at, name) -> case set.contains(group, name) {
+      True -> Error(problem(env, at, string.concat("cyclic constant: ", name)))
+      False -> Ok(Nil)
+    }
+    syntax.Call(at, name, args) -> {
+      use _ <- result.try(case name {
+        "concat$" -> Ok(Nil)
+        _ -> case headers.lookup(index, scope, at, name) {
+          Ok(headers.Value(_, headers.Constructor(_, _), _)) -> Ok(Nil)
+          _ -> Error(problem(env, at, "function calls are not allowed in a constant"))
+        }
+      })
+      list.fold(args, Ok(Nil), fn(acc, x) { use _ <- result.try(acc) constant(env, x) })
+    }
+    _ -> Error(problem(env, syntax.expr_loc(e), "expected a constant value"))
+  } }
+}
+
 fn functions(index: headers.Index, scope: headers.Scope, group: Set(String), items: List(syntax.Function), state: State, acc: List(core.Fun)) -> Result(Checked(List(core.Fun)), String) {
   case items {
     [] -> case state { State(_, s) -> case unify.validate(s) {
@@ -439,8 +486,16 @@ fn functions(index: headers.Index, scope: headers.Scope, group: Set(String), ite
     } }
     [syntax.Function(at, name, _, _, ps, _, body), ..rest] -> case headers.lookup(index, scope, at, name) {
       Error(e) -> Error(e)
-      Ok(headers.Value(_, headers.Function(id), core.Fn(ts, ret))) -> {
+      Ok(headers.Value(_, target, core.Fn(ts, ret))) -> {
         let env = Env(index, scope, [], group)
+        use id <- result.try(case target {
+          headers.Function(id) -> Ok(id)
+          headers.Constant(id) -> case id {
+            "main.main" -> Error(problem(env, at, "expected pub fn main() -> Int or Nil"))
+            _ -> { use _ <- result.try(constant(env, body)) Ok(id) }
+          }
+          _ -> Error(problem(env, at, "expected a function"))
+        })
         use bindings <- result.try(params(env, ps, ts, []))
         case body {
           syntax.Block(_, []) -> case string.starts_with(id, "flint/") {

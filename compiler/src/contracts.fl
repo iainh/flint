@@ -64,7 +64,7 @@ pub type Snapshot { Snapshot(World, Bool) }
 pub fn permits_tasks(modules: List(syntax.Module)) -> Bool {
   list.fold(modules, False, fn(acc, m) {
     case m { syntax.Module(_, imports, _, _) -> list.fold(imports, acc, fn(found, i) {
-      case i { syntax.Import(_, "flint/task") -> True _ -> found }
+      case i { syntax.Import(_, "flint/task", _, _) -> True _ -> found }
     }) }
   })
 }
@@ -87,7 +87,13 @@ pub fn extend(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Re
     case m { syntax.Module(owner, _, _, _) -> dict.insert(acc, owner, m) }
   })
   let jobs = list.fold(modules, [], fn(acc, m) {
-    case m { syntax.Module(owner, imports, _, fs) -> list.fold(fs, acc, fn(tail, f) { [Job(owner, imports, f), ..tail] }) }
+    case m { syntax.Module(owner, imports, _, fs) -> list.fold(fs, acc, fn(tail, f) { case f {
+      syntax.Function(at, name, public, attrs, ps, ret, body) -> {
+        let home = Home(index, owner, imports)
+        let decl = syntax.Function(at, name, public, attrs, parameters_in(home, ps), contract(home, ret), body)
+        [Job(owner, imports, decl), ..tail]
+      }
+    } }) }
   })
   use found <- result.try(exports(jobs, library, case base { Snapshot(_, exported) -> exported }))
   let values = case base { Snapshot(World(v, _, _, _), _) -> v }
@@ -97,7 +103,10 @@ pub fn extend(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Re
         let suspends = case symbol { syntax.PrivateSymbol -> both(public, sync == False) _ -> False }
         let target = Target(owner, name, ps, ret, forward(owner, ps))
         // Reads share the declared signature across callers and solver rounds.
-        let v = Value(Effects(native, suspends), signature(ps, [], ret), target, "", Shareable, [], "")
+        let v = case symbol {
+          syntax.Constant -> Value(effects(ret), ret, Indirect, "", Shareable, [], "")
+          _ -> Value(Effects(native, suspends), signature(ps, [], ret), target, "", Shareable, [], "")
+        }
         dict.insert(acc, qualified(owner, name), v)
       }
     }
@@ -203,6 +212,12 @@ fn check_job(job: Job, world: World) -> Result(Checked, String) {
       let private = case symbol { syntax.PrivateSymbol -> public == False _ -> False }
       let bound = Effects(either(native, private), both(sync == False, case symbol { syntax.PrivateSymbol -> True _ -> False }))
       case world { World(globals, modules, permits, proven) -> case dict.get(globals, id) {
+        Ok(Value(_, _, Indirect, _, _, _, _)) -> {
+          // Constructing a constant is pure. Calling its value later uses
+          // the callback's own contract, not the accessor's empty row.
+          use checked <- result.try(check_rows([pure()], env, at, name, ps, ret, body, False))
+          case checked { State(_, _, refs) -> Ok(Checked(refs, Stable)) }
+        }
         Ok(Value(old, sig, Target(m, f, params, result_type, forwards), _, _, _, _)) -> {
           // list and result inherit exactly their @noescape argument's row.
           // Check the helper itself against every possible caller promise.
@@ -340,15 +355,22 @@ fn bind(env: Env, name: String, v: Value) -> Env {
 fn imported(imports: List(syntax.Import), alias: String) -> String {
   case imports {
     [] -> alias
-    [syntax.Import(_, path), ..tail] -> case either(path == alias, string.ends_with(path, string.concat("/", alias))) {
+    [syntax.Import(_, path, short, _), ..tail] -> case short == alias {
       True -> path
       False -> imported(tail, alias)
     }
   }
 }
 type Member { Member(String, String) }
-fn member(m: String, imports: List(syntax.Import), name: String) -> Member {
-  case string.split(name, ".") { [alias, f] -> Member(imported(imports, alias), f) _ -> Member(m, name) }
+fn member(m: String, imports: List(syntax.Import), name: String, is_type: Bool) -> Member {
+  case string.split(name, ".") {
+    [alias, f] -> Member(imported(imports, alias), f)
+    _ -> list.fold(imports, Member(m, name), fn(acc, i) { case i {
+      syntax.Import(_, path, _, members) -> list.fold(members, acc, fn(found, item) { case item {
+        syntax.Member(_, ty, n, alias) -> case ty == is_type && name == alias { True -> Member(path, n) False -> found }
+      } })
+    } })
+  }
 }
 fn constructor(name: String) -> Bool {
   uppercase(case string.split(name, ".") { [_, id] -> id _ -> name })
@@ -360,7 +382,7 @@ fn uppercase(f: String) -> Bool {
 // Record a read after local shadowing and import resolution, even if the
 // function is only named here and invoked later through a callback alias.
 fn global(env: Env, name: String, state: State) -> Eval {
-  case env { Env(World(globals, _, permits, _), owner, imports, _, _) -> case member(owner, imports, name) {
+  case env { Env(World(globals, _, permits, _), owner, imports, _, _) -> case member(owner, imports, name, False) {
     Member("flint/io", _) -> Eval(plain(Effects(permits, False), Unknown), state)
     Member(m, f) -> {
       let key_id = qualified(m, f)
@@ -395,9 +417,58 @@ fn fields(owner: String, imports: List(syntax.Import), vars: List(String), ts: L
 fn definition(ds: List(syntax.Data), name: String) -> Result(syntax.Data, Nil) {
   case ds {
     [] -> Error(Nil)
-    [d, ..tail] -> case d { syntax.Data(_, id, _, _, _) -> case id == name { True -> Ok(d) False -> definition(tail, name) } }
+    [d, ..tail] -> case d { syntax.Data(_, id, _, _, _, _) -> case id == name { True -> Ok(d) False -> definition(tail, name) } }
   }
 }
+
+// Core erases callback attributes. Follow already checked aliases here
+// to recover those promises, retaining nominal names for the proof below.
+type Home { Home(Dict(String, syntax.Module), String, List(syntax.Import)) }
+
+fn home(env: Env) -> Home {
+  case env { Env(World(_, modules, _, _), owner, imports, _, _) -> Home(modules, owner, imports) }
+}
+
+fn parameters_in(scope: Home, ps: List(syntax.Param)) -> List(syntax.Param) {
+  list.map(ps, fn(p) { case p {
+    syntax.Param(at, name, b, n, hint) -> syntax.Param(at, name, b, n, contract(scope, hint))
+  } })
+}
+
+fn contract(scope: Home, t: syntax.Annotation) -> syntax.Annotation {
+  case t {
+    syntax.Inferred -> t
+    syntax.Explicit(r) -> syntax.Explicit(expand(scope, r, [], []))
+  }
+}
+
+fn expand(scope: Home, t: syntax.Ref, vars: List(String), args: List(syntax.Ref)) -> syntax.Ref {
+  let child = fn(x) { expand(scope, x, vars, args) }
+  case t {
+    syntax.Callback(at, n, s, inputs, ret) -> syntax.Callback(at, n, s, list.map(inputs, child), child(ret))
+    syntax.Named(_, name, fields) -> case scope { Home(modules, owner, imports) -> {
+      case syntax.type_argument(vars, args, name) {
+        Ok(actual) -> actual
+        Error(_) -> case member(owner, imports, name, True) { Member(m, id) -> case dict.get(modules, m) {
+          Ok(syntax.Module(_, uses, ds, _)) -> case definition(ds, id) {
+            Ok(syntax.Data(_, _, _, params, _, syntax.Explicit(rhs))) -> {
+              let resolved = expand(Home(modules, m, uses), rhs, params, list.map(fields, child))
+              case resolved {
+                syntax.Named(_, "Int", _) -> resolved
+                syntax.Named(_, "Bool", _) -> resolved
+                syntax.Named(_, _, _) -> t
+                arrow -> arrow
+              }
+            }
+            _ -> t
+          }
+          _ -> t
+        } }
+      }
+    } }
+  }
+}
+
 fn shareable(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(String)) -> Bool {
   case prove(modules, work, seen) { Ok(_) -> True Error(_) -> False }
 }
@@ -422,7 +493,7 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
       }
       case known {
         True -> prove(modules, next, seen)
-        False -> case member(owner, imports, name) {
+        False -> case member(owner, imports, name, True) {
           Member("flint/task", id) -> case id { "Failure" -> prove(modules, next, seen) _ -> Error(Nil) }
           Member("sqlite", "Connection") -> Error(Nil)
           Member("sqlite", "Statement") -> Error(Nil)
@@ -434,8 +505,9 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
                 Error(_) -> Error(Nil)
                 Ok(syntax.Module(_, uses, ds, _)) -> case definition(ds, id) {
                   Error(_) -> Error(Nil)
-                  Ok(syntax.Data(_, _, _, params, variants)) -> {
-                    let more = list.fold(variants, next, fn(acc, v) { case v { syntax.Variant(_, _, ts) -> fields(m, uses, params, ts, acc) } })
+                  Ok(syntax.Data(_, _, _, params, variants, alias)) -> {
+                    let start = case alias { syntax.Inferred -> next syntax.Explicit(t) -> [Item(m, uses, params, t), ..next] }
+                    let more = list.fold(variants, start, fn(acc, v) { case v { syntax.Variant(_, _, ts) -> fields(m, uses, params, ts, acc) } })
                     prove(modules, more, set.insert(seen, k))
                   }
                 }
@@ -561,9 +633,10 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
       Error(msg) -> Error(msg)
       Ok(Eval(v, next)) -> branches(env, at, v, arms, expected, next, Error(Nil))
     }
-    syntax.Lambda(_, ps, ret, body) -> case env { Env(w, m, imports, depth, locals) -> {
+    syntax.Lambda(_, params, ret, body) -> case env { Env(w, m, imports, depth, locals) -> {
       let ts = inputs(expected)
-      let result_type = prefer(ret, output(expected))
+      let ps = parameters_in(home(env), params)
+      let result_type = prefer(contract(home(env), ret), output(expected))
       let child = parameters(Env(w, m, imports, depth + 1, locals), ps, ts, False, pure())
       case state { State(outer, captures, refs) -> case check_body(child, body, result_type, refs) {
         Error(msg) -> Error(msg)
@@ -625,7 +698,8 @@ fn block(env: Env, stmts: List(syntax.Stmt), expected: syntax.Annotation, state:
       Error(msg) -> Error(msg)
       Ok(Eval(_, next)) -> block(env, tail, expected, next)
     }
-    [syntax.Bind(_, name, e), ..tail] -> case expr(env, e, syntax.Inferred, state) {
+    [syntax.Bind(_, _, t, e)] -> expr(env, e, prefer(contract(home(env), t), expected), state)
+    [syntax.Bind(_, name, t, e), ..tail] -> case expr(env, e, contract(home(env), t), state) {
       Error(msg) -> Error(msg)
       Ok(Eval(v, next)) -> block(bind(env, name, v), tail, expected, next)
     }

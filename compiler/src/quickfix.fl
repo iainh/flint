@@ -26,8 +26,8 @@ fn has(names: List(String), name: String) -> Bool {
 }
 
 fn imported(items: List(syntax.Import), alias: String) -> String {
-  list.fold(items, "", fn(found, item) { case item { syntax.Import(_, target) ->
-    case path.basename(target) == alias { True -> target False -> found }
+  list.fold(items, "", fn(found, item) { case item { syntax.Import(_, target, short, _) ->
+    case short == alias { True -> target False -> found }
   } })
 }
 
@@ -36,7 +36,7 @@ fn member(m: syntax.Module, name: String, local: Bool) -> Bool {
     let fun = list.fold(functions, False, fn(found, f) { case f { syntax.Function(_, n, public, _, _, _, _) ->
       case n == name { True -> case local { True -> True False -> public } False -> found }
     } })
-    list.fold(data, fun, fn(found, d) { case d { syntax.Data(_, n, public, _, variants) ->
+    list.fold(data, fun, fn(found, d) { case d { syntax.Data(_, n, public, _, variants, _) ->
       case case local { True -> True False -> public } {
         False -> found
         True -> case n == name {
@@ -111,13 +111,13 @@ fn scan(ctx: Context, ts: lexer.Cursor, state: Scan) -> Scan {
 
 fn unused(ctx: Context, used: Set(String), a: Int, b: Int, acc: List(String)) -> List(String) {
   case ctx { Context(uri, text, syntax.Module(_, imports, _, _), _, _) ->
-    list.fold(imports, acc, fn(items, item) { case item { syntax.Import(syntax.Loc(line, _), target) -> {
+    list.fold(imports, acc, fn(items, item) { case item { syntax.Import(syntax.Loc(line, _), target, alias, _) -> {
       // Require an exact import prefix: never delete comments, another
       // declaration on the same line, or a multi-line module path.
       let prefix = string.concat("import ", target)
       let start = actions.offset(text, line - 1, 0)
       let size = string.byte_length(prefix)
-      let remove = case set.contains(used, path.basename(target)) { True -> False False -> overlaps(a, b, start, start + size) }
+      let remove = case set.contains(used, alias) { True -> False False -> overlaps(a, b, start, start + size) }
       case remove {
         False -> items
         True -> {
@@ -217,7 +217,7 @@ fn variants(ctx: Context, first: String, seen: List(String)) -> List(String) {
     let prefix = case parts { [alias, _] -> string.concat(alias, ".") _ -> "" }
     list.fold(modules, [], fn(out, m) { case m { syntax.Module(id, _, data, _) -> case target == id {
       False -> out
-      True -> list.fold(data, out, fn(items, d) { case d { syntax.Data(_, _, public, _, vs) -> {
+      True -> list.fold(data, out, fn(items, d) { case d { syntax.Data(_, _, public, _, vs, _) -> {
         let names = list.map(vs, fn(v) { case v { syntax.Variant(_, n, _) -> string.concat(prefix, n) } })
         let visible = case target == owner { True -> True False -> public }
         case case visible { True -> has(names, first) False -> False } {
@@ -329,7 +329,7 @@ fn block(q: Query, acc: List(String), stmts: List(syntax.Stmt), result: String) 
   case stmts {
     [] -> acc
     [s, ..rest] -> {
-      let x = case s { syntax.Bind(_, _, value) -> value syntax.Evaluate(_, value) -> value }
+      let x = case s { syntax.Bind(_, _, _, value) -> value syntax.Evaluate(_, value) -> value }
       block(q, visit(q, acc, x, case rest { [] -> result _ -> "" }), rest, result)
     }
   }
@@ -369,7 +369,7 @@ pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, f
       let state = scan(ctx, lexer.scan(bytes.from_string(text)), Scan(range, set.new(key.string()), []))
       case state { Scan(Selection(start, end, selected), used, items) -> case m { syntax.Module(_, _, data, functions) -> {
         let q = Query(ctx, selected)
-        let types = list.fold(data, unused(ctx, used, start, end, items), fn(xs, t) { case t { syntax.Data(_, _, _, _, vs) ->
+        let types = list.fold(data, unused(ctx, used, start, end, items), fn(xs, t) { case t { syntax.Data(_, _, _, _, vs, _) ->
           list.fold(vs, xs, fn(ys, v) { case v { syntax.Variant(_, _, fields) -> list.fold(fields, ys, fn(zs, x) { ref(q, zs, x) }) } })
         } })
         list.fold(functions, types, fn(xs, f) { case f { syntax.Function(_, _, _, _, ps, ret, body) -> function(q, xs, ps, ret, body) } })

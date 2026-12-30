@@ -156,7 +156,8 @@ pub const Session = struct {
         try self.checkpoint();
         timer.next(&report.import_ns);
         const libs = try cimport.load(a, d, manifest.libraries, &self.cache);
-        const bindings = try foreign.resolve(a, d, sources, libs, &self.embedded);
+        var bindings = try foreign.resolve(a, d, sources, libs, &self.embedded);
+        bindings.modules = try @import("declarations.zig").resolve(a, d, bindings.modules);
         // A shared library can be unloaded while the process-wide workers
         // are asleep in its code. Require a lifetime owner before embedding.
         if (bindings.tasks and self.library) return d.fail(.{ .path = "flint.toml", .line = 1, .column = 1 }, "flint/task requires an executable", .{});
@@ -175,7 +176,7 @@ pub const Session = struct {
         const modules = if (incremental)
             try self.frontend.lowerChanged(a, d, bindings.modules, snapshot.files, reuse)
         else
-            try specialize.lower(a, d, bindings.modules);
+            try specialize.lowerResolved(a, d, bindings.modules);
         // Only the export ABI comes from specialization. Check the original
         // bodies and effect annotations, not the generated instances.
         if (self.library) try @import("contracts.zig").check(a, d, bindings.modules, modules);

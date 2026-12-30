@@ -1,0 +1,11 @@
+import shop/prices.{type Row as Pair, row} as p
+//                  ^ keyword
+//                       ^ type
+//                                         ^ keyword
+pub type Lines(a) = List(Pair(a))
+//       ^ type
+pub const first: Pair(Int) = row
+//  ^ keyword
+//        ^ constant
+fn example() { let items: Lines(_) = [first] }
+//                        ^ type
