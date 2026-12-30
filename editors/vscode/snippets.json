@@ -1,0 +1,14 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": ["fn ${1:name}(${2:value: Int}) -> ${3:Int} {", "  ${0:value}", "}"]
+  },
+  "Match a result": {
+    "prefix": "case",
+    "body": ["case ${1:result} {", "  Ok(${2:value}) -> ${3:$2}", "  Error(${4:_}) -> ${0:0}", "}"]
+  },
+  "Public type": {
+    "prefix": "type",
+    "body": ["pub type ${1:Choice} {", "  ${2:First}", "  ${0:Second}", "}"]
+  }
+}

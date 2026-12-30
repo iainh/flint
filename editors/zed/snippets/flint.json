@@ -1,0 +1,14 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": ["fn ${1:name}(${2:x}: ${3:Int}) -> ${4:Int} {", "  ${0:x}", "}"]
+  },
+  "Public entry point": {
+    "prefix": "main",
+    "body": ["pub fn main() -> Int {", "  ${0:0}", "}"]
+  },
+  "Match a result": {
+    "prefix": "case",
+    "body": ["case ${1:result} {", "  Ok(value) -> ${2:value}", "  Error(_) -> ${0:0}", "}"]
+  }
+}

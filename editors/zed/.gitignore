@@ -1,0 +1,5 @@
+/Cargo.lock
+/extension.wasm
+/grammars/
+/languages/flint/highlights.scm
+/target/

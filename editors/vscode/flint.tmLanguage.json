@@ -1,0 +1,21 @@
+{
+  "name": "Flint",
+  "scopeName": "source.flint",
+  "patterns": [
+    { "name": "comment.line.documentation.flint", "match": "///.*$" },
+    { "name": "comment.line.double-slash.flint", "match": "//.*$" },
+    {
+      "name": "string.quoted.double.flint",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [{ "name": "constant.character.escape.flint", "match": "\\\\[nrt\"\\\\]" }]
+    },
+    { "name": "storage.modifier.flint", "match": "@(?:borrow|noescape|no_suspend|native_only|export)\\b" },
+    { "name": "keyword.control.flint", "match": "\\b(?:import|pub|type|fn|let|case|use|unsafe)\\b" },
+    { "name": "keyword.control.flint", "match": "\\btask\\.(?:all|try_all)(?=\\s*\\{)" },
+    { "name": "constant.numeric.integer.flint", "match": "\\b[0-9]+\\b" },
+    { "name": "entity.name.type.flint", "match": "\\b[A-Z]\\w*" },
+    { "name": "entity.name.function.flint", "match": "\\b[a-z_]\\w*(?=\\s*\\()" },
+    { "name": "keyword.operator.flint", "match": "->|<-|\\|>|\\.\\.|[!=<>]=|[-+*/%=<>]" }
+  ]
+}

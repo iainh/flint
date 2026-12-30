@@ -1,0 +1,43 @@
+{
+  "name": "flint",
+  "displayName": "Flint",
+  "description": "Syntax highlighting, snippets and language server support for Flint.",
+  "version": "0.19.5",
+  "publisher": "iainh",
+  "repository": "https://github.com/iainh/flint.git",
+  "engines": { "vscode": "^1.91.0" },
+  "categories": ["Programming Languages", "Snippets"],
+  "main": "./extension.js",
+  "capabilities": { "untrustedWorkspaces": { "supported": false } },
+  "contributes": {
+    "languages": [
+      { "id": "flint", "aliases": ["Flint"], "extensions": [".fl"], "configuration": "./language-configuration.json" }
+    ],
+    "grammars": [
+      { "language": "flint", "scopeName": "source.flint", "path": "./flint.tmLanguage.json" }
+    ],
+    "snippets": [{ "language": "flint", "path": "./snippets.json" }],
+    "commands": [
+      { "command": "flint.restartServer", "title": "Flint: Restart Language Server" }
+    ],
+    "configuration": {
+      "title": "Flint",
+      "properties": {
+        "flint.server": {
+          "type": "string",
+          "enum": ["flint", "front"],
+          "default": "flint",
+          "scope": "machine",
+          "description": "Run flint lsp or front --lsp. Restart the Flint language server after changing this setting."
+        },
+        "flint.serverPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to the selected executable. Leave empty to search PATH. Restart the Flint language server after changing this setting."
+        }
+      }
+    }
+  },
+  "dependencies": { "vscode-languageclient": "12.0.0" }
+}

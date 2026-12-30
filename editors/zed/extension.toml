@@ -1,0 +1,18 @@
+id = "flint"
+name = "Flint"
+version = "0.19.5"
+schema_version = 1
+authors = ["Flint contributors"]
+description = "Flint syntax highlighting, snippets and language server."
+repository = "https://github.com/iainh/flint"
+snippets = ["snippets/flint.json"]
+
+[grammars.flint]
+repository = "https://github.com/iainh/flint"
+rev = "8602a3f2ab97b87bc7c23d49d7c6035811d48dfd"
+path = "tree-sitter-flint"
+
+[language_servers.flint]
+name = "Flint"
+languages = ["Flint"]
+language_ids = { Flint = "flint" }
