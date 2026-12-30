@@ -1,3 +1,4 @@
+import contracts
 import core
 import flint/dict
 import flint/int
@@ -5,6 +6,8 @@ import flint/key
 import flint/list
 import flint/result
 import flint/string
+import intrinsic
+import syntax
 import verify
 
 // src/specialize.zig: Type.bind and Check.substitute. Inference has already
@@ -75,7 +78,8 @@ fn pattern(p: core.Pat, sub: Dict(String, core.Ty)) -> core.Pat {
 type Instance { Instance(core.Ty, String) }
 type Job { Job(core.Fun, String, Dict(String, core.Ty), List(String)) }
 type Work { Work(Dict(String, List(Instance)), List(Job), Int) }
-type Context { Context(Dict(String, core.Fun), Dict(String, core.Ty), List(String)) }
+type Program { Program(Dict(String, core.Fun), Dict(String, syntax.Module)) }
+type Context { Context(Program, Dict(String, core.Ty), List(String)) }
 type Step(a) { Step(a, Work) }
 
 fn find(xs: List(Instance), sig: core.Ty) -> Result(String, Nil) {
@@ -89,12 +93,29 @@ fn find(xs: List(Instance), sig: core.Ty) -> Result(String, Nil) {
 }
 
 fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(String), String) {
-  case ctx { Context(fs, _, path) -> case dict.get(fs, name) {
+  case ctx { Context(Program(fs, modules), _, path) -> case dict.get(fs, name) {
     // Only missing standard functions are intrinsics. Source functions
     // such as flint/list.map go through exactly the same queue as user code.
-    Error(_) -> case string.starts_with(name, "flint/") {
-      True -> Ok(Step(name, work))
-      False -> Error(string.concat("unknown function: ", name))
+    Error(_) -> case sig {
+      core.Fn(args, result_type) -> {
+        use symbol <- result.try(intrinsic.symbol(name, args, result_type))
+        // Check the worker's input and output before erasing the payload
+        // types to the managed/scalar bits in the runtime entry point.
+        case string.starts_with(symbol, "fl_task_map_") {
+          False -> Ok(Step(name, work))
+          True -> case args {
+            [_, core.Fn([input], output), .._] -> case contracts.transferable(modules, input) {
+              True -> case contracts.transferable(modules, output) {
+                True -> Ok(Step(name, work))
+                False -> Error("worker output must be shareable")
+              }
+              False -> Error("worker input must be shareable")
+            }
+            _ -> Error("expected a unary task callback")
+          }
+        }
+      }
+      _ -> Error(string.concat("unknown function: ", name))
     }
     Ok(f) -> case work { Work(seen, jobs, id) -> {
       let instances = case dict.get(seen, name) { Ok(xs) -> xs Error(_) -> [] }
@@ -126,6 +147,19 @@ fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(
   } }
 }
 
+fn reference(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Result(Step(String), String) {
+  case request(ctx, work, name, sig) {
+    Ok(step) -> Ok(step)
+    Error(reason) -> case ctx {
+      Context(_, _, [owner, .._]) -> case string.split(owner, ".") {
+        [m, _] -> case loc { syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.concat(m) |> string.concat(".fl"), syntax.Problem(l, c, reason)) |> Error() }
+        _ -> Error(reason)
+      }
+      _ -> Error(reason)
+    }
+  }
+}
+
 // Traverse children left to right, passing newly reserved names to the
 // next sibling. Rebuild lists in reverse to keep wide calls linear.
 fn children(ctx: Context, work: Work, xs: List(a), visit: fn(Context, Work, a) -> Result(Step(a), String)) -> Result(Step(List(a)), String) {
@@ -153,13 +187,13 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
     let done = fn(n, w) { Ok(Step(core.Expr(loc, out, n), w)) }
     case node {
       core.Global(name) -> {
-        use ref <- result.try(request(ctx, work, name, out))
+        use ref <- result.try(reference(ctx, work, loc, name, out))
         case ref { Step(symbol, w) -> done(core.Global(symbol), w) }
       }
       core.Direct(name, xs) -> {
         use args <- result.try(children(ctx, work, xs, expr))
         case args { Step(ys, w) -> {
-          use ref <- result.try(request(ctx, w, name, core.Fn(list.map(ys, verify.ty), out)))
+          use ref <- result.try(reference(ctx, w, loc, name, core.Fn(list.map(ys, verify.ty), out)))
           case ref { Step(symbol, next) -> done(core.Direct(symbol, ys), next) }
         } }
       }
@@ -208,7 +242,7 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
   } } }
 }
 
-fn emit(fs: Dict(String, core.Fun), work: Work, rev: List(core.Fun)) -> Result(List(core.Fun), String) {
+fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(List(core.Fun), String) {
   case work {
     Work(_, [], _) -> {
       let functions = list.reverse(rev)
@@ -224,14 +258,15 @@ fn emit(fs: Dict(String, core.Fun), work: Work, rev: List(core.Fun)) -> Result(L
   }
 }
 
-pub fn run(functions: List(core.Fun)) -> Result(List(core.Fun), String) {
+pub fn run(functions: List(core.Fun), modules: Dict(String, syntax.Module)) -> Result(List(core.Fun), String) {
   use fs <- result.try(verify.index(functions))
   case dict.get(fs, "main.main") {
     Error(_) -> Error("missing main.main")
     Ok(core.Fun(_, ps, t, _)) -> {
       let empty = Work(dict.new(key.string()), [], 0)
-      use root <- result.try(request(Context(fs, dict.new(key.string()), []), empty, "main.main", verify.signature(ps, t)))
-      case root { Step(_, work) -> emit(fs, work, []) }
+      let program = Program(fs, modules)
+      use root <- result.try(request(Context(program, dict.new(key.string()), []), empty, "main.main", verify.signature(ps, t)))
+      case root { Step(_, work) -> emit(program, work, []) }
     }
   }
 }

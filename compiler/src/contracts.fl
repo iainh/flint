@@ -1,3 +1,4 @@
+import core
 import flint/bytes
 import flint/dict
 import flint/key
@@ -40,7 +41,7 @@ fn forward(owner: String, params: List(syntax.Param)) -> Bool {
   }
 }
 
-pub fn check(modules: List(syntax.Module)) -> Result(Nil, String) {
+pub fn check(modules: List(syntax.Module)) -> Result(Dict(String, syntax.Module), String) {
   let index = list.fold(modules, dict.new(key.string()), fn(acc, m) {
     case m { syntax.Module(owner, _, _, _) -> dict.insert(acc, owner, m) }
   })
@@ -64,12 +65,19 @@ pub fn check(modules: List(syntax.Module)) -> Result(Nil, String) {
     }) }
   })
   let ordered = list.reverse(jobs)
-  solve(ordered, ordered, World(globals, index, permits), False)
+  case solve(ordered, ordered, World(globals, index, permits), False) {
+    Ok(_) -> Ok(index)
+    Error(e) -> Error(e)
+  }
 }
 
 fn solve(all: List(Job), jobs: List(Job), world: World, changed: Bool) -> Result(Nil, String) {
   case jobs {
     [] -> case changed { True -> solve(all, all, world, False) False -> Ok(Nil) }
+    [Job(owner, imports, syntax.Function(at, _, _, syntax.Attributes(_, _, syntax.Exported(_)), _, _, _)), .._] ->
+      Error(diagnostic(Env(world, owner, imports, 0, []), at, "C exports require the Zig compiler"))
+    [Job("main", imports, syntax.Function(at, "main", False, _, _, _, _)), .._] ->
+      Error(diagnostic(Env(world, "main", imports, 0, []), at, "expected pub fn main() -> Int or Nil"))
     [Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol), ps, ret, body)), ..tail] -> {
       let id = qualified(owner, name)
       let env = Env(world, owner, imports, 0, [])
@@ -294,6 +302,22 @@ fn shareable(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(S
     }
   }
 }
+// src/specialize.zig: check concrete arguments at every use, even when a
+// declaration was seen earlier. A generic Box can contain a callback in
+// just one instantiation. Reuse the capture walk for nominal fields.
+pub fn transferable(modules: Dict(String, syntax.Module), t: core.Ty) -> Bool {
+  case t {
+    core.Con(name, args) -> {
+      let safe = case string.split(name, ".") {
+        [owner, id] -> shareable(modules, [Item(owner, [], [], syntax.Named(syntax.Loc(0, 0), id, []))], set.new(key.string()))
+        _ -> True
+      }
+      list.fold(args, safe, fn(ok, a) { both(ok, transferable(modules, a)) })
+    }
+    _ -> False
+  }
+}
+
 fn declared(env: Env, t: syntax.Annotation, e: Effects, loan: String) -> Value {
   case env { Env(World(_, modules, _), owner, imports, _, _) -> {
     let safe = case t {
