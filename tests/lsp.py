@@ -217,6 +217,35 @@ class LanguageServer(unittest.TestCase):
                 parts = contents if isinstance(contents, list) else [contents]
                 self.assertIn(expected, '\n'.join(p if isinstance(p, str) else p['value'] for p in parts))
 
+    def test_index_after_dependency_change(self):
+        main, dep = self.src / 'main.fl', self.src / 'price.fl'
+        caller = 'import price\npub fn main() -> Int { let rate = price.current() 0 }\n'
+        original = 'pub fn current() -> Int { 42 }\n'
+        updated = '\n\npub fn current() -> Bool { True }\n'
+        dep.write_text(original)
+        (self.src / 'other.fl').write_text('import price\npub fn other() -> Nil { let x = price.current() Nil }\n')
+        self.open(main, 1, caller)
+        self.diagnostics(main, 1)
+        call = token(caller, 'current')
+
+        def check_index(text, ty):
+            # The caller never changes. A file-local request must refresh its
+            # inferred type, then a global search must also find the closed file.
+            hints = self.request('textDocument/inlayHint', textDocument={'uri': main.as_uri()},
+                                 range=dict(start=token(caller, 'rate')['start'], end=call['end']))
+            self.assertEqual([h['label'].strip() for h in hints], [': ' + ty])
+            self.assertEqual(self.definition(main, call), (dep.as_uri(), token(text, 'current')))
+            refs = self.at('references', main, call, context={'includeDeclaration': False})
+            self.assertCountEqual([r['uri'] for r in refs], [main.as_uri(), (self.src / 'other.fl').as_uri()])
+
+        check_index(original, 'Int')
+        self.open(dep, 1, updated)
+        self.diagnostics(dep, 1)
+        check_index(updated, 'Bool')
+        self.send('textDocument/didClose', {'textDocument': {'uri': dep.as_uri()}})
+        self.diagnostics(dep, None)
+        check_index(original, 'Int')
+
     def test_occurrences(self):
         main, caller, dep, callee = self.navigation_project()
         calls = [token(caller, 'score', i) for i in range(2)]

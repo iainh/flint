@@ -81,10 +81,14 @@ const Project = struct {
     previous: ?Str = null,
     related: bool,
     navigation: ?flint.navigation.Index = null,
+    manifest: ?Str = null,
+    scope: flint.navigation.Scope = .workspace,
+    focus: ?Str = null,
     storage: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
 
     fn deinit(p: *Project) void {
         p.storage.deinit();
+        if (p.manifest) |text| heap.free(text);
         var it = p.docs.iterator();
         while (it.next()) |entry| {
             heap.free(entry.key_ptr.*);
@@ -116,18 +120,33 @@ const Project = struct {
         return flint.Snapshot.readWithBuffers(a, p.session.io, buffers);
     }
 
-    pub fn index(p: *Project, root: Str, scratch: Allocator) !*flint.navigation.Index {
-        if (p.navigation == null) {
-            const a = p.storage.allocator();
-            errdefer _ = p.storage.reset(.free_all);
-            p.navigation = try flint.navigation.build(a, scratch, &p.session.cache, try p.snapshot(a, root), root, wire.fileUri);
-        }
+    pub fn index(p: *Project, root: Str, scratch: Allocator, focus: ?Str, requested: flint.navigation.Scope) !*flint.navigation.Index {
+        const scope = if (focus == null) .workspace else requested;
+        if (p.navigation != null and (p.scope == .workspace or
+            (eql(u8, p.focus.?, focus orelse "") and p.scope.covers(scope)))) return &p.navigation.?;
+
+        // Discard links before parsing can replace any backing file arena.
+        p.navigation = null;
+        _ = p.storage.reset(.free_all);
+        const a = p.storage.allocator();
+        if (p.manifest == null) {
+            // Refresh once on first use, including changes on disk since the
+            // check. The syntax slots now own the merged source snapshot.
+            const current = try p.snapshot(scratch, root);
+            try current.parse(scratch, p.session.io, &p.session.syntax);
+            p.manifest = try heap.dupe(u8, current.manifest);
+        } else try std.process.setCurrentPath(p.session.io, root);
+        p.scope = scope;
+        p.focus = if (focus) |name| try a.dupe(u8, name) else null;
+        p.navigation = try flint.navigation.build(a, scratch, &p.session, p.manifest.?, root, focus, scope, wire.fileUri);
         return &p.navigation.?;
     }
 
     fn check(p: *Project, a: Allocator, w: *Writer, root: Str, changed: ?Str) !void {
         p.navigation = null;
         _ = p.storage.reset(.free_all);
+        if (p.manifest) |text| heap.free(text);
+        p.manifest = null;
         var path: ?Str = null;
         var problem: Diagnostic = undefined;
         if (p.docs.count() != 0) {

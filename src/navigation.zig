@@ -1,9 +1,10 @@
-//! Per-revision source index. Identity is a declaration, never its spelling.
+//! File arenas own syntax and declarations. Revision views own links and types.
 //! Walk the parsed trees before specialization erases patterns and closures.
 const std = @import("std");
 const m = @import("model.zig");
 const parser = @import("parser.zig");
 const project = @import("project.zig");
+const foreign = @import("foreign.zig");
 const c = @import("cimport.zig");
 const specialize = @import("specialize.zig");
 pub const assist = @import("assist.zig");
@@ -58,9 +59,13 @@ pub const Index = struct {
     fn add(idx: *Index, symbol: Symbol) !*Symbol {
         const s = try idx.a.create(Symbol);
         s.* = symbol;
+        try idx.include(s);
+        return s;
+    }
+
+    fn include(idx: *Index, s: *Symbol) !void {
         try idx.symbols.append(idx.a, s);
         if (s.kind != .module) try idx.occurrences.append(idx.a, .{ .symbol = s, .location = s.location, .declaration = true });
-        return s;
     }
 
     pub fn typeDefinition(idx: *Index, s: *Symbol) ?*Symbol {
@@ -323,7 +328,6 @@ const Walk = struct {
         const file = w.file;
         for (file.mod.imports) |imp| {
             const target = w.idx.files.get(imp.name) orelse continue;
-            try file.imports.put(w.idx.a, std.fs.path.basename(imp.name), target);
             const i = file.at(imp.loc) orelse continue;
             const last = i + 2 * std.mem.countScalar(u8, imp.name, '/');
             if (last < file.tokens.items.len) try w.record(target.module, .{ .start = file.tokens.items[i].range.start, .end = file.tokens.items[last].range.end }, false);
@@ -370,26 +374,170 @@ fn cType(t: c.Scalar) Str {
     };
 }
 
-pub fn build(a: A, scratch: A, cache: *@import("cache.zig").Cache, snapshot: project.Snapshot, root: Str, comptime fileUri: anytype) !Index {
-    const io = cache.io;
+// Nothing in this record may borrow a different file, the request arena,
+// or the address of a Parsed slot (slots move when paths are added).
+pub const Declarations = struct {
+    file: File,
+    symbols: []const *Symbol,
+    qualifiers: std.StringHashMapUnmanaged(void) = .empty,
+    implicit_result: bool = false,
+
+    fn create(a: A, mod: m.Module, text: Str, uri: Str, external: bool) !*Declarations {
+        var idx = Index{ .a = a };
+        var d = m.Diagnostic{ .allocator = a };
+        const decls = try a.create(Declarations);
+        decls.* = .{ .file = .{ .mod = mod, .text = text, .uri = uri, .external = external }, .symbols = &.{} };
+        // Keep only the final token and offset tables. Growing both in the
+        // file arena would retain every previous allocation across edits.
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        try decls.file.declarations(&idx, scratch.allocator(), &d);
+        decls.file.tokens = .fromOwnedSlice(try a.dupe(Token, decls.file.tokens.items));
+        decls.file.offsets = try decls.file.offsets.clone(a);
+        decls.symbols = idx.symbols.items;
+        for (mod.functions) |f| if (f.result == null) {
+            decls.implicit_result = true;
+            break;
+        };
+        const tokens = decls.file.tokens.items;
+        for (tokens, 0..) |token, i| {
+            if (i != 0 and eq(token.text, ".")) try decls.qualifiers.put(a, tokens[i - 1].text, {});
+        }
+        return decls;
+    }
+
+    fn local(slot: *project.Parsed, root: Str, comptime fileUri: anytype) !*Declarations {
+        if (slot.navigation) |decls| return decls;
+        const input = slot.source orelse return error.OutOfMemory;
+        const a = slot.arena.allocator();
+        var d = m.Diagnostic{ .allocator = a };
+        const mod = slot.module catch try parser.parseModule(a, &d, input.path[4 .. input.path.len - 3], input.path, input.text, true);
+        slot.navigation = try create(a, mod, input.text, try fileUri(a, try std.fs.path.join(a, &.{ root, input.path })), false);
+        return slot.navigation.?;
+    }
+
+    fn library(embedded: *foreign.Embedded, io: std.Io, mod: m.Module, comptime fileUri: anytype) !*Declarations {
+        if (embedded.navigation.get(mod.name)) |decls| return decls;
+        const a = embedded.arena.allocator();
+        const path = try installed(a, io, try std.process.executableDirPathAlloc(io, a), mod.name);
+        const decls = try create(a, mod, source(mod.name).?, try fileUri(a, path), true);
+        try embedded.navigation.put(a, mod.name, decls);
+        return decls;
+    }
+
+    fn attach(decls: *Declarations, idx: *Index, include: bool) !void {
+        const file = try idx.a.create(File);
+        file.* = decls.file;
+        try idx.files.put(idx.a, file.mod.name, file);
+        if (include) {
+            // A private function's inferred result may change when an import
+            // changes. Override it only in this view, never in the cache.
+            var copied = false;
+            for (decls.symbols) |s| {
+                if (s.kind == .function) if (try specialize.describe(idx.a, idx.inferred, s.name)) |ty| {
+                    if (!copied) file.values = try file.values.clone(idx.a);
+                    copied = true;
+                    var updated = s.*;
+                    updated.ty = ty;
+                    if (s.ty == null) updated.detail = try fmt(idx.a, "{s} -> {s}", .{ s.detail, ty });
+                    const replacement = try idx.add(updated);
+                    if (decls.file.values.get(s.name) == s) try file.values.put(idx.a, s.name, replacement);
+                    continue;
+                };
+                try idx.include(s);
+            }
+        }
+        try addModule(idx, file);
+    }
+};
+
+fn addModule(idx: *Index, file: *File) !void {
+    const zero = span(0, 0, 0);
+    const name = file.mod.name;
+    file.module = try idx.add(.{ .kind = .module, .name = name, .module = name, .external = file.external, .detail = name, .extent = zero, .location = .{ .uri = file.uri, .range = zero } });
+}
+
+pub const Scope = enum {
+    outline,
+    symbols,
+    direct,
+    completion,
+    typed,
+    workspace,
+
+    pub fn covers(self: Scope, request: Scope) bool {
+        if (self == request or self == .workspace or request == .outline) return true;
+        return switch (request) {
+            .symbols, .direct => self == .typed or self == .completion,
+            else => false,
+        };
+    }
+};
+
+pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manifest_text: Str, root: Str, focus: ?Str, scope: Scope, comptime fileUri: anytype) !Index {
+    const io = session.io;
     var idx = Index{ .a = a };
     var d = m.Diagnostic{ .allocator = a };
-    const sources = try a.alloc(m.Module, snapshot.files.len);
-    for (snapshot.files, sources) |file, *mod| mod.* = try parser.parseModule(a, &d, file.path[4 .. file.path.len - 3], file.path, file.text, true);
-    const libs: []const c.Library = if (project.parseManifest(&d, snapshot.manifest)) |manifest| c.load(a, &d, manifest.libraries, cache) catch &.{} else |_| &.{};
-    const modules = if (@import("foreign.zig").resolve(a, &d, sources, libs)) |bindings| bindings.modules else |_| sources;
-    _ = specialize.analyze(scratch, &d, modules, &idx.inferred) catch |err| if (err != error.InvalidProgram) return err;
-    const dir = try std.process.executableDirPathAlloc(io, a);
-    const zero = span(0, 0, 0);
+    var available: std.StringHashMapUnmanaged(*project.Parsed) = .empty;
+    var sources: List(m.Module) = .empty;
+    for (session.syntax.files) |*slot| {
+        const path = (slot.source orelse return error.OutOfMemory).path;
+        const name = path[4 .. path.len - 3];
+        try available.put(scratch, name, slot);
+        if (focus == null or eq(name, focus.?) or scope == .completion) try sources.append(scratch, (try Declarations.local(slot, root, fileUri)).file.mod);
+    }
+    if (sources.items.len == 0) return error.NoSource;
+    const target = if (focus) |name| (available.get(name) orelse return error.NoSource).navigation.? else null;
+    const implicit = target != null and target.?.implicit_result;
+    if (scope == .outline or (scope == .symbols and !implicit)) {
+        try target.?.attach(&idx, true);
+        idx.a = undefined;
+        return idx;
+    }
+    if (target != null and scope != .completion) {
+        // Unused imports need only module locations. Type queries also
+        // need transitive imports for types exposed by public signatures.
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        try seen.put(scratch, focus.?, {});
+        var i: usize = 0;
+        while (i < sources.items.len) : (i += 1) {
+            for (sources.items[i].imports) |imp| {
+                const slot = available.get(imp.name) orelse continue;
+                if (i == 0 and !target.?.qualifiers.contains(std.fs.path.basename(imp.name))) continue;
+                if ((try seen.getOrPut(scratch, imp.name)).found_existing) continue;
+                const mod = slot.module catch (try Declarations.local(slot, root, fileUri)).file.mod;
+                try sources.append(scratch, mod);
+            }
+            if (scope == .direct) break;
+        }
+        for (target.?.file.mod.imports) |imp| {
+            const slot = available.get(imp.name) orelse continue;
+            if ((try seen.getOrPut(scratch, imp.name)).found_existing) continue;
+            const input = slot.source.?;
+            const file = try a.create(File);
+            file.* = .{ .mod = .{ .name = imp.name, .path = input.path, .types = &.{}, .functions = &.{}, .imports = &.{} }, .uri = try fileUri(a, try std.fs.path.join(a, &.{ root, input.path })), .external = false, .text = input.text };
+            try idx.files.put(a, imp.name, file);
+            try addModule(&idx, file);
+        }
+    }
+    const needs_c = scope == .workspace or scope == .completion or for (sources.items) |mod| {
+        for (mod.imports) |imp| {
+            if (std.mem.startsWith(u8, imp.name, "c/") or eq(imp.name, "sqlite") or eq(imp.name, "raylib") or eq(imp.name, "flint/lookup")) break;
+        } else continue;
+        break true;
+    } else false;
+    const libs: []const c.Library = if (!needs_c) &.{} else if (project.parseManifest(&d, manifest_text)) |manifest| c.load(a, &d, manifest.libraries, &session.cache) catch &.{} else |_| &.{};
+    const modules = if (foreign.resolve(a, &d, sources.items, libs, &session.embedded)) |bindings| bindings.modules else |_| sources.items;
+    if (scope == .typed or scope == .workspace or (implicit and scope != .direct)) {
+        _ = specialize.analyze(scratch, &d, modules, &idx.inferred, focus) catch |err| if (err != error.InvalidProgram) return err;
+    }
     for (modules, 0..) |resolved, i| {
-        const external = i >= sources.len;
-        const mod = if (external) resolved else sources[i];
-        const file = try a.create(File);
-        const raw = eq(mod.path, "<clang>");
-        const path = if (raw) root else if (external) try installed(a, io, dir, mod.name) else try std.fs.path.join(a, &.{ root, mod.path });
-        file.* = .{ .mod = mod, .external = external, .uri = try fileUri(a, path), .text = if (external) source(mod.name) orelse "" else snapshot.files[i].text };
-        try idx.files.put(a, mod.name, file);
-        if (raw) {
+        const external = i >= sources.items.len;
+        const mod = if (external) resolved else sources.items[i];
+        if (eq(mod.path, "<clang>")) {
+            const file = try a.create(File);
+            file.* = .{ .mod = mod, .external = true, .uri = try fileUri(a, root), .text = "" };
+            try idx.files.put(a, mod.name, file);
             // Clang reports byte columns. Read each physical header once,
             // including declarations reached via a transitive include.
             var headers: std.StringHashMapUnmanaged([]const Str) = .empty;
@@ -417,18 +565,22 @@ pub fn build(a: A, scratch: A, cache: *@import("cache.zig").Cache, snapshot: pro
                     try file.values.put(a, f.name, s);
                 }
             };
+            try addModule(&idx, file);
         } else {
-            try file.declarations(&idx, scratch, &d);
+            const decls = if (external) try Declarations.library(&session.embedded, io, mod, fileUri) else try Declarations.local(available.get(mod.name).?, root, fileUri);
+            try decls.attach(&idx, focus == null or eq(mod.name, focus.?));
         }
-        file.module = try idx.add(.{ .kind = .module, .name = mod.name, .module = mod.name, .external = external, .detail = mod.name, .extent = zero, .location = .{ .uri = file.uri, .range = zero } });
     }
     var files = idx.files.valueIterator();
     while (files.next()) |file| {
         if (file.*.tokens.items.len == 0) continue;
+        for (file.*.mod.imports) |imp| {
+            const imported = idx.files.get(imp.name) orelse continue;
+            try file.*.imports.put(a, std.fs.path.basename(imp.name), imported);
+        }
+        if (focus) |name| if (!eq(file.*.mod.name, name)) continue;
         var walk = Walk{ .idx = &idx, .file = file.* };
         try walk.run();
-        file.*.tokens = .empty;
-        file.*.offsets = .empty;
     }
     idx.inferred = .empty;
     idx.a = undefined; // Project storage may move when another root opens.

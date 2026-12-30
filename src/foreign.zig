@@ -174,7 +174,23 @@ pub const Bindings = struct {
     }
 };
 
-pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const c.Library) !Bindings {
+// Embedded sources are immutable. Keep their trees, but never cache the
+// selection of modules or the generated adapters for a particular build.
+pub const Embedded = struct {
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    modules: std.StringHashMapUnmanaged(m.Module) = .empty,
+    navigation: std.StringHashMapUnmanaged(*@import("navigation.zig").Declarations) = .empty,
+
+    fn get(self: *Embedded, d: *m.Diagnostic, comptime name: Str, comptime text: Str) !m.Module {
+        if (self.modules.get(name)) |mod| return mod;
+        const a = self.arena.allocator();
+        const mod = try parse(a, d, name, "<" ++ name ++ ">", text);
+        try self.modules.put(a, name, mod);
+        return mod;
+    }
+};
+
+pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const c.Library, embedded: *Embedded) !Bindings {
     const imports = try a.alloc(Import, libs.len);
     for (imports, libs) |*imp, lib| {
         imp.* = .{ .lib = lib, .adapters = .init(a) };
@@ -229,13 +245,13 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
     // Visit dependants first so importing set also pulls in its dictionary.
     inline for (m.embedded_modules) |name| {
         if (needed.contains("flint/" ++ name)) {
-            const mod = try parse(a, d, "flint/" ++ name, "<flint/" ++ name ++ ">", @embedFile(name ++ ".fl"));
+            const mod = try embedded.get(d, "flint/" ++ name, @embedFile(name ++ ".fl"));
             for (mod.imports) |imp| try needed.put(a, imp.name, {});
             try modules.append(a, mod);
         }
     }
-    if (raylib) try modules.append(a, try parse(a, d, "raylib", "<raylib>", @embedFile("raylib.fl")));
-    if (sqlite) try modules.append(a, try parse(a, d, "sqlite", "<sqlite>", @embedFile("sqlite.fl")));
+    if (raylib) try modules.append(a, try embedded.get(d, "raylib", @embedFile("raylib.fl")));
+    if (sqlite) try modules.append(a, try embedded.get(d, "sqlite", @embedFile("sqlite.fl")));
     for (imports) |imp| {
         const name = try std.fmt.allocPrint(a, "c/{s}", .{imp.lib.name});
         try modules.append(a, .{ .name = name, .path = "<clang>", .imports = &.{}, .types = &.{}, .functions = imp.decls.items });

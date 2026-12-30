@@ -114,13 +114,36 @@ fn annotate(a: A, w: *Writer, id: Value, method: Method, idx: *nav.Index, uri: S
 pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, raw: Value) !void {
     const params = std.json.parseFromValueLeaky(Params, a, raw, .{ .ignore_unknown_fields = true }) catch return wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = -32602, .message = "Invalid params" } });
     const uri = if (params.item) |item| item.uri else if (params.textDocument) |doc| doc.uri else "";
-    const canonical = if (wire.filePath(a, uri)) |path| try wire.fileUri(a, try std.fs.path.resolveAlloc(a, &.{path})) else |_| "";
+    const path = if (wire.filePath(a, uri)) |raw_path| try std.fs.path.resolveAlloc(a, &.{raw_path}) else |_| "";
+    const canonical = if (path.len != 0) try wire.fileUri(a, path) else "";
+    const scope: nav.Scope = switch (method) {
+        .@"textDocument/foldingRange", .@"textDocument/completion" => .outline,
+        .@"textDocument/documentSymbol" => .symbols,
+        .@"textDocument/semanticTokens/full", .@"textDocument/definition", .@"textDocument/documentHighlight" => .direct,
+        .@"textDocument/inlayHint", .@"textDocument/hover", .@"textDocument/typeDefinition", .@"textDocument/signatureHelp" => .typed,
+        else => .workspace,
+    };
     var matches: List(Search) = .empty;
+    // A document in one open root must not warm every other project's
+    // index. Installed library sources and C headers have no owning root.
+    var owner: ?Str = null;
+    if (method != .@"workspace/symbol") {
+        var dir = std.fs.path.dirname(path);
+        while (dir) |parent| : (dir = std.fs.path.dirname(parent)) {
+            if (projects.contains(parent)) {
+                owner = parent;
+                break;
+            }
+        }
+    }
     var it = projects.iterator();
     while (it.next()) |entry| {
         const p = entry.value_ptr;
         const root = entry.key_ptr.*;
-        const idx = p.index(root, a) catch continue;
+        if (owner) |parent| if (!eql(u8, root, parent)) continue;
+        const relative = if (owner != null) std.mem.trimStart(u8, path[root.len..], "/") else "";
+        const focus = if (scope != .workspace and std.mem.startsWith(u8, relative, "src/") and std.mem.endsWith(u8, relative, ".fl")) relative[4 .. relative.len - 3] else null;
+        const idx = p.index(root, a, focus, scope) catch continue;
         if (method == .@"workspace/symbol") {
             for (idx.symbols.items) |s| {
                 if (s.external or s.kind == .variable or s.kind == .module or std.ascii.findIgnoreCase(s.name, params.query) == null) continue;
@@ -153,9 +176,16 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
             var files = idx.files.valueIterator();
             while (files.next()) |f| {
                 if (!eql(u8, f.*.uri, canonical)) continue;
-                const cursor = try nav.assist.Cursor.init(a, f.*, pos) orelse break;
-                if (method == .@"textDocument/completion") return send(a, w, id, try cursor.complete(idx));
-                return send(a, w, id, try cursor.signature());
+                var cursor = try nav.assist.Cursor.init(a, f.*, pos) orelse break;
+                if (method == .@"textDocument/signatureHelp") return send(a, w, id, try cursor.signature());
+                const name = focus orelse return send(a, w, id, try cursor.complete(idx));
+                // Choose the scope before resolving imports (including C
+                // headers). Only unbound names need auto-import candidates.
+                const needed: nav.Scope = if (cursor.imported(cursor.qualifier) != null) .direct else .completion;
+                const expanded = p.index(root, a, name, needed) catch break;
+                // The cursor borrows source text, but its file belongs to the view.
+                cursor.file = expanded.files.get(name) orelse break;
+                return send(a, w, id, try cursor.complete(expanded));
             }
             continue;
         }

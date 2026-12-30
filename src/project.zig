@@ -16,10 +16,11 @@ const Source = struct {
 // DESIGN §13: tokens, names and locations borrow a single file's arena.
 // Keep the last parse (even a failure) until that file changes. No node
 // borrows the short-lived request buffer, including an editor overlay.
-const Parsed = struct {
+pub const Parsed = struct {
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     source: ?Source = null,
     module: anyerror!m.Module = error.Unparsed,
+    navigation: ?*@import("navigation.zig").Declarations = null,
     message: Str = "",
     location: ?m.Loc = null,
 
@@ -126,9 +127,7 @@ pub const Snapshot = struct {
         return .{ .manifest = s.manifest, .files = files.items };
     }
 
-    pub fn resolve(s: Snapshot, a: Allocator, io: std.Io, d: *m.Diagnostic, syntax: *Syntax, libraries: []const CSection) ![]const m.Module {
-        const modules = try a.alloc(m.Module, s.files.len);
-        var ids = std.StringHashMap(usize).init(a);
+    pub fn parse(s: Snapshot, a: Allocator, io: std.Io, syntax: *Syntax) !void {
         // Match paths before moving arenas. An inserted module can change
         // every subsequent index without invalidating a single syntax tree.
         var old: std.StringHashMapUnmanaged(usize) = .empty;
@@ -150,6 +149,12 @@ pub const Snapshot = struct {
             group.async(io, Parsed.parse, .{ slot, file });
         }
         try group.await(io);
+    }
+
+    pub fn resolve(s: Snapshot, a: Allocator, io: std.Io, d: *m.Diagnostic, syntax: *Syntax, libraries: []const CSection) ![]const m.Module {
+        try s.parse(a, io, syntax);
+        const modules = try a.alloc(m.Module, s.files.len);
+        var ids = std.StringHashMap(usize).init(a);
         for (syntax.files, 0..) |slot, i| {
             modules[i] = slot.module catch |err| {
                 d.message = try a.dupe(u8, slot.message);

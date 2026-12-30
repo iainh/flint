@@ -76,6 +76,7 @@ pub const Session = struct {
     // Called on the coordinator only, never while parser workers are active.
     cancellation: ?struct { context: *anyopaque, poll: *const fn (*anyopaque) bool } = null,
     syntax: project.Syntax = .{},
+    embedded: foreign.Embedded = .{},
     editor: bool,
     cache_checks: bool = true,
     library: bool = false,
@@ -87,6 +88,7 @@ pub const Session = struct {
         return .{ .io = io, .editor = editor, .cache = Cache.init(io, !editor) };
     }
     pub fn deinit(self: *Session) void {
+        self.embedded.arena.deinit();
         self.syntax.deinit();
         self.cache.deinit();
     }
@@ -147,7 +149,7 @@ pub const Session = struct {
         try self.checkpoint();
         timer.next(&report.import_ns);
         const libs = try cimport.load(a, d, manifest.libraries, &self.cache);
-        const bindings = try foreign.resolve(a, d, sources, libs);
+        const bindings = try foreign.resolve(a, d, sources, libs, &self.embedded);
         // A shared library can be unloaded while the process-wide workers
         // are asleep in its code. Require a lifetime owner before embedding.
         if (bindings.tasks and self.library) return d.fail(.{ .path = "flint.toml", .line = 1, .column = 1 }, "flint/task requires an executable", .{});

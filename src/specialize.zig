@@ -781,7 +781,7 @@ const Instance = struct {
 };
 
 pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Module {
-    return analyze(a, d, modules, null);
+    return analyze(a, d, modules, null, null);
 }
 
 // Parsed identifiers borrow distinct source slices. Retain the unification
@@ -819,7 +819,8 @@ fn describeType(a: A, buf: *List(u8), ty: Ty, depth: usize) !void {
     }
 }
 
-pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred) ![]const m.Module {
+pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, focus: ?Str) ![]const m.Module {
+    std.debug.assert(focus == null or inferred != null);
     var c = Check{ .a = a, .d = d, .mods = modules, .scopes = try a.alloc(Scope, modules.len), .inferred = inferred };
     const out = try a.alloc(m.Module, modules.len + 1);
     var functions: List(*Function) = .empty;
@@ -879,7 +880,12 @@ pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*In
         }
     }
     try c.checkGrowth();
-    for (functions.items) |f| if (!f.done) try c.infer(f);
+    // A document query needs imported signatures, not a check of every
+    // dependency body. lookup still follows generic callees on demand.
+    for (functions.items) |f| {
+        if (focus) |name| if (!eq(modules[f.mod].name, name)) continue;
+        if (!f.done) try c.infer(f);
+    }
     if (inferred != null) return modules;
     // Enqueue before expanding, so recursive calls reuse their own instance.
     // Check otherwise unused definitions too (including match coverage).

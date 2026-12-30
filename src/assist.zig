@@ -123,7 +123,7 @@ pub const Cursor = struct {
         return .{ .a = a, .file = file, .before = before, .prefix = prefix, .qualifier = if (eq(prev[dot], ".")) prev[dot + 1] else "", .importing = importing, .range = range, .frames = frames.items };
     }
 
-    fn imported(c: Cursor, alias: Str) ?Str {
+    pub fn imported(c: Cursor, alias: Str) ?Str {
         for (c.file.mod.imports) |imp| if (eq(basename(imp.name), alias)) return imp.name;
         return null;
     }
