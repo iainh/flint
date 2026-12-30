@@ -147,6 +147,23 @@ pub fn main() -> Nil {
 ''')
                 self.build(compiler, project, 'probe', [(b'', 0, b'no\nyes\n', b'')])
 
+    def test_string_comparison_ownership(self):
+        # The last y moves. The block consumes the outer x before returning
+        # the inner one, so the left x needs its own reference too.
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/io
+import flint/int
+fn show(b: Bool) -> Nil { io.println(case b { True -> "yes" False -> "no" }) }
+fn compare(x: String, y: String) -> Nil {
+  show(x == y)
+  show("7" != x)
+  show(y == y)
+  show(x != { io.println(x) let x = int.to_string(9) x })
+}
+pub fn main() -> Nil { compare(int.to_string(7), int.to_string(8)) }
+''')
+        self.build(FRONT, project, 'probe', [(b'', 0, b'no\nno\nyes\n7\nyes\n', b'')])
+
     def test_shadowed_owner(self):
         # compiler/src/live.fl: the first arm releases what the second uses.
         # Releasing the outer Int as if it were the inner String would crash.

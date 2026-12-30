@@ -253,19 +253,34 @@ fn division(g: Gen, s: Scope, loc: syntax.Loc, op: String, a: String, b: String)
   }
 }
 
-fn binary(g: Gen, s: Scope, loc: syntax.Loc, op: syntax.Op, t: core.Ty, a: String, b: String) -> Value {
+// Copy leaves the binding live and Text is immortal. Require both sides:
+// evaluating an arbitrary right operand could consume the left owner.
+fn borrowable(e: core.Expr) -> Bool {
+  case e {
+    core.Expr(_, _, core.Copy(_)) -> True
+    core.Expr(_, _, core.Text(_)) -> True
+    _ -> False
+  }
+}
+
+fn string_operand(g: Gen, s: Scope, e: core.Expr, borrow: Bool) -> Value {
+  case e {
+    core.Expr(_, _, core.Copy(name)) -> case borrow {
+      True -> operand(g, s, name)
+      False -> expr(g, s, e, False)
+    }
+    _ -> expr(g, s, e, False)
+  }
+}
+
+fn binary(g: Gen, s: Scope, loc: syntax.Loc, op: syntax.Op, a: String, b: String) -> Value {
   case arithmetic(op) {
-    "" -> case t {
-      core.Con("String", _) -> case call(g, "@fl_str_eq", [a, b]) {
-        Value(out, v) -> case op { syntax.Ne -> assign(out, join(["xor i64 ", v, ", 1"])) _ -> Value(out, v) }
+    "" -> {
+      let pred = case op {
+        syntax.Eq -> "eq" syntax.Ne -> "ne" syntax.Lt -> "slt" syntax.Le -> "sle" syntax.Gt -> "sgt" _ -> "sge"
       }
-      _ -> {
-        let pred = case op {
-          syntax.Eq -> "eq" syntax.Ne -> "ne" syntax.Lt -> "slt" syntax.Le -> "sle" syntax.Gt -> "sgt" _ -> "sge"
-        }
-        case assign(g, join(["icmp ", pred, " i64 ", a, ", ", b])) {
-          Value(out, v) -> assign(out, join(["zext i1 ", v, " to i64"]))
-        }
+      case assign(g, join(["icmp ", pred, " i64 ", a, ", ", b])) {
+        Value(out, v) -> assign(out, join(["zext i1 ", v, " to i64"]))
       }
     }
     // DESIGN §14: keep every check, including overflow in an intermediate
@@ -458,13 +473,26 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
       core.Make(tag, fields) -> case arguments(g, s, fields) {
         Args(out, vs) -> box(out, tag, list.map(fields, core.ty), vs)
       }
-      core.Binary(op, a, b) -> case expr(g, s, a, False) {
-        Value(out, x) -> case expr(out, s, b, False) {
-          Value(end, y) -> binary(end, s, loc, op, core.ty(a), x, y)
+      core.Binary(op, a, b) -> case core.ty(a) {
+        core.Con("String", _) -> {
+          let borrow = case borrowable(a) { True -> borrowable(b) False -> False }
+          let callee = case borrow { True -> "@fl_str_eq_borrow" False -> "@fl_str_eq" }
+          case string_operand(g, s, a, borrow) {
+            Value(out, x) -> case string_operand(out, s, b, borrow) {
+              Value(next, y) -> case call(next, callee, [x, y]) {
+                Value(end, v) -> case op { syntax.Ne -> assign(end, join(["xor i64 ", v, ", 1"])) _ -> Value(end, v) }
+              }
+            }
+          }
+        }
+        _ -> case expr(g, s, a, False) {
+          Value(out, x) -> case expr(out, s, b, False) {
+            Value(end, y) -> binary(end, s, loc, op, x, y)
+          }
         }
       }
       core.Neg(a) -> case expr(g, s, a, False) {
-        Value(out, x) -> binary(out, s, loc, syntax.Sub, t, "0", x)
+        Value(out, x) -> binary(out, s, loc, syntax.Sub, "0", x)
       }
       _ -> Value(fail(g, "unexpected control flow"), "")
     }
