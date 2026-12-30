@@ -1,0 +1,59 @@
+import flint/bytes
+import flint/list
+import flint/string
+import json
+import lsp_query
+import spans
+
+pub type Edit { Edit(spans.Span, String) }
+
+pub fn join(parts: List(String)) -> String { lsp_query.join(parts) }
+
+pub fn make(title: String, kind: String, uri: String, edits: List(Edit)) -> String {
+  let changes = list.map(edits, fn(e) { case e { Edit(s, text) ->
+    join(["{\"range\":", lsp_query.range(s), ",\"newText\":", json.quote(text), "}"])
+  } })
+  join(["{\"title\":", json.quote(title), ",\"kind\":", json.quote(kind), ",\"edit\":{\"changes\":{",
+    json.quote(uri), ":", lsp_query.array(changes), "}}}"])
+}
+
+pub fn offset(text: String, line: Int, col: Int) -> Int {
+  case line < 0 { True -> -1 False -> case col < 0 { True -> -1 False -> seek(bytes.from_string(text), 0, line, col) } }
+}
+
+fn seek(data: bytes.Bytes, i: Int, lines: Int, units: Int) -> Int {
+  case lines {
+    0 -> case units {
+      0 -> i
+      _ -> case bytes.decode(data, i) {
+        Ok(bytes.Rune(10, _)) -> -1
+        Ok(bytes.Rune(13, _)) -> -1
+        Ok(bytes.Rune(r, next)) -> seek(data, next, 0, units - case r > 65535 { True -> 2 False -> 1 })
+        _ -> -1
+      }
+    }
+    _ -> case bytes.get_or(data, i, -1) {
+      -1 -> -1
+      10 -> seek(data, i + 1, lines - 1, units)
+      _ -> seek(data, i + 1, lines, units)
+    }
+  }
+}
+
+fn point(data: bytes.Bytes, i: Int, end: Int, line: Int, col: Int) -> spans.Span {
+  case i >= end {
+    True -> spans.Span(line, col, line, col)
+    False -> case bytes.decode(data, i) {
+      Error(_) -> spans.Span(line, col, line, col)
+      Ok(bytes.Rune(10, next)) -> point(data, next, end, line + 1, 0)
+      Ok(bytes.Rune(r, next)) -> point(data, next, end, line, col + case r > 65535 { True -> 2 False -> 1 })
+    }
+  }
+}
+
+pub fn span(text: String, start: Int, end: Int) -> spans.Span {
+  let data = bytes.from_string(text)
+  case point(data, 0, start, 0, 0) { spans.Span(a, b, _, _) ->
+    case point(data, start, end, a, b) { spans.Span(c, d, _, _) -> spans.Span(a, b, c, d) }
+  }
+}

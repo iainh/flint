@@ -1,0 +1,379 @@
+import actions
+import editor
+import flint/bytes
+import flint/dict
+import flint/int
+import flint/key
+import flint/list
+import flint/path
+import flint/set
+import flint/string
+import headers
+import lexer
+import lsp_query
+import navigation
+import spans
+import syntax
+
+// A diagnostic can outlive the source it described. Recheck the selected
+// names against this revision instead of copying text from the message.
+type Context { Context(String, String, syntax.Module, List(syntax.Module), List(navigation.Site)) }
+type Selection { Selection(Int, Int, Dict(Int, lexer.Cursor)) }
+type Scan { Scan(Selection, Set(String), List(String)) }
+
+fn has(names: List(String), name: String) -> Bool {
+  list.fold(names, False, fn(found, n) { case found { True -> True False -> n == name } })
+}
+
+fn imported(items: List(syntax.Import), alias: String) -> String {
+  list.fold(items, "", fn(found, item) { case item { syntax.Import(_, target) ->
+    case path.basename(target) == alias { True -> target False -> found }
+  } })
+}
+
+fn member(m: syntax.Module, name: String, local: Bool) -> Bool {
+  case m { syntax.Module(_, _, data, functions) -> {
+    let fun = list.fold(functions, False, fn(found, f) { case f { syntax.Function(_, n, public, _, _, _, _) ->
+      case n == name { True -> case local { True -> True False -> public } False -> found }
+    } })
+    list.fold(data, fun, fn(found, d) { case d { syntax.Data(_, n, public, _, variants) ->
+      case case local { True -> True False -> public } {
+        False -> found
+        True -> case n == name {
+          True -> True
+          False -> list.fold(variants, found, fn(acc, v) { case v { syntax.Variant(_, tag, _) -> case tag == name { True -> True False -> acc } } })
+        }
+      }
+    } })
+  } }
+}
+
+fn offer(acc: List(String), uri: String, title: String, s: spans.Span, text: String) -> List(String) {
+  let item = actions.make(title, "quickfix", uri, [actions.Edit(s, text)])
+  case has(acc, item) { True -> acc False -> [item, ..acc] }
+}
+
+fn add_import(acc: List(String), uri: String, target: String) -> List(String) {
+  offer(acc, uri, string.concat("Import ", target), spans.Span(0, 0, 0, 0), actions.join(["import ", target, "\n"]))
+}
+
+fn missing_import(ctx: Context, alias: String, name: String, acc: List(String)) -> List(String) {
+  case ctx { Context(uri, _, syntax.Module(owner, imports, _, _), modules, _) -> case imported(imports, alias) {
+    "" -> list.fold(modules, acc, fn(items, m) { case m {
+      syntax.Module("flint/builtin", _, _, _) -> items
+      syntax.Module(target, _, _, _) -> case target == owner {
+        True -> items
+        False -> case path.basename(target) == alias {
+          False -> items
+          True -> case member(m, name, False) { True -> add_import(items, uri, target) False -> items }
+        }
+      }
+    } })
+    _ -> acc
+  } }
+}
+
+fn overlaps(start: Int, end: Int, left: Int, right: Int) -> Bool {
+  case end < left { True -> False False -> start < right }
+}
+
+// Record the actual lexer cursor for selected names. This lets the AST
+// walk distinguish source calls from desugared lists and task groups.
+fn scan(ctx: Context, ts: lexer.Cursor, state: Scan) -> Scan {
+  case ts {
+    lexer.Stopped(_) -> state
+    lexer.Cursor(lexer.Token(kind, word, _, _, _), _, end, _, _) -> case state {
+      Scan(Selection(a, b, selected), used, items) -> {
+        let start = end - string.byte_length(word)
+        let next = syntax.rest(ts)
+        let hits = case overlaps(a, b, start, end) {
+          True -> dict.insert(selected, spans.key_at(syntax.loc(ts)), ts)
+          False -> selected
+        }
+        let range = Selection(a, b, hits)
+        let qualified = case kind { "name" -> syntax.text(next) == "." _ -> False }
+        case qualified {
+          False -> scan(ctx, next, Scan(range, used, items))
+          True -> {
+            let out = case syntax.rest(next) {
+              lexer.Cursor(lexer.Token("name", n, _, _, _), _, last, _, _) -> case overlaps(a, b, start, last) {
+                True -> missing_import(ctx, word, n, items) False -> items
+              }
+              _ -> items
+            }
+            scan(ctx, next, Scan(range, set.insert(used, word), out))
+          }
+        }
+      }
+    }
+  }
+}
+
+fn unused(ctx: Context, used: Set(String), a: Int, b: Int, acc: List(String)) -> List(String) {
+  case ctx { Context(uri, text, syntax.Module(_, imports, _, _), _, _) ->
+    list.fold(imports, acc, fn(items, item) { case item { syntax.Import(syntax.Loc(line, _), target) -> {
+      // Require an exact import prefix: never delete comments, another
+      // declaration on the same line, or a multi-line module path.
+      let prefix = string.concat("import ", target)
+      let start = actions.offset(text, line - 1, 0)
+      let size = string.byte_length(prefix)
+      let remove = case set.contains(used, path.basename(target)) { True -> False False -> overlaps(a, b, start, start + size) }
+      case remove {
+        False -> items
+        True -> {
+          case string.slice(text, start, size) {
+            Ok(s) -> case s == prefix {
+              False -> items
+              True -> {
+                let data = bytes.from_string(text)
+                let end = start + size
+                let after = case bytes.get_or(data, end, -1) { 13 -> end + 1 _ -> end }
+                let stop = case bytes.get_or(data, after, -1) { 10 -> after + 1 _ -> end }
+                offer(items, uri, string.concat("Remove unused import ", target), actions.span(text, start, stop), "")
+              }
+            }
+            _ -> items
+          }
+        }
+      }
+    } } })
+  }
+}
+
+fn placeholder(name: String) -> String {
+  case name { "String" -> "\"\"" "Bool" -> "False" "Nil" -> "Nil" "List" -> "[]" _ -> "0" }
+}
+
+fn params(n: Int, prefix: String, acc: List(String)) -> String {
+  case n {
+    0 -> lsp_query.separated(acc, ", ")
+    _ -> params(n - 1, prefix, [string.concat(prefix, int.to_string(n)), ..acc])
+  }
+}
+
+fn stub(ctx: Context, ts: lexer.Cursor, name: String, n: Int, is_type: Bool, result: String, acc: List(String)) -> List(String) {
+  case ctx { Context(uri, text, m, _, sites) -> case syntax.text(ts) == name {
+    False -> acc
+    True -> {
+      let valid = case is_type {
+        True -> case has(["Int", "String", "Bool", "Nil", "List", "Result", "Set", "Key", "Dict", "Trie"], name) { True -> False False -> headers.upper(name) }
+        False -> case headers.upper(name) {
+          True -> False
+          False -> case ts {
+            lexer.Cursor(_, _, end, _, _) -> {
+              let start = end - string.byte_length(name)
+              case actions.span(text, start, start) { spans.Span(l, c, _, _) ->
+                list.fold(sites, False, fn(found, site) { case site {
+                  navigation.Site(_, spans.Span(row, col, _, _), navigation.Call(_), _, env) -> case l == row {
+                    True -> case col == c { True -> case dict.get(env, name) { Ok(_) -> False _ -> True } False -> found }
+                    False -> found
+                  }
+                  _ -> found
+                } })
+              }
+            }
+            _ -> False
+          }
+        }
+      }
+      case case valid { True -> member(m, name, True) False -> True } {
+        True -> acc
+        False -> {
+          let size = string.byte_length(text)
+          let eof = actions.span(text, size, size)
+          let body = case is_type {
+            True -> actions.join(["\ntype ", name, case n { 0 -> "" _ -> actions.join(["(", params(n, "t", []), ")"]) }, " { ", name, " }\n"])
+            False -> actions.join(["\nfn ", name, "(", params(n, "arg", []), ") {\n  // TODO: implement ", name, "\n  ", placeholder(result), "\n}\n"])
+          }
+          offer(acc, uri, string.concat(case is_type { True -> "Create type " False -> "Create function " }, name), eof, body)
+        }
+      }
+    }
+  } }
+}
+
+fn tag(p: syntax.Pattern) -> String {
+  case p { syntax.PName(_, n) -> n syntax.Constructor(_, n, _) -> n _ -> "" }
+}
+
+fn binding(p: syntax.Pattern) -> Bool {
+  case p {
+    syntax.PName(_, n) -> case string.find(n, ".") { Ok(_) -> False _ -> case headers.upper(n) { True -> False False -> True } }
+    _ -> False
+  }
+}
+
+fn simple(p: syntax.Pattern) -> Bool {
+  case p {
+    syntax.Constructor(_, _, args) -> list.fold(args, True, fn(ok, arg) { case ok { True -> binding(arg) False -> False } })
+    _ -> case binding(p) { True -> False False -> True }
+  }
+}
+
+fn variants(ctx: Context, first: String, seen: List(String)) -> List(String) {
+  case ctx { Context(_, _, syntax.Module(owner, imports, _, _), modules, _) -> {
+    let parts = string.split(first, ".")
+    let target = case parts { [alias, _] -> imported(imports, alias) _ -> owner }
+    let prefix = case parts { [alias, _] -> string.concat(alias, ".") _ -> "" }
+    list.fold(modules, [], fn(out, m) { case m { syntax.Module(id, _, data, _) -> case target == id {
+      False -> out
+      True -> list.fold(data, out, fn(items, d) { case d { syntax.Data(_, _, public, _, vs) -> {
+        let names = list.map(vs, fn(v) { case v { syntax.Variant(_, n, _) -> string.concat(prefix, n) } })
+        let visible = case target == owner { True -> True False -> public }
+        case case visible { True -> has(names, first) False -> False } {
+          False -> items
+          True -> list.fold_right(vs, items, fn(xs, v) { case v { syntax.Variant(_, n, fields) -> {
+            let name = string.concat(prefix, n)
+            case has(seen, name) {
+              True -> xs
+              False -> case fields {
+                [] -> [name, ..xs]
+                _ -> [actions.join([name, "(", lsp_query.separated(list.map(fields, fn(_) { "_" }), ", "), ")"]), ..xs]
+              }
+            }
+          } } })
+        }
+      } } })
+    } } })
+  } }
+}
+
+fn patterns(ctx: Context, arms: List(syntax.Arm)) -> List(String) {
+  let ok = list.fold(arms, True, fn(valid, arm) { case valid { False -> False True -> case arm { syntax.Arm(p, _) -> simple(p) } } })
+  let seen = list.map(arms, fn(arm) { case arm { syntax.Arm(p, _) -> tag(p) } })
+  case ok {
+    False -> []
+    True -> case seen {
+      [] -> []
+      [first, .._] -> case first {
+        "True" -> case has(seen, "False") { True -> [] False -> ["False"] }
+        "False" -> case has(seen, "True") { True -> [] False -> ["True"] }
+        "Ok" -> case has(seen, "Error") { True -> [] False -> ["Error(_)"] }
+        "Error" -> case has(seen, "Ok") { True -> [] False -> ["Ok(_)"] }
+        "List$Nil" -> case has(seen, "List$Cons") { True -> [] False -> ["[_, .._]"] }
+        "List$Cons" -> case has(seen, "List$Nil") { True -> [] False -> ["[]"] }
+        "" -> ["_"]
+        _ -> variants(ctx, first, seen)
+      }
+    }
+  }
+}
+
+// Start at the first pattern, not the first brace after `case`: the
+// subject itself may be a block or another match.
+fn closing(ts: lexer.Cursor, first: Int, depth: Int) -> Int {
+  case ts {
+    lexer.Stopped(_) -> -1
+    lexer.Cursor(_, _, end, _, _) -> case spans.key_at(syntax.loc(ts)) < first {
+      True -> closing(syntax.rest(ts), first, depth)
+      False -> case syntax.text(ts) {
+        "{" -> closing(syntax.rest(ts), first, depth + 1)
+        "}" -> case depth { 0 -> end - 1 _ -> closing(syntax.rest(ts), first, depth - 1) }
+        _ -> closing(syntax.rest(ts), first, depth)
+      }
+    }
+  }
+}
+
+fn missing(ctx: Context, ts: lexer.Cursor, arms: List(syntax.Arm), result: String, acc: List(String)) -> List(String) {
+  case syntax.text(ts) {
+    "case" -> case arms {
+      [] -> acc
+      [syntax.Arm(p, body), .._] -> case patterns(ctx, arms) {
+        [] -> acc
+        names -> case ctx { Context(uri, text, _, _, _) -> {
+          let start = case p { syntax.PInt(l, _) -> l syntax.PString(l, _) -> l syntax.PName(l, _) -> l syntax.Constructor(l, _, _) -> l }
+          let value = case body {
+            syntax.Text(_, _) -> "\"\"" syntax.Integer(_, _) -> "0"
+            syntax.Name(_, "True") -> "False" syntax.Name(_, "False") -> "False" syntax.Name(_, "Nil") -> "Nil"
+            _ -> placeholder(result)
+          }
+          let edit = actions.join(list.map(names, fn(n) { actions.join([" ", n, " -> ", value, " "]) }))
+          case closing(ts, spans.key_at(start), 0) {
+            -1 -> acc
+            end -> offer(acc, uri, "Add missing case arms", actions.span(text, end, end), edit)
+          }
+        } }
+      }
+    }
+    _ -> acc
+  }
+}
+
+type Query { Query(Context, Dict(Int, lexer.Cursor)) }
+
+fn ref(q: Query, acc: List(String), t: syntax.Ref) -> List(String) {
+  case t {
+    syntax.Callback(_, _, _, args, ret) -> ref(q, list.fold(args, acc, fn(items, x) { ref(q, items, x) }), ret)
+    syntax.Named(at, name, args) -> case q { Query(ctx, selected) -> {
+      let next = case dict.get(selected, spans.key_at(at)) {
+        Ok(ts) -> stub(ctx, ts, name, headers.length(args), True, "", acc)
+        _ -> acc
+      }
+      list.fold(args, next, fn(items, x) { ref(q, items, x) })
+    } }
+  }
+}
+
+fn annotation(q: Query, acc: List(String), a: syntax.Annotation) -> List(String) {
+  case a { syntax.Inferred -> acc syntax.Explicit(t) -> ref(q, acc, t) }
+}
+
+fn function(q: Query, acc: List(String), ps: List(syntax.Param), ret: syntax.Annotation, body: syntax.Expr) -> List(String) {
+  let next = list.fold(ps, annotation(q, acc, ret), fn(items, p) { case p { syntax.Param(_, _, _, _, a) -> annotation(q, items, a) } })
+  let result = case ret { syntax.Explicit(syntax.Named(_, name, _)) -> name _ -> "" }
+  visit(q, next, body, result)
+}
+
+fn block(q: Query, acc: List(String), stmts: List(syntax.Stmt), result: String) -> List(String) {
+  case stmts {
+    [] -> acc
+    [s, ..rest] -> {
+      let x = case s { syntax.Bind(_, _, value) -> value syntax.Evaluate(_, value) -> value }
+      block(q, visit(q, acc, x, case rest { [] -> result _ -> "" }), rest, result)
+    }
+  }
+}
+
+fn visit(q: Query, acc: List(String), e: syntax.Expr, result: String) -> List(String) {
+  case q { Query(ctx, selected) -> case e {
+    syntax.Call(at, n, args) -> {
+      let next = case dict.get(selected, spans.key_at(at)) {
+        Ok(ts) -> stub(ctx, ts, n, headers.length(args), False, result, acc)
+        _ -> acc
+      }
+      list.fold(args, next, fn(items, x) { visit(q, items, x, "") })
+    }
+    syntax.Match(at, x, arms) -> {
+      let next = case dict.get(selected, spans.key_at(at)) { Ok(ts) -> missing(ctx, ts, arms, result, acc) _ -> acc }
+      list.fold(arms, visit(q, next, x, ""), fn(items, arm) { case arm { syntax.Arm(_, body) -> visit(q, items, body, result) } })
+    }
+    syntax.Block(_, stmts) -> block(q, acc, stmts, result)
+    syntax.Lambda(_, ps, ret, body) -> function(q, acc, ps, ret, body)
+    syntax.Binary(_, _, a, b) -> visit(q, visit(q, acc, a, ""), b, "")
+    syntax.Neg(_, x) -> visit(q, acc, x, result)
+    syntax.Unsafe(_, x) -> visit(q, acc, x, result)
+    _ -> acc
+  } }
+}
+
+pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, file: String, text: String, selection: spans.Span, stdlib: List(syntax.Module)) -> List(String) {
+  let docs = editor.documents(cache)
+  let sites = list.fold(files, [], fn(acc, f) { case f { navigation.File(id, _, xs, _) -> case id == uri { True -> xs False -> acc } } })
+  list.fold(docs, [], fn(acc, doc) { case doc { editor.Document(path_name, _, m) -> case path_name == file {
+    False -> acc
+    True -> case selection { spans.Span(a, b, c, d) -> {
+      let modules = list.fold(docs, stdlib, fn(xs, item) { case item { editor.Document(_, _, tree) -> [tree, ..xs] } })
+      let ctx = Context(uri, text, m, modules, sites)
+      let range = Selection(actions.offset(text, a, b), actions.offset(text, c, d), dict.new(key.int()))
+      let state = scan(ctx, lexer.scan(bytes.from_string(text)), Scan(range, set.new(key.string()), []))
+      case state { Scan(Selection(start, end, selected), used, items) -> case m { syntax.Module(_, _, data, functions) -> {
+        let q = Query(ctx, selected)
+        let types = list.fold(data, unused(ctx, used, start, end, items), fn(xs, t) { case t { syntax.Data(_, _, _, _, vs) ->
+          list.fold(vs, xs, fn(ys, v) { case v { syntax.Variant(_, _, fields) -> list.fold(fields, ys, fn(zs, x) { ref(q, zs, x) }) } })
+        } })
+        list.fold(functions, types, fn(xs, f) { case f { syntax.Function(_, _, _, _, ps, ret, body) -> function(q, xs, ps, ret, body) } })
+      } } }
+    } }
+  } } })
+}

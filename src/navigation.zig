@@ -41,8 +41,9 @@ pub const Symbol = struct {
     loan: bool = false,
     last_use: ?usize = null,
     public: bool = false,
+    parent: ?*Symbol = null,
 };
-pub const Occurrence = struct { symbol: *Symbol, location: Location, caller: ?*Symbol = null, declaration: bool = false, ownership: ?enum { borrow, retain, transfer } = null };
+pub const Occurrence = struct { symbol: *Symbol, location: Location, caller: ?*Symbol = null, declaration: bool = false, ownership: ?enum { borrow, retain, transfer } = null, scope: ?*Symbol = null };
 const Token = struct { text: Str, start: usize, range: Range, close: ?usize = null };
 
 fn span(line: usize, col: usize, len: usize) Range {
@@ -66,6 +67,49 @@ pub const Index = struct {
     fn include(idx: *Index, s: *Symbol) !void {
         try idx.symbols.append(idx.a, s);
         if (s.kind != .module) try idx.occurrences.append(idx.a, .{ .symbol = s, .location = s.location, .declaration = true });
+    }
+
+    pub fn editable(idx: *Index, s: *Symbol) bool {
+        if (s.external or s.kind == .module or eq(s.name, "_")) return false;
+        if (s.kind == .variable) return true;
+        for (idx.symbols.items) |other| {
+            if (other != s and other.kind == s.kind and eq(other.module, s.module) and eq(other.name, s.name)) return false;
+        }
+        return true;
+    }
+
+    pub fn canRename(idx: *Index, a: A, s: *Symbol, name: Str) bool {
+        var d = m.Diagnostic{ .allocator = a };
+        var lex = parser.Lexer{ .d = &d, .rest = name, .loc = .{ .path = "", .line = 1, .column = 1 } };
+        const token = lex.next() catch return false;
+        if (token.kind != .name or !eq(token.text, name) or eq(name, "_")) return false;
+        if (std.ascii.isUpper(name[0]) != (s.kind == .type or s.kind == .constructor)) return false;
+        if (s.kind == .type) {
+            for ([_]Str{ "Int", "String", "Bool", "Nil", "Result", "List", "Key", "Dict", "Trie", "Set", "Array" }) |builtin| if (eq(name, builtin)) return false;
+        }
+        if (s.kind == .constructor) {
+            for ([_]Str{ "True", "False", "Nil", "Ok", "Error" }) |builtin| if (eq(name, builtin)) return false;
+        }
+        if (eq(name, s.name)) return true;
+        // Reject overlapping bindings in either order. A qualified call in
+        // another module cannot be captured by locals at the call site.
+        for (idx.occurrences.items) |hit| {
+            const other = hit.symbol;
+            if (!eq(other.module, s.module)) continue;
+            if (hit.declaration and eq(other.name, name)) {
+                if (other.kind == s.kind and s.kind != .variable) return false;
+                if (s.kind == .variable and other.kind == .function) return false;
+                if (s.kind == .variable and other.kind == .variable) {
+                    var parent = other.parent;
+                    while (parent) |p| : (parent = p.parent) if (p == s) return false;
+                }
+            }
+            if (other == s and s.kind != .type) {
+                var parent = if (hit.declaration) s.parent else hit.scope;
+                while (parent) |p| : (parent = p.parent) if (eq(p.name, name)) return false;
+            }
+        }
+        return true;
     }
 
     pub fn typeDefinition(idx: *Index, s: *Symbol) ?*Symbol {
@@ -204,7 +248,7 @@ const Walk = struct {
     visible: []const *Symbol = &.{},
 
     fn record(w: *Walk, s: *Symbol, r: Range, call: bool) !void {
-        try w.idx.occurrences.append(w.idx.a, .{ .symbol = s, .location = .{ .uri = w.file.uri, .range = r }, .caller = if (call and s.kind == .function) w.caller else null });
+        try w.idx.occurrences.append(w.idx.a, .{ .symbol = s, .location = .{ .uri = w.file.uri, .range = r }, .caller = if (call and s.kind == .function) w.caller else null, .scope = if (eq(s.module, w.file.mod.name)) w.locals.getLastOrNull() else null });
     }
 
     fn use(w: *Walk, loc: m.Loc, name: Str, kind: enum { value, call, type, observe }) !void {
@@ -258,6 +302,7 @@ const Walk = struct {
         if (eq(name, "_")) return;
         if (try w.file.declare(w.idx, loc, name, .variable, ty)) |s| {
             s.inferred = ty == null;
+            s.parent = w.locals.getLastOrNull();
             try w.locals.append(w.idx.a, s);
         }
     }
@@ -462,11 +507,13 @@ pub const Scope = enum {
     symbols,
     direct,
     completion,
+    actions,
     typed,
     workspace,
 
     pub fn covers(self: Scope, request: Scope) bool {
         if (self == request or self == .workspace or request == .outline) return true;
+        if (self == .actions) return request != .workspace;
         return switch (request) {
             .symbols, .direct => self == .typed or self == .completion,
             else => false,
@@ -479,12 +526,15 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
     var idx = Index{ .a = a };
     var d = m.Diagnostic{ .allocator = a };
     var available: std.StringHashMapUnmanaged(*project.Parsed) = .empty;
+    // Import suggestions need all declarations, but only the active file's
+    // references. Rename and workspace searches still walk every body.
+    const all_decls = scope == .completion or scope == .actions;
     var sources: List(m.Module) = .empty;
     for (session.syntax.files) |*slot| {
         const path = (slot.source orelse return error.OutOfMemory).path;
         const name = path[4 .. path.len - 3];
         try available.put(scratch, name, slot);
-        if (focus == null or eq(name, focus.?) or scope == .completion) try sources.append(scratch, (try Declarations.local(slot, root, fileUri)).file.mod);
+        if (focus == null or eq(name, focus.?) or all_decls) try sources.append(scratch, (try Declarations.local(slot, root, fileUri)).file.mod);
     }
     if (sources.items.len == 0) return error.NoSource;
     const target = if (focus) |name| (available.get(name) orelse return error.NoSource).navigation.? else null;
@@ -494,7 +544,7 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
         idx.a = undefined;
         return idx;
     }
-    if (target != null and scope != .completion) {
+    if (target != null and !all_decls) {
         // Unused imports need only module locations. Type queries also
         // need transitive imports for types exposed by public signatures.
         var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -520,7 +570,7 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
             try addModule(&idx, file);
         }
     }
-    const needs_c = scope == .workspace or scope == .completion or for (sources.items) |mod| {
+    const needs_c = scope == .workspace or all_decls or for (sources.items) |mod| {
         for (mod.imports) |imp| {
             if (std.mem.startsWith(u8, imp.name, "c/") or eq(imp.name, "sqlite") or eq(imp.name, "raylib") or eq(imp.name, "flint/lookup")) break;
         } else continue;
@@ -528,7 +578,7 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
     } else false;
     const libs: []const c.Library = if (!needs_c) &.{} else if (project.parseManifest(&d, manifest_text)) |manifest| c.load(a, &d, manifest.libraries, &session.cache) catch &.{} else |_| &.{};
     const modules = if (foreign.resolve(a, &d, sources.items, libs, &session.embedded)) |bindings| bindings.modules else |_| sources.items;
-    if (scope == .typed or scope == .workspace or (implicit and scope != .direct)) {
+    if (scope == .typed or scope == .actions or scope == .workspace or (implicit and scope != .direct)) {
         _ = specialize.analyze(scratch, &d, modules, &idx.inferred, focus) catch |err| if (err != error.InvalidProgram) return err;
     }
     for (modules, 0..) |resolved, i| {

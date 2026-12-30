@@ -19,8 +19,10 @@ import syntax
 // Values use the checker's qualified names. A separate namespace keeps
 // type Box distinct from its constructor Box. Locals belong to a binding
 // site, not to the spelling of the variable or its enclosing function.
-pub type Role { Definition(String, Int, spans.Span, String, inferred: Bool) Read Call(String) Compare Owned(String) Visible(Dict(String, String)) }
-pub type Site { Site(String, spans.Span, Role, core.Ty) }
+pub type Role { Definition(String, Int, spans.Span, String, inferred: Bool) Read Call(String) Compare Owned(String) Visible }
+// Persistent scopes are shared by sites. A binding sees the environment
+// before it is introduced, so rename can check both directions of capture.
+pub type Site { Site(String, spans.Span, Role, core.Ty, Dict(String, String)) }
 pub type File { File(String, String, List(Site), List(spans.Span)) }
 type Context { Context(headers.Scope, spans.Layout, String, Dict(Int, core.Expr)) }
 type Scope { Scope(Dict(String, String), List(Site)) }
@@ -60,7 +62,7 @@ fn ref(ctx: Context, acc: List(Site), t: syntax.Ref) -> List(Site) {
     syntax.Callback(_, _, _, args, ret) -> ref(ctx, list.fold(args, acc, fn(a, x) { ref(ctx, a, x) }), ret)
     syntax.Named(at, name, args) -> case ctx { Context(_, layout, _, _) -> {
       let id = global(ctx, at, name)
-      let site = Site(string.concat(":", id), spans.name(layout, at, name), Read, core.Con(id, []))
+      let site = Site(string.concat(":", id), spans.name(layout, at, name), Read, core.Con(id, []), dict.new(key.string()))
       list.fold(args, [site, ..acc], fn(a, x) { ref(ctx, a, x) })
     } }
   }
@@ -76,7 +78,7 @@ fn bind(ctx: Context, scope: Scope, at: syntax.Loc, name: String, t: core.Ty, in
     _ -> case scope { Scope(names, sites) -> case ctx { Context(_, layout, owner, _) -> {
       let id = owner |> string.concat("#") |> string.concat(int.to_string(spans.key_at(at)))
       let range = spans.name(layout, at, name)
-      Scope(dict.insert(names, name, id), [Site(id, range, Definition(name, 13, range, "", inferred), t), ..sites])
+      Scope(dict.insert(names, name, id), [Site(id, range, Definition(name, 13, range, "", inferred), t, names), ..sites])
     } } }
   }
 }
@@ -126,7 +128,7 @@ fn occurrence(ctx: Context, names: Dict(String, String), sites: List(Site), at: 
         Ok(x) -> ownership(x, role)
         _ -> role
       }
-      [Site(id, spans.name(layout, at, name), use_role, t), ..sites]
+      [Site(id, spans.name(layout, at, name), use_role, t, names), ..sites]
     } }
   }
 }
@@ -173,7 +175,7 @@ fn branches(ctx: Context, names: Dict(String, String), sites: List(Site), arms: 
 fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
   case scope { Scope(names, sites) -> case e {
     syntax.Name(at, name) -> case ctx {
-      Context(_, _, "", _) -> [Site(name, spans.Span(0, 0, 0, 0), Visible(names), unknown()), ..sites]
+      Context(_, _, "", _) -> [Site(name, spans.Span(0, 0, 0, 0), Visible, unknown(), names), ..sites]
       _ -> occurrence(ctx, names, sites, at, name, Read)
     }
     syntax.Call(at, name, args) -> case ctx { Context(_, _, owner, _) -> {
@@ -218,11 +220,11 @@ pub fn locals(f: syntax.Function, marker: String) -> List(String) {
     let ctx = Context(headers.Scope("", empty), spans.read(""), "", dict.new(key.int()))
     let sites = visit(ctx, parameters(ctx, Scope(empty, []), ps, []), body)
     let names = list.fold_right(sites, empty, fn(acc, site) { case site {
-      Site(name, _, Visible(env), _) -> case name == marker { True -> env False -> acc }
+      Site(name, _, Visible, _, env) -> case name == marker { True -> env False -> acc }
       _ -> acc
     } })
     list.fold(sites, [], fn(acc, site) { case site {
-      Site(id, _, Definition(name, _, _, _, _), _) -> case dict.get(names, name) {
+      Site(id, _, Definition(name, _, _, _, _), _, _) -> case dict.get(names, name) {
         Ok(current) -> case id == current { True -> [name, ..acc] False -> acc }
         _ -> acc
       }
@@ -233,7 +235,7 @@ pub fn locals(f: syntax.Function, marker: String) -> List(String) {
 
 fn definition(layout: spans.Layout, at: syntax.Loc, id: String, name: String, kind: Int, t: core.Ty) -> Site {
   let selection = spans.name(layout, at, name)
-  Site(id, selection, Definition(name, kind, spans.extent(layout, at, selection), spans.docs(layout, at), False), t)
+  Site(id, selection, Definition(name, kind, spans.extent(layout, at, selection), spans.docs(layout, at), False), t, dict.new(key.string()))
 }
 
 fn file(uri: String, text: String, m: syntax.Module, index: headers.Index) -> File {

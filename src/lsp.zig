@@ -11,6 +11,7 @@ const eql = std.mem.eql;
 const heap = std.heap.c_allocator;
 
 const nav = @import("lsp_navigation.zig");
+const actions = @import("actions.zig");
 const Position = flint.navigation.Position;
 const Related = struct { location: flint.navigation.Location, message: Str };
 fn explain(a: Allocator, message: Str) !Str {
@@ -312,9 +313,28 @@ fn update(io: std.Io, a: Allocator, input: *std.Io.Reader, w: *Writer, projects:
     }
 }
 
-const TextEdit = struct { range: flint.navigation.Range, newText: Str };
+fn codeActions(a: Allocator, projects: *Projects, raw: Value) ![]const actions.Action {
+    const params = std.json.parseFromValueLeaky(struct {
+        textDocument: struct { uri: Str },
+        range: flint.navigation.Range,
+        context: struct { only: ?[]const Str = null } = .{},
+    }, a, raw, .{ .ignore_unknown_fields = true }) catch return &.{};
+    const path = wire.filePath(a, params.textDocument.uri) catch return &.{};
+    const absolute = try std.fs.path.resolveAlloc(a, &.{path});
+    var dir = std.fs.path.dirname(absolute);
+    while (dir) |root| : (dir = std.fs.path.dirname(root)) {
+        const project = projects.getPtr(root) orelse continue;
+        const relative = std.mem.trimStart(u8, absolute[root.len..], "/");
+        if (!project.docs.contains(relative) or !std.mem.endsWith(u8, relative, ".fl")) return &.{};
+        const name = relative[4 .. relative.len - 3];
+        const idx = project.index(root, a, name, .actions) catch return &.{};
+        const file = idx.files.get(name) orelse return &.{};
+        return @import("refactor.zig").collect(a, idx, file, params.range, params.context.only);
+    }
+    return &.{};
+}
 
-fn formatting(a: Allocator, projects: *const Projects, raw: Value) ![]const TextEdit {
+fn formatting(a: Allocator, projects: *const Projects, raw: Value) ![]const actions.Edit {
     const params = std.json.parseFromValueLeaky(Params, a, raw, .{ .ignore_unknown_fields = true }) catch return &.{};
     const path = wire.filePath(a, params.textDocument.uri) catch return &.{};
     const absolute = try std.fs.path.resolveAlloc(a, &.{path});
@@ -335,7 +355,7 @@ fn formatting(a: Allocator, projects: *const Projects, raw: Value) ![]const Text
             start = i + 1;
             if (doc.text[i] == '\r' and start < doc.text.len and doc.text[start] == '\n') start += 1;
         }
-        const edits = try a.alloc(TextEdit, 1);
+        const edits = try a.alloc(actions.Edit, 1);
         edits[0] = .{ .newText = formatted, .range = .{
             .start = .{ .line = 0, .character = 0 },
             .end = .{ .line = line, .character = try std.unicode.calcUtf16LeLen(doc.text[start..]) },
@@ -415,6 +435,8 @@ pub fn serve(io: std.Io) !u8 {
                     .documentHighlightProvider = true,
                     .documentSymbolProvider = true,
                     .documentFormattingProvider = true,
+                    .renameProvider = .{ .prepareProvider = true },
+                    .codeActionProvider = .{ .codeActionKinds = .{ "quickfix", "refactor.extract", "refactor.rewrite" } },
                     .workspaceSymbolProvider = true,
                     .callHierarchyProvider = true,
                     .foldingRangeProvider = true,
@@ -426,6 +448,9 @@ pub fn serve(io: std.Io) !u8 {
             } else if (eql(u8, method, "shutdown")) {
                 state = .shutdown;
                 try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = null });
+            } else if (eql(u8, method, "textDocument/codeAction")) {
+                const result = try codeActions(a, &projects, msg.object.get("params") orelse .null);
+                try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = result });
             } else if (eql(u8, method, "textDocument/formatting")) {
                 const edits = try formatting(a, &projects, msg.object.get("params") orelse .null);
                 try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = edits });

@@ -192,6 +192,71 @@ class LanguageServer(unittest.TestCase):
         self.diagnostics(main, 2)
         return main, caller, dep, callee
 
+    def actions(self, path, source, selected, kind):
+        result = self.request('textDocument/codeAction', textDocument={'uri': path.as_uri()},
+                              range=token(source, selected), context={'diagnostics': [], 'only': [kind]})
+        self.assertTrue(all(action['kind'] == kind for action in result), result)
+        return {action['title']: action['edit']['changes'][path.as_uri()] for action in result}
+
+    def test_quick_fixes(self):
+        main = self.src / 'main.fl'
+        (self.src / 'price.fl').write_text('pub fn tax() -> Int { 42 }')
+        cases = [
+            ('pub fn main() -> Int { price.tax() }', 'tax', 'Import price', 'import price'),
+            ('import flint/list\npub fn main() -> Int { 0 }', 'list', 'Remove unused import flint/list', ''),
+            ('pub fn main() -> Int { case True { True -> 3 } }', 'case', 'Add missing case arms', 'False ->'),
+            ('pub fn main() -> Int { missing(2) }', 'missing', 'Create function missing', 'fn missing('),
+            ('fn read(t: Thing) -> Int { 1 }\npub fn main() -> Int { 0 }', 'Thing', 'Create type Thing', 'type Thing'),
+        ]
+        self.open(main, 1, 'pub fn main() -> Int { 0 }')
+        for version, (source, word, title, expected) in enumerate(cases, 2):
+            with self.subTest(title=title):
+                self.change(main, version, source)
+                edit, = self.actions(main, source, word, 'quickfix')[title]
+                if expected:
+                    self.assertIn(expected, edit['newText'])
+                else:
+                    self.assertEqual(edit['newText'], '')
+                    self.assertEqual(edit['range'], {'start': {'line': 0, 'character': 0},
+                                                     'end': {'line': 1, 'character': 0}})
+        self.assertFalse(main.exists())
+
+    def test_rewrite_signature_and_calls(self):
+        self.assertIn('refactor.rewrite', self.caps['codeActionProvider']['codeActionKinds'])
+        main = self.src / 'main.fl'
+        nested = 'sub(inc(8), inc(2))'
+        source = ('fn inc(x) { x + 1 }\nfn sub(a: Int, b: Int) -> Int { a - b }\n'
+                  'pub fn main() -> Int { let label = "🪨" let n = ' + nested + ' let m = 2 n + m }')
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        for name, after, value in [('inc', 'inc(x)', ' -> Int'), ('x', 'x', ': Int')]:
+            end = token(source, after)['end']
+            self.assertEqual(self.actions(main, source, name, 'refactor.rewrite')['Add inferred type annotation'],
+                             [{'range': {'start': end, 'end': end}, 'newText': value}])
+        self.assertEqual(self.actions(main, source, 'sub', 'refactor.rewrite'), {})
+        self.assertEqual(self.actions(main, source, nested, 'refactor.rewrite')['Convert to pipeline'],
+                         [{'range': token(source, nested), 'newText': 'inc(8) |> sub(inc(2))'}])
+        pipe = '8 |> inc |> sub(inc(2))'
+        source = source.replace(nested, pipe)
+        self.change(main, 2, source)
+        self.assertEqual(self.actions(main, source, pipe, 'refactor.rewrite')['Convert to nested calls'],
+                         [{'range': token(source, pipe), 'newText': nested}])
+        self.assertEqual(self.actions(main, source, 'inc |> sub(inc(2))', 'refactor.rewrite'), {})
+
+    def test_extract_expression(self):
+        main = self.src / 'main.fl'
+        source = 'pub fn main() -> Int { let extracted = 3 let x = 5 extracted + x * 2 }\n'
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        self.assertEqual(self.actions(main, source, 'extracted + x', 'refactor.extract'), {})
+        edits = self.actions(main, source, 'x * 2', 'refactor.extract')
+        self.assertIn('let extracted2 = x * 2', edits['Extract binding'][0]['newText'])
+        call, helper = edits['Extract function']
+        self.assertEqual(call, {'range': token(source, 'x * 2'), 'newText': 'extracted2(x)'})
+        self.assertIn('fn extracted2(x)', helper['newText'])
+        self.change(main, 2, source.replace('x * 2', call['newText']) + helper['newText'])
+        self.diagnostics(main, 2)
+
     def test_navigation_capabilities(self):
         for name in ('hover', 'definition', 'typeDefinition', 'references', 'documentHighlight',
                      'documentSymbol', 'workspaceSymbol', 'callHierarchy', 'foldingRange'):
@@ -287,6 +352,60 @@ class LanguageServer(unittest.TestCase):
         bands = [token(caller, 'band', i) for i in range(3)]
         highlights = self.at('documentHighlight', main, bands[0])
         self.assertCountEqual([h['range'] for h in highlights], bands)
+
+    def test_rename_workspace(self):
+        self.assertEqual(self.caps['renameProvider'], {'prepareProvider': True})
+        main, caller, dep, callee = self.navigation_project()
+        call = token(caller, 'score', 1)
+        self.assertEqual(self.at('prepareRename', main, call), {'range': call, 'placeholder': 'score'})
+        edits = self.at('rename', main, call, newName='rate_2')['changes']
+        self.assertEqual(set(edits), {main.as_uri(), dep.as_uri()})
+        self.assertEqual(edits[dep.as_uri()], [{'range': token(callee, 'score'), 'newText': 'rate_2'}])
+        self.assertCountEqual(edits[main.as_uri()], [
+            {'range': token(caller, 'score', i), 'newText': 'rate_2'} for i in range(2)])
+        for name in ('', '_', 'fn', 'Other', '3bad', 'a.b', 'x ', 'café', 'choose'):
+            with self.subTest(newName=name):
+                self.assertIsNone(self.at('rename', main, call, newName=name))
+        self.assertIsNone(self.at('prepareRename', main, token(caller, 'price')))
+
+    def test_rename_shadowing(self):
+        main = self.src / 'main.fl'
+        source = ('import flint/string\nfn add(value: Int) -> Int { value + 1 }\n'
+                  'pub fn main() -> Int {\n  let note = string.concat("value", "!")\n'
+                  '  let value = 3\n  let total = add(value)\n'
+                  '  let value = value + total\n  value // value\n}\n')
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        binding = token(source, 'value', 3)
+        edits = self.at('rename', main, binding, newName='initial')['changes']
+        self.assertEqual(set(edits), {main.as_uri()})
+        self.assertCountEqual(edits[main.as_uri()], [
+            {'range': token(source, 'value', i), 'newText': 'initial'} for i in (3, 4, 6)])
+        for span, name in [(binding, 'total'), (binding, 'add'), (token(source, 'total'), 'value'),
+                           (token(source, 'add'), 'value'), (token(source, 'concat'), 'combine')]:
+            with self.subTest(span=span, name=name):
+                self.assertIsNone(self.at('rename', main, span, newName=name))
+        self.assertIsNone(self.at('prepareRename', main, token(source, 'concat')))
+
+    def test_rename_type_and_constructor(self):
+        dep = self.src / 'wrap.fl'
+        body = 'pub type Box { Box(Int) Empty }\npub fn make() -> Box { Box(3) }\n'
+        dep.write_text(body)
+        main = self.src / 'main.fl'
+        source = ('import wrap\nfn read(box: wrap.Box) -> Int {\n'
+                  '  case box { wrap.Box(num) -> num wrap.Empty -> 0 }\n}\n'
+                  'pub fn main() -> Int { read(wrap.make()) }\n')
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        for i, invalid in [(0, 'List'), (1, 'Empty')]:
+            with self.subTest(index=i):
+                site = token(source, 'Box', i)
+                edits = self.at('rename', main, site, newName='Crate')['changes']
+                self.assertEqual(edits[main.as_uri()], [{'range': site, 'newText': 'Crate'}])
+                self.assertCountEqual(edits[dep.as_uri()], [
+                    {'range': token(body, 'Box', j), 'newText': 'Crate'} for j in (i, i + 2)])
+                self.assertIsNone(self.at('rename', main, site, newName=invalid))
+                self.assertIsNone(self.at('rename', main, site, newName='crate'))
 
     def test_symbols_and_folding(self):
         _, _, dep, callee = self.navigation_project()

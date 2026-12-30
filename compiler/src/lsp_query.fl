@@ -1,5 +1,6 @@
 import core
 import editor_path
+import flint/bytes
 import flint/dict
 import flint/int
 import flint/key
@@ -8,6 +9,7 @@ import flint/string
 import flint/writer
 import headers
 import json
+import lexer
 import navigation
 import spans
 
@@ -19,6 +21,8 @@ pub fn supported(method: String) -> Bool {
     "textDocument/definition" -> True
     "textDocument/typeDefinition" -> True
     "textDocument/references" -> True
+    "textDocument/prepareRename" -> True
+    "textDocument/rename" -> True
     "textDocument/documentHighlight" -> True
     "textDocument/documentSymbol" -> True
     "workspace/symbol" -> True
@@ -92,7 +96,7 @@ fn in_module(files: List(navigation.File), owner: String, id: String) -> Found {
     [navigation.File(uri, name, sites, _), ..rest] -> case name == owner {
       False -> in_module(rest, owner, id)
       True -> list.fold(sites, Missing, fn(acc, site) { case site {
-        navigation.Site(n, _, navigation.Definition(_, _, _, _, _), _) -> case n == id { True -> Found(uri, site) False -> acc }
+        navigation.Site(n, _, navigation.Definition(_, _, _, _, _), _, _) -> case n == id { True -> Found(uri, site) False -> acc }
         _ -> acc
       } })
     }
@@ -100,12 +104,12 @@ fn in_module(files: List(navigation.File), owner: String, id: String) -> Found {
 }
 
 fn locate(target: Found) -> String {
-  case target { Found(uri, navigation.Site(_, s, _, _)) -> location(uri, s) _ -> "null" }
+  case target { Found(uri, navigation.Site(_, s, _, _, _)) -> location(uri, s) _ -> "null" }
 }
 
 fn hover(target: Found, selection: spans.Span, actual: core.Ty) -> String {
   case target {
-    Found(_, navigation.Site(_, _, navigation.Definition(name, kind, _, doc, _), t)) -> {
+    Found(_, navigation.Site(_, _, navigation.Definition(name, kind, _, doc, _), t, _)) -> {
       let detail = case kind {
         10 -> string.concat("type ", name)
         12 -> case t {
@@ -133,7 +137,7 @@ fn symbol(name: String, kind: Int, full: spans.Span, selection: spans.Span, uri:
 
 fn item(target: Found) -> String {
   case target {
-    Found(uri, navigation.Site(_, s, navigation.Definition(name, 12, full, _, _), _)) -> symbol(name, 12, full, s, uri)
+    Found(uri, navigation.Site(_, s, navigation.Definition(name, 12, full, _, _), _, _)) -> symbol(name, 12, full, s, uri)
     _ -> ""
   }
 }
@@ -141,7 +145,7 @@ fn item(target: Found) -> String {
 fn symbols(files: List(navigation.File), workspace: Bool, query: String) -> String {
   array(list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, owner, sites, _) -> {
     list.fold_right(sites, acc, fn(out, site) { case site {
-      navigation.Site(_, s, navigation.Definition(name, kind, full, _, _), _) -> case kind {
+      navigation.Site(_, s, navigation.Definition(name, kind, full, _, _), _, _) -> case kind {
         13 -> out
         _ -> case workspace {
           False -> [symbol(name, kind, full, s, ""), ..out]
@@ -159,7 +163,7 @@ fn symbols(files: List(navigation.File), workspace: Bool, query: String) -> Stri
 
 fn references(files: List(navigation.File), id: String, include: Bool, highlight: Bool) -> String {
   array(list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, _, sites, _) -> {
-    list.fold_right(sites, acc, fn(out, site) { case site { navigation.Site(n, s, role, _) -> case id == n {
+    list.fold_right(sites, acc, fn(out, site) { case site { navigation.Site(n, s, role, _, _) -> case id == n {
       False -> out
       True -> {
         let decl = case role { navigation.Definition(_, _, _, _, _) -> True _ -> False }
@@ -172,13 +176,105 @@ fn references(files: List(navigation.File), id: String, include: Bool, highlight
   } } }))
 }
 
+fn valid_name(name: String, kind: Int) -> Bool {
+  case lexer.scan(bytes.from_string(name)) {
+    lexer.Cursor(lexer.Token("name", word, _, _, _), _, _, _, _) -> case word == name {
+      False -> False
+      True -> case kind {
+        10 -> case name {
+          "Int" -> False "String" -> False "Bool" -> False "Nil" -> False "Result" -> False
+          "List" -> False "Key" -> False "Dict" -> False "Trie" -> False "Set" -> False "Array" -> False
+          _ -> headers.upper(name)
+        }
+        22 -> case name {
+          "True" -> False "False" -> False "Nil" -> False "Ok" -> False "Error" -> False
+          _ -> headers.upper(name)
+        }
+        _ -> case name { "_" -> False _ -> headers.upper(name) == False }
+      }
+    }
+    _ -> False
+  }
+}
+
+// Check only the declaring module. References in other files always
+// require qualification and are unaffected by their local environments.
+fn safe(sites: List(navigation.Site), id: String, old: String, kind: Int, name: String) -> Bool {
+  let count = list.fold(sites, 0, fn(n, site) { case site {
+    navigation.Site(other, _, navigation.Definition(_, _, _, _, _), _, _) -> case other == id { True -> n + 1 False -> n }
+    _ -> n
+  } })
+  case count {
+    1 -> case name == old {
+      True -> True
+      False -> list.fold(sites, True, fn(ok, site) { case ok {
+        False -> False
+        True -> case site { navigation.Site(other, _, role, _, names) -> case other == id {
+          True -> case dict.get(names, name) { Ok(_) -> False _ -> True }
+          False -> case role {
+            navigation.Definition(label, k, _, _, _) -> case label == name {
+              False -> True
+              True -> case kind {
+                13 -> case k {
+                  12 -> False
+                  13 -> case dict.get(names, old) { Ok(active) -> active != id _ -> True }
+                  _ -> True
+                }
+                _ -> k != kind
+              }
+            }
+            _ -> True
+          }
+        } }
+      } })
+    }
+    _ -> False
+  }
+}
+
+fn changes(files: List(navigation.File), id: String, name: String) -> String {
+  let text = json.quote(name)
+  let groups = list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, _, sites, _) -> {
+    let edits = list.fold_right(sites, [], fn(out, site) { case site { navigation.Site(n, s, _, _, _) -> case n == id {
+      True -> [join(["{\"range\":", range(s), ",\"newText\":", text, "}"]), ..out]
+      False -> out
+    } } })
+    case edits { [] -> acc _ -> [join([json.quote(uri), ":", array(edits)]), ..acc] }
+  } } })
+  join(["{\"changes\":{", separated(groups, ","), "}}"])
+}
+
+fn rename(files: List(navigation.File), id: String, s: spans.Span, preparing: Bool, params: json.Value) -> String {
+  let owner = owner_of(id)
+  case string.starts_with(owner, "flint/") {
+    True -> "null"
+    False -> case definition(files, id) {
+      Found(uri, navigation.Site(_, _, navigation.Definition(old, kind, _, _, _), _, _)) -> {
+        let name = case preparing { True -> old False -> case json.get(params, "newName") { json.Text(x) -> x _ -> "" } }
+        let sites = list.fold(files, [], fn(acc, f) { case f { navigation.File(u, _, xs, _) -> case u == uri { True -> xs False -> acc } } })
+        case valid_name(name, kind) {
+          False -> "null"
+          True -> case safe(sites, id, old, kind, name) {
+            False -> "null"
+            True -> case preparing {
+              True -> join(["{\"range\":", range(s), ",\"placeholder\":", json.quote(old), "}"])
+              False -> changes(files, id, name)
+            }
+          }
+        }
+      }
+      _ -> "null"
+    }
+  }
+}
+
 // LSP groups all call sites for one directed edge in fromRanges. Those
 // ranges always belong to the caller, even on an outgoing request.
 type Edges { Edges(List(String), Dict(String, List(String))) }
 fn calls(files: List(navigation.File), id: String, incoming: Bool) -> String {
   let edges = list.fold(files, Edges([], dict.new(key.string())), fn(acc, f) { case f { navigation.File(_, _, sites, _) -> {
     list.fold(sites, acc, fn(out, site) { case site {
-      navigation.Site(callee, s, navigation.Call(caller), _) -> {
+      navigation.Site(callee, s, navigation.Call(caller), _, _) -> {
         let match = case incoming { True -> callee False -> caller }
         let other = case incoming { True -> caller False -> callee }
         case match == id {
@@ -215,8 +311,8 @@ fn merge(xs: List(navigation.Site), ys: List(navigation.Site), rev: List(navigat
     [] -> list.fold(rev, ys, fn(a, s) { [s, ..a] })
     [x, ..xt] -> case ys {
       [] -> list.fold(rev, xs, fn(a, s) { [s, ..a] })
-      [y, ..yt] -> case x { navigation.Site(_, spans.Span(l, c, _, _), _, _) -> case y {
-        navigation.Site(_, spans.Span(row, col, _, _), _, _) -> case before(l, c, row, col) {
+      [y, ..yt] -> case x { navigation.Site(_, spans.Span(l, c, _, _), _, _, _) -> case y {
+        navigation.Site(_, spans.Span(row, col, _, _), _, _, _) -> case before(l, c, row, col) {
           True -> merge(xt, ys, [x, ..rev])
           False -> merge(xs, yt, [y, ..rev])
         }
@@ -251,7 +347,7 @@ fn token_kind(id: String) -> Int {
 type Tokens { Tokens(Int, Int, Int, List(String)) }
 fn tokens(sites: List(navigation.Site)) -> String {
   let result = list.fold(sites, Tokens(0, 0, 0, []), fn(acc, site) { case acc {
-    Tokens(row, col, last, rev) -> case site { navigation.Site(id, spans.Span(l, c, _, end), role, _) -> {
+    Tokens(row, col, last, rev) -> case site { navigation.Site(id, spans.Span(l, c, _, end), role, _, _) -> {
       let kind = token_kind(id)
       case before(l, c, row, last) { True -> acc False -> case kind {
         -1 -> acc
@@ -274,7 +370,7 @@ fn hints(sites: List(navigation.Site), bounds: json.Value) -> String {
   let b = number(json.get(start, "character"))
   let x = number(json.get(end, "line"))
   let y = number(json.get(end, "character"))
-  array(list.fold_right(sites, [], fn(acc, site) { case site { navigation.Site(_, spans.Span(l, c, _, stop), role, t) -> {
+  array(list.fold_right(sites, [], fn(acc, site) { case site { navigation.Site(_, spans.Span(l, c, _, stop), role, t, _) -> {
     let col = case role { navigation.Owned(_) -> c _ -> stop }
     case before(l, col, a, b) { True -> acc False -> case before(l, col, x, y) {
       False -> acc
@@ -293,7 +389,7 @@ fn hints(sites: List(navigation.Site), bounds: json.Value) -> String {
 fn at(sites: List(navigation.Site), position: json.Value) -> Found {
   let line = number(json.get(position, "line"))
   let col = number(json.get(position, "character"))
-  list.fold(sites, Missing, fn(acc, site) { case site { navigation.Site(_, spans.Span(l, start, _, end), _, _) ->
+  list.fold(sites, Missing, fn(acc, site) { case site { navigation.Site(_, spans.Span(l, start, _, end), _, _, _) ->
     case line == l { False -> acc True -> case col < start { True -> acc False -> case col < end { True -> Found("", site) False -> acc } } }
   } })
 }
@@ -310,7 +406,8 @@ pub fn searches_calls(method: String) -> Bool {
 // Local requests need just one file. A qualified definition or hover also
 // needs the declaring module. Only global searches need every body.
 pub fn prepare(snapshot: navigation.Snapshot, owner: String, method: String, params: json.Value) -> navigation.Snapshot {
-  case case searches_calls(method) { True -> True False -> method == "workspace/symbol" } {
+  let whole = case method { "workspace/symbol" -> True "textDocument/rename" -> True _ -> searches_calls(method) }
+  case whole {
     True -> navigation.all(snapshot)
     False -> {
       let local = navigation.load(snapshot, owner)
@@ -322,7 +419,7 @@ pub fn prepare(snapshot: navigation.Snapshot, owner: String, method: String, par
           } })
           case hit {
             Missing -> local
-            Found(_, navigation.Site(id, _, _, t)) -> {
+            Found(_, navigation.Site(id, _, _, t, _)) -> {
               let target = navigation.load(local, owner_of(id))
               case method {
                 "textDocument/typeDefinition" -> case target { navigation.Snapshot(_, _, _, _, loaded) ->
@@ -339,7 +436,7 @@ pub fn prepare(snapshot: navigation.Snapshot, owner: String, method: String, par
 }
 
 fn actual(files: List(navigation.File), id: String, t: core.Ty) -> core.Ty {
-  case t { core.Var("") -> case definition(files, id) { Found(_, navigation.Site(_, _, _, decl)) -> decl _ -> t } _ -> t }
+  case t { core.Var("") -> case definition(files, id) { Found(_, navigation.Site(_, _, _, decl, _)) -> decl _ -> t } _ -> t }
 }
 
 fn query(method: String, params: json.Value, files: List(navigation.File), file: navigation.File, position: json.Value) -> String {
@@ -352,7 +449,9 @@ fn query(method: String, params: json.Value, files: List(navigation.File), file:
     } }))
     _ -> case at(sites, position) {
         Missing -> "null"
-        Found(_, navigation.Site(id, s, _, t)) -> case method {
+        Found(_, navigation.Site(id, s, _, t, _)) -> case method {
+          "textDocument/prepareRename" -> rename(files, id, s, True, params)
+          "textDocument/rename" -> rename(files, id, s, False, params)
           "textDocument/definition" -> locate(definition(files, id))
           "textDocument/typeDefinition" -> locate(definition(files, type_id(actual(files, id, t))))
           "textDocument/hover" -> hover(definition(files, id), s, t)

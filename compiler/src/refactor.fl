@@ -1,0 +1,145 @@
+import actions
+import core
+import editor
+import extract
+import flint/bytes
+import flint/list
+import flint/string
+import json
+import lexer
+import lsp_query
+import navigation
+import pipeline
+import quickfix
+import spans
+import syntax
+
+fn wants(only: json.Value, kind: String) -> Bool {
+  case only {
+    json.Items(names) -> list.fold(names, False, fn(found, item) { case item {
+      json.Text(prefix) -> case prefix == kind {
+        True -> True
+        False -> case string.starts_with(kind, string.concat(prefix, ".")) { True -> True False -> found }
+      }
+      _ -> found
+    } })
+    _ -> True
+  }
+}
+
+pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, file: String, text: String, params: json.Value, stdlib: List(syntax.Module)) -> String {
+  let range = json.get(params, "range")
+  let from = json.get(range, "start")
+  let to = json.get(range, "end")
+  let a = lsp_query.number(json.get(from, "line"))
+  let b = lsp_query.number(json.get(from, "character"))
+  let c = lsp_query.number(json.get(to, "line"))
+  let d = lsp_query.number(json.get(to, "character"))
+  let start = actions.offset(text, a, b)
+  let end = actions.offset(text, c, d)
+  let valid = case start >= 0 { True -> end >= start False -> False }
+  case valid {
+    False -> "[]"
+    True -> {
+      let selection = spans.Span(a, b, c, d)
+      let only = json.get(json.get(params, "context"), "only")
+      let fixes = case wants(only, "quickfix") {
+        True -> quickfix.collect(files, cache, uri, file, text, selection, stdlib)
+        False -> []
+      }
+      let rewrites = case wants(only, "refactor.rewrite") {
+        False -> fixes
+        True -> case start == end {
+          True -> annotation(files, uri, text, a, b, fixes)
+          False -> annotation(files, uri, text, a, b, pipeline.convert(uri, text, selection, start, end, fixes))
+        }
+      }
+      case case start < end { True -> wants(only, "refactor.extract") False -> False } {
+        False -> lsp_query.array(rewrites)
+        True -> lsp_query.array(list.fold(extract.collect(files, uri, file, text, selection), rewrites, fn(xs, x) { [x, ..xs] }))
+      }
+    }
+  }
+}
+
+// Only print concrete types that need no new imports or callback contracts.
+fn concrete(t: core.Ty) -> String {
+  case t {
+    core.Con(name, args) -> case string.find(name, ".") {
+      Ok(_) -> ""
+      Error(_) -> case args {
+        [] -> name
+        _ -> {
+          let parts = list.map(args, concrete)
+          case list.fold(parts, False, fn(bad, x) { case x { "" -> True _ -> bad } }) {
+            True -> ""
+            False -> actions.join([name, "(", lsp_query.separated(parts, ", "), ")"])
+          }
+        }
+      }
+    }
+    _ -> ""
+  }
+}
+
+fn annotation(files: List(navigation.File), uri: String, text: String, line: Int, col: Int, edits: List(String)) -> List(String) {
+  list.fold(files, edits, fn(acc, f) { case f { navigation.File(path, _, sites, _) -> case path == uri {
+    False -> acc
+    True -> list.fold(sites, acc, fn(xs, site) { case site {
+      navigation.Site(_, spans.Span(l, a, _, b), navigation.Definition(_, kind, _, _, inferred), t, _) -> {
+        let hit = case line == l { False -> False True -> case col >= a { False -> False True -> col < b } }
+        case hit {
+          False -> xs
+          True -> {
+            let end = actions.offset(text, l, b)
+            let info = case kind {
+              12 -> case t { core.Fn(_, ret) -> concrete(ret) _ -> "" }
+              13 -> case inferred { True -> concrete(t) False -> "" }
+              _ -> ""
+            }
+            case info {
+              "" -> xs
+              _ -> {
+                let at = signature(lexer.scan(bytes.from_string(text)), end, kind, 0, 0, -1)
+                case at < 0 {
+                  True -> xs
+                  False -> {
+                    let value = string.concat(case kind { 12 -> " -> " _ -> ": " }, info)
+                    [actions.make("Add inferred type annotation", "refactor.rewrite", uri, [actions.Edit(actions.span(text, at, at), value)]), ..xs]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      _ -> xs
+    } })
+  } } })
+}
+
+// Let bindings and pattern variables have hints but no annotation syntax.
+fn signature(ts: lexer.Cursor, end: Int, kind: Int, braces: Int, depth: Int, close: Int) -> Int {
+  case ts {
+    lexer.Stopped(_) -> -1
+    lexer.Cursor(lexer.Token(_, word, _, _, _), _, i, _, _) -> case i <= end {
+      True -> {
+        let level = case word { "{" -> braces + 1 "}" -> braces - 1 _ -> braces }
+        signature(lexer.next(ts), end, kind, level, 0, -1)
+      }
+      False -> case braces {
+        0 -> case kind {
+          13 -> end
+          _ -> case close >= 0 {
+            True -> case word { "{" -> close _ -> -1 }
+            False -> {
+              let n = case word { "(" -> depth + 1 ")" -> depth - 1 _ -> depth }
+              signature(lexer.next(ts), end, kind, 0, n, case n { 0 -> i _ -> -1 })
+            }
+          }
+        }
+        _ -> -1
+      }
+    }
+  }
+}

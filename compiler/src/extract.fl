@@ -1,0 +1,228 @@
+import actions
+import flint/bytes
+import flint/dict
+import flint/int
+import flint/key
+import flint/list
+import flint/string
+import lexer
+import lsp_query
+import navigation
+import parser
+import source
+import spans
+import syntax
+
+// Each literal, qualified name and operator contributes one syntax node.
+// Count whole tokens only; grouping parentheses have no AST location.
+type Window { Window(Int, Int, Int) Invalid }
+
+fn scan(ts: lexer.Cursor, start: Int, end: Int, prev: String, kind: String, tight: Bool) -> Window {
+  case ts {
+    lexer.Stopped(_) -> Invalid
+    lexer.Cursor(_, _, after, _, _) -> {
+      let word = syntax.text(ts)
+      case after <= start {
+        True -> scan(syntax.rest(ts), start, end, word, syntax.kind(ts), after == start)
+        False -> {
+          // A tight -1 can start a statement. A helper name must also
+          // stay separate from a previous identifier or integer.
+          let bad = case prev {
+            "." -> True "|>" -> True
+            "-" -> case tight { True -> syntax.kind(ts) == "number" False -> False }
+            "case" -> tight
+            _ -> case kind {
+              "name" -> case tight { True -> True False -> word == "(" }
+              "number" -> tight
+              _ -> False
+            }
+          }
+          case bad {
+            True -> Invalid
+            False -> case after - string.byte_length(word) == start {
+              False -> Invalid
+              True -> tokens(ts, end, spans.key_at(syntax.loc(ts)), 0, 0, False)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn tokens(ts: lexer.Cursor, end: Int, first: Int, depth: Int, count: Int, member: Bool) -> Window {
+  case ts {
+    lexer.Stopped(_) -> Invalid
+    lexer.Cursor(_, _, after, _, _) -> {
+      let word = syntax.text(ts)
+      let level = case word {
+        "(" -> depth + 1 ")" -> depth - 1
+        "," -> case depth { 0 -> -1 _ -> depth }
+        "|>" -> -1 "[" -> -1 "]" -> -1 "{" -> -1 "}" -> -1
+        _ -> depth
+      }
+      let n = case word {
+        "(" -> count ")" -> count "," -> count "." -> count
+        _ -> case member { True -> count False -> count + 1 }
+      }
+      case level < 0 {
+        True -> Invalid
+        False -> case after < end {
+          True -> tokens(syntax.rest(ts), end, first, level, n, word == ".")
+          False -> case after == end {
+            False -> Invalid
+            True -> case level {
+              0 -> case word {
+                "." -> Invalid
+                _ -> case syntax.text(syntax.rest(ts)) {
+                  "." -> Invalid "(" -> Invalid
+                  // The parser synthesizes task indices at the task.all token.
+                  "{" -> case word {
+                    "all" -> Invalid "try_all" -> Invalid
+                    _ -> Window(first, spans.key_at(syntax.loc(ts)), n)
+                  }
+                  _ -> Window(first, spans.key_at(syntax.loc(ts)), n)
+                }
+              }
+              _ -> Invalid
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// A substring that parses in isolation need not be a subtree, e.g. a + b
+// in a + b * c. Only combine children wholly inside the selection.
+type Match { Found Outside Inside(Int) }
+
+fn combine(a: Match, b: Match) -> Match {
+  case a {
+    Found -> Found
+    Outside -> case b { Found -> Found _ -> Outside }
+    Inside(n) -> case b { Inside(m) -> Inside(n + m) _ -> b }
+  }
+}
+
+fn body(w: Window, params: List(syntax.Param), e: syntax.Expr) -> Match {
+  case params {
+    [] -> combine(Outside, visit(w, e))
+    [syntax.Param(_, _, False, False, _), ..rest] -> body(w, rest, e)
+    _ -> Outside
+  }
+}
+
+fn visit(w: Window, e: syntax.Expr) -> Match {
+  case w {
+    Invalid -> Outside
+    Window(first, last, count) -> {
+      let at = spans.key_at(syntax.expr_loc(e))
+      let node = case at < first { True -> Outside False -> case at > last { True -> Outside False -> Inside(1) } }
+      let result = case e {
+        // minInt is one node for two tokens, unlike ordinary negation.
+        syntax.Integer(_, -9223372036854775808) -> Outside
+        syntax.Binary(_, _, l, r) -> combine(node, combine(visit(w, l), visit(w, r)))
+        syntax.Neg(_, x) -> combine(node, visit(w, x))
+        syntax.Call(_, _, args) -> list.fold(args, node, fn(acc, arg) { combine(acc, visit(w, arg)) })
+        syntax.Unsafe(_, _) -> Outside
+        syntax.Lambda(_, ps, _, x) -> body(w, ps, x)
+        syntax.Block(_, stmts) -> list.fold(stmts, Outside, fn(acc, stmt) { case stmt {
+          syntax.Evaluate(_, x) -> combine(acc, visit(w, x))
+          syntax.Bind(_, _, x) -> combine(acc, visit(w, x))
+        } })
+        syntax.Match(_, subject, arms) -> list.fold(arms, combine(Outside, visit(w, subject)), fn(acc, arm) {
+          case arm { syntax.Arm(_, x) -> combine(acc, visit(w, x)) }
+        })
+        _ -> node
+      }
+      case result { Inside(n) -> case n == count { True -> Found False -> result } _ -> result }
+    }
+  }
+}
+
+fn selectable(w: Window, functions: List(syntax.Function)) -> Bool {
+  case functions {
+    [] -> False
+    [syntax.Function(_, _, _, _, ps, _, x), ..rest] -> case body(w, ps, x) {
+      Found -> True _ -> selectable(w, rest)
+    }
+  }
+}
+
+fn fresh(text: String, name: String, n: Int) -> String {
+  case string.find(text, name) {
+    Error(_) -> name
+    _ -> fresh(text, string.concat("extracted", int.to_string(n)), n + 1)
+  }
+}
+
+fn before(l: Int, c: Int, row: Int, col: Int) -> Bool {
+  case l == row { True -> c < col False -> l < row }
+}
+
+// The selected subtree introduces no bindings. Local references are free
+// variables, in first-use order. Globals stay in the same module.
+fn captures(sites: List(navigation.Site), selection: spans.Span) -> String {
+  let names = list.fold(sites, dict.new(key.string()), fn(acc, site) { case site {
+    navigation.Site(id, _, navigation.Definition(name, 13, _, _, _), _, _) -> dict.insert(acc, id, name)
+    _ -> acc
+  } })
+  let rev = list.fold(sites, [], fn(acc, site) { case site {
+    navigation.Site(id, spans.Span(l, c, r, d), _, _, _) -> case selection { spans.Span(a, b, x, y) -> {
+      let outside = case before(l, c, a, b) { True -> True False -> before(x, y, r, d) }
+      case outside {
+        True -> acc
+        False -> case dict.get(names, id) {
+          Error(_) -> acc
+          Ok(name) -> case list.fold(acc, False, fn(seen, s) { case seen { True -> True False -> s == name } }) {
+            True -> acc False -> [name, ..acc]
+          }
+        }
+      }
+    } }
+  } })
+  lsp_query.separated(list.reverse(rev), ", ")
+}
+
+fn edits(sites: List(navigation.Site), uri: String, text: String, selection: spans.Span, value: String) -> List(String) {
+  let name = fresh(text, "extracted", 2)
+  // A block at the original site never hoists a call past earlier arguments
+  // or evaluates an unchosen arm. A helper receives values, not expressions.
+  let block = actions.join(["{ let ", name, " = ", value, " ", name, " }"])
+  let call = actions.join([name, "(", captures(sites, selection), ")"])
+  let nl = case string.find(text, "\r\n") { Ok(_) -> "\r\n" _ -> "\n" }
+  let extra = case string.ends_with(text, "\n") { True -> "" False -> nl }
+  let helper = actions.join([extra, nl, "fn ", call, " { ", value, " }", nl])
+  let eof = actions.span(text, string.byte_length(text), string.byte_length(text))
+  [actions.make("Extract binding", "refactor.extract", uri, [actions.Edit(selection, block)]),
+    actions.make("Extract function", "refactor.extract", uri, [actions.Edit(selection, call), actions.Edit(eof, helper)])]
+}
+
+pub fn collect(files: List(navigation.File), uri: String, file: String, text: String, selection: spans.Span) -> List(String) {
+  case selection { spans.Span(a, b, c, d) -> {
+    let start = actions.offset(text, a, b)
+    let end = actions.offset(text, c, d)
+    case start < end {
+      False -> []
+      True -> case string.slice(text, start, end - start) {
+        Error(_) -> []
+        Ok(value) -> {
+          let data = bytes.from_string(text)
+          case scan(lexer.scan(data), start, end, "", "", False) {
+            Invalid -> []
+            w -> case parser.parse(source.Source(file, data)) {
+              Error(_) -> []
+              Ok(syntax.Module(_, _, _, functions)) -> case selectable(w, functions) {
+                False -> []
+                True -> list.fold(files, [], fn(acc, f) { case f { navigation.File(path, _, sites, _) -> case path == uri {
+                  True -> edits(sites, uri, text, selection, value) False -> acc
+                } } })
+              }
+            }
+          }
+        }
+      }
+    }
+  } }
+}

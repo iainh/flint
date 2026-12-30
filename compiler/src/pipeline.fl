@@ -1,0 +1,142 @@
+import actions
+import expr
+import flint/bytes
+import flint/string
+import lexer
+import parser
+import source
+import spans
+import syntax
+
+fn slice(text: String, a: Int, b: Int) -> String {
+  case string.slice(text, a, b - a) { Ok(s) -> s _ -> "" }
+}
+
+fn begin(ts: lexer.Cursor) -> Int {
+  case ts { lexer.Cursor(lexer.Token(_, word, _, _, _), _, i, _, _) -> i - string.byte_length(word) _ -> -1 }
+}
+
+fn seek(ts: lexer.Cursor, start: Int, prev: String) -> lexer.Cursor {
+  case ts {
+    lexer.Stopped(_) -> ts
+    lexer.Cursor(_, _, i, _, _) -> case i <= start {
+      True -> seek(lexer.next(ts), start, syntax.text(ts))
+      False -> case prev {
+        "{" -> ts "(" -> ts "[" -> ts "=" -> ts "->" -> ts "," -> ts
+        _ -> lexer.Stopped(syntax.peek(ts))
+      }
+    }
+  }
+}
+
+type Cut { Cut(Int, lexer.Cursor) }
+
+// Find separators at this depth only. The lexer skips punctuation in strings.
+fn split(ts: lexer.Cursor, end: Int, sep: String, depth: Int, last: Int) -> Cut {
+  case ts {
+    lexer.Stopped(_) -> Cut(last, ts)
+    lexer.Cursor(lexer.Token(_, word, _, _, _), _, i, _, _) -> {
+      let stop = case i > end { True -> True False -> case depth { 0 -> word == sep _ -> False } }
+      case stop {
+        True -> Cut(last, ts)
+        False -> {
+          let next = case word { "(" -> depth + 1 "[" -> depth + 1 "{" -> depth + 1
+            ")" -> depth - 1 "]" -> depth - 1 "}" -> depth - 1 _ -> depth }
+          split(lexer.next(ts), end, sep, next, i)
+        }
+      }
+    }
+  }
+}
+
+fn rewrite(text: String, ts: lexer.Cursor, end: Int, value: String) -> String {
+  let following = lexer.next(ts)
+  let last = case syntax.text(following) { "." -> lexer.next(following) _ -> ts }
+  case last {
+    lexer.Stopped(_) -> ""
+    lexer.Cursor(lexer.Token("name", _, _, _, _), _, i, _, _) -> {
+      let name = slice(text, begin(ts), i)
+      let open = lexer.next(last)
+      case i == end {
+        True -> case value { "" -> "" _ -> actions.join([name, "(", value, ")"]) }
+        False -> case syntax.text(open) {
+          "(" -> {
+            let args = lexer.next(open)
+            case split(args, end, ")", 0, -1) {
+              Cut(stop, lexer.Cursor(lexer.Token(_, ")", _, _, _), _, close, _, _)) -> case close == end {
+                False -> ""
+                True -> case value {
+                  "" -> case split(args, end - 1, ",", 0, -1) { Cut(first, comma) -> {
+                    let input = slice(text, begin(args), first)
+                    let rest = begin(lexer.next(comma))
+                    case input {
+                      "" -> ""
+                      _ -> case rest < stop {
+                        True -> actions.join([input, " |> ", name, "(", slice(text, rest, stop), ")"])
+                        False -> actions.join([input, " |> ", name])
+                      }
+                    }
+                  } }
+                  _ -> case stop < 0 {
+                    True -> actions.join([name, "(", value, ")"])
+                    False -> actions.join([name, "(", value, ", ", slice(text, begin(args), stop), ")"])
+                  }
+                }
+              }
+              _ -> ""
+            }
+          }
+          _ -> ""
+        }
+      }
+    }
+    _ -> ""
+  }
+}
+
+type Change { Change(String, String) Skip }
+
+fn chain(text: String, ts: lexer.Cursor, end: Int, value: String) -> Change {
+  case split(ts, end, "|>", 0, -1) { Cut(stop, after) -> {
+    let part = case stop == end {
+      True -> rewrite(text, ts, stop, value)
+      False -> case value { "" -> slice(text, begin(ts), stop) _ -> rewrite(text, ts, stop, value) }
+    }
+    case part {
+      "" -> Skip
+      _ -> case stop == end {
+        True -> case syntax.text(after) {
+          "}" -> Change(value, part) ")" -> Change(value, part) "]" -> Change(value, part)
+          "," -> Change(value, part) "let" -> Change(value, part) "use" -> Change(value, part)
+          _ -> Skip
+        }
+        False -> case syntax.text(after) { "|>" -> chain(text, lexer.next(after), end, part) _ -> Skip }
+      }
+    }
+  } }
+}
+
+pub fn convert(uri: String, text: String, selection: spans.Span, start: Int, end: Int, acc: List(String)) -> List(String) {
+  let input = slice(text, start, end)
+  let ts = seek(lexer.scan(bytes.from_string(text)), start, "")
+  let valid = case begin(ts) == start { False -> False True -> case string.find(input, "//") { Ok(_) -> False _ -> True } }
+  case valid {
+    False -> acc
+    True -> case expr.block(lexer.scan(bytes.from_string(actions.join(["{(", input, ")}"]))), 0, True, False) {
+      Ok(syntax.Parsed(syntax.Block(_, [syntax.Evaluate(_, syntax.Call(_, _, _))]), lexer.Stopped(_))) -> case chain(text, ts, end, "") {
+        Skip -> acc
+        Change(previous, replacement) -> {
+          let next = actions.join([slice(text, 0, start), replacement, slice(text, end, string.byte_length(text))])
+          case parser.parse(source.Source("src/probe.fl", bytes.from_string(next))) {
+            Error(_) -> acc
+            Ok(_) -> {
+              let title = case previous { "" -> "Convert to pipeline" _ -> "Convert to nested calls" }
+              [actions.make(title, "refactor.rewrite", uri, [actions.Edit(selection, replacement)]), ..acc]
+            }
+          }
+        }
+      }
+      _ -> acc
+    }
+  }
+}

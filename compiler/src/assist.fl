@@ -1,3 +1,4 @@
+import actions
 import editor
 import flint/bytes
 import flint/dict
@@ -14,25 +15,6 @@ import navigation
 import parser
 import spans
 import syntax
-
-// LSP counts UTF-16 units, while the lexer retains byte offsets.
-fn offset(data: bytes.Bytes, i: Int, lines: Int, units: Int) -> Int {
-  case lines {
-    0 -> case units {
-      0 -> i
-      _ -> case bytes.decode(data, i) {
-        Ok(bytes.Rune(10, _)) -> -1
-        Ok(bytes.Rune(r, next)) -> offset(data, next, 0, units - case r > 65535 { True -> 2 False -> 1 })
-        _ -> -1
-      }
-    }
-    _ -> case bytes.get_or(data, i, -1) {
-      -1 -> -1
-      10 -> offset(data, i + 1, lines - 1, units)
-      _ -> offset(data, i + 1, lines, units)
-    }
-  }
-}
 
 // Only commas directly inside the call advance its argument. The stack
 // also gives us the suffix needed to parse a half-written expression.
@@ -255,8 +237,7 @@ fn repair(owner: String, before: String, prefix: String, stack: List(Frame), mar
 pub fn answer(file: String, text: String, cache: editor.Cache, stdlib: List(syntax.Module), position: json.Value, signature_help: Bool) -> String {
   let line = lsp_query.number(json.get(position, "line"))
   let col = lsp_query.number(json.get(position, "character"))
-  let data = bytes.from_string(text)
-  let end = offset(data, 0, line, col)
+  let end = actions.offset(text, line, col)
   case string.slice(text, 0, end) {
     Error(_) -> "null"
     Ok(before) -> {
@@ -285,7 +266,7 @@ pub fn answer(file: String, text: String, cache: editor.Cache, stdlib: List(synt
                   }
                 }
                 False -> {
-                  let stop = col + (lexer.word_end(data, end) - end)
+                  let stop = col + (lexer.word_end(bytes.from_string(text), end) - end)
                   let range = Prefix(prefix, spans.Span(line, col - string.byte_length(prefix), line, stop))
                   case import_path(previous, prefix) {
                   Ok(part) -> paths(modules, owner, Prefix(part, spans.Span(line, col - string.byte_length(part), line, stop)))

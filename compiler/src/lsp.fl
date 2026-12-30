@@ -18,6 +18,7 @@ import library
 import link
 import lsp_query
 import navigation
+import refactor
 import spans
 import syntax
 
@@ -475,7 +476,12 @@ fn navigate(views: Views, method: String, params: json.Value, id: String, projec
       }
     } } })
     case selected { Selection(roots, files) -> {
-      let answer = fn(extra) { lsp_query.answer(list.fold(files, extra, fn(a, f) { [f, ..a] }), method, params, absolute) }
+      let answer = fn(extra) { case method {
+        "textDocument/codeAction" -> buffer(projects, params, "[]", fn(file, text, cache) {
+          refactor.collect(files, cache, editor_path.encode(absolute), file, text, params, stdlib)
+        })
+        _ -> lsp_query.answer(list.fold(files, extra, fn(a, f) { [f, ..a] }), method, params, absolute)
+      } }
       // Workspace symbols exclude the library. Searches need it up front;
       // a single lookup can try the project before loading library sites.
       let result = case workspace {
@@ -503,6 +509,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
           "\"inlayHintProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"type\",\"enumMember\",\"function\",\"variable\"],\"tokenModifiers\":[\"declaration\"]},\"full\":true},",
           "\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"workspaceSymbolProvider\":true,",
           "\"completionProvider\":{\"triggerCharacters\":[\".\",\"/\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},",
+          "\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"refactor.extract\",\"refactor.rewrite\"]},",
           "\"callHierarchyProvider\":true,\"foldingRangeProvider\":true}}"]))
         let watch = json.get(params, "capabilities") |> json.get("workspace") |> json.get("didChangeWatchedFiles")
         let diag = json.get(params, "capabilities") |> json.get("textDocument") |> json.get("publishDiagnostics")
@@ -518,6 +525,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
       "textDocument/formatting" -> { send(join(["\"id\":", id, ",\"result\":", buffer(projects, params, "[]", formatting)])) state }
       "textDocument/completion" -> { send(join(["\"id\":", id, ",\"result\":", typing(projects, stdlib, params, False)])) state }
       "textDocument/signatureHelp" -> { send(join(["\"id\":", id, ",\"result\":", typing(projects, stdlib, params, True)])) state }
+      "textDocument/codeAction" -> Running(watch, enabled, navigate(cached, method, params, id, projects, stdlib))
       _ -> case lsp_query.supported(method) {
         False -> { reject(id, -32601, "Method not found") state }
         True -> Running(watch, enabled, navigate(cached, method, params, id, projects, stdlib))

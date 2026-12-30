@@ -19,6 +19,8 @@ pub const Method = enum {
     @"textDocument/definition",
     @"textDocument/typeDefinition",
     @"textDocument/references",
+    @"textDocument/prepareRename",
+    @"textDocument/rename",
     @"textDocument/documentHighlight",
     @"textDocument/documentSymbol",
     @"workspace/symbol",
@@ -32,6 +34,7 @@ const Params = struct {
     position: ?nav.Position = null,
     range: ?nav.Range = null,
     query: Str = "",
+    newName: Str = "",
     context: ?struct { includeDeclaration: bool = false } = null,
     item: ?struct { uri: Str, selectionRange: nav.Range, name: Str } = null,
 };
@@ -200,6 +203,22 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
                 },
                 .@"textDocument/definition" => return send(a, w, id, s.location),
                 .@"textDocument/typeDefinition" => return send(a, w, id, if (idx.typeDefinition(s)) |ty| ty.location else null),
+                .@"textDocument/prepareRename", .@"textDocument/rename" => {
+                    if (!idx.editable(s)) return send(a, w, id, null);
+                    if (method == .@"textDocument/prepareRename") return send(a, w, id, .{ .range = hit.location.range, .placeholder = s.name });
+                    if (!idx.canRename(a, s, params.newName)) return send(a, w, id, null);
+                    const Edit = @import("actions.zig").Edit;
+                    var groups: std.StringArrayHashMapUnmanaged(List(Edit)) = .empty;
+                    for (idx.occurrences.items) |ref| {
+                        if (ref.symbol != s) continue;
+                        const group = try groups.getOrPut(a, ref.location.uri);
+                        if (!group.found_existing) group.value_ptr.* = .empty;
+                        try group.value_ptr.append(a, .{ .range = ref.location.range, .newText = params.newName });
+                    }
+                    var changes: std.json.ArrayHashMap([]const Edit) = .{};
+                    for (groups.keys(), groups.values()) |file, edits| try changes.map.put(a, file, edits.items);
+                    return send(a, w, id, .{ .changes = changes });
+                },
                 .@"textDocument/references" => {
                     var refs: List(nav.Location) = .empty;
                     const include = if (params.context) |ctx| ctx.includeDeclaration else false;
@@ -239,6 +258,7 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
     }
     switch (method) {
         .@"workspace/symbol" => try send(a, w, id, matches.items),
+        .@"textDocument/prepareRename", .@"textDocument/rename" => try send(a, w, id, null),
         .@"textDocument/semanticTokens/full" => try send(a, w, id, null),
         .@"textDocument/signatureHelp", .@"textDocument/definition", .@"textDocument/typeDefinition", .@"textDocument/hover", .@"textDocument/prepareCallHierarchy" => try send(a, w, id, null),
         else => try send(a, w, id, &[_]nav.Location{}),

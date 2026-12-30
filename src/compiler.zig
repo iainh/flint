@@ -16,6 +16,7 @@ const Cache = @import("cache.zig").Cache;
 pub const Target = @import("target.zig").Target;
 pub const navigation = @import("navigation.zig");
 pub const format = @import("format.zig").format;
+pub const parseSource = project.parseSource;
 pub const Snapshot = project.Snapshot;
 pub const validProjectName = project.validProjectName;
 pub const readManifest = project.readManifest;
