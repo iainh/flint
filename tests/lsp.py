@@ -199,6 +199,31 @@ class LanguageServer(unittest.TestCase):
                 value = self.caps.get(name + 'Provider')
                 self.assertTrue(value is True or isinstance(value, dict), self.caps)
 
+    def test_unsaved_formatting(self):
+        provider = self.caps.get('documentFormattingProvider')
+        self.assertTrue(provider is True or isinstance(provider, dict), self.caps)
+        main = self.src / 'main.fl'
+        disk = 'pub fn main()->Int{0}'
+        main.write_text(disk)
+
+        def edits():
+            result = self.request('textDocument/formatting', textDocument={'uri': main.as_uri()},
+                                  options={'tabSize': 2, 'insertSpaces': True})
+            self.assertEqual(main.read_text(), disk)
+            return result
+
+        # No final LF: the end column distinguishes UTF-16 from bytes and scalars.
+        source = 'pub fn main()->Int{42}\n// é🪨'
+        clean = 'pub fn main() -> Int { 42 }\n// é🪨\n'
+        self.open(main, 1, disk)
+        self.change(main, 2, source)
+        span = {'start': {'line': 0, 'character': 0}, 'end': token(source + '|', '|')['start']}
+        self.assertEqual(edits(), [{'range': span, 'newText': clean}])
+        self.change(main, 3, clean)
+        self.assertEqual(edits(), [])
+        self.change(main, 4, 'pub fn main()->Int{')
+        self.assertEqual(edits(), [])
+
     def test_navigation(self):
         main, caller, dep, callee = self.navigation_project()
         local = token(caller, 'band', 1)

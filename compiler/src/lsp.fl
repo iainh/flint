@@ -12,6 +12,7 @@ import flint/path
 import flint/result
 import flint/string
 import flint/writer
+import format
 import json
 import library
 import link
@@ -388,17 +389,49 @@ fn reject(id: String, code: Int, reason: String) -> Nil {
   send(join(["\"id\":", id, ",\"error\":{\"code\":", int.to_string(code), ",\"message\":", json.quote(reason), "}"]))
 }
 
-// Typing requests need the original buffer, even if recovery skipped the
-// current line. They don't need to type-check the navigation index.
-fn typing(projects: List(Project), stdlib: List(syntax.Module), params: json.Value, signature: Bool) -> String {
+// Use the original buffer even if recovery skipped part of it. These
+// requests don't need to type-check the navigation index.
+fn buffer(projects: List(Project), params: json.Value, missing: String, answer: fn(String, String, editor.Cache) -> String) -> String {
   case editor_path.decode(document_uri(params)) {
-    Error(_) -> "null"
-    Ok(target) -> list.fold(projects, "null", fn(answer, p) { case p { Project(root, docs, cache, _) ->
-      list.fold(docs, answer, fn(acc, d) { case d { Doc(file, _, _, text) -> case path.join(root, file) == target {
-        True -> assist.answer(file, text, cache, stdlib, json.get(params, "position"), signature)
+    Error(_) -> missing
+    Ok(target) -> list.fold(projects, missing, fn(previous, p) { case p { Project(root, docs, cache, _) ->
+      list.fold(docs, previous, fn(acc, d) { case d { Doc(file, _, _, text) -> case path.join(root, file) == target {
+        True -> answer(file, text, cache)
         False -> acc
       } } })
     } })
+  }
+}
+
+fn typing(projects: List(Project), stdlib: List(syntax.Module), params: json.Value, signature: Bool) -> String {
+  buffer(projects, params, "null", fn(file, text, cache) {
+    assist.answer(file, text, cache, stdlib, json.get(params, "position"), signature)
+  })
+}
+
+fn document_span(data: bytes.Bytes, i: Int, line: Int, units: Int) -> spans.Span {
+  case bytes.decode(data, i) {
+    Error(_) -> spans.Span(0, 0, line, units)
+    Ok(bytes.Rune(13, next)) -> {
+      let start = case bytes.get_or(data, next, -1) { 10 -> next + 1 _ -> next }
+      document_span(data, start, line + 1, 0)
+    }
+    Ok(bytes.Rune(10, next)) -> document_span(data, next, line + 1, 0)
+    Ok(bytes.Rune(r, next)) -> document_span(data, next, line, units + case r > 65535 { True -> 2 False -> 1 })
+  }
+}
+
+fn formatting(file: String, text: String, cache: editor.Cache) -> String {
+  case string.ends_with(file, ".fl") {
+    False -> "[]"
+    True -> case format.source_text(file, text) {
+      Error(_) -> "[]"
+      Ok(formatted) -> case formatted == text {
+        True -> "[]"
+        False -> join(["[{\"range\":", lsp_query.range(document_span(bytes.from_string(text), 0, 0, 0)),
+          ",\"newText\":", json.quote(formatted), "}]"])
+      }
+    }
   }
 }
 
@@ -468,7 +501,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
         send(join(["\"id\":", id, ",\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},",
           "\"hoverProvider\":true,\"definitionProvider\":true,\"typeDefinitionProvider\":true,\"referencesProvider\":true,",
           "\"inlayHintProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"type\",\"enumMember\",\"function\",\"variable\"],\"tokenModifiers\":[\"declaration\"]},\"full\":true},",
-          "\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,",
+          "\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"workspaceSymbolProvider\":true,",
           "\"completionProvider\":{\"triggerCharacters\":[\".\",\"/\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},",
           "\"callHierarchyProvider\":true,\"foldingRangeProvider\":true}}"]))
         let watch = json.get(params, "capabilities") |> json.get("workspace") |> json.get("didChangeWatchedFiles")
@@ -482,6 +515,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
     Running(watch, enabled, cached) -> case method {
       "initialize" -> { reject(id, -32600, "Invalid request") state }
       "shutdown" -> { send(join(["\"id\":", id, ",\"result\":null"])) Shutdown }
+      "textDocument/formatting" -> { send(join(["\"id\":", id, ",\"result\":", buffer(projects, params, "[]", formatting)])) state }
       "textDocument/completion" -> { send(join(["\"id\":", id, ",\"result\":", typing(projects, stdlib, params, False)])) state }
       "textDocument/signatureHelp" -> { send(join(["\"id\":", id, ",\"result\":", typing(projects, stdlib, params, True)])) state }
       _ -> case lsp_query.supported(method) {

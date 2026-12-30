@@ -312,6 +312,39 @@ fn update(io: std.Io, a: Allocator, input: *std.Io.Reader, w: *Writer, projects:
     }
 }
 
+const TextEdit = struct { range: flint.navigation.Range, newText: Str };
+
+fn formatting(a: Allocator, projects: *const Projects, raw: Value) ![]const TextEdit {
+    const params = std.json.parseFromValueLeaky(Params, a, raw, .{ .ignore_unknown_fields = true }) catch return &.{};
+    const path = wire.filePath(a, params.textDocument.uri) catch return &.{};
+    const absolute = try std.fs.path.resolveAlloc(a, &.{path});
+    if (!std.mem.endsWith(u8, absolute, ".fl")) return &.{};
+    var dir = std.fs.path.dirname(absolute);
+    while (dir) |root| : (dir = std.fs.path.dirname(root)) {
+        const project = projects.getPtr(root) orelse continue;
+        const file = std.mem.trimStart(u8, absolute[root.len..], "/");
+        const doc = project.docs.get(file) orelse return &.{};
+        var problem = flint.Diagnostic{ .allocator = a };
+        const formatted = flint.format(a, &problem, file, doc.text) catch return &.{};
+        if (eql(u8, formatted, doc.text)) return &.{};
+
+        var line: usize = 0;
+        var start: usize = 0;
+        while (std.mem.findAnyPos(u8, doc.text, start, "\r\n")) |i| {
+            line += 1;
+            start = i + 1;
+            if (doc.text[i] == '\r' and start < doc.text.len and doc.text[start] == '\n') start += 1;
+        }
+        const edits = try a.alloc(TextEdit, 1);
+        edits[0] = .{ .newText = formatted, .range = .{
+            .start = .{ .line = 0, .character = 0 },
+            .end = .{ .line = line, .character = try std.unicode.calcUtf16LeLen(doc.text[start..]) },
+        } };
+        return edits;
+    }
+    return &.{};
+}
+
 fn reject(a: Allocator, w: *Writer, id: ?Value, code: i32, message: Str) !void {
     try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = code, .message = message } });
 }
@@ -381,6 +414,7 @@ pub fn serve(io: std.Io) !u8 {
                     .referencesProvider = true,
                     .documentHighlightProvider = true,
                     .documentSymbolProvider = true,
+                    .documentFormattingProvider = true,
                     .workspaceSymbolProvider = true,
                     .callHierarchyProvider = true,
                     .foldingRangeProvider = true,
@@ -392,6 +426,9 @@ pub fn serve(io: std.Io) !u8 {
             } else if (eql(u8, method, "shutdown")) {
                 state = .shutdown;
                 try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = null });
+            } else if (eql(u8, method, "textDocument/formatting")) {
+                const edits = try formatting(a, &projects, msg.object.get("params") orelse .null);
+                try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = edits });
             } else if (std.meta.stringToEnum(nav.Method, method)) |request| {
                 try nav.respond(a, w, &projects, id.?, request, msg.object.get("params") orelse .null);
             } else try reject(a, w, id, -32601, "Method not found");

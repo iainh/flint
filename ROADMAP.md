@@ -332,7 +332,7 @@ Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved fil
 
 ## 0.19.3 · Format Flint source
 
-- [ ] Share a comment-preserving formatter across `flint fmt`, `flint fmt --check` and format on save. Check that formatting twice makes no further changes and preserves program behaviour.
+- [x] Share a comment-preserving formatter across `flint fmt`, `flint fmt --check` and format on save in [Zig](src/format.zig) and [Flint](compiler/src/format.fl). [Check that a second pass makes no changes](tests/format.py) and [run the formatted receipt program](tests/bootstrap.py) with both compilers.
 
 ## 0.19.4 · Rename and refactor across files
 

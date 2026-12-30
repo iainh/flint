@@ -17,6 +17,8 @@ flint run
 
 Expect `Hello, world!`. `flint check` checks the project without linking or writing build outputs. `flint run` builds and runs it. Use `flint clean` to remove generated outputs and `flint <command> --help` for command usage.
 
+Run `flint fmt` from the project root to format `.fl` files under `src/`. It keeps comments and string literals, uses two spaces per indentation level and prints each changed path. A syntax error stops the command before it writes any files. For CI, `flint fmt --check` lists files that need formatting and exits with status 1 without changing them. The compiler written in Flint supports `front --fmt` and `front --fmt --check`.
+
 `flint new` requires a new directory. In an existing directory, run `flint init` or pass a path to `flint init`. It preserves existing sources and refuses to replace `flint.toml`. If both `src/main.fl` and `src/api.fl` exist, choose `--bin` or `--lib` explicitly. Both commands take the project name from the directory unless you pass `--name`. They ignore `build/` and initialize Git unless already inside a repository. Use `--vcs none` to skip Git or `--vcs git` to request a repository explicitly.
 
 For a C library, run `flint new maths --lib`. In `maths`, run `flint check --lib` and `flint build --lib --header`. The sample exports `flint_add` in `build/maths.h`. See [calling Flint from C](#call-c-or-export-a-library).
@@ -244,6 +246,17 @@ vim.lsp.enable('flint')
 
 To use the [server written in Flint](compiler/src/lsp.fl), set `cmd = { 'front', '--lsp' }`.
 
+To format on save, add this after `vim.lsp.enable('flint')`:
+
+```lua
+vim.api.nvim_create_autocmd('BufWritePre', {
+  pattern = '*.fl',
+  callback = function(event)
+    vim.lsp.buf.format({ bufnr = event.buf, name = 'flint', async = false })
+  end,
+})
+```
+
 In insert mode, press `Ctrl-X Ctrl-O` to request completion. To see inferred types and ownership hints in the current buffer, run `:lua vim.lsp.inlay_hint.enable(true, { bufnr = 0 })`. Use `false` to hide them.
 
 ### Helix
@@ -264,6 +277,8 @@ comment-tokens = "//"
 indent = { tab-width = 2, unit = "  " }
 language-servers = ["flint"]
 ```
+
+To format on save, add `auto-format = true` under `[[language]]`. Both editors format only the open buffer and leave it unchanged if it has a syntax error.
 
 To use the server written in Flint, set `command = "front"` and `args = ["--lsp"]`. Run `hx --health flint` to check that Helix finds the executable. Restart Helix, open `examples/receipt/src/main.fl` and press `gd` on `calculate_tax` to jump to `pricing.fl`. Diagnostics and navigation work without a Tree-sitter grammar.
 
