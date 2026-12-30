@@ -232,7 +232,7 @@ Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(
 
 ## Compile a project with the compiler written in Flint
 
-The experimental [Flint compiler](compiler/src/main.fl) is called `front`. It can compile itself, the receipt calculator and the batch example. The default `flint` command still uses the Zig implementation. Use `flint` for incremental builds, cross-compilation, C imports, exported libraries, task scopes and fallible task maps.
+The experimental [Flint compiler](compiler/src/main.fl) is called `front`. It can compile itself, the receipt calculator and the batch example. The default `flint` command still uses the Zig implementation. Use `flint` for incremental builds, cross-compilation, C imports, exported libraries, task scopes and fallible task maps. `front` rejects a project that uses these features, even in a function nobody calls.
 
 Install Clang 15 or later and the libc development files. Keep `front` alongside the extracted `src/` and `compiler/` directories. From the root of the Linux archive, build a second compiler, then use it to compile the calculator:
 

@@ -265,6 +265,13 @@ flint run
 - [x] Check types and contracts, specialize reachable functions and verify typed Core. [Compare with Zig](tests/bootstrap.py) on receipt arithmetic, rejected programs, generic data, closures, tasks and recursion.
 - [x] Lower ownership, emit LLVM and reuse Clang, the linker and the C runtime. [Build the compiler from its own source](README.md#compile-a-project-with-the-compiler-written-in-flint) without invoking Zig, then compile and run `receipt` and `batch` with the rebuilt compiler.
 
+## 0.17.1 · Stabilize the Flint compiler before benchmarking it
+
+- [x] Accept `fn same(x, y) { x == y }` and check its operands at each call, as Zig does. Annotated type variables still need a comparator.
+- [x] Check project functions that `main` never calls. Reject worker data that cannot be shared, task scopes, `True()` and arms after `Nil`.
+- [x] [Mark last uses in one backward pass](compiler/src/live.fl) and walk blocks without a stack frame per statement. Compile 100,000 statements in one function.
+- [x] [Check arithmetic inline](compiler/src/llvm.fl) and share constructors without fields. Compare results and traps with Zig on both sides of each limit.
+
 ## 0.18.0 · Bootstrap and compare both compilers
 
 - [ ] Build stage 1 with Zig's Flint compiler. Have Flint rebuild itself twice without invoking that compiler. Compare normalized stage 2 and 3 output and run the same conformance suite.
