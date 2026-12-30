@@ -47,12 +47,16 @@ _Noreturn void fl_trap(const char *path, Word line, Word column, const char *rea
     exit(70);
 }
 
-static void *allocate(size_t size, uint64_t mask) {
-    Header *h = malloc(size);
-    if (!h) fl_trap("runtime", 0, 0, "out of memory");
+static void init_header(Header *h, uint64_t mask) {
     atomic_init(&h->refs, 1);
     h->mask = mask;
     h->managed_array = 0;
+}
+
+static void *allocate(size_t size, uint64_t mask) {
+    Header *h = malloc(size);
+    if (!h) fl_trap("runtime", 0, 0, "out of memory");
+    init_header(h, mask);
     return h;
 }
 
@@ -229,6 +233,28 @@ static String *new_string(size_t len) {
 
 const char *fl_bytes(Word string) { return ((String *)string)->bytes; }
 Word fl_length(Word string) { return (Word)((String *)string)->len; }
+
+// Reserve the header and trailing zero up front. Only publish the object
+// after read has finished and the final length is known.
+int fl_buffer_grow(FlBuffer *buffer, uint64_t capacity) {
+    if (capacity >= SIZE_MAX - sizeof(String)) return 0;
+    String *s = realloc(buffer->storage, sizeof(String) + capacity + 1);
+    if (!s) return 0;
+    buffer->storage = s;
+    buffer->data = s->bytes;
+    buffer->cap = capacity;
+    return 1;
+}
+
+Word fl_buffer_finish(FlBuffer *buffer) {
+    if (!buffer->storage) return (Word)new_string(0);
+    String *s = realloc(buffer->storage, sizeof(String) + buffer->len + 1);
+    if (!s) s = buffer->storage;
+    init_header(&s->header, 0);
+    s->len = buffer->len;
+    s->bytes[s->len] = 0;
+    return (Word)s;
+}
 
 // Source literals are already UTF-8. Keep explicit lengths throughout: U+0000
 // is valid text and must neither terminate output nor hide a decimal suffix.

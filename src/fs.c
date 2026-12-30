@@ -57,8 +57,7 @@ Word fl_fs_temp_dir(Word prefix) {
 
 Word fl_fs_read_limit(Word path, Word limit) {
     int error = limit > 0 ? check_path(path) : EINVAL;
-    char *data = NULL;
-    size_t len = 0, capacity = 0;
+    FlBuffer buffer = {0};
     if (!error) {
         int fd = open(fl_bytes(path), O_RDONLY | O_CLOEXEC);
         if (fd < 0) error = errno;
@@ -66,41 +65,38 @@ Word fl_fs_read_limit(Word path, Word limit) {
         // is seekable or that its reported size matches the available data.
         // Zig 0.17.1 Io.Dir.readFileAlloc rejects the byte that reaches
         // the limit. Cap the buffer so read never consumes anything past it.
-        while (!error && len < (size_t)limit) {
-            if (len == capacity) {
-                if (capacity > INT64_MAX / 2) {
+        while (!error && buffer.len < (size_t)limit) {
+            if (buffer.len == buffer.cap) {
+                if (buffer.cap > INT64_MAX / 2) {
                     error = EFBIG;
                     break;
                 }
-                capacity = capacity ? 2 * capacity : 8192;
+                size_t capacity = buffer.cap ? 2 * buffer.cap : 8192;
                 if (capacity > (size_t)limit) capacity = (size_t)limit;
-                char *next = realloc(data, capacity);
-                if (!next) {
+                if (!fl_buffer_grow(&buffer, capacity)) {
                     error = ENOMEM;
                     break;
                 }
-                data = next;
             }
-            ssize_t n = read(fd, data + len, capacity - len);
+            ssize_t n = read(fd, buffer.data + buffer.len, buffer.cap - buffer.len);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 error = errno;
                 break;
             }
             if (!n) break;
-            len += n;
+            buffer.len += n;
         }
         if (fd >= 0 && close(fd) && !error) error = errno;
     }
     fl_drop(path);
-    if (limit > 0 && len == (size_t)limit) {
-        free(data);
+    if (limit > 0 && buffer.len == (size_t)limit) {
+        free(buffer.storage);
         Word message = fl_literal("StreamTooLong", sizeof("StreamTooLong") - 1);
         return fl_make(1, 1, 1, &message);
     }
-    Word bytes = error ? 0 : fl_literal(data, len);
-    free(data);
-    return result(error, bytes);
+    if (error) free(buffer.storage);
+    return result(error, error ? 0 : fl_buffer_finish(&buffer));
 }
 
 Word fl_fs_read(Word path) {

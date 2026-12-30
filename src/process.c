@@ -18,14 +18,9 @@ Word fl_process_monotonic_ns(void) {
     return (Word)now.tv_sec * 1000000000 + now.tv_nsec;
 }
 
-typedef struct {
-    char *data;
-    size_t len, cap;
-} Buffer;
-
 // pipe(7), poll(2): either pipe can fill while the other stays open. Read
 // once per ready descriptor for fairness, including on POLLHUP until EOF.
-static int capture(struct pollfd pipes[2], Buffer streams[2]) {
+static int capture(struct pollfd pipes[2], FlBuffer streams[2]) {
     while (pipes[0].fd >= 0 || pipes[1].fd >= 0) {
         if (poll(pipes, 2, -1) < 0) {
             if (errno == EINTR) continue;
@@ -33,14 +28,11 @@ static int capture(struct pollfd pipes[2], Buffer streams[2]) {
         }
         for (int i = 0; i < 2; i++) {
             if (!pipes[i].revents) continue;
-            Buffer *b = &streams[i];
+            FlBuffer *b = &streams[i];
             if (b->len == b->cap) {
                 if (b->cap > INT64_MAX / 2) return EOVERFLOW;
                 size_t cap = b->cap ? 2 * b->cap : 8192;
-                char *data = realloc(b->data, cap);
-                if (!data) return ENOMEM;
-                b->data = data;
-                b->cap = cap;
+                if (!fl_buffer_grow(b, cap)) return ENOMEM;
             }
             ssize_t n = read(pipes[i].fd, b->data + b->len, b->cap - b->len);
             if (n < 0) {
@@ -60,7 +52,7 @@ static int capture(struct pollfd pipes[2], Buffer streams[2]) {
 // glibc sysdeps/unix/sysv/linux/spawni.c and musl src/process/posix_spawn.c
 // report exec errors to the caller, separate from a real exit status of 127.
 // Unlike execvp, their current posix_spawnp paths don't run sh on ENOEXEC.
-static int execute(char **argv, Buffer streams[2], int *status) {
+static int execute(char **argv, FlBuffer streams[2], int *status) {
     posix_spawn_file_actions_t actions;
     int err = posix_spawn_file_actions_init(&actions);
     if (err) return err;
@@ -131,7 +123,7 @@ Word fl_process_run(Word program, Word args) {
         items = tail;
     }
     fl_drop(items);
-    Buffer streams[2] = {0};
+    FlBuffer streams[2] = {0};
     int status = 0;
     if (!error) {
         argv[count] = NULL;
@@ -147,13 +139,14 @@ Word fl_process_run(Word program, Word args) {
     fl_drop(args);
     fl_drop(program);
     Word value;
-    if (error) value = fl_literal(error, strlen(error));
-    else {
+    if (error) {
+        free(streams[0].storage);
+        free(streams[1].storage);
+        value = fl_literal(error, strlen(error));
+    } else {
         Word code = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
-        value = fl_make(0, 3, 6, (Word[]){code, fl_literal(streams[0].data, streams[0].len),
-                                         fl_literal(streams[1].data, streams[1].len)});
+        value = fl_make(0, 3, 6, (Word[]){code, fl_buffer_finish(&streams[0]),
+                                         fl_buffer_finish(&streams[1])});
     }
-    free(streams[0].data);
-    free(streams[1].data);
     return fl_make(error != NULL, 1, 1, &value);
 }

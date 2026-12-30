@@ -17,6 +17,15 @@ Word fl_array_set_or_keep(Word array, Word index, Word value);
 // Borrow the words and their contents. End the borrow before consuming the owner.
 const Word *fl_array_data(Word array, Word *len);
 Word fl_literal(const char *, Word len);
+// Private read buffer for files and pipes. Start zeroed. On error free
+// storage; on success finish consumes it and returns immutable Bytes.
+typedef struct {
+    void *storage;
+    char *data;
+    uint64_t len, cap;
+} FlBuffer;
+int fl_buffer_grow(FlBuffer *buffer, uint64_t capacity);
+Word fl_buffer_finish(FlBuffer *buffer);
 // Borrowed for the string's lifetime. The trailing zero is outside the length.
 const char *fl_bytes(Word string);
 Word fl_length(Word string);

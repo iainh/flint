@@ -34,7 +34,9 @@ static void failure(Word result) {
 }
 
 static void contents(Word result, Word expected) {
-    assert(fl_str_eq(unwrap(result), expected));
+    Word data = unwrap(result);
+    assert(fl_bytes(data)[fl_length(data)] == 0);
+    assert(fl_str_eq(data, expected));
 }
 
 static void listing(Word result, const char *names[], size_t count) {

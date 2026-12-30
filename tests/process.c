@@ -71,6 +71,7 @@ int main(int argc, char **argv) {
         Word bytes = fl_field(out, fd);
         const unsigned char *data = (const unsigned char *)fl_bytes(bytes);
         assert(fl_length(bytes) == 512 * 4096 + (fd == 2));
+        assert(data[fl_length(bytes)] == 0);
         for (int i = 0; i < 512 * 4096; i++)
             assert(data[i] == (unsigned char)((i / 4096) ^ (fd == 1 && i % 4096 == 0)));
         if (fd == 2) assert(data[512 * 4096] == '!');
