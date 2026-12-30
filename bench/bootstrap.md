@@ -2,14 +2,14 @@
 
 ## 0.18.5 halves the time for repeated list mapping and folding
 
-The [unchanged program](programs/lists/src/main.fl) took 51% less time with `flint` and 57% less with `front`. Both compilers borrow live callback environments where safe, transfer fields from dying boxes and inline tag and field reads. The program still builds a list before folding it. Only the explicit [map_fold](../src/list.fl) version avoids that list and roughly halves peak memory on the large input.
+The [unchanged program](programs/lists/src/main.fl) took 52% less time with `flint` and 59% less with `front`. Both compilers borrow live callback environments where safe, transfer fields from dying boxes and inline tag and field reads. The program still builds a list before folding it. Only the explicit [map_fold](../src/list.fl) version avoids that list and roughly halves peak memory on the large input.
 
 | Workload | 0.18.4 median / p95 (ms) | 0.18.5 median / p95 (ms) | 0.18.5 `map_fold` median / p95 (ms) |
 |---|---:|---:|---:|
-| Map and fold, `flint` | 59.10 / 63.13 | 28.87 / 32.36 | 13.39 / 14.46 |
-| Map and fold, `front` | 50.78 / 52.81 | 21.72 / 23.91 | 13.15 / 14.34 |
-| Large list, `flint` | 124.41 / 131.51 | 93.09 / 102.39 | 47.78 / 53.98 |
-| Large list, `front` | 117.66 / 122.30 | 90.41 / 97.25 | 49.81 / 57.29 |
+| Map and fold, `flint` | 57.18 / 62.69 | 27.64 / 34.22 | 12.68 / 16.90 |
+| Map and fold, `front` | 51.28 / 53.48 | 21.02 / 25.80 | 13.52 / 15.95 |
+| Large list, `flint` | 120.28 / 129.17 | 87.18 / 98.06 | 43.82 / 48.08 |
+| Large list, `front` | 113.70 / 128.02 | 79.31 / 89.96 | 45.13 / 52.41 |
 
 With either compiler, the large input peaked near 61.2 MiB in both versions and 31.4 MiB with `map_fold`. Valgrind counted 814,152 allocations for each unchanged repeated workload and 1,652 with `map_fold`. To repeat the single-pass comparison, replace the `scaled` and `next` bindings with:
 
@@ -23,16 +23,18 @@ The [runtime samples](runtime-185.csv) cover 20 shuffled rounds after one warm-u
 
 ### Checking takes less time and fewer allocations
 
-On the same 0.18.3 compiler project used below, `front --check` fell from 274.26 to 250.62 ms and `front --llvm` from 430.39 to 403.28 ms. Peak memory stayed near 17.2 and 19.7 MiB respectively. The [contract checker](../compiler/src/contracts.fl) reuses signatures and skips temporary values for pure calls. Across the full update, Valgrind counted 2,664,244 allocations instead of 2,718,320 for checking and 4,571,878 instead of 4,631,955 for LLVM emission.
+On the same 0.18.3 compiler project used below, `front --check` fell from 270.80 to 246.30 ms and `front --llvm` from 424.27 to 373.08 ms. Peak memory stayed near 17 MiB for checking and fell from 19.6 to 19.2 MiB for LLVM emission. The [contract checker](../compiler/src/contracts.fl) reuses signatures and skips temporary values for pure calls. Across the full update, Valgrind counted 2,664,244 allocations instead of 2,718,320 for checking and 4,379,462 instead of 4,631,955 for LLVM emission.
 
-### Clean builds take longer but produce smaller executables
+### Clean builds recover the initial slowdown
 
-Both drivers took longer in all five paired rounds. `flint` now emits explicit loads and private borrowing entry points. `front` emits inline projection helpers and distinguishes borrowed calls from final calls. The extra LLVM work comes with a cost: median clean build time rose by 7% and 12% respectively. The executables below are builds of the frozen compiler project, not the packaged tools.
+Compared with 0.18.4, `flint` took 7% less time at the median and won all five paired rounds. `front` took 2% less time and won four rounds, with overlapping times and a 976 KiB increase in Clang peak memory. The executables below are builds of the frozen compiler project, not the packaged tools.
 
-| Driver | Clean build (s), 0.18.4 → 0.18.5 | LLVM bytes | Clang peak RSS (KiB) | Executable bytes |
+| Driver | Clean build (s), 0.18.4 → initial → final | LLVM bytes, 0.18.4 → final | Clang peak RSS (KiB) | Executable bytes |
 |---|---:|---:|---:|---:|
-| `flint build --release` | 4.11 → 4.38 | 3,258,433 → 3,720,948 | 139,380 → 140,804 | 812,024 → 781,624 |
-| `front --build` | 3.77 → 4.21 | 2,459,612 → 2,491,412 | 129,504 → 133,244 | 600,320 → 541,752 |
+| `flint build --release` | 4.24 → 4.60 → 3.93 | 3,258,433 → 3,359,711 | 139,448 → 139,168 | 812,024 → 805,240 |
+| `front --build` | 3.70 → 4.25 → 3.64 | 2,459,612 → 2,046,079 | 129,528 → 130,504 | 600,320 → 510,920 |
+
+Both backends pass up to four fields directly to the runtime and limit inlining of pattern matches. Compared with the initial candidate, this cut LLVM `alloca` counts from 761 to 93 for `flint` and from 2,601 to 306 for `front`. Reusing the outer tag across match arms also removed 1,029 tag reads from `front` output.
 
 The [build samples](builds-185.csv) use the same clean-build method as 0.18.4 below, with seed 185 and Clang 19.1.7 at `-O2`. Each module passed LLVM verification, each compiler emitted identical IR across rounds and every resulting executable checked the frozen project.
 

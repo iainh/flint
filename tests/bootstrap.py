@@ -119,6 +119,30 @@ pub fn main() -> Nil {
                 expected = b'a\nbc\nd\nef\ng\nhi\nj\ni=ai=bci=di=efi=gi=hii=j\ni=\n42\n17\na!?bc!?\nz!?!?\n'
                 self.build(compiler, project, 'probe', [(b'', 0, expected, b'')])
 
+    def test_box_arguments(self):
+        # The four-field constructor fits in registers, the fifth field
+        # switches to an array. Keep aliases alive across both calls.
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/io
+import flint/string
+type Packet { Small(Int, String, Int, String) Large(String, Int, String, Int, String) }
+fn show(p: Packet) -> Nil {
+  case p {
+    Small(a, b, c, d) -> { io.println_int(a - c) io.println(string.concat(b, d)) }
+    Large(a, b, c, d, e) -> { io.println_int(b - d) io.println(string.concat(a, string.concat(c, e))) }
+  }
+}
+pub fn main() -> Nil {
+  let s = string.concat("a", "b")
+  show(Small(7, s, 2, "!"))
+  show(Large(s, 3, ":", 11, s))
+}
+''')
+        for command in ((FLINT, 'build', '--release'), (FRONT, '--build')):
+            with self.subTest(compiler=command[0]):
+                self.invoke(project, *command)
+                self.assertEqual(self.invoke(project, 'build/probe').stdout, b'5\nab!\n-8\nab:ab\n')
+
     def test_recursion(self):
         # src/tail.zig: the recursive call needs both old arguments before
         # assigning either new value. An odd count makes the swap observable.

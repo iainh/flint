@@ -124,6 +124,21 @@ Word fl_make(Word tag, Word count, uint64_t mask, const Word *fields) {
     return (Word)box;
 }
 
+// Specialize the checked constructor once in the runtime instead of
+// assembling a temporary field array at every generated call site.
+Word fl_make1(Word tag, uint64_t mask, Word a) {
+    return fl_make(tag, 1, mask, &a);
+}
+Word fl_make2(Word tag, uint64_t mask, Word a, Word b) {
+    return fl_make(tag, 2, mask, (Word[]){a, b});
+}
+Word fl_make3(Word tag, uint64_t mask, Word a, Word b, Word c) {
+    return fl_make(tag, 3, mask, (Word[]){a, b, c});
+}
+Word fl_make4(Word tag, uint64_t mask, Word a, Word b, Word c, Word d) {
+    return fl_make(tag, 4, mask, (Word[]){a, b, c, d});
+}
+
 Word fl_tag(Word box) { return ((Box *)box)->header.tag; }
 Word fl_field_borrow(Word box, Word index) { return ((Box *)box)->fields[index]; }
 

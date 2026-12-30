@@ -207,9 +207,13 @@ fn box(g: Gen, tag: Int, ts: List(core.Ty), vs: List(String)) -> Value {
         let data = join([id, " = private constant [3 x i64] [i64 -1, i64 0, i64 ", num(tag), "], align 8"])
         Value(once(g, id, data), join(["ptrtoint (ptr ", id, " to i64)"]))
       }
-      _ -> case assign(g, string.concat("alloca i64, i64 ", num(count))) {
-        Value(out, base) -> case store(out, base, vs, 0) {
-          Value(end, n) -> assign(end, join(["call i64 @fl_make(i64 ", num(tag), ", i64 ", n, ", i64 ", num(mask(ts)), ", ptr ", base, ")"]))
+      _ -> case count <= 4 {
+        // rt.h: the tag, mask and fields fit in argument registers.
+        True -> call(g, string.concat("@fl_make", num(count)), [num(tag), num(mask(ts)), ..vs])
+        False -> case assign(g, string.concat("alloca i64, i64 ", num(count))) {
+          Value(out, base) -> case store(out, base, vs, 0) {
+            Value(end, n) -> assign(end, join(["call i64 @fl_make(i64 ", num(tag), ", i64 ", n, ", i64 ", num(mask(ts)), ", ptr ", base, ")"]))
+          }
         }
       }
     }
@@ -311,7 +315,7 @@ fn guard(g: Gen, x: String, expected: String, miss: String) -> Gen {
 
 // DESIGN §14: a failed test must leave the original owner intact, with
 // no outstanding copies. All projections here borrow from the scrutinee.
-fn pattern(g: Gen, p: core.Pat, x: String, miss: String, acc: List(Local)) -> Bindings {
+fn pattern(g: Gen, p: core.Pat, x: String, tag: String, miss: String, acc: List(Local)) -> Bindings {
   case p {
     core.Bind("_", _) -> Bindings(g, acc)
     core.Bind(name, t) -> Bindings(g, [Local(name, t, x), ..acc])
@@ -321,8 +325,11 @@ fn pattern(g: Gen, p: core.Pat, x: String, miss: String, acc: List(Local)) -> Bi
         Value(end, eq) -> Bindings(guard(end, eq, "1", miss), acc)
       }
     }
-    core.Tag(n, fields) -> case call(g, "@fl_tag", [x]) {
-      Value(out, tag) -> projections(guard(out, tag, num(n), miss), fields, x, miss, acc, 0)
+    core.Tag(n, fields) -> case tag {
+      "" -> case call(g, "@fl_tag", [x]) {
+        Value(out, v) -> projections(guard(out, v, num(n), miss), fields, x, miss, acc, 0)
+      }
+      _ -> projections(guard(g, tag, num(n), miss), fields, x, miss, acc, 0)
     }
   }
 }
@@ -332,7 +339,7 @@ fn projections(g: Gen, fields: List(core.Pat), x: String, miss: String, acc: Lis
     [] -> Bindings(g, acc)
     [core.Bind("_", _), ..rest] -> projections(g, rest, x, miss, acc, i + 1)
     [p, ..rest] -> case call(g, "@fl_field_borrow", [x, num(i)]) {
-      Value(out, v) -> case pattern(out, p, v, miss, acc) {
+      Value(out, v) -> case pattern(out, p, v, "", miss, acc) {
         Bindings(end, more) -> projections(end, rest, x, miss, more, i + 1)
       }
     }
@@ -363,9 +370,9 @@ fn transfer(fields: List(core.Pat), i: Int, slot: Int) -> Int {
   }
 }
 
-fn branch(g: Gen, s: Scope, a: core.Arm, x: String, t: core.Ty, miss: String, tail: Bool) -> Value {
+fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tag: String, t: core.Ty, miss: String, tail: Bool) -> Value {
   case a {
-    core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, miss, []) {
+    core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, tag, miss, []) {
       Bindings(out, bindings) -> {
         let slot = case p { core.Tag(_, fields) -> transfer(fields, 0, -1) _ -> -1 }
         // Both paths keep the projected words valid after consuming x.
@@ -389,20 +396,20 @@ fn branch(g: Gen, s: Scope, a: core.Arm, x: String, t: core.Ty, miss: String, ta
 
 // A non-tail match needs one join slot. Tail arms return directly so a
 // recursive call remains adjacent to its ret, even inside nested cases.
-fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, t: core.Ty, slot: String, done: String) -> Value {
+fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, tag: String, t: core.Ty, slot: String, done: String) -> Value {
   case items {
     [] -> case slot {
       "" -> Value(line(g, "unreachable"), "")
       _ -> assign(line(g, join(["unreachable\n", done, ":"])), string.concat("load i64, ptr ", slot))
     }
     [a, ..rest] -> case fresh(g, "miss") {
-      Value(out, miss) -> case branch(out, s, a, x, t, miss, slot == "") {
+      Value(out, miss) -> case branch(out, s, a, x, tag, t, miss, slot == "") {
         Value(end, v) -> {
           let next = case slot {
             "" -> end
             _ -> line(end, join(["store i64 ", v, ", ptr ", slot, "\nbr label %", done]))
           }
-          branches(line(next, string.concat(miss, ":")), s, rest, x, t, slot, done)
+          branches(line(next, string.concat(miss, ":")), s, rest, x, tag, t, slot, done)
         }
       }
     }
@@ -435,8 +442,7 @@ fn lift(g: Gen, s: Scope, params: List(core.Param), body: core.Expr, captures: L
   }
 }
 
-// Named function values use the same calling convention as lambdas. The
-// lifted wrapper consumes the empty environment before the direct call.
+// Named function values use the same immortal box as capture-free lambdas.
 fn wrapper(g: Gen, s: Scope, loc: syntax.Loc, name: String, t: core.Ty) -> Value {
   case t {
     core.Fn(args, result) -> {
@@ -535,13 +541,20 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
       }
     }
     core.Expr(_, _, core.Match(value, items)) -> case expr(g, s, value, False) {
-      Value(out, x) -> case tail {
-        True -> branches(out, s, items, x, core.ty(value), "", "")
-        False -> case assign(out, "alloca i64") {
-          Value(next, slot) -> case fresh(next, "done") {
-            Value(end, done) -> branches(end, s, items, x, core.ty(value), slot, done)
-          }
+      Value(start, x) -> {
+        // Failed arms leave x intact. Only the outer tag dominates all arms.
+        let outer = case items {
+          [core.Arm(core.Tag(_, _), _), .._] -> call(start, "@fl_tag", [x])
+          _ -> Value(start, "")
         }
+        case outer { Value(out, tag) -> case tail {
+          True -> branches(out, s, items, x, tag, core.ty(value), "", "")
+          False -> case assign(out, "alloca i64") {
+            Value(next, slot) -> case fresh(next, "done") {
+              Value(end, done) -> branches(end, s, items, x, tag, core.ty(value), slot, done)
+            }
+          }
+        } }
       }
     }
     _ -> case simple(g, s, e, tail) {
@@ -583,6 +596,16 @@ fn unpack(g: Gen, captures: List(Local), env: Dict(String, Local), i: Int) -> En
   }
 }
 
+// Avoid duplicating match trees and ownership operations in every caller.
+// Leave scalar branches to LLVM's inliner.
+fn inline_policy(body: core.Expr) -> String {
+  case body {
+    core.Expr(_, _, core.Let(_, _, rest)) -> inline_policy(rest)
+    core.Expr(_, _, core.Match(_, [core.Arm(core.Tag(_, _), _), .._])) -> " noinline"
+    _ -> ""
+  }
+}
+
 fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
   case job {
     Job(id, path, captures, params, body) -> {
@@ -594,11 +617,12 @@ fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
       }
       // front builds one executable. Only the runtime calls in from C.
       let linkage = case self { "main.main" -> "define i64 " _ -> "define internal i64 " }
-      let head = line(g, join([linkage, id, "(", prefix, signature, ") {"]))
+      let head = line(g, join([linkage, id, "(", prefix, signature, ")", inline_policy(body), " {"]))
       let bound = list.fold(args, dict.new(key.string()), define)
-      let entry = case self {
-        "" -> unpack(line(head, "%closure = and i64 %env, -2"), captures, bound, 1)
-        _ -> Entry(head, bound)
+      let entry = case captures {
+        // lift emits immortal boxes when there is no environment to unpack.
+        [] -> Entry(head, bound)
+        _ -> unpack(line(head, "%closure = and i64 %env, -2"), captures, bound, 1)
       }
       case entry {
         Entry(out, env) -> {
@@ -630,6 +654,8 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
   })
   let runtime = ["declare i64 @fl_copy(i64)", "declare void @fl_drop(i64)",
     "declare i64 @fl_make(i64, i64, i64, ptr)", "declare i64 @fl_take_field(i64, i64)",
+    "declare i64 @fl_make1(i64, i64, i64)", "declare i64 @fl_make2(i64, i64, i64, i64)",
+    "declare i64 @fl_make3(i64, i64, i64, i64, i64)", "declare i64 @fl_make4(i64, i64, i64, i64, i64, i64)",
     // src/runtime.c asserts the tag offset and three-word box header.
     "define internal i64 @fl_tag(i64 %x) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%q = getelementptr i64, ptr %p, i64 2\n%t = load i32, ptr %q\n%r = zext i32 %t to i64\nret i64 %r\n}",
     "declare i64 @fl_field(i64, i64)",

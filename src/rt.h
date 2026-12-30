@@ -31,6 +31,12 @@ const char *fl_bytes(Word string);
 Word fl_length(Word string);
 int fl_valid_utf8(const unsigned char *bytes, uint64_t len);
 Word fl_make(Word tag, Word count, uint64_t mask, const Word *fields);
+// Tag, ownership mask and up to four fields fit in argument registers on
+// both SysV AMD64 and AAPCS64. These consume fields just like fl_make.
+Word fl_make1(Word tag, uint64_t mask, Word a);
+Word fl_make2(Word tag, uint64_t mask, Word a, Word b);
+Word fl_make3(Word tag, uint64_t mask, Word a, Word b, Word c);
+Word fl_make4(Word tag, uint64_t mask, Word a, Word b, Word c, Word d);
 Word fl_tag(Word box);
 // DESIGN §22: fl_field retains a managed child and leaves the box live.
 // fl_take_field consumes the box and returns an owned field.

@@ -85,6 +85,10 @@ const Emitter = struct {
             \\declare {i64,i1} @llvm.smul.with.overflow.i64(i64,i64)
             \\declare void @fl_trap(ptr,i64,i64,ptr) cold noreturn
             \\declare i64 @fl_make(i64,i64,i64,ptr nocapture readonly)
+            \\declare i64 @fl_make1(i64,i64,i64)
+            \\declare i64 @fl_make2(i64,i64,i64,i64)
+            \\declare i64 @fl_make3(i64,i64,i64,i64,i64)
+            \\declare i64 @fl_make4(i64,i64,i64,i64,i64,i64)
             \\declare i64 @fl_field(i64,i64)
             \\declare i64 @fl_take_field(i64,i64)
             \\declare i64 @fl_copy(i64 returned)
@@ -282,6 +286,13 @@ const Emitter = struct {
                 var mask: u64 = 0;
                 for (box.args, 0..) |x, i| {
                     if (m.managed(f.values[x])) mask |= @as(u64, 1) << @intCast(i);
+                }
+                if (box.args.len <= 4) {
+                    try w.print("%v{d} = call i64 @fl_make{d}(i64 {d}, i64 {d}, ", .{ v, box.args.len, box.tag, mask });
+                    try e.arguments(box.args);
+                    return w.writeAll(")\n");
+                }
+                for (box.args, 0..) |x, i| {
                     try w.print("%field{d}_{d} = getelementptr i64, ptr %fields, i64 {d}\n", .{ v, i, i });
                     try w.print("store i64 %v{d}, ptr %field{d}_{d}\n", .{ e.names[x], v, i });
                 }
@@ -326,13 +337,17 @@ const Emitter = struct {
         const w = e.w;
         try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) linkage(f) else "internal ", f.symbol, suffix });
         try e.arguments(f.blocks[0].params);
-        try w.writeAll(") {\nb0:\n");
-        // fl_make copies its input before returning (runtime.c).
+        var tags: usize = 0;
         var fields: usize = 0;
         for (f.blocks) |b| for (b.insts) |inst| {
+            if (inst.op == .tag) tags += 1;
             if (inst.op == .make) fields = @max(fields, inst.op.make.args.len);
         };
-        if (fields != 0) try w.print("%fields = alloca i64, i64 {d}\n", .{fields});
+        // Avoid duplicating match trees and their ownership operations in
+        // callers. Leave scalar branches and simple projections to LLVM.
+        try w.writeAll(if (tags > 1) ") noinline {\nb0:\n" else ") {\nb0:\n");
+        // Only larger boxes need a temporary array. fl_make copies it.
+        if (fields > 4) try w.print("%fields = alloca i64, i64 {d}\n", .{fields});
         // Owned CFGs are acyclic. Record only emitted edges, so a musttail
         // return contributes neither a phi input nor an orphaned join.
         const incoming = try a.alloc(std.ArrayList(Incoming), f.blocks.len);
