@@ -1,5 +1,17 @@
 # Flint compiler comparison
 
+## 0.18.1 checking improvements
+
+The final three optimizations came after the full build comparison below. These medians compare the earlier and updated 0.18.1 candidates on the same earlier compiler source, with two workers, one warm-up and 12 shuffled pairs per command. Peak RSS measures the process, including memory outside the heap. Neither `--check` nor `--llvm` runs Clang.
+
+| Command | Earlier (ms) | Updated (ms) | Earlier peak (KiB) | Updated peak (KiB) |
+|---|---:|---:|---:|---:|
+| `flint check` | 96.25 | 57.06 | 52,362 | 36,030 |
+| `front --check` | 486.85 | 383.46 | 18,150 | 17,288 |
+| `front --llvm` | 662.25 | 556.87 | 22,922 | 22,040 |
+
+The [one-shot check](../src/main.zig) skips caching typed bodies. Editor sessions still reuse them. The self-hosted compiler [matches built-in names directly](../compiler/src/contracts.fl) and [reuses resolved types without arguments](../compiler/src/unify.fl). Valgrind counted 5,714,190 allocations for `front --llvm`, down from 6,838,104. Both versions emitted identical LLVM IR.
+
 ## 0.18.1 cuts small builds to 84–94 ms
 
 `front` now links a [precompiled runtime](../compiler/build-runtime.sh), rechecks only functions that depend on changed contracts and shares immutable closures when they capture nothing. In 20 matched rounds it rebuilt the compiler 11% faster than `flint` with 18% less peak memory. Keep `flint` as the default: small builds still took 11–47% longer, and the [feature gaps](#bootstrapping-still-needs-a-native-toolchain) remain.
