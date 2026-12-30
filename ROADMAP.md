@@ -359,7 +359,7 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 
 ### 1. Make the compatibility suite measure real programs
 
-- [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. Both compilers accept 60/63 complete lessons with only the imports adapted. Use `--annotate` separately to compare older compilers.
+- [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. Both compilers accept 59/63 complete lessons with only the imports adapted and diagnose lesson 60 before execution. Use `--annotate` separately to compare older compilers.
 - [x] Pin [63 `.fl` fixtures and outcomes](tests/tour) offline. Fail on missing fixtures, crashes, unexpected passes and regressions. Test commented counterexamples independently.
 - [x] Run [61 portable tour behaviours](tests/gleam.py) through typed clients, including two libraries without `main`. Compare returned values, output, [evaluation order](tests/semantics_calls.fl) and expected failures. Check random outcomes by range and branch, and dictionary entries without assuming order. Prefer specific compile-time diagnostics for proven errors. Keep runtime coverage for input-dependent failures.
 - [x] Add [parser, type-checker and multi-module probes](tests/bootstrap.py) based on Gleam 1.20.0. [Separate syntax, types, execution, diagnostics and library coverage](GLEAM_COMPATIBILITY.md) and document differences between native Flint, JavaScript and Erlang.
@@ -378,7 +378,7 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 
 - [x] Add `echo` as a value-preserving expression and pipeline step, including `as` messages, source locations and inspection of nested values.
 - [x] Implement `assert` and `let assert` with lazy optional messages. Evaluate operands once, report the failing expression and test cleanup on failure.
-- [x] Reject locally provable false assertions, impossible assertion patterns and always-false guards in [both checkers](GLEAM_COMPATIBILITY.md#language-semantics). Test shadowing, checked arithmetic, dynamic failures and [diagnostic updates after edits](tests/lsp.py).
+- [x] Reject false assertions, impossible assertion patterns and always-false guards in [both checkers](GLEAM_COMPATIBILITY.md#language-semantics). Follow simple pure helpers across imports, variant tags and signed integer ranges. Test shadowing, checked arithmetic, dynamic failures and [diagnostic updates after helper body edits](tests/lsp.py).
 - [x] Implement `todo` and `panic` with optional messages and test cleanup on failure.
 - [x] Support separators, binary, octal and hex integers, decimal and scientific floats, negative literals, dotted arithmetic and comparisons. Test precedence, negative division, remainder, signed zero and precision limits. Return zero for division and remainder by zero throughout the interpreter and native backends. Update [arithmetic](tests/arithmetic.py), [range analysis](tests/ranges.py) and [bootstrap](tests/bootstrap.py) expectations together. Document native integer bounds and diagnose unsupported values rather than silently wrapping.
 - [x] Implement `!`, short-circuit `&&` and `||`, single-hole captures and pipes into a non-first argument. Check skipped effects and reject multiple holes.

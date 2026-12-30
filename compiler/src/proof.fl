@@ -1,10 +1,12 @@
 import core
+import flint/dict
+import flint/list
 import flint/string
 import syntax
 
 // A fact describes the value on normal completion. Store it alongside the
 // lexical binding: replaying an initializer after shadowing is unsound.
-pub type Fact { Unknown Number(Int) Text(String) Boolean(Bool) Nonempty(Bool) Saved(syntax.Expr) }
+pub type Fact { Unknown Number(Int) Range(Int, Int) Text(String) Boolean(Bool) Tag(Int) Saved(core.Expr) }
 pub type Binding { Binding(String, core.Ty, Fact) }
 
 pub fn lookup(locals: List(Binding), name: String) -> Result(Binding, Nil) {
@@ -14,12 +16,24 @@ pub fn lookup(locals: List(Binding), name: String) -> Result(Binding, Nil) {
   }
 }
 
+pub fn refine(locals: List(Binding), name: String, value: Fact) -> List(Binding) {
+  case lookup(locals, name) {
+    Ok(Binding(_, _, Saved(_))) | Ok(Binding(_, _, Boolean(_))) -> locals
+    Ok(Binding(_, t, _)) -> [Binding(name, t, value), ..locals]
+    Error(_) -> locals
+  }
+}
+
+const min = -9223372036854775808
+const max = 9223372036854775807
+const limit = 128
+
 // Check each intermediate result before doing the operation. In particular
 // the bounds checks themselves must never negate MIN or divide MIN by -1.
 fn numbers(op: syntax.Op, x: Int, y: Int) -> Fact {
-  let min = -9223372036854775808
-  let max = 9223372036854775807
   case op {
+    syntax.Eq -> Boolean(x == y)
+    syntax.Ne -> Boolean(x != y)
     syntax.Lt -> Boolean(x < y)
     syntax.Le -> Boolean(x <= y)
     syntax.Gt -> Boolean(x > y)
@@ -48,74 +62,191 @@ fn numbers(op: syntax.Op, x: Int, y: Int) -> Fact {
   }
 }
 
-fn binary(op: syntax.Op, left: Fact, right: Fact) -> Fact {
+// The environment in a result holds only facts implied by a true result.
+// Never export a callee's bindings or those introduced by a nested let.
+type Eval { Eval(Fact, List(Binding), Int) }
+type Context { Context(Dict(String, core.Fun), List(String)) }
+
+fn interval(lo: Int, hi: Int) -> Fact {
+  case lo == hi { True -> Number(lo) False -> Range(lo, hi) }
+}
+
+fn reverse(op: syntax.Op) -> syntax.Op {
+  case op { syntax.Lt -> syntax.Gt syntax.Gt -> syntax.Lt syntax.Le -> syntax.Ge syntax.Ge -> syntax.Le _ -> op }
+}
+
+fn ranges(op: syntax.Op, lo: Int, hi: Int, a: Int, b: Int) -> Fact {
   case op {
-    syntax.Eq | syntax.Ne -> case left, right {
-      Number(x), Number(y) -> Boolean((x == y) == (op == syntax.Eq))
-      Text(x), Text(y) -> Boolean((x == y) == (op == syntax.Eq))
-      Boolean(x), Boolean(y) -> Boolean((x == y) == (op == syntax.Eq))
-      _, _ -> Unknown
+    syntax.Add | syntax.Sub -> {
+      let #(first, last) = case op { syntax.Sub -> #(b, a) _ -> #(a, b) }
+      case numbers(op, lo, first), numbers(op, hi, last) {
+        Number(l), Number(h) -> interval(l, h)
+        _, _ -> Unknown
+      }
     }
-    _ -> case left, right { Number(x), Number(y) -> numbers(op, x, y) _, _ -> Unknown }
+    syntax.Lt if hi < a -> Boolean(True)
+    syntax.Lt if lo >= b -> Boolean(False)
+    syntax.Le if hi <= a -> Boolean(True)
+    syntax.Le if lo > b -> Boolean(False)
+    syntax.Gt | syntax.Ge -> ranges(reverse(op), a, b, lo, hi)
+    syntax.Eq | syntax.Ne if hi < a || b < lo -> Boolean(op == syntax.Ne)
+    _ -> Unknown
   }
 }
 
-pub fn fact(locals: List(Binding), e: syntax.Expr) -> Fact {
-  case e {
-    syntax.Integer(_, n) -> Number(n)
-    syntax.Text(_, s) -> Text(s)
-    syntax.Name(_, "True") -> Boolean(True)
-    syntax.Name(_, "False") -> Boolean(False)
-    syntax.Name(_, name) -> case lookup(locals, name) { Ok(Binding(_, _, f)) -> f Error(_) -> Unknown }
-    syntax.Call(_, "List$Nil", _) -> Nonempty(False)
-    syntax.Call(_, "List$Cons", _) -> Nonempty(True)
-    syntax.Block(_, [syntax.Evaluate(_, x)]) -> fact(locals, x)
-    syntax.Neg(_, x) -> binary(syntax.Sub, Number(0), fact(locals, x))
-    syntax.Binary(_, op, x, y) -> case fact(locals, x) {
-      Unknown -> Unknown
-      left -> binary(op, left, fact(locals, y))
-    }
-    // Only the parser places the True pattern at the operator itself.
-    syntax.Match(at, x, [syntax.Arm(syntax.PName(pos, "True"), yes, _), syntax.Arm(syntax.PName(_, "False"), no, _)]) if at == pos ->
-      case fact(locals, x) {
-        Boolean(True) -> fact(locals, yes)
-        Boolean(False) -> fact(locals, no)
+fn bounded(locals: List(Binding), fuel: Int, x: core.Expr, op: syntax.Op, lo: Int, hi: Int, n: Int) -> Eval {
+  // A strict comparison at MIN or MAX is already decided by ranges,
+  // so only increment or decrement the bound on an undecided path.
+  case ranges(op, lo, hi, n, n), x {
+    Unknown, core.Expr(_, _, core.Local(name)) -> {
+      let next = case op {
+        syntax.Lt -> interval(lo, n - 1)
+        syntax.Le -> interval(lo, n)
+        syntax.Gt -> interval(n + 1, hi)
+        syntax.Ge -> interval(n, hi)
+        syntax.Eq -> Number(n)
         _ -> Unknown
       }
-    _ -> Unknown
+      case next { Unknown -> Eval(Unknown, locals, fuel) _ -> Eval(Unknown, refine(locals, name, next), fuel) }
+    }
+    value, _ -> Eval(value, locals, fuel)
+  }
+}
+
+fn binary(locals: List(Binding), fuel: Int, op: syntax.Op, x: core.Expr, left: Fact, y: core.Expr, right: Fact) -> Eval {
+  case left, right {
+    Number(a), Number(b) -> Eval(numbers(op, a, b), locals, fuel)
+    Text(a), Text(b) -> Eval(Boolean((a == b) == (op == syntax.Eq)), locals, fuel)
+    Boolean(a), Boolean(b) -> Eval(Boolean((a == b) == (op == syntax.Eq)), locals, fuel)
+    Tag(a), Tag(b) if a != b -> Eval(Boolean(op == syntax.Ne), locals, fuel)
+    Range(lo, hi), Range(a, b) -> Eval(ranges(op, lo, hi, a, b), locals, fuel)
+    Number(n), Range(lo, hi) if op == syntax.Sub -> Eval(ranges(op, n, n, lo, hi), locals, fuel)
+    Range(lo, hi), Number(n) -> bounded(locals, fuel, x, op, lo, hi, n)
+    Number(n), Range(lo, hi) -> bounded(locals, fuel, y, reverse(op), lo, hi, n)
+    Unknown, Number(n) -> case x {
+      core.Expr(_, _, core.Local(_)) -> bounded(locals, fuel, x, op, min, max, n)
+      _ -> Eval(Unknown, locals, fuel)
+    }
+    Number(n), Unknown if op != syntax.Sub -> case y {
+      core.Expr(_, _, core.Local(_)) -> bounded(locals, fuel, y, reverse(op), min, max, n)
+      _ -> Eval(Unknown, locals, fuel)
+    }
+    _, _ -> Eval(Unknown, locals, fuel)
+  }
+}
+
+// Thread one node budget through siblings as well as nested calls. Only
+// resolved Direct targets can enter a body; arguments use the caller scope.
+fn apply(ctx: Context, locals: List(Binding), fuel: Int, ps: List(core.Param), xs: List(core.Expr), args: List(Binding), id: String, body: core.Expr) -> Eval {
+  case ps, xs {
+    [], [] -> case ctx { Context(done, stack) ->
+      case eval(Context(done, [id, ..stack]), args, fuel, body) { Eval(f, _, rest) -> Eval(f, locals, rest) }
+    }
+    [core.Param(name, t), ..tail], [x, ..more] -> case eval(ctx, locals, fuel, x) {
+      Eval(Unknown, _, rest) -> Eval(Unknown, locals, rest)
+      Eval(f, _, rest) -> apply(ctx, locals, rest, tail, more, [Binding(name, t, f), ..args], id, body)
+    }
+    _, _ -> Eval(Unknown, locals, fuel)
+  }
+}
+
+fn eval(ctx: Context, locals: List(Binding), budget: Int, e: core.Expr) -> Eval {
+  case budget <= 0 {
+    True -> Eval(Unknown, locals, 0)
+    False -> {
+      let fuel = budget - 1
+      case e {
+        core.Expr(_, core.Con("Int", _), core.Number(n)) -> Eval(Number(n), locals, fuel)
+        core.Expr(_, core.Con("Bool", _), core.Number(n)) -> Eval(Boolean(n == 1), locals, fuel)
+        core.Expr(_, _, core.Text(s)) -> Eval(Text(s), locals, fuel)
+        core.Expr(_, _, core.Local(name)) -> case lookup(locals, name) {
+          Ok(Binding(_, _, f)) -> Eval(f, locals, fuel)
+          Error(_) -> Eval(Unknown, locals, fuel)
+        }
+        core.Expr(_, _, core.Make(tag, _)) -> Eval(Tag(tag), locals, fuel)
+        core.Expr(_, _, core.Neg(x)) -> case eval(ctx, locals, fuel, x) {
+          Eval(Number(n), _, rest) -> Eval(numbers(syntax.Sub, 0, n), locals, rest)
+          Eval(_, _, rest) -> Eval(Unknown, locals, rest)
+        }
+        core.Expr(_, _, core.Binary(op, x, y)) -> case eval(ctx, locals, fuel, x) {
+          Eval(a, _, more) -> case eval(ctx, locals, more, y) {
+            Eval(b, _, rest) -> binary(locals, rest, op, x, a, y, b)
+          }
+        }
+        core.Expr(_, _, core.Direct(id, xs)) -> case ctx { Context(done, stack) -> case string.starts_with(id, "flint/") || list.length(stack) >= 16 || list.contains(stack, id) {
+          True -> Eval(Unknown, locals, fuel)
+          False -> case dict.get(done, id) {
+            Ok(core.Fun(_, ps, _, body)) -> apply(ctx, locals, fuel, ps, xs, [], id, body)
+            Error(_) -> Eval(Unknown, locals, fuel)
+          }
+        } }
+        core.Expr(_, _, core.Let(name, x, body)) -> case eval(ctx, locals, fuel, x) {
+          Eval(Unknown, _, rest) -> Eval(Unknown, locals, rest)
+          Eval(f, _, more) -> case eval(ctx, [Binding(name, core.ty(x), f), ..locals], more, body) {
+            Eval(value, _, rest) -> Eval(value, locals, rest)
+          }
+        }
+        // A synthetic literal at the operator distinguishes &&, || and !
+        // from ordinary case arms, which are never pruned by these proofs.
+        core.Expr(at, _, core.Match(x, [core.Arm(core.Exact(1), yes), core.Arm(core.Exact(0), no)])) ->
+          case eval(ctx, locals, fuel, x) { Eval(condition, refined, more) -> case yes, no {
+            _, core.Expr(pos, _, core.Number(0)) if pos == at -> case condition {
+              Boolean(False) -> Eval(Boolean(False), locals, more)
+              Boolean(True) -> eval(ctx, refined, more, yes)
+              _ -> case eval(ctx, refined, more, yes) {
+                Eval(Boolean(False), _, rest) -> Eval(Boolean(False), locals, rest)
+                Eval(_, next, rest) -> Eval(Unknown, next, rest)
+              }
+            }
+            core.Expr(pos, _, core.Number(_)), _ if pos == at -> case condition {
+              Boolean(True) -> eval(ctx, locals, more, yes)
+              Boolean(False) -> case eval(ctx, locals, more, no) { Eval(f, _, rest) -> Eval(f, locals, rest) }
+              _ -> Eval(Unknown, locals, more)
+            }
+            _, _ -> Eval(Unknown, locals, more)
+          } }
+        _ -> Eval(Unknown, locals, fuel)
+      }
+    }
+  }
+}
+
+pub fn binding(done: Dict(String, core.Fun), locals: List(Binding), name: String, e: core.Expr) -> #(Fact, List(Binding)) {
+  case name, e {
+    "subject$", _ -> #(Saved(e), locals)
+    "_", core.Expr(_, _, core.Match(x, [core.Arm(core.Exact(1), _), core.Arm(core.Exact(0), core.Expr(_, _, core.Direct("assert$", _)))])) ->
+      case eval(Context(done, []), locals, limit, x) { Eval(_, next, _) -> #(Unknown, next) }
+    "_", _ -> #(Unknown, locals)
+    _, _ -> case eval(Context(done, []), locals, limit, e) {
+      Eval(f, next, _) -> #(f, case name { "guard$" -> next _ -> locals })
+    }
   }
 }
 
 // The parser saves an annotated or final subject immediately before its
 // match. Only that synthetic binding can safely expose the original fields.
-pub fn impossible(locals: List(Binding), p: syntax.Pattern, e: syntax.Expr) -> Bool {
-  case e, locals {
-    syntax.Name(_, "subject$"), [Binding("subject$", _, Saved(x)), ..outer] -> impossible(outer, p, x)
-    syntax.Block(_, [syntax.Evaluate(_, x)]), _ -> impossible(locals, p, x)
-    _, _ -> mismatch(locals, p, e)
+pub fn impossible(done: Dict(String, core.Fun), locals: List(Binding), p: core.Pat, e: core.Expr) -> Bool {
+  case e, locals, p {
+    core.Expr(_, _, core.Local("subject$")), [Binding("subject$", _, Saved(x)), ..outer], _ -> impossible(done, outer, p, x)
+    _, _, core.Alias(inner, _) -> impossible(done, locals, inner, e)
+    _, _, _ -> case eval(Context(done, []), locals, limit, e) { Eval(f, _, _) -> case p, f {
+      core.Exact(x), Number(y) -> x != y
+      core.Exact(x), Range(lo, hi) -> x < lo || x > hi
+      core.Exact(x), Boolean(y) -> (x == 1) != y
+      core.Literal(x), Text(y) -> x != y
+      core.Prefix(prefix, _), Text(s) -> !string.starts_with(s, prefix)
+      core.Tag(i, ps), Tag(tag) -> i != tag || case e {
+        core.Expr(_, core.Con(id, _), core.Make(_, xs)) -> (id == "List" || string.starts_with(id, "Tuple$")) && fields(done, locals, ps, xs)
+        _ -> False
+      }
+      _, _ -> False
+    } }
   }
 }
 
-fn mismatch(locals: List(Binding), p: syntax.Pattern, e: syntax.Expr) -> Bool {
-  case p, fact(locals, e) {
-    syntax.PInt(_, x), Number(y) -> x != y
-    syntax.PString(_, x), Text(y) -> x != y
-    syntax.PName(_, "True"), Boolean(False) | syntax.PName(_, "False"), Boolean(True) -> True
-    syntax.Constructor(_, "Prefix$", [syntax.PString(_, prefix), ..]), Text(s) -> !string.starts_with(s, prefix)
-    syntax.Constructor(_, "Alias$", [inner, _]), _ -> impossible(locals, inner, e)
-    syntax.Constructor(_, "List$Nil", _), Nonempty(nonempty) -> nonempty
-    syntax.Constructor(_, "List$Cons", _), Nonempty(False) -> True
-    syntax.Constructor(_, name, ps), _ -> case e {
-      syntax.Call(_, id, xs) -> id == name && (name == "List$Cons" || string.starts_with(name, "Tuple$")) && fields(locals, ps, xs)
-      _ -> False
-    }
-    _, _ -> False
-  }
-}
-
-fn fields(locals: List(Binding), ps: List(syntax.Pattern), xs: List(syntax.Expr)) -> Bool {
+fn fields(done: Dict(String, core.Fun), locals: List(Binding), ps: List(core.Pat), xs: List(core.Expr)) -> Bool {
   case ps, xs {
-    [p, ..more], [x, ..rest] -> impossible(locals, p, x) || fields(locals, more, rest)
+    [p, ..more], [x, ..rest] -> impossible(done, locals, p, x) || fields(done, locals, more, rest)
     _, _ -> False
   }
 }

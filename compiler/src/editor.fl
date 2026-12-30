@@ -349,7 +349,7 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
           // Even an invalid first edit can establish a valid dependency base.
           let invalid = fn(e) { finish(Ok(base), backup, Error(e), work) }
           use extended <- phase(headers.extend(index, changed), invalid)
-          use generic <- phase(check.bodies(extended, changed, dict.new(), False), invalid)
+          use generic <- phase(check.bodies(extended, changed, fs, False), invalid)
           let edits = case generic { check.Solved(_, checked) -> check.ordered(changed, checked) }
           use table <- phase(contracts.finish(solved, changed, library), invalid)
           case specialize.inspect(modules, clean, fs, edits, table, extended, library, memo) {

@@ -6,4 +6,6 @@ These 63 fixtures are adapted from the [Gleam language tour](https://github.com/
 
 Strip terminal colours and change diagnostic file extensions to `.fl`. Keep the final `src/main.fl:3` echo: it checks the result separately from the lesson’s own output. For intentional exceptions, preserve preceding output and translate the failure kind, line and message to Flint’s native diagnostic and exit status 70. Never regenerate expected values from Flint itself.
 
+Lesson 60 keeps its reference runtime outcome, but `proof` requires Flint to diagnose the same assertion at check time. The runner counts this separately from execution and foreign declarations. Lesson 59 still tests an assertion failure at runtime.
+
 The six random lessons have finite sets of valid traces. Lessons 29, 30, 32, 36, 37 and 48 have 5, 5, 11, 4, 10 and 8 possible traces respectively. Each run must match a complete trace, so a valid draw paired with the wrong branch fails. The test does not require a particular distribution. Only lesson 53 ignores dictionary entry order.

@@ -440,7 +440,7 @@ If the guard fails, matching continues. Guards can use field and tuple access, c
 
 Use `let assert [first, ..] = items as "expected an item"` when a mismatch should stop the program. Use `assert first > 0` to check a boolean condition. Both forms evaluate the subject once and the optional `as` message only on failure. A runtime failure prints the file, line, expression and any message to stderr and exits with status 70.
 
-Flint rejects an assertion or guard if it can prove the check cannot succeed when reached. For example, `let n = 3 * 4` followed by `assert n > 12` fails at compile time. So does `let assert [first, ..] = []`. The compiler follows local bindings and short-circuit operators, but never runs user functions to decide a result. Use `panic` for a branch that deliberately stops execution.
+Flint rejects an assertion or guard if it can prove the check cannot succeed when reached. For example, `assert n >= 0` followed by `assert n < 0` fails at compile time. So does `let assert Error(_) = Ok(4)`. The compiler follows local bindings, short-circuit operators and simple pure helpers across project modules without running user code. Use `panic` for a branch that deliberately stops execution.
 
 `panic as "invalid state"` stops the program immediately. `todo` marks unfinished code and produces a warning even if that branch never runs. Both fit any result type, accept an optional string message and exit with status 70 if reached. Use `Result` for errors the caller can handle.
 
@@ -495,7 +495,7 @@ python3 bench/incremental.py zig-out/bin/flint
 
 The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds.
 
-`zig build test` runs the [Gleam behaviour suite](tests/gleam.py) offline. Both Zig and the self-hosted stage 3 compiler must run all 19 focused examples and [61 portable tour behaviours](GLEAM_COMPATIBILITY.md). The suite checks inferred types, returned values, output and expected failures. It reports the two foreign-only lessons separately.
+`zig build test` runs the [Gleam behaviour suite](tests/gleam.py) offline. Both Zig and the self-hosted stage 3 compiler must run all 19 focused examples and cover [61 portable tour behaviours](GLEAM_COMPATIBILITY.md). The suite runs 60 and checks one proven assertion failure at compile time. It reports the two foreign-only lessons separately.
 
 Pass `--gleam` to check the 19 original focused examples with Gleam 1.20.0. Use `--tour` with a separate tour checkout for a source-only audit. Only the test runner translates imports, and only `--annotate` supplies missing return types for comparisons with older compilers. Flint reads `.fl` files only.
 

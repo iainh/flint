@@ -162,6 +162,12 @@ def run_lesson(args, name, expected):
         if name == '14_type_imports':
             # Compare the opaque tree by its text, not its native representation.
             entry = 'import flint/string_tree\npub fn main() -> String { echo string_tree.to_string(lesson.main()) }\n'
+        if 'proof' in expected:
+            result = compile_lesson('check', entry)
+            diagnostic = 'src/lesson.fl:' + expected['proof']
+            if result.returncode == 1 and any(line.endswith(diagnostic) for line in result.stderr.splitlines()):
+                return 'PROVEN', diagnostic
+            return 'FAIL', f'expected {diagnostic}, exit {result.returncode}: {result.stderr}'
         result = compile_lesson('build', entry)
         if result.returncode:
             return 'FAIL', f'build exited with {result.returncode}: {result.stderr}'
@@ -187,8 +193,9 @@ def pinned_tour(args):
         counts[status] += 1
         if status != 'PASS':
             print(f'{status:8}{name}: {detail}')
-    print(f'Tour: {counts["PASS"]} executed, {counts["FOREIGN"]} foreign-only, {counts["FAIL"]} failed')
-    return counts['PASS'] != 61 or counts['FOREIGN'] != 2
+    print(f'Tour: {counts["PASS"]} executed, {counts["PROVEN"]} proven, '
+          f'{counts["FOREIGN"]} foreign-only, {counts["FAIL"]} failed')
+    return counts['PASS'] != 60 or counts['PROVEN'] != 1 or counts['FOREIGN'] != 2
 
 
 def report(args):

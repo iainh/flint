@@ -294,7 +294,11 @@ const Check = struct {
         for (args, r.args) |*arg, v| arg.* = try c.substitute(v, sub, concrete);
         return c.ty(r.name, args);
     }
-    fn resolve(c: *Check, mod: usize, loc: Loc, name: Str) !struct { mod: ?usize, name: Str, path: Str } {
+    const Resolved = struct { mod: ?usize, name: Str, path: Str };
+    fn resolve(c: *Check, mod: usize, loc: Loc, name: Str) !Resolved {
+        return c.resolved(mod, name) orelse c.d.fail(loc, "unknown module '{s}'", .{name[0..std.mem.findScalar(u8, name, '.').?]});
+    }
+    fn resolved(c: *Check, mod: usize, name: Str) ?Resolved {
         const dot = std.mem.findScalar(u8, name, '.') orelse return .{ .mod = mod, .name = name, .path = c.mods[mod].name };
         if (std.mem.startsWith(u8, name, "0:")) {
             const path = name[2..dot];
@@ -305,7 +309,7 @@ const Check = struct {
             for (c.mods, 0..) |other, i| if (eq(other.name, imp.name)) return .{ .mod = i, .name = name[dot + 1 ..], .path = imp.name };
             return .{ .mod = null, .name = name[dot + 1 ..], .path = imp.name };
         };
-        return c.d.fail(loc, "unknown module '{s}'", .{name[0..dot]});
+        return null;
     }
     fn annotation(c: *Check, mod: usize, f: ?*Function, params: []const Ty, r: m.TypeRef) Error!Ty {
         if (r.name[0] == '_' and r.args.len == 0 and f != null) {
@@ -783,17 +787,55 @@ fn validGuard(e: Expr, constant: bool) bool {
 const Fact = union(enum) {
     unknown,
     int: i64,
+    range: Bounds,
+    tag: Str,
     boolean: bool,
     string: Str,
     nonempty: bool,
     saved_subject: Expr,
 
+    const Bounds = struct { lo: i64 = std.math.minInt(i64), hi: i64 = std.math.maxInt(i64) };
+    fn bounds(f: Fact) ?Bounds {
+        return switch (f) {
+            .int => |n| .{ .lo = n, .hi = n },
+            .range => |r| r,
+            else => null,
+        };
+    }
+    fn interval(lo: i128, hi: i128) Fact {
+        const l = std.math.cast(i64, lo) orelse return .unknown;
+        const h = std.math.cast(i64, hi) orelse return .unknown;
+        return if (l == h) .{ .int = l } else .{ .range = .{ .lo = l, .hi = h } };
+    }
+    fn variant(name: Str) Fact {
+        const tag = tagName(name) orelse return .unknown;
+        if (std.mem.findScalar(u8, tag, '$') != null) return .unknown;
+        return .{ .tag = tag };
+    }
+
     fn binary(op: m.Operator, left: Fact, right: Fact) Fact {
+        if (left == .range or right == .range) {
+            const x = left.bounds() orelse return .unknown;
+            const y = right.bounds() orelse return .unknown;
+            const answer: bool = switch (op) {
+                .lt => if (x.hi < y.lo) true else if (x.lo >= y.hi) false else return .unknown,
+                .le => if (x.hi <= y.lo) true else if (x.lo > y.hi) false else return .unknown,
+                .gt => return binary(.lt, right, left),
+                .ge => return binary(.le, right, left),
+                .eq, .ne => if (x.hi < y.lo or y.hi < x.lo) op == .ne else return .unknown,
+                .add => return interval(@as(i128, x.lo) + y.lo, @as(i128, x.hi) + y.hi),
+                .sub => return interval(@as(i128, x.lo) - y.hi, @as(i128, x.hi) - y.lo),
+                else => return .unknown,
+            };
+            return .{ .boolean = answer };
+        }
         if (op == .eq or op == .ne) {
             const same = switch (left) {
                 .int => |x| if (right == .int) x == right.int else return .unknown,
                 .boolean => |x| if (right == .boolean) x == right.boolean else return .unknown,
                 .string => |x| if (right == .string) eq(x, right.string) else return .unknown,
+                .tag => |x| if (right == .tag and !eq(x, right.tag)) false else return .unknown,
+                .nonempty => |x| if (right == .nonempty and x != right.nonempty) false else return .unknown,
                 else => return .unknown,
             };
             return .{ .boolean = same == (op == .eq) };
@@ -854,39 +896,162 @@ const Body = struct {
     }
 
     fn fact(b: *Body, e: Expr) Fact {
-        switch (e.data) {
-            .int => |n| return .{ .int = n },
-            .string => |s| return .{ .string = s },
-            .name => |name| {
-                if (eq(name, "True") or eq(name, "False")) return .{ .boolean = eq(name, "True") };
-                var i = b.locals.items.len;
-                while (i > 0) {
-                    i -= 1;
-                    const local = b.locals.items[i];
-                    if (eq(local.name, name)) return local.fact;
-                }
-            },
-            .call => |x| {
-                if (eq(x.name, "List$Nil")) return .{ .nonempty = false };
-                if (eq(x.name, "List$Cons")) return .{ .nonempty = true };
-            },
-            .block => |xs| if (xs.len == 1 and xs[0].binding == null) return b.fact(xs[0].value),
-            .neg => |x| return Fact.binary(.sub, .{ .int = 0 }, b.fact(x)),
-            .binary => |x| {
-                const left = b.fact(x.lhs);
-                if (left != .unknown) return Fact.binary(x.op, left, b.fact(x.rhs));
-            },
-            .match => |x| {
-                // Only parser-generated logical operators put both patterns
-                // at the operator. Follow just the selected short-circuit arm.
-                if (x.arms.len != 2 or x.arms[0].pattern.loc.line != e.loc.line or
-                    x.arms[0].pattern.loc.column != e.loc.column) return .unknown;
-                const cond = b.fact(x.value);
-                if (cond == .boolean) return b.fact(x.arms[@intFromBool(!cond.boolean)].body);
-            },
-            else => {},
+        var fuel: usize = 128;
+        var proof = Proof{ .c = b.c, .mod = b.f.mod, .locals = b.locals.items, .fuel = &fuel };
+        return proof.eval(e);
+    }
+
+    // Read declarations directly: annotated callees can follow their callers
+    // and cached bodies need not have a fresh table of resolved uses. A shared
+    // budget bounds branching as well as recursive chains. A callee sees only
+    // its parameters and its own preceding lets, never the caller's locals.
+    const Proof = struct {
+        const Slot = struct { name: Str, fact: Fact };
+        c: *Check,
+        mod: usize,
+        locals: []const Binding = &.{},
+        slots: []const Slot = &.{},
+        fuel: *usize,
+        parent: ?*const Proof = null,
+        target: ?*Function = null,
+
+        fn local(b: *const Proof, name: Str) ?Fact {
+            var j = b.slots.len;
+            while (j > 0) {
+                j -= 1;
+                if (eq(b.slots[j].name, name)) return b.slots[j].fact;
+            }
+            var i = b.locals.len;
+            while (i > 0) {
+                i -= 1;
+                const v = b.locals[i];
+                if (eq(v.name, name)) return if (v.fact == .unknown and v.variant != null) Fact.variant(v.variant.?) else v.fact;
+            }
+            return null;
         }
-        return .unknown;
+
+        fn helper(b: *Proof, name: Str, args: []const Expr, constant: bool) Fact {
+            const q = b.c.resolved(b.mod, name) orelse return .unknown;
+            const mod = q.mod orelse return .unknown;
+            if (std.mem.startsWith(u8, q.path, "flint/")) return .unknown;
+            const decl = b.c.scopes[mod].values.get(q.name) orelse return .unknown;
+            const f = decl.target orelse return .unknown;
+            if (f.decl.constant != constant or f.decl.params.len != args.len) return .unknown;
+            var frame: ?*const Proof = b;
+            var depth: usize = 0;
+            while (frame) |p| : (frame = p.parent) {
+                if (p.target == f or depth >= 16) return .unknown;
+                depth += 1;
+            }
+            // Each argument or initializer costs at least one node.
+            var slots: [128]Slot = undefined;
+            if (args.len > slots.len) return .unknown;
+            for (args, f.decl.params, 0..) |arg, param, i| {
+                const value = b.eval(arg);
+                if (value == .unknown) return .unknown;
+                slots[i] = .{ .name = param.name, .fact = value };
+            }
+            var child = Proof{ .c = b.c, .mod = mod, .slots = slots[0..args.len], .fuel = b.fuel, .parent = b, .target = f };
+            const body = f.decl.body;
+            if (body.data != .block) return child.eval(body);
+            for (body.data.block, 0..) |s, i| {
+                const value = child.eval(s.value);
+                if (value == .unknown or i + 1 == body.data.block.len) return value;
+                const n = s.binding orelse return .unknown;
+                if (child.slots.len == slots.len) return .unknown;
+                slots[child.slots.len] = .{ .name = n, .fact = value };
+                child.slots = slots[0 .. child.slots.len + 1];
+            }
+            return .unknown;
+        }
+
+        fn eval(b: *Proof, e: Expr) Fact {
+            if (b.fuel.* == 0) return .unknown;
+            b.fuel.* -= 1;
+            switch (e.data) {
+                .int => |n| return .{ .int = n },
+                .string => |s| return .{ .string = s },
+                .name => |name| {
+                    if (eq(name, "True") or eq(name, "False")) return .{ .boolean = eq(name, "True") };
+                    if (b.local(name)) |v| return v;
+                    if (constructor(name)) return Fact.variant(name);
+                    return b.helper(name, &.{}, true);
+                },
+                .call => |x| {
+                    if (eq(x.name, "List$Nil")) return .{ .nonempty = false };
+                    if (eq(x.name, "List$Cons")) return .{ .nonempty = true };
+                    if (constructor(x.name)) return Fact.variant(x.name);
+                    if (b.local(x.name) != null) return .unknown;
+                    return b.helper(x.name, x.args, false);
+                },
+                .block => |xs| if (xs.len == 1 and xs[0].binding == null) return b.eval(xs[0].value),
+                .neg => |x| return Fact.binary(.sub, .{ .int = 0 }, b.eval(x)),
+                .binary => |x| {
+                    const left = b.eval(x.lhs);
+                    if (left != .unknown) return Fact.binary(x.op, left, b.eval(x.rhs));
+                },
+                .match => |x| {
+                    // Only parser-generated logical operators put both patterns
+                    // at the operator. Follow just the selected short-circuit arm.
+                    if (x.arms.len != 2 or x.arms[0].pattern.loc.line != e.loc.line or
+                        x.arms[0].pattern.loc.column != e.loc.column) return .unknown;
+                    const cond = b.eval(x.value);
+                    if (cond == .boolean) return b.eval(x.arms[@intFromBool(!cond.boolean)].body);
+                },
+                else => {},
+            }
+            return .unknown;
+        }
+    };
+
+    // On the success path both sides of && hold. No individual operand
+    // of || is guaranteed. Append refinements so leaving the block or arm
+    // restores the previous bounds just like any other lexical binding.
+    fn assume(b: *Body, e: Expr) Error!bool {
+        if (e.data == .block and e.data.block.len == 1 and e.data.block[0].binding == null)
+            return b.assume(e.data.block[0].value);
+        if (e.data == .match) {
+            const x = e.data.match;
+            if (x.arms.len == 2 and x.arms[0].pattern.loc.line == e.loc.line and x.arms[0].pattern.loc.column == e.loc.column and
+                x.arms[1].body.data == .name and eq(x.arms[1].body.data.name, "False"))
+                return try b.assume(x.value) and try b.assume(x.arms[0].body);
+        }
+        const result = b.fact(e);
+        if (result == .boolean) return result.boolean;
+        if (e.data != .binary) return true;
+        const x = e.data.binary;
+        const rhs = b.fact(x.rhs);
+        const reversed = rhs != .int;
+        const subject = if (reversed) x.rhs else x.lhs;
+        const limit = if (reversed) b.fact(x.lhs) else rhs;
+        if (subject.data != .name or limit != .int) return true;
+        const op = if (!reversed) x.op else switch (x.op) {
+            .lt => m.Operator.gt,
+            .gt => m.Operator.lt,
+            .ge => m.Operator.le,
+            .le => m.Operator.ge,
+            else => x.op,
+        };
+        const name = subject.data.name;
+        const ty = try b.find(name) orelse return true;
+        const r = b.fact(subject).bounds() orelse Fact.Bounds{};
+        const n: i128 = limit.int;
+        var lo: i128 = r.lo;
+        var hi: i128 = r.hi;
+        switch (op) {
+            .lt => hi = @min(hi, n - 1),
+            .le => hi = @min(hi, n),
+            .gt => lo = @max(lo, n + 1),
+            .ge => lo = @max(lo, n),
+            .eq => {
+                lo = @max(lo, n);
+                hi = @min(hi, n);
+            },
+            else => return true,
+        }
+        if (lo > hi) return false;
+        try b.locals.append(b.c.a, .{ .name = name, .ty = ty, .fact = Fact.interval(lo, hi) });
+        return true;
     }
 
     fn impossible(b: *Body, p: m.Pattern, e: Expr) bool {
@@ -896,8 +1061,9 @@ const Body = struct {
         // Final and annotated patterns consume a parser temporary immediately,
         // before any names can shadow those in the original list or tuple.
         if (value == .saved_subject) return b.impossible(p, value.saved_subject);
+        if (value == .tag) if (patternTag(p)) |tag| return !eq(value.tag, tag);
         switch (p.data) {
-            .int => |n| return value == .int and value.int != n,
+            .int => |n| return if (value.bounds()) |r| n < r.lo or n > r.hi else false,
             .string => |s| return value == .string and !eq(value.string, s),
             .name => |n| return value == .boolean and eq(n, if (value.boolean) "False" else "True"),
             .constructor => |k| {
@@ -1173,13 +1339,19 @@ const Body = struct {
                 var last: ?Ty = null;
                 for (stmts) |s| {
                     last = try b.expr(s.value);
+                    if (s.binding == null and s.value.data == .match) {
+                        const x = s.value.data.match;
+                        if (x.arms.len == 2 and x.arms[1].body.data == .call and eq(x.arms[1].body.data.call.name, "assert$") and
+                            eq(x.arms[1].pattern.data.name, "False") and !try b.assume(x.value))
+                            return c.d.fail(s.loc, "assertion is always false", .{});
+                    }
                     if (s.ty) |r| try c.unify(s.value.loc, try c.annotation(b.f.mod, b.f, &.{}, r), last.?);
                     if (s.binding) |n| {
                         const value: Fact = if (eq(n, "subject$")) .{ .saved_subject = s.value } else if (eq(n, "_")) .unknown else b.fact(s.value);
                         if (eq(n, "guard$")) {
                             if (!validGuard(s.value, false)) return c.d.fail(s.loc, "invalid case guard", .{});
                             try c.unify(s.loc, try c.atom("Bool"), last.?);
-                            if (value == .boolean and !value.boolean) return c.d.fail(s.loc, "case guard is always false", .{});
+                            if (!try b.assume(s.value)) return c.d.fail(s.loc, "case guard is always false", .{});
                         }
                         const variant = b.known(s.value);
                         try b.bind(n, last.?);

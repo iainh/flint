@@ -235,6 +235,58 @@ pub fn main() -> Nil {
 }''')
             self.invoke(project, compiler, command)
 
+    def test_helper_and_branch_proofs(self):
+        project = self.project()
+        main = project / 'src/main.fl'
+        (project / 'src/sample.fl').write_text('''pub type State { Idle Busy(Int) }
+fn offset(x) { let y = x - 2 y * 3 }
+pub fn score(x: Int) -> Int { offset(x) + 1 }
+pub fn state() { Busy(2) }
+''')
+        prefix = 'import sample.{score as points}\n'
+        for compiler, command in [(FLINT, 'check'), (FRONT, '--check')]:
+            for body, reason in [
+                ('assert points(5) == 9', 'assertion is always false'),
+                ('let a = Ok(4) let b = a let assert Error(_) = b', 'assertion pattern can never match'),
+                ('let assert sample.Idle = sample.state()', 'assertion pattern can never match'),
+                ('assert sample.Idle == sample.Busy(1)', 'assertion is always false'),
+                ('case s { sample.Busy(_) as b -> { let assert sample.Idle = b Nil } _ -> Nil }',
+                 'assertion pattern can never match'),
+                ('case s { sample.Idle -> { let assert sample.Busy(_) = s Nil } _ -> Nil }',
+                 'assertion pattern can never match'),
+                ('case n { x if x > 5 && x <= 5 -> Nil _ -> Nil }', 'case guard is always false'),
+                ('case n { x if 2 <= x && x < 8 -> { assert x + 3 < 5 } _ -> Nil }',
+                 'assertion is always false'),
+                ('assert n >= 0 assert n < 0', 'assertion is always false'),
+                ('assert n < 4 let assert 4 = n', 'assertion pattern can never match'),
+                ('assert n > 9223372036854775807', 'assertion is always false'),
+                ('assert n < -9223372036854775808', 'assertion is always false'),
+            ]:
+                with self.subTest(compiler=compiler, body=body):
+                    main.write_text(prefix + 'fn probe(n: Int, s: sample.State) {\n  ' + body +
+                                    '\n}\npub fn main() { Nil }\n')
+                    err = self.invoke(project, compiler, command, status=1).stderr
+                    self.assertIn(b'src/main.fl:3:', err)
+                    self.assertIn(reason.encode(), err)
+
+            # Neither a shadowed function nor a disjunction implies a bound.
+            # A possibly overflowing shift cannot justify a rejection either.
+            main.write_text(prefix + '''fn loop(x: Int) -> Int { loop(x) }
+fn probe(n: Int, s: sample.State) {
+  let points = fn(x) { x }
+  assert points(5) == 5
+  assert loop(1) == 0
+  case s { sample.Idle | sample.Busy(_) -> { let assert sample.Idle = s Nil } }
+  case n { x if x < 0 || x > 5 -> { assert x == 6 } _ -> Nil }
+  assert n >= 0
+  assert n + 1 < 0
+  let n = -1
+  assert n < 0
+}
+pub fn main() { Nil }
+''')
+            self.invoke(project, compiler, command)
+
     def test_guarded_failure(self):
         # Only the unconditional binding proves the second arm unreachable.
         # The presence of a panic alone says nothing about which input arrives.

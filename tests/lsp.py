@@ -842,6 +842,19 @@ class LanguageServer(unittest.TestCase):
         self.send('textDocument/didSave', {'textDocument': {'uri': main.as_uri()}})
         self.diagnostics(main, 9, 'latest')
 
+    def test_imported_proof_after_body_edit(self):
+        main = self.src / 'main.fl'
+        dep = self.src / 'maths.fl'
+        main.write_text('import maths\npub fn main() { assert maths.bump(3) == 4 }\n')
+        good = 'pub fn bump(n: Int) -> Int { n + 1 }\n'
+        self.open(dep, 1, good)
+        self.diagnostics(dep, 1)
+        self.change(dep, 2, good.replace('+ 1', '+ 2'))
+        self.diagnostics(main, None, 'assertion is always false')
+        self.change(dep, 3, good)
+        self.diagnostics(main, None)
+        self.diagnostics(dep, 3)
+
     def test_imported_constant_and_alias_edits(self):
         main = self.src / 'main.fl'
         dep = self.src / 'config.fl'

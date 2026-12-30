@@ -18,7 +18,8 @@ import verify
 // DESIGN §15. Environments are lexical snapshots; constraints and the
 // supply of fresh names flow left to right, even between distinct arms.
 type Known { Known(String, Int) }
-type Env { Env(headers.Index, headers.Scope, List(proof.Binding), Set(String), List(Known)) }
+type Group { Group(Set(String), Dict(String, core.Fun)) }
+type Env { Env(headers.Index, headers.Scope, List(proof.Binding), Group, List(Known)) }
 type State { State(Int, unify.Solution) }
 type Checked(a) { Checked(a, State) }
 
@@ -60,7 +61,9 @@ fn extend_with(env: Env, ps: List(core.Param), fact: proof.Fact) -> Env {
 fn narrow(env: Env, name: String, tag: Int) -> Env {
   case tag < 0 || name == "_" {
     True -> env
-    False -> case env { Env(index, scope, locals, group, tags) -> Env(index, scope, locals, group, [Known(name, tag), ..tags]) }
+    False -> case env { Env(index, scope, locals, group, tags) ->
+      Env(index, scope, proof.refine(locals, name, proof.Tag(tag)), group, [Known(name, tag), ..tags])
+    }
   }
 }
 
@@ -103,7 +106,7 @@ type Callee { Local(String) Global(headers.Target) }
 type Use { Use(Callee, core.Ty, State, List(String)) }
 
 fn lookup(env: Env, state: State, at: syntax.Loc, name: String) -> Result(Use, String) {
-  case env { Env(index, scope, locals, owner, _) -> case proof.lookup(locals, name) {
+  case env { Env(index, scope, locals, Group(owner, _), _) -> case proof.lookup(locals, name) {
     Ok(proof.Binding(_, t, _)) -> Ok(Use(Local(name), t, state, []))
     Error(_) -> case headers.lookup(index, scope, at, name) {
       Error(e) -> Error(e)
@@ -296,20 +299,17 @@ fn block(env: Env, state: State, at: syntax.Loc, items: List(syntax.Stmt), steps
             [] -> Ok(Checked(core.sequence(steps, value), solved))
             _ -> case bind(env, loc, name, core.ty(value), []) {
               Error(e) -> Error(e)
-              Ok(bindings) -> {
-                let fact = case name {
-                  "_" -> proof.Unknown
-                  "subject$" -> proof.Saved(x)
-                  _ -> case env { Env(_, _, locals, _, _) -> proof.fact(locals, x) }
-                }
+              Ok(bindings) -> case env { Env(index, scope, locals, Group(_, done) as group, tags) -> {
+                let #(fact, refined) = proof.binding(done, locals, name, value)
                 case name, fact {
                   "guard$", proof.Boolean(False) -> Error(problem(env, loc, "case guard is always false"))
                   _, _ -> {
-                    let child = narrow(extend_with(env, bindings, fact), name, known(env, value))
+                    let parent = Env(index, scope, refined, group, tags)
+                    let child = narrow(extend_with(parent, bindings, fact), name, known(env, value))
                     block(child, solved, at, rest, [core.Step(loc, name, value), ..steps])
                   }
                 }
-              }
+              } }
             }
           }
         }
@@ -758,8 +758,9 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
         let checked = arms(env, State(n + 1, s), at, subject, core.Var(prefix(n)), items, [], [], [])
         // Both arms, including the lazy assertion message, must type check first.
         case checked, items {
-          Ok(_), [syntax.Arm(p, _, _), syntax.Arm(syntax.PName(_, fallback), syntax.Call(_, "assert$", _), _)] ->
-            case env { Env(_, _, locals, _, _) -> case proof.impossible(locals, p, x) {
+          Ok(Checked(core.Expr(_, _, core.Match(_, [core.Arm(p, _), ..])), _)),
+          [_, syntax.Arm(syntax.PName(_, fallback), syntax.Call(_, "assert$", _), _)] ->
+            case env { Env(_, _, locals, Group(_, done), _) -> case proof.impossible(done, locals, p, subject) {
               False -> checked
               True -> Error(problem(env, at, case fallback {
                 "False" -> "assertion is always false"
@@ -800,7 +801,7 @@ fn selection(env: Env, at: syntax.Loc, name: String) -> Result(syntax.Expr, Nil)
 // Constants share dependency ordering with functions. An edge back into
 // the current strongly connected component is a constant cycle.
 fn constant(env: Env, e: syntax.Expr) -> Result(Nil, String) {
-  case env { Env(index, scope, _, group, _) -> case e {
+  case env { Env(index, scope, _, Group(group, _), _) -> case e {
     syntax.Integer(_, _) -> Ok(Nil)
     syntax.Floating(_, _) -> Ok(Nil)
     syntax.Text(_, _) -> Ok(Nil)
@@ -829,7 +830,7 @@ fn constant(env: Env, e: syntax.Expr) -> Result(Nil, String) {
   } }
 }
 
-fn functions(index: headers.Index, scope: headers.Scope, group: Set(String), items: List(syntax.Function), state: State, acc: List(core.Fun)) -> Result(Checked(List(core.Fun)), String) {
+fn functions(index: headers.Index, scope: headers.Scope, group: Group, items: List(syntax.Function), state: State, acc: List(core.Fun)) -> Result(Checked(List(core.Fun)), String) {
   case items {
     [] -> Ok(Checked(acc, state))
     [syntax.Function(at, name, _, _, ps, _, body), ..rest] -> case headers.lookup(index, scope, at, name) {
@@ -880,7 +881,7 @@ fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax
       let group = list.fold(items, set.new(), fn(names, item) {
         case item { syntax.Function(_, n, _, _, _, _, _) -> set.insert(names, n) }
       })
-      case functions(index, scope, group, items, State(0, unify.empty()), []) {
+      case functions(index, scope, Group(group, done), items, State(0, unify.empty()), []) {
         Error(e) -> case tolerant {
           True -> infer(index, scope, rest, done, True)
           False -> Error(e)

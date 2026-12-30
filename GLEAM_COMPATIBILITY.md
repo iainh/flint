@@ -1,6 +1,6 @@
 # Gleam compatibility
 
-Both compilers run **19/19 focused examples and 61/63 tour behaviours** for 0.20.0. They accept 60 complete lessons with only imports adapted. The 61st behaviour is the portable fallback in lesson 63. Lessons 61 and 62 require a foreign runtime.
+Both compilers cover **19/19 focused examples and 61/63 tour behaviours** for 0.20.0. They run 59 complete lessons and the portable fallback in lesson 63. They prove lesson 60’s assertion false during checking. Lessons 61 and 62 require a foreign runtime.
 
 `zig build test` runs the [offline suite](tests/gleam.py) with Zig and the stage 3 Flint compiler. Run `python3 tests/gleam.py zig-out/bin/flint` or `python3 tests/gleam.py compiler/build/front --front` for one compiler. Neither needs Gleam or a network connection.
 
@@ -9,7 +9,7 @@ Both compilers run **19/19 focused examples and 61/63 tour behaviours** for 0.20
 | Syntax | [Parser probes](tests/bootstrap.py) use the formatter to isolate parsing from name resolution. Invalid literals, bindings and spreads must fail at the expected source location. |
 | Types | A separately compiled client constrains the inferred result of each lesson. A four-module shipping project checks generic functions across imports and rejects three incorrectly typed clients. |
 | Execution | The client calls each portable `main` once, or exercises the public functions and constants of lessons 27 and 46. It prints the result with `echo`. We check both output streams and exit status against [pinned outcomes](tests/tour/expected.json). |
-| Diagnostics | Reject proven errors at compile time and check the specific diagnostic and location. For input-dependent failures, run both paths. Lessons 57–60 currently exercise native failure messages and status 70. |
+| Diagnostics | Lessons 57–59 exercise native failure messages and status 70. Lesson 60 must fail during checking with `assertion is always false` at line 8, column 3. |
 | Library | [Seven clients](tests/bootstrap.py) exercise the [portable library](#portable-standard-library) independently of the tour. |
 
 Prefer an earlier diagnostic when Flint can prove the error. For example, a catch-all pattern makes the next arm unreachable. Add a guard and that proof no longer holds. The [paired test](tests/bootstrap.py) checks the rejection, then runs the guarded version with both inputs. When a new proof moves a failure to compile time, pin its diagnostic and keep a dynamic case for runtime coverage. An unrelated build error never counts as a pass.
@@ -28,7 +28,7 @@ Labelled arguments and records added seven lessons. Both compilers matched Gleam
 
 Both compilers matched Gleam’s output for *Floats*, *Number formats*, *Equality*, *Constants*, *Label shorthand syntax* and *Tuples*. Flint uses signed 64-bit integers and binary64 floats. It rejects equality on functions and native handles, including inside data structures. It compares `Bytes` by content. The compiler limits comparison layouts to 64 levels and 4,096 bytes. These limits apply to the type description, not the length of a list or recursive value.
 
-Both compilers matched Gleam’s output for *Strings*, *Deprecations* and *Opaque types*. The *Bool assert* and *Let assert* programs intentionally fail at the same source lines as Gleam. Flint reports the failing expression and optional message and exits with status 70 rather than throwing a JavaScript exception.
+Both compilers matched Gleam’s output for *Strings*, *Deprecations* and *Opaque types*. The *Bool assert* and *Let assert* programs intentionally fail at the same source lines as Gleam. Flint catches the former before execution. The latter reports the failing expression and optional message and exits with status 70.
 
 *Dict module* produced the same key-value pairs as Gleam before and after the edits, in a different order. *Todo* and *Panic* printed the same preceding output and failed with the same messages on lines 2 and 13 respectively. Both Flint compilers warn about each `todo` and exit with status 70 when the program reaches either expression.
 
@@ -40,7 +40,9 @@ For a source-acceptance audit of a separate upstream checkout, append `--tour ..
 
 Flint rejects [provably false checks](tests/bootstrap.py) earlier than Gleam. The [Zig](src/specialize.zig) and [Flint](compiler/src/proof.fl) checkers track local integers, booleans, strings and whether a list is empty. They check literal list and tuple patterns recursively, including string prefixes. They report the assertion, `let assert` or `if` that cannot succeed, even if a caller might never reach it.
 
-The proof stops at unknown inputs, calls, floating-point arithmetic and overflowing integer intermediates. For example, `assert 2 + 2 == 5` fails during checking, while lesson 60’s `assert add(2, 2) == 5` still fails at runtime. A helper called `add` can have arbitrary behaviour. These checks do not change evaluation order or eliminate runtime checks.
+For lesson 60’s `assert add(2, 2) == 5`, both checkers substitute the arguments into the helper’s body. They can follow nested direct calls across project modules and simple `let` bindings. They never execute user code. Recursion, indirect calls, effects such as printing, floating-point arithmetic and exhausted proof budgets can leave the result unknown.
+
+Different variants cannot match, even through an alias or inside a narrowed case arm. Equal tags alone say nothing about the fields. Successful assertions and guards constrain signed integer ranges: after `n >= 2 && n < 8`, `assert n + 3 < 5` cannot succeed. A disjunction does not establish either bound on its own. If an intermediate might overflow, the checker drops that arithmetic result. These proofs leave runtime evaluation order and checks intact.
 
 The [entry point tests](tests/bootstrap.py) run programs returning integers, generic lists, closures and owned data. A public `main` takes no arguments. The launcher discards its result and returns success unless the program calls `process.set_exit_status` or fails. Calling `main()` from Flint still returns its value.
 
