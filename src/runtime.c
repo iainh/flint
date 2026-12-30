@@ -74,8 +74,11 @@ Word fl_copy(Word owner) {
 static void release(Header *h, Header **pending) {
     // Check here rather than only in fl_drop: a heap object may own a
     // constant child. The marker never changes during the object's lifetime.
-    if (atomic_load_explicit(&h->refs, memory_order_relaxed) == UINT64_MAX) return;
-    if (atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) != 1) return;
+    uint64_t refs = atomic_load_explicit(&h->refs, memory_order_acquire);
+    if (refs == UINT64_MAX) return;
+    // With one owner and its borrows ended, nobody can take another copy.
+    // Otherwise a concurrent drop can make our decrement the last one.
+    if (refs != 1 && atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) != 1) return;
     if (!h->mask && !h->managed_array) {
         free(h);
         return;
