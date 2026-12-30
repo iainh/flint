@@ -1,0 +1,57 @@
+==================
+Subtract, negate and match
+==================
+fn f() {
+  count() // separate expression
+  -1
+  count()
+  - 1
+  count()-1
+  case n { 0 -> n -1 -> 2 }
+}
+---
+(source_file
+  (function_declaration (identifier) (parameters)
+    (block
+      (call (identifier) (arguments)) (comment)
+      (negation (integer))
+      (binary_expression (call (identifier) (arguments)) (integer))
+      (binary_expression (call (identifier) (arguments)) (integer))
+      (case_expression (identifier)
+        (case_arm (integer) (identifier))
+        (case_arm (negative_pattern (integer)) (integer))))))
+
+==================
+Task groups and ordinary names
+==================
+import flint/task
+fn run() {
+  task.all { task.allocate(concurrency), xs |> task.map_limit(f, concurrency: 2) }
+}
+---
+(source_file
+  (import (identifier) (identifier))
+  (function_declaration (identifier) (parameters)
+    (block
+      (task_group
+        (call (qualified_name (identifier) (identifier)) (arguments (identifier)))
+        (pipeline (identifier)
+          (call (qualified_name (identifier) (identifier))
+            (arguments (identifier) (concurrency_limit (integer)))))))))
+
+==================
+Contracts attach to declarations, parameters and callback types
+==================
+@export(c, "run") @no_suspend
+pub fn run(@borrow x: Int, @noescape f: @native_only fn(Int) -> Int) -> Int {
+  unsafe { f(x) }
+}
+---
+(source_file
+  (function_declaration (export (string)) (contract) (identifier)
+    (parameters
+      (parameter (parameter_attribute) (identifier) (named_type (identifier)))
+      (parameter (parameter_attribute) (identifier)
+        (function_type (contract) (named_type (identifier)) (named_type (identifier)))))
+    (named_type (identifier))
+    (block (unsafe_block (block (call (identifier) (arguments (identifier))))))))

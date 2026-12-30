@@ -1,0 +1,10 @@
+@no_suspend
+// <- attribute
+pub fn hour(@borrow clock: Clock) -> Int {
+//     ^ function
+//           ^ attribute
+//                  ^ variable.parameter
+//                         ^ type
+  case clock { Fixed(n) -> n }
+//             ^ constructor
+}
