@@ -47,6 +47,9 @@ const Emitter = struct {
     fn module(e: *Emitter, target: Target) !void {
         const w = e.w;
         try w.print("source_filename = \"flint\"\ntarget triple = \"{s}\"\n", .{target.triple()});
+        // LLVM LangRef, parameter attributes: returned describes identity,
+        // not purity. fl_copy writes the count; only tag and raw projection
+        // are read-only (runtime.c). See bench/llvm.md for the comparison.
         try w.writeAll(
             \\declare {i64,i1} @llvm.sadd.with.overflow.i64(i64,i64)
             \\declare {i64,i1} @llvm.ssub.with.overflow.i64(i64,i64)
@@ -54,9 +57,10 @@ const Emitter = struct {
             \\declare void @fl_trap(ptr,i64,i64,ptr) cold noreturn
             \\declare i64 @fl_make(i64,i64,i64,ptr nocapture readonly)
             \\declare i64 @fl_field(i64,i64)
-            \\declare i64 @fl_copy(i64)
+            \\declare i64 @fl_field_borrow(i64,i64) readonly nounwind
+            \\declare i64 @fl_copy(i64 returned)
             \\declare void @fl_drop(i64)
-            \\declare i64 @fl_tag(i64)
+            \\declare i64 @fl_tag(i64) readonly nounwind
             \\
         );
         for (e.p.functions, 0..) |f, id| {
@@ -208,7 +212,7 @@ const Emitter = struct {
                 try w.print("%v{d} = ptrtoint ptr @.lit{d} to i64\n", .{ v, id });
             },
             .tag, .copy => |x| try w.print("%v{d} = call i64 @fl_{s}(i64 %v{d})\n", .{ v, @tagName(inst.op), x }),
-            .field => |x| try w.print("%v{d} = call i64 @fl_field(i64 %v{d}, i64 {d})\n", .{ v, x.base, x.index }),
+            .field => |x| try w.print("%v{d} = call i64 @fl_field{s}(i64 %v{d}, i64 {d})\n", .{ v, if (x.borrowed) "_borrow" else "", x.base, x.index }),
             .make => |box| {
                 if (box.args.len == 0) {
                     try e.tags.put(e.a, box.tag, {});

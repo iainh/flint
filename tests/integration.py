@@ -46,15 +46,29 @@ class Integration(unittest.TestCase):
         # The interpreter and both backends must preserve the full fallback.
         self.main.write_text('''import flint/bytes
 import flint/io
+fn byte(data: bytes.Bytes, i: Int) -> Int { bytes.get_or(data, i, -1) }
+fn text(data: bytes.Bytes, i: Int, n: Int) -> String {
+  case bytes.slice(data, i, n) {
+    Ok(raw) -> case bytes.to_string(raw) { Ok(s) -> s Error(_) -> "" }
+    Error(_) -> ""
+  }
+}
 pub fn main() -> Nil {
   let data = bytes.from_string("é\0")
-  io.println_int(bytes.get_or(data, 1, -1))
-  io.println_int(bytes.get_or(data, 2, -1))
+  io.println_int(byte(data, 1))
+  io.println_int(byte(data, 2))
   io.println_int(bytes.get_or(data, 3, 512))
   io.println_int(bytes.get_or(data, -1, -7))
+  io.println(text(data, 0, 3))
+  io.println(text(data, 1, 1))
+  io.println(text(data, -1, 1))
+  io.println(case bytes.slice(data, 0, 1) {
+    Ok(raw) -> case bytes.to_string(raw) { Ok(s) -> s Error(_) -> "split" }
+    Error(_) -> ""
+  })
 }
 ''')
-        self.compare('169\n0\n512\n-7\n')
+        self.compare('169\n0\n512\n-7\né\0\n\n\nsplit\n')
 
     def test_receipt(self):
         receipt = ROOT / 'examples/receipt'
@@ -89,10 +103,22 @@ pub fn main() -> Nil {{
                     self.compare('', rf'.*main\.fl:3:{column}: {expected}\n', 70)
 
     def test_patterns(self):
+        # These ordinary source names must not resolve to runtime readers.
+        (self.src / 'field.fl').write_text('pub fn borrow() -> Int { 17 }')
+        (self.src / 'str.fl').write_text('pub fn eq_borrow() -> Int { 25 }')
         self.main.write_text('''import flint/io
 import flint/int
 import flint/string
+import field
+import str
 type Label { Text(String) Empty }
+fn pick(label: Label, other: String) -> String {
+  case label {
+    Text(s) -> case s == other { True -> s False -> other }
+    Empty -> other
+  }
+}
+fn same(a: String, b: String) -> Bool { a == b }
 fn show(label: Label) -> String {
   case label {
     Empty -> "empty"
@@ -100,16 +126,21 @@ fn show(label: Label) -> String {
   }
 }
 pub fn main() -> Nil {
+  io.println_int(field.borrow() + str.eq_borrow())
   let word = string.concat("hé", "!")
   io.println(show(Text(word)))
   io.println(word)
+  let a = string.concat("a\0", "x")
+  io.println(pick(Text(a), a))
+  io.println(pick(Text(a), string.concat("a\0", "y")))
+  case same(a, string.concat("a", "\0x")) { True -> io.println("equal") False -> Nil }
   case int.parse("-42") {
     Ok(n) -> io.println_int(n)
     Error(_) -> io.println(show(Empty))
   }
 }
 ''')
-        self.compare('hé!hé!\nhé!\n-42\n')
+        self.compare('42\nhé!hé!\nhé!\na\0x\na\0y\nequal\n-42\n')
 
     def test_diagnostics(self):
         for bad, reason in [

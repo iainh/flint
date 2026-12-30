@@ -99,7 +99,15 @@ fn scoped(name: String) -> Result(Array(String), task.RuntimeFailure) {
     case task.await(first) {
       Error(e) -> Error(e)
       Ok(label) -> {
-        let next = task.start(s, fn() { array.new(2, label) })
+        let saved = Module(label)
+        let next = task.start(s, fn() {
+          case saved {
+            Module(text) -> case text == label {
+              True -> array.new(2, text)
+              False -> array.new(0, "")
+            }
+          }
+        })
         task.await(next)
       }
     }

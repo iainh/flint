@@ -97,7 +97,7 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                                 .{"writer_new"},
                                 .{ "array_length", "bytes_from_string", "bytes_to_string", "bytes_from_list", "bytes_length", "string_byte_length", "string_hash", "writer_finish", "path_basename", "path_dirname" },
                                 .{ "array_new", "array_new_managed", "array_get", "bytes_get", "bytes_decode", "string_starts_with", "string_ends_with", "string_find", "string_split", "writer_write", "path_join" },
-                                .{ "array_set", "array_set_or_keep", "bytes_get_or", "bytes_slice", "string_slice" },
+                                .{ "array_set", "array_set_or_keep", "bytes_get_or", "bytes_slice", "bytes_slice_utf8_or_empty", "string_slice" },
                             }, 0..) |names, arity| {
                                 const Fn = switch (arity) {
                                     0 => fn () callconv(.c) i64,

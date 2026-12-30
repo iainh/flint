@@ -104,9 +104,9 @@ pub const Edge = struct { block: u32, args: []const Value = &.{} };
 pub const Term = union(enum) { ret: Value, jump: Edge, branch: struct { cond: Value, yes: Edge, no: Edge }, unreachable_case };
 pub const Builtin = enum { read_line, parse, print, println, eprintln, to_string, concat, str_eq };
 pub const Target = union(enum) { function: u32, builtin: Builtin, foreign: Str };
-// Calls (including builtins), make, return and edges consume managed
-// arguments in Owned IR. tag and field borrow the box; field returns an
-// owned reference. copy retains, drop releases. Binary ops are scalar.
+// Calls (except the read-only runtime operations in ir.zig), make, return
+// and edges consume managed arguments in Owned IR. A borrowed field lives
+// only inside its block and cannot outlive its box. copy retains, drop releases.
 pub const Inst = struct { loc: Loc, out: ?Value, op: union(enum) {
     constant: i64,
     literal: Str,
@@ -115,7 +115,7 @@ pub const Inst = struct { loc: Loc, out: ?Value, op: union(enum) {
     call: struct { target: Target, args: []const Value },
     make: struct { tag: u32, args: []const Value },
     tag: Value,
-    field: struct { base: Value, tag: u32, index: u32 },
+    field: struct { base: Value, tag: u32, index: u32, borrowed: bool = false },
     copy: Value,
     drop: Value,
 } };

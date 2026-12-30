@@ -339,8 +339,54 @@ const Body = struct {
                 }
                 return last orelse b.emit(loc, m.nil, .{ .constant = 0 });
             },
-            .match => |x| return b.match(loc, try b.expr(x.value), x.arms),
+            .match => |x| {
+                const v = try b.expr(x.value);
+                if (x.value.data != .call or !eq(x.value.data.call.name, "bytes.slice") or
+                    !eq(b.c.moduleFor("bytes") orelse "", "flint/bytes") or !utf8OrEmpty(x.arms))
+                    return b.match(loc, v, x.arms);
+
+                // Check the original arms and keep their type constraints. Only
+                // discard the two Result matches, never the argument expressions
+                // (which can themselves branch, trap or have side effects).
+                const start = b.blocks.items.len;
+                const prefix = b.insts;
+                b.insts = .empty;
+                const result = try b.match(loc, v, x.arms);
+                const ty_result = b.ty(result);
+                b.params = b.blocks.items[start].params;
+                b.insts = prefix;
+                const args = b.insts.pop().?.op.call.args;
+                b.blocks.shrinkRetainingCapacity(start);
+                b.values.shrinkRetainingCapacity(v);
+                return b.emit(loc, ty_result, .{ .call = .{ .target = .{ .foreign = "fl_bytes_slice_utf8_or_empty" }, .args = args } });
+            },
         }
+    }
+
+    // Fuse only Ok(raw) -> case bytes.to_string(raw) { Ok(s) -> s ... }
+    // with an empty string on both errors. A different binding or fallback
+    // can expose the original buffer or distinguish the two failures.
+    fn utf8OrEmpty(outer: []const m.Arm) bool {
+        var arms = outer;
+        for (0..2) |level| {
+            if (arms.len != 2 or arms[1].body.data != .string or arms[1].body.data.string.len != 0) return false;
+            for (arms, [_]Str{ "Ok", "Error" }) |arm, name| {
+                if (arm.pattern.data != .constructor) return false;
+                const k = arm.pattern.data.constructor;
+                if (!eq(k.name, name) or k.args.len != 1 or k.args[0].data != .name) return false;
+            }
+            if (!eq(arms[1].pattern.data.constructor.args[0].data.name, "_")) return false;
+            const binding = arms[0].pattern.data.constructor.args[0].data.name;
+            if (eq(binding, "_") or isCtor(binding)) return false;
+            const body = arms[0].body.data;
+            if (level == 1) return body == .name and eq(body.name, binding);
+            if (body != .match or body.match.value.data != .call) return false;
+            const conversion = body.match.value.data.call;
+            if (!eq(conversion.name, "bytes.to_string") or conversion.args.len != 1 or
+                conversion.args[0].data != .name or !eq(conversion.args[0].data.name, binding)) return false;
+            arms = body.match.arms;
+        }
+        unreachable;
     }
 
     // DESIGN §14: the yes edge dominates every field projection. All failed
@@ -383,9 +429,14 @@ const Body = struct {
         if (fields.len != args.len) return b.c.d.fail(loc, "pattern '{s}' expects {d} fields, got {d}", .{ name, fields.len, args.len });
         const count = if (b.c.nodes.items[k.ty] == .result) 2 else b.c.types.items[k.ty].variants.len;
         try b.c.unify(loc, b.ty(v), k.ty);
-        const tag = try b.emit(loc, m.int, .{ .tag = v });
-        const lit = try b.emit(loc, m.int, .{ .constant = k.tag });
-        try b.guard(loc, try b.equal(loc, tag, lit), miss);
+        // Inside an already guarded pattern, a single-variant child cannot
+        // fail its tag test. Keep its projections together so Owned IR can
+        // borrow the child from the outer box until the last projection.
+        if (count != 1 or miss.items.len == 0) {
+            const tag = try b.emit(loc, m.int, .{ .tag = v });
+            const lit = try b.emit(loc, m.int, .{ .constant = k.tag });
+            try b.guard(loc, try b.equal(loc, tag, lit), miss);
+        }
         const children = try b.a.alloc(Pat, args.len);
         for (args, fields, children, 0..) |arg, t, *child, i| {
             // Keep the wildcard column for exhaustive(), but don't project
@@ -480,7 +531,8 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     }
     const runtime = eq(mod, "task") or eq(mod, "invoke") or eq(mod, "group") or eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
         eq(mod, "host") or eq(mod, "lookup") or eq(mod, "owner") or eq(mod, "loop") or eq(mod, "frame") or
-        (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or (eq(mod, "str") and eq(name, "eq"));
+        (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or
+        (eq(mod, "str") and (eq(name, "eq") or eq(name, "eq_borrow"))) or (eq(mod, "field") and eq(name, "borrow"));
     // Reserve the leading 0 for hex paths and the first underscore for the
     // module boundary, so neither 0<hex>.f nor a_b.c can alias another path.
     if (!runtime and mod.len != 0 and mod[0] != '0') {
@@ -633,7 +685,7 @@ const Query = struct {
         }
         for (queries, 0..) |*q, i| {
             const group = &queries[root(queries, i)];
-            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v2\x00");
+            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v4\x00");
             try group.members.append(a, i);
             var hash: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(q.inputs.bytes.items, &hash, .{});

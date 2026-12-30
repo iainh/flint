@@ -8,6 +8,24 @@ const V = m.Value;
 const Ty = m.Ty;
 const invalid = error.InvalidIR;
 
+// Only these runtime entry points observe all their arguments. A source
+// @borrow promise alone doesn't change a compiled function's calling ABI.
+const eq_read = "fl_str_eq_borrow";
+const byte_read = "fl_bytes_get_or_borrow";
+
+fn readTarget(p: m.Program, target: m.Target) ?m.Str {
+    if (target == .builtin and target.builtin == .str_eq) return eq_read;
+    if (target != .function) return null;
+    // Look through the compiler-supplied bytes.get_or thunk. Its symbol
+    // alone wouldn't prove that the argument order and body are unchanged.
+    const f = p.functions[target.function];
+    const b = f.blocks[0];
+    if (b.insts.len != 1 or b.term != .ret or b.term.ret != b.insts[0].out or b.insts[0].op != .call) return null;
+    const call = b.insts[0].op.call;
+    if (call.target != .foreign or !std.mem.eql(u8, call.target.foreign, "fl_bytes_get_or") or !std.mem.eql(V, call.args, b.params)) return null;
+    return byte_read;
+}
+
 fn edges(t: m.Term) [2]?m.Edge {
     return switch (t) {
         .jump => |e| .{ e, null },
@@ -70,7 +88,7 @@ pub fn verify(a: Allocator, p: m.Program) !void {
         // through a fresh parameter must not invalidate that test.
         const origin = try a.alloc(V, f.values.len);
         for (origin, 0..) |*v, i| v.* = @intCast(i);
-        var c = Check{ .p = p, .f = f, .defined = try Set.initEmpty(a, f.values.len), .available = undefined, .tags = undefined, .origin = origin };
+        var c = Check{ .p = p, .f = f, .defined = try Set.initEmpty(a, f.values.len), .available = undefined, .tags = undefined, .origin = origin, .defs = defs };
         for (try order(a, f)) |id| {
             const b = f.blocks[id];
             c.tags = facts[id];
@@ -83,6 +101,8 @@ pub fn verify(a: Allocator, p: m.Program) !void {
                     defs[v] = inst;
                 }
             }
+            // A loan cannot be returned or forwarded as a block argument.
+            for (b.insts) |inst| if (inst.op == .field and inst.op.field.borrowed) c.available.unset(inst.out.?);
             switch (b.term) {
                 .ret => |v| try c.expect(v, f.result, true),
                 .branch => |br| try c.expect(br.cond, m.boolean, false),
@@ -138,6 +158,12 @@ const Check = struct {
     available: Set,
     tags: Facts,
     origin: []V,
+    defs: []const ?*const m.Inst,
+
+    fn lender(c: Check, v: V) ?V {
+        const def = c.defs[v] orelse return null;
+        return if (def.op == .field and def.op.field.borrowed) def.op.field.base else null;
+    }
 
     fn define(c: *Check, v: V) !void {
         if (v >= c.f.values.len or c.defined.isSet(v)) return invalid;
@@ -146,6 +172,7 @@ const Check = struct {
     }
     fn use(c: *Check, v: V, consume: bool) !Ty {
         if (v >= c.f.values.len or !c.available.isSet(v)) return invalid;
+        if (c.lender(v)) |base| if (consume or !c.available.isSet(base)) return invalid;
         const t = c.f.values[v];
         if (consume and c.p.stage == .owned and m.managed(t)) c.available.unset(v);
         return t;
@@ -219,7 +246,21 @@ const Check = struct {
             .call => |x| switch (x.target) {
                 // Only a typed import thunk can cross the C boundary. Its
                 // entry signature describes both sides of the word adapter.
-                .foreign => {
+                .foreign => |name| {
+                    if (std.mem.eql(u8, name, eq_read)) {
+                        if (c.p.stage != .owned or x.args.len != 2 or ty != m.boolean) return invalid;
+                        for (x.args) |v| try c.expect(v, m.string, false);
+                        return;
+                    }
+                    const slice = std.mem.eql(u8, name, "fl_bytes_slice_utf8_or_empty");
+                    if (slice or std.mem.eql(u8, name, byte_read)) {
+                        if (!slice and c.p.stage != .owned) return invalid;
+                        if (x.args.len != 3 or ty != (if (slice) m.string else m.int)) return invalid;
+                        const bytes = try c.use(x.args[0], slice);
+                        if (!std.mem.eql(u8, c.p.types[bytes].name, "flint/bytes.Bytes")) return invalid;
+                        for (x.args[1..]) |v| try c.expect(v, m.int, false);
+                        return;
+                    }
                     const params = c.f.blocks[0].params;
                     if (ty != c.f.result or x.args.len != params.len) return invalid;
                     for (x.args, params) |arg, v| try c.expect(arg, c.f.values[v], true);
@@ -257,6 +298,7 @@ const Check = struct {
             .tag => |v| if (try c.use(v, false) <= m.string or ty != m.int) return invalid,
             .field => |x| {
                 const t = try c.use(x.base, false);
+                if (x.borrowed and (c.p.stage != .owned or !m.managed(ty) or c.lender(x.base) != null)) return invalid;
                 const ts = try c.fields(t, x.tag);
                 if (x.index >= ts.len or ts[x.index] != ty) return invalid;
                 if (c.p.types[t].variants.len > 1 and c.tags.get(x.base) != x.tag) return invalid;
@@ -308,9 +350,21 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
                 const index = rev.items.len;
                 try rev.append(a, inst);
                 switch (inst.op) {
-                    inline .call, .make => |x| {
+                    .call => |x| if (readTarget(p, x.target)) |symbol| {
+                        // Like tag and field below, read first and discharge
+                        // each dead input once, even for equal(s, s).
+                        rev.items[index].op.call = .{ .target = .{ .foreign = symbol }, .args = try a.dupe(V, x.args) };
+                        for (x.args) |v| if (m.managed(f.values[v]) and !pass.live.isSet(v)) {
+                            try rev.insert(a, index, drop(inst.loc, v));
+                            pass.observe(v);
+                        };
+                    } else {
                         const args = try pass.move(&rev, inst.loc, x.args);
-                        if (inst.op == .call) rev.items[index].op.call.args = args else rev.items[index].op.make.args = args;
+                        rev.items[index].op.call.args = args;
+                    },
+                    .make => |x| {
+                        const args = try pass.move(&rev, inst.loc, x.args);
+                        rev.items[index].op.make.args = args;
                     },
                     // The last observation releases the box *after* the read.
                     .tag, .field => {
@@ -323,7 +377,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
             }
             for (b.params) |v| try pass.define(&rev, b.loc, v);
             std.mem.reverse(m.Inst, rev.items);
-            b.insts = rev.items;
+            b.insts = borrowFields(rev.items);
             // Free managed uses become explicit block arguments, ordered by
             // original SSA number. Scalar definitions still dominate directly.
             extra[id] = try pass.forward(&b);
@@ -335,6 +389,54 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
     const result = m.Program{ .types = p.types, .functions = functions, .stage = .owned };
     try verify(a, result);
     return result;
+}
+
+// A field followed by a local drop has no consuming use. Look only through
+// observations, never through a transfer or a call that could release its
+// parent. Keep loan chains out of the verifier by stopping at the next field.
+fn borrowFields(insts: []m.Inst) []m.Inst {
+    var n: usize = 0;
+    var candidate: ?usize = null;
+    var pos: usize = 0;
+    while (pos < insts.len) : (pos += 1) {
+        const inst = insts[pos];
+        switch (inst.op) {
+            .field => candidate = n,
+            .drop => |v| if (candidate) |i| {
+                if (insts[i].out == v) {
+                    insts[i].op.field.borrowed = true;
+                    candidate = null;
+                    continue;
+                }
+                if (insts[i].op.field.base == v) {
+                    candidate = null;
+                    // Nested pattern: keep the parent instead of the child
+                    // through a contiguous run of projections. No intervening
+                    // call can observe the delayed release. The grandchildren
+                    // are still owned and can escape independently.
+                    const child = insts[i].out.?;
+                    var end = pos + 1;
+                    while (end < insts.len and insts[end].op == .field and insts[end].op.field.base == child) end += 1;
+                    if (end < insts.len and insts[end].op == .drop and insts[end].op.drop == child) {
+                        insts[i].op.field.borrowed = true;
+                        for (insts[pos + 1 .. end]) |projection| {
+                            insts[n] = projection;
+                            n += 1;
+                        }
+                        pos = end;
+                    }
+                }
+            },
+            .call => |call| if (call.target != .foreign or (!std.mem.eql(u8, call.target.foreign, eq_read) and !std.mem.eql(u8, call.target.foreign, byte_read))) {
+                candidate = null;
+            },
+            .make => candidate = null,
+            else => {},
+        }
+        insts[n] = inst;
+        n += 1;
+    }
+    return insts[0..n];
 }
 
 fn drop(loc: m.Loc, v: V) m.Inst {
@@ -451,7 +553,7 @@ pub fn print(p: m.Program, w: *std.Io.Writer) !void {
                     .literal => |s| try w.print(" \"{f}\"", .{std.zig.fmtString(s)}),
                     .neg, .tag, .copy, .drop => |v| try w.print(" %{d}", .{v}),
                     .binary => |x| try w.print(" {s} %{d}, %{d}", .{ @tagName(x.op), x.lhs, x.rhs }),
-                    .field => |x| try w.print(" %{d} {d}.{d}", .{ x.base, x.tag, x.index }),
+                    .field => |x| try w.print("{s} %{d} {d}.{d}", .{ if (x.borrowed) " borrow" else "", x.base, x.tag, x.index }),
                     .call => |x| {
                         switch (x.target) {
                             .builtin => |builtin| try w.print(" {s}", .{@tagName(builtin)}),
@@ -494,6 +596,33 @@ fn operands(w: *std.Io.Writer, args: []const V, types: ?[]const Ty) !void {
 
 const loc0 = m.Loc{ .path = "test", .line = 1, .column = 1 };
 const types0 = [_]m.Type{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Result", .variants = &.{ &.{m.int}, &.{m.string} } } };
+
+test "a borrowed string needs its box until the last read and cannot be transferred" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const types = types0 ++ [_]m.Type{.{ .name = "Label", .variants = &.{&.{m.string}} }};
+    var insts = [_]m.Inst{
+        .{ .loc = loc0, .out = 1, .op = .{ .field = .{ .base = 0, .tag = 0, .index = 0, .borrowed = true } } },
+        .{ .loc = loc0, .out = 2, .op = .{ .call = .{ .target = .{ .foreign = eq_read }, .args = &.{ 1, 3 } } } },
+        drop(loc0, 0),
+        drop(loc0, 3),
+    };
+    var blocks = [_]m.Block{.{ .loc = loc0, .params = &.{ 0, 3 }, .insts = &insts, .term = .{ .ret = 2 } }};
+    const p = m.Program{ .stage = .owned, .types = &types, .functions = &.{.{
+        .symbol = "compare",
+        .result = m.boolean,
+        .values = &.{ 5, m.string, m.boolean, m.string },
+        .blocks = &blocks,
+    }} };
+    try verify(a, p);
+    std.mem.swap(m.Inst, &insts[1], &insts[2]);
+    try std.testing.expectError(invalid, verify(a, p));
+    std.mem.swap(m.Inst, &insts[1], &insts[2]);
+    insts[1].op.call.target = .{ .builtin = .str_eq };
+    blocks[0].insts = insts[0..3];
+    try std.testing.expectError(invalid, verify(a, p));
+}
 
 test "DESIGN §14: four of sixteen branch pairs already transfer both owners" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

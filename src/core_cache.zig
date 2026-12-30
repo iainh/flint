@@ -128,6 +128,11 @@ pub const Reader = struct {
         };
         switch (@typeInfo(T)) {
             .void => return {},
+            .bool => return switch (try r.read(u8)) {
+                0 => false,
+                1 => true,
+                else => error.InvalidRecord,
+            },
             .int => {
                 if (r.bytes.len < @sizeOf(T)) return error.InvalidRecord;
                 defer r.bytes = r.bytes[@sizeOf(T)..];

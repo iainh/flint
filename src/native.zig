@@ -320,7 +320,7 @@ const Encoder = struct {
             .field => |field| {
                 try e.load(args[0], field.base);
                 try e.imm(args[1], field.index);
-                try e.obj.call("fl_field");
+                try e.obj.call(if (field.borrowed) "fl_field_borrow" else "fl_field");
             },
             .copy, .drop, .tag => |v| {
                 try e.load(args[0], v);
