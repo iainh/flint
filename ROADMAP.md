@@ -302,6 +302,13 @@ flint run
 - [x] [Pool repeated strings and diagnostic paths](compiler/src/llvm.fl) without mixing their layouts. [Measure clean builds and Clang memory](bench/bootstrap.md) at `-O2`.
 - [x] [Read files and subprocess output into the final byte buffer](src/runtime.c). [Check every byte](bench/read.c) and compare peak memory. Skip unowned fields when releasing boxes.
 
+## 0.18.5 · Reduce ownership and allocation costs
+
+- [x] Borrow callbacks that stay live through a call in the [Zig](src/llvm_backend.zig) and [self-hosted](compiler/src/llvm.fl) LLVM backends. Keep the consuming path for final calls and [nested calls](tests/bootstrap.py) that move the callback during argument evaluation.
+- [x] [Transfer fields from exclusive boxes](src/runtime.c) and [check shared and aliased fields](tests/runtime.c). Inline tag and borrowed field reads after pattern guards.
+- [x] Add [list.map_fold](src/list.fl) for explicit single-pass traversal. [Test callback order and shared tails](tests/sales.py) and use it in [dependency ordering](compiler/src/groups.fl).
+- [x] [Reuse signatures across contract checks](compiler/src/contracts.fl). [Compare allocations, clean builds and list workloads](bench/bootstrap.md) against 0.18.4.
+
 ## 0.19.0 · Edit, navigate and refactor Flint projects
 
 Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved files and check the result before saving. Introduce a type error, fix it and verify that the diagnostic clears. A separate CLI build must still see only saved sources. Use [Gleam’s language server](https://github.com/gleam-lang/gleam/tree/main/language-server) and [Tree-sitter support](https://github.com/gleam-lang/tree-sitter-gleam) as editor benchmarks. Keep Flint’s grammar independent.
