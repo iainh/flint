@@ -378,6 +378,7 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 
 - [x] Add `echo` as a value-preserving expression and pipeline step, including `as` messages, source locations and inspection of nested values.
 - [x] Implement `assert` and `let assert` with lazy optional messages. Evaluate operands once, report the failing expression and test cleanup on failure.
+- [x] Reject locally provable false assertions, impossible assertion patterns and always-false guards in [both checkers](GLEAM_COMPATIBILITY.md#language-semantics). Test shadowing, checked arithmetic, dynamic failures and [diagnostic updates after edits](tests/lsp.py).
 - [x] Implement `todo` and `panic` with optional messages and test cleanup on failure.
 - [x] Support separators, binary, octal and hex integers, decimal and scientific floats, negative literals, dotted arithmetic and comparisons. Test precedence, negative division, remainder, signed zero and precision limits. Return zero for division and remainder by zero throughout the interpreter and native backends. Update [arithmetic](tests/arithmetic.py), [range analysis](tests/ranges.py) and [bootstrap](tests/bootstrap.py) expectations together. Document native integer bounds and diagnose unsupported values rather than silently wrapping.
 - [x] Implement `!`, short-circuit `&&` and `||`, single-hole captures and pipes into a non-first argument. Check skipped effects and reject multiple holes.

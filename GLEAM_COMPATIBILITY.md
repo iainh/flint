@@ -38,6 +38,10 @@ For a source-acceptance audit of a separate upstream checkout, append `--tour ..
 
 ## Language semantics
 
+Flint rejects [provably false checks](tests/bootstrap.py) earlier than Gleam. The [Zig](src/specialize.zig) and [Flint](compiler/src/proof.fl) checkers track local integers, booleans, strings and whether a list is empty. They check literal list and tuple patterns recursively, including string prefixes. They report the assertion, `let assert` or `if` that cannot succeed, even if a caller might never reach it.
+
+The proof stops at unknown inputs, calls, floating-point arithmetic and overflowing integer intermediates. For example, `assert 2 + 2 == 5` fails during checking, while lesson 60’s `assert add(2, 2) == 5` still fails at runtime. A helper called `add` can have arbitrary behaviour. These checks do not change evaluation order or eliminate runtime checks.
+
 The [entry point tests](tests/bootstrap.py) run programs returning integers, generic lists, closures and owned data. A public `main` takes no arguments. The launcher discards its result and returns success unless the program calls `process.set_exit_status` or fails. Calling `main()` from Flint still returns its value.
 
 The [call tests](tests/semantics_calls.fl) trace argument evaluation across captures, pipes and returned functions. They also exercise nested `use` callbacks that can escape, run repeatedly or never run. The [pattern tests](tests/semantics_patterns.fl) cover prefix and whole-string bindings, guard failure, shadowing and named discards. Flint rejects unreachable arms that Gleam reports as warnings.

@@ -678,6 +678,17 @@ class LanguageServer(unittest.TestCase):
         self.change(main, 2, source.replace('{ old() }', '{ current() }'))
         self.diagnostics(main, 2)
 
+    def test_assertion_proof_after_edit(self):
+        main = self.src / 'main.fl'
+        source = 'pub fn main() {\n  let limit = 3 * 4\n  assert limit >= 12\n}\n'
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        self.change(main, 2, source.replace('3 * 4', '3 * 3'))
+        item = self.diagnostics(main, 2, 'assertion is always false', full=True)
+        self.assertEqual(item['range']['start'], token(source, 'assert')['start'])
+        self.change(main, 3, source)
+        self.diagnostics(main, 3)
+
     def test_todo_warning(self):
         main = self.src / 'main.fl'
         source = 'pub fn main() -> Int { todo as "finish this" }\n'

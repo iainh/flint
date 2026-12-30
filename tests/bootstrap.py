@@ -187,6 +187,54 @@ pub fn main() -> Nil {
 ''')
                 self.build(compiler, project, 'probe', [(b'', 0, b'no\nyes\n', b'')])
 
+    def test_static_proofs(self):
+        project = self.project()
+        main = project / 'src/main.fl'
+        for compiler, command in [(FLINT, 'check'), (FRONT, '--check')]:
+            for expr in [
+                'assert False', 'assert !(2 + 3 * 4 == 14)',
+                'let n = -7 let saved = n / 3 let n = 4 assert saved >= n',
+                'assert -7 % 3 == 2', 'assert 8 / 0 != 0',
+                'assert -9223372036854775808 % -1 != 0',
+                'assert "é" != "\\u{e9}"', 'assert False && panic',
+            ]:
+                with self.subTest(compiler=compiler, expr=expr):
+                    main.write_text('pub fn main() {\n  ' + expr + '\n}\n')
+                    err = self.invoke(project, compiler, command, status=1).stderr
+                    self.assertIn(b'src/main.fl:2:', err)
+                    self.assertIn(b'assertion is always false', err)
+            for expr in [
+                'let assert [x, y] = [1]', 'let assert [] = [1] Nil',
+                'let assert #(1, [2]) = #(1, [3]) Nil',
+                'let assert #(1, _): #(Int, Int) = #(2, 3) Nil',
+                'let assert "id:" <> rest = "user:7" rest',
+                'let assert False = True',
+            ]:
+                with self.subTest(compiler=compiler, expr=expr):
+                    main.write_text('pub fn main() {\n  ' + expr + '\n}\n')
+                    err = self.invoke(project, compiler, command, status=1).stderr
+                    self.assertIn(b'src/main.fl:2:3: assertion pattern can never match', err)
+            main.write_text('pub fn main() { let n = 3 case 7 { x if n < 3 -> x _ -> 0 } }')
+            err = self.invoke(project, compiler, command, status=1).stderr
+            self.assertIn(b'case guard is always false', err)
+
+            # An unknown result or a trapping intermediate is not a proof.
+            # The wrong compiler evaluation could itself overflow here.
+            main.write_text('''pub fn main() {
+  let n = 3
+  let saved = n
+  let n = 5
+  assert saved == 3 && n == 5
+  let f = fn(n) { assert n == 7 }
+  f(7)
+  case 8 { n -> { assert n == 8 } }
+  assert True || panic
+  assert 9223372036854775807 + 1 - 1 == 0
+  assert -9223372036854775808 / -1 == 0
+  assert -9223372036854775808 * -1 == 0
+}''')
+            self.invoke(project, compiler, command)
+
     def test_guarded_failure(self):
         # Only the unconditional binding proves the second arm unreachable.
         # The presence of a panic alone says nothing about which input arrives.

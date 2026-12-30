@@ -75,7 +75,7 @@ const Type = struct {
         return t.args[t.args.len - 1];
     }
 };
-const Binding = struct { name: Str, ty: Ty, variant: ?Str = null };
+const Binding = struct { name: Str, ty: Ty, variant: ?Str = null, fact: Fact = .unknown };
 const Lambda = struct { base: usize, captures: List(Binding) = .empty };
 const Projection = struct { constructor: Str, index: u32, check_tag: bool = false };
 const Use = struct {
@@ -776,6 +776,49 @@ fn validGuard(e: Expr, constant: bool) bool {
     };
 }
 
+// Facts describe the value on normal completion, not whether evaluation
+// terminates. Never use them to skip effects or to execute a user function.
+// Store the value at the binding site: replaying its syntax after shadowing
+// could substitute a different variable with the same spelling.
+const Fact = union(enum) {
+    unknown,
+    int: i64,
+    boolean: bool,
+    string: Str,
+    nonempty: bool,
+    saved_subject: Expr,
+
+    fn binary(op: m.Operator, left: Fact, right: Fact) Fact {
+        if (op == .eq or op == .ne) {
+            const same = switch (left) {
+                .int => |x| if (right == .int) x == right.int else return .unknown,
+                .boolean => |x| if (right == .boolean) x == right.boolean else return .unknown,
+                .string => |x| if (right == .string) eq(x, right.string) else return .unknown,
+                else => return .unknown,
+            };
+            return .{ .boolean = same == (op == .eq) };
+        }
+        if (left != .int or right != .int) return .unknown;
+        // Every i64 product fits i128. Narrow at *each* step, so an
+        // intermediate overflow never turns into a bogus assertion error.
+        const x: i128 = left.int;
+        const y: i128 = right.int;
+        const n: i128 = switch (op) {
+            .lt => return .{ .boolean = x < y },
+            .le => return .{ .boolean = x <= y },
+            .gt => return .{ .boolean = x > y },
+            .ge => return .{ .boolean = x >= y },
+            .add => x + y,
+            .sub => x - y,
+            .mul => x * y,
+            .div => if (y == 0) 0 else @divTrunc(x, y),
+            .rem => if (y == 0) 0 else @rem(x, y),
+            else => return .unknown,
+        };
+        return .{ .int = std.math.cast(i64, n) orelse return .unknown };
+    }
+};
+
 const Body = struct {
     c: *Check,
     f: *Function,
@@ -808,6 +851,69 @@ const Body = struct {
             },
             else => return null,
         }
+    }
+
+    fn fact(b: *Body, e: Expr) Fact {
+        switch (e.data) {
+            .int => |n| return .{ .int = n },
+            .string => |s| return .{ .string = s },
+            .name => |name| {
+                if (eq(name, "True") or eq(name, "False")) return .{ .boolean = eq(name, "True") };
+                var i = b.locals.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const local = b.locals.items[i];
+                    if (eq(local.name, name)) return local.fact;
+                }
+            },
+            .call => |x| {
+                if (eq(x.name, "List$Nil")) return .{ .nonempty = false };
+                if (eq(x.name, "List$Cons")) return .{ .nonempty = true };
+            },
+            .block => |xs| if (xs.len == 1 and xs[0].binding == null) return b.fact(xs[0].value),
+            .neg => |x| return Fact.binary(.sub, .{ .int = 0 }, b.fact(x)),
+            .binary => |x| {
+                const left = b.fact(x.lhs);
+                if (left != .unknown) return Fact.binary(x.op, left, b.fact(x.rhs));
+            },
+            .match => |x| {
+                // Only parser-generated logical operators put both patterns
+                // at the operator. Follow just the selected short-circuit arm.
+                if (x.arms.len != 2 or x.arms[0].pattern.loc.line != e.loc.line or
+                    x.arms[0].pattern.loc.column != e.loc.column) return .unknown;
+                const cond = b.fact(x.value);
+                if (cond == .boolean) return b.fact(x.arms[@intFromBool(!cond.boolean)].body);
+            },
+            else => {},
+        }
+        return .unknown;
+    }
+
+    fn impossible(b: *Body, p: m.Pattern, e: Expr) bool {
+        if (e.data == .block and e.data.block.len == 1 and e.data.block[0].binding == null)
+            return b.impossible(p, e.data.block[0].value);
+        const value = b.fact(e);
+        // Final and annotated patterns consume a parser temporary immediately,
+        // before any names can shadow those in the original list or tuple.
+        if (value == .saved_subject) return b.impossible(p, value.saved_subject);
+        switch (p.data) {
+            .int => |n| return value == .int and value.int != n,
+            .string => |s| return value == .string and !eq(value.string, s),
+            .name => |n| return value == .boolean and eq(n, if (value.boolean) "False" else "True"),
+            .constructor => |k| {
+                if (eq(k.name, "Alias$")) return b.impossible(k.args[0], e);
+                if (eq(k.name, "Prefix$")) return value == .string and !std.mem.startsWith(u8, value.string, k.args[0].data.string);
+                if (eq(k.name, "List$Nil")) return value == .nonempty and value.nonempty;
+                if (eq(k.name, "List$Cons")) {
+                    if (value == .nonempty and !value.nonempty) return true;
+                } else if (tupleArity(k.name) == null) return false;
+                if (e.data == .call and eq(e.data.call.name, k.name)) {
+                    for (k.args, e.data.call.args) |pat, arg| if (b.impossible(pat, arg)) return true;
+                }
+            },
+            .float => {},
+        }
+        return false;
     }
 
     fn access(b: *Body, e: Expr, key: Str, receiver: Expr) Error!Ty {
@@ -1069,13 +1175,19 @@ const Body = struct {
                     last = try b.expr(s.value);
                     if (s.ty) |r| try c.unify(s.value.loc, try c.annotation(b.f.mod, b.f, &.{}, r), last.?);
                     if (s.binding) |n| {
+                        const value: Fact = if (eq(n, "subject$")) .{ .saved_subject = s.value } else if (eq(n, "_")) .unknown else b.fact(s.value);
                         if (eq(n, "guard$")) {
                             if (!validGuard(s.value, false)) return c.d.fail(s.loc, "invalid case guard", .{});
                             try c.unify(s.loc, try c.atom("Bool"), last.?);
+                            if (value == .boolean and !value.boolean) return c.d.fail(s.loc, "case guard is always false", .{});
                         }
                         const variant = b.known(s.value);
                         try b.bind(n, last.?);
-                        if (!eq(n, "_")) b.locals.items[b.locals.items.len - 1].variant = variant;
+                        if (!eq(n, "_")) {
+                            const local = &b.locals.items[b.locals.items.len - 1];
+                            local.variant = variant;
+                            local.fact = value;
+                        }
                     }
                 }
                 return last orelse c.atom("Nil");
@@ -1116,6 +1228,14 @@ const Body = struct {
                         first = i + 1;
                     }
                     b.locals.shrinkRetainingCapacity(base);
+                }
+                // The parser reserves assert$ for the fallback arm. Check
+                // after both arms, including the lazy message, have typed.
+                if (x.arms.len == 2 and x.arms[1].body.data == .call and eq(x.arms[1].body.data.call.name, "assert$") and
+                    b.impossible(x.arms[0].pattern, x.value))
+                {
+                    if (eq(x.arms[1].pattern.data.name, "False")) return c.d.fail(loc, "assertion is always false", .{});
+                    return c.d.fail(loc, "assertion pattern can never match", .{});
                 }
                 return result;
             },

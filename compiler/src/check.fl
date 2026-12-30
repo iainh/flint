@@ -9,6 +9,7 @@ import flint/string
 import groups
 import headers
 import labels
+import proof
 import records
 import syntax
 import unify
@@ -17,7 +18,7 @@ import verify
 // DESIGN §15. Environments are lexical snapshots; constraints and the
 // supply of fresh names flow left to right, even between distinct arms.
 type Known { Known(String, Int) }
-type Env { Env(headers.Index, headers.Scope, List(core.Param), Set(String), List(Known)) }
+type Env { Env(headers.Index, headers.Scope, List(proof.Binding), Set(String), List(Known)) }
 type State { State(Int, unify.Solution) }
 type Checked(a) { Checked(a, State) }
 
@@ -42,8 +43,15 @@ fn local(ps: List(core.Param), name: String) -> Result(core.Ty, Nil) {
 }
 
 fn extend(env: Env, ps: List(core.Param)) -> Env {
+  extend_with(env, ps, proof.Unknown)
+}
+
+fn extend_with(env: Env, ps: List(core.Param), fact: proof.Fact) -> Env {
   case env { Env(index, scope, locals, owner, tags) -> {
-    let next = list.fold(ps, locals, fn(acc, p) { case p { core.Param("_", _) -> acc _ -> [p, ..acc] } })
+    let next = list.fold(ps, locals, fn(acc, p) { case p {
+      core.Param("_", _) -> acc
+      core.Param(name, t) -> [proof.Binding(name, t, fact), ..acc]
+    } })
     let kept = list.filter(tags, fn(k) { case k { Known(id, _) -> case local(ps, id) { Ok(_) -> False _ -> True } } })
     Env(index, scope, next, owner, kept)
   } }
@@ -95,8 +103,8 @@ type Callee { Local(String) Global(headers.Target) }
 type Use { Use(Callee, core.Ty, State, List(String)) }
 
 fn lookup(env: Env, state: State, at: syntax.Loc, name: String) -> Result(Use, String) {
-  case env { Env(index, scope, locals, owner, _) -> case local(locals, name) {
-    Ok(t) -> Ok(Use(Local(name), t, state, []))
+  case env { Env(index, scope, locals, owner, _) -> case proof.lookup(locals, name) {
+    Ok(proof.Binding(_, t, _)) -> Ok(Use(Local(name), t, state, []))
     Error(_) -> case headers.lookup(index, scope, at, name) {
       Error(e) -> Error(e)
       Ok(headers.Value(_, target, t, names)) -> case state { State(n, s) -> {
@@ -274,9 +282,10 @@ fn block(env: Env, state: State, at: syntax.Loc, items: List(syntax.Stmt), steps
     [syntax.Bind(loc, name, hint, x), ..rest] -> case expr(env, state, x) {
       Error(e) -> Error(e)
       Ok(Checked(value, next)) -> {
-        let checked = case hint {
-          syntax.Inferred -> Ok(next)
-          syntax.Explicit(t) -> case env { Env(index, scope, _, _, _) -> {
+        let checked = case name, hint {
+          "guard$", _ -> constrain(env, next, loc, core.Con("Bool", []), core.ty(value))
+          _, syntax.Inferred -> Ok(next)
+          _, syntax.Explicit(t) -> case env { Env(index, scope, _, _, _) -> {
             use expected <- result.try(headers.local_type(index, scope, t))
             constrain(env, next, loc, expected, core.ty(value))
           } }
@@ -287,7 +296,20 @@ fn block(env: Env, state: State, at: syntax.Loc, items: List(syntax.Stmt), steps
             [] -> Ok(Checked(core.sequence(steps, value), solved))
             _ -> case bind(env, loc, name, core.ty(value), []) {
               Error(e) -> Error(e)
-              Ok(bindings) -> block(narrow(extend(env, bindings), name, known(env, value)), solved, at, rest, [core.Step(loc, name, value), ..steps])
+              Ok(bindings) -> {
+                let fact = case name {
+                  "_" -> proof.Unknown
+                  "subject$" -> proof.Saved(x)
+                  _ -> case env { Env(_, _, locals, _, _) -> proof.fact(locals, x) }
+                }
+                case name, fact {
+                  "guard$", proof.Boolean(False) -> Error(problem(env, loc, "case guard is always false"))
+                  _, _ -> {
+                    let child = narrow(extend_with(env, bindings, fact), name, known(env, value))
+                    block(child, solved, at, rest, [core.Step(loc, name, value), ..steps])
+                  }
+                }
+              }
             }
           }
         }
@@ -627,10 +649,7 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
             // A guard can fail even on an otherwise exhaustive pattern.
             let more = [Branch(core.Arm(pat, x), reads, bindings), ..acc]
             case x {
-              core.Expr(pos, _, core.Let("guard$", condition, _)) -> {
-                use valid <- result.try(constrain(env, solved, pos, core.Con("Bool", []), core.ty(condition)))
-                arms(env, valid, at, subject, out, rest, more, rows, bindings)
-              }
+              core.Expr(_, _, core.Let("guard$", _, _)) -> arms(env, solved, at, subject, out, rest, more, rows, bindings)
               _ -> arms(env, solved, at, subject, out, rest, more, [[shape], ..rows], bindings)
             }
           } }
@@ -735,7 +754,21 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     syntax.Lambda(at, ps, ret, body) -> lambda(env, state, at, ps, ret, body, [])
     syntax.Match(at, x, items) -> case expr(env, state, x) {
       Error(error) -> Error(error)
-      Ok(Checked(subject, State(n, s))) -> arms(env, State(n + 1, s), at, subject, core.Var(prefix(n)), items, [], [], [])
+      Ok(Checked(subject, State(n, s))) -> {
+        let checked = arms(env, State(n + 1, s), at, subject, core.Var(prefix(n)), items, [], [], [])
+        // Both arms, including the lazy assertion message, must type check first.
+        case checked, items {
+          Ok(_), [syntax.Arm(p, _, _), syntax.Arm(syntax.PName(_, fallback), syntax.Call(_, "assert$", _), _)] ->
+            case env { Env(_, _, locals, _, _) -> case proof.impossible(locals, p, x) {
+              False -> checked
+              True -> Error(problem(env, at, case fallback {
+                "False" -> "assertion is always false"
+                _ -> "assertion pattern can never match"
+              }))
+            } }
+          _, _ -> checked
+        }
+      }
     }
   }
 }
@@ -747,7 +780,7 @@ fn selection(env: Env, at: syntax.Loc, name: String) -> Result(syntax.Expr, Nil)
     Error(_) -> Error(Nil)
     Ok(_) -> case string.split(name, ".") {
       [id, field] -> case env { Env(index, scope, locals, _, _) -> {
-        let found = case local(locals, id) {
+        let found = case proof.lookup(locals, id) {
           Ok(_) -> True
           Error(_) -> case scope { headers.Scope(_, imports) -> case dict.get(imports, id) {
             Ok(_) -> False

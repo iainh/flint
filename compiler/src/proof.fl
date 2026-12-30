@@ -1,0 +1,121 @@
+import core
+import flint/string
+import syntax
+
+// A fact describes the value on normal completion. Store it alongside the
+// lexical binding: replaying an initializer after shadowing is unsound.
+pub type Fact { Unknown Number(Int) Text(String) Boolean(Bool) Nonempty(Bool) Saved(syntax.Expr) }
+pub type Binding { Binding(String, core.Ty, Fact) }
+
+pub fn lookup(locals: List(Binding), name: String) -> Result(Binding, Nil) {
+  case locals {
+    [] -> Error(Nil)
+    [Binding(id, _, _) as b, ..rest] -> case name == id { True -> Ok(b) False -> lookup(rest, name) }
+  }
+}
+
+// Check each intermediate result before doing the operation. In particular
+// the bounds checks themselves must never negate MIN or divide MIN by -1.
+fn numbers(op: syntax.Op, x: Int, y: Int) -> Fact {
+  let min = -9223372036854775808
+  let max = 9223372036854775807
+  case op {
+    syntax.Lt -> Boolean(x < y)
+    syntax.Le -> Boolean(x <= y)
+    syntax.Gt -> Boolean(x > y)
+    syntax.Ge -> Boolean(x >= y)
+    syntax.Add -> case y > 0 && x > max - y || y < 0 && x < min - y {
+      True -> Unknown
+      False -> Number(x + y)
+    }
+    syntax.Sub -> case y > 0 && x < min + y || y < 0 && x > max + y {
+      True -> Unknown
+      False -> Number(x - y)
+    }
+    syntax.Mul -> {
+      let overflow = case x > 0, y > 0 {
+        True, True -> x > max / y
+        True, False -> y < min / x
+        False, True -> x < min / y
+        False, False -> y < 0 && x < max / y
+      }
+      case overflow { True -> Unknown False -> Number(x * y) }
+    }
+    syntax.Div -> case x == min && y == -1 { True -> Unknown False -> Number(x / y) }
+    // Flint returns zero for a zero divisor and for MIN % -1.
+    syntax.Rem -> Number(x % y)
+    _ -> Unknown
+  }
+}
+
+fn binary(op: syntax.Op, left: Fact, right: Fact) -> Fact {
+  case op {
+    syntax.Eq | syntax.Ne -> case left, right {
+      Number(x), Number(y) -> Boolean((x == y) == (op == syntax.Eq))
+      Text(x), Text(y) -> Boolean((x == y) == (op == syntax.Eq))
+      Boolean(x), Boolean(y) -> Boolean((x == y) == (op == syntax.Eq))
+      _, _ -> Unknown
+    }
+    _ -> case left, right { Number(x), Number(y) -> numbers(op, x, y) _, _ -> Unknown }
+  }
+}
+
+pub fn fact(locals: List(Binding), e: syntax.Expr) -> Fact {
+  case e {
+    syntax.Integer(_, n) -> Number(n)
+    syntax.Text(_, s) -> Text(s)
+    syntax.Name(_, "True") -> Boolean(True)
+    syntax.Name(_, "False") -> Boolean(False)
+    syntax.Name(_, name) -> case lookup(locals, name) { Ok(Binding(_, _, f)) -> f Error(_) -> Unknown }
+    syntax.Call(_, "List$Nil", _) -> Nonempty(False)
+    syntax.Call(_, "List$Cons", _) -> Nonempty(True)
+    syntax.Block(_, [syntax.Evaluate(_, x)]) -> fact(locals, x)
+    syntax.Neg(_, x) -> binary(syntax.Sub, Number(0), fact(locals, x))
+    syntax.Binary(_, op, x, y) -> case fact(locals, x) {
+      Unknown -> Unknown
+      left -> binary(op, left, fact(locals, y))
+    }
+    // Only the parser places the True pattern at the operator itself.
+    syntax.Match(at, x, [syntax.Arm(syntax.PName(pos, "True"), yes, _), syntax.Arm(syntax.PName(_, "False"), no, _)]) if at == pos ->
+      case fact(locals, x) {
+        Boolean(True) -> fact(locals, yes)
+        Boolean(False) -> fact(locals, no)
+        _ -> Unknown
+      }
+    _ -> Unknown
+  }
+}
+
+// The parser saves an annotated or final subject immediately before its
+// match. Only that synthetic binding can safely expose the original fields.
+pub fn impossible(locals: List(Binding), p: syntax.Pattern, e: syntax.Expr) -> Bool {
+  case e, locals {
+    syntax.Name(_, "subject$"), [Binding("subject$", _, Saved(x)), ..outer] -> impossible(outer, p, x)
+    syntax.Block(_, [syntax.Evaluate(_, x)]), _ -> impossible(locals, p, x)
+    _, _ -> mismatch(locals, p, e)
+  }
+}
+
+fn mismatch(locals: List(Binding), p: syntax.Pattern, e: syntax.Expr) -> Bool {
+  case p, fact(locals, e) {
+    syntax.PInt(_, x), Number(y) -> x != y
+    syntax.PString(_, x), Text(y) -> x != y
+    syntax.PName(_, "True"), Boolean(False) | syntax.PName(_, "False"), Boolean(True) -> True
+    syntax.Constructor(_, "Prefix$", [syntax.PString(_, prefix), ..]), Text(s) -> !string.starts_with(s, prefix)
+    syntax.Constructor(_, "Alias$", [inner, _]), _ -> impossible(locals, inner, e)
+    syntax.Constructor(_, "List$Nil", _), Nonempty(nonempty) -> nonempty
+    syntax.Constructor(_, "List$Cons", _), Nonempty(False) -> True
+    syntax.Constructor(_, name, ps), _ -> case e {
+      syntax.Call(_, id, xs) -> id == name && (name == "List$Cons" || string.starts_with(name, "Tuple$")) && fields(locals, ps, xs)
+      _ -> False
+    }
+    _, _ -> False
+  }
+}
+
+fn fields(locals: List(Binding), ps: List(syntax.Pattern), xs: List(syntax.Expr)) -> Bool {
+  case ps, xs {
+    [p, ..more], [x, ..rest] -> impossible(locals, p, x) || fields(locals, more, rest)
+    _, _ -> False
+  }
+}

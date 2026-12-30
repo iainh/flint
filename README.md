@@ -438,7 +438,9 @@ Each alternative must bind the same names at the same types. In `"id:" as label 
 
 If the guard fails, matching continues. Guards can use field and tuple access, comparisons, arithmetic, `<>`, `!`, `&&` and `||`, but cannot call functions. The boolean operators `&&` and `||` skip their right operand when the left determines the answer. Flint rejects unreachable arms.
 
-Use `let assert [first, ..] = items as "expected an item"` when a mismatch should stop the program. Use `assert first > 0` to check a boolean condition. Both forms evaluate the subject once and the optional `as` message only on failure. A failed assertion prints the file, line, expression and any message to stderr and exits with status 70.
+Use `let assert [first, ..] = items as "expected an item"` when a mismatch should stop the program. Use `assert first > 0` to check a boolean condition. Both forms evaluate the subject once and the optional `as` message only on failure. A runtime failure prints the file, line, expression and any message to stderr and exits with status 70.
+
+Flint rejects an assertion or guard if it can prove the check cannot succeed when reached. For example, `let n = 3 * 4` followed by `assert n > 12` fails at compile time. So does `let assert [first, ..] = []`. The compiler follows local bindings and short-circuit operators, but never runs user functions to decide a result. Use `panic` for a branch that deliberately stops execution.
 
 `panic as "invalid state"` stops the program immediately. `todo` marks unfinished code and produces a warning even if that branch never runs. Both fit any result type, accept an optional string message and exit with status 70 if reached. Use `Result` for errors the caller can handle.
 
