@@ -17,9 +17,30 @@ pub fn fold_right(items: List(a), initial: b, @noescape step: fn(b, a) -> b) -> 
   fold(reverse(items), initial, step)
 }
 
-// Transform left to right so effects and traps occur in source order. A
-// second pass restores order without exposing a partially initialized cell.
+// Keep values in source order within each block. Only the blocks are reversed.
+type Blocks(a) { NoBlocks Block(a, a, a, a, Blocks(a)) }
+
 pub fn map(items: List(a), @noescape transform: fn(a) -> b) -> List(b) {
-  let backwards = fold(items, [], fn(acc, item) { [transform(item), ..acc] })
-  reverse(backwards)
+  map_blocks(items, transform, NoBlocks)
+}
+
+// Transform left to right, then use the final short group as the output tail.
+fn map_blocks(items: List(a), @noescape transform: fn(a) -> b, blocks: Blocks(b)) -> List(b) {
+  case items {
+    [w, x, y, z, ..rest] -> {
+      let block = Block(transform(w), transform(x), transform(y), transform(z), blocks)
+      map_blocks(rest, transform, block)
+    }
+    [x, y, z] -> unpack(blocks, [transform(x), transform(y), transform(z)])
+    [x, y] -> unpack(blocks, [transform(x), transform(y)])
+    [x] -> unpack(blocks, [transform(x)])
+    [] -> unpack(blocks, [])
+  }
+}
+
+fn unpack(blocks: Blocks(a), tail: List(a)) -> List(a) {
+  case blocks {
+    NoBlocks -> tail
+    Block(w, x, y, z, rest) -> unpack(rest, [w, x, y, z, ..tail])
+  }
 }

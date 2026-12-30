@@ -99,7 +99,10 @@ import flint/string
 fn double(n: Int) -> Int { n * 2 }
 pub fn main() -> Nil {
   let prefix = data.unbox(data.Box(string.concat("i", "=")))
-  let labels = list.map(["a", "bc"], fn(s) { string.concat(prefix, s) })
+  let labels = list.map(["a", "bc", "d", "ef", "g", "hi", "j"], fn(s) {
+    io.println(s)
+    string.concat(prefix, s)
+  })
   io.println(list.fold(labels, "", fn(acc, s) { string.concat(acc, s) }))
   io.println(prefix)
   io.println_int(data.unbox(data.Box(42)))
@@ -108,7 +111,8 @@ pub fn main() -> Nil {
   io.println_int(list.fold(values, add(4), fn(a, b) { a + b }))
 }
 ''')
-                self.build(compiler, project, 'probe', [(b'', 0, b'i=ai=bc\ni=\n42\n17\n', b'')])
+                expected = b'a\nbc\nd\nef\ng\nhi\nj\ni=ai=bci=di=efi=gi=hii=j\ni=\n42\n17\n'
+                self.build(compiler, project, 'probe', [(b'', 0, expected, b'')])
 
     def test_recursion(self):
         # src/tail.zig: the recursive call needs both old arguments before

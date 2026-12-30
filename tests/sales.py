@@ -53,22 +53,29 @@ fn digits(items: List(Int)) -> String {
   list.fold(items, ":", fn(acc, x) { string.concat(acc, int.to_string(x)) })
 }
 
-pub fn main() -> Nil {
-  let tail = [2, ..[7, ..[]]]
-  let left = [4, ..tail]
-  let right = [9, ..tail]
-  io.println(digits(list.reverse(left)))
-  let words = list.map(right, fn(x) {
+fn print_map(items: List(Int)) -> Nil {
+  let words = list.map(items, fn(x) {
     io.println_int(x)
     int.to_string(x)
   })
   io.println(list.fold(words, "L", fn(acc, x) { string.concat(acc, x) }))
+}
+
+pub fn main() -> Nil {
+  let tail = [2, ..[7, ..[]]]
+  let left = [4, ..tail]
+  let right = [9, 3, 6, 1, 8, 5, 4, ..tail]
+  io.println(digits(list.reverse(left)))
+  print_map([])
+  print_map([6])
+  print_map(right)
   io.println(list.fold_right(right, "R", fn(acc, x) { string.concat(acc, int.to_string(x)) }))
   io.println(digits(tail))
   io.println(digits([]))
 }
 ''')
-        self.compare(':724\n9\n2\n7\nL927\nR729\n:27\n:\n', pure=True)
+        self.compare(':724\nL\n6\nL6\n9\n3\n6\n1\n8\n5\n4\n2\n7\n'
+                     'L936185427\nR724581639\n:27\n:\n', pure=True)
 
     def test_deep_traversal(self):
         # Enough frames to overflow the default Linux stack without tail calls.
