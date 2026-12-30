@@ -1,6 +1,6 @@
 #include <stdint.h>
 // SysV AMD64 and AAPCS64: one word per value. A set mask bit marks an owned child.
-// Calls consume managed arguments, except tag, field, string accessors and array_data.
+// Calls consume managed arguments, except *_borrow, tag, field, string accessors and array_data.
 // object.zig and llvm_backend.zig emit three aligned words for read-only
 // boxes: UINT64_MAX, 0, then a zero-extended u32 tag (little-endian).
 // Strings use tag zero followed by a length word and NUL-terminated bytes.
@@ -23,6 +23,9 @@ Word fl_length(Word string);
 int fl_valid_utf8(const unsigned char *bytes, uint64_t len);
 Word fl_make(Word tag, Word count, uint64_t mask, const Word *fields);
 Word fl_tag(Word box);
+// DESIGN §22: the box owns its managed fields. Only fl_field retains one
+// for use after the caller drops the box.
+Word fl_field_borrow(Word box, Word index);
 Word fl_field(Word box, Word index);
 Word fl_copy(Word owner);
 void fl_drop(Word owner);
@@ -33,8 +36,10 @@ Word fl_bytes_from_string(Word text);
 Word fl_bytes_to_string(Word bytes);
 Word fl_bytes_length(Word bytes);
 Word fl_bytes_get(Word bytes, Word index);
+Word fl_bytes_get_or_borrow(Word bytes, Word index, Word fallback);
 Word fl_bytes_get_or(Word bytes, Word index, Word fallback);
 Word fl_bytes_slice(Word bytes, Word start, Word length);
+Word fl_bytes_slice_utf8_or_empty(Word bytes, Word start, Word length);
 Word fl_bytes_decode(Word bytes, Word offset);
 Word fl_bytes_from_list(Word items);
 Word fl_string_byte_length(Word text);
@@ -66,6 +71,7 @@ Word fl_println(Word string);
 Word fl_eprintln(Word string);
 Word fl_to_string(Word number);
 Word fl_concat(Word a, Word b);
+Word fl_str_eq_borrow(Word a, Word b);
 Word fl_str_eq(Word a, Word b);
 _Noreturn void fl_trap(const char *path, Word line, Word column, const char *reason);
 Word fl_main(void);

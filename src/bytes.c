@@ -32,21 +32,41 @@ Word fl_bytes_get(Word bytes, Word index) {
     return fl_make(0, 1, 0, &value);
 }
 
-Word fl_bytes_get_or(Word bytes, Word index, Word fallback) {
-    Word value = fallback;
+Word fl_bytes_get_or_borrow(Word bytes, Word index, Word fallback) {
     if (index >= 0 && index < fl_length(bytes))
-        value = (unsigned char)fl_bytes(bytes)[index];
+        return (unsigned char)fl_bytes(bytes)[index];
+    return fallback;
+}
+
+Word fl_bytes_get_or(Word bytes, Word index, Word fallback) {
+    Word value = fl_bytes_get_or_borrow(bytes, index, fallback);
     fl_drop(bytes);
     return value;
 }
 
-Word fl_bytes_slice(Word bytes, Word start, Word length) {
+static const char *slice_data(Word bytes, Word start, Word length) {
     Word len = fl_length(bytes);
     if (start < 0 || start > len || length < 0 || length > len - start)
-        return invalid(bytes);
-    Word slice = fl_literal(fl_bytes(bytes) + start, length);
+        return NULL;
+    return fl_bytes(bytes) + start;
+}
+
+Word fl_bytes_slice(Word bytes, Word start, Word length) {
+    const char *data = slice_data(bytes, start, length);
+    if (!data) return invalid(bytes);
+    Word slice = fl_literal(data, length);
     fl_drop(bytes);
     return ok_owned(slice);
+}
+
+Word fl_bytes_slice_utf8_or_empty(Word bytes, Word start, Word length) {
+    // Like slice followed by to_string, apply RFC 3629 §4 only to the
+    // selected bytes. Validate before copying so neither Result is needed.
+    const char *data = slice_data(bytes, start, length);
+    Word text = data && fl_valid_utf8((const unsigned char *)data, length)
+        ? fl_literal(data, length) : fl_literal("", 0);
+    fl_drop(bytes);
+    return text;
 }
 
 Word fl_bytes_decode(Word bytes, Word offset) {

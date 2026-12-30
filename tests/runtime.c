@@ -10,6 +10,19 @@
 
 #define TEXT(s) fl_literal(s, sizeof(s) - 1)
 
+static void check_borrows(void) {
+    Word box = fl_make(0, 2, 2, (Word[]){-7, TEXT("a\0b")});
+    assert(fl_field_borrow(box, 0) == -7);
+    Word field = fl_field_borrow(box, 1);
+    Word other = TEXT("a\0c");
+    assert(fl_str_eq_borrow(field, field));
+    assert(!fl_str_eq_borrow(field, other));
+    fl_drop(other);
+    Word owned = fl_field(box, 1);
+    fl_drop(box);
+    assert(fl_str_eq(owned, TEXT("a\0b")));
+}
+
 static void check_release(void) {
     // rt.h: the final drop must stop at read-only leaves even when it
     // reaches them through the pending list or a managed array slot.
@@ -178,6 +191,7 @@ static void check_writer(void) {
 }
 
 int main(void) {
+    check_borrows();
     check_writer();
     check_release();
     check_lists();

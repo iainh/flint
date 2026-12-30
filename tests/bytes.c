@@ -48,6 +48,13 @@ int main(void) {
     error_nil(fl_bytes_slice(fl_copy(bytes), 1, INT64_MAX));
     assert(fl_bytes_length(ok(fl_bytes_slice(fl_copy(bytes), 11, 0))) == 0);
     assert(fl_str_eq(ok(fl_bytes_slice(fl_copy(bytes), 1, 3)), RAW("\0\xc2\xa2")));
+    assert(fl_str_eq(fl_bytes_slice_utf8_or_empty(RAW("\xff\0\xc2\xa2\xff"), 1, 3), RAW("\0\xc2\xa2")));
+    assert(fl_str_eq(fl_bytes_slice_utf8_or_empty(fl_copy(bytes), 7, 4), RAW("\xf4\x8f\xbf\xbf")));
+    Word ranges[][2] = {{-1, 1}, {0, -1}, {11, 0}, {INT64_MAX, 1}, {1, INT64_MAX}, {7, 3}, {8, 3}};
+    for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++) {
+        Word result = fl_bytes_slice_utf8_or_empty(fl_copy(bytes), ranges[i][0], ranges[i][1]);
+        assert(fl_str_eq(result, RAW("")));
+    }
     Word split = ok(fl_bytes_slice(bytes, 8, 3));
     assert(ok(fl_bytes_get(fl_copy(split), 2)) == 0xbf);
     error_nil(fl_bytes_to_string(split));
@@ -58,6 +65,7 @@ int main(void) {
                   RAW("\xe2\x82!"), RAW("\xf0\x90\x80")};
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         error_nil(fl_bytes_decode(fl_copy(bad[i]), 0));
+        assert(fl_str_eq(fl_bytes_slice_utf8_or_empty(fl_copy(bad[i]), 0, fl_length(bad[i])), RAW("")));
         error_nil(fl_bytes_to_string(bad[i]));
     }
     rune(RAW("\xff\0\xff"), 1, 0, 2);
@@ -78,8 +86,11 @@ int main(void) {
     assert(fl_bytes_length(fl_copy(bytes)) == 256);
     for (Word i = 0; i < 256; i++) {
         assert(ok(fl_bytes_get(fl_copy(bytes), i)) == i);
+        assert(fl_bytes_get_or_borrow(bytes, i, -1) == i);
         assert(fl_bytes_get_or(fl_copy(bytes), i, -1) == i);
     }
+    assert(fl_bytes_get_or_borrow(bytes, INT64_MIN, 42) == 42);
+    assert(fl_bytes_get_or_borrow(bytes, 256, INT64_MIN) == INT64_MIN);
     assert(fl_bytes_get_or(fl_copy(bytes), -1, INT64_MAX) == INT64_MAX);
     assert(fl_bytes_get_or(fl_copy(bytes), 256, -1) == -1);
     assert(fl_bytes_get_or(fl_copy(bytes), INT64_MAX, INT64_MIN) == INT64_MIN);

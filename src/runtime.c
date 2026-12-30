@@ -116,11 +116,13 @@ Word fl_make(Word tag, Word count, uint64_t mask, const Word *fields) {
 }
 
 Word fl_tag(Word box) { return ((Box *)box)->header.tag; }
+Word fl_field_borrow(Word box, Word index) { return ((Box *)box)->fields[index]; }
+
 Word fl_field(Word box, Word index) {
     // A pattern binding can outlive the matched box. Keep the box borrowed
     // while giving the caller its own reference to a managed field.
     Box *b = (Box *)box;
-    Word value = b->fields[index];
+    Word value = fl_field_borrow(box, index);
     return (b->header.mask >> index) & 1 ? fl_copy(value) : value;
 }
 
@@ -292,9 +294,13 @@ Word fl_concat(Word a, Word b) {
     return (Word)s;
 }
 
-Word fl_str_eq(Word a, Word b) {
+Word fl_str_eq_borrow(Word a, Word b) {
     String *x = (String *)a, *y = (String *)b;
-    Word equal = x->len == y->len && !memcmp(x->bytes, y->bytes, x->len);
+    return x->len == y->len && !memcmp(x->bytes, y->bytes, x->len);
+}
+
+Word fl_str_eq(Word a, Word b) {
+    Word equal = fl_str_eq_borrow(a, b);
     fl_drop(a);
     fl_drop(b);
     return equal;
