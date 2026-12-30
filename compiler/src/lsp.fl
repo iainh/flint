@@ -143,10 +143,10 @@ fn publish(root: String, docs: List(Doc), file: String, errors: String) -> Nil {
     ",\"diagnostics\":[", errors, "]}"]))
 }
 
-fn refresh(project: Project, changed: String, stdlib: List(syntax.Module)) -> Project {
-  case project { Project(root, docs, cache, previous) -> {
-    let report = case docs {
-      [] -> editor.Report(editor.empty(), Ok(Nil))
+fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
+  case project { Project(root, docs, cache, _) -> {
+    case docs {
+      [] -> editor.Done(editor.Report(editor.empty(), Ok(Nil)))
       _ -> {
         let buffers = list.fold(docs, dict.new(key.string()), fn(acc, doc) {
           case doc { Doc(file, _, _, text) -> dict.insert(acc, file, text) }
@@ -155,6 +155,11 @@ fn refresh(project: Project, changed: String, stdlib: List(syntax.Module)) -> Pr
         editor.inspect(root, buffers, names, cache, stdlib)
       }
     }
+  } }
+}
+
+fn finish(project: Project, changed: String, report: editor.Report) -> Project {
+  case project { Project(root, docs, _, previous) -> {
     case report { editor.Report(next, outcome) -> {
       let current = case outcome { Ok(_) -> "" Error(editor.Issue(file, _, _, _, _)) -> file }
       case previous { "" -> Nil _ -> case previous == current {
@@ -239,9 +244,9 @@ fn document_uri(params: json.Value) -> String {
 
 // Apply the same version and full-text checks to each queued change, but
 // refresh only once. Return the first unrelated or partial frame untouched.
-fn drain(file: String, uri: String, docs: List(Doc)) -> Batch(Doc) {
-  let input = frame(start_frame(), False)
-  let pending = Batch(docs, input)
+fn pending_edit(file: String, uri: String, docs: List(Doc), prior: Input) -> Result(Batch(Doc), Input) {
+  let input = frame(prior, False)
+  let pending = Error(input)
   case input {
     Ready(Ok(msg)) -> case json.get(msg, "method") {
       json.Text("textDocument/didChange") -> case json.get(msg, "id") {
@@ -250,8 +255,8 @@ fn drain(file: String, uri: String, docs: List(Doc)) -> Batch(Doc) {
           case document_uri(params) == uri {
             False -> pending
             True -> case edit("textDocument/didChange", params, file, uri, docs) {
-              Ok(next) -> drain(file, uri, next)
-              Error(_) -> drain(file, uri, docs)
+              Ok(next) -> Ok(Batch(next, input))
+              Error(_) -> pending_edit(file, uri, docs, start_frame())
             }
           }
         }
@@ -261,6 +266,33 @@ fn drain(file: String, uri: String, docs: List(Doc)) -> Batch(Doc) {
     }
     _ -> pending
   }
+}
+
+fn drain(file: String, uri: String, docs: List(Doc)) -> Batch(Doc) {
+  case pending_edit(file, uri, docs, start_frame()) {
+    Ok(Batch(next, _)) -> drain(file, uri, next)
+    Error(input) -> Batch(docs, input)
+  }
+}
+
+type Checked { Checked(Project, Input) }
+
+// Leave a superseding edit for normal dispatch. Keep the accepted documents
+// and the last published cache, dropping only the obsolete continuation.
+fn drive(project: Project, file: String, uri: String, prior: Input, progress: editor.Progress) -> Checked {
+  case project { Project(_, docs, _, _) -> {
+    let pending = case uri {
+      "" -> Error(prior)
+      _ -> pending_edit(file, uri, docs, prior)
+    }
+    case pending {
+      Ok(Batch(_, input)) -> Checked(project, input)
+      Error(input) -> case progress {
+        editor.More(resume) -> drive(project, file, uri, input, resume())
+        editor.Done(report) -> Checked(finish(project, file, report), input)
+      }
+    }
+  } }
 }
 
 fn update(method: String, params: json.Value, projects: List(Project), stdlib: List(syntax.Module)) -> Result(Batch(Project), Nil) {
@@ -286,11 +318,14 @@ fn update(method: String, params: json.Value, projects: List(Project), stdlib: L
       _ -> Batch(first, start_frame())
     }
     case batch { Batch(changed, input) -> {
-      let next = refresh(Project(root, changed, cache, previous), file, stdlib)
+      let current = Project(root, changed, cache, previous)
+      let poll = case find(changed, file) { Ok(_) -> uri Error(_) -> "" }
       let other = list.fold(projects, [], fn(acc, p) { case p { Project(dir, _, _, _) -> case dir == root {
         True -> acc False -> [p, ..acc]
       } } })
-      Ok(Batch(case changed { [] -> other _ -> [next, ..other] }, input))
+      case drive(current, file, poll, input, begin(current, stdlib)) {
+        Checked(next, rest) -> Ok(Batch(case changed { [] -> other _ -> [next, ..other] }, rest))
+      }
     } }
   } }
 }
@@ -343,7 +378,9 @@ fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module), inpu
                     loop(Running, projects, stdlib, start_frame())
                   }
                   "workspace/didChangeWatchedFiles" -> {
-                    let next = list.map(projects, fn(p) { refresh(p, "", stdlib) })
+                    let next = list.map(projects, fn(p) {
+                      case drive(p, "", "", start_frame(), begin(p, stdlib)) { Checked(next, _) -> next }
+                    })
                     loop(state, next, stdlib, start_frame())
                   }
                   _ -> case update(method, params, projects, stdlib) {

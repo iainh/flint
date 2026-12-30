@@ -28,6 +28,9 @@ type Analysis { Analysis(Base, Result(Nil, String)) }
 pub type Cache { Cache(Dict(String, Parsed), Result(Base, Nil)) }
 pub type Issue { Issue(String, String, Int, Int, String) }
 pub type Report { Report(Cache, Result(Nil, Issue)) }
+// A checkpoint owns only immutable values. Dropping the continuation
+// cancels this revision without publishing a half-checked cache.
+pub type Progress { Done(Report) More(fn() -> Progress) }
 type Trees { Trees(Dict(String, Parsed), Result(List(syntax.Module), String)) }
 
 pub fn empty() -> Cache { Cache(dict.new(key.string()), Error(Nil)) }
@@ -122,8 +125,13 @@ fn prepare(old: Result(Base, Nil), inputs: List(Input), stable: List(syntax.Modu
   }
 }
 
-fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib: List(syntax.Module), library: Bool, files: Dict(String, Parsed), names: List(String), old: Result(Base, Nil)) -> Result(Analysis, String) {
-  use _ <- result.try(resolve.check(modules, config))
+fn phase(value: Result(a, String), fail: fn(String) -> Progress, next: fn(a) -> Progress) -> Progress {
+  case value { Error(e) -> fail(e) Ok(x) -> More(fn() { next(x) }) }
+}
+
+fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib: List(syntax.Module), library: Bool, files: Dict(String, Parsed), names: List(String), old: Result(Base, Nil), finish: fn(Result(Analysis, String)) -> Progress) -> Progress {
+  let fail = fn(e) { finish(Error(e)) }
+  use _ <- phase(resolve.check(modules, config), fail)
   case config {
     resolve.Manifest(_, []) -> {
       let active = case names { [file, .._] -> case dict.get(files, file) {
@@ -133,22 +141,21 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
       let permits = case contracts.permits_tasks(modules) { True -> True False -> contracts.permits_tasks(stdlib) }
       case partition(modules, files, active) { Split(inputs, clean, changed) -> {
         let stable = list.fold_right(stdlib, clean, fn(acc, m) { [m, ..acc] })
-        use base <- result.try(prepare(old, inputs, stable, library, permits))
+        use base <- phase(prepare(old, inputs, stable, library, permits), fail)
         case base { Ready(_, _, _, index, fs, solved, memo) -> {
-          let outcome = result.try(headers.extend(index, changed), fn(extended) {
-            use edits <- result.try(check.bodies(extended, changed, []))
-            use table <- result.try(contracts.finish(solved, changed, library))
-            specialize.inspect(modules, clean, fs, edits, table, library, memo)
-          })
           // Even an invalid first edit can establish a valid dependency base.
-          case outcome {
-            Error(e) -> Ok(Analysis(base, Error(e)))
-            Ok(next) -> Ok(Analysis(Ready(inputs, library, permits, index, fs, solved, next), Ok(Nil)))
+          let invalid = fn(e) { finish(Ok(Analysis(base, Error(e)))) }
+          use extended <- phase(headers.extend(index, changed), invalid)
+          use edits <- phase(check.bodies(extended, changed, []), invalid)
+          use table <- phase(contracts.finish(solved, changed, library), invalid)
+          case specialize.inspect(modules, clean, fs, edits, table, library, memo) {
+            Error(e) -> invalid(e)
+            Ok(next) -> finish(Ok(Analysis(Ready(inputs, library, permits, index, fs, solved, next), Ok(Nil))))
           }
         } }
       } }
     }
-    _ -> Error("flint.toml:1:1: C imports require the Zig compiler")
+    _ -> fail("flint.toml:1:1: C imports require the Zig compiler")
   }
 }
 
@@ -209,13 +216,13 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
   }
 }
 
-@native_only pub fn inspect(root: String, buffers: Dict(String, String), names: List(String), cached: Cache, stdlib: List(syntax.Module)) -> Report {
+@native_only pub fn inspect(root: String, buffers: Dict(String, String), names: List(String), cached: Cache, stdlib: List(syntax.Module)) -> Progress {
   case read_manifest(root, buffers) {
-    Error(e) -> Report(cached, Error(Issue("flint.toml", "", 1, 1, e)))
+    Error(e) -> Done(Report(cached, Error(Issue("flint.toml", "", 1, 1, e))))
     Ok(manifest) -> case resolve.manifest(manifest) {
-      Error(e) -> Report(cached, Error(locate("flint.toml", manifest, e)))
+      Error(e) -> Done(Report(cached, Error(locate("flint.toml", manifest, e))))
       Ok(config) -> case source.read(root, buffers) {
-        Error(e) -> Report(cached, Error(Issue("flint.toml", manifest, 1, 1, e)))
+        Error(e) -> Done(Report(cached, Error(Issue("flint.toml", manifest, 1, 1, e))))
         Ok(disk) -> {
           let open = list.fold(names, [], fn(acc, name) { case name {
             "flint.toml" -> acc
@@ -231,9 +238,13 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
                 Ok(_) -> False
                 Error(_) -> case dict.get(next, "src/api.fl") { Ok(_) -> True _ -> False }
               }
-              case result.try(trees, fn(ms) { check_project(config, ms, stdlib, library, next, names, base) }) {
+              let finish = fn(checked) { Done(case checked {
                 Ok(Analysis(updated, outcome)) -> Report(Cache(next, Ok(updated)), result.map_error(outcome, fn(e) { issue(files, manifest, e) }))
                 Error(e) -> Report(Cache(next, base), Error(issue(files, manifest, e)))
+              }) }
+              case trees {
+                Error(e) -> finish(Error(e))
+                Ok(ms) -> check_project(config, ms, stdlib, library, next, names, base, finish)
               }
             }
           } }

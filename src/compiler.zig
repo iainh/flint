@@ -71,6 +71,8 @@ const Timer = struct {
 pub const Session = struct {
     io: std.Io,
     cache: Cache,
+    // Called on the coordinator only, never while parser workers are active.
+    cancellation: ?struct { context: *anyopaque, poll: *const fn (*anyopaque) bool } = null,
     syntax: project.Syntax = .{},
     editor: bool,
     cache_checks: bool = true,
@@ -87,6 +89,10 @@ pub const Session = struct {
         self.cache.deinit();
     }
 
+    fn checkpoint(self: *Session) !void {
+        if (self.cancellation) |c| if (c.poll(c.context)) return error.Superseded;
+    }
+
     pub fn compile(self: *Session, a: Allocator, snapshot: Snapshot, cmd: Action, edit: Overlay) !Report {
         if (self.editor != (cmd == .check) or (!self.editor and (edit.path != null or edit.text != null))) return error.InvalidSession;
         if (self.cache.target != Target.host and (self.cache.target != .aarch64_linux_musl or cmd != .build or !self.release or self.library)) return error.InvalidTargetMode;
@@ -96,6 +102,7 @@ pub const Session = struct {
         var d = m.Diagnostic{ .allocator = a };
         var report: Report = .{};
         self.execute(&d, snapshot, cmd, edit, &report, start) catch |err| {
+            if (err == error.Superseded) return err;
             if (err == error.SourcesChangedDuringBuild) report.retry = true;
             report.ok = false;
             report.status = 1;
@@ -134,6 +141,7 @@ pub const Session = struct {
         };
         const name = manifest.name;
         const sources = try snapshot.resolve(a, io, d, &self.syntax, manifest.libraries);
+        try self.checkpoint();
         timer.next(&report.import_ns);
         const libs = try cimport.load(a, d, manifest.libraries, &self.cache);
         const bindings = try foreign.resolve(a, d, sources, libs);
@@ -141,14 +149,18 @@ pub const Session = struct {
         // are asleep in its code. Require a lifetime owner before embedding.
         if (bindings.tasks and self.library) return d.fail(.{ .path = "flint.toml", .line = 1, .column = 1 }, "flint/task requires an executable", .{});
         timer.next(&report.contracts_ns);
+        try self.checkpoint();
         // Check promises before specializing: a particular caller can have
         // fewer captures or effects than the public contract permits.
         if (bindings.tasks) try @import("task_rights.zig").check(a, d, bindings.modules);
         try @import("contracts.zig").check(a, d, bindings.modules, self.library);
+        try self.checkpoint();
         timer.next(&report.specialize_ns);
         const modules = try @import("specialize.zig").lower(a, d, bindings.modules);
+        try self.checkpoint();
         timer.next(&report.sema_ns);
         const core = try sema.check(a, d, modules, if (self.cache_checks) &self.cache else null, self.library);
+        try self.checkpoint();
         // ir.own verifies both its input and output. Only paths that skip
         // ownership need a separate core verifier (DESIGN §13).
         if (cmd == .check or cmd == .interpret or cmd == .core) try ir.verify(a, core);

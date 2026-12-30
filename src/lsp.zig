@@ -102,7 +102,10 @@ const Project = struct {
                     if (eql(u8, file.path, "src/main.fl")) main = true;
                 }
                 p.session.library = api and !main;
-                const result = try p.session.compile(a, current, .check, .{});
+                const result = p.session.compile(a, current, .check, .{}) catch |err| switch (err) {
+                    error.Superseded => return,
+                    else => return err,
+                };
                 if (!result.ok) {
                     path = "flint.toml";
                     if (result.location) |loc| {
@@ -120,6 +123,9 @@ const Project = struct {
                 problem = diagnostic("", 1, 1, @errorName(err));
             }
         }
+        // Errors can leave a phase early. Check again before changing the
+        // client's diagnostics or our record of the last published error.
+        if (p.session.cancellation) |c| if (c.poll(c.context)) return;
         // The checker stops at its first error. Clear it even when the next
         // error belongs to another file or the last buffer just closed.
         if (p.previous) |old| {
@@ -142,17 +148,56 @@ const Params = struct {
     contentChanges: []const struct { text: Str, range: ?Value = null } = &.{},
 };
 
-fn replace(open: *Document, params: Params) !bool {
+fn newer(open: *const Document, params: Params) bool {
     const version = params.textDocument.version orelse return false;
     if (version <= open.version or params.contentChanges.len == 0) return false;
+    return params.contentChanges[params.contentChanges.len - 1].range == null;
+}
+
+fn replace(open: *Document, params: Params) !bool {
+    if (!newer(open, params)) return false;
     const last = params.contentChanges[params.contentChanges.len - 1];
-    if (last.range != null) return false;
     const text = try heap.dupe(u8, last.text);
     heap.free(open.text);
     open.text = text;
-    open.version = version;
+    open.version = params.textDocument.version.?;
     return true;
 }
+
+const Pending = struct {
+    input: *std.Io.Reader,
+    uri: Str,
+    open: *Document,
+    barrier: bool = false,
+
+    fn poll(context: *anyopaque) bool {
+        const self: *Pending = @ptrCast(@alignCast(context));
+        return self.scan(false) catch false;
+    }
+
+    // Before checking, apply all queued replacements. During a check leave
+    // the first newer frame for normal dispatch, without mutating the snapshot.
+    fn scan(self: *Pending, apply: bool) !bool {
+        if (self.barrier) return false;
+        while (wire.queued(self.input) catch null) |frame| {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            const a = scratch.allocator();
+            const next = std.json.parseFromSliceLeaky(Value, a, frame.body, .{}) catch break;
+            if (next != .object or next.object.contains("id")) break;
+            const method = next.object.get("method") orelse break;
+            if (method != .string or !eql(u8, method.string, "textDocument/didChange")) break;
+            const change = std.json.parseFromValueLeaky(Params, a, next.object.get("params") orelse break, .{ .ignore_unknown_fields = true }) catch break;
+            if (!eql(u8, change.textDocument.uri, self.uri)) break;
+            if (apply) {
+                _ = try replace(self.open, change);
+            } else if (newer(self.open, change)) return true;
+            self.input.toss(frame.size);
+        } else return false;
+        self.barrier = true;
+        return false;
+    }
+};
 
 fn update(io: std.Io, a: Allocator, input: *std.Io.Reader, w: *Writer, projects: *Projects, action: Action, params: Params) !void {
     const doc = params.textDocument;
@@ -184,20 +229,6 @@ fn update(io: std.Io, a: Allocator, input: *std.Io.Reader, w: *Writer, projects:
         .didChange => {
             const open = p.docs.getPtr(path) orelse return;
             if (!try replace(open, params)) return;
-            // A request, another document or an incomplete frame ends the
-            // burst. Leave it untouched for the normal dispatch loop.
-            while (wire.queued(input) catch null) |frame| {
-                var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-                defer scratch.deinit();
-                const next = std.json.parseFromSliceLeaky(Value, scratch.allocator(), frame.body, .{}) catch break;
-                if (next != .object or next.object.contains("id")) break;
-                const method = next.object.get("method") orelse break;
-                if (method != .string or !eql(u8, method.string, "textDocument/didChange")) break;
-                const change = std.json.parseFromValueLeaky(Params, scratch.allocator(), next.object.get("params") orelse break, .{ .ignore_unknown_fields = true }) catch break;
-                if (!eql(u8, change.textDocument.uri, doc.uri)) break;
-                _ = try replace(open, change);
-                input.toss(frame.size);
-            }
         },
         .didClose => {
             const removed = p.docs.fetchRemove(path) orelse return;
@@ -205,6 +236,13 @@ fn update(io: std.Io, a: Allocator, input: *std.Io.Reader, w: *Writer, projects:
             removed.value.free();
         },
         .didSave => {},
+    }
+    if (p.docs.getPtr(path)) |open| {
+        var pending = Pending{ .input = input, .uri = doc.uri, .open = open };
+        if (action == .didChange) _ = try pending.scan(true);
+        p.session.cancellation = .{ .context = &pending, .poll = Pending.poll };
+        defer p.session.cancellation = null;
+        return p.check(a, w, root, path);
     }
     try p.check(a, w, root, path);
     if (p.docs.count() == 0) {
