@@ -3,6 +3,8 @@ const series = item => seq(item, repeat(seq(',', item)), optional(','));
 const args = item => seq('(', optional(series(item)), ')');
 const list = (item, tail) => seq('[', optional(seq(item, repeat(seq(',', item)),
   optional(seq(',', '..', tail)), optional(','))), ']');
+const bitSegment = ($, item) => seq(field('value', item), optional(seq(':',
+  $.bit_array_option, repeat(seq('-', $.bit_array_option)))));
 
 module.exports = grammar({
   name: 'flint',
@@ -67,7 +69,7 @@ module.exports = grammar({
       '<-', choice($.call, $.pipeline)),
 
     _expression: $ => $._operand,
-    _operand: $ => choice($._name, $.integer, $.float, $.string, $.list, $.tuple, $.pipeline, $.call, $.lambda, $.block,
+    _operand: $ => choice($._name, $.integer, $.float, $.string, $.list, $.bit_array, $.tuple, $.pipeline, $.call, $.lambda, $.block,
       $.unsafe_block, $.task_group, $.case_expression, $.parenthesized_expression,
       $.negation, $.binary_expression, $.echo_expression, $.failure_expression, $.field_access),
     field_access: $ => prec.left(11, seq(field('receiver', $._operand),
@@ -76,6 +78,12 @@ module.exports = grammar({
     parenthesized_expression: $ => seq('(', $._expression, ')'),
     unsafe_block: $ => seq('unsafe', $.block),
     list: $ => list($._expression, field('tail', $._expression)),
+    bit_array: $ => seq('<<', optional(series($.bit_array_segment)), '>>'),
+    bit_array_segment: $ => bitSegment($, $._expression),
+    bit_array_option: $ => choice($.integer, seq(field('name', 'size'), '(', $._expression, ')'),
+      seq(field('name', 'unit'), '(', $.integer, ')'), field('name', choice(
+        'int', 'float', 'bits', 'bytes', 'signed', 'unsigned', 'big', 'little', 'native',
+        'utf8', 'utf16', 'utf32', 'utf8_codepoint', 'utf16_codepoint', 'utf32_codepoint'))),
     tuple: $ => seq('#', args($._expression)),
     call: $ => prec(10, seq(field('function', $._name), $.arguments)),
     arguments: $ => seq('(', optional(choice(series(choice($._expression, $._labelled)),
@@ -101,7 +109,9 @@ module.exports = grammar({
     case_expression: $ => seq('case', field('subject', $._expression), repeat(seq(',', field('subject', $._expression))), '{', repeat1($.case_arm), '}'),
     case_arm: $ => seq($._patterns, repeat(seq('|', $._patterns)), optional(seq('if', field('guard', $._expression))), '->', field('body', $._expression)),
     _patterns: $ => seq(field('pattern', $._pattern), repeat(seq(',', field('pattern', $._pattern)))),
-    _pattern: $ => choice($._name, $.constructor_pattern, $.list_pattern, $.string, $.integer, $.float, $.negative_pattern, $.tuple_pattern, $.prefix_pattern, $.alias_pattern),
+    _pattern: $ => choice($._name, $.constructor_pattern, $.list_pattern, $.bit_array_pattern, $.string, $.integer, $.float, $.negative_pattern, $.tuple_pattern, $.prefix_pattern, $.alias_pattern),
+    bit_array_pattern: $ => seq('<<', optional(series($.bit_array_pattern_segment)), '>>'),
+    bit_array_pattern_segment: $ => bitSegment($, $._pattern),
     tuple_pattern: $ => seq('#', args($._pattern)),
     prefix_pattern: $ => seq($.string, '<>', $.identifier),
     alias_pattern: $ => seq($._pattern, 'as', $.identifier),

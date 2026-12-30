@@ -11,12 +11,13 @@ fn parameters(names: Set(String), ps: List(syntax.Param)) -> Set(String) {
   list.fold(ps, names, fn(acc, p) { case p { syntax.Param(_, n, _, _, _, _) -> set.delete(acc, n) } })
 }
 
-fn pattern(names: Set(String), p: syntax.Pattern) -> Set(String) {
-  case p {
-    syntax.PName(_, n) -> set.delete(names, n)
-    syntax.Constructor(_, _, args) -> list.fold(args, names, pattern)
-    _ -> names
-  }
+fn pattern(scope: #(Set(String), List(String)), p: syntax.Pattern) -> #(Set(String), List(String)) {
+  case scope { #(names, acc) -> case p {
+    syntax.PName(_, n) -> #(set.delete(names, n), acc)
+    syntax.Constructor(_, _, args) -> list.fold(args, scope, pattern)
+    syntax.Segment(_, _, value, size, _) -> pattern(#(names, edges(names, size, acc)), value)
+    _ -> scope
+  } }
 }
 
 fn block(names: Set(String), xs: List(syntax.Stmt), acc: List(String)) -> List(String) {
@@ -46,7 +47,7 @@ fn edges(names: Set(String), e: syntax.Expr, acc: List(String)) -> List(String) 
     syntax.Unsafe(_, x) -> edges(names, x, acc)
     syntax.Binary(_, _, x, y) -> edges(names, y, edges(names, x, acc))
     syntax.Match(_, x, arms) -> list.fold(arms, edges(names, x, acc), fn(a, arm) {
-      case arm { syntax.Arm(p, body, _) -> edges(pattern(names, p), body, a) }
+      case arm { syntax.Arm(p, body, _) -> case pattern(#(names, a), p) { #(scope, refs) -> edges(scope, body, refs) } }
     })
     _ -> acc
   }

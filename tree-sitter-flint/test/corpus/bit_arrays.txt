@@ -1,0 +1,80 @@
+==================
+Bit array constants, expressions and patterns
+==================
+const header = <<"Δ":utf8, -2:16-little, 1.5:float-32-big,>>
+fn decode(bits, size) {
+  case bits {
+    <<>> -> <<>>
+    <<n, x:int-signed-size(n)-unit(2), c:utf16_codepoint-native, tail:bytes>> ->
+      <<header:bits, x:size(size - 1), c:utf32_codepoint, tail:bits>>
+  }
+}
+---
+
+(source_file
+  (constant_declaration
+    (identifier)
+    (bit_array
+      (bit_array_segment
+        (string)
+        (bit_array_option))
+      (bit_array_segment
+        (negation
+          (integer))
+        (bit_array_option
+          (integer))
+        (bit_array_option))
+      (bit_array_segment
+        (float)
+        (bit_array_option)
+        (bit_array_option
+          (integer))
+        (bit_array_option))))
+  (function_declaration
+    (identifier)
+    (parameters
+      (parameter
+        (identifier))
+      (parameter
+        (identifier)))
+    (block
+      (case_expression
+        (identifier)
+        (case_arm
+          (bit_array_pattern)
+          (bit_array))
+        (case_arm
+          (bit_array_pattern
+            (bit_array_pattern_segment
+              (identifier))
+            (bit_array_pattern_segment
+              (identifier)
+              (bit_array_option)
+              (bit_array_option)
+              (bit_array_option
+                (identifier))
+              (bit_array_option
+                (integer)))
+            (bit_array_pattern_segment
+              (identifier)
+              (bit_array_option)
+              (bit_array_option))
+            (bit_array_pattern_segment
+              (identifier)
+              (bit_array_option)))
+          (bit_array
+            (bit_array_segment
+              (identifier)
+              (bit_array_option))
+            (bit_array_segment
+              (identifier)
+              (bit_array_option
+                (binary_expression
+                  (identifier)
+                  (integer))))
+            (bit_array_segment
+              (identifier)
+              (bit_array_option))
+            (bit_array_segment
+              (identifier)
+              (bit_array_option))))))))

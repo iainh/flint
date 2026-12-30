@@ -1,0 +1,52 @@
+pub opaque type BitArray { RawBits(Int) }
+pub opaque type UtfCodepoint { UtfCodepoint(Int) }
+
+@no_suspend pub fn from_string(x: String) -> BitArray {}
+@no_suspend pub fn bit_size(x: BitArray) -> Int {}
+@no_suspend pub fn byte_size(x: BitArray) -> Int {}
+@no_suspend pub fn slice(from data: BitArray, at position: Int, take length: Int) -> Result(BitArray, Nil) {}
+@no_suspend pub fn to_string(bits: BitArray) -> Result(String, Nil) {}
+@no_suspend pub fn concat(items: List(BitArray)) -> BitArray {}
+@no_suspend pub fn inspect(input: BitArray) -> String {}
+@no_suspend pub fn starts_with(bits: BitArray, prefix: BitArray) -> Bool {}
+
+@no_suspend pub fn utf_codepoint(value: Int) -> Result(UtfCodepoint, Nil) {
+  case value < 0 || value > 0x10ffff || value >= 0xd800 && value <= 0xdfff {
+    True -> Error(Nil)
+    False -> Ok(UtfCodepoint(value))
+  }
+}
+
+@no_suspend pub fn utf_codepoint_to_int(cp: UtfCodepoint) -> Int {
+  case cp { UtfCodepoint(n) -> n }
+}
+
+@no_suspend pub fn append(to first: BitArray, suffix second: BitArray) -> BitArray {
+  push_bits(first, second, -1, 1)
+}
+
+@no_suspend pub fn pad_to_bytes(data: BitArray) -> BitArray {
+  case bit_size(data) % 8 {
+    0 -> data
+    n -> push_int(data, 0, 8 - n, 1)
+  }
+}
+
+@no_suspend pub fn is_utf8(bits: BitArray) -> Bool {
+  case to_string(bits) { Ok(_) -> True Error(_) -> False }
+}
+
+// Segment operations used by both compilers. Reads return a shared view of
+// the unconsumed input; a short or malformed segment fails the pattern.
+@no_suspend fn empty() -> BitArray {}
+@no_suspend fn explicit_size(n: Int) -> Int { case n < 0 { True -> -2 False -> n } }
+@no_suspend fn push_int(acc: BitArray, value: Int, size: Int, flags: Int) -> BitArray {}
+@no_suspend fn push_float(acc: BitArray, value: Float, size: Int, flags: Int) -> BitArray {}
+@no_suspend fn push_bits(acc: BitArray, value: BitArray, size: Int, flags: Int) -> BitArray {}
+@no_suspend fn push_string(acc: BitArray, value: String, size: Int, flags: Int) -> BitArray {}
+@no_suspend fn push_codepoint(acc: BitArray, value: UtfCodepoint, size: Int, flags: Int) -> BitArray {}
+@no_suspend fn read_int(input: BitArray, size: Int, flags: Int) -> Result(#(Int, BitArray), Nil) {}
+@no_suspend fn read_float(input: BitArray, size: Int, flags: Int) -> Result(#(Float, BitArray), Nil) {}
+@no_suspend fn read_bits(input: BitArray, size: Int, flags: Int) -> Result(#(BitArray, BitArray), Nil) {}
+@no_suspend fn read_codepoint(input: BitArray, size: Int, flags: Int) -> Result(#(UtfCodepoint, BitArray), Nil) {}
+@no_suspend fn read_string(input: BitArray, literal: String, flags: Int) -> Result(BitArray, Nil) {}

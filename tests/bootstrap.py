@@ -220,6 +220,14 @@ pub fn main() -> Int {
             self.build(compiler, project, 'probe', [(b'', 70, b'',
                 b'src/main.fl:1: todo: `todo` expression evaluated. This code has not yet been implemented.\n')])
 
+    def test_bit_arrays(self):
+        project = self.project()
+        shutil.copy(ROOT / 'tests/bit_arrays.fl', project / 'src/main.fl')
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
+        self.invoke(project, FLINT, 'interpret')
+
     def test_collection_equality(self):
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/dict.{type Dict}
@@ -672,6 +680,13 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
             ('pub fn main() { assert True as 1 }', b'type mismatch'),
             ('pub fn main() -> Nil { panic as False }', b'type mismatch'),
             ('pub fn main() -> Int { todo as 1 }', b'type mismatch'),
+            ('fn f() { <<1:8-unit(0)>> }' + end, b'bit array unit'),
+            ('fn f() { <<1:big-little>> }' + end, b'conflicting bit array endianness'),
+            ('fn f() { <<1.0:float-24>> }' + end, b'float segment size'),
+            ('fn f() { <<True:bits>> }' + end, b'type mismatch'),
+            ('import flint/bit_array\nfn f() { bit_array.empty() }' + end, b'private declaration'),
+            ('fn f(x: BitArray) { case x { <<a:bits, b>> -> b _ -> 0 } }' + end, b'requires a size'),
+            ('fn f(x: BitArray) { case x { <<a>> -> a } }' + end, b'non-exhaustive'),
             ('pub fn main() { let assert x = 1 as False x }', b'type mismatch'),
             ('import flint/task\npub fn main() -> Nil { let _ = task.map([1], fn(x) { echo x }) Nil }', b'@native_only'),
             ('pub fn main() -> Int { case 1 { n if n > 0 -> n } }', b'non-exhaustive'),

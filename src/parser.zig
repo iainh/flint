@@ -140,10 +140,12 @@ pub const Lexer = struct {
                 try l.skip();
             },
             '-', '=', '<', '>', '!' => {
-                const second: u8 = if (start[0] == '-') '>' else '=';
-                if (l.rest.len != 0 and (l.rest[0] == second or (start[0] == '<' and (l.rest[0] == '-' or l.rest[0] == '>')))) {
-                    try l.skip();
-                }
+                if (l.rest.len != 0 and switch (start[0]) {
+                    '-' => l.rest[0] == '>',
+                    '<' => std.mem.findScalar(u8, "=-<>", l.rest[0]) != null,
+                    '>' => l.rest[0] == '=' or l.rest[0] == '>',
+                    else => l.rest[0] == '=',
+                }) try l.skip();
                 if (l.rest.len != 0 and l.rest[0] == '.' and switch (start[0]) {
                     '-' => start.len - l.rest.len == 1,
                     '<', '>' => start.len - l.rest.len == 1 or start[1] == '=',
@@ -205,7 +207,7 @@ pub fn parseModule(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: 
             while (p.tok.kind != .eof and !p.at("import") and !p.at("pub") and !p.at("type") and !p.at("const") and !p.at("fn") and !p.at("@")) try p.advance();
         };
     }
-    return .{ .name = name, .path = path, .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args, .todos = p.todos.items };
+    return .{ .name = name, .path = path, .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args, .needs_bits = p.needs_bits, .todos = p.todos.items };
 }
 
 const Declarations = struct {
@@ -271,6 +273,7 @@ const Parser = struct {
     depth: usize = 0,
     tasks: []const model.Import = &.{},
     named_args: bool = false,
+    needs_bits: bool = false,
     todos: List(Loc) = .empty,
     recover: bool = false,
 
@@ -395,6 +398,7 @@ const Parser = struct {
             return .{ .loc = loc, .name = "fn", .args = types, .native_only = attrs.native_only, .no_suspend = attrs.no_suspend };
         }
         const name = try p.qualified(".");
+        if (eql(u8, name, "BitArray") or eql(u8, name, "UtfCodepoint")) p.needs_bits = true;
         const params = if (p.at("(")) try p.args(model.TypeRef, typeRef) else &.{};
         return .{ .loc = loc, .name = name, .args = params };
     }
@@ -721,6 +725,144 @@ const Parser = struct {
         return p.node(loc, .{ .call = .{ .name = name, .args = fields } });
     }
 
+    const BitKind = enum { int, float, bits, string, codepoint };
+    const BitOptions = struct { kind: BitKind, size: *const Expr, flags: i64 };
+
+    // Pattern widths can only depend on integer arithmetic and names in
+    // scope before the segment, never on an arbitrary effectful call.
+    fn validWidth(e: *const Expr) bool {
+        return switch (e.data) {
+            .int, .name => true,
+            .binary => |x| switch (x.op) {
+                .add, .sub, .mul, .div, .rem => validWidth(x.lhs) and validWidth(x.rhs),
+                else => false,
+            },
+            .block => |xs| xs.len == 1 and xs[0].binding == null and validWidth(xs[0].value),
+            else => false,
+        };
+    }
+
+    fn bitOptions(p: *Parser, loc: Loc, default: BitKind, matching: bool) Error!BitOptions {
+        var kind: ?BitKind = null;
+        var bytes = false;
+        var encoding: i64 = 0;
+        var little: ?bool = null;
+        var signed: ?bool = null;
+        var size: ?*const Expr = null;
+        var unit: ?i64 = null;
+        const d = p.lexer.d;
+        if (try p.take(":")) while (true) {
+            const at_opt = p.tok.loc;
+            if (p.tok.kind == .number or p.at("size")) {
+                if (size != null) return d.fail(at_opt, "duplicate bit array size", .{});
+                if (try p.take("size")) {
+                    try p.expect("(");
+                    size = try p.expression();
+                    try p.expect(")");
+                } else size = try p.node(at_opt, .{ .int = try p.integer(false) });
+            } else if (try p.take("unit")) {
+                if (unit != null) return d.fail(at_opt, "duplicate bit array unit", .{});
+                try p.expect("(");
+                unit = try p.integer(false);
+                if (unit.? < 1 or unit.? > 256) return d.fail(at_opt, "bit array unit must be between 1 and 256", .{});
+                try p.expect(")");
+            } else if (p.at("big") or p.at("little") or p.at("native")) {
+                if (little != null) return d.fail(at_opt, "conflicting bit array endianness", .{});
+                little = !p.at("big"); // Both supported targets are little endian.
+                try p.advance();
+            } else if (p.at("signed") or p.at("unsigned")) {
+                if (signed != null) return d.fail(at_opt, "conflicting bit array signedness", .{});
+                signed = p.at("signed");
+                try p.advance();
+            } else {
+                if (kind != null) return d.fail(at_opt, "conflicting bit array segment types", .{});
+                bytes = p.at("bytes");
+                if (p.at("int")) {
+                    kind = .int;
+                } else if (p.at("float")) {
+                    kind = .float;
+                } else if (p.at("bits") or bytes) {
+                    kind = .bits;
+                } else {
+                    if (p.at("utf16") or p.at("utf16_codepoint")) {
+                        encoding = 2048;
+                    } else if (p.at("utf32") or p.at("utf32_codepoint")) {
+                        encoding = 4096;
+                    } else if (!p.at("utf8") and !p.at("utf8_codepoint")) {
+                        return d.fail(at_opt, "unknown bit array option '{s}'", .{p.tok.text});
+                    }
+                    kind = if (std.mem.endsWith(u8, p.tok.text, "_codepoint")) .codepoint else .string;
+                }
+                try p.advance();
+            }
+            if (!try p.take("-")) break;
+        };
+        const k = kind orelse default;
+        if (!matching and (signed != null or bytes)) return d.fail(loc, "signedness and bytes are only allowed in bit array patterns", .{});
+        if (signed != null and k != .int) return d.fail(loc, "only integer segments allow signedness", .{});
+        if (little != null and k != .int and k != .float and encoding == 0) return d.fail(loc, "invalid endianness for bit array segment", .{});
+        if (unit != null and size == null) return d.fail(loc, "bit array unit requires a size", .{});
+        if (matching and k == .string and default != .string) return d.fail(loc, "UTF string patterns require a string literal", .{});
+        if (size) |n| {
+            if (k == .string or k == .codepoint) return d.fail(loc, "UTF segments cannot have a size", .{});
+            if (matching) {
+                try p.checkDepth(n, p.depth);
+                if (!validWidth(n)) return d.fail(n.loc, "expected an integer size expression in bit array pattern", .{});
+                if (n.data == .int and n.data.int <= 0) return d.fail(n.loc, "bit array pattern size must be positive", .{});
+            }
+            if (k == .float and n.data == .int) switch (n.data.int) {
+                16, 32, 64 => {},
+                else => return d.fail(n.loc, "float segment size must be 16, 32 or 64", .{}),
+            };
+            if (k == .bits) size = try p.node(n.loc, .{ .call = .{ .name = model.bit_prefix ++ "explicit_size", .args = try p.a.dupe(*const Expr, &.{n}) } });
+        } else {
+            if (matching and k == .bits and p.at(",")) {
+                var peek = p.lexer;
+                if (!eql(u8, (try peek.next()).text, ">>")) return d.fail(loc, "non-final bit array pattern segment requires a size", .{});
+            }
+            size = try p.node(loc, .{ .int = switch (k) {
+                .int => 8,
+                .float => 64,
+                .bits => -1,
+                .string, .codepoint => 0,
+            } });
+        }
+        var flags: i64 = unit orelse if (bytes) @as(i64, 8) else 1;
+        if (little orelse false) flags += 512;
+        if (signed orelse false) flags += 1024;
+        return .{ .kind = k, .size = size.?, .flags = flags + encoding };
+    }
+
+    fn bitArray(p: *Parser, loc: Loc, comptime T: type) Error!T {
+        p.needs_bits = true;
+        const matching = T == model.Pattern;
+        var segments: List(model.Pattern) = .empty;
+        var acc = if (matching) {} else try p.node(loc, .{ .call = .{ .name = model.bit_prefix ++ "empty", .args = &.{} } });
+        while (!p.at(">>")) {
+            const start = p.tok.loc;
+            if (matching and p.at("<<")) return p.lexer.d.fail(start, "nested bit array patterns are not allowed", .{});
+            const value = if (matching) try p.pattern() else try p.expression();
+            const inner = if (matching and value.data == .constructor and eql(u8, value.data.constructor.name, "Alias$")) value.data.constructor.args[0] else value;
+            const default: BitKind = if (inner.data == .string) .string else if (inner.data == .float or (!matching and inner.data == .neg and inner.data.neg.data == .float)) .float else .int;
+            const opt = try p.bitOptions(start, default, matching);
+            const name = switch (opt.kind) {
+                inline else => |kind| model.bit_prefix ++ (if (matching) "read_" else "push_") ++ @tagName(kind),
+            };
+            if (matching) {
+                const fields = try p.a.dupe(model.Pattern, &.{ value, .{ .loc = start, .data = .{ .int = opt.flags } } });
+                try segments.append(p.a, .{ .loc = start, .data = .{ .constructor = .{ .name = name, .args = fields, .bit_size = opt.size } } });
+            } else {
+                const flags = try p.node(start, .{ .int = opt.flags });
+                const fields = try p.a.dupe(*const Expr, &.{ acc, value, opt.size, flags });
+                acc = try p.node(start, .{ .call = .{ .name = name, .args = fields } });
+            }
+            if (!try p.take(",")) break;
+        }
+        try p.expect(">>");
+        if (matching) return .{ .loc = loc, .data = .{ .constructor = .{ .name = "Bits$", .args = segments.items } } };
+        return acc;
+    }
+
     fn pattern(p: *Parser) Error!model.Pattern {
         try p.enter();
         defer p.depth -= 1;
@@ -734,6 +876,7 @@ const Parser = struct {
 
     fn patternAtom(p: *Parser) Error!model.Pattern {
         const loc = p.tok.loc;
+        if (try p.take("<<")) return p.bitArray(loc, model.Pattern);
         if (try p.take("#")) return p.tuple(loc, model.Pattern, try p.args(model.Pattern, pattern));
         if (try p.take("[")) return p.list(loc, model.Pattern, pattern);
         if (p.tok.kind == .string) {
@@ -956,6 +1099,7 @@ const Parser = struct {
 
     fn primary(p: *Parser) Error!*const Expr {
         const loc = p.tok.loc;
+        if (try p.take("<<")) return p.bitArray(loc, *const Expr);
         if (p.at("panic") or p.at("todo")) {
             const kind = p.tok.text;
             const todo = p.at("todo");

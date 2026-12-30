@@ -40,6 +40,21 @@ Expect `tax=26 total=226`. The input is a signed decimal number of cents. Invali
 
 In a block, `-1` at the start of a new line starts a separate expression. If `count()` returns 5, a line containing `count()` followed by a line containing `-1` now gives −1. Write `count() - 1` for subtraction. Inline `count()-1` and a continuation line starting with `- 1` or `-x` still subtract.
 
+## Match binary data
+
+Use `<<...>>` to construct a `BitArray` or match fields in one. A size can refer to an earlier field. Here the first byte gives the payload length in bytes:
+
+```flint
+fn unpack(data: BitArray) {
+  case data {
+    <<n, payload:bytes-size(n), rest:bits>> -> Ok(#(payload, rest))
+    _ -> Error(Nil)
+  }
+}
+```
+
+`bits` accepts any remaining length. `bytes` requires whole bytes. Short input and malformed UTF codepoints fail the pattern and let the next arm run. Tails and [byte slices](src/bit_array.fl) share the original buffer. See [the examples](tests/bit_arrays.fl) for signed fields, byte order, floats and UTF encodings.
+
 ## Read source files and run tools
 
 Use `flint/args` to get the program arguments after `--`. `args.all()` omits the executable name and returns an error for invalid UTF-8. The [path functions](src/path.fl) work on names without touching the filesystem. [File operations](src/fs.fl) read and write arbitrary bytes. `fs.list` sorts names by byte value so a directory walk can report diagnostics in a predictable order.

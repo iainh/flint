@@ -80,6 +80,7 @@ pub fn resolve_member(scope: Scope, at: syntax.Loc, name: String, is_type: Bool)
       Ok(id) -> Ok(id)
       Error(_) -> Ok(qualify(owner, name))
     }
+    ["bits$", member] -> Ok(qualify("flint/bit_array", member))
     [alias, member] -> case dict.get(names, alias) {
       Ok("flint/builtin") -> Error(issue(scope, at, "private module flint/builtin"))
       Ok(path) -> Ok(member_id(path, member, is_type))
@@ -182,7 +183,16 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
             Ok(_) -> case name { "Trie" -> case trusted(scope) {
               True -> Ok(name) False -> Error(issue(scope, at, "private type 'Trie'"))
             } _ -> Ok(name) }
-            Error(_) -> resolve_member(scope, at, name, True)
+            Error(_) -> {
+              use resolved <- result.try(resolve_member(scope, at, name, True))
+              case name {
+                "BitArray" | "UtfCodepoint" -> case dict.get(data, resolved) {
+                  Ok(_) -> Ok(resolved)
+                  Error(_) -> Ok(qualify("flint/bit_array", name))
+                }
+                _ -> Ok(resolved)
+              }
+            }
           }
         })
         use _ <- result.try(case confined(scope, id) {
@@ -496,8 +506,9 @@ pub fn lookup(index: Index, scope: Scope, at: syntax.Loc, name: String) -> Resul
         Ok(Value(public, target, t, labels)) -> {
           let allowed = case id {
             "flint/bytes.RawBytes" -> False "flint/writer.RawWriter" -> False
+            "flint/bit_array.RawBits" -> False
             "flint/task.RawScope" -> False "flint/task.RawHandle" -> False
-            _ -> visible(scope, id, public)
+            _ -> visible(scope, id, public) || string.starts_with(name, "bits$.")
           }
           case allowed {
             True -> Ok(Value(public, target, t, labels))

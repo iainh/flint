@@ -12,12 +12,12 @@ fn is(text: Str, comptime choices: []const Str) bool {
 }
 
 fn closes(text: Str) bool {
-    return is(text, &.{ ")", "]", "}" });
+    return is(text, &.{ ")", "]", "}", ">>" });
 }
 
 fn space(prev: parser.Token, text: Str, depth: usize, negative: bool) bool {
-    if (negative or is(prev.text, &.{ "(", "[", ".", "..", "@", "#", "!" })) return false;
-    if (is(text, &.{ ")", "]", ".", ",", ":" })) return false;
+    if (negative or is(prev.text, &.{ "(", "[", "<<", ".", "..", "@", "#", "!" })) return false;
+    if (is(text, &.{ ")", "]", ">>", ".", ",", ":" })) return false;
     if (is(text, &.{"("}) and (prev.kind == .name or is(prev.text, &.{"fn"}))) return false;
     if (is(text, &.{"}"}) and is(prev.text, &.{"{"})) return false;
     // At top level a slash can only separate import path components.
@@ -62,7 +62,7 @@ pub fn format(a: std.mem.Allocator, d: *model.Diagnostic, path: Str, text: Str) 
     var prev = parser.Token{ .kind = .eof, .text = "", .after_newline = false, .loc = lex.loc };
     // Several delimiters on one line, as in map(xs, fn(x) {, start a
     // single indentation level. Each still needs its own matching close.
-    const Level = struct { line: u32, depth: usize };
+    const Level = struct { line: u32, depth: usize, bits: bool = false, options: bool = false };
     var stack: std.ArrayList(Level) = .empty;
     var negative = false;
     while (true) {
@@ -76,7 +76,8 @@ pub fn format(a: std.mem.Allocator, d: *model.Diagnostic, path: Str, text: Str) 
         if (closing) _ = stack.pop();
         const continuation = is(tok.text, &.{"|>"}) or is(prev.text, &.{ "->", "=", "<-" });
         const indent = depth - @intFromBool(closing) + @intFromBool(continuation);
-        try prefix(w, lines, indent, space(prev, tok.text, depth, negative));
+        const tight = level.options and (is(prev.text, &.{ ":", "-" }) or is(tok.text, &.{"-"}));
+        try prefix(w, lines, indent, !tight and space(prev, tok.text, depth, negative));
         try w.writeAll(tok.text);
         negative = false;
         if (is(tok.text, &.{"-"})) {
@@ -91,9 +92,11 @@ pub fn format(a: std.mem.Allocator, d: *model.Diagnostic, path: Str, text: Str) 
                 negative = (try peek.next()).kind == .number and is((try peek.next()).text, &.{"->"});
             }
         }
-        if (is(tok.text, &.{ "(", "[", "{" })) try stack.append(scratch.allocator(), .{
+        if (level.bits and is(tok.text, &.{ ":", "," })) stack.items[stack.items.len - 1].options = is(tok.text, &.{":"});
+        if (is(tok.text, &.{ "(", "[", "{", "<<" })) try stack.append(scratch.allocator(), .{
             .line = tok.loc.line,
             .depth = depth + @intFromBool(tok.loc.line != level.line),
+            .bits = is(tok.text, &.{"<<"}),
         });
         prev = tok;
     }

@@ -148,7 +148,7 @@ const Check = struct {
         const q = try c.qualify(loc, name);
         const scope = if (q.module) |mod| c.scopes.getPtr(mod) else c.scope;
         if (scope) |s| if (s.values.get(q.name)) |decl| {
-            if (q.module != null and !decl.public and !std.mem.startsWith(u8, name, "0:")) return c.d.fail(loc, "private declaration '{s}'", .{name});
+            if (q.module != null and !decl.public and !std.mem.startsWith(u8, name, "0:") and !std.mem.startsWith(u8, name, m.bit_prefix)) return c.d.fail(loc, "private declaration '{s}'", .{name});
             return decl;
         };
         return c.d.fail(loc, "unknown name '{s}'", .{name});
@@ -448,6 +448,54 @@ const Body = struct {
         try miss.append(b.a, i);
         try b.finish(loc, .{ .branch = .{ .cond = cond, .yes = .{ .block = i + 1 }, .no = .{ .block = undefined } } });
     }
+    fn bitPattern(b: *Body, loc: Loc, segments: []const m.Pattern, input: V, base: usize, miss: *List(u32)) Error!Pat {
+        const c = b.c;
+        const length = c.signatures.items[(try c.lookup(loc, m.bit_prefix ++ "bit_size")).kind.function];
+        try c.unify(loc, length.params[0], b.ty(input));
+        var rest = input;
+        for (segments) |seg| {
+            const k = seg.data.constructor;
+            const size = k.bit_size.?;
+            const pat = k.args[0];
+            const flags = k.args[1].data.int;
+            // An unsized bits tail covers every remaining length. Avoid a
+            // redundant read and preserve irrefutability for <<all:bits>>.
+            if (eq(k.name, m.bit_prefix ++ "read_bits") and size.data == .int and size.data.int == -1 and flags == 1) {
+                const shape = try b.pattern(pat, rest, base, miss);
+                return if (segments.len == 1) shape else .{ .count = 0 };
+            }
+            const sig = c.signatures.items[(try c.lookup(seg.loc, k.name)).kind.function];
+            const string = eq(k.name, m.bit_prefix ++ "read_string");
+            const arg = if (string) blk: {
+                const literal = if (pat.data == .constructor) pat.data.constructor.args[0] else pat;
+                break :blk try b.emit(literal.loc, m.string, .{ .literal = literal.data.string });
+            } else try b.expr(size);
+            try c.unify(size.loc, sig.params[1], b.ty(arg));
+            const options = try b.emit(seg.loc, m.int, .{ .constant = flags });
+            const args = try b.a.dupe(V, &.{ rest, arg, options });
+            const read = try b.emit(seg.loc, sig.result, .{ .call = .{ .target = sig.target, .args = args } });
+            // Only project Ok after proving its tag. Short input, malformed
+            // UTF and misaligned bytes tails all take the normal miss edge.
+            const tag = try b.emit(seg.loc, m.int, .{ .tag = read });
+            const ok = try b.emit(seg.loc, m.int, .{ .constant = 0 });
+            try b.guard(seg.loc, try b.equal(seg.loc, tag, ok), miss);
+            const payload = c.nodes.items[c.root(sig.result)].result[0];
+            const result = try b.emit(seg.loc, payload, .{ .field = .{ .base = read, .tag = 0, .index = 0 } });
+            if (string) {
+                if (pat.data == .constructor) _ = try b.pattern(pat.data.constructor.args[1], arg, base, miss);
+                rest = result;
+            } else {
+                const fields = c.types.items[c.nodes.items[payload].named].variants[0];
+                const field = try b.emit(seg.loc, fields[0], .{ .field = .{ .base = result, .tag = 0, .index = 0 } });
+                rest = try b.emit(seg.loc, fields[1], .{ .field = .{ .base = result, .tag = 0, .index = 1 } });
+                _ = try b.pattern(pat, field, base, miss);
+            }
+        }
+        const n = try b.emit(loc, m.int, .{ .call = .{ .target = length.target, .args = try one(b.a, rest) } });
+        const zero = try b.emit(loc, m.int, .{ .constant = 0 });
+        try b.guard(loc, try b.equal(loc, n, zero), miss);
+        return .{ .count = 0 };
+    }
     fn pattern(b: *Body, p: m.Pattern, v: V, base: usize, miss: *List(u32)) Error!Pat {
         const loc = p.loc;
         const name = switch (p.data) {
@@ -481,6 +529,7 @@ const Body = struct {
             .constructor => |k| k.name,
         };
         const args: []const m.Pattern = if (p.data == .constructor) p.data.constructor.args else &.{};
+        if (eq(name, "Bits$")) return b.bitPattern(loc, args, v, base, miss);
         if (eq(name, "Alias$")) {
             const shape = try b.pattern(args[0], v, base, miss);
             try b.bind(args[1].loc, args[1].data.name, v, base);
@@ -625,6 +674,7 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     }
     const runtime = eq(mod, "task") or eq(mod, "invoke") or eq(mod, "group") or eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
         eq(mod, "host") or eq(mod, "lookup") or eq(mod, "owner") or eq(mod, "loop") or eq(mod, "frame") or
+        (eq(mod, "bit") and std.mem.startsWith(u8, name, "array_")) or
         (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or
         (eq(mod, "str") and (eq(name, "eq") or eq(name, "eq_borrow"))) or (eq(mod, "field") and eq(name, "borrow")) or
         (eq(mod, "take") and eq(name, "field"));

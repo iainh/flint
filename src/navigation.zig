@@ -330,6 +330,8 @@ const Walk = struct {
             }
             if (target != w.file) break;
         };
+        if (kind == .type and target == w.file and !target.types.contains(key) and (eq(key, "BitArray") or eq(key, "UtfCodepoint")))
+            target = w.idx.files.get("flint/bit_array") orelse return;
         const s = (if (kind == .type) target.types.get(key) else target.values.get(key)) orelse return;
         if (target != w.file and !s.public) return;
         try w.record(s, tokens[i].range, kind == .call);
@@ -354,6 +356,7 @@ const Walk = struct {
         switch (p.data) {
             .name => |n| if (std.ascii.isUpper(n[0]) or std.mem.findScalar(u8, n, '.') != null) try w.use(p.loc, n, .value) else try w.bind(p.loc, n, null),
             .constructor => |k| {
+                if (k.bit_size) |size| try w.expr(size);
                 try w.use(p.loc, k.name, .value);
                 for (k.args) |arg| try w.pattern(arg);
             },

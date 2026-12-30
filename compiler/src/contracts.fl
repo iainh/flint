@@ -366,6 +366,7 @@ fn imported(imports: List(syntax.Import), alias: String) -> String {
 type Member { Member(String, String) }
 fn member(m: String, imports: List(syntax.Import), name: String, is_type: Bool) -> Member {
   case string.split(name, ".") {
+    ["bits$", f] -> Member("flint/bit_array", f)
     [alias, f] -> Member(imported(imports, alias), f)
     _ -> list.fold(imports, Member(m, name), fn(acc, i) { case i {
       syntax.Import(_, path, _, members) -> list.fold(members, acc, fn(found, item) { case item {
@@ -534,7 +535,10 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
               False -> case dict.get(modules, m) {
                 Error(_) -> Error(Nil)
                 Ok(syntax.Module(_, uses, ds, _)) -> case definition(ds, id) {
-                  Error(_) -> Error(Nil)
+                  Error(_) -> case name {
+                    "BitArray" | "UtfCodepoint" -> prove(modules, next, seen)
+                    _ -> Error(Nil)
+                  }
                   Ok(syntax.Data(_, _, _, params, variants, alias)) -> {
                     let start = case alias { syntax.Inferred -> next syntax.Explicit(t) -> [Item(m, uses, params, t), ..next] }
                     let more = list.fold(variants, start, fn(acc, v) { case v { syntax.Variant(_, _, ts, _, _) -> fields(m, uses, params, ts, acc) } })
@@ -751,6 +755,7 @@ fn block(env: Env, stmts: List(syntax.Stmt), expected: syntax.Annotation, state:
 }
 fn pattern(env: Env, p: syntax.Pattern, v: Value) -> Env {
   case p {
+    syntax.Segment(_, _, inner, _, _) -> pattern(env, inner, plain(Effects(False, False), Shareable))
     syntax.PName(_, name) -> case constructor(name) { True -> env False -> bind(env, name, v) }
     syntax.Constructor(_, "Alias$", [inner, alias]) -> pattern(pattern(env, inner, v), alias, v)
     syntax.Constructor(at, _, ps) -> case v { Value(_, _, _, _, _, vs, _) -> case vs {

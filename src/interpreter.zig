@@ -94,11 +94,11 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                             // Only runtime primitives linked into the evaluator are available.
                             // Their ABI consumes copies of Core's borrowed inputs.
                             inline for (.{
-                                .{"writer_new"},
-                                .{ "float_neg", "float_ceiling", "float_literal_bits", "int_random", "array_length", "bytes_from_string", "bytes_to_string", "bytes_from_list", "bytes_length", "string_byte_length", "string_reverse", "string_hash", "writer_finish", "path_basename", "path_dirname" },
-                                .{ "hash", "float_add", "float_sub", "float_mul", "float_div", "float_lt", "float_le", "float_gt", "float_ge", "float_eq", "float_ne", "array_new", "array_new_managed", "array_get", "bytes_get", "bytes_decode", "string_drop_start", "string_drop_end", "string_starts_with", "suffix", "string_ends_with", "string_find", "string_split", "writer_write", "path_join" },
-                                .{ "panic", "assert_fail", "equal", "array_set", "array_set_or_keep", "bytes_get_or", "bytes_slice", "bytes_slice_utf8_or_empty", "string_slice" },
-                                .{"echo"},
+                                .{ "writer_new", "bit_array_empty" },
+                                .{ "float_neg", "float_ceiling", "float_literal_bits", "int_random", "array_length", "bytes_from_string", "bytes_to_string", "bytes_from_list", "bytes_length", "string_byte_length", "string_reverse", "string_hash", "writer_finish", "path_basename", "path_dirname", "bit_array_from_string", "bit_array_to_string", "bit_array_bit_size", "bit_array_byte_size", "bit_array_concat", "bit_array_inspect" },
+                                .{ "hash", "float_add", "float_sub", "float_mul", "float_div", "float_lt", "float_le", "float_gt", "float_ge", "float_eq", "float_ne", "array_new", "array_new_managed", "array_get", "bytes_get", "bytes_decode", "string_drop_start", "string_drop_end", "string_starts_with", "suffix", "string_ends_with", "string_find", "string_split", "writer_write", "path_join", "bit_array_starts_with" },
+                                .{ "panic", "assert_fail", "equal", "array_set", "array_set_or_keep", "bytes_get_or", "bytes_slice", "bytes_slice_utf8_or_empty", "string_slice", "bit_array_slice", "bit_array_read_int", "bit_array_read_float", "bit_array_read_bits", "bit_array_read_string", "bit_array_read_codepoint" },
+                                .{ "echo", "bit_array_push_int", "bit_array_push_float", "bit_array_push_bits", "bit_array_push_string", "bit_array_push_codepoint" },
                             }, 0..) |names, arity| {
                                 const Fn = switch (arity) {
                                     0 => fn () callconv(.c) i64,

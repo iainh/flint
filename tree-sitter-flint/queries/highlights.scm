@@ -6,7 +6,8 @@
 (escape_sequence) @escape
 ["import" "pub" "opaque" "type" "const" "fn" "let" "assert" "panic" "todo" "case" "if" "as" "echo" "use" "unsafe" "task" "all" "try_all"] @keyword
 ["@" "export" "deprecated" "no_suspend" "native_only" "borrow" "noescape"] @attribute
-["(" ")" "[" "]" "{" "}"] @punctuation.bracket
+["(" ")" "[" "]" "{" "}" "<<" ">>"] @punctuation.bracket
+(bit_array_option name: _ @keyword)
 ["," ":" "."] @punctuation.delimiter
 ["=" "->" "<-" "|>" ".." "-" "!" "|" "<>" "#"] @operator
 (binary_expression operator: _ @operator)

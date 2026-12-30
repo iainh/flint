@@ -16,18 +16,18 @@ pub fn source_text(path: String, text: String) -> Result(String, String) {
 }
 
 fn closes(s: String) -> Bool {
-  case s { ")" -> True "]" -> True "}" -> True _ -> False }
+  case s { ")" | "]" | "}" | ">>" -> True _ -> False }
 }
 
 fn space(kind: String, prev: String, text: String, depth: Int, negative: Bool) -> Bool {
   case negative {
     True -> False
     False -> case prev {
-      "(" -> False "[" -> False "." -> False ".." -> False "@" -> False
+      "(" -> False "[" -> False "<<" -> False "." -> False ".." -> False "@" -> False
       "#" -> False "!" -> False
       "/" -> depth != 0
       _ -> case text {
-        ")" -> False "]" -> False "." -> False "," -> False ":" -> False
+        ")" -> False "]" -> False ">>" -> False "." -> False "," -> False ":" -> False
         "(" -> case kind { "name" -> False _ -> prev != "fn" }
         "}" -> prev != "{"
         "/" -> depth != 0
@@ -103,10 +103,11 @@ fn gap(data: bytes.Bytes, i: Int, end: Int, depth: Int, lines: Int, started: Boo
 }
 
 // Opening several delimiters on one line adds only one indentation step.
-type Nest { Outer Level(Int, Int, Nest) }
+type Context { Normal Bits Options }
+type Nest { Outer Level(Int, Int, Context, Nest) }
 
 fn render(data: bytes.Bytes, ts: lexer.Cursor, offset: Int, nest: Nest, kind: String, prev: String, negative: Bool, out: writer.Writer) -> String {
-  let depth = case nest { Outer -> 0 Level(_, n, _) -> n }
+  let depth = case nest { Outer -> 0 Level(_, n, _, _) -> n }
   case ts {
     lexer.Stopped(_) -> case gap(data, offset, bytes.length(data), depth, 0, offset != 0, out) {
       Gap(w, _, started) -> writer.finish(case started { True -> writer.write(w, "\n") False -> w })
@@ -120,16 +121,21 @@ fn render(data: bytes.Bytes, ts: lexer.Cursor, offset: Int, nest: Nest, kind: St
           _ -> case text { "|>" -> depth + 1 _ -> depth }
         }
       }
-      let next = prefix(before, level, space(kind, prev, text, depth, negative)) |> writer.write(text)
-      let opens = case text { "(" -> True "[" -> True "{" -> True _ -> False }
+      let tight = case nest { Level(_, _, Options, _) -> prev == ":" || prev == "-" || text == "-" _ -> False }
+      let next = prefix(before, level, !tight && space(kind, prev, text, depth, negative)) |> writer.write(text)
+      let opens = case text { "(" | "[" | "{" | "<<" -> True _ -> False }
       let inner = case opens {
         True -> {
-          let same = case nest { Outer -> False Level(l, _, _) -> line == l }
-          Level(line, case same { True -> depth False -> depth + 1 }, nest)
+          let same = case nest { Outer -> False Level(l, _, _, _) -> line == l }
+          Level(line, case same { True -> depth False -> depth + 1 }, case text { "<<" -> Bits _ -> Normal }, nest)
         }
         False -> case closes(text) {
-          True -> case nest { Outer -> Outer Level(_, _, parent) -> parent }
-          False -> nest
+          True -> case nest { Outer -> Outer Level(_, _, _, parent) -> parent }
+          False -> case nest, text {
+            Level(l, n, Bits, parent), ":" -> Level(l, n, Options, parent)
+            Level(l, n, Options, parent), "," -> Level(l, n, Bits, parent)
+            _, _ -> nest
+          }
         }
       }
       render(data, lexer.next(ts), end, inner, k, text, negative_sign(ts, kind, prev), next)

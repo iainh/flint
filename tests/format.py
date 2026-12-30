@@ -101,6 +101,12 @@ class Formatter(unittest.TestCase):
                          '  Pair(..pair, x: #(x, 1).0).x }\n')
         self.assertEqual(self.invoke(), [])
 
+    def test_bit_segments(self):
+        self.main.write_text('fn pack(n){<<n-1 : size(n - 2) - little, -1:4>>}')
+        self.invoke()
+        self.assertEqual(self.main.read_text(), 'fn pack(n) { <<n - 1:size(n - 2)-little, -1:4>> }\n')
+        self.assertEqual(self.invoke(), [])
+
     def test_newline_minus(self):
         # After a newline, -1 starts a new expression but - 1 continues subtraction.
         for minus in ('-1', '- 1'):

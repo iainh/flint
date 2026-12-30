@@ -263,21 +263,100 @@ fn block(env: Env, state: State, at: syntax.Loc, items: List(syntax.Stmt), steps
   }
 }
 
-type Pattern { Pattern(core.Pat, coverage.Shape, List(core.Param), State) }
+// Reads run after the ordinary constructor tests. Each projection is only
+// in scope on success, including while checking the next segment's width.
+type Read { Read(core.Expr, core.Pat) }
+type Pattern { Pattern(core.Pat, coverage.Shape, List(core.Param), State, List(Read)) }
 
-fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.Param)) -> Result(Pattern, String) {
+fn bit_pattern(env: Env, state: State, at: syntax.Loc, segments: List(syntax.Pattern), ps: List(core.Param), root: String, input: String, reads: List(Read)) -> Result(Pattern, String) {
+  let bits = core.Con("flint/bit_array.BitArray", [])
+  let scope = extend(env, [core.Param(input, bits), ..ps])
+  let subject = syntax.Name(at, input)
+  case segments {
+    [] -> {
+      use checked <- result.try(expr(scope, state, syntax.Call(at, "bits$.bit_size", [subject])))
+      case checked { Checked(n, next) -> Ok(Pattern(core.Bind(root, bits), coverage.Tag(0, 0, []), ps, next, [Read(n, core.Exact(0)), ..reads])) }
+    }
+    [syntax.Segment(loc, "bits$.read_bits", p, syntax.Integer(_, -1), 1)] -> {
+      // An unsized bits tail cannot fail. In particular <<all:bits>> is
+      // irrefutable, unlike <<all:bytes>> which needs an alignment check.
+      case root == input {
+        True -> pattern(env, state, p, bits, ps, reads)
+        False -> {
+          use checked <- result.try(pattern(env, state, p, bits, ps, []))
+          case checked { Pattern(last, _, names, next, _) -> {
+            let bind_tail = Read(core.Expr(loc, bits, core.Local(input)), last)
+            Ok(Pattern(core.Bind(root, bits), coverage.Tag(0, 0, []), names, next, [bind_tail, ..reads]))
+          } }
+        }
+      }
+    }
+    [syntax.Segment(loc, name, p, size, flags), ..tail] -> {
+      let literal = case p { syntax.Constructor(_, "Alias$", [inner, _]) -> inner _ -> p }
+      let arg = case literal, name { syntax.PString(pos, text), "bits$.read_string" -> syntax.Text(pos, text) _, _ -> size }
+      let call = syntax.Call(loc, name, [subject, arg, syntax.Integer(loc, flags)])
+      use checked <- result.try(expr(scope, state, call))
+      case checked { Checked(value, State(i, s)) -> {
+        let rest = string.concat("tail$", int.to_string(i))
+        let binding = core.Bind(rest, bits)
+        use item <- result.try(case name, core.ty(value) {
+          "bits$.read_string", _ -> case p, arg {
+            syntax.Constructor(_, "Alias$", [_, alias]), syntax.Text(pos, text) -> {
+              let str = core.Con("String", [])
+              use field <- result.try(pattern(env, State(i + 1, s), alias, str, ps, []))
+              case field { Pattern(node, shape, names, next, _) -> Ok(Pattern(binding, shape, names, next, [Read(core.Expr(pos, str, core.Text(text)), node)])) }
+            }
+            _, _ -> Ok(Pattern(binding, coverage.Any, ps, State(i + 1, s), []))
+          }
+          _, core.Con("Result", [core.Con("Tuple$2", [t, _]), _]) -> {
+            use field <- result.try(pattern(env, State(i + 1, s), p, t, ps, []))
+            case field { Pattern(node, shape, names, next, inner) -> Ok(Pattern(core.Tag(0, [node, binding]), shape, names, next, inner)) }
+          }
+          _, _ -> Error(problem(env, loc, "invalid bit array reader"))
+        })
+        case item { Pattern(payload, _, names, next, inner) -> {
+          let pending = list.fold_right(inner, [Read(value, core.Tag(0, [payload])), ..reads], fn(acc, r) { [r, ..acc] })
+          bit_pattern(env, next, at, tail, names, root, rest, pending)
+        } }
+      } }
+    }
+    _ -> Error(problem(env, at, "invalid bit array segment"))
+  }
+}
+
+// Ordinary fields are projected before any reads. Delay publishing a
+// later binding so it cannot shadow an outer n in #(<<x:size(n)>>, n).
+fn stage(at: syntax.Loc, name: String, t: core.Ty, reads: List(Read)) -> #(String, List(Read)) {
+  case reads, name {
+    [], _ | _, "_" -> #(name, reads)
+    _, _ -> {
+      let id = string.concat("later$", name)
+      #(id, [Read(core.Expr(at, t, core.Local(id)), core.Bind(name, t)), ..reads])
+    }
+  }
+}
+
+fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.Param), reads: List(Read)) -> Result(Pattern, String) {
   case p {
+    syntax.Segment(at, _, _, _, _) -> Error(problem(env, at, "unexpected bit array segment"))
+    syntax.Constructor(at, "Bits$", segments) -> {
+      use solved <- result.try(constrain(env, state, at, t, core.Con("flint/bit_array.BitArray", [])))
+      case solved { State(i, s) -> {
+        let root = string.concat("bits$", int.to_string(i))
+        bit_pattern(env, State(i + 1, s), at, segments, ps, root, root, reads)
+      } }
+    }
     syntax.PInt(at, i) -> {
       use next <- result.try(constrain(env, state, at, t, core.Con("Int", [])))
-      Ok(Pattern(core.Exact(i), coverage.Tag(0, 0, []), ps, next))
+      Ok(Pattern(core.Exact(i), coverage.Tag(0, 0, []), ps, next, reads))
     }
     syntax.PFloat(at, bits) -> {
       use next <- result.try(constrain(env, state, at, t, core.Con("Float", [])))
-      Ok(Pattern(core.Floating(bits), coverage.Tag(0, 0, []), ps, next))
+      Ok(Pattern(core.Floating(bits), coverage.Tag(0, 0, []), ps, next, reads))
     }
     syntax.PString(at, text) -> {
       use next <- result.try(constrain(env, state, at, t, core.Con("String", [])))
-      Ok(Pattern(core.Literal(text), coverage.Tag(0, 0, []), ps, next))
+      Ok(Pattern(core.Literal(text), coverage.Tag(0, 0, []), ps, next, reads))
     }
     syntax.PName(at, name) -> {
       let ctor = case string.find(name, ".") { Ok(_) -> True Error(_) -> headers.upper(name) }
@@ -287,30 +366,33 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
             use solved <- result.try(constrain(env, next, at, t, out))
             // Nil has one value, so its pattern covers as much as a wildcard.
             let shape = case name { "Nil" -> coverage.Any _ -> coverage.Tag(i, 2, []) }
-            Ok(Pattern(core.Exact(i), shape, ps, solved))
+            Ok(Pattern(core.Exact(i), shape, ps, solved, reads))
           }
-          _ -> pattern(env, state, syntax.Constructor(at, name, []), t, ps)
+          _ -> pattern(env, state, syntax.Constructor(at, name, []), t, ps, reads)
         }
         False -> {
           use next <- result.try(bind(env, at, name, t, ps))
-          Ok(Pattern(core.Bind(name, t), coverage.Any, next, state))
+          let #(id, pending) = stage(at, name, t, reads)
+          Ok(Pattern(core.Bind(id, t), coverage.Any, next, state, pending))
         }
       }
     }
     syntax.Constructor(_, "Alias$", [inner, syntax.PName(loc, name)]) -> {
-      use checked <- result.try(pattern(env, state, inner, t, ps))
-      case checked { Pattern(node, shape, names, next) -> {
+      use checked <- result.try(pattern(env, state, inner, t, ps, reads))
+      case checked { Pattern(node, shape, names, next, pending) -> {
         use bindings <- result.try(bind(env, loc, name, t, names))
-        Ok(Pattern(core.Alias(node, core.Bind(name, t)), shape, bindings, next))
+        let #(id, actions) = stage(loc, name, t, pending)
+        Ok(Pattern(core.Alias(node, core.Bind(id, t)), shape, bindings, next, actions))
       } }
     }
     syntax.Constructor(at, "Prefix$", [syntax.PString(_, text), syntax.PName(loc, name)]) -> {
       let str = core.Con("String", [])
       use next <- result.try(constrain(env, state, at, t, str))
       use bindings <- result.try(bind(env, loc, name, str, ps))
+      let #(id, pending) = stage(loc, name, str, reads)
       case text {
-        "" -> Ok(Pattern(core.Bind(name, str), coverage.Any, bindings, next))
-        _ -> Ok(Pattern(core.Prefix(text, name), coverage.Tag(0, 0, []), bindings, next))
+        "" -> Ok(Pattern(core.Bind(id, str), coverage.Any, bindings, next, pending))
+        _ -> Ok(Pattern(core.Prefix(text, id), coverage.Tag(0, 0, []), bindings, next, pending))
       }
     }
     syntax.Constructor(at, name, args) -> case lookup(env, state, at, name) {
@@ -329,7 +411,7 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
           False -> Error(problem(env, at, string.concat("wrong number of fields in pattern: ", name)))
           True -> {
             use solved <- result.try(constrain(env, next, at, t, out))
-            fields(env, solved, tag, count, ordered, ts, ps, [], [])
+            fields(env, solved, tag, count, ordered, ts, ps, [], [], reads)
           }
         }
       }
@@ -338,14 +420,14 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
   }
 }
 
-fn fields(env: Env, state: State, tag: Int, count: Int, args: List(syntax.Pattern), ts: List(core.Ty), ps: List(core.Param), acc: List(core.Pat), shapes: List(coverage.Shape)) -> Result(Pattern, String) {
+fn fields(env: Env, state: State, tag: Int, count: Int, args: List(syntax.Pattern), ts: List(core.Ty), ps: List(core.Param), acc: List(core.Pat), shapes: List(coverage.Shape), reads: List(Read)) -> Result(Pattern, String) {
   case args {
-    [] -> Ok(Pattern(core.Tag(tag, list.reverse(acc)), coverage.Tag(tag, count, list.reverse(shapes)), ps, state))
+    [] -> Ok(Pattern(core.Tag(tag, list.reverse(acc)), coverage.Tag(tag, count, list.reverse(shapes)), ps, state, reads))
     [x, ..rest] -> case ts {
       [] -> Error("missing field type")
-      [t, ..tail] -> case pattern(env, state, x, t, ps) {
+      [t, ..tail] -> case pattern(env, state, x, t, ps, reads) {
         Error(e) -> Error(e)
-        Ok(Pattern(p, shape, bindings, next)) -> fields(env, next, tag, count, rest, tail, bindings, [p, ..acc], [shape, ..shapes])
+        Ok(Pattern(p, shape, bindings, next, pending)) -> fields(env, next, tag, count, rest, tail, bindings, [p, ..acc], [shape, ..shapes], pending)
       }
     }
   }
@@ -386,21 +468,65 @@ fn compatible(env: Env, state: State, at: syntax.Loc, previous: List(core.Param)
   }
 }
 
-fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty, items: List(syntax.Arm), acc: List(core.Arm), rows: List(List(coverage.Shape)), previous: List(core.Param)) -> Result(Checked(core.Expr), String) {
+type Branch { Branch(core.Arm, List(Read), List(core.Param)) }
+
+// Build the success payload and its inverse together. Wide patterns can
+// bind more names than the 64 managed-field bits in a single box.
+fn pack(at: syntax.Loc, ps: List(core.Param), n: Int, values: List(core.Expr), fields: List(core.Pat)) -> #(core.Expr, core.Pat) {
+  case ps, n {
+    [], _ | _, 64 -> {
+      let t = core.Con(syntax.tuple_name(n), list.map(values, core.ty))
+      let value = core.Expr(at, t, core.Make(0, values))
+      let p = core.Tag(0, fields)
+      case ps { [] -> #(value, p) _ -> pack(at, ps, 1, [value], [p]) }
+    }
+    [core.Param("_", _), ..rest], _ -> pack(at, rest, n, values, fields)
+    [core.Param(name, t), ..rest], _ -> pack(at, rest, n + 1, [core.Expr(at, t, core.Local(name)), ..values], [core.Bind(name, t), ..fields])
+  }
+}
+
+// A failed read and a failed guard both resume at the next source arm.
+// Pack the bindings once so neither the remaining arms nor the reads are
+// duplicated, and let the usual match ownership pass release temporaries.
+fn branches(at: syntax.Loc, subject: core.Expr, out: core.Ty, rev: List(Branch)) -> core.Expr {
+  let arms = list.fold(rev, [], fn(rest, branch) { case branch {
+    Branch(arm, [], _) -> [arm, ..rest]
+    Branch(core.Arm(p, body), reads, bindings) -> {
+      let saved = core.Expr(at, core.ty(subject), core.Local("match$"))
+      let #(value, fields) = pack(at, bindings, 0, [], [])
+      let nil = core.Con("Nil", [])
+      let result = core.Con("Result", [core.ty(value), nil])
+      let ok = core.Expr(at, result, core.Make(0, [value]))
+      let miss = core.Expr(at, result, core.Make(1, [core.Expr(at, nil, core.Number(0))]))
+      let attempt = list.fold(reads, ok, fn(success, read) { case read { Read(x, pat) ->
+        core.Expr(at, result, core.Match(x, [core.Arm(pat, success), core.Arm(core.Bind("_", core.ty(x)), miss)]))
+      } })
+      let any = core.Bind("_", core.ty(subject))
+      let candidate = core.Expr(at, result, core.Match(saved, [core.Arm(p, attempt), core.Arm(any, miss)]))
+      let fallback = core.Expr(at, out, core.Match(saved, rest))
+      let matched = core.Arm(core.Tag(0, [fields]), body)
+      let decision = core.Match(candidate, [matched, core.Arm(core.Bind("_", result), fallback)])
+      [core.Arm(core.Bind("match$", core.ty(subject)), core.Expr(at, out, decision))]
+    }
+  } })
+  core.Expr(at, out, core.Match(subject, arms))
+}
+
+fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty, items: List(syntax.Arm), acc: List(Branch), rows: List(List(coverage.Shape)), previous: List(core.Param)) -> Result(Checked(core.Expr), String) {
   case items {
     [] -> case coverage.exhaustive(rows) {
       False -> Error(problem(env, at, "non-exhaustive case"))
-      True -> Ok(Checked(core.Expr(at, out, core.Match(subject, list.reverse(acc))), state))
+      True -> Ok(Checked(branches(at, subject, out, acc), state))
     }
     [syntax.Arm(p, body, alternative), ..rest] -> case rows {
       [[coverage.Any], .._] -> Error(problem(env, syntax.expr_loc(body), "unreachable case arm"))
-      _ -> case pattern(env, state, p, core.ty(subject), []) {
+      _ -> case pattern(env, state, p, core.ty(subject), [], []) {
         Error(e) -> Error(e)
-        Ok(Pattern(pat, shape, bindings, next)) -> {
+        Ok(Pattern(pat, shape, bindings, next, reads)) -> {
           let loc = syntax.expr_loc(body)
           let checked = case alternative {
             True -> case acc {
-              [core.Arm(_, prior), .._] -> {
+              [Branch(core.Arm(_, prior), _, _), .._] -> {
                 let count = list.fold(previous, 0, fn(n, param) { case param { core.Param("_", _) -> n _ -> n + 1 } })
                 use valid <- result.try(compatible(env, next, loc, previous, bindings, count))
                 Ok(Checked(prior, valid))
@@ -423,7 +549,7 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
                   }
                   let narrowed = case subject { core.Expr(_, _, core.Local(n)) -> narrow(env, n, tag) _ -> env }
                   let child = extend(narrowed, bindings)
-                  let branch = case pat { core.Alias(_, core.Bind(n, _)) -> narrow(child, n, tag) _ -> child }
+                  let branch = case p { syntax.Constructor(_, "Alias$", [_, syntax.PName(_, n)]) -> narrow(child, n, tag) _ -> child }
                   expr(branch, next, body)
                 }
               }
@@ -433,7 +559,7 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
           case value { Checked(x, after) -> {
             use solved <- result.try(constrain(env, after, syntax.expr_loc(body), out, core.ty(x)))
             // A guard can fail even on an otherwise exhaustive pattern.
-            let more = [core.Arm(pat, x), ..acc]
+            let more = [Branch(core.Arm(pat, x), reads, bindings), ..acc]
             case x {
               core.Expr(pos, _, core.Let("guard$", test, _)) -> {
                 use valid <- result.try(constrain(env, solved, pos, core.Con("Bool", []), core.ty(test)))
@@ -597,6 +723,8 @@ fn constant(env: Env, e: syntax.Expr) -> Result(Nil, String) {
     syntax.Call(at, name, args) -> {
       use _ <- result.try(case name {
         "concat$" | "label$" | "spread$" -> Ok(Nil)
+        "bits$.empty" | "bits$.explicit_size" | "bits$.push_int" | "bits$.push_bits"
+        | "bits$.push_float" | "bits$.push_string" | "bits$.push_codepoint" -> Ok(Nil)
         _ -> case headers.lookup(index, scope, at, name) {
           Ok(headers.Value(_, headers.Constructor(_, _), _, _)) -> Ok(Nil)
           _ -> Error(problem(env, at, "function calls are not allowed in a constant"))

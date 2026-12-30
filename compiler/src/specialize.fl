@@ -188,6 +188,7 @@ fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schem
         core.Con("Bool", []) -> append(s, "B")
         core.Con("String", []) -> append(s, "S")
         core.Con("Nil", []) -> append(s, "N")
+        core.Con("flint/bit_array.BitArray", []) -> append(s, "Q")
         core.Con("flint/bytes.Bytes", _) -> append(s, case comparing { True -> "Y" False -> "X" })
         core.Con("flint/writer.Writer", _) | core.Con("flint/task.Scope", _) | core.Con("flint/task.Handle", _) ->
           unsupported_schema(s, "equality is not defined for native handles")

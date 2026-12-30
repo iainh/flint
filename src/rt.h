@@ -45,6 +45,41 @@ Word fl_field(Word box, Word index);
 Word fl_take_field(Word box, Word index);
 Word fl_copy(Word owner);
 void fl_drop(Word owner);
+// Bit arrays own one immutable byte buffer. Slices borrow the same storage
+// through a new owner and retain their exact bit offset and length.
+typedef struct { const unsigned char *data; Word start, len; } FlBits;
+static inline FlBits fl_bits(Word bits) {
+    return (FlBits){(const unsigned char *)fl_bytes(fl_field_borrow(bits, 0)),
+                    fl_field_borrow(bits, 1), fl_field_borrow(bits, 2)};
+}
+// Caller checked that 1..8 bits fit. Return them right-aligned.
+static inline unsigned fl_chunk(FlBits b, Word at, unsigned n) {
+    Word pos = b.start + at;
+    unsigned offset = pos % 8;
+    unsigned pair = (unsigned)b.data[pos / 8] << 8;
+    if (offset + n > 8) pair |= b.data[pos / 8 + 1];
+    return (pair >> (16 - offset - n)) & ((1u << n) - 1);
+}
+int fl_bits_prefix(FlBits bits, FlBits prefix);
+Word fl_bit_array_empty(void);
+Word fl_bit_array_from_string(Word text);
+Word fl_bit_array_to_string(Word bits);
+Word fl_bit_array_bit_size(Word bits);
+Word fl_bit_array_byte_size(Word bits);
+Word fl_bit_array_slice(Word bits, Word position, Word length);
+Word fl_bit_array_concat(Word list);
+Word fl_bit_array_inspect(Word bits);
+Word fl_bit_array_starts_with(Word bits, Word prefix);
+Word fl_bit_array_push_int(Word acc, Word value, Word size, Word flags);
+Word fl_bit_array_push_float(Word acc, Word value, Word size, Word flags);
+Word fl_bit_array_push_bits(Word acc, Word value, Word size, Word flags);
+Word fl_bit_array_push_string(Word acc, Word value, Word size, Word flags);
+Word fl_bit_array_push_codepoint(Word acc, Word value, Word size, Word flags);
+Word fl_bit_array_read_int(Word bits, Word size, Word flags);
+Word fl_bit_array_read_float(Word bits, Word size, Word flags);
+Word fl_bit_array_read_bits(Word bits, Word size, Word flags);
+Word fl_bit_array_read_string(Word bits, Word text, Word flags);
+Word fl_bit_array_read_codepoint(Word bits, Word size, Word flags);
 Word fl_read_line(void);
 Word fl_args_matches(Word value);
 Word fl_args_all(void);

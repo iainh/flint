@@ -410,7 +410,7 @@ const Check = struct {
         const q = try c.resolve(f.mod, loc, name);
         const i = q.mod orelse return .{ .sig = try c.builtin(loc, q.path, q.name) };
         const decl = c.scopes[i].values.get(q.name) orelse return c.d.fail(loc, "unknown name '{s}'", .{name});
-        if (i != f.mod and !decl.public) return c.d.fail(loc, "private declaration '{s}'", .{name});
+        if (i != f.mod and !decl.public and !std.mem.startsWith(u8, name, m.bit_prefix)) return c.d.fail(loc, "private declaration '{s}'", .{name});
         const g = decl.target orelse {
             if (decl.sig.result().args.len == 0) return .{ .sig = decl.sig };
             // Freshen the entire scheme together, including phantom arguments
@@ -667,6 +667,7 @@ fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, dep
     const data = c.data.get(t.name) orelse return if (equality) |loc| c.d.fail(loc, "equality is not defined for {s}", .{t.displayName()}) else w.writeByte('X');
     const path = c.mods[data.mod].path;
     if (m.nativeHandle(path, data.decl.name)) {
+        if (eq(path, "<flint/bit_array>")) return w.writeByte('Q');
         if (equality) |loc| {
             if (eq(path, "<flint/bytes>")) return w.writeByte('Y');
             return c.d.fail(loc, "equality is not defined for {s}", .{t.displayName()});
@@ -882,6 +883,20 @@ const Body = struct {
             .constructor => |k| k.name,
         };
         const args: []const m.Pattern = if (p.data == .constructor) p.data.constructor.args else &.{};
+        if (eq(name, "Bits$")) {
+            try c.unify(p.loc, t, try c.atom("0:flint/bit_array.BitArray"));
+            for (args) |*segment| {
+                const k = segment.data.constructor;
+                const size = k.bit_size.?;
+                try c.unify(size.loc, try c.atom("Int"), try b.expr(size));
+                const read = try c.lookup(b.f, segment.loc, k.name);
+                // read_string consumes a literal; other reads return
+                // Result(#(value, rest), Nil). Bind only after the size.
+                const field = if (eq(k.name, m.bit_prefix ++ "read_string")) read.sig.args[1] else read.sig.result().args[0].args[0];
+                try b.pattern(&k.args[0], field);
+            }
+            return;
+        }
         if (eq(name, "Alias$") or eq(name, "Prefix$")) {
             try b.pattern(&args[0], t);
             const alias = args[1].data.name;
@@ -929,7 +944,7 @@ const Body = struct {
         if (b.f.decl.constant) switch (e.data) {
             .int, .float, .string, .name => {},
             .neg => |x| if (x.data != .int and x.data != .float) return c.d.fail(loc, "expected a constant literal", .{}),
-            .call => |x| if (!constructor(x.name) and !eq(x.name, "concat$")) return c.d.fail(loc, "function calls are not allowed in a constant", .{}),
+            .call => |x| if (!constructor(x.name) and !eq(x.name, "concat$") and !std.mem.startsWith(u8, x.name, m.bit_prefix)) return c.d.fail(loc, "function calls are not allowed in a constant", .{}),
             else => return c.d.fail(loc, "expected a constant expression", .{}),
         };
         switch (e.data) {
@@ -1196,7 +1211,7 @@ const Instance = struct {
     // Maranget (2007), as in sema.exhaustive: preserve each nested column
     // of the pattern matrix. Only replace generic constructor identities.
     fn pattern(inst: *Instance, c: *Check, p: *const m.Pattern) Error!m.Pattern {
-        if (inst.f.generic_patterns.count() == 0) return p.*;
+        if (inst.f.generic_patterns.count() == 0 and !c.mods[inst.f.mod].needs_bits) return p.*;
         const ty = inst.f.generic_patterns.get(p);
         if (p.data == .name and ty != null) return .{ .loc = p.loc, .data = .{ .name = try c.ctorRef(p.loc, p.data.name, try c.substitute(ty.?, &inst.sub, true)) } };
         if (p.data != .constructor) return p.*;
@@ -1204,7 +1219,8 @@ const Instance = struct {
         const name = if (ty) |t| try c.ctorRef(p.loc, k.name, try c.substitute(t, &inst.sub, true)) else k.name;
         const args = try c.a.alloc(m.Pattern, k.args.len);
         for (k.args, args) |*arg, *out| out.* = try inst.pattern(c, arg);
-        return .{ .loc = p.loc, .data = .{ .constructor = .{ .name = name, .args = args } } };
+        const size = if (k.bit_size) |n| try inst.expr(c, n) else null;
+        return .{ .loc = p.loc, .data = .{ .constructor = .{ .name = name, .args = args, .bit_size = size } } };
     }
     fn expr(inst: *Instance, c: *Check, e: Expr) Error!Expr {
         const loc = e.loc;

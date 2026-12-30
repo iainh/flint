@@ -17,6 +17,31 @@
     { "name": "constant.numeric.integer.flint", "match": "\\b(?:0[bB](?:_?[01])+|0[oO](?:_?[0-7])+|0[xX](?:_?[0-9a-fA-F])+|[0-9](?:_?[0-9])*)\\b" },
     { "name": "entity.name.type.flint", "match": "\\b[A-Z]\\w*" },
     { "name": "entity.name.function.flint", "match": "\\b[a-z_]\\w*(?=\\s*\\()" },
+    {
+      "begin": "<<",
+      "end": ">>",
+      "captures": { "0": { "name": "punctuation.definition.bit-array.flint" } },
+      "patterns": [
+        {
+          "begin": ":",
+          "end": "(?=,|>>)",
+          "patterns": [
+            { "name": "keyword.other.bit-array.flint", "match": "\\b(?:int|float|bits|bytes|signed|unsigned|big|little|native|utf(?:8|16|32)(?:_codepoint)?|size|unit)\\b" },
+            { "include": "#parentheses" },
+            { "include": "$self" }
+          ]
+        },
+        { "include": "#parentheses" },
+        { "include": "$self" }
+      ]
+    },
     { "name": "keyword.operator.flint", "match": "->|<-|\\|>|\\.\\.|[<>]=?\\.|[-+*/]\\.|[!=<>]=|[-+*/%=<>]" }
-  ]
+  ],
+  "repository": {
+    "parentheses": {
+      "begin": "\\(",
+      "end": "\\)",
+      "patterns": [{ "include": "#parentheses" }, { "include": "$self" }]
+    }
+  }
 }

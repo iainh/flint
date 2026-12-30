@@ -34,11 +34,12 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 
 // Dependants precede dependencies so foreign.resolve can load the closure
 // of a project's imports in one pass. Only io has no source module.
-pub const embedded_modules = .{ "args", "bool", "bytes_tree", "float", "int", "lookup", "string_tree", "task", "result", "set", "dict", "option", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };
+pub const embedded_modules = .{ "args", "bool", "bytes_tree", "float", "int", "lookup", "string_tree", "task", "result", "set", "dict", "option", "list", "array", "fs", "process", "path", "bytes", "string", "bit_array", "writer" };
 
 // Only compiler-provided files can declare these word-ABI entry points.
 // A project's src/bytes.fl must never acquire the runtime's privileges.
-pub const runtime_modules = .{ "bytes", "string", "fs", "path", "process" };
+pub const runtime_modules = .{ "bit_array", "bytes", "string", "fs", "path", "process" };
+pub const bit_prefix = "bits$.";
 pub fn runtimeModule(path: Str) ?Str {
     inline for (runtime_modules ++ .{ "args", "float", "int", "writer" }) |name| {
         if (std.mem.eql(u8, path, "<flint/" ++ name ++ ">")) return name;
@@ -50,6 +51,7 @@ pub fn runtimeModule(path: Str) ?Str {
 pub fn nativeHandle(path: Str, name: Str) bool {
     const eq = std.mem.eql;
     return (eq(u8, path, "<sqlite>") and (eq(u8, name, "Connection") or eq(u8, name, "Statement"))) or
+        (eq(u8, path, "<flint/bit_array>") and eq(u8, name, "BitArray")) or
         (eq(u8, path, "<flint/bytes>") and eq(u8, name, "Bytes")) or eq(u8, path, "<flint/writer>") or
         (eq(u8, path, "<flint/task>") and (eq(u8, name, "Scope") or eq(u8, name, "Handle") or std.mem.startsWith(u8, name, "Handle$")));
 }
@@ -69,7 +71,7 @@ pub const Diagnostic = struct {
         return error.InvalidProgram;
     }
 };
-pub const Module = struct { name: Str, path: Str, imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false, todos: []const Loc = &.{} };
+pub const Module = struct { name: Str, path: Str, imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false, needs_bits: bool = false, todos: []const Loc = &.{} };
 pub const Import = struct {
     loc: Loc,
     name: Str,
@@ -193,7 +195,7 @@ pub const Pattern = struct { loc: Loc, data: union(enum) {
     float: i64,
     string: Str,
     name: Str,
-    constructor: struct { name: Str, args: []const Pattern, labels: []const Str = &.{}, rest: bool = false },
+    constructor: struct { name: Str, args: []const Pattern, labels: []const Str = &.{}, rest: bool = false, bit_size: ?*const Expr = null },
 } };
 
 // Each Ty indexes Program.types. The first five indices are fixed. All

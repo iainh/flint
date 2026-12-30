@@ -287,8 +287,8 @@ fn punctuation(s: bytes.Bytes, b: Int, i: Int, l: Int, c: Int, newline: Bool) ->
     38 -> case bytes.get_or(s, i + 1, -1) { 38 -> "&&" _ -> "" }
     46 -> case bytes.get_or(s, i + 1, -1) { 46 -> ".." _ -> "." }
     61 -> case bytes.get_or(s, i + 1, -1) { 61 -> "==" _ -> "=" }
-    60 -> case bytes.get_or(s, i + 1, -1) { 61 -> "<=" 45 -> "<-" 62 -> "<>" _ -> "<" }
-    62 -> case bytes.get_or(s, i + 1, -1) { 61 -> ">=" _ -> ">" }
+    60 -> case bytes.get_or(s, i + 1, -1) { 60 -> "<<" 61 -> "<=" 45 -> "<-" 62 -> "<>" _ -> "<" }
+    62 -> case bytes.get_or(s, i + 1, -1) { 61 -> ">=" 62 -> ">>" _ -> ">" }
     33 -> case bytes.get_or(s, i + 1, -1) { 61 -> "!=" _ -> "!" }
     35 -> "#" 64 -> "@" 40 -> "(" 41 -> ")" 123 -> "{" 125 -> "}"
     91 -> "[" 93 -> "]" 44 -> "," 58 -> ":" 43 -> "+" 42 -> "*" 37 -> "%"

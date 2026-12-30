@@ -1,3 +1,5 @@
+import flint/bit_array
+
 @no_suspend
 pub fn concat(a: String, b: String) -> String {}
 
@@ -41,3 +43,11 @@ pub fn split(text: String, on separator: String) -> List(String) {}
 
 @no_suspend
 pub fn hash(text: String) -> Int {}
+
+@no_suspend pub fn utf_codepoint(value: Int) -> Result(UtfCodepoint, Nil) {
+  bit_array.utf_codepoint(value)
+}
+
+@no_suspend pub fn utf_codepoint_to_int(cp: UtfCodepoint) -> Int {
+  bit_array.utf_codepoint_to_int(cp)
+}

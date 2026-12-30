@@ -96,7 +96,11 @@ fn countdown(n: Int, acc: Int) -> Int {
   }
 }
 ''')
-    return receipt, abi, maths
+    bits = root / 'bits'
+    (bits / 'src').mkdir(parents=True)
+    (bits / 'flint.toml').write_text('name="bits"\n')
+    shutil.copy(SCRIPT.with_name('bit_arrays.fl'), bits / 'src/main.fl')
+    return receipt, abi, maths, bits
 
 
 def check_elf(path):
@@ -124,6 +128,7 @@ def run(directory, runner):
 
     # DESIGN §14 and tests/integration.py: multiplication traps before
     # division. Divide the magnitude first to truncate towards zero.
+    check('bits', '', '')
     check('receipt', '200\n', 'tax=26 total=226\n')
     check('receipt', '-199\n', 'tax=-25 total=-224\n')
     for invalid in ('oops', MAX + 1, MIN - 1):
@@ -189,7 +194,7 @@ def main():
     if args.native:
         if args.flint or platform.system() != 'Linux' or platform.machine() not in ('aarch64', 'arm64'):
             parser.error('run --native without Flint on ARM64 Linux')
-        for name in ('receipt', 'abi', 'maths'):
+        for name in ('receipt', 'abi', 'maths', 'bits'):
             check_elf(SCRIPT.parent / name)
         run(SCRIPT.parent, [])
     else:

@@ -89,6 +89,7 @@ const Check = struct {
                 try c.ordinary(p.loc, name);
             },
             .constructor => |k| {
+                if (k.bit_size) |size| try c.expr(size);
                 try c.ordinary(p.loc, k.name);
                 for (k.args) |arg| try c.pattern(arg);
             },

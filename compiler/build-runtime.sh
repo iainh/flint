@@ -8,7 +8,7 @@ mkdir -p "$dir"
 tmp=$(mktemp "$dir/.front-runtime.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
 clang -O2 -pthread -fPIC -Isrc -nostdlib -r -o "$tmp" compiler/support.c \
-    src/runtime.c src/bytes.c src/string.c src/fs.c src/path.c src/process.c \
+    src/runtime.c src/bytes.c src/bit_array.c src/string.c src/fs.c src/path.c src/process.c \
     src/batch.c src/pool.c src/task_map.c
 chmod 644 "$tmp"
 mv -f "$tmp" "$dir/front-runtime.o"

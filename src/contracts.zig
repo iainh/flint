@@ -648,6 +648,7 @@ const Frame = struct {
         switch (p.data) {
             .name => |name| if (!constructor(name)) try self.bind(name, v),
             .constructor => |c| {
+                if (c.bit_size) |size| _ = try self.expr(size, null);
                 if (eq(c.name, "Alias$")) {
                     try self.pattern(c.args[0], v);
                     return self.pattern(c.args[1], v);

@@ -1,0 +1,15 @@
+const prefix = <<"a":utf16-little>>
+//             ^ punctuation.bracket
+//                   ^ keyword
+//                        ^ operator
+//                         ^ keyword
+//                               ^ punctuation.bracket
+fn decode(bits) {
+  let assert <<x:8, rest:bits>> = bits
+//               ^ number
+//                       ^ keyword
+  <<x:size(2)-unit(4), rest:bits>>
+//    ^ keyword
+//         ^ number
+//            ^ keyword
+}

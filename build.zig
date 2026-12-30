@@ -61,7 +61,7 @@ pub fn build(b: *std.Build) void {
     }) });
     host.root_module.addCSourceFile(.{ .file = b.path("src/host.c") });
     compiler.addAnonymousImport("host.o", .{ .root_source_file = host.getEmittedBin() });
-    compiler.addCSourceFiles(.{ .files = &.{ "src/runtime.c", "src/bytes.c", "src/string.c", "src/path.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+    compiler.addCSourceFiles(.{ .files = &.{ "src/runtime.c", "src/bytes.c", "src/bit_array.c", "src/string.c", "src/path.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     const cli = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = optimize, .link_libc = true });
     cli.addImport("flint", compiler);
     const exe = b.addExecutable(.{ .name = "flint", .root_module = cli });

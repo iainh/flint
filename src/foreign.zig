@@ -234,6 +234,13 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
             };
         }
         var mod = source;
+        if (source.needs_bits) {
+            // The parser's unspellable qualifier cannot shadow a user's
+            // bit_array variable, module alias, or explicitly imported name.
+            const imp = m.Import{ .loc = .{ .path = source.path, .line = 1, .column = 1 }, .name = "flint/bit_array", .alias = "bits$" };
+            mod.imports = try std.mem.concat(a, m.Import, &.{ source.imports, &.{imp} });
+            try needed.put(a, imp.name, {});
+        }
         const functions = try a.dupe(m.FnDecl, source.functions);
         for (functions) |*f| {
             if (f.body.data == .block and f.body.data.block.len == 0) return d.fail(f.loc, "expected a final expression", .{});

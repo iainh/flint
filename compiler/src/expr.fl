@@ -67,7 +67,7 @@ fn binding(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(s
   let keyword = syntax.rest(ts)
   let asserted = syntax.text(keyword) == "assert"
   let next = case asserted { True -> syntax.rest(keyword) False -> keyword }
-  use parsed <- result.try(literal.pattern(next, depth))
+  use parsed <- result.try(pattern(next, depth))
   case parsed { syntax.Parsed(pat, after) -> {
     let simple = !asserted && case pat { syntax.PName(_, name) -> literal.binding(name) && syntax.text(next) == name _ -> False }
     use hint <- result.try(types.annotation(after, depth))
@@ -251,8 +251,12 @@ fn arms(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), arity: Int, re
   }
 }
 
+fn pattern(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
+  literal.pattern(ts, depth, fn(t, d) { expression(t, d, []) })
+}
+
 fn alternatives(ts: lexer.Cursor, depth: Int, arity: Int, rev: List(syntax.Pattern)) -> Result(syntax.Many(syntax.Pattern), syntax.Problem) {
-  use nodes <- result.try(types.items(ts, depth, False, literal.pattern, []))
+  use nodes <- result.try(types.items(ts, depth, False, pattern, []))
   case nodes { syntax.Many(fields, next) -> case list.fold(fields, 0, fn(n, _) { n + 1 }) == arity {
     False -> Error(syntax.problem(ts, "wrong number of case patterns"))
     True -> {
@@ -607,8 +611,34 @@ fn echo_expr(loc: syntax.Loc, value: syntax.Expr, ts: lexer.Cursor, depth: Int, 
   }
 }
 
+fn bits(ts: lexer.Cursor, depth: Int, parse: literal.ParseSize, acc: syntax.Expr) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
+  case syntax.text(ts) {
+    ">>" -> Ok(syntax.Parsed(acc, syntax.rest(ts)))
+    _ -> case parse(ts, depth) {
+      Error(e) -> Error(e)
+      Ok(syntax.Parsed(x, tail)) -> case literal.bit_options(ts, tail, depth, parse, case x {
+        syntax.Text(_, _) -> "string"
+        syntax.Floating(_, _) | syntax.Neg(_, syntax.Floating(_, _)) -> "float"
+        _ -> "int"
+      }, False) {
+        Error(e) -> Error(e)
+        Ok(syntax.Parsed(literal.Segment(kind, size, flags), end)) -> {
+          let at = syntax.loc(ts)
+          let value = syntax.Call(at, string.concat("bits$.push_", kind), [acc, x, size, syntax.Integer(at, flags)])
+          case syntax.text(end) {
+            "," -> bits(syntax.rest(end), depth, parse, value)
+            ">>" -> Ok(syntax.Parsed(value, syntax.rest(end)))
+            _ -> Error(syntax.problem(end, "expected '>>'"))
+          }
+        }
+      }
+    }
+  }
+}
+
 fn primary(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
   case syntax.text(ts) {
+    "<<" -> bits(syntax.rest(ts), depth, fn(t, d) { expression(t, d, tasks) }, syntax.Call(syntax.loc(ts), "bits$.empty", []))
     "panic" | "todo" -> fail_call(syntax.loc(ts), "panic$", syntax.text(ts), syntax.rest(ts), depth, tasks)
     "echo" -> {
       use parsed <- result.try(expression(syntax.rest(ts), depth, tasks))

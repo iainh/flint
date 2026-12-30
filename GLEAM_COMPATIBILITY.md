@@ -1,6 +1,6 @@
 # Gleam compatibility
 
-Both compilers build and run **19/19 focused examples** for 0.20.0 and accept **59/63 complete tour lessons**. The [runner](tests/gleam.py) translates `gleam/` imports to `flint/` and leaves public signatures alone. Flint only reads `.fl` files.
+Both compilers build and run **19/19 focused examples** for 0.20.0 and accept **60/63 complete tour lessons**. The [runner](tests/gleam.py) translates `gleam/` imports to `flint/` and leaves public signatures alone. Flint only reads `.fl` files.
 
 The tour runner checks source acceptance only. Of the eight lessons added since `echo`, *Ints*, *Bools*, *Pipelines*, *List module* and *Result module* also matched Gleam 1.20.0 on JavaScript in a separate execution comparison. We compared stdout and stderr after stripping terminal colours and normalizing the filename extension, discarding `main`’s return value.
 
@@ -16,7 +16,9 @@ Both compilers matched Gleam’s output for *Strings*, *Deprecations* and *Opaqu
 
 *Dict module* produced the same key-value pairs as Gleam before and after the edits, in a different order. *Todo* and *Panic* printed the same preceding output and failed with the same messages on lines 2 and 13 respectively. Both Flint compilers warn about each `todo` and exit with status 70 when the program reaches either expression.
 
-Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. The four remaining lessons cover bit arrays and three external-function examples.
+Both compilers matched Gleam’s output for *Bit arrays*. The [shared native tests](tests/bit_arrays.fl) also cover unaligned reads, signed fields with dynamic sizes, floating-point formats, UTF encodings and malformed inputs. Integer reads retain the low 64 bits. The `flint/bit_array` library still lacks base16, base64 and ordering functions.
+
+Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. The three remaining lessons cover external functions, multiple targets and portable fallbacks.
 
 ## Historical audit: Flint 0.19.4
 

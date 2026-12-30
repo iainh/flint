@@ -34,7 +34,7 @@ fn compile(base: String, input: String, output: String) -> Result(Nil, String) {
     True -> [path.join(dir, "front-runtime.o")]
     False -> {
       let src = path.join(base, "src")
-      let runtime = list.map(["runtime.c", "bytes.c", "string.c", "fs.c", "path.c", "process.c",
+      let runtime = list.map(["runtime.c", "bytes.c", "bit_array.c", "string.c", "fs.c", "path.c", "process.c",
         "batch.c", "pool.c", "task_map.c"], fn(file) { path.join(src, file) })
       ["-I", src, path.join(base, "compiler/support.c"), ..runtime]
     }

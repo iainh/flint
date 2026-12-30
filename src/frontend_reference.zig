@@ -56,6 +56,7 @@ fn tree(w: W, node: anytype) error{WriteFailed}!void {
             for (k.args, 0..) |p, i| {
                 if (k.labels.len != 0 and k.labels[i].len != 0) try leaf(w, "label", none, k.labels[i]);
                 try tree(w, p);
+                if (i == 0) if (k.bit_size) |size| try tree(w, size.*);
             }
             if (k.rest) try leaf(w, "rest", none, "");
         }

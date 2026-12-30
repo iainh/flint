@@ -151,6 +151,8 @@ fn occurrence(ctx: Context, names: Dict(String, String), sites: List(Site), at: 
 
 fn pattern(ctx: Context, scope: Scope, p: syntax.Pattern, checked: core.Pat) -> Scope {
   case scope { Scope(names, sites) -> case p {
+    syntax.Segment(_, _, inner, size, _) -> pattern(ctx, Scope(names, visit(ctx, scope, size)), inner, checked)
+    syntax.Constructor(_, "Bits$", args) -> patterns(ctx, scope, args, [])
     syntax.PName(at, name) -> {
       let ctor = case string.find(name, ".") { Ok(_) -> True _ -> headers.upper(name) }
       case ctor {
@@ -209,7 +211,10 @@ fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
       visit(ctx, Scope(names, start), message)
     }
     syntax.Call(at, name, args) -> case ctx { Context(_, _, owner, _) -> {
-      let start = occurrence(ctx, names, sites, at, name, Call(owner))
+      let start = case string.starts_with(name, "bits$.") {
+        True -> sites
+        False -> occurrence(ctx, names, sites, at, name, Call(owner))
+      }
       list.fold(args, start, fn(acc, arg) { visit(ctx, Scope(names, acc), arg) })
     } }
     syntax.Binary(_, _, a, b) -> list.fold([a, b], sites, fn(acc, operand) {

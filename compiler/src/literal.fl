@@ -104,8 +104,174 @@ fn decode(body: String, data: bytes.Bytes, start: Int, i: Int, out: writer.Write
   }
 }
 
-pub fn pattern(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
-  case atom(ts, depth) {
+pub type ParseSize = fn(lexer.Cursor, Int) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem)
+
+// Keep unspecified options distinct until validation: even explicit big
+// and unsigned conflict with a second option in their respective groups.
+type Options { Options(String, String, String, Int, Result(syntax.Expr, Nil)) }
+pub type Segment { Segment(String, syntax.Expr, Int) }
+
+fn bit_option(ts: lexer.Cursor, depth: Int, parse: ParseSize, opts: Options) -> Result(syntax.Parsed(Options), syntax.Problem) {
+  case opts { Options(kind, order, sign, unit, size) -> {
+    let name = syntax.text(ts)
+    let next = syntax.rest(ts)
+    use item <- result.try(case syntax.kind(ts), name {
+      "number", _ | _, "size" -> case size {
+        Ok(_) -> Error(syntax.problem(ts, "duplicate bit array size"))
+        Error(_) -> {
+          use parsed <- result.try(case name {
+            "size" -> {
+              use start <- result.try(syntax.expect(next, "("))
+              use value <- result.try(parse(start, depth))
+              case value { syntax.Parsed(x, tail) -> {
+                use end <- result.try(syntax.expect(tail, ")"))
+                Ok(syntax.Parsed(x, end))
+              } }
+            }
+            _ -> {
+              use value <- result.try(integer(ts, False))
+              case value { syntax.Parsed(n, tail) -> Ok(syntax.Parsed(syntax.Integer(syntax.loc(ts), n), tail)) }
+            }
+          })
+          case parsed { syntax.Parsed(x, tail) -> Ok(syntax.Parsed(Options(kind, order, sign, unit, Ok(x)), tail)) }
+        }
+      }
+      _, "unit" -> case unit {
+        0 -> {
+          use start <- result.try(syntax.expect(next, "("))
+          use value <- result.try(integer(start, False))
+          case value { syntax.Parsed(n, tail) -> case n < 1 || n > 256 {
+            True -> Error(syntax.problem(ts, "bit array unit must be between 1 and 256"))
+            False -> {
+              use end <- result.try(syntax.expect(tail, ")"))
+              Ok(syntax.Parsed(Options(kind, order, sign, n, size), end))
+            }
+          } }
+        }
+        _ -> Error(syntax.problem(ts, "duplicate bit array unit"))
+      }
+      _, "big" | _, "little" | _, "native" -> case order {
+        "" -> Ok(syntax.Parsed(Options(kind, name, sign, unit, size), next))
+        _ -> Error(syntax.problem(ts, "conflicting bit array endianness"))
+      }
+      _, "signed" | _, "unsigned" -> case sign {
+        "" -> Ok(syntax.Parsed(Options(kind, order, name, unit, size), next))
+        _ -> Error(syntax.problem(ts, "conflicting bit array signedness"))
+      }
+      _, _ -> case kind {
+        "" -> case name {
+          "int" | "float" | "bits" | "bytes" | "utf8" | "utf16" | "utf32"
+          | "utf8_codepoint" | "utf16_codepoint" | "utf32_codepoint" -> Ok(syntax.Parsed(Options(name, order, sign, unit, size), next))
+          _ -> Error(syntax.problem(ts, "unknown bit array option '" |> string.concat(name) |> string.concat("'")))
+        }
+        _ -> Error(syntax.problem(ts, "conflicting bit array segment types"))
+      }
+    })
+    case item { syntax.Parsed(updated, tail) -> case syntax.text(tail) {
+      "-" -> bit_option(syntax.rest(tail), depth, parse, updated)
+      _ -> Ok(item)
+    } }
+  } }
+}
+
+fn valid_width(x: syntax.Expr, depth: Int) -> Bool {
+  case depth > 256 {
+    True -> False
+    False -> case x {
+      syntax.Integer(_, _) | syntax.Name(_, _) -> True
+      syntax.Binary(_, op, a, b) -> syntax.result_type(op) == "Int" && valid_width(a, depth + 1) && valid_width(b, depth + 1)
+      syntax.Block(_, [syntax.Evaluate(_, y)]) -> valid_width(y, depth + 1)
+      _ -> False
+    }
+  }
+}
+
+pub fn bit_options(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, parse: ParseSize, default: String, matching: Bool) -> Result(syntax.Parsed(Segment), syntax.Problem) {
+  let empty = Options("", "", "", 0, Error(Nil))
+  use parsed <- result.try(case syntax.text(ts) {
+    ":" -> bit_option(syntax.rest(ts), depth, parse, empty)
+    _ -> Ok(syntax.Parsed(empty, ts))
+  })
+  case parsed { syntax.Parsed(Options(name, order, sign, unit, size), end) -> {
+    let kind = case name {
+      "" -> default
+      "bytes" -> "bits"
+      "utf8" | "utf16" | "utf32" -> "string"
+      "utf8_codepoint" | "utf16_codepoint" | "utf32_codepoint" -> "codepoint"
+      _ -> name
+    }
+    let encoding = case name { "utf16" | "utf16_codepoint" -> 2048 "utf32" | "utf32_codepoint" -> 4096 _ -> 0 }
+    let scale = case unit { 0 -> case name { "bytes" -> 8 _ -> 1 } _ -> unit }
+    let flags = scale + encoding + case order { "little" | "native" -> 512 _ -> 0 } + case sign { "signed" -> 1024 _ -> 0 }
+    let sized = case size { Ok(_) -> True _ -> False }
+    let reason = case True {
+      _ if !matching && (sign != "" || name == "bytes") -> "signedness and bytes are only allowed in bit array patterns"
+      _ if sign != "" && kind != "int" -> "only integer segments allow signedness"
+      _ if order != "" && kind != "int" && kind != "float" && encoding == 0 -> "invalid endianness for bit array segment"
+      _ if unit != 0 && !sized -> "bit array unit requires a size"
+      _ if matching && kind == "string" && default != "string" -> "UTF string patterns require a string literal"
+      _ if sized && (kind == "string" || kind == "codepoint") -> "UTF segments cannot have a size"
+      _ -> ""
+    }
+    case reason {
+      "" -> {
+        use width <- result.try(case size {
+          Error(_) -> case matching && kind == "bits" && syntax.text(end) == "," && syntax.text(syntax.rest(end)) != ">>" {
+            True -> Error(syntax.problem(start, "non-final bit array pattern segment requires a size"))
+            False -> Ok(syntax.Integer(syntax.loc(start), case kind { "int" -> 8 "float" -> 64 "bits" -> -1 _ -> 0 }))
+          }
+          Ok(x) -> {
+            let at = syntax.expr_loc(x)
+            let issue = fn(message) { Error(syntax.Problem(at.line, at.column, message)) }
+            case matching && !valid_width(x, depth) {
+              True -> issue("expected an integer size expression in bit array pattern")
+              False -> case x {
+                syntax.Integer(_, n) if matching && n <= 0 -> issue("bit array pattern size must be positive")
+                syntax.Integer(_, n) if kind == "float" && n != 16 && n != 32 && n != 64 -> issue("float segment size must be 16, 32 or 64")
+                _ -> Ok(case kind { "bits" -> syntax.Call(at, "bits$.explicit_size", [x]) _ -> x })
+              }
+            }
+          }
+        })
+        Ok(syntax.Parsed(Segment(kind, width, flags), end))
+      }
+      _ -> Error(syntax.problem(start, reason))
+    }
+  } }
+}
+
+fn segment_kind(p: syntax.Pattern) -> String {
+  case p {
+    syntax.PFloat(_, _) -> "float"
+    syntax.PString(_, _) -> "string"
+    syntax.Constructor(_, "Alias$", [inner, _]) -> segment_kind(inner)
+    _ -> "int"
+  }
+}
+
+fn segments(at: syntax.Loc, ts: lexer.Cursor, depth: Int, parse: ParseSize, rev: List(syntax.Pattern)) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
+  case syntax.text(ts) {
+    ">>" -> Ok(syntax.Parsed(syntax.Constructor(at, "Bits$", list.reverse(rev)), syntax.rest(ts)))
+    "<<" -> Error(syntax.problem(ts, "nested bit array patterns are not allowed"))
+    _ -> case pattern(ts, depth, parse) {
+      Error(e) -> Error(e)
+      Ok(syntax.Parsed(p, tail)) -> case bit_options(ts, tail, depth, parse, segment_kind(p), True) {
+        Error(e) -> Error(e)
+        Ok(syntax.Parsed(Segment(kind, size, flags), end)) -> {
+          let seg = syntax.Segment(syntax.loc(ts), string.concat("bits$.read_", kind), p, size, flags)
+          case syntax.text(end) {
+            "," -> segments(at, syntax.rest(end), depth, parse, [seg, ..rev])
+            ">>" -> segments(at, end, depth, parse, [seg, ..rev])
+            _ -> Error(syntax.problem(end, "expected '>>'"))
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn pattern(ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
+  case atom(ts, depth, parse) {
     Ok(syntax.Parsed(inner, tail)) -> case syntax.text(tail) {
       "as" -> {
         let alias = syntax.rest(tail)
@@ -131,16 +297,17 @@ pub fn binding(name: String) -> Bool {
   case c < 65 { True -> True False -> c > 90 }
 }
 
-fn atom(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
+fn atom(ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
   case depth >= 256 {
     True -> Error(syntax.problem(ts, "nesting too deep"))
     False -> case syntax.peek(ts) {
       lexer.Token(_, "#", _, _, _) -> {
         use inside <- result.try(syntax.expect(syntax.rest(ts), "("))
-        use nodes <- result.try(fields(inside, depth + 1, [], False))
+        use nodes <- result.try(fields(inside, depth + 1, [], False, parse))
         syntax.tuple(ts, nodes, syntax.Constructor)
       }
-      lexer.Token(_, "[", _, _, _) -> cells(ts, syntax.rest(ts), depth + 1)
+      lexer.Token(_, "[", _, _, _) -> cells(ts, syntax.rest(ts), depth + 1, parse)
+      lexer.Token(_, "<<", _, _, _) -> segments(syntax.loc(ts), syntax.rest(ts), depth + 1, parse, [])
       lexer.Token("string", _, l, c, _) -> case string_value(ts) {
         Error(e) -> Error(e)
         Ok(syntax.Parsed(s, tail)) -> {
@@ -170,7 +337,7 @@ fn atom(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Pattern), s
         Error(e) -> Error(e)
         Ok(syntax.Parsed(name, tail)) -> case syntax.text(tail) {
           "(" -> {
-            use args <- result.try(fields(syntax.rest(tail), depth + 1, [], True))
+            use args <- result.try(fields(syntax.rest(tail), depth + 1, [], True, parse))
             case args { syntax.Many(nodes, rest) -> Ok(syntax.Parsed(syntax.Constructor(syntax.loc(ts), name, nodes), rest)) }
           }
           _ -> Ok(syntax.Parsed(syntax.PName(syntax.loc(ts), name), tail))
@@ -202,11 +369,11 @@ pub fn validate_label(ts: lexer.Cursor, label: String) -> Result(Nil, syntax.Pro
   }
 }
 
-fn field(ts: lexer.Cursor, depth: Int, labels: Bool, acc: List(syntax.Pattern)) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
+fn field(ts: lexer.Cursor, depth: Int, labels: Bool, acc: List(syntax.Pattern), parse: ParseSize) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
   case labels && syntax.kind(ts) == "name" && syntax.text(syntax.rest(ts)) == ":" {
     False -> case acc {
       [syntax.Constructor(_, "Label$", _), ..] -> Error(syntax.problem(ts, "positional argument after labelled argument"))
-      _ -> pattern(ts, depth)
+      _ -> pattern(ts, depth, parse)
     }
     True -> {
       let at = syntax.loc(ts)
@@ -215,14 +382,14 @@ fn field(ts: lexer.Cursor, depth: Int, labels: Bool, acc: List(syntax.Pattern)) 
       let next = syntax.rest(syntax.rest(ts))
       use parsed <- result.try(case syntax.text(next) {
         "," | ")" -> Ok(syntax.Parsed(syntax.PName(at, name), next))
-        _ -> pattern(next, depth)
+        _ -> pattern(next, depth, parse)
       })
       case parsed { syntax.Parsed(x, tail) -> Ok(syntax.Parsed(syntax.Constructor(at, "Label$", [syntax.PString(at, name), x]), tail)) }
     }
   }
 }
 
-fn fields(ts: lexer.Cursor, depth: Int, acc: List(syntax.Pattern), labels: Bool) -> Result(syntax.Many(syntax.Pattern), syntax.Problem) {
+fn fields(ts: lexer.Cursor, depth: Int, acc: List(syntax.Pattern), labels: Bool, parse: ParseSize) -> Result(syntax.Many(syntax.Pattern), syntax.Problem) {
   case syntax.text(ts) {
     ")" -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
     ".." -> case labels {
@@ -233,10 +400,10 @@ fn fields(ts: lexer.Cursor, depth: Int, acc: List(syntax.Pattern), labels: Bool)
         Ok(syntax.Many(list.reverse([syntax.Constructor(syntax.loc(ts), "Rest$", []), ..acc]), end))
       }
     }
-    _ -> case field(ts, depth, labels, acc) {
+    _ -> case field(ts, depth, labels, acc, parse) {
       Error(e) -> Error(e)
       Ok(syntax.Parsed(node, tail)) -> case syntax.text(tail) {
-        "," -> fields(syntax.rest(tail), depth, [node, ..acc], labels)
+        "," -> fields(syntax.rest(tail), depth, [node, ..acc], labels, parse)
         _ -> {
           use rest <- result.try(syntax.expect(tail, ")"))
           Ok(syntax.Many(list.reverse([node, ..acc]), rest))
@@ -249,11 +416,11 @@ fn fields(ts: lexer.Cursor, depth: Int, acc: List(syntax.Pattern), labels: Bool)
 // DESIGN §11 and Parser.list: each implicit Cons adds a level, even in
 // a flat list. Its location is '[' for the first cell and the next token
 // thereafter. An explicit tail replaces the remaining cells, including Nil.
-fn cells(start: lexer.Cursor, ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
+fn cells(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
   case syntax.text(ts) {
     "]" -> Ok(syntax.Parsed(syntax.Constructor(syntax.loc(start), "List$Nil", []), syntax.rest(ts)))
     _ -> {
-      use item <- result.try(pattern(ts, depth))
+      use item <- result.try(pattern(ts, depth, parse))
       case item {
         syntax.Parsed(head, tail) -> {
           use after <- result.try(case syntax.text(tail) {
@@ -266,7 +433,7 @@ fn cells(start: lexer.Cursor, ts: lexer.Cursor, depth: Int) -> Result(syntax.Par
               let discard = case syntax.text(next) { "]" -> True "," -> True _ -> False }
               use shared <- result.try(case discard {
                 True -> Ok(syntax.Parsed(syntax.PName(syntax.loc(next), "_"), next))
-                False -> pattern(next, depth)
+                False -> pattern(next, depth, parse)
               })
               case shared {
                 syntax.Parsed(node, more) -> {
@@ -278,7 +445,7 @@ fn cells(start: lexer.Cursor, ts: lexer.Cursor, depth: Int) -> Result(syntax.Par
             }
             _ -> case depth >= 256 {
               True -> Error(syntax.problem(after, "nesting too deep"))
-              False -> cells(after, after, depth + 1)
+              False -> cells(after, after, depth + 1, parse)
             }
           })
           case parsed {

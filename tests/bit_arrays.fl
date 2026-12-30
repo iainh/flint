@@ -1,0 +1,43 @@
+import flint/bit_array as b
+import flint/dict
+import flint/string
+
+const header: BitArray = <<0xabc:12-little, 7:4>>
+
+fn packet(data: BitArray) {
+  case data {
+    <<n:4, value:size(n)-unit(2)-signed, rest:bytes>> -> Ok(#(value, rest))
+    _ -> Error(Nil)
+  }
+}
+
+pub fn main() {
+  assert header == <<188, 167>>
+  assert <<0x123, 7:2>> == <<35, 3:2>>
+  assert <<1:size(-2)>> == <<>>
+  assert packet(<<6:4, -17:12, 42>>) == Ok(#(-17, <<42>>))
+  assert packet(<<6:4, 1:11>>) == Error(Nil)
+  assert packet(<<6:4, 1:12, 0:1>>) == Error(Nil)
+  let assert <<1:1, tail:bits>> = <<1:1, header:bits, 5:3>>
+  assert b.bit_size(tail) == 19 && b.byte_size(tail) == 3
+  assert b.inspect(tail) == "<<188, 167, 5:size(3)>>"
+  assert b.starts_with(tail, <<188, 10:4>>)
+  assert b.slice(tail, 2, -2) == Ok(header)
+  assert b.slice(tail, 2, 1) == Error(Nil)
+  assert b.concat([<<1:1>>, <<0:2>>, <<5:3>>]) == <<37:6>>
+  assert dict.get(dict.insert(dict.new(), tail, 7), <<188, 167, 5:3>>) == Ok(7)
+  let floats = <<1:1, 1.5:float-16, -2.25:float-little-32, 0.5:float>>
+  let assert <<_:1, a:float-16, c:float-little-32, d:float>> = floats
+  assert a == 1.5 && c == -2.25 && d == 0.5
+  assert <<1.5:float-16>> == <<62, 0>>
+  let assert Ok(cp) = string.utf_codepoint(0x1f600)
+  assert <<cp:utf16_codepoint-little>> == <<61, 216, 0, 222>>
+  let assert <<"Δ":utf8, x:utf16_codepoint, y:utf32_codepoint-little>> = <<"Δ", "😀":utf16, "😀":utf32-little>>
+  assert x == cp && y == cp
+  assert b.to_string(<<cp:utf8_codepoint>>) == Ok("😀")
+  assert b.to_string(<<0xc0, 0x80>>) == Error(Nil)
+  assert case <<0xed, 0xa0, 0x80>> { <<_:utf8_codepoint>> -> False _ -> True }
+  assert case <<0xd800:16>> { <<_:utf16_codepoint>> -> False _ -> True }
+  assert case <<0x110000:32>> { <<_:utf32_codepoint>> -> False _ -> True }
+  assert case <<1>> { <<_:bits-size(9), _:bits>> -> False _ -> True }
+}

@@ -70,6 +70,10 @@ b" 001"é🙂"fn2"" /name
         for text in [r'''// café 🙂
 @deprecated("Use Box instead")
 pub opaque type Hidden { Hidden(value: String) }
+const packet = <<1:4, "Δ":utf16-little, 1.5:float-32>>
+fn read(data: BitArray) {
+  case data { <<n:4, x:size(n)-signed, rest:bits>> -> #(x, rest) _ -> #(0, <<>>) }
+}
 fn fail(x) { case x { 0 -> panic 1 -> todo _ -> panic as "unexpected" } }
 fn unpack(xs) {
   let assert [first, ..]: List(String) = xs as "empty"

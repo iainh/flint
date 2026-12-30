@@ -108,6 +108,7 @@ pub type Pattern {
   PFloat(Loc, Int)
   PString(Loc, String)
   PName(Loc, String)
+  Segment(Loc, String, Pattern, Expr, Int)
   Constructor(Loc, String, List(Pattern))
 }
 pub type Op { Eq Ne Lt Le Gt Ge Add Sub Mul Div Rem FAdd FSub FMul FDiv FLt FLe FGt FGe }

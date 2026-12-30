@@ -613,6 +613,49 @@ Word fl_string_hash(Word text) {
     return hash;
 }
 
+int fl_bits_prefix(FlBits bits, FlBits prefix) {
+    if (bits.len < prefix.len) return 0;
+    Word i = 0;
+    if (!(bits.start % 8) && !(prefix.start % 8)) {
+        if (memcmp(bits.data + bits.start / 8, prefix.data + prefix.start / 8, prefix.len / 8)) return 0;
+        i = prefix.len - prefix.len % 8;
+    }
+    while (i < prefix.len) {
+        unsigned n = prefix.len - i < 8 ? (unsigned)(prefix.len - i) : 8;
+        if (fl_chunk(bits, i, n) != fl_chunk(prefix, i, n)) return 0;
+        i += n;
+    }
+    return 1;
+}
+
+static uint64_t bits_hash(FlBits bits) {
+    uint64_t hash = bits.len;
+    for (Word i = 0; i < bits.len;) {
+        unsigned n = bits.len - i < 8 ? (unsigned)(bits.len - i) : 8;
+        hash = (hash ^ fl_chunk(bits, i, n)) * UINT64_C(1099511628211);
+        i += n;
+    }
+    return hash;
+}
+
+Word fl_bit_array_inspect(Word value) {
+    FlBits bits = fl_bits(value);
+    FlBuffer out = {0};
+    if (!fl_buffer_grow(&out, 5 * (bits.len / 8) + 24)) fl_trap("runtime", 0, 0, "out of memory");
+    out.len = 2;
+    memcpy(out.data, "<<", 2);
+    for (Word i = 0; i < bits.len;) {
+        unsigned n = bits.len - i < 8 ? (unsigned)(bits.len - i) : 8;
+        out.len += sprintf(out.data + out.len, "%s%u", i ? ", " : "", fl_chunk(bits, i, n));
+        if (n < 8) out.len += sprintf(out.data + out.len, ":size(%u)", n);
+        i += n;
+    }
+    memcpy(out.data + out.len, ">>", 2);
+    out.len += 2;
+    fl_drop(value);
+    return fl_buffer_finish(&out);
+}
+
 typedef struct { Word x, y; const char *layout; int trie; } Pair;
 typedef struct { Pair local[32], *items; size_t used, capacity; } Pairs;
 
@@ -700,6 +743,7 @@ static Word structural(Word a, Word b, Word schema, const char *layout, int hash
             switch (*p) {
             case 'G': if (as_float(x) == 0) part = 0; break;
             case 'S': case 'Y': part = string_hash(x); break;
+            case 'Q': part = bits_hash(fl_bits(x)); break;
             case 'L': case 'D': part = fl_tag(x); break;
             case 'T': part = 0; break;
             }
@@ -709,6 +753,11 @@ static Word structural(Word a, Word b, Word schema, const char *layout, int hash
         switch (*p++) {
         case 'G': equal = fl_float_eq(x, y); break;
         case 'S': case 'Y': equal = fl_str_eq_borrow(x, y); break;
+        case 'Q': {
+            FlBits left = fl_bits(x), right = fl_bits(y);
+            equal = left.len == right.len && fl_bits_prefix(left, right);
+            break;
+        }
         case 'L': case 'D': case 'T': {
             char kind = p[-1];
             if (!hashing && kind != 'T' && fl_tag(x) != fl_tag(y)) { equal = 0; break; }
@@ -825,6 +874,12 @@ static void inspect(Word value, const char *p, const EchoType *parent, unsigned 
     case 'B': fputs(value ? "True" : "False", stderr); return;
     case 'N': fputs("Nil", stderr); return;
     case 'S': echo_string(value); return;
+    case 'Q': {
+        Word text = fl_bit_array_inspect(fl_copy(value));
+        fwrite(fl_bytes(text), 1, fl_length(text), stderr);
+        fl_drop(text);
+        return;
+    }
     case 'F': {
         int n = atoi(p);
         fputs("//fn(", stderr);

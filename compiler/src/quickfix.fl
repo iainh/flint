@@ -284,7 +284,7 @@ fn missing(ctx: Context, ts: lexer.Cursor, arms: List(syntax.Arm), result: Strin
       [syntax.Arm(p, body, _), .._] -> case patterns(ctx, arms) {
         [] -> acc
         names -> case ctx { Context(uri, text, _, _, _) -> {
-          let start = case p { syntax.PInt(l, _) | syntax.PFloat(l, _) | syntax.PString(l, _) | syntax.PName(l, _) | syntax.Constructor(l, _, _) -> l }
+          let start = case p { syntax.PInt(l, _) | syntax.PFloat(l, _) | syntax.PString(l, _) | syntax.PName(l, _) | syntax.Constructor(l, _, _) | syntax.Segment(l, _, _, _, _) -> l }
           let value = case body {
             syntax.Text(_, _) -> "\"\"" syntax.Integer(_, _) -> "0"
             syntax.Floating(_, _) -> "0.0"

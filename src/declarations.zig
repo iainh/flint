@@ -185,7 +185,10 @@ const Resolver = struct {
         const args = try r.a.dupe(Ref, ref.args);
         out.args = args;
         for (args) |*arg| arg.* = try r.expandInner(s, arg.*, sub);
-        const imported = s.types.get(ref.name) orelse s.qualified(ref.name);
+        const imported = s.types.get(ref.name) orelse s.qualified(ref.name) orelse if ((eq(ref.name, "BitArray") or eq(ref.name, "UtfCodepoint")) and member(s.mod, ref.name, true) == null)
+            Name{ .path = "flint/bit_array", .name = ref.name }
+        else
+            null;
         const q = imported orelse Name{ .path = s.mod.name, .name = ref.name };
         if (imported != null and eq(q.name, collectionType(q.path) orelse "")) {
             out.name = q.name;
@@ -335,6 +338,7 @@ const Resolver = struct {
                 n.* = try r.value(p.loc, n.*);
             } else try r.locals.append(r.a, n.*),
             .constructor => |*k| {
+                if (k.bit_size) |size| k.bit_size = try r.expr(size);
                 k.name = try r.value(p.loc, k.name);
                 const rest = k.rest;
                 const args = try r.order(m.Pattern, p.loc, k);
