@@ -1,5 +1,44 @@
 # Flint compiler comparison
 
+## Known callbacks and safe list fusion
+
+For `list.fold` and `list.map_reduce`, both compilers can call a project function or inline lambda directly. The worker passes captured `Int` and `Bool` values as arguments. Dynamic callbacks and managed captures still use closures. This alone changes no callback order: `map_reduce` already interleaves its two callbacks.
+
+Removing an intermediate list requires a separate argument. Start with the original accumulator. For each input, map once, then either skip the item or call the reducer once with that value. After any prefix the reducer has seen the same values in the same order. An effectful reducer can therefore run early only if all the work it overtakes always finishes without effects or traps. Both compilers require an inert scalar seed and only move inline scalar stages built from literals, local values, comparisons and integer division or remainder by positive literals. A preceding unproven stage finishes eagerly. [Regression tests](../tests/bootstrap.py) include an overflow on the second map element that must precede a panic on the first reduction.
+
+Three papers inform these checks. Their results apply to their own models, not to Flint's full runtime:
+
+- Wang and Nadathur [§§3.1 and 4](https://arxiv.org/html/1509.03705v3) verify closure conversion for a call-by-value language. The [Zig](../src/specialize.zig) and [Flint](../compiler/src/fold.fl) workers reuse the ordinary closure's lexical free variables, so a direct call receives the same bindings.
+- Chen and Parreaux [§2.3 and Theorem 4.8](https://arxiv.org/html/2410.02232v2) show why evaluation order matters even for pure programs and prove contextual approximation for Lumberhack. Flint must also preserve observable output and the first failure.
+- Kiselyov et al. [§§4.2, 6.1 and Theorem 1](https://arxiv.org/html/1612.06668v1) separate known operators from runtime data and generate loops without intermediate structures. Their allocation result for staged streams does not authorize reordering eager list operations.
+
+Use the [list benchmark](programs/lists/src/main.fl) with `sum_rounds(range(650000, []), 1, 7)`. Replace `scaled` and `next` with this binding. Expect `162500007`.
+
+```flint
+let next = items
+  |> list.map(fn(x) { x % 1000 })
+  |> list.filter(fn(x) { x % 2 == 0 })
+  |> list.fold(total, fn(a, x) { a + x + round })
+```
+
+| Before → after, medians unless noted | `flint` | Self-built `front` |
+|---|---:|---:|
+| Pipeline runtime, ms | 112.03 → 53.11 | 109.71 → 48.51 |
+| Runtime p95, ms | 135.69 → 58.82 | 139.73 → 53.37 |
+| Handwritten loop, ms | 49.09 | 49.55 |
+| Peak RSS, KiB | 62,664 → 32,156 | 62,728 → 32,200 |
+| Executable bytes | 236,376 → 235,944 | 148,912 → 148,512 |
+| Clean build, ms | 605.04 → 587.95 | 214.36 → 205.01 |
+| Editor error / repair, ms | 1.39 / 4.41 → 1.41 / 4.41 | 0.70 / 1.11 → 0.76 / 1.23 |
+
+Compare against the immediate-capture milestone using the setup below: five clean builds, 20 runs and 20 edit pairs after warm-up. Replace `round` in the reducer with `False` and restore it for each pair. The self-hosted editor took 0.12 ms longer to report a repair in this run; its diagnostic path does not run the fusion pass.
+
+The handwritten control uses a tail-recursive `case` on the list, binds `y = x % 1000` once and adds `y + round` on even values. Both controls and both generated loops finished on a 256 KiB stack. Zig Owned IR and self-hosted LLVM show direct callback calls, no callback retains or drops and the same list ownership operations as the handwritten loop. Valgrind counted 650,002 allocations and frees for each, down from 2,112,503 with separate stages.
+
+To isolate specialization, use `list.map_reduce(items, total, fn(x) { x % 1000 }, fn(a, y) { case y % 2 == 0 { True -> a + y + round False -> a } })` with eight items and 100,000 rounds from seed 7. Expect `20002200007`. Removing the captured reducer environment cut allocations from 100,010 to 10 with both compilers, matching the handwritten loop.
+
+Median runtime fell from 18.65 to 17.19 ms with `flint` and from 18.40 to 16.43 ms with `front`. The handwritten versions took 17.22 and 16.50 ms respectively.
+
 ## Immediate captures cost the same as direct calls in 0.20
 
 For the loop below, `sub(n, _)(acc)`, `acc |> sub(n, _)` and `sub(n, acc)` produce identical Zig Owned IR, identical self-hosted LLVM and byte-identical release executables within each compiler. Previously Zig built a closure and dispatched on its tag. `front` allocated an environment and called through a function pointer. Both now call `sub` directly. The [effect trace](../tests/semantics_calls.fl) and [failing input](../tests/bootstrap.py) check why the temporary matters: the input runs once, before the other argument.

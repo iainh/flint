@@ -1,0 +1,237 @@
+import core
+import flint/int
+import flint/list
+import flint/result
+import flint/string
+import live
+import syntax
+
+// Run only on verified, monomorphic Core. In particular, even calls that
+// disappear through fusion have already gone through specialization.
+type Work { Work(String, Int, List(core.Fun)) }
+type Callback { Absent Known(String, core.Ty, List(core.Param), List(core.Fun)) }
+
+fn scalar(t: core.Ty) -> Bool {
+  case t { core.Con("Int", []) | core.Con("Bool", []) -> True _ -> False }
+}
+
+fn inert(e: core.Expr) -> Bool {
+  case e { core.Expr(_, t, core.Number(_)) | core.Expr(_, t, core.Local(_)) -> scalar(t) _ -> False }
+}
+
+// Chen & Parreaux, https://arxiv.org/abs/2410.02232 §2.3, Thm 4.8:
+// purity alone doesn't justify moving work in a strict language. Flint
+// also observes effects and the first trap. Only move total expressions.
+// The verifier checked operand and result types. A positive literal also
+// excludes the signed min / -1 trap. No other arithmetic may move across
+// the reducer: even an addition can fail on a later element.
+fn total(e: core.Expr) -> Bool {
+  case e {
+    core.Expr(_, _, core.Binary(op, x, y)) -> case op {
+      syntax.Eq | syntax.Ne | syntax.Lt | syntax.Le | syntax.Gt | syntax.Ge -> total(x) && total(y)
+      syntax.Div | syntax.Rem -> case y {
+        core.Expr(_, core.Con("Int", []), core.Number(n)) -> n > 0 && total(x)
+        _ -> False
+      }
+      _ -> False
+    }
+    _ -> inert(e)
+  }
+}
+
+fn local(at: syntax.Loc, p: core.Param) -> core.Expr {
+  case p { core.Param(name, t) -> core.Expr(at, t, core.Local(name)) }
+}
+
+// See Wang & Nadathur, https://arxiv.org/abs/1509.03705 §§3.1, 4.
+// Each free variable must get the value it would read from the closure.
+// With a fixed callee we can pass those values as separate arguments.
+fn callback(e: core.Expr, symbol: String) -> Result(Callback, Nil) {
+  case e {
+    core.Expr(_, core.Fn(_, out), core.Global(name)) -> case string.starts_with(name, "flint/") {
+      True -> Error(Nil)
+      False -> Ok(Known(name, out, [], []))
+    }
+    core.Expr(_, t, core.Lambda(ps, body)) -> {
+      // Ask the ownership pass for the lexical free variables, including
+      // uses in nested closures, guards and shadowing patterns. Discard its
+      // ownership annotations: the lifted body gets its own normal pass.
+      case live.function(core.Fun("", [], t, e)) {
+        core.Fun(_, _, _, core.Expr(_, _, core.Closure(xs, _, _))) -> {
+          use captures <- result.try(list.try_map(xs, fn(x) { case x {
+            core.Expr(_, ty, core.Local(n)) -> case scalar(ty) { True -> Ok(core.Param(n, ty)) False -> Error(Nil) }
+            _ -> Error(Nil)
+          } }))
+          let lifted = core.Fun(symbol, list.append(ps, captures), core.ty(body), body)
+          Ok(Known(symbol, core.ty(body), captures, [lifted]))
+        }
+        _ -> Error(Nil)
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+// The $ terminates the exact resolved library name before its instance id.
+fn stage(e: core.Expr, prefix: String, symbol: String) -> #(core.Expr, Callback) {
+  case e {
+    core.Expr(_, _, core.Direct(name, [xs, core.Expr(_, core.Fn([t], _), core.Lambda(_, body)) as f])) ->
+      case string.starts_with(name, prefix) && scalar(t) && total(body) {
+        True -> case callback(f, symbol) { Ok(c) -> #(xs, c) Error(_) -> #(e, Absent) }
+        False -> #(e, Absent)
+      }
+    _ -> #(e, Absent)
+  }
+}
+
+fn invoke(at: syntax.Loc, cb: Callback, first: core.Expr, rest: List(core.Expr)) -> core.Expr {
+  case cb {
+    Absent -> first
+    Known(name, out, ps, _) -> {
+      let args = list.append(rest, list.map(ps, fn(p) { local(at, p) }))
+      core.Expr(at, out, core.Direct(name, [first, ..args]))
+    }
+  }
+}
+
+// Static callback, dynamic elements: https://arxiv.org/abs/1612.06668
+// §§4.2, 6.1. Starting at the seed, each accepted head advances the fold
+// once and each rejected head leaves it unchanged. Thus every prefix has
+// the same accumulator and reducer trace as the original eager stages.
+fn worker(work: Work, at: syntax.Loc, name: String, input: core.Expr, initial: core.Expr, mapper: Callback, keep: Callback, step: Callback) -> Result(#(Work, core.Expr), Nil) {
+  case work, core.ty(input) {
+    Work(owner, id, fs), core.Con("List", [item]) as items -> {
+      let out = core.ty(initial)
+      let stages = [mapper, keep, step]
+      // All three expressions occur in the same lexical scope, so a
+      // shared free name needs only one parameter in the loop.
+      let ps = list.unique(list.flat_map(stages, fn(c) { case c { Absent -> [] Known(_, _, params, _) -> params } }))
+      let args = list.map(ps, fn(p) { local(at, p) })
+      let acc = core.Expr(at, out, core.Local("acc$"))
+      let head = core.Expr(at, item, core.Local("head$"))
+      let tail = core.Expr(at, items, core.Local("tail$"))
+      let mapped = invoke(at, mapper, head, [])
+      let value = core.Expr(at, core.ty(mapped), core.Local("value$"))
+      let reduced = invoke(at, step, acc, [value])
+      let next = case keep {
+        Absent -> reduced
+        _ -> core.Expr(at, out, core.Match(invoke(at, keep, value, []), [
+          core.Arm(core.Exact(1), reduced), core.Arm(core.Exact(0), acc),
+        ]))
+      }
+      let recur = core.Expr(at, out, core.Direct(name, [tail, next, ..args]))
+      let cons = core.Tag(1, [core.Bind("head$", item), core.Bind("tail$", items)])
+      let body = core.Expr(at, out, core.Match(core.Expr(at, items, core.Local("items$")), [
+        core.Arm(core.Tag(0, []), acc), core.Arm(cons, core.Expr(at, out, core.Let("value$", mapped, recur))),
+      ]))
+      let loop = core.Fun(name, [core.Param("items$", items), core.Param("acc$", out), ..ps], out, body)
+      let more = list.fold(stages, [loop, ..fs], fn(rest, c) { case c { Absent -> rest Known(_, _, _, lifted) -> list.append(lifted, rest) } })
+      Ok(#(Work(owner, id + 1, more), core.Expr(at, out, core.Direct(name, [input, initial, ..args]))))
+    }
+    _, _ -> Error(Nil)
+  }
+}
+
+// The emitter uses the module prefix for the source path in traps.
+fn worker_name(work: Work) -> String {
+  case work { Work(owner, id, _) -> owner |> string.append("$fold$") |> string.append(int.to_string(id)) }
+}
+
+fn lower_call(work: Work, at: syntax.Loc, target: String, args: List(core.Expr)) -> Result(#(Work, core.Expr), Nil) {
+  case args {
+    [input, initial, reducer] -> case string.starts_with(target, "flint/list.fold$") {
+      False -> Error(Nil)
+      True -> {
+        let name = worker_name(work)
+        use step <- result.try(callback(reducer, string.append(name, "$step")))
+        case inert(initial) {
+          False -> worker(work, at, name, input, initial, Absent, Absent, step)
+          True -> {
+            let #(xs, keep) = stage(input, "flint/list.filter$", string.append(name, "$keep"))
+            let #(source, mapper) = stage(xs, "flint/list.map$", string.append(name, "$map"))
+            worker(work, at, name, source, initial, mapper, keep, step)
+          }
+        }
+      }
+    }
+    [input, initial, transform, reducer] -> case string.starts_with(target, "flint/list.map_reduce$") {
+      False -> Error(Nil)
+      True -> {
+        let name = worker_name(work)
+        use mapper <- result.try(callback(transform, string.append(name, "$map")))
+        use step <- result.try(callback(reducer, string.append(name, "$step")))
+        worker(work, at, name, input, initial, mapper, Absent, step)
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn block(work: Work, e: core.Expr, steps: List(core.Step)) -> #(Work, core.Expr) {
+  case e {
+    core.Expr(at, _, core.Let(name, value, body)) -> {
+      let #(next, x) = expr(work, value)
+      block(next, body, [core.Step(at, name, x), ..steps])
+    }
+    _ -> {
+      let #(next, last) = expr(work, e)
+      #(next, core.sequence(steps, last))
+    }
+  }
+}
+
+fn expr(work: Work, e: core.Expr) -> #(Work, core.Expr) {
+  case e { core.Expr(at, t, node) -> case node {
+    core.Direct(name, args) -> {
+      let #(next, xs) = list.map_fold(args, work, expr)
+      case lower_call(next, at, name, xs) {
+        Ok(pair) -> pair
+        Error(_) -> #(next, core.Expr(at, t, core.Direct(name, xs)))
+      }
+    }
+    core.Make(tag, args) -> {
+      let #(next, xs) = list.map_fold(args, work, expr)
+      #(next, core.Expr(at, t, core.Make(tag, xs)))
+    }
+    core.Apply(f, args) -> {
+      let #(middle, g) = expr(work, f)
+      let #(next, xs) = list.map_fold(args, middle, expr)
+      #(next, core.Expr(at, t, core.Apply(g, xs)))
+    }
+    core.Binary(op, a, b) -> {
+      let #(middle, x) = expr(work, a)
+      let #(next, y) = expr(middle, b)
+      #(next, core.Expr(at, t, core.Binary(op, x, y)))
+    }
+    core.Neg(a) -> {
+      let #(next, x) = expr(work, a)
+      #(next, core.Expr(at, t, core.Neg(x)))
+    }
+    core.Let(_, _, _) -> block(work, e, [])
+    core.Lambda(ps, body) -> {
+      let #(next, x) = expr(work, body)
+      #(next, core.Expr(at, t, core.Lambda(ps, x)))
+    }
+    core.Match(value, arms) -> {
+      let #(middle, x) = expr(work, value)
+      let #(next, cases) = list.map_fold(arms, middle, fn(w, arm) { case arm { core.Arm(p, body) -> {
+        let #(after, y) = expr(w, body)
+        #(after, core.Arm(p, y))
+      } } })
+      #(next, core.Expr(at, t, core.Match(x, cases)))
+    }
+    _ -> #(work, e)
+  } }
+}
+
+pub fn lower(functions: List(core.Fun)) -> List(core.Fun) {
+  let #(workers, rewritten) = list.map_fold(functions, [], fn(fs, f) { case f { core.Fun(name, ps, t, body) ->
+    case string.starts_with(name, "flint/") {
+      True -> #(fs, f)
+      False -> case expr(Work(name, 0, fs), body) {
+        #(Work(_, _, next), x) -> #(next, core.Fun(name, ps, t, x))
+      }
+    }
+  } })
+  list.append(rewritten, workers)
+}

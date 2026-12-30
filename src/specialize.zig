@@ -1486,45 +1486,201 @@ const Instance = struct {
         if (std.mem.findScalar(u8, name, '.')) |dot| return fmt(c.a, "{s}{s}", .{ name[0 .. dot + 1], n });
         return n;
     }
-    fn closure(inst: *Instance, c: *Check, e: Expr, use: Use) Error!Expr {
+    // Both dispatchers and specialized loops call lifted functions. Only
+    // the former need to allocate an environment and unpack it again.
+    fn lift(inst: *Instance, c: *Check, e: Expr, use: Use, sig: Ty, args: []const Expr) Error!m.FnDecl {
         const loc = e.loc;
-        const sig = try c.substitute(use.sig, &inst.sub, true);
-        const fam = try c.family(loc, sig);
         // DESIGN §13: number sites only within this concrete owner. Lifted
         // functions stay in its module, but environment tags share a scope.
         const lifted = try fmt(c.a, "0lambda{d}_{s}", .{ inst.next_closure, inst.name });
         inst.next_closure += 1;
-        const tag = try fmt(c.a, "Env{x}_{s}", .{ c.mods[inst.f.mod].name, lifted });
         const n = use.captures.len;
-        const fields = try c.a.alloc(m.TypeRef, n);
-        const values = try c.a.alloc(Expr, n);
-        const patterns = try c.a.alloc(m.Pattern, n);
         const params = try c.a.alloc(m.Param, n + sig.args.len - 1);
-        const args = try c.a.alloc(Expr, params.len);
         for (use.captures, 0..) |v, i| {
-            fields[i] = try c.ref(loc, try c.substitute(v.ty, &inst.sub, true));
-            values[i] = try c.node(loc, .{ .name = v.name });
-            const field = try fmt(c.a, "field{d}", .{i});
-            patterns[i] = .{ .loc = loc, .data = .{ .name = field } };
-            params[i] = .{ .loc = loc, .name = v.name, .ty = fields[i] };
-            args[i] = try c.node(loc, .{ .name = field });
+            params[i] = .{ .loc = loc, .name = v.name, .ty = try c.ref(loc, try c.substitute(v.ty, &inst.sub, true)) };
         }
         for (params[n..], 0..) |*p, i| {
-            const name = try fmt(c.a, "0arg{d}", .{i});
-            args[n + i] = try c.node(loc, .{ .name = name });
-            p.* = if (e.data == .lambda) e.data.lambda.params[i] else .{ .loc = loc, .name = name, .ty = null };
+            p.* = if (e.data == .lambda) e.data.lambda.params[i] else .{ .loc = loc, .name = args[i].data.name, .ty = null };
             p.ty = try c.ref(loc, sig.args[i]);
         }
         // Keep the lifted body in its lexical module. In particular the
         // original constructor reference still goes through sema's privacy
         // checks. Only the dispatcher receives a privileged generated name.
         const body = if (e.data == .lambda) try inst.expr(c, e.data.lambda.body) else try c.node(loc, .{ .call = .{ .name = try inst.callee(c, loc, e.data.name, use, sig), .args = args } });
-        try c.scopes[inst.f.mod].output.append(c.a, .{ .loc = loc, .public = false, .name = lifted, .params = params, .result = try c.ref(loc, sig.result()), .body = body });
-        const target = try fmt(c.a, "0:{s}.{s}", .{ c.mods[inst.f.mod].name, lifted });
+        const fun = m.FnDecl{ .loc = loc, .public = false, .name = lifted, .params = params, .result = try c.ref(loc, sig.result()), .body = body };
+        try c.scopes[inst.f.mod].output.append(c.a, fun);
+        return fun;
+    }
+    fn closure(inst: *Instance, c: *Check, e: Expr, use: Use) Error!Expr {
+        const loc = e.loc;
+        const sig = try c.substitute(use.sig, &inst.sub, true);
+        const fam = try c.family(loc, sig);
+        const n = use.captures.len;
+        const fields = try c.a.alloc(m.TypeRef, n);
+        const values = try c.a.alloc(Expr, n);
+        const patterns = try c.a.alloc(m.Pattern, n);
+        const args = try c.a.alloc(Expr, n + sig.args.len - 1);
+        for (use.captures, 0..) |v, i| {
+            values[i] = try c.node(loc, .{ .name = v.name });
+            const field = try fmt(c.a, "field{d}", .{i});
+            patterns[i] = .{ .loc = loc, .data = .{ .name = field } };
+            args[i] = try c.node(loc, .{ .name = field });
+        }
+        for (args[n..], 0..) |*arg, i| arg.* = try c.node(loc, .{ .name = try fmt(c.a, "0arg{d}", .{i}) });
+        const lifted = try inst.lift(c, e, use, sig, args);
+        for (fields, 0..) |*field, i| field.* = lifted.params[i].ty.?;
+        const tag = try fmt(c.a, "Env{x}_{s}", .{ c.mods[inst.f.mod].name, lifted.name });
+        const target = try fmt(c.a, "0:{s}.{s}", .{ c.mods[inst.f.mod].name, lifted.name });
         try fam.variants.append(c.a, .{ .loc = loc, .name = tag, .fields = fields });
         try fam.arms.append(c.a, .{ .pattern = .{ .loc = loc, .data = .{ .constructor = .{ .name = tag, .args = patterns } } }, .body = try c.node(loc, .{ .call = .{ .name = target, .args = args } }) });
         if (c.events) |events| try events.append(c.a, .{ .closure = .{ .sig = sig, .variant = fam.variants.getLast(), .arm = fam.arms.getLast() } });
         return c.node(loc, .{ .call = .{ .name = try fmt(c.a, "0:0closures.{s}", .{tag}), .args = values } });
+    }
+
+    fn scalar(t: Ty) bool {
+        return eq(t.name, "Int") or eq(t.name, "Bool");
+    }
+
+    // See Wang & Nadathur, https://arxiv.org/abs/1509.03705 §§3.1, 4.
+    // Use the same free variables as closure conversion. A known target
+    // avoids dispatch, but says nothing about its effects.
+    // Pass scalar captures through the loop. Keep managed environments on
+    // the normal path rather than retaining every field at every iteration.
+    fn direct(inst: *Instance, c: *Check, e: Expr) Error!bool {
+        const use = inst.f.uses.get(e) orelse return false;
+        if (e.data == .name) {
+            const f = use.target orelse return false;
+            return !f.decl.constant and !std.mem.startsWith(u8, c.mods[f.mod].name, "flint/");
+        }
+        if (e.data != .lambda) return false;
+        for (use.captures) |v| if (!scalar(try c.substitute(v.ty, &inst.sub, true))) return false;
+        return true;
+    }
+
+    // Chen & Parreaux, https://arxiv.org/abs/2410.02232 §2.3, Thm 4.8:
+    // pure call-by-value fusion still has termination obligations. Flint
+    // also observes effects and the first trap. Only move terminating
+    // scalar expressions: even a pure checked add can trap before a
+    // previous item's reducer runs in the original eager program.
+    fn total(inst: *Instance, e: Expr) bool {
+        return switch (e.data) {
+            .int => true,
+            .name => |n| eq(n, "True") or eq(n, "False") or !inst.f.uses.contains(e),
+            .block => |xs| xs.len == 1 and xs[0].binding == null and inst.total(xs[0].value),
+            .binary => |x| switch (x.op) {
+                .lt, .gt, .le, .ge, .eq, .ne => inst.total(x.lhs) and inst.total(x.rhs),
+                .div, .rem => x.rhs.data == .int and x.rhs.data.int > 0 and inst.total(x.lhs),
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    fn stage(inst: *Instance, c: *Check, e: Expr, name: Str) Error!?Ty {
+        if (e.data != .call or e.data.call.args.len != 2) return null;
+        const use = inst.f.uses.get(e) orelse return null;
+        const f = use.target orelse return null;
+        if (!eq(f.decl.name, name) or !eq(c.mods[f.mod].path, "<flint/list>")) return null;
+        const callback = e.data.call.args[1];
+        if (callback.data != .lambda or !try inst.direct(c, callback) or !inst.total(callback.data.lambda.body)) return null;
+        const sig = try c.substitute(use.sig, &inst.sub, true);
+        if (!scalar(sig.args[1].args[0]) or !scalar(sig.args[1].result())) return null;
+        return sig.args[0];
+    }
+
+    // Static callback, dynamic elements: https://arxiv.org/abs/1612.06668
+    // §§4.2, 6.1. Start with the original seed. After each input prefix,
+    // the worker has reduced exactly its kept values in order: a rejected
+    // head keeps the accumulator, an accepted one calls the step once.
+    const Fold = struct {
+        params: List(m.Param) = .empty,
+        initial: List(Expr) = .empty,
+        recur: List(Expr) = .empty,
+
+        fn invoke(loop: *Fold, inst: *Instance, c: *Check, callback: Expr, inputs: []const Expr) Error!Expr {
+            const use = inst.f.uses.get(callback).?;
+            const loc = callback.loc;
+            const sig = try c.substitute(use.sig, &inst.sub, true);
+            if (callback.data == .name) {
+                const name = try inst.callee(c, loc, callback.data.name, use, sig);
+                return c.node(loc, .{ .call = .{ .name = name, .args = try c.a.dupe(Expr, inputs) } });
+            }
+            const lifted = try inst.lift(c, callback, use, sig, &.{});
+            const args = try c.a.alloc(Expr, use.captures.len + inputs.len);
+            for (use.captures, 0..) |v, i| {
+                const name = try fmt(c.a, "0env{d}", .{loop.params.items.len});
+                try loop.params.append(c.a, .{ .loc = loc, .name = name, .ty = lifted.params[i].ty });
+                try loop.initial.append(c.a, try c.node(loc, .{ .name = v.name }));
+                args[i] = try c.node(loc, .{ .name = name });
+                try loop.recur.append(c.a, args[i]);
+            }
+            @memcpy(args[use.captures.len..], inputs);
+            return c.node(loc, .{ .call = .{ .name = lifted.name, .args = args } });
+        }
+    };
+
+    fn fold(inst: *Instance, c: *Check, e: Expr, sig: Ty) Error!?Expr {
+        const args = e.data.call.args;
+        for (args[2..]) |callback| if (!try inst.direct(c, callback)) return null;
+        var items = args[0];
+        var list = sig.args[0];
+        var mapper: ?Expr = null;
+        var predicate: ?Expr = null;
+        if (args.len == 4) {
+            // map_reduce already specifies interleaving, even for effects.
+            mapper = args[2];
+        } else if (scalar(sig.args[1]) and (args[1].data == .int or args[1].data == .name) and inst.total(args[1])) {
+            // Peel only a proven suffix. Any other stages still finish
+            // eagerly before the initial value and the first reducer call.
+            if (try inst.stage(c, items, "filter")) |t| {
+                list = t;
+                predicate = items.data.call.args[1];
+                items = items.data.call.args[0];
+            }
+            if (try inst.stage(c, items, "map")) |t| {
+                list = t;
+                mapper = items.data.call.args[1];
+                items = items.data.call.args[0];
+            }
+        }
+        const loc = e.loc;
+        const name = try fmt(c.a, "0fold{d}_{s}", .{ inst.next_closure, inst.name });
+        inst.next_closure += 1;
+        const result = try c.ref(loc, sig.result());
+        var loop: Fold = .{};
+        try loop.params.appendSlice(c.a, &.{
+            .{ .loc = loc, .name = "0items", .ty = try c.ref(loc, list) },
+            .{ .loc = loc, .name = "0acc", .ty = result },
+        });
+        try loop.initial.appendSlice(c.a, &.{ try inst.expr(c, items), try inst.expr(c, args[1]) });
+        const acc = try c.node(loc, .{ .name = "0acc" });
+        const head = try c.node(loc, .{ .name = "0head" });
+        try loop.recur.appendSlice(c.a, &.{ try c.node(loc, .{ .name = "0tail" }), acc });
+        const value = if (mapper) |f| try loop.invoke(inst, c, f, &.{head}) else head;
+        const item = try c.node(loc, .{ .name = "0item" });
+        const step = try loop.invoke(inst, c, args[args.len - 1], &.{ acc, item });
+        const next = if (predicate) |f| blk: {
+            const keep = try loop.invoke(inst, c, f, &.{item});
+            break :blk try c.node(loc, .{ .match = .{ .value = keep, .arms = try c.a.dupe(m.Arm, &.{
+                .{ .pattern = .{ .loc = loc, .data = .{ .name = "True" } }, .body = step },
+                .{ .pattern = .{ .loc = loc, .data = .{ .name = "False" } }, .body = acc },
+            }) } });
+        } else step;
+        loop.recur.items[1] = next;
+        const more = try c.node(loc, .{ .block = try c.a.dupe(m.Statement, &.{
+            .{ .loc = loc, .binding = "0item", .value = value },
+            .{ .loc = loc, .binding = null, .value = try c.node(loc, .{ .call = .{ .name = name, .args = loop.recur.items } }) },
+        }) });
+        const cons = m.Pattern{ .loc = loc, .data = .{ .constructor = .{
+            .name = try c.ctorRef(loc, "List$Cons", list),
+            .args = try c.a.dupe(m.Pattern, &.{ .{ .loc = loc, .data = .{ .name = "0head" } }, .{ .loc = loc, .data = .{ .name = "0tail" } } }),
+        } } };
+        const body = try c.node(loc, .{ .match = .{ .value = try c.node(loc, .{ .name = "0items" }), .arms = try c.a.dupe(m.Arm, &.{
+            .{ .pattern = cons, .body = more },
+            .{ .pattern = .{ .loc = loc, .data = .{ .name = "_" } }, .body = acc },
+        }) } });
+        try c.scopes[inst.f.mod].output.append(c.a, .{ .loc = loc, .name = name, .public = false, .params = loop.params.items, .result = result, .body = body });
+        return try c.node(loc, .{ .call = .{ .name = name, .args = loop.initial.items } });
     }
     // Maranget (2007), as in sema.covers: preserve each nested column
     // of the pattern matrix. Only replace generic constructor identities.
@@ -1561,6 +1717,13 @@ const Instance = struct {
                 const use = inst.f.uses.get(e).?;
                 if (use.returned_pipe) |block| return inst.expr(c, block);
                 const sig = try c.substitute(use.sig, &inst.sub, true);
+                if (use.target) |target| {
+                    if ((eq(target.decl.name, "fold") or eq(target.decl.name, "map_reduce")) and
+                        eq(c.mods[target.mod].path, "<flint/list>") and !std.mem.startsWith(u8, c.mods[inst.f.mod].name, "flint/"))
+                    {
+                        if (try inst.fold(c, e, sig)) |worker| return worker;
+                    }
+                }
                 if (use.projection) |p| return c.node(loc, .{ .call = .{
                     .name = try c.ctorRef(loc, p.constructor, sig),
                     .projection = .{ .index = p.index, .check_tag = p.check_tag },

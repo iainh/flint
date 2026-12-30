@@ -130,6 +130,47 @@ pub fn main() -> Nil {
                 expected = b'a\nbc\nd\nef\ng\nhi\nj\ni=ai=bci=di=efi=gi=hii=j\ni=\n42\n17\na!?bc!?\nz!?!?\n'
                 self.build(compiler, project, 'probe', [(b'', 0, expected, b'')])
 
+    def test_fold_order(self):
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/data.fl').write_text('pub fn digit(a: Int, x: Int) { a * 10 + x }\n')
+                (project / 'src/main.fl').write_text('''import data
+import flint/io
+import flint/list
+import flint/string
+fn trace(x: Int) { io.println_int(x) x }
+fn dynamic(xs: List(Int), step: fn(Int, Int) -> Int) { list.fold(xs, 3, step) }
+fn digits(xs: List(Int), limit: Int) {
+  xs |> list.map(fn(x) { x % 10 }) |> list.filter(fn(x) { x >= limit })
+     |> list.fold(7, fn(a, x) { data.digit(a, trace(x)) + limit })
+}
+pub fn main() {
+  io.println_int(digits([], 2))
+  io.println_int(digits([-3, 11], 2))
+  io.println_int(digits([12, 11, 23], 2))
+  let xs = [1, 2]
+  io.println_int(dynamic(xs, data.digit))
+  let suffix = string.append("!", "?")
+  io.println(list.fold(["a", "b"], "", fn(a, x) { a <> x <> suffix }))
+  let offset = 10
+  io.println_int(xs |> list.map(fn(x) { trace(x) })
+    |> list.filter(fn(x) { trace(x + 20) > 0 })
+    |> list.fold(trace(5), fn(a, x) { a + trace(x + offset) }))
+  io.println_int(list.map_reduce(xs, 5, fn(x) { let offset = x trace(offset) },
+    fn(a, x) { a + trace(x + offset) }))
+  io.println_int(list.fold(list.map(xs, fn(x) { x / 2 }), 4, data.digit))
+  // The second map overflows before the first reducer can panic.
+  [0, 9223372036854775807] |> list.map(fn(x) { x + 1 })
+    |> list.fold(0, fn(a, x) { panic as "reducer ran early" })
+}
+''')
+                self.build(compiler, project, 'probe', [])
+                p = self.invoke(project, project / 'build/probe', status=70)
+                self.assertTrue(p.stderr.endswith(b': integer overflow\n'), p.stderr)
+                self.assertEqual(p.stdout, b'7\n7\n2\n3\n745\n312\na!?b!?\n'
+                                 b'1\n2\n21\n22\n5\n11\n12\n28\n1\n11\n2\n12\n28\n401\n')
+
     def test_box_arguments(self):
         # The four-field constructor fits in registers, the fifth field
         # switches to an array. Keep aliases alive across both calls.

@@ -6,6 +6,7 @@ import flint/list
 import flint/result
 import flint/string
 import flint/writer
+import fold
 import headers
 import intrinsic
 import syntax
@@ -639,7 +640,7 @@ pub fn run(functions: List(core.Fun), modules: Dict(String, syntax.Module), decl
     use all <- result.try(unreachable(program, functions, work, rev))
     case all { Step(done, _) -> {
       use _ <- result.try(verify.check(list.reverse(done), False, dict.new()))
-      Ok(list.reverse(rev))
+      Ok(fold.lower(list.reverse(rev)))
     } }
   } }
 }
