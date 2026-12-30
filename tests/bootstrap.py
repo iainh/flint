@@ -171,6 +171,48 @@ pub fn main() {
                 self.assertEqual(p.stdout, b'7\n7\n2\n3\n745\n312\na!?b!?\n'
                                  b'1\n2\n21\n22\n5\n11\n12\n28\n1\n11\n2\n12\n28\n401\n')
 
+    def test_variant_chains(self):
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/io
+import flint/result as r
+import flint/option as o
+fn trace(s: String) { io.println(s) s }
+fn mapped(x: Result(String, String), suffix: String) {
+  x |> r.map(fn(s) { trace(s <> suffix) })
+    |> r.map_error(fn(s) { trace(s <> "!") })
+    |> r.map(fn(s) { s <> suffix })
+    |> r.lazy_unwrap(fn() { trace("fallback") })
+}
+fn keep(x: o.Option(String), suffix: String) {
+  x |> o.map(fn(s) { s <> suffix }) |> o.map(trace)
+}
+fn change(x: Result(String, Int)) -> Result(Bool, Int) {
+  x |> r.map(fn(s) { s == "yes" }) |> r.try(fn(b) { Error(42) })
+}
+fn stop(x: String) -> Result(String, String) { panic as x }
+fn skip(x: String) -> o.Option(String) { panic as x }
+pub fn main() {
+  let suffix = "a" <> "b"
+  io.println(mapped(Ok("x"), suffix))
+  io.println(mapped(Error("bad"), suffix))
+  let saved = keep(o.Some("z"), suffix)
+  assert saved == o.Some("zab")
+  assert keep(o.None, suffix) == o.None
+  assert change(Ok("yes")) == Error(42)
+  assert change(Error(7)) == Error(7)
+  assert o.then(o.map(o.None, trace), skip) == o.None
+  assert r.try(r.map(Error(trace("early")), trace), stop) == Error("early")
+  assert r.try_recover(r.map_error(Error("e"), trace), fn(e) { Ok(e) }) == Ok("e")
+  assert r.unwrap(r.map(Ok("ok"), trace), trace("eager")) == "ok"
+  assert o.unwrap(o.map(o.Some(trace("source")), trace), suffix) == "source"
+  io.println(suffix)
+}
+''')
+                expected = b'xab\nxabab\nbad!\nfallback\nfallback\nzab\nearly\ne\nok\neager\nsource\nsource\nab\n'
+                self.build(compiler, project, 'probe', [(b'', 0, expected, b'')])
+
     def test_box_arguments(self):
         # The four-field constructor fits in registers, the fifth field
         # switches to an array. Keep aliases alive across both calls.

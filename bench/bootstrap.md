@@ -1,5 +1,34 @@
 # Flint compiler comparison
 
+## Result and Option chains
+
+Both compilers removed a million short-lived allocations in the Valgrind run and came within 2% of handwritten `case` in the timed run. Peak memory barely changed: the old code freed each temporary before the next iteration.
+
+| Before → after, medians unless noted | `flint` | Self-built `front` |
+|---|---:|---:|
+| Runtime, ms | 96.84 → 36.62 | 86.59 → 32.43 |
+| Runtime p95, ms | 114.06 → 43.12 | 114.64 → 36.64 |
+| Handwritten `case`, ms | 35.92 | 32.73 |
+| Allocations at 100,000 rounds per path | 1,000,011 → 11 | 1,000,011 → 11 |
+| Peak RSS, KiB | 1,696 → 1,716 | 1,738 → 1,742 |
+| Executable bytes | 244,648 → 244,600 | 148,896 → 148,504 |
+| Clean build, ms | 580.15 → 592.27 | 177.27 → 172.08 |
+| Editor error / repair, ms | 1.48 / 4.88 → 1.46 / 4.74 | 0.69 / 1.51 → 0.77 / 1.68 |
+
+```flint
+fn step(a: Result(Int, Int), b: o.Option(Int), n: Int) -> Int {
+  let x = a |> r.map(fn(v) { v + n }) |> r.map(fn(v) { v * 2 }) |> r.unwrap(5)
+  let y = b |> o.map(fn(v) { v / 3 }) |> o.map(fn(v) { v + n }) |> o.unwrap(7)
+  x + y
+}
+```
+
+Import `flint/result as r` and `flint/option as o`. Read `500000` from stdin. Sum `step` as `n` counts down to 1, first with `Ok(4)` and `Some(9)`, then with `Error(2)` and `None`. Carry both inputs unchanged through each tail-recursive loop. Expect `375006250000` and `6000000`. For the control, match each input once and compute the same arithmetic or default directly. Compare to the list-fusion milestone using the setup below, with 20 timed runs and 20 editor pairs replacing `2` with `False` and back. For clean builds, shuffle the four combinations, then run them in reverse order. Discard one warm-up pair and measure eight pairs. The Zig build median rose 2.1%; the self-hosted build median fell 2.9%.
+
+The [Zig](../src/specialize.zig) and [Flint](../compiler/src/fold.fl) passes use the optional-value example in [Chen and Parreaux, §§2.1 and 2.3](https://arxiv.org/html/2410.02232v2#S2.SS1). `map` and `map_error` preserve the tag. One match selects all the callbacks for that tag, in order. An immediately visible constructor also removes the match, following the case-folding rule in [Paraskevopoulou, §4.3.1](https://www.cs.princeton.edu/techreports/2020/006.pdf). Flint must still evaluate its payload once, even when a fallback discards it. The papers verify transformations in their own languages; [Flint's tests](../tests/bootstrap.py) check effects, failures and managed captures separately.
+
+The chain can end in another map, `unwrap`, `lazy_unwrap`, `result.try`, `result.try_recover` or `option.then`. A returned variant keeps its final box. A dynamic callback or a computed eager default stops fusion at that call. Only the named library functions receive this treatment.
+
 ## Known callbacks and safe list fusion
 
 For `list.fold` and `list.map_reduce`, both compilers can call a project function or inline lambda directly. The worker passes captured `Int` and `Bool` values as arguments. Dynamic callbacks and managed captures still use closures. This alone changes no callback order: `map_reduce` already interleaves its two callbacks.

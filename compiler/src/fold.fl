@@ -46,7 +46,7 @@ fn local(at: syntax.Loc, p: core.Param) -> core.Expr {
 // See Wang & Nadathur, https://arxiv.org/abs/1509.03705 §§3.1, 4.
 // Each free variable must get the value it would read from the closure.
 // With a fixed callee we can pass those values as separate arguments.
-fn callback(e: core.Expr, symbol: String) -> Result(Callback, Nil) {
+fn callback(e: core.Expr, symbol: String, once: Bool) -> Result(Callback, Nil) {
   case e {
     core.Expr(_, core.Fn(_, out), core.Global(name)) -> case string.starts_with(name, "flint/") {
       True -> Error(Nil)
@@ -59,7 +59,7 @@ fn callback(e: core.Expr, symbol: String) -> Result(Callback, Nil) {
       case live.function(core.Fun("", [], t, e)) {
         core.Fun(_, _, _, core.Expr(_, _, core.Closure(xs, _, _))) -> {
           use captures <- result.try(list.try_map(xs, fn(x) { case x {
-            core.Expr(_, ty, core.Local(n)) -> case scalar(ty) { True -> Ok(core.Param(n, ty)) False -> Error(Nil) }
+            core.Expr(_, ty, core.Local(n)) -> case once || scalar(ty) { True -> Ok(core.Param(n, ty)) False -> Error(Nil) }
             _ -> Error(Nil)
           } }))
           let lifted = core.Fun(symbol, list.append(ps, captures), core.ty(body), body)
@@ -77,7 +77,7 @@ fn stage(e: core.Expr, prefix: String, symbol: String) -> #(core.Expr, Callback)
   case e {
     core.Expr(_, _, core.Direct(name, [xs, core.Expr(_, core.Fn([t], _), core.Lambda(_, body)) as f])) ->
       case string.starts_with(name, prefix) && scalar(t) && total(body) {
-        True -> case callback(f, symbol) { Ok(c) -> #(xs, c) Error(_) -> #(e, Absent) }
+        True -> case callback(f, symbol, False) { Ok(c) -> #(xs, c) Error(_) -> #(e, Absent) }
         False -> #(e, Absent)
       }
     _ -> #(e, Absent)
@@ -143,7 +143,7 @@ fn lower_call(work: Work, at: syntax.Loc, target: String, args: List(core.Expr))
       False -> Error(Nil)
       True -> {
         let name = worker_name(work)
-        use step <- result.try(callback(reducer, string.append(name, "$step")))
+        use step <- result.try(callback(reducer, string.append(name, "$step"), False))
         case inert(initial) {
           False -> worker(work, at, name, input, initial, Absent, Absent, step)
           True -> {
@@ -158,12 +158,126 @@ fn lower_call(work: Work, at: syntax.Loc, target: String, args: List(core.Expr))
       False -> Error(Nil)
       True -> {
         let name = worker_name(work)
-        use mapper <- result.try(callback(transform, string.append(name, "$map")))
-        use step <- result.try(callback(reducer, string.append(name, "$step")))
+        use mapper <- result.try(callback(transform, string.append(name, "$map"), False))
+        use step <- result.try(callback(reducer, string.append(name, "$step"), False))
         worker(work, at, name, input, initial, mapper, Absent, step)
       }
     }
     _ -> Error(Nil)
+  }
+}
+
+// Chen & Parreaux, https://arxiv.org/abs/2410.02232 §§2.1, 2.3:
+// case-of-case. A map preserves the tag, so push the consumer into each
+// arm and cancel its match on the known constructor. Scan outside in,
+// prepending callbacks to the arm that invokes them. This evaluates the
+// source once, then exactly the reached calls in original order. Only
+// closure creation, constructor allocation and inert reads disappear.
+type Finish { Box Return Default(core.Expr) Lazy(core.Expr) }
+type Path { Path(List(core.Expr), Finish) }
+
+fn fixed(f: core.Expr) -> Bool {
+  case f {
+    core.Expr(_, _, core.Global(name)) -> !string.starts_with(name, "flint/")
+    core.Expr(_, _, core.Lambda(_, _)) -> True
+    _ -> False
+  }
+}
+
+// Unlike loop parameters, captures here go to a single call in the
+// original lexical scope. Normal liveness can copy or move managed values
+// across calls and drop them on the other arm. '$' cannot occur in source
+// binders; callback parameters stay in their own lifted function.
+fn apply_once(work: Work, f: core.Expr, args: List(core.Expr)) -> Result(#(Work, core.Expr), Nil) {
+  let #(next, g) = expr(work, f)
+  use cb <- result.try(callback(g, worker_name(next), True))
+  case next, g, cb {
+    Work(owner, id, fs), core.Expr(at, _, _), Known(name, out, ps, lifted) -> {
+      let xs = list.append(args, list.map(ps, fn(p) { local(at, p) }))
+      Ok(#(Work(owner, id + 1, list.append(lifted, fs)), core.Expr(at, out, core.Direct(name, xs))))
+    }
+    _, _, _ -> Error(Nil)
+  }
+}
+
+fn branch(work: Work, at: syntax.Loc, out: core.Ty, tag: Int, fields: List(core.Expr), path: Path) -> Result(#(Work, core.Expr), Nil) {
+  case path {
+    Path([f, ..rest], end) -> {
+      use #(next, x) <- result.try(apply_once(work, f, fields))
+      branch(next, at, out, tag, [x], Path(rest, end))
+    }
+    Path([], Box) -> Ok(#(work, core.Expr(at, out, core.Make(tag, fields))))
+    Path([], Return) -> case fields { [x] -> Ok(#(work, x)) _ -> Error(Nil) }
+    Path([], end) -> {
+      let fallback = case end { Default(x) -> Ok(#(work, x)) Lazy(f) -> apply_once(work, f, []) _ -> Error(Nil) }
+      use #(next, value) <- result.try(fallback)
+      // Even a discarded Error payload may compute effects or trap.
+      case fields {
+        [x] -> Ok(#(next, core.Expr(at, out, core.Let("_", x, value))))
+        _ -> Ok(#(next, value))
+      }
+    }
+  }
+}
+
+fn prepend(name: String, f: core.Expr, yes: Path, no: Path) -> Result(#(Path, Path), Nil) {
+  case name, yes, no {
+    "flint/result.map$" <> _, Path(fs, end), _ | "flint/option.map$" <> _, Path(fs, end), _ -> Ok(#(Path([f, ..fs], end), no))
+    "flint/result.map_error$" <> _, _, Path(fs, end) -> Ok(#(yes, Path([f, ..fs], end)))
+    _, _, _ -> Error(Nil)
+  }
+}
+
+// Stop at any other producer and evaluate it normally.
+fn chain(input: core.Expr, yes: Path, no: Path) -> #(core.Expr, Path, Path) {
+  case input {
+    core.Expr(_, _, core.Direct(name, [xs, f])) -> {
+      let more = case fixed(f) { True -> prepend(name, f, yes, no) False -> Error(Nil) }
+      case more {
+        Ok(#(a, b)) -> chain(xs, a, b)
+        Error(_) -> #(input, yes, no)
+      }
+    }
+    _ -> #(input, yes, no)
+  }
+}
+
+fn split(work: Work, at: syntax.Loc, out: core.Ty, input: core.Expr, yes: Path, no: Path) -> Result(#(Work, core.Expr), Nil) {
+  let #(next, source) = expr(work, input)
+  case source {
+    core.Expr(_, _, core.Make(tag, fields)) -> branch(next, at, out, tag, fields, case tag { 0 -> yes _ -> no })
+    // Verified Result(a, e) and Option(a) both use tag 0 for the
+    // first type argument, tag 1 for the remaining fields (e or none).
+    core.Expr(_, core.Con(_, [item, ..errors]), _) -> {
+      let bind = fn(t) { core.Bind("payload$", t) }
+      let read = fn(t) { core.Expr(at, t, core.Local("payload$")) }
+      use #(middle, x) <- result.try(branch(next, at, out, 0, [read(item)], yes))
+      use #(after, y) <- result.try(branch(middle, at, out, 1, list.map(errors, read), no))
+      Ok(#(after, core.Expr(at, out, core.Match(source, [
+        core.Arm(core.Tag(0, [bind(item)]), x), core.Arm(core.Tag(1, list.map(errors, bind)), y),
+      ]))))
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn paths(name: String, f: core.Expr) -> Result(#(Path, Path), Nil) {
+  let box = Path([], Box)
+  let value = Path([], Return)
+  case name {
+    "flint/result.unwrap$" <> _ | "flint/option.unwrap$" <> _ -> case f {
+      core.Expr(_, _, core.Number(_)) | core.Expr(_, _, core.Text(_)) | core.Expr(_, _, core.Local(_)) -> Ok(#(value, Path([], Default(f))))
+      _ -> Error(Nil)
+    }
+    _ -> case fixed(f) {
+      False -> Error(Nil)
+      True -> case name {
+        "flint/result.lazy_unwrap$" <> _ | "flint/option.lazy_unwrap$" <> _ -> Ok(#(value, Path([], Lazy(f))))
+        "flint/result.try$" <> _ | "flint/option.then$" <> _ -> Ok(#(Path([f], Return), box))
+        "flint/result.try_recover$" <> _ -> Ok(#(box, Path([f], Return)))
+        _ -> prepend(name, f, box, box)
+      }
+    }
   }
 }
 
@@ -182,6 +296,26 @@ fn block(work: Work, e: core.Expr, steps: List(core.Step)) -> #(Work, core.Expr)
 
 fn expr(work: Work, e: core.Expr) -> #(Work, core.Expr) {
   case e { core.Expr(at, t, node) -> case node {
+    // Require a map below the outer call, whether it is a terminal or
+    // itself a map. Look before descending so a prefix can't fuse early.
+    core.Direct(name, [core.Expr(_, _, core.Direct(inner, [input, g])), f] as args) -> {
+      let fused = case fixed(g) {
+        True -> {
+          use #(yes, no) <- result.try(paths(name, f))
+          use #(a, b) <- result.try(prepend(inner, g, yes, no))
+          let #(source, good, bad) = chain(input, a, b)
+          split(work, at, t, source, good, bad)
+        }
+        False -> Error(Nil)
+      }
+      case fused {
+        Ok(pair) -> pair
+        Error(_) -> {
+          let #(next, xs) = list.map_fold(args, work, expr)
+          #(next, core.Expr(at, t, core.Direct(name, xs)))
+        }
+      }
+    }
     core.Direct(name, args) -> {
       let #(next, xs) = list.map_fold(args, work, expr)
       case lower_call(next, at, name, xs) {

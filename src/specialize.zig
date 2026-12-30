@@ -1596,28 +1596,34 @@ const Instance = struct {
         params: List(m.Param) = .empty,
         initial: List(Expr) = .empty,
         recur: List(Expr) = .empty,
-
-        fn invoke(loop: *Fold, inst: *Instance, c: *Check, callback: Expr, inputs: []const Expr) Error!Expr {
-            const use = inst.f.uses.get(callback).?;
-            const loc = callback.loc;
-            const sig = try c.substitute(use.sig, &inst.sub, true);
-            if (callback.data == .name) {
-                const name = try inst.callee(c, loc, callback.data.name, use, sig);
-                return c.node(loc, .{ .call = .{ .name = name, .args = try c.a.dupe(Expr, inputs) } });
-            }
-            const lifted = try inst.lift(c, callback, use, sig, &.{});
-            const args = try c.a.alloc(Expr, use.captures.len + inputs.len);
-            for (use.captures, 0..) |v, i| {
-                const name = try fmt(c.a, "0env{d}", .{loop.params.items.len});
-                try loop.params.append(c.a, .{ .loc = loc, .name = name, .ty = lifted.params[i].ty });
-                try loop.initial.append(c.a, try c.node(loc, .{ .name = v.name }));
-                args[i] = try c.node(loc, .{ .name = name });
-                try loop.recur.append(c.a, args[i]);
-            }
-            @memcpy(args[use.captures.len..], inputs);
-            return c.node(loc, .{ .call = .{ .name = lifted.name, .args = args } });
-        }
     };
+
+    fn invoke(inst: *Instance, c: *Check, worker: ?*Fold, callback: Expr, inputs: []const Expr) Error!Expr {
+        const use = inst.f.uses.get(callback).?;
+        const loc = callback.loc;
+        const sig = try c.substitute(use.sig, &inst.sub, true);
+        if (callback.data == .name) {
+            const name = try inst.callee(c, loc, callback.data.name, use, sig);
+            return c.node(loc, .{ .call = .{ .name = name, .args = try c.a.dupe(Expr, inputs) } });
+        }
+        const lifted = try inst.lift(c, callback, use, sig, &.{});
+        const args = try c.a.alloc(Expr, use.captures.len + inputs.len);
+        for (use.captures, 0..) |v, i| {
+            // A variant branch is still in the caller's lexical scope.
+            // Only a recursive worker needs to forward its environment.
+            const loop = worker orelse {
+                args[i] = try c.node(loc, .{ .name = v.name });
+                continue;
+            };
+            const name = try fmt(c.a, "0env{d}", .{loop.params.items.len});
+            try loop.params.append(c.a, .{ .loc = loc, .name = name, .ty = lifted.params[i].ty });
+            try loop.initial.append(c.a, try c.node(loc, .{ .name = v.name }));
+            args[i] = try c.node(loc, .{ .name = name });
+            try loop.recur.append(c.a, args[i]);
+        }
+        @memcpy(args[use.captures.len..], inputs);
+        return c.node(loc, .{ .call = .{ .name = lifted.name, .args = args } });
+    }
 
     fn fold(inst: *Instance, c: *Check, e: Expr, sig: Ty) Error!?Expr {
         const args = e.data.call.args;
@@ -1656,11 +1662,11 @@ const Instance = struct {
         const acc = try c.node(loc, .{ .name = "0acc" });
         const head = try c.node(loc, .{ .name = "0head" });
         try loop.recur.appendSlice(c.a, &.{ try c.node(loc, .{ .name = "0tail" }), acc });
-        const value = if (mapper) |f| try loop.invoke(inst, c, f, &.{head}) else head;
+        const value = if (mapper) |f| try inst.invoke(c, &loop, f, &.{head}) else head;
         const item = try c.node(loc, .{ .name = "0item" });
-        const step = try loop.invoke(inst, c, args[args.len - 1], &.{ acc, item });
+        const step = try inst.invoke(c, &loop, args[args.len - 1], &.{ acc, item });
         const next = if (predicate) |f| blk: {
-            const keep = try loop.invoke(inst, c, f, &.{item});
+            const keep = try inst.invoke(c, &loop, f, &.{item});
             break :blk try c.node(loc, .{ .match = .{ .value = keep, .arms = try c.a.dupe(m.Arm, &.{
                 .{ .pattern = .{ .loc = loc, .data = .{ .name = "True" } }, .body = step },
                 .{ .pattern = .{ .loc = loc, .data = .{ .name = "False" } }, .body = acc },
@@ -1681,6 +1687,106 @@ const Instance = struct {
         }) } });
         try c.scopes[inst.f.mod].output.append(c.a, .{ .loc = loc, .name = name, .public = false, .params = loop.params.items, .result = result, .body = body });
         return try c.node(loc, .{ .call = .{ .name = name, .args = loop.initial.items } });
+    }
+
+    // Keep the constraints on both Result fields even when fusion removes
+    // the library signature that supplied the type of the unused field.
+    fn typed(c: *Check, loc: Loc, t: Ty, value: Expr) Error!Expr {
+        return c.node(loc, .{ .block = try c.a.dupe(m.Statement, &.{.{
+            .loc = loc,
+            .binding = null,
+            .ty = try c.ref(loc, t),
+            .value = value,
+        }}) });
+    }
+
+    // Chen & Parreaux, https://arxiv.org/abs/2410.02232 §§2.1, 2.3:
+    // cancel a constructor with its immediate consumer. Maps preserve the
+    // tag, so one case suffices. Build each arm inside-out, without moving
+    // any callback body across another or assuming arbitrary `use` is linear.
+    fn chain(inst: *Instance, c: *Check, e: Expr, sig: Ty, target: *Function, option: bool) Error!?Expr {
+        const op = target.decl.name;
+        const unwrap = eq(op, "unwrap");
+        const lazy = eq(op, "lazy_unwrap");
+        const recover = eq(op, "try_recover");
+        const bind = recover or eq(op, "try") or eq(op, "then");
+        const maps = eq(op, "map") or eq(op, "map_error");
+        if (!maps and !unwrap and !lazy and !bind) return null;
+        const last = e.data.call.args[1];
+        if (unwrap) {
+            // The eager fallback normally runs on both paths. Never move a
+            // computation into just the missing arm, even if it looks pure.
+            switch (last.data) {
+                .int, .float, .string => {},
+                .name => if (inst.f.uses.contains(last)) return null,
+                else => return null,
+            }
+        } else if (last.data != .lambda and !try inst.direct(c, last)) return null;
+
+        var input = if (maps) e else e.data.call.args[0];
+        var stages: List(Expr) = .empty;
+        while (input.data == .call) {
+            const use = inst.f.uses.get(input) orelse break;
+            const f = use.target orelse break;
+            if (f.mod != target.mod or (!eq(f.decl.name, "map") and !eq(f.decl.name, "map_error"))) break;
+            const cb = input.data.call.args[1];
+            if (cb.data != .lambda and !try inst.direct(c, cb)) break;
+            try stages.append(c.a, input);
+            input = input.data.call.args[0];
+        }
+        if (stages.items.len == 0 or (maps and stages.items.len == 1)) return null;
+        const loc = e.loc;
+        const source = (try c.substitute(inst.f.uses.get(stages.getLast()).?.sig, &inst.sub, true)).args[0];
+        const payload = try c.node(loc, .{ .name = "0payload" });
+        var values = [2]Expr{ payload, payload };
+        while (stages.pop()) |stage_expr| {
+            const f = inst.f.uses.get(stage_expr).?.target.?;
+            const side = @intFromBool(eq(f.decl.name, "map_error"));
+            values[side] = try inst.invoke(c, null, stage_expr.data.call.args[1], &.{values[side]});
+        }
+        const arms = try c.a.alloc(m.Arm, 2);
+        var known: ?Expr = null;
+        for (arms, values, 0..) |*arm, value, i| {
+            const empty = option and i == 1;
+            const tag: Str = if (option) (if (empty) "None" else "Some") else (if (i == 0) "Ok" else "Error");
+            const ctor = if (option) try fmt(c.a, "0:flint/option.{s}", .{tag}) else tag;
+            const name = if (option) try c.ctorRef(loc, ctor, source) else ctor;
+            const field = m.Pattern{ .loc = loc, .data = .{ .name = payload.data.name } };
+            arm.pattern = if (empty) .{ .loc = loc, .data = .{ .name = name } } else .{ .loc = loc, .data = .{ .constructor = .{
+                .name = name,
+                .args = try c.a.dupe(m.Pattern, &.{field}),
+            } } };
+            if (unwrap or lazy) {
+                arm.body = value;
+                if (i == 1) {
+                    const fallback = if (lazy) try inst.invoke(c, null, last, &.{}) else try inst.expr(c, last);
+                    // map_error still runs when unwrap discards its result.
+                    arm.body = if (value == payload) fallback else try c.node(loc, .{ .block = try c.a.dupe(m.Statement, &.{
+                        .{ .loc = loc, .binding = null, .value = value },
+                        .{ .loc = loc, .binding = null, .value = fallback },
+                    }) });
+                }
+            } else if (bind and i == @intFromBool(recover)) {
+                arm.body = try inst.invoke(c, null, last, &.{value});
+            } else {
+                const out = if (option) try c.ctorRef(loc, ctor, sig.result()) else ctor;
+                arm.body = if (empty) try c.node(loc, .{ .name = out }) else try c.node(loc, .{ .call = .{ .name = out, .args = try c.a.dupe(Expr, &.{value}) } });
+            }
+            // A literal constructor's field must still run once, even if
+            // this branch ignores it. Keep both callbacks checked above.
+            if (empty and input.data == .name and eq(tagName(input.data.name) orelse "", tag)) known = arm.body;
+            if (!empty and input.data == .call and input.data.call.args.len == 1 and eq(tagName(input.data.call.name) orelse "", tag)) {
+                known = try c.node(loc, .{ .block = try c.a.dupe(m.Statement, &.{
+                    .{ .loc = loc, .binding = payload.data.name, .ty = try c.ref(loc, source.args[i]), .value = try inst.expr(c, input.data.call.args[0]) },
+                    .{ .loc = loc, .binding = null, .value = arm.body },
+                }) });
+            }
+        }
+        const result = known orelse try c.node(loc, .{ .match = .{
+            .value = try typed(c, loc, source, try inst.expr(c, input)),
+            .arms = arms,
+        } });
+        return try typed(c, loc, sig.result(), result);
     }
     // Maranget (2007), as in sema.covers: preserve each nested column
     // of the pattern matrix. Only replace generic constructor identities.
@@ -1718,6 +1824,10 @@ const Instance = struct {
                 if (use.returned_pipe) |block| return inst.expr(c, block);
                 const sig = try c.substitute(use.sig, &inst.sub, true);
                 if (use.target) |target| {
+                    const path = c.mods[target.mod].path;
+                    if ((eq(path, "<flint/result>") or eq(path, "<flint/option>")) and !std.mem.startsWith(u8, c.mods[inst.f.mod].name, "flint/")) {
+                        if (try inst.chain(c, e, sig, target, eq(path, "<flint/option>"))) |fused| return fused;
+                    }
                     if ((eq(target.decl.name, "fold") or eq(target.decl.name, "map_reduce")) and
                         eq(c.mods[target.mod].path, "<flint/list>") and !std.mem.startsWith(u8, c.mods[inst.f.mod].name, "flint/"))
                     {
