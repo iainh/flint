@@ -421,3 +421,9 @@ xvfb-run -a python3 bench/clean.py zig-out/bin/flint --tiles
 ```
 
 See the [tile measurements](bench/tiles.md) and [earlier backend comparison](bench/backends.md) for timings and executable sizes.
+
+## Licence
+
+Flint uses the [Apache License 2.0 with LLVM Exceptions](LICENSE) (`Apache-2.0 WITH LLVM-exception`).
+
+You can choose your own licence for programs you write in Flint. If the compiler embeds parts of Flint’s runtime or standard library in your binary, you can distribute that binary without including Flint’s licence or notices for those embedded parts. Third-party dependencies retain their own licence terms.
