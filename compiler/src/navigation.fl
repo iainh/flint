@@ -242,8 +242,8 @@ fn definition(layout: spans.Layout, at: syntax.Loc, id: String, name: String, ki
   Site(id, selection, Definition(name, kind, spans.extent(layout, at, selection), spans.docs(layout, at), False), t, dict.new(key.string()))
 }
 
-fn file(uri: String, text: String, m: syntax.Module, index: headers.Index) -> File {
-  case m { syntax.Module(owner, imports, data, functions) -> {
+fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved) -> File {
+  case solved_types { check.Solved(index, saved) -> case m { syntax.Module(owner, imports, data, functions) -> {
     let layout = spans.read(text)
     let scope = case headers.scope(owner, imports) { Ok(s) -> s _ -> headers.Scope(owner, dict.new(key.string())) }
     let ctx = Context(scope, layout, "", dict.new(key.int()))
@@ -256,7 +256,12 @@ fn file(uri: String, text: String, m: syntax.Module, index: headers.Index) -> Fi
         list.fold(fields, [ctor, ..sites], fn(a, x) { ref(ctx, a, x) })
       } } })
     } } })
-    let checked = check.partial(index, scope, functions)
+    // Cached modules and inferred interfaces already have their bodies.
+    // Do not recheck them against their own solved inference variables.
+    let checked = case check.ordered([m], saved) {
+      [] -> check.partial(index, scope, functions)
+      _ -> saved
+    }
     let sites = list.fold(functions, types, fn(acc, f) { case f { syntax.Function(at, name, _, _, ps, ret, body) -> {
       let id = headers.qualify(owner, name)
       let fun = dict.get(checked, id)
@@ -273,12 +278,12 @@ fn file(uri: String, text: String, m: syntax.Module, index: headers.Index) -> Fi
       visit(local, parameters(local, start, ps, ts), body)
     } } })
     case layout { spans.Layout(_, _, _, folds) -> File(uri, owner, list.reverse(sites), folds) }
-  } }
+  } } }
 }
 
 // Keep a single revision per root. A file owns its sites and refers to
 // other modules by qualified name, never by a position in another file.
-pub type Snapshot { Snapshot(String, List(editor.Document), Dict(String, editor.Document), Result(headers.Index, String), List(File)) }
+pub type Snapshot { Snapshot(String, List(editor.Document), Dict(String, editor.Document), Result(check.Solved, String), List(File)) }
 
 pub fn project(root: String, cache: editor.Cache, stdlib: List(syntax.Module), previous: Result(Snapshot, Nil)) -> Snapshot {
   let docs = editor.documents(cache)
@@ -312,9 +317,12 @@ pub fn project(root: String, cache: editor.Cache, stdlib: List(syntax.Module), p
   Snapshot(root, docs, current, index, kept)
 }
 
-fn materialize(root: String, d: editor.Document, index: Result(headers.Index, String)) -> File {
+fn materialize(root: String, d: editor.Document, index: Result(check.Solved, String)) -> File {
   case d { editor.Document(name, text, m) -> {
-    let env = case index { Ok(i) -> i _ -> headers.Index(dict.new(key.string()), dict.new(key.string())) }
+    let env = case index {
+      Ok(i) -> i
+      _ -> check.Solved(headers.Index(dict.new(key.string()), dict.new(key.string())), dict.new(key.string()))
+    }
     file(editor_path.encode(path.join(root, name)), text, m, env)
   } }
 }
@@ -349,12 +357,16 @@ pub fn search(snapshot: Snapshot, owner: String) -> Snapshot {
 }
 
 @native_only pub fn library(root: String, modules: List(syntax.Module)) -> List(File) {
-  case headers.build(modules) {
+  let checked = case headers.build(modules) {
+    Error(e) -> Error(e)
+    Ok(index) -> check.bodies(index, modules, dict.new(key.string()), True)
+  }
+  case checked {
     Error(_) -> []
-    Ok(index) -> list.fold(modules, [], fn(acc, m) { case m { syntax.Module(owner, _, _, _) -> {
+    Ok(env) -> list.fold(modules, [], fn(acc, m) { case m { syntax.Module(owner, _, _, _) -> {
       let source = path.join(path.join(root, "src"), string.concat(path.basename(owner), ".fl"))
       case fs.read(source) {
-        Ok(data) -> case bytes.to_string(data) { Ok(text) -> [file(editor_path.encode(source), text, m, index), ..acc] _ -> acc }
+        Ok(data) -> case bytes.to_string(data) { Ok(text) -> [file(editor_path.encode(source), text, m, env), ..acc] _ -> acc }
         Error(_) -> acc
       }
     } } })

@@ -208,6 +208,41 @@ pub fn main() -> Nil {
 ''')
         self.build(FRONT, project, 'probe', [(b'', 0, b'no\nno\nyes\n7\nyes\nsrc/main.fl\n', b'')])
 
+    def test_inferred_public_functions(self):
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/values.fl').write_text('''pub fn apply(x, f) { f(x) }
+pub fn last(xs, fallback) {
+  case xs { [] -> fallback [x, ..rest] -> last(rest, x) }
+}
+pub fn empty() { [] }
+''')
+                (project / 'src/main.fl').write_text('''import values
+import flint/io
+import flint/int
+import flint/list
+import flint/result
+import flint/bool
+import flint/string
+pub fn main() {
+  io.println(values.apply(values.last([1, -7], 0), int.to_string))
+  io.println(values.apply(values.last(values.empty(), "áb"), string.reverse))
+  io.println_int(values.last(values.empty(), int.clamp(2, 10, 5)))
+  io.println(string.append(string.drop_start("ábc", 1), string.drop_end("xy", 1)))
+  let first = list.find([2, 3, 0], fn(n) { 6 / n == 2 })
+  io.println_int(result.unwrap(first, -1))
+  io.println(values.last(list.repeat("ok", 2), "bad"))
+  io.println_int(result.unwrap(int.parse("-17") |> result.map(int.absolute_value) |> result.try(int.remainder(_, 5)), -1))
+  io.println_int(result.unwrap(int.remainder(5, 0), 9))
+  io.println(bool.to_string(case int.parse("bad") { Error(Nil) -> True _ -> False }))
+  let n = int.random(7)
+  io.println(bool.to_string(n >= 0 && n < 7))
+}
+''')
+                expected = '-7\nbá\n5\nbcx\n3\nok\n2\n9\nTrue\nTrue\n'.encode()
+                self.build(compiler, project, 'probe', [(b'', 0, expected, b'')])
+
     def test_echo(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):

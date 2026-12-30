@@ -345,7 +345,8 @@ const Check = struct {
                         .read_line, .parse => {
                             const t = c.p.types[ty];
                             const ok: Ty = if (b == .parse) m.int else m.string;
-                            if (!std.mem.eql(u8, t.name, "Result") or t.variants.len != 2 or !std.mem.eql(Ty, t.variants[0], &.{ok}) or !std.mem.eql(Ty, t.variants[1], &.{m.string})) return invalid;
+                            const err: Ty = if (b == .parse) m.nil else m.string;
+                            if (!std.mem.eql(u8, t.name, "Result") or t.variants.len != 2 or !std.mem.eql(Ty, t.variants[0], &.{ok}) or !std.mem.eql(Ty, t.variants[1], &.{err})) return invalid;
                         },
                         .print, .println, .eprintln => if (ty != m.nil) return invalid,
                         .to_string, .concat => if (ty != m.string) return invalid,

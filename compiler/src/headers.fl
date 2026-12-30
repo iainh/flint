@@ -167,31 +167,31 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
   }
 }
 
-fn annotation(ctx: Context, a: syntax.Annotation, id: String, at: syntax.Loc, public: Bool) -> Result(core.Ty, String) {
+fn annotation(ctx: Context, a: syntax.Annotation, id: String, at: syntax.Loc, required: Bool) -> Result(core.Ty, String) {
   case a {
     syntax.Explicit(t) -> ref(ctx, t)
-    syntax.Inferred -> case public {
-      True -> case ctx { Context(scope, _, _) -> Error(issue(scope, at, "public functions require complete signatures")) }
+    syntax.Inferred -> case required {
+      True -> case ctx { Context(scope, _, _) -> Error(issue(scope, at, "external functions require complete signatures")) }
       False -> Ok(core.Var(id))
     }
   }
 }
 
-pub fn signature(index: Index, scope: Scope, at: syntax.Loc, prefix: String, public: Bool, ps: List(syntax.Param), ret: syntax.Annotation) -> Result(core.Ty, String) {
+pub fn signature(index: Index, scope: Scope, at: syntax.Loc, prefix: String, required: Bool, ps: List(syntax.Param), ret: syntax.Annotation) -> Result(core.Ty, String) {
   case index { Index(data, _) -> {
     let ctx = Context(scope, data, Error(Nil))
-    use args <- result.try(parameters(ctx, prefix, public, ps, 0))
-    use t <- result.try(annotation(ctx, ret, string.concat(prefix, "out"), at, public))
+    use args <- result.try(parameters(ctx, prefix, required, ps, 0))
+    use t <- result.try(annotation(ctx, ret, string.concat(prefix, "out"), at, required))
     Ok(core.Fn(args, t))
   } }
 }
 
-fn parameters(ctx: Context, prefix: String, public: Bool, ps: List(syntax.Param), i: Int) -> Result(List(core.Ty), String) {
+fn parameters(ctx: Context, prefix: String, required: Bool, ps: List(syntax.Param), i: Int) -> Result(List(core.Ty), String) {
   case ps {
     [] -> Ok([])
     [syntax.Param(at, _, _, _, a), ..rest] -> {
-      use t <- result.try(annotation(ctx, a, string.concat(prefix, int.to_string(i)), at, public))
-      use tail <- result.try(parameters(ctx, prefix, public, rest, i + 1))
+      use t <- result.try(annotation(ctx, a, string.concat(prefix, int.to_string(i)), at, required))
+      use tail <- result.try(parameters(ctx, prefix, required, rest, i + 1))
       Ok([t, ..tail])
     }
   }
@@ -256,11 +256,12 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
       True -> Ok(index)
       False -> case functions {
         [] -> Ok(index)
-        [syntax.Function(at, name, public, _, ps, ret, _), ..rest] -> case upper(name) {
+        [syntax.Function(at, name, public, _, ps, ret, body), ..rest] -> case upper(name) {
           True -> Error(issue(scope, at, "function names cannot start with an uppercase letter"))
           False -> {
             let id = qualify(owner, name)
-            use t <- result.try(signature(index, scope, at, "?" |> string.concat(id) |> string.concat(":"), public, ps, ret))
+            let required = case body { syntax.Block(_, []) -> True _ -> False }
+            use t <- result.try(signature(index, scope, at, "?" |> string.concat(id) |> string.concat(":"), required, ps, ret))
             use next <- result.try(declare(index, scope, at, name, Value(public, Function(id), t)))
             declarations(next, scope, [], rest, False)
           }

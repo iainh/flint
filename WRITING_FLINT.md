@@ -677,7 +677,7 @@ fn parse_minimum(line: String) -> Result(Int, String) {
 }
 ```
 
-`result.map_error` replaces the parser’s error message and leaves a successful result alone. `result.try` calls `check_minimum` only when it gets `Ok(n)`. If it gets an error, it returns that error unchanged.
+`result.map_error` turns the parser’s `Error(Nil)` into an error with a message and leaves a successful result alone. `result.try` calls `check_minimum` only when it gets `Ok(n)`. If it gets an error, it returns that error unchanged.
 
 Which inputs reach `check_minimum`? Make a prediction, then run the same three commands from [Error handling](#error-handling).
 
@@ -689,12 +689,12 @@ Which inputs reach `check_minimum`? Make a prediction, then run the same three c
 
 ### Does the order matter?
 
-Swap the two lines that start with `|>` in `parse_minimum`. Try `-5` and `ninety` again. Which message changed?
+Swap the two lines that start with `|>` in `parse_minimum`. Run `flint check`. Why does it reject the change?
 
 <details>
 <summary>Check your answer</summary>
 
-Both inputs now give `Enter a whole number of minutes.` With `result.map_error` last, it replaces errors from `check_minimum` as well as errors from `int.parse`. Move it back before `result.try` to keep the more precise message for negative numbers.
+`result.try` needs the same error type on both sides. `int.parse` returns `Error(Nil)` on failure, while `check_minimum` returns an error with a `String`. Move `result.map_error` back before `result.try` so the types match.
 
 </details>
 

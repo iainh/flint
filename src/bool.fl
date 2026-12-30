@@ -1,0 +1,3 @@
+@no_suspend pub fn to_string(value: Bool) -> String {
+  case value { True -> "True" False -> "False" }
+}

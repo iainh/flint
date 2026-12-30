@@ -1,10 +1,12 @@
 # Gleam compatibility
 
-Both compilers now build and run **19/19 focused examples** for 0.20.0. The [runner](tests/gleam.py) supplies public return types and translates library imports. It checks the native results against expected values. Flint only reads `.fl` files.
+Both compilers build and run **19/19 focused examples** for 0.20.0 and accept **27/63 complete tour lessons**. The [runner](tests/gleam.py) translates `gleam/` imports to `flint/` and leaves public signatures alone. Flint only reads `.fl` files.
 
-Both compilers accept **19/63 complete tour lessons** with those adaptations, up from five before `echo`. The tour runner checks source acceptance only. In a separate execution comparison, all 14 newly accepted lessons produced the same stdout and stderr as Gleam 1.20.0 on JavaScript after removing terminal colour codes and normalizing the filename extension. The comparison discarded `main`’s return value.
+The tour runner checks source acceptance only. Of the eight lessons added since `echo`, *Ints*, *Bools*, *Pipelines*, *List module* and *Result module* also matched Gleam 1.20.0 on JavaScript in a separate execution comparison. We compared stdout and stderr after stripping terminal colours and normalizing the filename extension, discarding `main`’s return value.
 
-The remaining 44 lessons include three that stop at `int.random`: *Case expressions*, *Multiple subjects* and *Alternative patterns*. Other first errors include `int.max`, `bool`, `string.drop_start`, `list.find` and `dict.from_list`.
+*Case expressions*, *Multiple subjects* and *Alternative patterns* use `int.random`. In 100 runs per lesson per compiler, every draw was in range, every possible input occurred and each branch printed the expected message.
+
+Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. The remaining 36 lessons include selective imports, labelled arguments, floats, records and `dict.from_list`.
 
 ## Historical audit: Flint 0.19.4
 
@@ -12,7 +14,7 @@ Flint 0.19.4 accepted **five of 63 complete lessons** from the [Gleam language t
 
 The 58 rejected lessons don’t represent 58 missing features. For example, Flint accepts recursive functions, but the recursion lesson stops at `echo`. That was the first diagnostic in 14 lessons.
 
-## The runner adapts two intentional differences
+## The historical audit used two adaptations
 
 1. In 26 lessons, the runner changes `import gleam/` to `import flint/`. It preserves function names and calls, so a missing API still counts as a gap. For example, `list.fold` checks, but `list.filter` and `result.map` don’t.
 2. The runner uses `gleam export package-interface` to fill in missing public return types on 61 `main` functions and two helpers. The tour already annotates public parameters. Only 13 of the 63 missing return types are `Nil`.
@@ -131,7 +133,7 @@ From the Flint repository, run these commands with Gleam on `PATH`. Gleam needs 
 zig build -Doptimize=fast
 git clone https://github.com/gleam-lang/language-tour ../language-tour
 git -C ../language-tour checkout c033cc1fd8dbcad321e94011fa8faf5346fb5395
-python3 tests/gleam.py zig-out/bin/flint --gleam "$(command -v gleam)" --tour ../language-tour --strict
+python3 tests/gleam.py zig-out/bin/flint --gleam "$(command -v gleam)" --annotate --tour ../language-tour --strict
 ```
 
 Strict mode exits with status 1 for any rejected lesson. Omit `--strict` to report rejections as gaps. Omit `--tour ../language-tour` to run the [19 focused examples](tests/gleam.py) instead. Gleam accepted all 19 and Flint accepted five. Another 48 one-off probes isolated features that the originals combined, such as positional versus named construction. Gleam accepted all 48 and Flint accepted 23. These are diagnostic samples, not additional lessons or an estimate of language coverage. The audit checks source acceptance, not generated code, runtime equivalence, warnings or every suggested edit in the lesson text.

@@ -1,0 +1,30 @@
+@no_suspend pub fn parse(text: String) -> Result(Int, Nil) {}
+@no_suspend pub fn to_string(value: Int) -> String {}
+@no_suspend pub fn random(limit: Int) -> Int {}
+
+@no_suspend pub fn max(a: Int, b: Int) -> Int {
+  case a > b { True -> a False -> b }
+}
+
+@no_suspend pub fn min(a: Int, b: Int) -> Int {
+  case a < b { True -> a False -> b }
+}
+
+@no_suspend pub fn clamp(value: Int, low: Int, high: Int) -> Int {
+  case low > high {
+    True -> max(high, min(value, low))
+    False -> max(low, min(value, high))
+  }
+}
+
+@no_suspend pub fn absolute_value(value: Int) -> Int {
+  case value < 0 { True -> 0 - value False -> value }
+}
+
+@no_suspend pub fn remainder(value: Int, divisor: Int) -> Result(Int, Nil) {
+  case divisor {
+    0 -> Error(Nil)
+    -1 -> Ok(0)
+    _ -> Ok(value % divisor)
+  }
+}

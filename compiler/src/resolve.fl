@@ -16,8 +16,8 @@ pub fn check(modules: List(syntax.Module), manifest: Manifest) -> Result(Nil, St
   let sources = list.fold(modules, dict.new(key.string()), fn(index, module) {
     case module { syntax.Module(name, imports, _, _) -> dict.insert(index, name, Pending(imports)) }
   })
-  // src/model.zig embedded_modules, plus the two intrinsic modules.
-  let builtins = ["args", "lookup", "task", "result", "set", "dict", "key", "list", "array",
+  // src/model.zig embedded_modules, plus io.
+  let builtins = ["args", "bool", "lookup", "task", "result", "set", "dict", "key", "list", "array",
     "fs", "process", "path", "bytes", "string", "writer", "io", "int"]
   let index = list.fold(builtins, sources, fn(acc, name) {
     dict.insert(acc, string.concat("flint/", name), Done)

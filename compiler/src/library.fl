@@ -8,7 +8,7 @@ import lexer
 import parser
 import syntax
 
-// src/sema.zig supplies io and int without source files. Parsing their
+// src/sema.zig supplies io without a source file. Parsing its
 // signatures here lets ordinary name resolution and inference check calls.
 fn declarations(name: String, text: String) -> Result(syntax.Module, String) {
   parser.library(name, lexer.scan(bytes.from_string(text)))
@@ -45,15 +45,13 @@ fn builtins() -> Result(syntax.Module, String) {
 
 @native_only pub fn load(root: String, modules: List(syntax.Module)) -> Result(List(syntax.Module), String) {
   use data <- result.try(builtins())
-  use numbers <- result.try(declarations("int", "@no_suspend pub fn parse(text: String) -> Result(Int, String) {}
-    @no_suspend pub fn to_string(value: Int) -> String {}"))
   use output <- result.try(declarations("io", "pub fn read_line() -> Result(String, String) {}
     pub fn print(text: String) -> Nil {}
     pub fn println(text: String) -> Nil {}
     pub fn eprintln(text: String) -> Nil {}
     pub fn println_int(value: Int) -> Nil {}"))
-  read(path.join(root, "src"), ["args", "array", "bytes", "dict", "fs", "key", "list", "path",
-    "process", "result", "set", "string", "task", "writer"], [data, numbers, output, ..modules])
+  read(path.join(root, "src"), ["args", "array", "bool", "bytes", "dict", "fs", "int", "key", "list", "path",
+    "process", "result", "set", "string", "task", "writer"], [data, output, ..modules])
 }
 
 fn read(dir: String, names: List(String), modules: List(syntax.Module)) -> Result(List(syntax.Module), String) {

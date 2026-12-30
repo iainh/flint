@@ -10,7 +10,7 @@ Sections 1–10 contain the [original proposal](https://ampcode.com/threads/T-01
 
 The language rules, memory model, compiler architecture, runtime and milestones are proposals, not settled decisions. The code and commands illustrate how Flint could work. Section 1 reports results from other projects. Sections 6 and 11–24 record experiments with existing tools, libraries and small prototypes. Section 7 gives proposed targets and sample timing reports. **None of these figures measure Flint.**
 
-**For implementation, follow the [release roadmap](ROADMAP.md) and sections 11–24 where they differ from the original proposal.** Section 10's milestones are historical. Start with runnable native programs and ordinary links. Verify incremental compilation against clean builds before considering [executable patching](#each-executable-needs-its-own-history). It remains optional. [Integer checks](#compare-backends-at-arithmetic-boundaries) apply in both build modes. All public functions, including `main` and tests, need complete signatures. See the current [SQLite](#a-serial-sqlite-query-returns-owned-text) and [clock](#forward-services-when-the-callback-runs) examples.
+**For implementation, follow the [release roadmap](ROADMAP.md) and sections 11–24 where they differ from the original proposal.** Section 10's milestones are historical. Start with runnable native programs and ordinary links. Verify incremental compilation against clean builds before considering [executable patching](#each-executable-needs-its-own-history). It remains optional. [Integer checks](#compare-backends-at-arithmetic-boundaries) apply in both build modes. Public functions, including `main`, can omit parameter and return types. See the current [SQLite](#a-serial-sqlite-query-returns-owned-text) and [clock](#forward-services-when-the-callback-runs) examples.
 
 ---
 
@@ -346,10 +346,10 @@ We can eliminate entire categories of compiler work through language design.
 | Local type inference | Yes |
 | Exhaustive pattern matching | Yes |
 | Parametric polymorphism | Yes |
-| Explicit public function signatures | Required |
+| Explicit public function signatures | Optional |
 | Private function signatures | Inferred where possible |
 
-Requiring public function signatures is one deliberate departure from Gleam.
+Explicit signatures let callers check against a declaration before its body is available.
 
 Consider:
 
@@ -363,7 +363,7 @@ A compiler can understand the interface of this function without reading its imp
 
 Changing `13` to `15` does not require callers to be type-checked again.
 
-That one constraint simplifies parallel compilation, incremental compilation, documentation generation and editor tooling.
+Without annotations, solve the function’s recursive group first. Importers depend on that inferred interface, so a body edit can invalidate callers even if the declaration is unchanged.
 
 ### Generics need particular attention
 
@@ -804,7 +804,7 @@ The test case is `calculate_tax` from section 5. Change the rate from 13% to 15%
 
 ### What makes a caller reusable
 
-Derive public interfaces from explicit signatures. Callers can start checking as soon as the compiler resolves a declaration. A body that returns a `String` where it promised an `Int` fails the build in the callee. For private functions, infer signatures together for each mutually recursive group, then publish each signature separately.
+Derive public interfaces from declared and inferred types. A body that returns a `String` where it promised an `Int` fails the build in the callee. Infer signatures together for each mutually recursive group, then publish each signature separately.
 
 As the OCaml experiment in section 11 showed, a stable signature alone doesn't protect the caller's machine code. In development, disable inlining and constant folding across independently cached functions, even within a module. If a caller embeds a constant, record its value as a dependency. For release builds, track any bodies the optimizer reads or rebuild the whole optimization unit.
 
@@ -1223,8 +1223,8 @@ We tested a local implementation of `map` in Gleam. It returned `["Ada"]` for th
 Check one declaration or [mutually recursive group](https://github.com/gleam-lang/gleam/blob/v1.19.2/compiler-core/src/analyse.rs#L284-L320) at a time:
 
 1. Resolve imports and register named types, parameter counts, constructors and labels. Reject alias cycles. Allow recursive named data with a finite representation, choosing indirection during layout.
-2. Require complete public signatures as proposed in section 5. Treat declared type variables as rigid inside the body. `pub fn id(x: a) -> a { x + 1 }` cannot silently specialize `a` to `Int`. Instantiate fresh flexible variables at call sites.
-3. Give private recursive functions provisional monomorphic signatures. Infer the group together, then generalize only variables that aren't free in the surrounding environment. Keep recursive calls at one instantiation initially and diagnose unsupported polymorphic recursion.
+2. Infer omitted types and treat declared type variables as rigid inside the body. `pub fn id(x: a) -> a { x + 1 }` cannot silently specialize `a` to `Int`. Instantiate fresh flexible variables at call sites.
+3. Give recursive functions provisional monomorphic signatures. Infer the group together, then generalize only variables that aren't free in the surrounding environment. Keep recursive calls at one instantiation initially and diagnose unsupported polymorphic recursion.
 4. Allocate unification variables per group and link each to a representative. Unify matching constructors and their arguments recursively. Reject a binding that contains itself, such as the infinite type required by `f(f)`. Keep the source reason for each constraint separately so simplifying links doesn't erase diagnostic information.
 5. Propagate known types into lambdas, patterns and calls. Defer unresolved field accesses until the available constraints settle. Ask for a receiver annotation if the type remains unknown.
 6. Check coverage before generating Core IR. A guarded arm can fail. `Ok(s) if s != ""` plus `Error(_)` still misses `Ok("")`. Gleam reported the missing family as `Ok(_)`. Flint should give a concrete example when it can construct one cheaply.

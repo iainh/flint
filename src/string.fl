@@ -2,6 +2,22 @@
 pub fn concat(a: String, b: String) -> String {}
 
 @no_suspend
+pub fn append(first: String, second: String) -> String {
+  concat(first, second)
+}
+
+// These operations count extended grapheme clusters, not bytes.
+// Non-positive counts leave the text unchanged.
+@no_suspend
+pub fn drop_start(text: String, count: Int) -> String {}
+
+@no_suspend
+pub fn drop_end(text: String, count: Int) -> String {}
+
+@no_suspend
+pub fn reverse(text: String) -> String {}
+
+@no_suspend
 pub fn byte_length(text: String) -> Int {}
 
 // Both ends of the byte range must fall on UTF-8 boundaries.

@@ -1,3 +1,7 @@
+@no_suspend pub fn unwrap(value: Result(a, e), fallback: a) -> a {
+  case value { Ok(x) -> x Error(_) -> fallback }
+}
+
 // DESIGN §15: neither combinator stores the callback. Its placement and
 // suspension requirements therefore apply directly to the calling context.
 pub fn try(value: Result(a, e), @noescape next: fn(a) -> Result(b, e)) -> Result(b, e) {

@@ -161,9 +161,11 @@ static void check_decimal(void) {
                   TEXT("9223372036854775808"), TEXT("-9223372036854775809")};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
         result = fl_parse(bad[i]);
-        assert(fl_tag(result) == 1);
+        assert(fl_tag(result) == 1 && fl_field(result, 0) == 0);
         fl_drop(result);
     }
+    assert(fl_int_random(0) == 0 && fl_int_random(1) == 0 && fl_int_random(-1) == -1);
+    assert(fl_int_random(INT64_MIN) < 0 && fl_int_random(INT64_MAX) >= 0);
 }
 
 static void check_lines(void) {

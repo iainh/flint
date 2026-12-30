@@ -335,11 +335,10 @@ const Check = struct {
         };
         return c.ty(name, args);
     }
-    fn signature(c: *Check, f: *Function, params: []const m.Param, res: ?m.TypeRef, public: bool) !Ty {
+    fn signature(c: *Check, f: *Function, params: []const m.Param, res: ?m.TypeRef) !Ty {
         const args = try c.a.alloc(Ty, params.len + 1);
         for (args, 0..) |*t, i| {
             const annotation_ref = if (i == params.len) res else params[i].ty;
-            if (public and annotation_ref == null) return c.d.fail(f.decl.loc, "public functions require complete signatures", .{});
             t.* = if (annotation_ref) |r| try c.annotation(f.mod, f, &.{}, r) else try c.atom("");
         }
         return c.ty("fn", args);
@@ -352,10 +351,6 @@ const Check = struct {
             if (eq(n, "read_line")) return c.ty("fn", &.{try c.ty("Result", &.{ str, str })});
             if (eq(n, "println_int")) return c.ty("fn", &.{ int, nil });
             if (eq(n, "println") or eq(n, "print") or eq(n, "eprintln")) return c.ty("fn", &.{ str, nil });
-        }
-        if (eq(path, "flint/int")) {
-            if (eq(n, "parse")) return c.ty("fn", &.{ str, try c.ty("Result", &.{ int, str }) });
-            if (eq(n, "to_string")) return c.ty("fn", &.{ int, str });
         }
         return c.d.fail(loc, "unknown function '{s}.{s}'", .{ path, n });
     }
@@ -823,7 +818,7 @@ const Body = struct {
                 return sig.result();
             },
             .lambda => |l| {
-                const sig = try c.signature(b.f, l.params, l.result, false);
+                const sig = try c.signature(b.f, l.params, l.result);
                 try b.lambdas.append(c.a, .{ .base = base });
                 try b.params(l.params, sig);
                 try c.unify(l.body.loc, sig.result(), try b.expr(l.body));
@@ -1158,7 +1153,7 @@ fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, 
             }
             const f = try a.create(Function);
             f.* = .{ .mod = i, .decl = decl, .sig = undefined };
-            f.sig = try c.signature(f, decl.params, decl.result, decl.public);
+            f.sig = try c.signature(f, decl.params, decl.result);
             if (editor) |base| {
                 f.polymorphic = f.sig.generic();
                 if (reuse) |mask| {
@@ -1176,6 +1171,10 @@ fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, 
     for (functions.items) |f| {
         if (focus) |name| if (!eq(modules[f.mod].name, name)) continue;
         if (!f.done) try c.infer(f);
+        // A C ABI cannot depend on which Flint callers happen to exist,
+        // or on the Nil witness used for unused generic definitions.
+        if (f.decl.export_name != null and f.sig.generic())
+            return d.fail(f.decl.loc, "C exports require a concrete signature", .{});
     }
     if (inferred != null) return modules;
     // Enqueue before expanding, so recursive calls reuse their own instance.
@@ -1251,6 +1250,35 @@ test "editor replays closure, data and generic demands after earlier callers cha
         if (i != 0) try std.testing.expect(reuse.?[1] and editor.entries[1].plans[0] != null);
         const warm = try editor.lowerChanged(a, &d, &mods, files, reuse);
         try std.testing.expectEqualDeep(try lower(a, &d, &mods), warm);
+    }
+}
+
+test "changed inferred public result invalidates an unchanged caller" {
+    var editor: Editor = .{};
+    defer editor.clear();
+    const project = @import("project.zig");
+    const sema = @import("sema.zig");
+    var cache = @import("cache.zig").Cache.init(std.testing.io, false);
+    defer cache.deinit();
+    for ([_]Str{ "pub fn read() { 1 }", "pub fn read() { \"one\" }" }) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var d: m.Diagnostic = .{ .allocator = a };
+        const files: Files = &.{
+            .{ .path = "src/main.fl", .text = "import lib pub fn main() -> Int { lib.read() 0 }" },
+            .{ .path = "src/lib.fl", .text = source },
+            .{ .path = "src/other.fl", .text = "fn other() -> Int { 1 }" },
+        };
+        var mods: [3]m.Module = undefined;
+        for (files, &mods) |file, *mod| mod.* = try project.parseSource(a, &d, file.path, file.text);
+        const reuse = try editor.unchanged(a, &mods, files);
+        if (reuse) |mask| try std.testing.expect(!mask[0] and mask[2]);
+        const warm = try editor.lowerChanged(a, &d, &mods, files, reuse);
+        cache.begin(a);
+        const core = try sema.lowerCached(a, &d, warm, &cache);
+        try std.testing.expectEqualDeep(try sema.lower(a, &d, try lower(a, &d, &mods)), core);
+        try std.testing.expectEqualStrings("fl_main", cache.checks.items[0].symbol);
     }
 }
 
@@ -1363,6 +1391,7 @@ test "fresh module instances, rigid signatures and monomorphic locals" {
     for ([_]Str{
         "pub fn bad(x: a) -> a { x + 1 }",
         "pub fn bad(x: a) -> b { x }",
+        "@export(c, \"bad\") pub fn bad(x) { x } fn caller() { bad(1) }",
         "fn id(x) { x } fn bad() { let f = id f(1) f(\"s\") }",
         "fn bad() { let f = fn(x) { x } f(1) f(\"s\") }",
         "fn bad(x) { bad(Ok(x)) }",
@@ -1381,15 +1410,15 @@ test "list patterns specialize per element type without changing cached syntax" 
     const parse = @import("parser.zig").parse;
     const sema = @import("sema.zig");
     const lib = try parse(a, &d, "items", "items.fl",
-        \\pub fn first(xs: List(a), fallback: a) -> a {
-        \\  case xs { [] -> fallback [x, .._] -> x }
+        \\pub fn last(xs, fallback) {
+        \\  case xs { [] -> fallback [x, ..rest] -> last(rest, x) }
         \\}
     );
     const main = try parse(a, &d, "main", "main.fl",
         \\import items
-        \\pub fn main() -> Int {
-        \\  items.first([], "empty")
-        \\  case items.first([[1], []], []) { [] -> 0 [n, .._] -> n }
+        \\pub fn main() {
+        \\  items.last([], "empty")
+        \\  case items.last([[1], []], []) { [] -> 0 [n, .._] -> n }
         \\}
     );
     var cache = @import("cache.zig").Cache.init(std.testing.io, false);

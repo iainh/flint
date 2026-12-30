@@ -353,7 +353,9 @@ Press `gra` in Neovim or `Space a` in Helix for code actions. Both servers offer
 
 Use a `flint.toml` with a quoted `name` and optional `version`, as in [receipt](examples/receipt/flint.toml). Put `pub fn main() -> Int` or `pub fn main() -> Nil` in `src/main.fl`. An `Int` sets the process exit status. `Nil` means success. Import `src/shop/price.fl` as `import shop/price` and call its public functions as `price.name(...)`.
 
-Every public function needs parameter and return types. Module functions such as `pub fn id(x: a) -> a { x }` can take a different type at each call. A local `let f = id` fixes one type for `f`. Constructors take up to 64 positional fields. Match variants with `case`, including `Ok(value)` and `Error(reason)` for `Result`. The [receipt source](examples/receipt/src/main.fl) shows the I/O, integer and string modules.
+Flint infers omitted parameter and return types, including on public functions and `main`. Module functions such as `pub fn id(x) { x }` can take a different type at each call. A local `let f = id` fixes one type for `f`. Constructors take up to 64 positional fields. Match variants with `case`, including `Ok(value)` and `Error(reason)` for `Result`. The [receipt source](examples/receipt/src/main.fl) shows the I/O, integer and string modules.
+
+`int.parse` returns `Result(Int, Nil)`. Use `result.unwrap(int.parse(text), 0)` for a default or match `Error(Nil)` to report a problem. `string.drop_start`, `string.drop_end` and `string.reverse` count Unicode grapheme clusters, so combining accents stay with their letters. `string.byte_length` and `string.slice` still use bytes.
 
 Use `let #(code, path) = response` to unpack a tuple. A `let` pattern must match every possible value of its type. For patterns that can fail, use `case`:
 

@@ -46,6 +46,20 @@ int main(void) {
     error_nil(fl_string_slice(fl_copy(text), 9, 0));
     error_nil(fl_string_slice(fl_copy(text), 7, INT64_MAX));
 
+    Word clusters = TEXT("e\u0301👩🏽‍💻🇨🇦\r\n");
+    assert(fl_str_eq(fl_string_drop_start(fl_copy(clusters), 2), TEXT("🇨🇦\r\n")));
+    assert(fl_str_eq(fl_string_drop_end(fl_copy(clusters), 2), TEXT("e\u0301👩🏽‍💻")));
+    assert(fl_str_eq(fl_string_drop_start(fl_copy(clusters), INT64_MIN), fl_copy(clusters)));
+    assert(fl_str_eq(fl_string_drop_end(fl_copy(clusters), 0), fl_copy(clusters)));
+    assert(fl_str_eq(fl_string_drop_start(fl_copy(clusters), 4), TEXT("")));
+    assert(fl_str_eq(fl_string_drop_end(fl_copy(clusters), INT64_MAX), TEXT("")));
+    assert(fl_str_eq(fl_string_reverse(clusters), TEXT("\r\n🇨🇦👩🏽‍💻e\u0301")));
+    assert(fl_str_eq(fl_string_reverse(fl_copy(text)), TEXT("z🍁\0é")));
+    assert(fl_str_eq(fl_string_reverse(TEXT("stressed")), TEXT("desserts")));
+    assert(fl_str_eq(fl_string_reverse(TEXT("")), TEXT("")));
+    assert(fl_str_eq(fl_string_reverse(TEXT("각क्ष")), TEXT("क्ष각")));
+    assert(fl_str_eq(fl_string_drop_end(TEXT("🇨🇦🇺"), 1), TEXT("🇨🇦")));
+
     assert(fl_string_starts_with(fl_copy(text), TEXT("é\0")));
     assert(!fl_string_starts_with(fl_copy(text), TEXT("é\0x")));
     assert(fl_string_ends_with(fl_copy(text), TEXT("🍁z")));

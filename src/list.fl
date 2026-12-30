@@ -21,6 +21,27 @@ pub fn reverse(items: List(a)) -> List(a) {
   fold(items, [], fn(acc, item) { [item, ..acc] })
 }
 
+pub fn find(items: List(a), @noescape keep: fn(a) -> Bool) -> Result(a, Nil) {
+  case items {
+    [] -> Error(Nil)
+    [item, ..rest] -> case keep(item) {
+      True -> Ok(item)
+      False -> find(rest, keep)
+    }
+  }
+}
+
+@no_suspend pub fn repeat(item: a, times: Int) -> List(a) {
+  repeat_loop(item, times, [])
+}
+
+@no_suspend fn repeat_loop(item: a, times: Int, acc: List(a)) -> List(a) {
+  case times <= 0 {
+    True -> acc
+    False -> repeat_loop(item, times - 1, [item, ..acc])
+  }
+}
+
 pub fn filter(items: List(a), @noescape keep: fn(a) -> Bool) -> List(a) {
   filter_loop(items, keep, [])
 }

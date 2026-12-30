@@ -33,14 +33,14 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 }
 
 // Dependants precede dependencies so foreign.resolve can load the closure
-// of a project's imports in one pass. io and int are compiler intrinsics.
-pub const embedded_modules = .{ "args", "lookup", "task", "result", "set", "dict", "key", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };
+// of a project's imports in one pass. Only io has no source module.
+pub const embedded_modules = .{ "args", "bool", "int", "lookup", "task", "result", "set", "dict", "key", "list", "array", "fs", "process", "path", "bytes", "string", "writer" };
 
 // Only compiler-provided files can declare these word-ABI entry points.
 // A project's src/bytes.fl must never acquire the runtime's privileges.
 pub const runtime_modules = .{ "bytes", "string", "fs", "path", "process" };
 pub fn runtimeModule(path: Str) ?Str {
-    inline for (runtime_modules ++ .{ "args", "writer" }) |name| {
+    inline for (runtime_modules ++ .{ "args", "int", "writer" }) |name| {
         if (std.mem.eql(u8, path, "<flint/" ++ name ++ ">")) return name;
     }
     return null;

@@ -11,6 +11,7 @@ import groups
 import headers
 import syntax
 import unify
+import verify
 
 // DESIGN §15. Environments are lexical snapshots; constraints and the
 // supply of fresh names flow left to right, even between distinct arms.
@@ -462,9 +463,11 @@ fn functions(index: headers.Index, scope: headers.Scope, group: Set(String), ite
 
 // A recursive use sees the group's provisional signature. Outside the
 // group, instantiate only the solved signature, never its original holes.
-fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax.Function)), done: Dict(String, core.Fun), tolerant: Bool) -> Result(Dict(String, core.Fun), String) {
+pub type Solved { Solved(headers.Index, Dict(String, core.Fun)) }
+
+fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax.Function)), done: Dict(String, core.Fun), tolerant: Bool) -> Result(Solved, String) {
   case remaining {
-    [] -> Ok(done)
+    [] -> Ok(Solved(index, done))
     [items, ..rest] -> {
       let group = list.fold(items, set.new(key.string()), fn(names, item) {
         case item { syntax.Function(_, n, _, _, _, _, _) -> set.insert(names, n) }
@@ -491,24 +494,49 @@ fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax
 // contribute inferred signatures and local types to the editor.
 pub fn partial(index: headers.Index, scope: headers.Scope, items: List(syntax.Function)) -> Dict(String, core.Fun) {
   case infer(index, scope, groups.order(items), dict.new(key.string()), True) {
-    Ok(done) -> done
+    Ok(Solved(_, done)) -> done
     Error(_) -> dict.new(key.string())
   }
 }
 
-pub fn bodies(index: headers.Index, modules: List(syntax.Module), acc: List(core.Fun)) -> Result(List(core.Fun), String) {
-  case modules {
-    [] -> Ok(list.reverse(acc))
-    [syntax.Module(name, imports, _, items), ..rest] -> {
-      use scope <- result.try(headers.scope(name, imports))
-      use checked <- result.try(infer(index, scope, groups.order(items), dict.new(key.string()), False))
-      let next = list.fold(items, acc, fn(fs, item) {
-        case item { syntax.Function(_, n, _, _, _, _, _) -> case dict.get(checked, headers.qualify(name, n)) {
-          Ok(f) -> [f, ..fs]
-          Error(_) -> fs
+// A C export cannot rely on a caller or specialization's Nil default
+// to determine its ABI. Check the solved scheme before specialization.
+fn exports(scope: headers.Scope, items: List(syntax.Function), solved: Solved) -> Result(Solved, String) {
+  case items {
+    [] -> Ok(solved)
+    [syntax.Function(at, name, _, syntax.Attributes(_, _, syntax.Exported(_)), _, _, _), ..rest] -> case solved {
+      Solved(index, _) -> {
+        use value <- result.try(headers.lookup(index, scope, at, name))
+        case value { headers.Value(_, _, t) -> case verify.concrete(t) {
+          True -> exports(scope, rest, solved)
+          False -> Error(headers.issue(scope, at, "C exports require a concrete signature"))
         } }
-      })
-      bodies(index, rest, next)
+      }
     }
+    [_, ..rest] -> exports(scope, rest, solved)
   }
+}
+
+pub fn bodies(index: headers.Index, modules: List(syntax.Module), base: Dict(String, core.Fun), tolerant: Bool) -> Result(Solved, String) {
+  list.fold(groups.modules(modules, tolerant), Ok(Solved(index, base)), fn(acc, m) {
+    use solved <- result.try(acc)
+    case solved { Solved(current, done) -> case m { syntax.Module(name, imports, _, items) -> {
+      use scope <- result.try(headers.scope(name, imports))
+      use next <- result.try(infer(current, scope, groups.order(items), done, tolerant))
+      case tolerant { True -> Ok(next) False -> exports(scope, items, next) }
+    } } }
+  })
+}
+
+// Specialization and its incremental trace must retain project order,
+// independent of the order in which inferred interfaces were solved.
+pub fn ordered(modules: List(syntax.Module), checked: Dict(String, core.Fun)) -> List(core.Fun) {
+  list.fold_right(modules, [], fn(acc, m) { case m { syntax.Module(name, _, _, items) ->
+    list.fold_right(items, acc, fn(fs, item) {
+      case item { syntax.Function(_, n, _, _, _, _, _) -> case dict.get(checked, headers.qualify(name, n)) {
+        Ok(f) -> [f, ..fs]
+        Error(_) -> fs
+      } }
+    })
+  } })
 }

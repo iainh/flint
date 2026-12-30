@@ -179,8 +179,8 @@ pub fn main() -> Nil { show(4) show(-2) show(0) }
         for bad, reason in [
             ('fn unused() -> Int { True }', 'Int|Bool|type'),
             ('fn unused(b: Bool) -> Int { case b { True -> 1 } }', 'False|missing|exhaust|cover'),
-            ('pub fn bad(x) -> Int { x }', 'type|signature|annotation|expected'),
-            ('pub fn bad() { 1 }', 'return|signature|annotation|expected'),
+            ('pub fn bad(x) -> Int { x > 0 }', 'type mismatch'),
+            ('pub fn bad(x) { case x { True -> x + 1 False -> 0 } }', 'type mismatch'),
             ('fn unused() -> Int { 9223372036854775808 }', 'range|overflow|literal'),
         ]:
             with self.subTest(source=bad):

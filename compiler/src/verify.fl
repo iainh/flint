@@ -56,7 +56,7 @@ fn require(valid: Bool, why: String) -> Result(Nil, String) {
   case valid { True -> Ok(Nil) False -> Error(why) }
 }
 
-fn concrete(t: core.Ty) -> Bool {
+pub fn concrete(t: core.Ty) -> Bool {
   case t {
     core.Var(_) -> False
     core.Fn(args, ret) -> all_concrete([ret, ..args])

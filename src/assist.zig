@@ -37,8 +37,6 @@ const builtins = [_]Builtin{
     .{ .path = "flint/io", .name = "eprintln", .detail = "fn eprintln(value: String) -> Nil" },
     .{ .path = "flint/io", .name = "println_int", .detail = "fn println_int(value: Int) -> Nil" },
     .{ .path = "flint/io", .name = "read_line", .detail = "fn read_line() -> Result(String, String)" },
-    .{ .path = "flint/int", .name = "to_string", .detail = "fn to_string(value: Int) -> String" },
-    .{ .path = "flint/int", .name = "parse", .detail = "fn parse(value: String) -> Result(Int, String)" },
     .{ .path = "", .name = "Ok", .detail = "Ok(a) -> Result(a, e)" },
     .{ .path = "", .name = "Error", .detail = "Error(e) -> Result(a, e)" },
     .{ .path = "", .name = "True", .detail = "True: Bool" },
@@ -174,7 +172,7 @@ pub const Cursor = struct {
             return c.offer(items, alias, 9, path, null);
         }
         const auto = if (existing == null) path else null;
-        if (eq(path, "flint/io") or eq(path, "flint/int")) {
+        if (eq(path, "flint/io")) {
             for (builtins) |b| if (eq(path, b.path)) try c.offer(items, b.name, 3, b.detail, auto);
             return;
         }
@@ -209,7 +207,7 @@ pub const Cursor = struct {
         }
         var files = idx.files.iterator();
         while (files.next()) |entry| try c.module(&items, entry.key_ptr.*, entry.value_ptr.*);
-        inline for (m.embedded_modules ++ .{ "io", "int" }) |part| {
+        inline for (m.embedded_modules ++ .{"io"}) |part| {
             const path = "flint/" ++ part;
             if (!idx.files.contains(path)) try c.module(&items, path, null);
         }

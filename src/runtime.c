@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "rt.h"
+#include <errno.h>
+#include <sys/random.h>
 #include <inttypes.h>
 #include <stddef.h>
 #include <stdatomic.h>
@@ -452,7 +454,20 @@ Word fl_parse(Word string) {
     return fl_make(0, 1, 0, &value);
 invalid:
     fl_drop(string);
-    return error_result("invalid integer");
+    return fl_make(1, 1, 0, &(Word){0});
+}
+
+Word fl_int_random(Word limit) {
+    if (!limit) return 0;
+    uint64_t width = limit < 0 ? -(uint64_t)limit : (uint64_t)limit;
+    // Reject the incomplete bucket so every remainder has equal probability.
+    uint64_t sample;
+    do {
+        ssize_t n;
+        do n = getrandom(&sample, sizeof sample, 0); while (n < 0 && errno == EINTR);
+        if (n != sizeof sample) fl_trap("int.random", 0, 0, "random source unavailable");
+    } while (sample < -width % width);
+    return (limit < 0 ? limit : 0) + (Word)(sample % width);
 }
 
 Word fl_to_string(Word number) {

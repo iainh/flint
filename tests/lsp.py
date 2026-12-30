@@ -762,6 +762,21 @@ class LanguageServer(unittest.TestCase):
         self.send('textDocument/didSave', {'textDocument': {'uri': main.as_uri()}})
         self.diagnostics(main, 9, 'latest')
 
+    def test_inferred_dependency_edits(self):
+        main = self.src / 'main.fl'
+        middle = self.src / 'middle.fl'
+        leaf = self.src / 'leaf.fl'
+        main.write_text('import middle\npub fn main() -> Int { middle.value() + 1 }\n')
+        middle.write_text('import leaf\npub fn value() { leaf.value() }\n')
+        good = 'pub fn value() { 1 }\n'
+        self.open(leaf, 1, good)
+        self.diagnostics(leaf, 1)
+        self.change(leaf, 2, 'pub fn value() { True }\n')
+        self.diagnostics(main, None, 'type mismatch')
+        self.change(leaf, 3, good)
+        self.diagnostics(main, None)
+        self.diagnostics(leaf, 3)
+
     def test_dependency_edits(self):
         main = self.src / 'main.fl'
         middle = self.src / 'middle.fl'

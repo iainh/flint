@@ -90,7 +90,8 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String,
       use all <- result.try(library.load(root, modules))
       let loaded = stamp(timed)
       use declarations <- result.try(headers.build(all))
-      use generic <- result.try(check.bodies(declarations, all, []))
+      use solved <- result.try(check.bodies(declarations, all, dict.new(key.string()), False))
+      let generic = case solved { check.Solved(_, fs) -> check.ordered(all, fs) }
       let checked = stamp(timed)
       use index <- result.try(contracts.finish(contracts.empty(contracts.permits_tasks(all)), all, False))
       let contracted = stamp(timed)

@@ -238,7 +238,7 @@ fn finish(project: Project, changed: String, report: editor.Report, enabled: Boo
 
 fn edit(method: String, params: json.Value, file: String, uri: String, docs: List(Doc)) -> Result(List(Doc), Nil) {
   let doc = json.get(params, "textDocument")
-  let version = case json.get(doc, "version") { json.Number(s) -> int.parse(s) _ -> Error("") }
+  let version = case json.get(doc, "version") { json.Number(s) -> int.parse(s) _ -> Error(Nil) }
   case method {
     "textDocument/didOpen" -> case find(docs, file) {
       Ok(_) -> Error(Nil)

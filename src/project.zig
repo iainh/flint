@@ -170,7 +170,7 @@ pub const Snapshot = struct {
         }
         // External modules have no source edges. The compiler adds their
         // declarations after resolving the project's own modules.
-        inline for (m.embedded_modules ++ .{ "io", "int" }) |name| try ids.put("flint/" ++ name, modules.len);
+        inline for (m.embedded_modules ++ .{"io"}) |name| try ids.put("flint/" ++ name, modules.len);
         for (libraries) |lib| {
             try ids.put(try std.mem.concat(a, u8, &.{ "c/", lib.name }), modules.len);
             if (eql(u8, lib.name, "sqlite") or eql(u8, lib.name, "raylib")) {

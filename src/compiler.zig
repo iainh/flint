@@ -162,20 +162,23 @@ pub const Session = struct {
         if (bindings.tasks and self.library) return d.fail(.{ .path = "flint.toml", .line = 1, .column = 1 }, "flint/task requires an executable", .{});
         timer.next(&report.contracts_ns);
         try self.checkpoint();
-        // Check promises before specializing: a particular caller can have
+        // Check promises on the original declarations: a particular caller can have
         // fewer captures or effects than the public contract permits.
         // Imported C signatures and library permit policy are not determined
         // by the source graph. Keep those requests on the full path.
         const incremental = self.editor and self.cache_checks and !self.library and libs.len == 0;
         const reuse = if (incremental) try self.frontend.unchanged(a, bindings.modules, snapshot.files) else null;
         if (bindings.tasks) try @import("task_rights.zig").check(a, d, bindings.modules);
-        try @import("contracts.zig").checkChanged(a, d, bindings.modules, self.library, reuse);
+        if (!self.library) try @import("contracts.zig").checkChanged(a, d, bindings.modules, null, reuse);
         try self.checkpoint();
         timer.next(&report.specialize_ns);
         const modules = if (incremental)
             try self.frontend.lowerChanged(a, d, bindings.modules, snapshot.files, reuse)
         else
             try specialize.lower(a, d, bindings.modules);
+        // Only the export ABI comes from specialization. Check the original
+        // bodies and effect annotations, not the generated instances.
+        if (self.library) try @import("contracts.zig").check(a, d, bindings.modules, modules);
         try self.checkpoint();
         timer.next(&report.sema_ns);
         const core = try sema.check(a, d, modules, if (self.cache_checks) &self.cache else null, self.library);

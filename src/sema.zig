@@ -38,7 +38,7 @@ const Signature = struct { params: []const Ty, result: Ty, target: m.Target };
 
 // DESIGN §15: nominal identities stop unification at declaration boundaries.
 // Only Result is parametric in 0.1. Each Ok/Error introduces a fresh unknown
-// for the other payload; private function signatures are monomorphic.
+// for the other payload; specialized function signatures are monomorphic.
 const Node = union(enum) { named: Ty, unknown: Loc, link: Ty, result: [2]Ty };
 const Check = struct {
     a: A,
@@ -173,16 +173,14 @@ const Check = struct {
         if (n == .result) return one(c.a, n.result[k.tag]);
         return c.types.items[n.named].variants[k.tag];
     }
-    fn annotation(c: *Check, loc: Loc, ref: ?m.TypeRef, public: bool) !Ty {
+    fn annotation(c: *Check, loc: Loc, ref: ?m.TypeRef) !Ty {
         if (ref) |r| return c.typeRef(r);
-        if (public) return c.d.fail(loc, "public functions require complete signatures", .{});
         return c.node(.{ .unknown = loc });
     }
     fn builtin(c: *Check, loc: Loc, mod: Str, name: Str) !Signature {
         const b = std.meta.stringToEnum(m.Builtin, name) orelse return c.d.fail(loc, "unknown function '{s}.{s}'", .{ mod, name });
         const owner: Str = switch (b) {
-            .parse, .to_string => "flint/int",
-            .concat, .str_eq => "",
+            .parse, .to_string, .concat, .str_eq => "",
             else => "flint/io",
         };
         if (!eq(owner, mod)) return c.d.fail(loc, "unknown function '{s}.{s}'", .{ mod, name });
@@ -192,7 +190,7 @@ const Check = struct {
             .concat => &.{ m.string, m.string },
             else => &.{m.string},
         }, .result = switch (b) {
-            .read_line, .parse => try c.node(.{ .result = .{ if (b == .parse) m.int else m.string, m.string } }),
+            .read_line => try c.node(.{ .result = .{ m.string, m.string } }),
             .to_string, .concat => m.string,
             else => m.nil,
         } };
@@ -202,7 +200,7 @@ fn isBuiltinName(name: Str) bool {
     return eq(name, "Ok") or eq(name, "Error") or eq(name, "True") or eq(name, "False") or eq(name, "Nil");
 }
 fn isStd(name: Str) bool {
-    return eq(name, "flint/io") or eq(name, "flint/int");
+    return eq(name, "flint/io");
 }
 fn isCtor(name: Str) bool {
     const start = if (std.mem.findScalarLast(u8, name, '.')) |i| i + 1 else 0;
@@ -649,7 +647,7 @@ const Query = struct {
         try q.inputs.write(std.meta.activeTag(d.kind));
         switch (d.kind) {
             .function => |callee| {
-                // Monomorphic private unknowns can be constrained in either
+                // Monomorphic unknowns can be constrained in either
                 // direction, even by a later caller. Reuse the entire connected
                 // component or none of it. Annotated calls stop propagation.
                 if (try q.signature(c, callee)) queries[root(queries, i)].parent = root(queries, callee);
@@ -759,7 +757,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
     var c = Check{ .a = a, .d = d };
     for (primitives) |name| _ = try c.named(name);
     var main_loc = Loc{ .path = "src/main.fl", .line = 1, .column = 1 };
-    var has_main = false;
+    var main_index: ?u32 = null;
     // Allocate all nominal identities before resolving fields (recursive ADTs).
     for (modules) |mod| {
         const loc = Loc{ .path = mod.path, .line = 1, .column = 1 };
@@ -801,17 +799,18 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             const index = id(c.signatures.items.len);
             try c.declare(f.loc, f.name, .{ .public = f.public, .kind = .{ .function = index } });
             const params = try a.alloc(Ty, f.params.len);
-            for (f.params, params) |p, *t| t.* = try c.annotation(p.loc, p.ty, f.public);
-            const result = try c.annotation(f.loc, f.result, f.public);
+            for (f.params, params) |p, *t| t.* = try c.annotation(p.loc, p.ty);
+            const result = try c.annotation(f.loc, f.result);
             if (!library and eq(mod.name, "main") and eq(f.name, "main")) {
-                if (!f.public or params.len != 0 or (result != m.int and result != m.nil)) return d.fail(f.loc, "expected pub fn main() -> Int or Nil", .{});
-                has_main = true;
+                if (!f.public or params.len != 0) return d.fail(f.loc, "expected pub fn main() -> Int or Nil", .{});
+                main_loc = f.loc;
+                main_index = index;
             }
             try function_symbols.append(a, try symbol(a, mod.name, f.name));
             try c.signatures.append(a, .{ .params = params, .result = result, .target = .{ .function = index } });
         }
     }
-    if (!library and !has_main) {
+    if (!library and main_index == null) {
         if (!c.scopes.contains("main")) return d.fail(main_loc, "missing main module", .{});
         return d.fail(main_loc, "missing pub fn main() -> Int or Nil", .{});
     }
@@ -845,6 +844,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             // Only compiler-owned modules can supply a bodyless declaration.
             // Every call still goes through its checked Flint signature.
             const out = if (f.body.data == .block and f.body.data.block.len == 0) blk: {
+                if (eq(mod.path, "<flint/int>")) if (std.meta.stringToEnum(m.Builtin, f.name)) |builtin|
+                    break :blk try b.emit(f.body.loc, sig.result, .{ .call = .{ .target = .{ .builtin = builtin }, .args = params } });
                 if (eq(mod.path, "<flint/string>") and eq(f.name, "concat"))
                     break :blk try b.emit(f.body.loc, sig.result, .{ .call = .{ .target = .{ .builtin = .concat }, .args = params } });
                 const target = if (eq(mod.path, "<flint/array>")) blk_array: {
@@ -899,6 +900,10 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                 inst.op = .{ .call = .{ .target = .{ .builtin = .str_eq }, .args = try a.dupe(V, &.{ x.lhs, x.rhs }) } };
             } else if (m.managed(t)) return d.fail(inst.loc, "equality is not defined for {s}", .{c.types.items[t].name});
         };
+    }
+    if (main_index) |entry| {
+        const result = functions[entry].result;
+        if (result != m.int and result != m.nil) return d.fail(main_loc, "expected pub fn main() -> Int or Nil", .{});
     }
     if (queries) |qs| for (qs) |group| {
         if (group.hit or group.members.items.len == 0) continue;
@@ -1036,7 +1041,7 @@ test "semantic errors in unused code, signatures, scope and coverage" {
     const cases = [_]struct { Str, Str }{
         .{ "fn bad() { 1 + False }", "main.fl:2:16: type mismatch: expected Int, got Bool" },
         .{ "fn bad() -> Int {\n  False\n}", "main.fl:3:3: type mismatch: expected Int, got Bool" },
-        .{ "pub fn bad(x) -> Int { x }", "complete signatures" },
+        .{ "pub fn bad(x) -> Int { x == x }", "type mismatch" },
         .{ "fn bad() { case 1 { 0 -> 0 } }", "non-exhaustive" },
         .{ "fn bad(x: Result(Bool, Int)) { case x { Ok(True) -> 0 Error(_) -> 1 } }", "non-exhaustive" },
         .{ "type Pair { Pair(Bool, Bool) } fn bad(x: Pair) { case x { Pair(True, True) -> 1 Pair(False, False) -> 2 } }", "non-exhaustive" },
