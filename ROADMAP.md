@@ -245,6 +245,12 @@ flint run
 - [x] Replace string tags and positional child lists with [typed declarations, expressions, patterns and source locations](compiler/src/syntax.fl). Preserve the Zig tree and diagnostic comparisons.
 - [x] Retain project names, C headers and link libraries for code generation. [Measure allocations, throughput and peak memory](bench/frontend.md). The generated project took 6.0% less time and used 4.7% more peak memory than 0.16.2.
 
+## 0.16.4 · Reduce temporary values in the front end
+
+- [x] Build lexer cursors directly, share punctuation literals and reuse unchanged parser results.
+- [x] Pack constructor tags into the runtime header and skip wildcard field reads. Verify both backends, ARM64 under QEMU and diagnostic parity with Zig.
+- [x] [Measure against 0.16.3](bench/frontend.md). Median time fell 30.9% on 257 files and 31.8% on the dense block.
+
 ## 0.17.0 · Compile Flint programs in Flint
 
 - [ ] Check types and contracts, specialize functions and verify Core against the Zig compiler.

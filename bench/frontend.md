@@ -1,6 +1,22 @@
 # Front-end performance
 
-## After 0.16.3: the generated project takes 25.7% less time
+## 0.16.4: parsing the generated project takes 30.9% less time
+
+Throughput rose from 3.57 to 5.16 MiB/s and median peak resident memory fell 13.9%. The Flint front end took 3.3× as long as Zig on the generated project and 7.2× as long on the dense block. The table compares medians within the same run.
+
+| Input | Zig ms | 0.16.3 ms | 0.16.4 ms | Zig KiB | 0.16.3 KiB | 0.16.4 KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Receipt | 2.15 | 2.97 | 2.73 | 1,152 | 1,984 | 1,970 |
+| Front end | 4.81 | 16.93 | 14.25 | 2,688 | 3,852 | 3,536 |
+| Generated, 257 files | 38.68 | 185.90 | 128.49 | 27,504 | 31,132 | 26,800 |
+| Dense block | 28.67 | 303.11 | 206.68 | 28,296 | 33,222 | 25,400 |
+| Early failure | 3.18 | 3.77 | 3.45 | 2,684 | 2,922 | 2,824 |
+
+The [expression parser](../compiler/src/expr.fl) now forwards unchanged results through binary and pipe parsing. Ordinary statements skip the temporary `Ok` used for bindings, and positive integer expressions skip a callback and an intermediate `Parsed` value. These changes removed 700,000 allocations from the 100,000-statement block compared with the intermediate build below. The [0.16.3](frontend-164-baseline-alloc.csv) and [0.16.4](frontend-164-current-alloc.csv) serial profiles show 2,300,387 and 1,400,362 allocations respectively for the full release comparison.
+
+The [300 samples](frontend-164.csv) and [summary](frontend-164-summary.csv) cover 20 shuffled rounds after warm-up with two workers, Zig 0.17.1 and 79,319 bytes of front-end source. Follow the reproduction steps below with the 0.16.4 checkout as the current version. Regenerate the summary with `python3 bench/frontend.py --summary bench/frontend-164.csv`.
+
+### Intermediate build: lexer, box layout and wildcard projections
 
 On 257 files, the Flint front end took 3.4× as long as Zig, down from 4.6× in the same run. Median peak resident memory fell 14.1%, just below Zig's. The dense block still took 9.2× as long as Zig. The two shortest inputs changed by less than 0.08 ms.
 
@@ -16,7 +32,7 @@ The [300 samples](frontend-gap.csv) and [summary](frontend-gap-summary.csv) use 
 
 The [lexer](../compiler/src/lexer.fl) builds cursors directly and shares punctuation literals. The [runtime](../src/runtime.c) fits constructor tags in the header, saving eight bytes per box. [Pattern matching](../src/sema.zig) skips reads of fields matched by `_`, avoiding a retain and release for managed values.
 
-On the generated project, [baseline](frontend-gap-baseline-alloc.csv) and [current](frontend-gap-current-alloc.csv) serial profiles show allocations falling from 2,955,082 to 2,118,163 and cumulative requested bytes from 155,776,084 to 95,265,355. On the dense block, `fl_make` still accounts for 1,800,262 of 2,100,362 allocations. Profiling which constructors dominate is the next experiment. Allocation counts alone don't tell us how much time they cost.
+On the generated project, [baseline](frontend-gap-baseline-alloc.csv) and [intermediate](frontend-gap-current-alloc.csv) serial profiles show allocations falling from 2,955,082 to 2,118,163 and cumulative requested bytes from 155,776,084 to 95,265,355. On the dense block, `fl_make` accounted for 1,800,262 of 2,100,362 allocations. Tracing generated constructor calls showed that all 500,042 `Result` and 300,003 `Parsed` boxes were freed before another 16 generated constructors ran. This led to the parser changes above.
 
 To reproduce, build `front` in separate 0.16.3 and current checkouts using the commands below. Run `bench/frontend.py` in the current checkout with `--baseline` pointing to the 0.16.3 executable and `--reference` pointing to the optimized Zig reference. For allocation profiles, copy the current `compiler/src` into the disposable baseline checkout **after** building both executables. Run `python3 -B bench/frontend_alloc.py compiler/build/program.o` in each checkout without rebuilding. Each object needs its own runtime because the box layout changed.
 
