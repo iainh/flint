@@ -309,7 +309,27 @@ const Body = struct {
                 if (isCtor(name)) return b.construct(loc, name, &.{});
                 return b.find(name) orelse b.c.d.fail(loc, "unknown variable '{s}'", .{name});
             },
-            .call => |x| return b.call(loc, x.name, x.args),
+            .call => |x| {
+                if (x.projection) |projection| {
+                    const index = projection.index;
+                    const k = try b.c.constructor(loc, x.name);
+                    const base = try b.expr(x.args[0]);
+                    try b.c.unify(loc, k.ty, b.ty(base));
+                    const fields = try b.c.fields(k);
+                    // Lexical narrowing can cross a lifted closure boundary,
+                    // where the original case test no longer dominates this
+                    // read. Re-establish the proof for variant-only layouts.
+                    if (projection.check_tag) {
+                        const tag = try b.emit(loc, m.int, .{ .tag = base });
+                        const lit = try b.emit(loc, m.int, .{ .constant = k.tag });
+                        const next = id(b.blocks.items.len) + 1;
+                        try b.finish(loc, .{ .branch = .{ .cond = try b.equal(loc, tag, lit), .yes = .{ .block = next + 1 }, .no = .{ .block = next } } });
+                        try b.finish(loc, .unreachable_case);
+                    }
+                    return b.emit(loc, fields[index], .{ .field = .{ .base = base, .tag = k.tag, .index = index } });
+                }
+                return b.call(loc, x.name, x.args);
+            },
             .unsafe_block => |x| return b.expr(x),
             .lambda => return b.c.d.fail(loc, "unresolved closure type", .{}),
             .neg => |x| {

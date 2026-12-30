@@ -88,6 +88,32 @@ pub fn params(ts: lexer.Cursor, depth: Int) -> Result(syntax.Many(syntax.Param),
   items(start, depth, True, param, [])
 }
 
+pub fn function_params(ts: lexer.Cursor) -> Result(syntax.Many(syntax.Param), syntax.Problem) {
+  use start <- result.try(syntax.expect(ts, "("))
+  use parsed <- result.try(items(start, 0, True, fn(cursor, depth) { parameter(cursor, depth, False, False, True) }, []))
+  case parsed { syntax.Many(ps, _) -> {
+    use _ <- result.try(validate(ps, fn(p) { case p { syntax.Param(at, _, _, _, _, label) -> Label(at, label) } }, []))
+    Ok(parsed)
+  } }
+}
+
+type Label { Label(syntax.Loc, String) }
+fn validate(xs: List(a), read: fn(a) -> Label, seen: List(String)) -> Result(Nil, syntax.Problem) {
+  case xs {
+    [] -> Ok(Nil)
+    [x, ..rest] -> case read(x) { Label(syntax.Loc(l, c), label) -> case label {
+      "" -> case seen {
+        [] -> validate(rest, read, [])
+        _ -> Error(syntax.Problem(l, c, "positional field after labelled field"))
+      }
+      _ -> case list.find(seen, fn(name) { name == label }) {
+        Ok(_) -> Error(syntax.Problem(l, c, "duplicate label '" |> string.concat(label) |> string.concat("'")))
+        Error(_) -> validate(rest, read, [label, ..seen])
+      }
+    } }
+  }
+}
+
 pub fn use_params(ts: lexer.Cursor, depth: Int) -> Result(syntax.Many(syntax.Param), syntax.Problem) {
   case syntax.text(ts) {
     "<-" -> Ok(syntax.Many([], ts))
@@ -96,30 +122,35 @@ pub fn use_params(ts: lexer.Cursor, depth: Int) -> Result(syntax.Many(syntax.Par
 }
 
 fn param(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Param), syntax.Problem) {
-  parameter(ts, depth, False, False)
+  parameter(ts, depth, False, False, False)
 }
 
-fn parameter(ts: lexer.Cursor, depth: Int, borrowed: Bool, noescape: Bool) -> Result(syntax.Parsed(syntax.Param), syntax.Problem) {
+fn parameter(ts: lexer.Cursor, depth: Int, borrowed: Bool, noescape: Bool, labelled: Bool) -> Result(syntax.Parsed(syntax.Param), syntax.Problem) {
   case syntax.peek(ts) {
     lexer.Token(_, "@", _, _, _) -> {
       let attr = syntax.rest(ts)
       case syntax.peek(attr) {
         lexer.Token("name", "borrow", _, _, _) -> case borrowed {
           True -> Error(invalid(attr, "parameter"))
-          False -> parameter(syntax.rest(attr), depth, True, noescape)
+          False -> parameter(syntax.rest(attr), depth, True, noescape, labelled)
         }
         lexer.Token("name", "noescape", _, _, _) -> case noescape {
           True -> Error(invalid(attr, "parameter"))
-          False -> parameter(syntax.rest(attr), depth, borrowed, True)
+          False -> parameter(syntax.rest(attr), depth, borrowed, True, labelled)
         }
         lexer.Token("name", _, _, _, _) -> Error(invalid(attr, "parameter"))
         _ -> Error(syntax.problem(attr, "expected a name"))
       }
     }
-    lexer.Token("name", name, l, c, _) -> {
-      case annotation(syntax.rest(ts), depth) {
+    lexer.Token("name", name, _, _, _) -> {
+      let next = syntax.rest(ts)
+      let named = labelled && syntax.kind(next) == "name"
+      let id = case named { True -> next False -> ts }
+      let label = case named { True -> name False -> "" }
+      use _ <- result.try(literal.validate_label(ts, label))
+      case annotation(syntax.rest(id), depth) {
         Error(e) -> Error(e)
-        Ok(syntax.Parsed(t, rest)) -> Ok(syntax.Parsed(syntax.Param(syntax.Loc(l, c), name, borrowed, noescape, t), rest))
+        Ok(syntax.Parsed(t, rest)) -> Ok(syntax.Parsed(syntax.Param(syntax.loc(id), syntax.text(id), borrowed, noescape, t, label), rest))
       }
     }
     _ -> Error(syntax.problem(ts, "expected a name"))
@@ -159,7 +190,7 @@ pub fn ref(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Ref), sy
   }
 }
 
-fn arguments(ts: lexer.Cursor, depth: Int, item: fn(lexer.Cursor, Int) -> Result(syntax.Parsed(syntax.Ref), syntax.Problem)) -> Result(syntax.Many(syntax.Ref), syntax.Problem) {
+fn arguments(ts: lexer.Cursor, depth: Int, item: fn(lexer.Cursor, Int) -> Result(syntax.Parsed(a), syntax.Problem)) -> Result(syntax.Many(a), syntax.Problem) {
   case syntax.text(ts) {
     "(" -> items(syntax.rest(ts), depth, True, item, [])
     _ -> Ok(syntax.Many([], ts))
@@ -190,18 +221,14 @@ fn callback(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Ref), s
   }
 }
 
-// DESIGN §2 and src/parser.zig: field. Labels do not enter the positional tree.
-fn field(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Ref), syntax.Problem) {
-  case syntax.kind(ts) {
-    "name" -> {
-      let tail = syntax.rest(ts)
-      case syntax.text(tail) {
-        ":" -> ref(syntax.rest(tail), depth)
-        _ -> ref(ts, depth)
-      }
-    }
-    _ -> ref(ts, depth)
-  }
+type Field { Field(String, syntax.Ref) }
+fn field(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(Field), syntax.Problem) {
+  let labelled = syntax.kind(ts) == "name" && syntax.text(syntax.rest(ts)) == ":"
+  let label = case labelled { True -> syntax.text(ts) False -> "" }
+  let start = case labelled { True -> syntax.rest(syntax.rest(ts)) False -> ts }
+  use _ <- result.try(literal.validate_label(ts, label))
+  use parsed <- result.try(ref(start, depth))
+  case parsed { syntax.Parsed(t, tail) -> Ok(syntax.Parsed(Field(label, t), tail)) }
 }
 
 // Like Parser.typeDecl in src/parser.zig, preserve declaration order even
@@ -277,7 +304,14 @@ fn variants(ts: lexer.Cursor, acc: List(syntax.Variant)) -> Result(syntax.Many(s
     lexer.Token(_, "}", _, _, _) -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
     lexer.Token("name", name, l, c, _) -> case arguments(syntax.rest(ts), 0, field) {
       Error(e) -> Error(e)
-      Ok(syntax.Many(fields, tail)) -> variants(tail, [syntax.Variant(syntax.Loc(l, c), name, fields), ..acc])
+      Ok(syntax.Many(fields, tail)) -> {
+        use _ <- result.try(validate(fields, fn(f) { case f {
+          Field(n, syntax.Named(at, _, _)) | Field(n, syntax.Callback(at, _, _, _, _)) -> Label(at, n)
+        } }, []))
+        let ts = list.map(fields, fn(f) { case f { Field(_, t) -> t } })
+        let labels = list.map(fields, fn(f) { case f { Field(label, _) -> label } })
+        variants(tail, [syntax.Variant(syntax.Loc(l, c), name, ts, labels), ..acc])
+      }
     }
     _ -> Error(syntax.problem(ts, "expected a name"))
   }

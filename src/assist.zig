@@ -27,7 +27,7 @@ const Item = struct {
 const Parameter = struct { label: Str };
 const Signature = struct { label: Str, parameters: []const Parameter };
 const Help = struct { signatures: [1]Signature, activeSignature: usize = 0, activeParameter: usize };
-const Frame = struct { close: u8, name: Str, qualifier: Str, argument: usize };
+const Frame = struct { close: u8, name: Str, qualifier: Str, argument: usize, label: Str = "" };
 
 // These are compiler intrinsics without a source module (specialize.builtin).
 const Builtin = struct { path: Str, name: Str, detail: Str };
@@ -97,7 +97,12 @@ pub const Cursor = struct {
                 },
                 ')', ']', '}' => _ = frames.pop(),
                 ',' => if (frames.items.len > 0) {
-                    frames.items[frames.items.len - 1].argument += 1;
+                    const frame = &frames.items[frames.items.len - 1];
+                    frame.argument += 1;
+                    frame.label = "";
+                },
+                ':' => if (name and frames.items.len > 0) {
+                    frames.items[frames.items.len - 1].label = prev[0];
                 },
                 else => {},
             }
@@ -233,6 +238,17 @@ pub const Cursor = struct {
             const file = if (path.len == 0) c.file else c.file.imports.get(call.qualifier) orelse return null;
             const s = file.values.get(call.name) orelse return null;
             if (file != c.file and !s.public) return null;
+            if (call.label.len != 0) {
+                if (s.kind == .constructor) {
+                    for (file.mod.types) |t| for (t.variants) |v| {
+                        if (!eq(v.name, s.name)) continue;
+                        for (v.fields, 0..) |field, n| if (eq(field.label, call.label)) return help(c.a, s.detail, n);
+                    };
+                } else for (file.mod.functions) |f| {
+                    if (!eq(f.name, s.name)) continue;
+                    for (f.params, 0..) |p, n| if (eq(p.label, call.label)) return help(c.a, s.detail, n);
+                }
+            }
             return help(c.a, s.detail, call.argument);
         }
         return null;

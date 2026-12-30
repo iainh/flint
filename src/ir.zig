@@ -364,7 +364,11 @@ const Check = struct {
                 if (x.borrowed and (c.p.stage != .owned or !m.managed(ty) or c.lender(x.base) != null)) return invalid;
                 const ts = try c.fields(t, x.tag);
                 if (x.index >= ts.len or ts[x.index] != ty) return invalid;
-                if (c.p.types[t].variants.len > 1 and c.tags.get(x.base) != x.tag) return invalid;
+                // A common record field needs no tag proof: every possible
+                // layout must contain the same type at this exact index.
+                if (c.tags.get(x.base) != x.tag) for (c.p.types[t].variants) |layout| {
+                    if (x.index >= layout.len or layout[x.index] != ty) return invalid;
+                };
             },
             .copy => |v| {
                 if (c.p.stage != .owned or !m.managed(ty)) return invalid;

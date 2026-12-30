@@ -69,7 +69,7 @@ pub fn original(cache: Cache, file: String, line: Int, col: Int, reason: String)
               case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> acc }
             } })
             list.fold_right(data, fs, fn(acc, d) { case d { syntax.Data(_, _, _, _, vs, _) ->
-              list.fold_right(vs, acc, fn(out, v) { case v { syntax.Variant(at, n, _) ->
+              list.fold_right(vs, acc, fn(out, v) { case v { syntax.Variant(at, n, _, _) ->
                 case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> out }
               } })
             } })

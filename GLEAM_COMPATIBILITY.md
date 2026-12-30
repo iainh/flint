@@ -1,14 +1,16 @@
 # Gleam compatibility
 
-Both compilers build and run **19/19 focused examples** for 0.20.0 and accept **38/63 complete tour lessons**. The [runner](tests/gleam.py) translates `gleam/` imports to `flint/` and leaves public signatures alone. Flint only reads `.fl` files.
+Both compilers build and run **19/19 focused examples** for 0.20.0 and accept **45/63 complete tour lessons**. The [runner](tests/gleam.py) translates `gleam/` imports to `flint/` and leaves public signatures alone. Flint only reads `.fl` files.
 
 The tour runner checks source acceptance only. Of the eight lessons added since `echo`, *Ints*, *Bools*, *Pipelines*, *List module* and *Result module* also matched Gleam 1.20.0 on JavaScript in a separate execution comparison. We compared stdout and stderr after stripping terminal colours and normalizing the filename extension, discarding `main`’s return value.
 
 *Case expressions*, *Multiple subjects* and *Alternative patterns* use `int.random`. In 100 runs per lesson per compiler, every draw was in range, every possible input occurred and each branch printed the expected message.
 
-Imports, annotations, aliases and constants brought another 11 lessons into the accepted set. Both compilers matched Gleam’s output for *Modules*, *Unqualified imports*, *Discard patterns*, *Type annotations*, *Type imports*, *Type aliases*, *Generic functions*, *Generic custom types* and *Use*. We added a caller to inspect the two constants in *Generic custom types*. Each compiler produced valid output in 50 runs of *Variable patterns*. In *Option module*, `echo` prints the right values but omits the `name:` and `pet:` field labels.
+Imports, annotations, aliases and constants brought another 11 lessons into the accepted set. Both compilers matched Gleam’s output for *Modules*, *Unqualified imports*, *Discard patterns*, *Type annotations*, *Type imports*, *Type aliases*, *Generic functions*, *Generic custom types*, *Use* and *Option module*, including the record labels printed by `echo`. We added a caller to inspect the two constants in *Generic custom types*. Each compiler produced valid output in 50 runs of *Variable patterns*.
 
-Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. The remaining 25 lessons include labelled arguments, records and `dict.from_list`. The *Constants* lesson still needs floats and structural list equality.
+Labelled arguments and records added seven lessons. Both compilers matched Gleam’s output for *Labelled arguments*, *Records*, *Record accessors*, *Record pattern matching* and *Record updates*. In 100 runs each of *List patterns* and *Results* per compiler, every message matched the generated list and each purchase returned a valid success or error.
+
+Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. Of the 18 remaining lessons, *Label shorthand syntax* and *Tuples* still need floats despite support for shorthand and tuple indexing. *Constants* also needs structural list equality.
 
 ## Historical audit: Flint 0.19.4
 

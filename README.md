@@ -370,7 +370,27 @@ pub fn main() {
 
 `as _` drops the module qualifier and keeps the selected names. `Guest` is another name for `Option(String)`, so it needs no conversion. The `_` in `Maybe(_)` asks Flint to infer the element type. A block ending in `let` returns the assigned value, even when the pattern unpacks it. Use `pub const` or `pub type` to make a constant or alias available to importers.
 
-Flint infers omitted parameter and return types, including on public functions and `main`. Module functions such as `pub fn id(x) { x }` can take a different type at each call. A local `let f = id` fixes one type for `f`. Constructors take up to 64 positional fields. Match variants with `case`, including `Ok(value)` and `Error(reason)` for `Result`. The [receipt source](examples/receipt/src/main.fl) shows the I/O, integer and string modules.
+Flint infers omitted parameter and return types, including on public functions and `main`. Module functions such as `pub fn id(x) { x }` can take a different type at each call. A local `let f = id` fixes one type for `f`. Match variants with `case`, including `Ok(value)` and `Error(reason)` for `Result`. The [receipt source](examples/receipt/src/main.fl) shows the I/O, integer and string modules.
+
+Constructors take up to 64 fields. Labels let you pass them by name and read them back with `.`. In `by amount`, callers use `by:` and the function body uses `amount`.
+
+```flint
+type Stock { Stock(name: String, count: Int) }
+
+fn restock(item: Stock, by amount: Int) {
+  Stock(..item, count: item.count + amount)
+}
+
+fn example() {
+  let name = "tea"
+  let old = Stock(count: 2, name:)
+  let new = restock(old, by: 3)
+  let Stock(count:, ..) = new
+  #(old.count, count).1
+}
+```
+
+`name:` is shorthand for `name: name`. Put positional arguments first. Labelled arguments can follow in any order, but Flint evaluates them in declaration order. An update evaluates its base once and leaves the original unchanged. In a pattern, `..` skips the remaining fields. Tuple indices start at zero, so the example returns `5`.
 
 `int.parse` returns `Result(Int, Nil)`. Use `result.unwrap(int.parse(text), 0)` for a default or match `Error(Nil)` to report a problem. `string.drop_start`, `string.drop_end` and `string.reverse` count Unicode grapheme clusters, so combining accents stay with their letters. `string.byte_length` and `string.slice` still use bytes.
 

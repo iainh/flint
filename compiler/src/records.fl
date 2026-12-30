@@ -1,0 +1,94 @@
+import core
+import flint/dict
+import flint/int
+import flint/list
+import flint/result
+import flint/string
+import headers
+import labels
+import syntax
+import unify
+import verify
+
+// Substitute just the declaration's parameters. Actuals may themselves
+// contain variables with the same names in the caller's scope.
+fn substitute(t: core.Ty, vars: List(String), args: List(core.Ty)) -> core.Ty {
+  case t {
+    core.Var(v) -> case syntax.type_argument(vars, args, v) { Ok(x) -> x _ -> t }
+    core.Con(_, []) -> t
+    core.Con(id, ts) -> core.Con(id, list.map(ts, fn(x) { substitute(x, vars, args) }))
+    core.Fn(ts, out) -> core.Fn(list.map(ts, fn(x) { substitute(x, vars, args) }), substitute(out, vars, args))
+  }
+}
+
+type Field { Field(Int, core.Ty) Unknown }
+fn find(names: List(String), fields: List(core.Ty), label: String, i: Int, index: Int) -> Field {
+  case fields {
+    [] -> Unknown
+    [t, ..tail] -> case names {
+      [name, ..rest] -> case name == label { True -> Field(i, t) False -> find(rest, tail, label, i + 1, index) }
+      [] -> case index == i { True -> Field(i, t) False -> find([], tail, label, i + 1, index) }
+    }
+  }
+}
+
+fn compatible(old: Field, i: Int, t: core.Ty) -> Bool {
+  case old { Unknown -> True Field(j, u) -> i == j && verify.same(t, u) }
+}
+
+fn bindings(ts: List(core.Ty), i: Int, slot: Int) -> List(core.Pat) {
+  case ts {
+    [] -> []
+    [t, ..rest] -> {
+      let name = case i == slot || slot < 0 { True -> labels.slot(i) False -> "_" }
+      [core.Bind(name, t), ..bindings(rest, i + 1, slot)]
+    }
+  }
+}
+
+// Project via a match so live.fl handles retaining the result and dropping
+// the receiver exactly as for a hand-written destructuring pattern.
+type Projection { Projection(Field, List(core.Arm)) }
+pub fn access(index: headers.Index, at: syntax.Loc, x: core.Expr, t: core.Ty, known: Int, label: String) -> Result(core.Expr, String) {
+  let missing = string.concat("unknown field or tuple index: ", label)
+  case t {
+    core.Con(id, args) -> case index { headers.Index(data, values) -> case dict.get(data, id) {
+      Ok(headers.Data(_, _, headers.Nominal(tags))) -> {
+        let slot = case string.starts_with(id, "Tuple$") { True -> case int.parse(label) { Ok(i) -> i _ -> -1 } False -> -1 }
+        use done <- result.try(list.fold(tags, Ok(Projection(Unknown, [])), fn(acc, name) {
+          use previous <- result.try(acc)
+          case dict.get(values, name) {
+            Ok(headers.Value(_, headers.Constructor(tag, _), core.Fn(ts, core.Con(_, params)), names)) -> case known >= 0 && known != tag {
+              True -> acc
+              False -> case find(names, ts, label, 0, slot) {
+                Unknown -> Error(missing)
+                Field(i, scheme) -> case previous { Projection(old, arms) -> case compatible(old, i, scheme) {
+                  False -> Error(missing)
+                  True -> {
+                    let vars = list.map(params, unify.describe)
+                    let fields = list.map(ts, fn(u) { substitute(u, vars, args) })
+                    let body = core.Expr(at, substitute(scheme, vars, args), core.Local(labels.slot(i)))
+                    let p = core.Tag(tag, bindings(fields, 0, i))
+                    Ok(Projection(Field(i, scheme), [core.Arm(p, body), ..arms]))
+                  }
+                } }
+              }
+            }
+            _ -> Error(missing)
+          }
+        }))
+        case done {
+          Projection(_, [core.Arm(_, body), ..] as arms) -> Ok(core.Expr(at, core.ty(body), core.Match(x, list.reverse(arms))))
+          _ -> Error(missing)
+        }
+      }
+      _ -> Error(missing)
+    } }
+    _ -> Error(string.concat("expected a known record or tuple type for field: ", label))
+  }
+}
+
+pub fn rebuild(at: syntax.Loc, tag: Int, ts: List(core.Ty), base: core.Expr, made: core.Expr) -> core.Expr {
+  let arm = core.Arm(core.Tag(tag, bindings(ts, 0, -1)), made)
+  core.Expr(at, core.ty(made), core.Match(base, [arm]))
+}

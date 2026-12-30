@@ -491,12 +491,14 @@ Word fl_eprintln(Word string) { return output(stderr, string, 1); }
 
 // Values are untagged words. Only echo sites carry a concrete layout from
 // specialization: L followed by an element, T fields ; or D Name(fields)... ;.
+// A labelled field prefixes its layout with :label:.
 // Rn; names the nth enclosing D, so recursive types need no runtime registry.
 typedef struct EchoType EchoType;
 struct EchoType { const char *layout; const EchoType *parent; };
 
 static const char *skip_layout(const char *p) {
     switch (*p++) {
+    case ':': return skip_layout(strchr(p, ':') + 1);
     case 'L': return skip_layout(p);
     case 'T':
         while (*p != ';') p = skip_layout(p);
@@ -595,6 +597,12 @@ static void inspect(Word value, const char *p, const EchoType *parent, unsigned 
         fputc('(', stderr);
         for (Word i = 0; *p != end; i++, p = skip_layout(p)) {
             if (i) fputs(", ", stderr);
+            if (*p == ':') {
+                const char *label = ++p;
+                p = strchr(label, ':') + 1;
+                fwrite(label, 1, (size_t)(p - label), stderr);
+                fputc(' ', stderr);
+            }
             inspect(fl_field_borrow(value, i), p, parent, depth + 1);
         }
         fputc(')', stderr);

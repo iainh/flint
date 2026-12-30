@@ -53,12 +53,12 @@ fn lookup(node: Trie(k, v), item: k, hash: Int, bit: Int, equal: @no_suspend fn(
 }
 
 @no_suspend
-pub fn insert(d: Dict(k, v), item: k, value: v) -> Dict(k, v) {
+pub fn insert(into d: Dict(k, v), for item: k, insert value: v) -> Dict(k, v) {
   update(d, item, Ok(value))
 }
 
 @no_suspend
-pub fn delete(d: Dict(k, v), item: k) -> Dict(k, v) {
+pub fn delete(from d: Dict(k, v), delete item: k) -> Dict(k, v) {
   update(d, item, Error(Nil))
 }
 

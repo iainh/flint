@@ -2,6 +2,7 @@ import flint/int
 import flint/list
 import flint/result
 import flint/string
+import labels
 import lexer
 import literal
 import syntax
@@ -238,14 +239,40 @@ fn match(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(syn
   } }
 }
 
-fn args(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), rev: List(syntax.Expr)) -> Result(syntax.Many(syntax.Expr), syntax.Problem) {
+fn argument(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), rev: List(syntax.Expr)) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
+  let at = syntax.loc(ts)
+  case syntax.text(ts) {
+    ".." -> {
+      use _ <- result.try(case rev { [] -> Ok(Nil) _ -> Error(syntax.problem(ts, "record update base must come first")) })
+      use parsed <- result.try(expression(syntax.rest(ts), depth, tasks))
+      case parsed { syntax.Parsed(x, tail) -> Ok(syntax.Parsed(syntax.Call(at, "spread$", [x]), tail)) }
+    }
+    name -> case syntax.kind(ts) == "name" && syntax.text(syntax.rest(ts)) == ":" {
+      False -> case rev {
+        [syntax.Call(_, "label$", _), ..] | [syntax.Call(_, "spread$", _), ..] -> Error(syntax.problem(ts, "positional argument after labelled argument"))
+        _ -> expression(ts, depth, tasks)
+      }
+      True -> {
+        use _ <- result.try(literal.validate_label(ts, name))
+        let next = syntax.rest(syntax.rest(ts))
+        use parsed <- result.try(case syntax.text(next) {
+          "," | ")" -> Ok(syntax.Parsed(syntax.Name(at, name), next))
+          _ -> expression(next, depth, tasks)
+        })
+        case parsed { syntax.Parsed(x, tail) -> Ok(syntax.Parsed(syntax.Call(at, "label$", [syntax.Text(at, name), x]), tail)) }
+      }
+    }
+  }
+}
+
+fn args(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), rev: List(syntax.Expr), labels: Bool) -> Result(syntax.Many(syntax.Expr), syntax.Problem) {
   case syntax.text(ts) {
     ")" -> Ok(syntax.Many(list.reverse(rev), syntax.rest(ts)))
-    _ -> case expression(ts, depth, tasks) {
+    _ -> case case labels { True -> argument(ts, depth, tasks, rev) False -> expression(ts, depth, tasks) } {
       Error(e) -> Error(e)
       Ok(syntax.Parsed(value, rest)) -> case syntax.text(rest) {
-        "," -> args(syntax.rest(rest), depth, tasks, [value, ..rev])
-        ")" -> args(rest, depth, tasks, [value, ..rev])
+        "," -> args(syntax.rest(rest), depth, tasks, [value, ..rev], labels)
+        ")" -> args(rest, depth, tasks, [value, ..rev], labels)
         _ -> Error(syntax.problem(rest, "expected ')'"))
       }
     }
@@ -274,7 +301,7 @@ fn call_args(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), name: Str
   let limited = case task_member(tasks, name) { "map_limit" -> True "try_map_limit" -> True _ -> False }
   let inside = syntax.rest(ts)
   case limited {
-    False -> args(inside, depth, tasks, prefix)
+    False -> args(inside, depth, tasks, prefix, True)
     True -> limited_args(inside, depth, tasks, prefix)
   }
 }
@@ -329,7 +356,7 @@ fn group(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, tasks: List(syntax.I
             let last = syntax.Arm(syntax.PName(syntax.loc(ts), "_"), body, False)
             let subject = syntax.Name(loc, "0index")
             let dispatch = syntax.Match(loc, subject, list.reverse([last, ..rev]))
-            let param = syntax.Param(loc, "0index", False, False, syntax.Inferred)
+            let param = syntax.Param(loc, "0index", False, False, syntax.Inferred, "")
             let work = syntax.Lambda(loc, [param], syntax.Inferred, dispatch)
             let items = indices(loc, index + 1, syntax.Call(loc, "List$Nil", []))
             Ok(syntax.Parsed(syntax.Call(loc, name, [items, work]), syntax.rest(next)))
@@ -351,6 +378,7 @@ fn group(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, tasks: List(syntax.I
 fn hole(items: List(syntax.Expr), found: List(syntax.Loc)) -> Result(List(syntax.Loc), syntax.Problem) {
   case items {
     [] -> Ok(found)
+    [syntax.Call(_, "label$", [_, x]), ..tail] -> hole([x, ..tail], found)
     [syntax.Name(at, "_"), ..tail] -> case found {
       [] -> hole(tail, [at])
       _ -> case at { syntax.Loc(l, c) -> Error(syntax.Problem(l, c, "only one capture hole is allowed")) }
@@ -363,16 +391,31 @@ fn named_call(loc: syntax.Loc, name: String, prefix: List(syntax.Expr), items: L
   let explicit = case prefix { [] -> items _ -> case items { [_, ..tail] -> tail [] -> [] } }
   use found <- result.try(hole(explicit, []))
   case found {
-    [] -> Ok(syntax.Parsed(syntax.Call(loc, name, items), end))
+    [] -> case prefix {
+      [input, ..] -> case labels.labelled(explicit) {
+        False -> Ok(syntax.Parsed(syntax.Call(loc, name, items), end))
+        True -> {
+          let slot = syntax.Call(loc, "implicit$", [syntax.Name(loc, "0capture")])
+          let body = syntax.Call(loc, name, [slot, ..explicit])
+          Ok(syntax.Parsed(syntax.Block(loc, [syntax.Bind(loc, "0capture", syntax.Inferred, input), syntax.Evaluate(loc, body)]), end))
+        }
+      }
+      [] -> Ok(syntax.Parsed(syntax.Call(loc, name, items), end))
+    }
     [at, ..] -> {
       let values = list.map(explicit, fn(arg) {
-        case arg { syntax.Name(_, "_") -> syntax.Name(at, "0capture") _ -> arg }
+        case arg {
+          syntax.Name(_, "_") -> syntax.Name(at, "0capture")
+          syntax.Call(loc, "label$", [label, syntax.Name(_, "_")]) -> syntax.Call(loc, "label$", [label, syntax.Name(at, "0capture")])
+          _ -> arg
+        }
       })
       let body = syntax.Call(loc, name, values)
+      let positional = !labels.labelled(explicit)
       let value = case prefix {
-        [] -> syntax.Lambda(loc, [syntax.Param(at, "0capture", False, False, syntax.Inferred)], syntax.Inferred, body)
+        [] -> syntax.Lambda(loc, [syntax.Param(at, "0capture", False, False, syntax.Inferred, "")], syntax.Inferred, body)
         [input, ..] -> case explicit {
-          [syntax.Name(_, "_"), ..tail] -> syntax.Call(loc, name, [input, ..tail])
+          [syntax.Name(_, "_"), ..tail] if positional -> syntax.Call(loc, name, [input, ..tail])
           // DESIGN §14: evaluate the pipe input before explicit arguments.
           _ -> syntax.Block(loc, [syntax.Bind(at, "0capture", syntax.Inferred, input), syntax.Evaluate(loc, body)])
         }
@@ -382,8 +425,26 @@ fn named_call(loc: syntax.Loc, name: String, prefix: List(syntax.Expr), items: L
   }
 }
 
+// A module selection has at most two components. Leave all further
+// selectors (including numeric ones) for postfix parsing.
+fn head(ts: lexer.Cursor) -> Result(syntax.Parsed(String), syntax.Problem) {
+  case syntax.kind(ts) {
+    "name" -> {
+      let next = syntax.rest(ts)
+      case syntax.text(next) == "." && syntax.kind(syntax.rest(next)) == "name" {
+        False -> Ok(syntax.Parsed(syntax.text(ts), next))
+        True -> {
+          let member = syntax.rest(next)
+          Ok(syntax.Parsed(syntax.text(ts) |> string.concat(".") |> string.concat(syntax.text(member)), syntax.rest(member)))
+        }
+      }
+    }
+    _ -> Error(syntax.problem(ts, "expected a name"))
+  }
+}
+
 fn named(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), prefix: List(syntax.Expr)) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
-  use parsed <- result.try(syntax.qualified(ts, "."))
+  use parsed <- result.try(head(ts))
   case parsed {
     syntax.Parsed(name, rest) -> {
       case syntax.text(rest) {
@@ -482,7 +543,7 @@ fn primary(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(s
     }
     "#" -> {
       use inside <- result.try(syntax.expect(syntax.rest(ts), "("))
-      use nodes <- result.try(args(inside, depth, tasks, []))
+      use nodes <- result.try(args(inside, depth, tasks, [], False))
       syntax.tuple(ts, nodes, syntax.Call)
     }
     "[" -> cells(ts, syntax.rest(ts), depth, tasks)
@@ -590,6 +651,26 @@ fn climb(parsed: Result(syntax.Parsed(syntax.Expr), syntax.Problem), depth: Int,
     Error(_) -> parsed
     Ok(syntax.Parsed(lhs, ts)) -> case syntax.peek(ts) {
       lexer.Token("error", message, l, c, _) -> Error(syntax.Problem(l, c, message))
+      lexer.Token(_, ".", _, _, _) -> {
+        let field = syntax.rest(ts)
+        let at = syntax.loc(field)
+        case syntax.kind(field) {
+          "name" | "number" -> {
+            let access = syntax.Call(at, "field$", [lhs, syntax.Text(at, syntax.text(field))])
+            let tail = syntax.rest(field)
+            let step = case syntax.text(tail) {
+              "(" -> {
+                use values <- result.try(args(syntax.rest(tail), depth, tasks, [], False))
+                case values { syntax.Many(xs, end) -> Ok(syntax.Parsed(syntax.Block(at, [
+                  syntax.Bind(at, "0field", syntax.Inferred, access), syntax.Evaluate(at, syntax.Call(at, "0field", xs))]), end)) }
+              }
+              _ -> Ok(syntax.Parsed(access, tail))
+            }
+            climb(step, depth, tasks, minimum)
+          }
+          _ -> Error(syntax.problem(field, "expected a field name or tuple index"))
+        }
+      }
       _ -> case operator(ts) {
         NotOperator -> parsed
         Concat -> case minimum <= 5 {

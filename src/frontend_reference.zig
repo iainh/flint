@@ -29,6 +29,7 @@ fn ref(w: W, t: m.TypeRef) !void {
 fn function(w: W, f: anytype) error{WriteFailed}!void {
     for (f.params) |p| {
         try start(w, "param", p.loc, p.name);
+        if (p.label.len != 0) try leaf(w, "label", none, p.label);
         if (p.borrowed) try leaf(w, "borrow", none, "");
         if (p.noescape) try leaf(w, "noescape", none, "");
         if (p.ty) |t| try ref(w, t);
@@ -50,11 +51,21 @@ fn tree(w: W, node: anytype) error{WriteFailed}!void {
     };
     try start(w, @tagName(node.data), node.loc, value);
     if (@TypeOf(node) == m.Pattern) {
-        if (node.data == .constructor) for (node.data.constructor.args) |p| try tree(w, p);
+        if (node.data == .constructor) {
+            const k = node.data.constructor;
+            for (k.args, 0..) |p, i| {
+                if (k.labels.len != 0 and k.labels[i].len != 0) try leaf(w, "label", none, k.labels[i]);
+                try tree(w, p);
+            }
+            if (k.rest) try leaf(w, "rest", none, "");
+        }
     } else switch (node.data) {
         .int, .string, .name => {},
         .neg, .unsafe_block => |e| try tree(w, e.*),
-        .call => |call| for (call.args) |e| try tree(w, e.*),
+        .call => |call| for (call.args, 0..) |e, i| {
+            if (call.labels.len != 0 and call.labels[i].len != 0) try leaf(w, "label", none, call.labels[i]);
+            try tree(w, e.*);
+        },
         .lambda => |f| try function(w, f),
         .binary => |b| {
             try tree(w, b.lhs.*);

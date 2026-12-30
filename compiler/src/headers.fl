@@ -13,10 +13,10 @@ import syntax
 // then collect signatures before checking bodies. The module path survives
 // in Core; only the source spelling depends on the caller's imports.
 pub type Scope { Scope(String, Dict(String, String)) }
-pub type Definition { Nominal Alias(Scope, List(String), syntax.Ref) Expanding }
+pub type Definition { Nominal(List(String)) Alias(Scope, List(String), syntax.Ref) Expanding }
 pub type Data { Data(Bool, Int, Definition) }
 pub type Target { Function(String) Constant(String) Constructor(Int, Int) Scalar(Int) }
-pub type Value { Value(Bool, Target, core.Ty) }
+pub type Value { Value(Bool, Target, core.Ty, List(String)) }
 pub type Index { Index(Dict(String, Data), Dict(String, Value)) }
 
 pub fn length(xs: List(a)) -> Int { list.fold(xs, 0, fn(n, _) { n + 1 }) }
@@ -197,7 +197,7 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
                 True -> {
                   use fields <- result.try(refs(ctx, args))
                   case definition {
-                    Nominal -> Ok(core.Con(id, fields))
+                    Nominal(_) -> Ok(core.Con(id, fields))
                     Expanding -> Error(issue(scope, at, string.concat("cyclic type alias: ", name)))
                     Alias(home, vars, body) -> {
                       // Resolve actuals in the caller, then switch to the
@@ -252,7 +252,7 @@ pub fn signature(index: Index, scope: Scope, at: syntax.Loc, prefix: String, req
 fn parameters(ctx: Context, prefix: String, required: Bool, ps: List(syntax.Param), i: Int) -> Result(List(core.Ty), String) {
   case ps {
     [] -> Ok([])
-    [syntax.Param(at, _, _, _, a), ..rest] -> {
+    [syntax.Param(at, _, _, _, a, _), ..rest] -> {
       use t <- result.try(annotation(ctx, a, string.concat(prefix, int.to_string(i)), at, required))
       use tail <- result.try(parameters(ctx, prefix, required, rest, i + 1))
       Ok([t, ..tail])
@@ -280,13 +280,13 @@ fn declare(index: Index, scope: Scope, at: syntax.Loc, name: String, value: Valu
 fn variants(index: Index, ctx: Context, ret: core.Ty, public: Bool, items: List(syntax.Variant), tag: Int, count: Int) -> Result(Index, String) {
   case items {
     [] -> Ok(index)
-    [syntax.Variant(at, name, fields), ..rest] -> case ctx { Context(scope, _, _) -> case upper(name) {
+    [syntax.Variant(at, name, fields, labels), ..rest] -> case ctx { Context(scope, _, _) -> case upper(name) {
       False -> Error(issue(scope, at, "variant names must start with an uppercase letter"))
       True -> case length(fields) > 64 {
         True -> Error(issue(scope, at, "at most 64 fields per variant"))
         False -> {
           use args <- result.try(refs(ctx, fields))
-          let value = Value(public, Constructor(tag, count), core.Fn(args, ret))
+          let value = Value(public, Constructor(tag, count), core.Fn(args, ret), labels)
           use next <- result.try(declare(index, scope, at, name, value))
           variants(next, ctx, ret, public, rest, tag + 1, count)
         }
@@ -304,7 +304,10 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
         True -> case dict.get(data, id) {
           Ok(_) -> Error(issue(scope, at, string.concat("duplicate type: ", name)))
           Error(_) -> {
-            let definition = case alias { syntax.Inferred -> Nominal syntax.Explicit(t) -> Alias(scope, vars, t) }
+            let definition = case alias {
+              syntax.Inferred -> Nominal(list.map(tags, fn(v) { case v { syntax.Variant(_, n, _, _) -> qualify(owner, n) } }))
+              syntax.Explicit(t) -> Alias(scope, vars, t)
+            }
             Ok(Index(dict.insert(data, id, Data(public, length(vars), definition)), values))
           }
         }
@@ -345,7 +348,7 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
             let required = case body { syntax.Block(_, []) -> True _ -> False }
             use t <- result.try(signature(index, scope, at, "?" |> string.concat(id) |> string.concat(":"), required, ps, ret))
             let target = case attrs { syntax.Attributes(_, _, syntax.Constant) -> Constant(id) _ -> Function(id) }
-            use next <- result.try(declare(index, scope, at, name, Value(public, target, t)))
+            use next <- result.try(declare(index, scope, at, name, Value(public, target, t, syntax.labels(ps))))
             declarations(next, scope, [], rest, False)
           }
         }
@@ -363,7 +366,7 @@ fn collect(index: Index, modules: List(syntax.Module), first: Bool) -> Result(In
       case first {
         True -> collect(next, rest, first)
         False -> case growth.check(types, fn(id) { qualify(name, id) }, fn(id) { case next { Index(_, values) -> case dict.get(values, id) {
-          Ok(Value(_, Constructor(_, _), core.Fn(fields, _))) -> fields
+          Ok(Value(_, Constructor(_, _), core.Fn(fields, _), _)) -> fields
           _ -> []
         } } }) {
           Ok(_) -> collect(next, rest, first)
@@ -376,9 +379,9 @@ fn collect(index: Index, modules: List(syntax.Module), first: Bool) -> Result(In
 
 pub fn build(modules: List(syntax.Module)) -> Result(Index, String) {
   let scalars = list.fold(["Int", "Bool", "Nil", "String"], dict.new(key.string()), fn(acc, name) {
-    dict.insert(acc, name, Data(True, 0, Nominal))
+    dict.insert(acc, name, Data(True, 0, Nominal([])))
   })
-  let data = dict.insert(scalars, "Array", Data(True, 1, Nominal))
+  let data = dict.insert(scalars, "Array", Data(True, 1, Nominal([])))
   extend(tuples(data, dict.new(key.string()), 0, []), modules)
 }
 
@@ -389,8 +392,8 @@ fn tuples(data: Dict(String, Data), values: Dict(String, Value), n: Int, vars: L
     True -> Index(data, values)
     False -> {
       let name = syntax.tuple_name(n)
-      let value = Value(True, Constructor(0, 1), core.Fn(vars, core.Con(name, vars)))
-      tuples(dict.insert(data, name, Data(True, n, Nominal)), dict.insert(values, name, value), n + 1,
+      let value = Value(True, Constructor(0, 1), core.Fn(vars, core.Con(name, vars)), [])
+      tuples(dict.insert(data, name, Data(True, n, Nominal([name]))), dict.insert(values, name, value), n + 1,
         [core.Var(string.concat("t", int.to_string(n))), ..vars])
     }
   }
@@ -459,9 +462,9 @@ fn builtin(scope: Scope, name: String) -> Bool {
 
 pub fn lookup(index: Index, scope: Scope, at: syntax.Loc, name: String) -> Result(Value, String) {
   case name {
-    "True" -> Ok(Value(True, Scalar(1), core.Fn([], core.Con("Bool", []))))
-    "False" -> Ok(Value(True, Scalar(0), core.Fn([], core.Con("Bool", []))))
-    "Nil" -> Ok(Value(True, Scalar(0), core.Fn([], core.Con("Nil", []))))
+    "True" -> Ok(Value(True, Scalar(1), core.Fn([], core.Con("Bool", [])), []))
+    "False" -> Ok(Value(True, Scalar(0), core.Fn([], core.Con("Bool", [])), []))
+    "Nil" -> Ok(Value(True, Scalar(0), core.Fn([], core.Con("Nil", [])), []))
     _ -> case index { Index(_, values) -> {
       use id <- result.try(case builtin(scope, name) {
         True -> case dict.get(values, name) { Ok(_) -> Ok(name) Error(_) -> resolve(scope, at, name) }
@@ -469,14 +472,14 @@ pub fn lookup(index: Index, scope: Scope, at: syntax.Loc, name: String) -> Resul
       })
       case dict.get(values, id) {
         Error(_) -> Error(issue(scope, at, string.concat("unknown name: ", name)))
-        Ok(Value(public, target, t)) -> {
+        Ok(Value(public, target, t, labels)) -> {
           let allowed = case id {
             "flint/bytes.RawBytes" -> False "flint/writer.RawWriter" -> False
             "flint/task.RawScope" -> False "flint/task.RawHandle" -> False
             _ -> visible(scope, id, public)
           }
           case allowed {
-            True -> Ok(Value(public, target, t))
+            True -> Ok(Value(public, target, t, labels))
             False -> Error(issue(scope, at, string.concat("private declaration: ", name)))
           }
         }

@@ -125,6 +125,19 @@ fn append(s: Schema, text: String) -> Schema {
   }
 }
 
+fn schema_fields(fields: List(core.Ty), names: List(String), s: Schema, emit: fn(Schema, core.Ty) -> Schema) -> Schema {
+  case fields {
+    [] -> append(s, ")")
+    [field, ..rest] -> case names {
+      [] -> Overflow
+      [label, ..tail] -> {
+        let prefix = case label { "" -> s _ -> s |> append(":") |> append(label) |> append(":") }
+        schema_fields(rest, tail, emit(prefix, field), emit)
+      }
+    }
+  }
+}
+
 fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), stack: List(core.Ty), depth: Int, s: Schema) -> Schema {
   case ds {
     [] -> append(s, "X")
@@ -139,13 +152,12 @@ fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), 
             let values = case layout { Layout(_, table) -> table }
             let data = list.fold(tags, append(s, "D"), fn(acc, tag) { case acc {
               Overflow -> Overflow
-              _ -> case tag { syntax.Variant(_, label, _) -> case dict.get(values, headers.qualify(owner, label)) {
-                Ok(headers.Value(_, headers.Constructor(_, _), core.Fn(fields, _))) -> {
+              _ -> case tag { syntax.Variant(_, label, _, _) -> case dict.get(values, headers.qualify(owner, label)) {
+                Ok(headers.Value(_, headers.Constructor(_, _), core.Fn(fields, _), names)) -> {
                   let start = acc |> append(label) |> append("(")
-                  let params = list.fold(fields, start, fn(buf, field) {
+                  schema_fields(fields, names, start, fn(buf, field) {
                     schema(layout, subst(field, sub), stack, depth, buf)
                   })
-                  append(params, ")")
                 }
                 _ -> Overflow
               } }

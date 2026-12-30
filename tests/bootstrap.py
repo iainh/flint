@@ -208,6 +208,41 @@ pub fn main() -> Nil {
 ''')
         self.build(FRONT, project, 'probe', [(b'', 0, b'no\nno\nyes\n7\nyes\nsrc/main.fl\n', b'')])
 
+    def test_records_and_labels(self):
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/shop.fl').write_text('''pub type Item(a) { Item(name: String, value: a) }
+pub fn price(base: Int, add extra: Int, times count: Int) { base * count + extra }
+pub const sample = Item(value: 5, name: "tea")
+pub const original = Item(..sample, value: 7)
+''')
+                (project / 'src/main.fl').write_text('''import shop.{Item, price as total}
+import flint/io
+type Choice { Fixed(name: String, cost: Int) Free(name: String) }
+fn mark(n) { io.println_int(n) n }
+fn show(c: Choice) {
+  io.println(c.name)
+  case c { Fixed(..) -> io.println_int(c.cost) Free(..) -> Nil }
+}
+pub fn main() {
+  let times = 3
+  io.println_int(total(4, times: mark(2), add: mark(1)))
+  io.println_int(5 |> total(5, times:, add: _))
+  let old = shop.original
+  let updated = Item(..{ io.println("base") old }, value: #("tag", #(0, mark(8))))
+  let Item(name:, ..) = updated
+  show(Fixed(cost: updated.value.1.1, name:))
+  echo old
+  io.println_int(old.value)
+  let Item(n, name: text) = Item(11, name: "milk")
+  io.println(text)
+  io.println_int(n)
+}
+''')
+                expected = b'1\n2\n9\n20\nbase\n8\ntea\n8\n7\nmilk\n11\n'
+                self.build(compiler, project, 'probe', [(b'', 0, expected, b'src/main.fl:17\nItem(name: "tea", value: 7)\n')])
+
     def test_imports_aliases_and_constants(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):
@@ -252,6 +287,15 @@ pub fn main() {
             'type Pair(a) = #(a, a) fn f(x: Pair(Int, String)) { x }',
             'fn f() { let _: Int = False }', 'fn f() { let #(x, _): #(Int, Int) = #(1, True) x }',
             'const a = b const b = a', 'const x: Bool = 1', 'fn f() { 2 } const x = f()',
+            'fn f(a x, a y) { x }', 'fn f(x) { x } fn g() { f(x: 1) }',
+            'fn f(a x, b y) { x } fn g() { f(b: 1, 2) }',
+            'fn f(a x, b y) { x } fn g() { f(a: 1, a: 2) }',
+            'type T { T(x: Int, x: Int) }', 'type T { T(x: Int) } fn f(t: T) { t.y }',
+            'type T { A(x: Int) B } fn f(t: T) { t.x }',
+            'type T { A(x: Int) B } fn f(t: T) { A(..t, x: 2) }',
+            'type T(a) { T(x: a, y: a) } fn f(t: T(Int)) { T(..t, x: True) }',
+            'type T { T(x: Int) } fn f(t: T) { let T(x:, ..) = t x }',
+            'fn f() { #(1, 2).2 }', 'fn f(t: Int) { t.0 }',
         ]:
             (project / 'src/main.fl').write_text(source + '\npub fn main() { 0 }\n')
             for compiler, mode in [(FLINT, 'check'), (FRONT, '--check')]:
@@ -279,11 +323,11 @@ import flint/string
 pub fn main() {
   io.println(values.apply(values.last([1, -7], 0), int.to_string))
   io.println(values.apply(values.last(values.empty(), "áb"), string.reverse))
-  io.println_int(values.last(values.empty(), int.clamp(2, 10, 5)))
-  io.println(string.append(string.drop_start("ábc", 1), string.drop_end("xy", 1)))
-  let first = list.find([2, 3, 0], fn(n) { 6 / n == 2 })
-  io.println_int(result.unwrap(first, -1))
-  io.println(values.last(list.repeat("ok", 2), "bad"))
+  io.println_int(values.last(values.empty(), int.clamp(2, max: 5, min: 10)))
+  io.println(string.append(suffix: string.drop_end("xy", 1), to: string.drop_start("ábc", up_to: 1)))
+  let first = list.find(one_that: fn(n) { 6 / n == 2 }, in: [2, 3, 0])
+  io.println_int(result.unwrap(first, or: -1))
+  io.println(values.last(list.repeat("ok", times: 2), "bad"))
   io.println_int(result.unwrap(int.parse("-17") |> result.map(int.absolute_value) |> result.try(int.remainder(_, 5)), -1))
   io.println_int(result.unwrap(int.remainder(5, 0), 9))
   io.println(bool.to_string(case int.parse("bad") { Error(Nil) -> True _ -> False }))

@@ -93,6 +93,18 @@ class Incremental(unittest.TestCase):
         self.pricing.write_text('pub type Rate = Bool\npub const rate = 13\n')
         self.rejected('type mismatch')
 
+    def test_label_only_edits(self):
+        # The positional types and function body stay the same. The caller
+        # must still reorder its arguments and project the new field index.
+        self.main.write_text('import pricing\nimport flint/io\npub fn main() {\n'
+                             '  io.println_int(pricing.diff(left: 9, right: 2))\n'
+                             '  io.println_int(pricing.Pair(3, 8).left)\n}\n')
+        for a, b, expected in [('left', 'right', '7\n3\n'), ('right', 'left', '-7\n8\n')]:
+            self.pricing.write_text(f'pub type Pair {{ Pair({a}: Int, {b}: Int) }}\n'
+                                    f'pub fn diff({a} x: Int, {b} y: Int) -> Int {{ x - y }}\n')
+            self.invoke(FLINT, 'build')
+            self.compare(expected)
+
     def test_restart(self):
         cold = self.timed()
         # Check the receipt and its imported functions without tying restart

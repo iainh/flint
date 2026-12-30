@@ -66,9 +66,13 @@ fn annotation(w: writer.Writer, ty: syntax.Annotation) -> writer.Writer {
   case ty { syntax.Inferred -> w syntax.Explicit(t) -> ref(w, t) }
 }
 
+fn label(w: writer.Writer, name: String) -> writer.Writer {
+  case name { "" -> w _ -> close(record(w, "label", 0, 0, name)) }
+}
+
 fn param(w: writer.Writer, p: syntax.Param) -> writer.Writer {
   case p {
-    syntax.Param(loc, name, borrowed, noescape, ty) -> start(w, "param", loc, name)
+    syntax.Param(loc, name, borrowed, noescape, ty, key) -> start(w, "param", loc, name) |> label(key)
       |> flag("borrow", borrowed) |> flag("noescape", noescape) |> annotation(ty) |> close()
   }
 }
@@ -90,6 +94,8 @@ fn pattern(w: writer.Writer, p: syntax.Pattern) -> writer.Writer {
     syntax.PInt(loc, n) -> close(start(w, "int", loc, int.to_string(n)))
     syntax.PString(loc, s) -> close(start(w, "string", loc, s))
     syntax.PName(loc, name) -> close(start(w, "name", loc, name))
+    syntax.Constructor(_, "Label$", [syntax.PString(_, key), x]) -> pattern(label(w, key), x)
+    syntax.Constructor(_, "Rest$", []) -> flag(w, "rest", True)
     syntax.Constructor(loc, name, args) -> close(list.fold(args, start(w, "constructor", loc, name), pattern))
   }
 }
@@ -120,6 +126,10 @@ fn expr(w: writer.Writer, e: syntax.Expr) -> writer.Writer {
     syntax.Integer(loc, n) -> close(start(w, "int", loc, int.to_string(n)))
     syntax.Text(loc, s) -> close(start(w, "string", loc, s))
     syntax.Name(loc, name) -> close(start(w, "name", loc, name))
+    syntax.Call(_, "label$", [syntax.Text(_, key), x]) -> expr(label(w, key), x)
+    syntax.Call(_, "implicit$", [x]) -> expr(label(w, "|>"), x)
+    syntax.Call(_, "spread$", [x]) -> expr(label(w, ".."), x)
+    syntax.Call(loc, "field$", [x, syntax.Text(_, key)]) -> start(w, "call", loc, string.concat("access$", key)) |> expr(x) |> close()
     syntax.Call(loc, name, args) -> close(list.fold(args, start(w, "call", loc, name), expr))
     syntax.Neg(loc, value) -> start(w, "neg", loc, "") |> expr(value) |> close()
     syntax.Unsafe(loc, body) -> start(w, "unsafe_block", loc, "") |> expr(body) |> close()
@@ -135,7 +145,7 @@ fn expr(w: writer.Writer, e: syntax.Expr) -> writer.Writer {
 
 fn variant(w: writer.Writer, v: syntax.Variant) -> writer.Writer {
   case v {
-    syntax.Variant(loc, name, fields) -> close(list.fold(fields, start(w, "variant", loc, name), ref))
+    syntax.Variant(loc, name, fields, _) -> close(list.fold(fields, start(w, "variant", loc, name), ref))
   }
 }
 

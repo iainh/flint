@@ -86,7 +86,7 @@ fn bind(ctx: Context, scope: Scope, at: syntax.Loc, name: String, t: core.Ty, in
 fn parameters(ctx: Context, scope: Scope, ps: List(syntax.Param), types: List(core.Ty)) -> Scope {
   case ps {
     [] -> scope
-    [syntax.Param(at, name, _, _, a), ..rest] -> case scope { Scope(names, sites) -> {
+    [syntax.Param(at, name, _, _, a, _), ..rest] -> case scope { Scope(names, sites) -> {
       let t = case types { [x, .._] -> x _ -> unknown() }
       let tail = case types { [_, ..xs] -> xs _ -> [] }
       let next = bind(ctx, Scope(names, annotation(ctx, sites, a)), at, name, t, case a { syntax.Inferred -> True _ -> False })
@@ -254,7 +254,7 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
       let id = headers.qualify(owner, name)
       let ty = core.Con(id, [])
       let decl = definition(layout, at, string.concat(":", id), name, 10, ty)
-      list.fold(variants, annotation(ctx, [decl, ..acc], alias), fn(sites, v) { case v { syntax.Variant(loc, tag, fields) -> {
+      list.fold(variants, annotation(ctx, [decl, ..acc], alias), fn(sites, v) { case v { syntax.Variant(loc, tag, fields, _) -> {
         let ctor = definition(layout, loc, headers.qualify(owner, tag), tag, 22, ty)
         list.fold(fields, [ctor, ..sites], fn(a, x) { ref(ctx, a, x) })
       } } })
@@ -270,7 +270,7 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
       let fun = dict.get(checked, id)
       let ty = case fun {
         Ok(core.Fun(_, args, out, _)) -> core.Fn(list.map(args, fn(p) { case p { core.Param(_, t) -> t } }), out)
-        _ -> case headers.lookup(index, scope, at, name) { Ok(headers.Value(_, _, t)) -> t _ -> unknown() }
+        _ -> case headers.lookup(index, scope, at, name) { Ok(headers.Value(_, _, t, _)) -> t _ -> unknown() }
       }
       let empty = dict.new(key.int())
       let table = case fun { Ok(f) -> case live.function(f) { core.Fun(_, _, _, x) -> solved(empty, x) } _ -> empty }

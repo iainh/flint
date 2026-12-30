@@ -18,16 +18,16 @@ import syntax
 
 // Only commas directly inside the call advance its argument. The stack
 // also gives us the suffix needed to parse a half-written expression.
-type Frame { Frame(String, String, Int) }
+type Frame { Frame(String, String, Int, String) }
 type Cursor { Cursor(List(Frame), List(String), String) Outside }
 
 fn push(previous: List(String), stack: List(Frame)) -> List(Frame) {
   case previous {
-    ["fn", .._] -> [Frame(")", "", 0), ..stack]
-    [_, "fn", .._] -> [Frame(")", "", 0), ..stack]
-    [name, ".", alias, ..rest] -> [Frame(")", lsp_query.join([alias, ".", name]), case rest { ["|>", .._] -> 1 _ -> 0 }), ..stack]
-    [name, ..rest] -> [Frame(")", name, case rest { ["|>", .._] -> 1 _ -> 0 }), ..stack]
-    _ -> [Frame(")", "", 0), ..stack]
+    ["fn", .._] -> [Frame(")", "", 0, ""), ..stack]
+    [_, "fn", .._] -> [Frame(")", "", 0, ""), ..stack]
+    [name, ".", alias, ..rest] -> [Frame(")", lsp_query.join([alias, ".", name]), case rest { ["|>", .._] -> 1 _ -> 0 }, ""), ..stack]
+    [name, ..rest] -> [Frame(")", name, case rest { ["|>", .._] -> 1 _ -> 0 }, ""), ..stack]
+    _ -> [Frame(")", "", 0, ""), ..stack]
   }
 }
 
@@ -40,14 +40,18 @@ fn scan(ts: lexer.Cursor, end: Int, stack: List(Frame), previous: List(String), 
         let tail = case stack { [_, ..rest] -> rest _ -> [] }
         let next = case word {
           "(" -> push(previous, stack)
-          "[" -> [Frame("]", "", 0), ..stack]
-          "{" -> [Frame("}", "", 0), ..stack]
+          "[" -> [Frame("]", "", 0, ""), ..stack]
+          "{" -> [Frame("}", "", 0, ""), ..stack]
           // A block ending in a let still needs a final expression.
-          "let" -> case stack { [Frame("}", _, _), .._] -> [Frame(" 0}", "", 0), ..tail] _ -> stack }
+          "let" -> case stack { [Frame("}", _, _, _), .._] -> [Frame(" 0}", "", 0, ""), ..tail] _ -> stack }
           ")" -> tail
           "]" -> tail
           "}" -> tail
-          "," -> case stack { [Frame(")", callee, n), .._] -> [Frame(")", callee, n + 1), ..tail] _ -> stack }
+          "," -> case stack { [Frame(")", callee, n, _), .._] -> [Frame(")", callee, n + 1, ""), ..tail] _ -> stack }
+          ":" -> case stack, previous {
+            [Frame(")", callee, n, _), ..], [label, ..] -> [Frame(")", callee, n, label), ..tail]
+            _, _ -> stack
+          }
           _ -> stack
         }
         // Retain only a potential import, qualified name or pipe. In
@@ -72,8 +76,8 @@ fn scan(ts: lexer.Cursor, end: Int, stack: List(Frame), previous: List(String), 
 
 fn active(stack: List(Frame)) -> Frame {
   case stack {
-    [] -> Frame("", "", 0)
-    [Frame(_, "", _), ..rest] -> active(rest)
+    [] -> Frame("", "", 0, "")
+    [Frame(_, "", _, _), ..rest] -> active(rest)
     [call, .._] -> call
   }
 }
@@ -93,9 +97,9 @@ fn annotation(a: syntax.Annotation, sep: String) -> String {
 }
 
 fn param(p: syntax.Param) -> String {
-  case p { syntax.Param(_, name, borrowed, noescape, a) -> lsp_query.join([
+  case p { syntax.Param(_, name, borrowed, noescape, a, label) -> lsp_query.join([
     case borrowed { True -> "@borrow " False -> "" }, case noescape { True -> "@noescape " False -> "" },
-    name, annotation(a, ": ")]) }
+    case label { "" -> "" _ -> string.concat(label, " ") }, name, annotation(a, ": ")]) }
 }
 
 fn signature(name: String, args: List(String), result: String, index: Int) -> String {
@@ -106,7 +110,7 @@ fn signature(name: String, args: List(String), result: String, index: Int) -> St
     "}],\"activeSignature\":0,\"activeParameter\":", int.to_string(n), "}"])
 }
 
-type Kind { Function(List(syntax.Param), syntax.Annotation) Constructor(List(syntax.Ref), String) TypeName }
+type Kind { Function(List(syntax.Param), syntax.Annotation) Constructor(List(syntax.Ref), List(String), String) TypeName }
 type Member { Member(String, Kind) }
 
 fn members(m: syntax.Module, local: Bool) -> List(Member) {
@@ -121,8 +125,8 @@ fn members(m: syntax.Module, local: Bool) -> List(Member) {
         False -> acc
         True -> {
           let out = case vars { [] -> ty _ -> lsp_query.join([ty, "(", lsp_query.separated(vars, ", "), ")"]) }
-          let tags = list.fold(variants, acc, fn(a, v) { case v { syntax.Variant(_, name, fields) -> [Member(name, Constructor(fields, out)), ..a] } })
-          case list.fold(variants, False, fn(found, v) { case v { syntax.Variant(_, n, _) -> case n == ty { True -> True False -> found } } }) {
+          let tags = list.fold(variants, acc, fn(a, v) { case v { syntax.Variant(_, name, fields, labels) -> [Member(name, Constructor(fields, labels, out)), ..a] } })
+          case list.fold(variants, False, fn(found, v) { case v { syntax.Variant(_, n, _, _) -> case n == ty { True -> True False -> found } } }) {
             True -> tags False -> [Member(ty, TypeName), ..tags]
           }
         }
@@ -131,11 +135,31 @@ fn members(m: syntax.Module, local: Bool) -> List(Member) {
   } }
 }
 
+fn parameter(labels: List(String), label: String, index: Int, fallback: Int) -> Int {
+  case labels {
+    [] -> fallback
+    [name, ..rest] -> case label {
+      "" -> fallback
+      _ -> case label == name { True -> index False -> parameter(rest, label, index + 1, fallback) }
+    }
+  }
+}
+
+fn fields(ts: List(syntax.Ref), labels: List(String)) -> List(String) {
+  case ts, labels {
+    [t, ..rest], [label, ..tail] -> {
+      let text = case label { "" -> ref(t) _ -> lsp_query.join([label, ": ", ref(t)]) }
+      [text, ..fields(rest, tail)]
+    }
+    _, _ -> []
+  }
+}
+
 fn help(modules: List(syntax.Module), scope: headers.Scope, call: Frame) -> String {
   case call {
-    Frame(_, "Ok", i) -> signature("Ok", ["a"], " -> Result(a, e)", i)
-    Frame(_, "Error", i) -> signature("Error", ["e"], " -> Result(a, e)", i)
-    Frame(_, name, index) -> case headers.resolve(scope, syntax.Loc(1, 1), name) {
+    Frame(_, "Ok", i, _) -> signature("Ok", ["a"], " -> Result(a, e)", i)
+    Frame(_, "Error", i, _) -> signature("Error", ["e"], " -> Result(a, e)", i)
+    Frame(_, name, index, label) -> case headers.resolve(scope, syntax.Loc(1, 1), name) {
     Error(_) -> "null"
     Ok(id) -> list.fold(modules, "null", fn(acc, m) { case m { syntax.Module(owner, _, _, _) -> {
       let local = case scope { headers.Scope(current, _) -> owner == current }
@@ -144,8 +168,8 @@ fn help(modules: List(syntax.Module), scope: headers.Scope, call: Frame) -> Stri
         True -> list.fold(members(m, local), acc, fn(a, item) { case item { Member(n, kind) -> case headers.qualify(owner, n) == id {
           False -> a
           True -> case kind {
-            Function(ps, ret) -> signature(name, list.map(ps, param), annotation(ret, " -> "), index)
-            Constructor(fields, ty) -> signature(name, list.map(fields, ref), string.concat(" -> ", ty), index)
+            Function(ps, ret) -> signature(name, list.map(ps, param), annotation(ret, " -> "), parameter(syntax.labels(ps), label, 0, index))
+            Constructor(ts, labels, ty) -> signature(name, fields(ts, labels), string.concat(" -> ", ty), parameter(labels, label, 0, index))
             TypeName -> a
           }
         } } })
@@ -199,7 +223,7 @@ fn complete(modules: List(syntax.Module), scope: headers.Scope, alias: String, p
             } }
             let base = case qualify { True -> suggest(acc, prefix, short, 9, "", extra) False -> acc }
             list.fold(members(m, local), base, fn(a, item) { case item { Member(name, kind) -> {
-              let tag = case kind { Function(_, _) -> 3 Constructor(_, _) -> 4 TypeName -> 13 }
+              let tag = case kind { Function(_, _) -> 3 Constructor(_, _, _) -> 4 TypeName -> 13 }
               suggest(a, prefix, name, tag, qualifier, extra)
             } } })
           }
@@ -229,7 +253,7 @@ fn import_path(previous: List(String), prefix: String) -> Result(String, Nil) {
 }
 
 fn repair(owner: String, before: String, prefix: String, stack: List(Frame), marker: String) -> syntax.Module {
-  let close = list.map(stack, fn(frame) { case frame { Frame(s, _, _) -> s } })
+  let close = list.map(stack, fn(frame) { case frame { Frame(s, _, _, _) -> s } })
   let start = case string.slice(before, 0, string.byte_length(before) - string.byte_length(prefix)) { Ok(s) -> s _ -> "" }
   parser.recover(owner, bytes.from_string(lsp_query.join([start, marker, ..close])))
 }
@@ -258,7 +282,7 @@ pub fn answer(file: String, text: String, cache: editor.Cache, stdlib: List(synt
               let previous = case prefix { "" -> words _ -> case words { [_, ..xs] -> xs _ -> [] } }
               case signature_help {
                 True -> case active(stack) {
-                  Frame(_, "", _) -> "null"
+                  Frame(_, "", _, _) -> "null"
                   call -> case help(modules, scope, call) {
                     // The missing declaration may be the enclosing function itself.
                     "null" -> help([repair(owner, before, prefix, stack, "0")], scope, call)

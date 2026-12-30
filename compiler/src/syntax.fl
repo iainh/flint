@@ -70,7 +70,7 @@ pub type Module { Module(String, List(Import), List(Data), List(Function)) }
 pub type Import { Import(Loc, path: String, alias: String, members: List(Member)) }
 pub type Member { Member(Loc, is_type: Bool, name: String, alias: String) }
 pub type Data { Data(Loc, String, Bool, List(String), List(Variant), alias: Annotation) }
-pub type Variant { Variant(Loc, String, List(Ref)) }
+pub type Variant { Variant(Loc, String, List(Ref), labels: List(String)) }
 pub type Function { Function(Loc, String, Bool, Attributes, List(Param), Annotation, Expr) }
 // Native placement and suspension are independent. An empty export name
 // is distinct from an absent annotation until the export checker runs.
@@ -78,7 +78,11 @@ pub type Attributes { Attributes(native_only: Bool, no_suspend: Bool, symbol: Ex
 // A constant is checked and specialized like a nullary function, but
 // references implicitly evaluate it and its body must be constant.
 pub type Export { PrivateSymbol Exported(String) Constant }
-pub type Param { Param(Loc, String, borrowed: Bool, noescape: Bool, Annotation) }
+pub type Param { Param(Loc, String, borrowed: Bool, noescape: Bool, annotation: Annotation, label: String) }
+
+pub fn labels(ps: List(Param)) -> List(String) {
+  list.map(ps, fn(p) { case p { Param(_, _, _, _, _, label) -> label } })
+}
 pub type Annotation { Inferred Explicit(Ref) }
 pub type Ref {
   Named(Loc, String, List(Ref))

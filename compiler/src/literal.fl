@@ -100,7 +100,7 @@ fn atom(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Pattern), s
     False -> case syntax.peek(ts) {
       lexer.Token(_, "#", _, _, _) -> {
         use inside <- result.try(syntax.expect(syntax.rest(ts), "("))
-        use nodes <- result.try(fields(inside, depth + 1, []))
+        use nodes <- result.try(fields(inside, depth + 1, [], False))
         syntax.tuple(ts, nodes, syntax.Constructor)
       }
       lexer.Token(_, "[", _, _, _) -> cells(ts, syntax.rest(ts), depth + 1)
@@ -133,7 +133,7 @@ fn atom(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Pattern), s
         Error(e) -> Error(e)
         Ok(syntax.Parsed(name, tail)) -> case syntax.text(tail) {
           "(" -> {
-            use args <- result.try(fields(syntax.rest(tail), depth + 1, []))
+            use args <- result.try(fields(syntax.rest(tail), depth + 1, [], True))
             case args { syntax.Many(nodes, rest) -> Ok(syntax.Parsed(syntax.Constructor(syntax.loc(ts), name, nodes), rest)) }
           }
           _ -> Ok(syntax.Parsed(syntax.PName(syntax.loc(ts), name), tail))
@@ -152,15 +152,48 @@ fn number_pattern(ts: lexer.Cursor, negative: Bool) -> Result(syntax.Parsed(synt
   }
 }
 
-// Parser.args permits a final comma. Siblings share a depth, so use a
-// tail call rather than growing the stack with the width of a constructor.
-fn fields(ts: lexer.Cursor, depth: Int, acc: List(syntax.Pattern)) -> Result(syntax.Many(syntax.Pattern), syntax.Problem) {
+pub fn validate_label(ts: lexer.Cursor, label: String) -> Result(Nil, syntax.Problem) {
+  case label == "" || binding(label) && !string.starts_with(label, "_") {
+    True -> Ok(Nil)
+    False -> Error(syntax.problem(ts, "expected a lowercase label"))
+  }
+}
+
+fn field(ts: lexer.Cursor, depth: Int, labels: Bool, acc: List(syntax.Pattern)) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
+  case labels && syntax.kind(ts) == "name" && syntax.text(syntax.rest(ts)) == ":" {
+    False -> case acc {
+      [syntax.Constructor(_, "Label$", _), ..] -> Error(syntax.problem(ts, "positional argument after labelled argument"))
+      _ -> pattern(ts, depth)
+    }
+    True -> {
+      let at = syntax.loc(ts)
+      let name = syntax.text(ts)
+      use _ <- result.try(validate_label(ts, name))
+      let next = syntax.rest(syntax.rest(ts))
+      use parsed <- result.try(case syntax.text(next) {
+        "," | ")" -> Ok(syntax.Parsed(syntax.PName(at, name), next))
+        _ -> pattern(next, depth)
+      })
+      case parsed { syntax.Parsed(x, tail) -> Ok(syntax.Parsed(syntax.Constructor(at, "Label$", [syntax.PString(at, name), x]), tail)) }
+    }
+  }
+}
+
+fn fields(ts: lexer.Cursor, depth: Int, acc: List(syntax.Pattern), labels: Bool) -> Result(syntax.Many(syntax.Pattern), syntax.Problem) {
   case syntax.text(ts) {
     ")" -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
-    _ -> case pattern(ts, depth) {
+    ".." -> case labels {
+      False -> Error(syntax.problem(ts, "unexpected tuple spread"))
+      True -> {
+        let next = syntax.rest(ts)
+        use end <- result.try(syntax.expect(case syntax.text(next) { "," -> syntax.rest(next) _ -> next }, ")"))
+        Ok(syntax.Many(list.reverse([syntax.Constructor(syntax.loc(ts), "Rest$", []), ..acc]), end))
+      }
+    }
+    _ -> case field(ts, depth, labels, acc) {
       Error(e) -> Error(e)
       Ok(syntax.Parsed(node, tail)) -> case syntax.text(tail) {
-        "," -> fields(syntax.rest(tail), depth, [node, ..acc])
+        "," -> fields(syntax.rest(tail), depth, [node, ..acc], labels)
         _ -> {
           use rest <- result.try(syntax.expect(tail, ")"))
           Ok(syntax.Many(list.reverse([node, ..acc]), rest))

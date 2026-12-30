@@ -198,7 +198,7 @@ pub fn library(name: String, ts: lexer.Cursor) -> Result(syntax.Module, String) 
 
 fn function(ts: lexer.Cursor, tasks: List(syntax.Import), public: Bool, attrs: syntax.Attributes, trusted: Bool) -> Result(syntax.Parsed(syntax.Function), syntax.Problem) {
   case syntax.kind(ts) {
-    "name" -> case types.params(syntax.rest(ts), 0) {
+    "name" -> case types.function_params(syntax.rest(ts)) {
       Error(e) -> Error(e)
       Ok(syntax.Many(params, tail)) -> case syntax.text(tail) {
         "->" -> case types.ref(syntax.rest(tail), 0) {

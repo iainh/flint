@@ -619,6 +619,21 @@ class LanguageServer(unittest.TestCase):
                 self.assertEqual(signature.get('activeParameter', result.get('activeParameter', 0)),
                                  active, result)
 
+    def test_labelled_signature_help(self):
+        main = self.src / 'main.fl'
+        (self.src / 'rates.fl').write_text('pub type Rate { Rate(base: Int, extra: Int) }\n'
+                                          'pub fn raise(by amount: Int, from base: Int) { base + amount }\n')
+        self.open(main, 1, 'import rates\npub fn main() { rates.raise(1, 2) }\n')
+        self.diagnostics(main, 1)
+        for version, call, parameter in [(2, 'raise(from: ', 'from base: Int'), (3, 'Rate(extra: ', 'extra: Int')]:
+            text = 'import rates\npub fn main() { rates.' + call
+            self.change(main, version, text)
+            result = self.request('textDocument/signatureHelp', textDocument={'uri': main.as_uri()},
+                                  position=token(text + '|', '|')['start'])
+            signature = result['signatures'][0]
+            self.assertEqual(signature['parameters'][1]['label'], parameter)
+            self.assertEqual(result['activeParameter'], 1)
+
     def test_duplicate_location(self):
         main = self.src / 'main.fl'
         source = ('fn cost() -> Int { 1 }\nfn cost() -> Int { 2 }\n'

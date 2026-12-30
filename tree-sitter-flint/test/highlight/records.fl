@@ -1,0 +1,17 @@
+type Entry { Entry(name: String, count: Int) }
+//                 ^ property
+fn raise(by amount: Int, entry entry: Entry) {
+//       ^ property
+//          ^ variable.parameter
+  let Entry(count:, ..) = entry
+//          ^ property
+  Entry(..entry, count: count + amount)
+//               ^ property
+}
+fn example(entry) {
+  let by = 2
+  #(0, raise(by:, entry: entry)).1.name
+//           ^ variable
+//                              ^ number
+//                                 ^ property
+}

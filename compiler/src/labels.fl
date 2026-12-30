@@ -1,0 +1,102 @@
+import flint/int
+import flint/list
+import flint/string
+import syntax
+
+// Calls, updates and patterns use the same positional prefix and labelled
+// suffix. Reserve named slots first, then fill the gaps with positional
+// arguments in order. Parsing already checked the order of the two groups.
+type Item(a) { Named(String, a) Positional(a) Rest }
+type Fill(a) { Required Omitted(fn(Int) -> a) }
+
+fn arrange(xs: List(a), labels: List(String), read: fn(a) -> Item(a), fill: Fill(a),
+           named: List(Item(a)), rev: List(a)) -> Result(List(a), String) {
+  case xs {
+    [] -> complete(labels, named, list.reverse(rev), fill, 0, [])
+    [x, ..tail] -> case read(x) {
+      Positional(v) -> arrange(tail, labels, read, fill, named, [v, ..rev])
+      Named(label, value) -> case list.fold(named, False, fn(found, item) { case item {
+        Named(n, _) -> found || n == label
+        _ -> found
+      } }) {
+        True -> Error(string.concat("duplicate label: ", label))
+        False -> case list.fold(labels, False, fn(found, n) { found || n == label }) {
+          False -> Error(string.concat("unknown label: ", label))
+          True -> arrange(tail, labels, read, fill, [Named(label, value), ..named], rev)
+        }
+      }
+      Rest -> {
+        let supplied = list.fold(named, 0, fn(n, _) { n + 1 }) + list.fold(rev, 0, fn(n, _) { n + 1 })
+        case record(labels) && supplied == list.fold(labels, 0, fn(n, _) { n + 1 }) {
+          True -> Error("redundant pattern spread")
+          False -> complete(labels, named, list.reverse(rev), fill, 0, [])
+        }
+      }
+    }
+  }
+}
+
+fn complete(labels: List(String), named: List(Item(a)), positional: List(a), fill: Fill(a), i: Int, rev: List(a)) -> Result(List(a), String) {
+  case labels {
+    [] -> case positional { [] -> Ok(list.reverse(rev)) _ -> Error("too many arguments") }
+    [label, ..tail] -> {
+      let item = list.find(named, fn(x) { case x {
+        Named(name, _) -> name == label
+        _ -> False
+      } })
+      case item {
+        Ok(Named(_, x)) -> complete(tail, named, positional, fill, i + 1, [x, ..rev])
+        _ -> case positional {
+          [x, ..rest] -> complete(tail, named, rest, fill, i + 1, [x, ..rev])
+          [] -> case fill {
+            Required -> Error(string.concat("missing argument: ", label))
+            Omitted(make) -> complete(tail, named, [], fill, i + 1, [make(i), ..rev])
+          }
+        }
+      }
+    }
+  }
+}
+
+fn argument(e: syntax.Expr) -> Item(syntax.Expr) {
+  case e {
+    syntax.Call(_, "label$", [syntax.Text(_, label), x]) -> Named(label, x)
+    syntax.Call(_, "implicit$", [x]) -> Positional(x)
+    _ -> Positional(e)
+  }
+}
+
+pub fn labelled(xs: List(syntax.Expr)) -> Bool {
+  case xs {
+    [] -> False
+    [syntax.Call(_, "label$", _), ..] -> True
+    [_, ..tail] -> labelled(tail)
+  }
+}
+
+pub fn arguments(xs: List(syntax.Expr), labels: List(String)) -> Result(List(syntax.Expr), String) {
+  arrange(xs, labels, argument, Required, [], [])
+}
+
+pub fn slot(i: Int) -> String { string.concat("field$", int.to_string(i)) }
+
+fn record(labels: List(String)) -> Bool { list.fold(labels, False, fn(found, n) { found || n != "" }) }
+
+pub fn update(at: syntax.Loc, xs: List(syntax.Expr), labels: List(String)) -> Result(List(syntax.Expr), String) {
+  case record(labels) && list.fold(xs, True, fn(valid, e) { case argument(e) { Named(_, _) -> valid _ -> False } }) {
+    False -> Error("record updates require labelled fields")
+    True -> arrange(xs, labels, argument, Omitted(fn(i) { syntax.Name(at, slot(i)) }), [], [])
+  }
+}
+
+pub fn patterns(at: syntax.Loc, xs: List(syntax.Pattern), labels: List(String)) -> Result(List(syntax.Pattern), String) {
+  let fill = case list.reverse(xs) {
+    [syntax.Constructor(_, "Rest$", _), ..] -> Omitted(fn(_) { syntax.PName(at, "_") })
+    _ -> Required
+  }
+  arrange(xs, labels, fn(p) { case p {
+    syntax.Constructor(_, "Label$", [syntax.PString(_, n), x]) -> Named(n, x)
+    syntax.Constructor(_, "Rest$", _) -> Rest
+    _ -> Positional(p)
+  } }, fill, [], [])
+}

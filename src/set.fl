@@ -8,14 +8,14 @@ pub fn new(policy: Key(k)) -> Set(k) {
 }
 
 @no_suspend
-pub fn insert(s: Set(k), item: k) -> Set(k) {
+pub fn insert(into s: Set(k), this item: k) -> Set(k) {
   case s {
     SetRoot(d) -> SetRoot(dict.insert(d, item, True))
   }
 }
 
 @no_suspend
-pub fn contains(s: Set(k), item: k) -> Bool {
+pub fn contains(in s: Set(k), this item: k) -> Bool {
   case s {
     SetRoot(d) -> case dict.get(d, item) {
       Ok(_) -> True
@@ -25,7 +25,7 @@ pub fn contains(s: Set(k), item: k) -> Bool {
 }
 
 @no_suspend
-pub fn delete(s: Set(k), item: k) -> Set(k) {
+pub fn delete(from s: Set(k), this item: k) -> Set(k) {
   case s {
     SetRoot(d) -> SetRoot(dict.delete(d, item))
   }

@@ -93,6 +93,14 @@ class Formatter(unittest.TestCase):
                          'fn get() { let result: opt.Option(_) = value }\n')
         self.assertEqual(self.invoke(), [])
 
+    def test_labels_and_projections(self):
+        self.main.write_text('fn pick(from pair){let Pair(x : ,..)=pair\n'
+                             'Pair(..pair,x: #(x,1) . 0).x}')
+        self.invoke()
+        self.assertEqual(self.main.read_text(), 'fn pick(from pair) { let Pair(x:, ..) = pair\n'
+                         '  Pair(..pair, x: #(x, 1).0).x }\n')
+        self.assertEqual(self.invoke(), [])
+
     def test_newline_minus(self):
         # After a newline, -1 starts a new expression but - 1 continues subtraction.
         for minus in ('-1', '- 1'):

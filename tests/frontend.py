@@ -83,6 +83,10 @@ fn pair(p: #(Int, String)) { let #(a, b) = p case a, b {
   1, "a" <> rest as text | 2, "b" <> rest as text if a > 0 -> #(rest, text)
   _, _ -> #(b, b)
 } }
+fn swap(from pair: Pair(Int, Int)) {
+  let Both(right:, ..) = pair
+  Both(..pair, right: pair.left, left: #(0, right).1)
+}
 fn i() { 2\n-1 } fn j() { 2\n- 1 }''',
                      'fn f() { "🙂\x00" }\r\nfn g() { use a <- f() use <- g() unsafe { a } }',
                      'fn f() { 1' + ' + 1' * 255 + ' }']:

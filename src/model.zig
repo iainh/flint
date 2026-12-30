@@ -67,7 +67,7 @@ pub const Diagnostic = struct {
         return error.InvalidProgram;
     }
 };
-pub const Module = struct { name: Str, path: Str, imports: []const Import, types: []const TypeDecl, functions: []const FnDecl };
+pub const Module = struct { name: Str, path: Str, imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false };
 pub const Import = struct {
     loc: Loc,
     name: Str,
@@ -85,6 +85,7 @@ pub const Import = struct {
 pub const TypeRef = struct {
     loc: Loc,
     name: Str,
+    label: Str = "",
     args: []const TypeRef = &.{},
     native_only: bool = false,
     no_suspend: bool = false,
@@ -100,7 +101,7 @@ pub const TypeDecl = struct {
     alias: ?TypeRef = null,
 };
 pub const Variant = struct { loc: Loc, name: Str, fields: []const TypeRef };
-pub const Param = struct { loc: Loc, name: Str, ty: ?TypeRef, borrowed: bool = false, noescape: bool = false };
+pub const Param = struct { loc: Loc, name: Str, label: Str = "", ty: ?TypeRef, borrowed: bool = false, noescape: bool = false };
 pub const FnDecl = struct {
     loc: Loc,
     name: Str,
@@ -116,25 +117,35 @@ pub const FnDecl = struct {
 pub const Binary = enum { add, sub, mul, div, rem, eq, ne, lt, le, gt, ge };
 // Qualified names use dots; constructors without fields are names. Blocks
 // evaluate left to right. A null binding discards an intermediate result.
-pub const Expr = struct { loc: Loc, data: union(enum) {
-    int: i64,
-    string: Str,
-    name: Str,
-    call: struct { name: Str, args: []const *const Expr },
-    neg: *const Expr,
-    binary: struct { op: Binary, lhs: *const Expr, rhs: *const Expr },
-    block: []const Statement,
-    unsafe_block: *const Expr,
-    lambda: struct { params: []const Param, body: *const Expr, result: ?TypeRef = null },
-    match: struct { value: *const Expr, arms: []const Arm },
-} };
+pub const Expr = struct {
+    loc: Loc,
+    data: union(enum) {
+        int: i64,
+        string: Str,
+        name: Str,
+        call: struct {
+            name: Str,
+            args: []const *const Expr,
+            // Empty for positional calls; otherwise one label per argument.
+            labels: []const Str = &.{},
+            // After specialization, project from this concrete constructor.
+            projection: ?struct { index: u32, check_tag: bool } = null,
+        },
+        neg: *const Expr,
+        binary: struct { op: Binary, lhs: *const Expr, rhs: *const Expr },
+        block: []const Statement,
+        unsafe_block: *const Expr,
+        lambda: struct { params: []const Param, body: *const Expr, result: ?TypeRef = null },
+        match: struct { value: *const Expr, arms: []const Arm },
+    },
+};
 pub const Statement = struct { loc: Loc, binding: ?Str, ty: ?TypeRef = null, value: *const Expr };
 pub const Arm = struct { pattern: Pattern, body: *const Expr };
 pub const Pattern = struct { loc: Loc, data: union(enum) {
     int: i64,
     string: Str,
     name: Str,
-    constructor: struct { name: Str, args: []const Pattern },
+    constructor: struct { name: Str, args: []const Pattern, labels: []const Str = &.{}, rest: bool = false },
 } };
 
 // Each Ty indexes Program.types. The first four indices are fixed. All

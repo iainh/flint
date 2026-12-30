@@ -135,7 +135,7 @@ pub fn parseModule(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: 
             while (p.tok.kind != .eof and !p.at("import") and !p.at("pub") and !p.at("type") and !p.at("const") and !p.at("fn") and !p.at("@")) try p.advance();
         };
     }
-    return .{ .name = name, .path = path, .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items };
+    return .{ .name = name, .path = path, .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args };
 }
 
 const Declarations = struct {
@@ -194,6 +194,7 @@ const Parser = struct {
     tok: Token,
     depth: usize = 0,
     tasks: []const model.Import = &.{},
+    named_args: bool = false,
     recover: bool = false,
 
     const max_depth = 256;
@@ -316,15 +317,33 @@ const Parser = struct {
         return .{ .loc = loc, .name = name, .args = params };
     }
 
-    fn field(p: *Parser) Error!model.TypeRef {
-        // DESIGN §2 allows labels in declarations. Construction and matching
-        // are positional in 0.1, so the model stores only the ordered types.
+    fn takeLabel(p: *Parser) Error!Str {
         var peek = p.lexer;
         if (p.tok.kind == .name and eql(u8, (try peek.next()).text, ":")) {
+            const label = p.tok.text;
+            if (!std.ascii.isLower(label[0])) return p.lexer.d.fail(p.tok.loc, "expected a lowercase label", .{});
             try p.advance();
             try p.advance();
+            return label;
         }
-        return p.typeRef();
+        return "";
+    }
+
+    fn field(p: *Parser) Error!model.TypeRef {
+        const label = try p.takeLabel();
+        var ref = try p.typeRef();
+        ref.label = label;
+        return ref;
+    }
+
+    fn checkLabels(p: *Parser, items: anytype) Error!void {
+        for (items, 0..) |item, i| {
+            if (item.label.len == 0) {
+                if (i > 0 and items[i - 1].label.len != 0) return p.lexer.d.fail(item.loc, "positional field after labelled field", .{});
+                continue;
+            }
+            for (items[0..i]) |prev| if (eql(u8, item.label, prev.label)) return p.lexer.d.fail(item.loc, "duplicate label '{s}'", .{item.label});
+        }
     }
 
     fn typeDecl(p: *Parser, public: bool) Error!model.TypeDecl {
@@ -350,7 +369,8 @@ const Parser = struct {
         var variants: List(model.Variant) = .empty;
         while (!p.at("}")) {
             const tag = try p.identifier();
-            const fields = if (p.at("(")) try p.args(model.TypeRef, field) else &.{};
+            const fields: []const model.TypeRef = if (p.at("(")) try p.args(model.TypeRef, field) else &.{};
+            try p.checkLabels(fields);
             try variants.append(p.a, .{ .loc = tag.loc, .name = tag.text, .fields = fields });
         }
         if (variants.items.len == 0) return p.lexer.d.fail(p.tok.loc, "expected a variant", .{});
@@ -359,6 +379,14 @@ const Parser = struct {
     }
 
     fn param(p: *Parser) Error!model.Param {
+        return p.parameter(false);
+    }
+
+    fn namedParam(p: *Parser) Error!model.Param {
+        return p.parameter(true);
+    }
+
+    fn parameter(p: *Parser, allow_label: bool) Error!model.Param {
         var borrowed = false;
         var noescape = false;
         while (try p.take("@")) {
@@ -369,18 +397,26 @@ const Parser = struct {
                 noescape = true;
             } else return p.lexer.d.fail(attr.loc, "invalid or repeated parameter annotation '@{s}'", .{attr.text});
         }
-        const name = try p.identifier();
+        var name = try p.identifier();
+        var label: Str = "";
+        if (allow_label and p.tok.kind == .name) {
+            if (!std.ascii.isLower(name.text[0])) return p.lexer.d.fail(name.loc, "expected a lowercase label", .{});
+            label = name.text;
+            name = try p.identifier();
+        }
         const ty = if (try p.take(":")) try p.typeRef() else null;
-        return .{ .loc = name.loc, .name = name.text, .ty = ty, .borrowed = borrowed, .noescape = noescape };
+        return .{ .loc = name.loc, .name = name.text, .label = label, .ty = ty, .borrowed = borrowed, .noescape = noescape };
     }
 
     fn function(p: *Parser, public: bool, attrs: Attributes) Error!model.FnDecl {
         const name = try p.identifier();
+        const params = try p.args(model.Param, namedParam);
+        try p.checkLabels(params);
         return .{
             .loc = name.loc,
             .name = name.text,
             .public = public,
-            .params = try p.args(model.Param, param),
+            .params = params,
             .result = if (try p.take("->")) try p.typeRef() else null,
             .body = try p.block(eql(u8, name.loc.path, "<flint/task>") or eql(u8, name.loc.path, "<flint/lookup>") or attrs.no_suspend and ((!public and attrs.native_only) or
                 model.runtimeModule(name.loc.path) != null or eql(u8, name.loc.path, "<flint/array>") or eql(u8, name.loc.path, "<raylib>"))),
@@ -428,7 +464,8 @@ const Parser = struct {
                 const body = try p.statements(p.tok.loc);
                 const callback = try p.node(start, .{ .lambda = .{ .params = params.items, .body = body } });
                 const values = try std.mem.concat(p.a, *const Expr, &.{ call.args, &.{callback} });
-                const value = try p.node(provider.loc, .{ .call = .{ .name = call.name, .args = values } });
+                const labels = if (call.labels.len == 0) call.labels else try std.mem.concat(p.a, Str, &.{ call.labels, &.{""} });
+                const value = try p.node(provider.loc, .{ .call = .{ .name = call.name, .args = values, .labels = labels } });
                 try stmts.append(p.a, .{ .loc = start, .binding = null, .value = value });
                 break;
             }
@@ -562,8 +599,10 @@ const Parser = struct {
         if (negative or p.tok.kind == .number) return .{ .loc = loc, .data = .{ .int = try p.integer(negative) } };
         const name = try p.qualified(".");
         if (!p.at("(")) return .{ .loc = loc, .data = .{ .name = name } };
-        const fields = try p.args(model.Pattern, pattern);
-        return .{ .loc = loc, .data = .{ .constructor = .{ .name = name, .args = fields } } };
+        var labels: List(Str) = .empty;
+        var rest = false;
+        const fields = try p.arguments(model.Pattern, &labels, &rest);
+        return .{ .loc = loc, .data = .{ .constructor = .{ .name = name, .args = fields, .labels = labels.items, .rest = rest } } };
     }
 
     fn subjects(p: *Parser, comptime T: type, comptime item: fn (*Parser) Error!T, count: *usize) Error!T {
@@ -624,10 +663,42 @@ const Parser = struct {
         return "";
     }
 
-    fn callArgs(p: *Parser, name: Str, piped: bool) Error![]const *const Expr {
+    fn arguments(p: *Parser, comptime T: type, labels: *List(Str), rest: ?*bool) Error![]const T {
+        try p.expect("(");
+        var items: List(T) = .empty;
+        while (!p.at(")")) {
+            const loc = p.tok.loc;
+            const spread = try p.take("..");
+            if (spread) {
+                p.named_args = true;
+                if (rest) |r| {
+                    r.* = true;
+                    _ = try p.take(",");
+                    break;
+                }
+                if (items.items.len != 0) return p.lexer.d.fail(loc, "record update base must come first", .{});
+            }
+            const label = if (spread) ".." else try p.takeLabel();
+            if (label.len != 0) {
+                p.named_args = true;
+                if (labels.items.len == 0) try labels.appendNTimes(p.a, "", items.items.len);
+                try labels.append(p.a, label);
+            } else if (labels.items.len != 0) return p.lexer.d.fail(loc, "positional argument after labelled argument", .{});
+            const shorthand = !spread and label.len != 0 and (p.at(",") or p.at(")"));
+            const item: T = if (T == model.Pattern)
+                (if (shorthand) .{ .loc = loc, .data = .{ .name = label } } else try p.pattern())
+            else if (shorthand) try p.node(loc, .{ .name = label }) else try p.expression();
+            try items.append(p.a, item);
+            if (!try p.take(",")) break;
+        }
+        try p.expect(")");
+        return items.items;
+    }
+
+    fn callArgs(p: *Parser, name: Str, piped: bool, labels: *List(Str)) Error![]const *const Expr {
         const task = p.taskMember(name);
         if (!(eql(u8, task, "map_limit") or eql(u8, task, "try_map_limit")))
-            return p.args(*const Expr, expression);
+            return p.arguments(*const Expr, labels, null);
         // DESIGN §17 requires a labelled limit even when piping the list.
         try p.expect("(");
         const values = try p.a.alloc(*const Expr, if (piped) 2 else 3);
@@ -673,7 +744,8 @@ const Parser = struct {
     }
 
     fn namedCall(p: *Parser, loc: Loc, name: Str, input: ?*const Expr) Error!*const Expr {
-        const args_in = if (p.at("(")) try p.callArgs(name, input != null) else &.{};
+        var labels: List(Str) = .empty;
+        const args_in = if (p.at("(")) try p.callArgs(name, input != null, &labels) else &.{};
         var hole: ?usize = null;
         for (args_in, 0..) |arg, i| {
             if (arg.data != .name or !eql(u8, arg.data.name, "_")) continue;
@@ -681,15 +753,27 @@ const Parser = struct {
             hole = i;
         }
         const index = hole orelse {
+            if (input != null and labels.items.len != 0) {
+                // The input can move to a later slot, but its effects must
+                // still precede the explicit arguments of the call.
+                try labels.insert(p.a, 0, "|>");
+                const values = try std.mem.concat(p.a, *const Expr, &.{ &.{try p.node(loc, .{ .name = "0capture" })}, args_in });
+                const body = try p.node(loc, .{ .call = .{ .name = name, .args = values, .labels = labels.items } });
+                return p.node(loc, .{ .block = try p.a.dupe(model.Statement, &.{
+                    .{ .loc = loc, .binding = "0capture", .value = input.? },
+                    .{ .loc = loc, .binding = null, .value = body },
+                }) });
+            }
             const values = if (input) |v| try std.mem.concat(p.a, *const Expr, &.{ &.{v}, args_in }) else args_in;
-            return p.node(loc, .{ .call = .{ .name = name, .args = values } });
+            return p.node(loc, .{ .call = .{ .name = name, .args = values, .labels = labels.items } });
         };
         const at_hole = args_in[index].loc;
         const values = try p.a.dupe(*const Expr, args_in);
-        values[index] = if (index == 0 and input != null) input.? else try p.node(at_hole, .{ .name = "0capture" });
-        const body = try p.node(loc, .{ .call = .{ .name = name, .args = values } });
+        const first = index == 0 and (labels.items.len == 0 or labels.items[0].len == 0);
+        values[index] = if (first and input != null) input.? else try p.node(at_hole, .{ .name = "0capture" });
+        const body = try p.node(loc, .{ .call = .{ .name = name, .args = values, .labels = labels.items } });
         if (input) |v| {
-            if (index == 0) return body;
+            if (first) return body;
             // DESIGN §14: even a reordered pipe evaluates its input first.
             return p.node(loc, .{ .block = try p.a.dupe(model.Statement, &.{
                 .{ .loc = at_hole, .binding = "0capture", .value = v },
@@ -754,7 +838,15 @@ const Parser = struct {
             .number => return p.node(loc, .{ .int = try p.integer(false) }),
             .string => return p.node(loc, .{ .string = try p.string() }),
             .name => {
-                const name = try p.qualified(".");
+                var name = (try p.identifier()).text;
+                if (p.at(".")) {
+                    var peek = p.lexer;
+                    if ((try peek.next()).kind == .name) {
+                        try p.advance();
+                        name = try std.mem.concat(p.a, u8, &.{ name, ".", (try p.identifier()).text });
+                        p.named_args = true;
+                    }
+                }
                 if (p.at("{") and std.mem.findScalar(u8, name, '.') != null) {
                     const task = p.taskMember(name);
                     if (eql(u8, task, "all") or eql(u8, task, "try_all")) {
@@ -781,6 +873,18 @@ const Parser = struct {
         defer p.depth -= 1;
         var lhs = try p.primary();
         while (true) {
+            if (try p.take(".")) {
+                const key = p.tok;
+                if (key.kind != .number and key.kind != .name) return p.lexer.d.fail(key.loc, "expected a field or tuple index", .{});
+                try p.advance();
+                const name = try std.mem.concat(p.a, u8, &.{ "access$", key.text });
+                lhs = try p.node(key.loc, .{ .call = .{ .name = name, .args = try p.a.dupe(*const Expr, &.{lhs}) } });
+                if (p.at("(")) lhs = try p.node(key.loc, .{ .block = try p.a.dupe(model.Statement, &.{
+                    .{ .loc = key.loc, .binding = "0field", .value = lhs },
+                    .{ .loc = key.loc, .binding = null, .value = try p.namedCall(key.loc, "0field", null) },
+                }) });
+                continue;
+            }
             if (minimum <= 5 and p.at("<>")) {
                 const loc = p.tok.loc;
                 try p.advance();

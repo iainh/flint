@@ -26,4 +26,9 @@
 (named_type name: (identifier) @type)
 (named_type name: (qualified_name name: (identifier) @type))
 (variant_field label: (identifier) @property)
+(parameter label: (identifier) @property)
+(labelled_argument label: (identifier) @property)
+(labelled_pattern label: (identifier) @property)
+(field_access name: (identifier) @property)
+(tuple_index) @number
 "concurrency" @property

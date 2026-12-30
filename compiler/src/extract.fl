@@ -108,7 +108,7 @@ fn combine(a: Match, b: Match) -> Match {
 fn body(w: Window, params: List(syntax.Param), e: syntax.Expr) -> Match {
   case params {
     [] -> combine(Outside, visit(w, e))
-    [syntax.Param(_, _, False, False, _), ..rest] -> body(w, rest, e)
+    [syntax.Param(_, _, False, False, _, _), ..rest] -> body(w, rest, e)
     _ -> Outside
   }
 }

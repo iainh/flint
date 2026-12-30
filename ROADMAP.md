@@ -359,7 +359,7 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 
 ### 1. Make the compatibility suite measure real programs
 
-- [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. Both compilers accept 38/63 complete lessons with only the imports adapted. Use `--annotate` separately to compare older compilers.
+- [x] Build and run all 19 focused examples with Zig and self-hosted stage 3. Check native output and exit status. Both compilers accept 45/63 complete lessons with only the imports adapted. Use `--annotate` separately to compare older compilers.
 - [ ] Pin the tour’s `.fl` fixtures and expected outcomes offline. Fail on missing fixtures, crashes, unexpected passes and regressions. Split combined examples into independent positive and negative cases.
 - [ ] Check inferred public interfaces, compile and invoke each available `main`, including functions returning values other than `Int` or `Nil`. Compare returned values, output, evaluation order and expected failures with Gleam. Test libraries without `main` through clients. Check random results by range and dictionary contents without assuming iteration order. Keep intentional `panic`, `todo` and assertion failures distinct from compiler failures.
 - [ ] Add cases from [Gleam’s parser](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/parse/tests.rs) and [type checker](https://github.com/gleam-lang/gleam/tree/v1.20.0/compiler-core/src/type_/tests), plus real multi-module projects. Track syntax, type checking, execution, diagnostics and library coverage separately. Publish unsupported cases and differences between Gleam’s JavaScript and Erlang targets.
@@ -369,7 +369,7 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 - [x] Handle aliases, discarded qualifiers, selective imports of values, constructors and types, renames, qualified access, collisions and visibility in `.fl` modules. Test nested paths and reject ambiguous names.
 - [x] Infer omitted public parameters and returns, including recursive groups, higher-order functions and unconstrained generic results. Invalidate callers when an inferred interface changes.
 - [x] Support local annotations, type holes, transparent generic aliases and private or public constants. Check constant dependencies, cycles, list spreads, concatenation and function values. A block ending in `let` returns the assigned value.
-- [ ] Support record updates in constants alongside record expressions. Preserve field labels in `echo` output.
+- [x] Support record updates in constants alongside record expressions. Preserve field labels in `echo` output.
 - [ ] Match Gleam’s `main` rules. Migrate programs that rely on an integer return value for process status to explicit exit handling. Preserve ownership, worker and C ABI checks.
 - [ ] Preserve module and declaration docs (`////`, `///`), implement `@deprecated` warnings and `@internal` visibility, and test reserved names, shadowing and unused discards.
 
@@ -380,14 +380,16 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 - [ ] Support separators, binary, octal and hex integers, decimal and scientific floats, negation, dotted arithmetic and comparisons. Test precedence, negative division, remainder, signed zero and precision limits. Return zero for division and remainder by zero throughout the interpreter and native backends. Update [arithmetic](tests/arithmetic.py), [range analysis](tests/ranges.py) and [bootstrap](tests/bootstrap.py) expectations together. Document native integer bounds and diagnose unsupported values rather than silently wrapping.
 - [x] Implement `!`, short-circuit `&&` and `||`, single-hole captures and pipes into a non-first argument. Check skipped effects and reject multiple holes.
 - [ ] Implement Unicode scalar escapes, `<>` concatenation and structural `==`/`!=` for generic data, including nested lists, tuples, variants and bit arrays. Test invalid escapes, deep structures, equal values with distinct storage and consistent dictionary hashes. Specify equality limits for functions and native resources.
-- [ ] Support declaration labels distinct from parameter names, reordered and shorthand arguments and constructor labels. Check duplicate, unknown and missing arguments. Test anonymous functions, returned functions, `|> echo` and [Gleam’s arity rules](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/type_/pipe.rs). Test side effects at capture creation and invocation.
+- [x] Support declaration labels distinct from parameter names, reordered and shorthand arguments and constructor labels. Check duplicate, unknown and missing arguments. Evaluate reordered arguments in declaration order.
+- [ ] Test anonymous functions, returned functions, `|> echo` and [Gleam’s arity rules](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/type_/pipe.rs). Test side effects at capture creation and invocation.
 - [ ] Complete `use` with bare functions, zero or multiple bindings, annotations and destructuring. Check callback arity and scope. Exercise callbacks invoked zero, once or repeatedly, including escaping closures and nested `use`.
 
 ### 4. Complete data types and pattern matching
 
 - [x] Add tuples in types, expressions and patterns, exhaustive `let` destructuring, unnamed list tails, literal string prefixes with suffix bindings, `as` aliases, multiple subjects, alternatives and boolean guards. Require compatible bindings across alternatives. Continue matching after failed guards and exclude guarded rows from coverage.
-- [ ] Add nested numeric tuple access, labelled record construction, field access on known receivers, fields common to variants, variant narrowing and immutable updates. Test generic fields, shorthand, spreads, inaccessible fields and updates that would invalidate the type. Hide opaque constructors, fields and patterns outside the defining module.
-- [ ] Complete record rests, named string prefixes, guard expressions and redundant arm diagnostics. Check against Gleam’s positive and negative pattern cases.
+- [x] Add nested numeric tuple access, labelled record construction and patterns, rest patterns, field access on known receivers, fields common to variants, variant narrowing and immutable updates. Test generic fields, shorthand, spreads, inaccessible fields and updates that would invalidate the type.
+- [ ] Hide opaque constructors, fields and patterns outside the defining module.
+- [ ] Complete named string prefixes, guard expressions and redundant arm diagnostics. Check against Gleam’s positive and negative pattern cases.
 - [ ] Implement bit arrays in expressions, constants and patterns. Cover unaligned segments, concatenation, binary tails, sizes and units, signed integers, floats, byte order, UTF strings and codepoints. Test dynamic sizes, invalid encodings, truncation, short input and out-of-bounds reads on both architectures.
 
 ### 5. Supply the Gleam library surface and define native boundaries

@@ -83,7 +83,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, modules: []const m.Module) Error![]const 
     }
     const out = try a.dupe(m.Module, modules);
     for (scopes, out) |*s, *mod| {
-        if (!s.aliases and s.values.count() == 0 and s.types.count() == 0) {
+        if (!mod.named_args and !s.aliases and s.values.count() == 0 and s.types.count() == 0) {
             for (mod.imports) |imp| {
                 if (imp.alias != null) break;
                 if (r.index.get(imp.name)) |other| if (other.aliases) break;
@@ -175,6 +175,7 @@ const Resolver = struct {
                 defer _ = r.active.pop();
                 var expanded = try r.expandInner(target, rhs, .{ .decl = decl, .args = args });
                 expanded.loc = ref.loc;
+                expanded.label = ref.label;
                 return expanded;
             }
             if (sub != null or imported != null) out.name = try fmt(r.a, "0:{s}.{s}", .{ q.path, q.name });
@@ -203,6 +204,85 @@ const Resolver = struct {
         return fmt(r.a, "0:{s}.{s}", .{ q.path, q.name });
     }
 
+    // Normalize before contract checking so loan and callback checks see
+    // the same parameter slots, and evaluation order, as specialization.
+    fn slots(r: *Resolver, loc: m.Loc, name: Str, update: bool) Error![]const Str {
+        var scope = r.scope;
+        var local = name;
+        if (std.mem.findScalar(u8, name, '.')) |dot| {
+            const path = if (std.mem.startsWith(u8, name, "0:")) name[2..dot] else if (scope.lookupType(name)) |q| q.path else return r.d.fail(loc, "unknown module '{s}'", .{name[0..dot]});
+            scope = r.index.get(path) orelse return r.d.fail(loc, "'{s}' has no labelled arguments", .{name});
+            local = name[dot + 1 ..];
+        } else for (r.locals.items) |n| if (eq(n, name)) return r.d.fail(loc, "local '{s}' has no labelled arguments", .{name});
+        for (scope.mod.types) |t| for (t.variants) |v| {
+            if (!eq(v.name, local)) continue;
+            const labels = try r.a.alloc(Str, v.fields.len);
+            for (v.fields, labels) |field, *label| label.* = field.label;
+            if (update and (labels.len == 0 or labels[labels.len - 1].len == 0)) break;
+            return labels;
+        };
+        if (update) return r.d.fail(loc, "record update requires a constructor with labelled fields", .{});
+        if (eq(name, "Ok") or eq(name, "Error")) return &.{""};
+        if (eq(name, "True") or eq(name, "False") or eq(name, "Nil")) return &.{};
+        for (scope.mod.functions) |f| if (eq(f.name, local)) {
+            const labels = try r.a.alloc(Str, f.params.len);
+            for (f.params, labels) |param, *label| label.* = param.label;
+            return labels;
+        };
+        return r.d.fail(loc, "unknown name '{s}'", .{name});
+    }
+
+    fn order(r: *Resolver, comptime T: type, loc: m.Loc, k: anytype) Error![]T {
+        const update = T == Expr and k.labels.len != 0 and eq(k.labels[0], "..");
+        const rest = T == m.Pattern and k.rest;
+        if (!rest and k.labels.len == 0) return r.a.dupe(T, k.args);
+        const labels = try r.slots(loc, k.name, update);
+        const skip: usize = @intFromBool(update);
+        const result = try r.a.alloc(T, labels.len + skip);
+        const used = try r.a.alloc(bool, labels.len);
+        @memset(used, false);
+        if (update) result[0] = k.args[0];
+        // Gleam reserves named slots first. Positional values, including
+        // a pipe input or use callback, fill the remaining slots in order.
+        for (k.labels[skip..], skip..) |label, i| {
+            if (label.len == 0 or eq(label, "|>")) continue;
+            const slot = for (labels, 0..) |n, j| {
+                if (eq(n, label)) break j;
+            } else return r.d.fail(k.args[i].loc, "unknown label '{s}' for '{s}'", .{ label, k.name });
+            if (used[slot]) return r.d.fail(k.args[i].loc, "duplicate label '{s}'", .{label});
+            used[slot] = true;
+            result[slot + skip] = k.args[i];
+        }
+        var next: usize = 0;
+        for (k.args[skip..], skip..) |arg, i| {
+            if (k.labels.len != 0 and k.labels[i].len != 0 and !eq(k.labels[i], "|>")) continue;
+            if (update) return r.d.fail(loc, "record updates require labelled fields", .{});
+            while (next < used.len and used[next]) next += 1;
+            if (next == used.len) return r.d.fail(loc, "too many arguments for '{s}'", .{k.name});
+            used[next] = true;
+            result[next] = arg;
+        }
+        // Gleam permits a redundant spread on purely positional variants,
+        // including constructors with no fields.
+        if (rest and k.args.len == labels.len) for (labels) |label| {
+            if (label.len != 0) return r.d.fail(loc, "rest pattern must omit a field", .{});
+        };
+        for (used, 0..) |present, i| {
+            if (present) continue;
+            if (!rest and !update) return r.d.fail(loc, "missing argument '{s}' for '{s}'", .{ labels[i], k.name });
+            if (T == m.Pattern) {
+                result[i] = .{ .loc = loc, .data = .{ .name = "_" } };
+            } else {
+                const inherited = try r.a.create(m.Expr);
+                inherited.* = .{ .loc = loc, .data = .{ .name = "inherit$" } };
+                result[i + skip] = inherited;
+            }
+        }
+        k.labels = if (update) &.{".."} else &.{};
+        if (T == m.Pattern) k.rest = false;
+        return result;
+    }
+
     fn pattern(r: *Resolver, p: *m.Pattern) Error!void {
         switch (p.data) {
             .name => |*n| if (std.ascii.isUpper(n.*[0]) or std.mem.findScalar(u8, n.*, '.') != null) {
@@ -210,7 +290,12 @@ const Resolver = struct {
             } else try r.locals.append(r.a, n.*),
             .constructor => |*k| {
                 k.name = try r.value(k.name);
-                const args = try r.a.dupe(m.Pattern, k.args);
+                const rest = k.rest;
+                const args = try r.order(m.Pattern, p.loc, k);
+                if (rest and (eq(k.name, "True") or eq(k.name, "False") or eq(k.name, "Nil"))) {
+                    p.data = .{ .name = k.name };
+                    return;
+                }
                 k.args = args;
                 for (args) |*arg| try r.pattern(arg);
             },
@@ -223,12 +308,36 @@ const Resolver = struct {
         defer r.locals.shrinkRetainingCapacity(base);
         const out = try r.a.create(m.Expr);
         out.* = e.*;
+        if (e.data == .name or e.data == .call) {
+            const name = if (e.data == .name) e.data.name else e.data.call.name;
+            if (std.mem.findScalar(u8, name, '.')) |dot| {
+                const prefix = name[0..dot];
+                const local = for (r.locals.items) |n| {
+                    if (eq(n, prefix)) break true;
+                } else false;
+                if (local or r.scope.lookupType(name) == null and (r.scope.values.contains(prefix) or member(r.scope.mod, prefix, false) != null)) {
+                    const receiver = try r.a.create(m.Expr);
+                    receiver.* = .{ .loc = e.loc, .data = .{ .name = try r.value(prefix) } };
+                    const access = try r.a.create(m.Expr);
+                    access.* = .{ .loc = e.loc, .data = .{ .call = .{ .name = try fmt(r.a, "access${s}", .{name[dot + 1 ..]}), .args = try r.a.dupe(Expr, &.{receiver}) } } };
+                    if (e.data == .name) return access;
+                    out.data.call.name = "0field";
+                    const body = try r.expr(out);
+                    const block = try r.a.create(m.Expr);
+                    block.* = .{ .loc = e.loc, .data = .{ .block = try r.a.dupe(m.Statement, &.{
+                        .{ .loc = e.loc, .binding = "0field", .value = access },
+                        .{ .loc = e.loc, .binding = null, .value = body },
+                    }) } };
+                    return block;
+                }
+            }
+        }
         switch (out.data) {
             .int, .string => {},
             .name => |*n| n.* = try r.value(n.*),
             .call => |*k| {
                 k.name = try r.value(k.name);
-                const args = try r.a.dupe(Expr, k.args);
+                const args = try r.order(Expr, e.loc, k);
                 k.args = args;
                 for (args) |*arg| arg.* = try r.expr(arg.*);
             },

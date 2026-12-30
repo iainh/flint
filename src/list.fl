@@ -1,7 +1,7 @@
 // DESIGN §11: keep input cells immutable, even when the head appears unique.
 // The tail call transfers the remaining list, accumulator and callback to
 // the next iteration. No traversal needs a stack frame per element.
-pub fn fold(items: List(a), initial: b, @noescape step: fn(b, a) -> b) -> b {
+pub fn fold(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> b) -> b {
   case items {
     [] -> initial
     [first, ..rest] -> fold(rest, step(initial, first), step)
@@ -21,7 +21,7 @@ pub fn reverse(items: List(a)) -> List(a) {
   fold(items, [], fn(acc, item) { [item, ..acc] })
 }
 
-pub fn find(items: List(a), @noescape keep: fn(a) -> Bool) -> Result(a, Nil) {
+pub fn find(in items: List(a), @noescape one_that keep: fn(a) -> Bool) -> Result(a, Nil) {
   case items {
     [] -> Error(Nil)
     [item, ..rest] -> case keep(item) {
@@ -31,7 +31,7 @@ pub fn find(items: List(a), @noescape keep: fn(a) -> Bool) -> Result(a, Nil) {
   }
 }
 
-@no_suspend pub fn repeat(item: a, times: Int) -> List(a) {
+@no_suspend pub fn repeat(item item: a, times times: Int) -> List(a) {
   repeat_loop(item, times, [])
 }
 
@@ -42,7 +42,7 @@ pub fn find(items: List(a), @noescape keep: fn(a) -> Bool) -> Result(a, Nil) {
   }
 }
 
-pub fn filter(items: List(a), @noescape keep: fn(a) -> Bool) -> List(a) {
+pub fn filter(items: List(a), @noescape keeping keep: fn(a) -> Bool) -> List(a) {
   filter_loop(items, keep, [])
 }
 
@@ -56,14 +56,14 @@ fn filter_loop(items: List(a), @noescape keep: fn(a) -> Bool, acc: List(a)) -> L
   }
 }
 
-pub fn fold_right(items: List(a), initial: b, @noescape step: fn(b, a) -> b) -> b {
+pub fn fold_right(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> b) -> b {
   fold(reverse(items), initial, step)
 }
 
 // Keep values in source order within each block. Only the blocks are reversed.
 type Blocks(a) { NoBlocks Block(a, a, a, a, Blocks(a)) }
 
-pub fn map(items: List(a), @noescape transform: fn(a) -> b) -> List(b) {
+pub fn map(items: List(a), @noescape with transform: fn(a) -> b) -> List(b) {
   map_blocks(items, transform, NoBlocks)
 }
 

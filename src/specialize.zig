@@ -75,9 +75,18 @@ const Type = struct {
         return t.args[t.args.len - 1];
     }
 };
-const Binding = struct { name: Str, ty: Ty };
+const Binding = struct { name: Str, ty: Ty, variant: ?Str = null };
 const Lambda = struct { base: usize, captures: List(Binding) = .empty };
-const Use = struct { sig: Ty, target: ?*Function = null, local: bool = false, generic_ctor: bool = false, captures: []const Binding = &.{} };
+const Projection = struct { constructor: Str, index: u32, check_tag: bool = false };
+const Use = struct {
+    sig: Ty,
+    target: ?*Function = null,
+    local: bool = false,
+    generic_ctor: bool = false,
+    captures: []const Binding = &.{},
+    projection: ?Projection = null,
+    update_base: ?Ty = null,
+};
 
 // A replayed type and a freshly inferred one need not share any nodes.
 // Index concrete demands structurally, preserving first-use emission order
@@ -659,7 +668,8 @@ fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, dep
         try w.writeAll(v.name);
         try w.writeByte('(');
         const sig = c.scopes[data.mod].values.get(v.name).?.sig;
-        for (sig.args[0..v.fields.len]) |field| {
+        for (sig.args[0..v.fields.len], v.fields) |field, ref| {
+            if (ref.label.len != 0) try w.print(":{s}:", .{ref.label});
             try writeSchema(c, w, try c.substitute(field, &sub, true), &sum, depth + 1);
         }
         try w.writeByte(')');
@@ -710,13 +720,26 @@ fn collectionCtor(path: Str, name: Str) ?Collection {
     return null;
 }
 fn constructor(name: Str) bool {
-    const start = if (std.mem.findScalarLast(u8, name, '.')) |dot| dot + 1 else 0;
-    return std.ascii.isUpper(name[start]);
+    return tagName(name) != null;
+}
+
+fn tagName(name: Str) ?Str {
+    const n = if (std.mem.findScalarLast(u8, name, '.')) |dot| name[dot + 1 ..] else name;
+    return if (std.ascii.isUpper(n[0])) n else null;
+}
+
+fn patternTag(p: m.Pattern) ?Str {
+    return switch (p.data) {
+        .name => |n| tagName(n),
+        .constructor => |k| if (eq(k.name, "Alias$")) patternTag(k.args[0]) else tagName(k.name),
+        else => null,
+    };
 }
 
 fn validGuard(e: Expr) bool {
     return switch (e.data) {
         .int, .string, .name => true,
+        .call => |x| std.mem.startsWith(u8, x.name, "access$") and validGuard(x.args[0]),
         .neg => |x| validGuard(x),
         .binary => |x| validGuard(x.lhs) and validGuard(x.rhs),
         .block => |xs| xs.len == 1 and xs[0].binding == null and validGuard(xs[0].value),
@@ -739,6 +762,89 @@ const Body = struct {
     }
     fn params(b: *Body, ps: []const m.Param, sig: Ty) !void {
         for (ps, 0..) |p, i| try b.bind(p.name, sig.args[i]);
+    }
+    // Variant knowledge belongs to a lexical binding, not its unification
+    // variable. Two values of the same type can have different tags.
+    fn known(b: *Body, e: Expr) ?Str {
+        switch (e.data) {
+            .call => |x| return if (eq(x.name, "echo$")) b.known(x.args[0]) else tagName(x.name),
+            .name => |name| {
+                var i = b.locals.items.len;
+                while (i > 0) {
+                    i -= 1;
+                    const v = b.locals.items[i];
+                    if (eq(v.name, name)) return v.variant;
+                }
+                if (b.f.uses.get(e)) |use| if (use.target) |target| {
+                    const body = target.decl.body;
+                    if (target.decl.constant and body.data == .call) return tagName(body.data.call.name);
+                };
+                return tagName(name);
+            },
+            else => return null,
+        }
+    }
+
+    fn access(b: *Body, e: Expr, key: Str, receiver: Expr) Error!Ty {
+        const c = b.c;
+        const t = (try b.expr(receiver)).root();
+        if (t.variable()) return c.d.fail(e.loc, "cannot infer receiver type for '.{s}'; add a type annotation", .{key});
+        if (std.ascii.isDigit(key[0])) {
+            const n = tupleArity(t.name) orelse return c.d.fail(e.loc, "expected a tuple, got {s}", .{t.displayName()});
+            const i = std.fmt.parseUnsigned(u32, key, 10) catch return c.d.fail(e.loc, "tuple index out of bounds", .{});
+            if (i >= n) return c.d.fail(e.loc, "tuple index {d} out of bounds", .{i});
+            try b.f.uses.put(c.a, e, .{ .sig = t, .projection = .{ .constructor = t.name, .index = i } });
+            return t.args[i];
+        }
+        const data = c.data.get(t.name) orelse return c.d.fail(e.loc, "unknown field '{s}' on {s}", .{ key, t.displayName() });
+        if ((data.mod != b.f.mod and !data.decl.public) or m.nativeHandle(c.mods[data.mod].path, data.decl.name)) return c.d.fail(e.loc, "private type '{s}'", .{data.decl.name});
+        const tag = b.known(receiver);
+        var projection: ?Projection = null;
+        var field: ?Ty = null;
+        for (data.decl.variants) |v| {
+            if (tag != null and !eq(tag.?, v.name)) continue;
+            const i = for (v.fields, 0..) |r, i| {
+                if (eq(r.label, key)) break i;
+            } else return c.d.fail(e.loc, "unknown field '{s}' on variant '{s}'", .{ key, v.name });
+            const ty = c.scopes[data.mod].values.get(v.name).?.sig.args[i];
+            if (projection) |prev| {
+                if (prev.index != i or !field.?.same(ty)) return c.d.fail(e.loc, "field '{s}' is not common to all variants", .{key});
+            } else {
+                projection = .{
+                    .constructor = try fmt(c.a, "0:{s}.{s}", .{ c.mods[data.mod].name, v.name }),
+                    .index = @intCast(i),
+                    .check_tag = tag != null and data.decl.variants.len > 1,
+                };
+                field = ty;
+            }
+        }
+        if (field == null) return c.d.fail(e.loc, "unknown field '{s}'", .{key});
+        try b.f.uses.put(c.a, e, .{ .sig = t, .projection = projection });
+        var sub: Sub = .empty;
+        try data.scheme.bind(c.a, &sub, t);
+        return c.substitute(field.?, &sub, false);
+    }
+
+    fn update(b: *Body, e: Expr, use: Use) Error!Ty {
+        const c = b.c;
+        const x = e.data.call;
+        const tag = tagName(x.name) orelse return c.d.fail(e.loc, "expected a record constructor", .{});
+        const result = use.sig.result();
+        const data = c.data.get(result.name) orelse return c.d.fail(e.loc, "expected a record constructor", .{});
+        // A fresh input scheme allows changing a type parameter iff none
+        // of the fields copied from the old value constrain it.
+        var sub: Sub = .empty;
+        const input = try c.substitute(c.scopes[data.mod].values.get(tag).?.sig, &sub, false);
+        try c.unify(x.args[0].loc, input.result(), try b.expr(x.args[0]));
+        if (data.decl.variants.len > 1 and !eq(b.known(x.args[0]) orelse "", tag)) return c.d.fail(e.loc, "record update requires a known '{s}' variant", .{x.name});
+        for (x.args[1..], 0..) |arg, i| {
+            const actual = if (arg.data == .name and eq(arg.data.name, "inherit$")) input.args[i] else try b.expr(arg);
+            try c.unify(arg.loc, use.sig.args[i], actual);
+        }
+        var resolved = use;
+        resolved.update_base = input.result();
+        try b.f.uses.put(c.a, e, resolved);
+        return result;
     }
     fn find(b: *Body, name: Str) !?Ty {
         var i = b.locals.items.len;
@@ -767,7 +873,10 @@ const Body = struct {
         const args: []const m.Pattern = if (p.data == .constructor) p.data.constructor.args else &.{};
         if (eq(name, "Alias$") or eq(name, "Prefix$")) {
             try b.pattern(&args[0], t);
-            return b.bind(args[1].data.name, t);
+            const alias = args[1].data.name;
+            try b.bind(alias, t);
+            if (!eq(alias, "_")) b.locals.items[b.locals.items.len - 1].variant = patternTag(args[0]);
+            return;
         }
         const use = try c.lookup(b.f, p.loc, name);
         if (use.sig.args.len != args.len + 1) return c.d.fail(p.loc, "pattern '{s}' expects {d} fields", .{ name, use.sig.args.len - 1 });
@@ -775,7 +884,28 @@ const Body = struct {
         if (use.generic_ctor) try b.f.generic_patterns.put(c.a, p, use.sig.result());
         for (args, 0..) |*arg, i| try b.pattern(arg, use.sig.args[i]);
     }
+    fn narrow(b: *Body, e: Expr, p: m.Pattern, base: usize) Error!void {
+        if (e.data == .call) {
+            const x = e.data.call;
+            if (eq(x.name, "echo$")) return b.narrow(x.args[0], p, base);
+            if (tupleArity(x.name) != null and p.data == .constructor and eq(p.data.constructor.name, x.name)) {
+                for (x.args, p.data.constructor.args) |arg, pat| try b.narrow(arg, pat, base);
+            }
+            return;
+        }
+        if (e.data != .name) return;
+        const tag = patternTag(p) orelse return;
+        const name = e.data.name;
+        // A pattern binding shadows the original subject.
+        for (b.locals.items[base..]) |v| if (eq(v.name, name)) return;
+        const ty = try b.find(name) orelse return;
+        try b.locals.append(b.c.a, .{ .name = name, .ty = ty, .variant = tag });
+    }
+
     fn expr(b: *Body, e: Expr) Error!Ty {
+        return b.exprAs(e, null);
+    }
+    fn exprAs(b: *Body, e: Expr, context: ?Ty) Error!Ty {
         const c = b.c;
         const loc = e.loc;
         // Like parser.enter, bound active frames. A lookup can enter a new
@@ -807,6 +937,7 @@ const Body = struct {
                 return use.sig;
             },
             .call => |x| {
+                if (std.mem.startsWith(u8, x.name, "access$")) return b.access(e, x.name[7..], x.args[0]);
                 if (eq(x.name, "echo$")) {
                     const value = try b.expr(x.args[0]);
                     if (x.args.len == 2) try c.unify(x.args[1].loc, try c.atom("String"), try b.expr(x.args[1]));
@@ -814,6 +945,7 @@ const Body = struct {
                     return value;
                 }
                 const use: Use = if (try b.find(x.name)) |t| .{ .sig = t, .local = true } else try c.lookup(b.f, loc, x.name);
+                if (x.labels.len != 0) return b.update(e, use);
                 // A constant's nullary accessor returns the callable value.
                 const callable = if (use.target != null and use.target.?.decl.constant) use.sig.result() else use.sig;
                 if (callable.root().name.len == 0) {
@@ -831,8 +963,8 @@ const Body = struct {
                     return c.d.fail(loc, "'{s}' expects {d} argument{s}, got {d}", .{ name, arity, if (arity == 1) "" else "s", x.args.len });
                 }
                 for (x.args, 0..) |arg, i| {
-                    const actual = try b.expr(arg);
                     const expected = sig.args[i];
+                    const actual = try b.exprAs(arg, expected);
                     const first = expected.fixed_at;
                     c.unify(arg.loc, expected, actual) catch |err| {
                         if (use.local and err == error.InvalidProgram and first != null) {
@@ -846,6 +978,9 @@ const Body = struct {
             },
             .lambda => |l| {
                 const sig = try c.signature(b.f, l.params, l.result);
+                // Earlier arguments can establish a callback's receiver
+                // type before its body selects a record or tuple field.
+                if (context) |t| if (eq(t.root().name, "fn")) try c.unify(loc, t, sig);
                 try b.lambdas.append(c.a, .{ .base = base });
                 try b.params(l.params, sig);
                 try c.unify(l.body.loc, sig.result(), try b.expr(l.body));
@@ -883,7 +1018,9 @@ const Body = struct {
                             if (!validGuard(s.value)) return c.d.fail(s.loc, "invalid case guard", .{});
                             try c.unify(s.loc, try c.atom("Bool"), last.?);
                         }
+                        const variant = b.known(s.value);
                         try b.bind(n, last.?);
+                        if (!eq(n, "_")) b.locals.items[b.locals.items.len - 1].variant = variant;
                     }
                 }
                 return last orelse c.atom("Nil");
@@ -891,24 +1028,37 @@ const Body = struct {
             .match => |x| {
                 const t = try b.expr(x.value);
                 const result = try c.atom("");
-                var previous: []const Binding = &.{};
+                var previous: []Binding = &.{};
+                var first: usize = 0;
                 for (x.arms, 0..) |*arm, i| {
                     try b.pattern(&arm.pattern, t);
                     // Alternatives share one expression and its specialization demands.
                     const bindings = b.locals.items[base..];
-                    if (i > 0 and x.arms[i - 1].body == arm.body) {
+                    if (i > first) {
                         const at = arm.pattern.loc;
                         if (previous.len != bindings.len) return c.d.fail(at, "inconsistent alternative bindings", .{});
-                        for (previous) |old| {
-                            for (bindings) |new| {
+                        for (previous) |*old| {
+                            for (bindings) |*new| {
                                 if (!eq(old.name, new.name)) continue;
                                 try c.unify(at, old.ty, new.ty);
+                                if (!eq(old.variant orelse "", new.variant orelse "")) old.variant = null;
+                                new.variant = old.variant;
                                 break;
                             } else return c.d.fail(at, "inconsistent alternative bindings", .{});
                         }
+                    }
+                    if (i + 1 < x.arms.len and x.arms[i + 1].body == arm.body) {
+                        if (first == i) previous = try c.a.dupe(Binding, bindings);
                     } else {
-                        if (i + 1 < x.arms.len and x.arms[i + 1].body == arm.body) previous = try c.a.dupe(Binding, bindings);
+                        if (first == i) {
+                            try b.narrow(x.value, arm.pattern, base);
+                        } else if (patternTag(arm.pattern)) |tag| {
+                            for (x.arms[first..i]) |alt| {
+                                if (!eq(tag, patternTag(alt.pattern) orelse "")) break;
+                            } else if (tupleArity(tag) == null) try b.narrow(x.value, arm.pattern, base);
+                        }
                         try c.unify(arm.body.loc, result, try b.expr(arm.body));
+                        first = i + 1;
                     }
                     b.locals.shrinkRetainingCapacity(base);
                 }
@@ -1051,6 +1201,29 @@ const Instance = struct {
             .call => |x| {
                 const use = inst.f.uses.get(e).?;
                 const sig = try c.substitute(use.sig, &inst.sub, true);
+                if (use.projection) |p| return c.node(loc, .{ .call = .{
+                    .name = try c.ctorRef(loc, p.constructor, sig),
+                    .projection = .{ .index = p.index, .check_tag = p.check_tag },
+                    .args = try c.a.dupe(Expr, &.{try inst.expr(c, x.args[0])}),
+                } });
+                if (use.update_base) |ty| {
+                    const base = try inst.expr(c, x.args[0]);
+                    const check_tag = c.data.get(ty.name).?.decl.variants.len > 1;
+                    const source = try c.ctorRef(loc, x.name, try c.substitute(ty, &inst.sub, true));
+                    const receiver = try c.a.dupe(Expr, &.{try c.node(loc, .{ .name = "0record" })});
+                    const args = try c.a.alloc(Expr, x.args.len - 1);
+                    for (args, x.args[1..], 0..) |*arg, field, i| {
+                        arg.* = if (field.data == .name and eq(field.data.name, "inherit$"))
+                            try c.node(loc, .{ .call = .{ .name = source, .projection = .{ .index = @intCast(i), .check_tag = check_tag }, .args = receiver } })
+                        else
+                            try inst.expr(c, field);
+                    }
+                    const result = try c.node(loc, .{ .call = .{ .name = try callee(c, loc, x.name, use, sig), .args = args } });
+                    return c.node(loc, .{ .block = try c.a.dupe(m.Statement, &.{
+                        .{ .loc = loc, .binding = "0record", .value = base },
+                        .{ .loc = loc, .binding = null, .value = result },
+                    }) });
+                }
                 if (eq(x.name, "echo$")) {
                     const args = try c.a.alloc(Expr, 4);
                     args[0] = try inst.expr(c, x.args[0]);

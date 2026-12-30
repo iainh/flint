@@ -2,12 +2,14 @@ import flint/dict
 import flint/key
 import flint/list
 import flint/set
+import flint/string
+import headers
 import syntax
 
 // DESIGN §15: solve recursive groups together, callees before callers.
 // Imports cannot form cycles, so each group belongs to one module.
 fn parameters(names: Set(String), ps: List(syntax.Param)) -> Set(String) {
-  list.fold(ps, names, fn(acc, p) { case p { syntax.Param(_, n, _, _, _) -> set.delete(acc, n) } })
+  list.fold(ps, names, fn(acc, p) { case p { syntax.Param(_, n, _, _, _, _) -> set.delete(acc, n) } })
 }
 
 fn pattern(names: Set(String), p: syntax.Pattern) -> Set(String) {
@@ -28,7 +30,16 @@ fn block(names: Set(String), xs: List(syntax.Stmt), acc: List(String)) -> List(S
 
 fn edges(names: Set(String), e: syntax.Expr, acc: List(String)) -> List(String) {
   case e {
-    syntax.Name(_, n) -> case set.contains(names, n) { True -> [n, ..acc] False -> acc }
+    syntax.Name(_, n) -> case set.contains(names, n) {
+      True -> [n, ..acc]
+      False -> case string.find(n, ".") {
+        Error(_) -> acc
+        Ok(_) -> case string.split(n, ".") {
+          [id, _] -> case set.contains(names, id) && set.contains(names, string.concat(id, ".")) { True -> [id, ..acc] False -> acc }
+          _ -> acc
+        }
+      }
+    }
     syntax.Call(at, n, args) -> list.fold(args, edges(names, syntax.Name(at, n), acc), fn(a, x) { edges(names, x, a) })
     syntax.Lambda(_, ps, _, x) -> edges(parameters(names, ps), x, acc)
     syntax.Block(_, xs) -> block(names, xs, acc)
@@ -71,7 +82,7 @@ fn inferred(m: syntax.Module) -> Bool {
   case m { syntax.Module(_, _, _, items) -> list.fold(items, False, fn(found, f) { case f {
     syntax.Function(_, _, True, _, _, syntax.Inferred, _) -> True
     syntax.Function(_, _, True, _, ps, _, _) -> list.fold(ps, found, fn(acc, p) { case p {
-      syntax.Param(_, _, _, _, syntax.Inferred) -> True _ -> acc
+      syntax.Param(_, _, _, _, syntax.Inferred, _) -> True _ -> acc
     } })
     _ -> found
   } }) }
@@ -97,8 +108,20 @@ fn function_name(f: syntax.Function) -> String {
   case f { syntax.Function(_, n, _, _, _, _, _) -> n }
 }
 
-pub fn order(items: List(syntax.Function)) -> List(List(syntax.Function)) {
-  let all = list.map_fold(items, set.new(key.string()), function_name, set.insert)
+pub fn order(items: List(syntax.Function), scope: headers.Scope) -> List(List(syntax.Function)) {
+  // A selection on a local constant depends on its inferred type. Don't
+  // introduce an edge for a module alias with the same spelling.
+  let all = list.fold(items, set.new(key.string()), fn(acc, f) {
+    let name = function_name(f)
+    let next = set.insert(acc, name)
+    case f {
+      syntax.Function(_, _, _, syntax.Attributes(_, _, syntax.Constant), _, _, _) -> case scope { headers.Scope(_, imports) -> case dict.get(imports, name) {
+        Ok(_) -> next
+        Error(_) -> set.insert(next, string.concat(name, "."))
+      } }
+      _ -> next
+    }
+  })
   let functions = list.fold(items, dict.new(key.string()), fn(acc, f) {
     case f { syntax.Function(_, n, _, _, _, _, _) -> dict.insert(acc, n, f) }
   })

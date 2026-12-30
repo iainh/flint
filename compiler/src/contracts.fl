@@ -1,11 +1,13 @@
 import core
 import flint/bytes
 import flint/dict
+import flint/int
 import flint/key
 import flint/list
 import flint/result
 import flint/set
 import flint/string
+import labels
 import syntax
 
 // DESIGN §19, src/contracts.zig (Signal, Effects). Each bit can only grow.
@@ -37,7 +39,7 @@ fn qualified(owner: String, name: String) -> String { owner |> string.concat("."
 fn forward(owner: String, params: List(syntax.Param)) -> Bool {
   case either(owner == "flint/list", owner == "flint/result") {
     False -> False
-    True -> list.fold(params, False, fn(acc, p) { case p { syntax.Param(_, _, _, n, _) -> either(acc, n) } })
+    True -> list.fold(params, False, fn(acc, p) { case p { syntax.Param(_, _, _, n, _, _) -> either(acc, n) } })
   }
 }
 
@@ -122,7 +124,7 @@ pub fn extend(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Re
   let proven = list.fold(jobs, proofs, fn(known, job) {
     case job { Job(owner, imports, syntax.Function(_, _, _, _, ps, _, _)) ->
       list.fold(ps, known, fn(acc, p) { case p {
-        syntax.Param(_, _, _, _, syntax.Explicit(r)) -> case prove(index, [Item(owner, imports, [], r)], acc) {
+        syntax.Param(_, _, _, _, syntax.Explicit(r), _) -> case prove(index, [Item(owner, imports, [], r)], acc) {
           Ok(next) -> next
           Error(_) -> acc
         }
@@ -277,7 +279,7 @@ fn ref(t: syntax.Annotation) -> syntax.Ref { case t { syntax.Explicit(r) -> r _ 
 fn arguments(ps: List(syntax.Param), ts: List(syntax.Ref)) -> List(syntax.Ref) {
   case ps {
     [] -> []
-    [syntax.Param(_, _, _, _, t), ..tail] -> [ref(prefer(t, first(ts))), ..arguments(tail, rest(ts))]
+    [syntax.Param(_, _, _, _, t, _), ..tail] -> [ref(prefer(t, first(ts))), ..arguments(tail, rest(ts))]
   }
 }
 fn signature(ps: List(syntax.Param), ts: List(syntax.Ref), ret: syntax.Annotation) -> syntax.Annotation {
@@ -325,7 +327,8 @@ fn merge_inputs(xs: List(syntax.Ref), ys: List(syntax.Ref), wider: Bool) -> List
 // A capture crosses every intervening lambda up to its binding depth.
 type Transfer { Shareable Unknown NativeCapture }
 fn combine(x: Transfer, y: Transfer) -> Transfer { case x { Shareable -> y _ -> x } }
-type Value { Value(Effects, syntax.Annotation, Target, String, Transfer, List(Value), String) }
+type Field { Field(String, Value) }
+type Value { Value(Effects, syntax.Annotation, Target, String, Transfer, List(Field), String) }
 type Binding { Binding(String, Int, Value) }
 type Env { Env(World, String, List(syntax.Import), Int, List(Binding)) }
 type Capture { Capture(Int, String, Transfer) }
@@ -393,11 +396,37 @@ fn global(env: Env, name: String, state: State) -> Eval {
     }
   } }
 }
+// Preserve the exact callback and loan of a known field. If a call or a
+// branch erased its layout, conservatively keep the whole box's contract.
+fn project(box: Value, label: String) -> Value {
+  case box { Value(_, _, _, _, _, fields, _) -> case int.parse(label) {
+    Ok(i) -> field_at(fields, i, box)
+    _ -> list.fold(fields, box, fn(acc, field) { case field { Field(name, v) -> case name == label { True -> v False -> acc } } })
+  } }
+}
+
+fn field_at(fields: List(Field), i: Int, fallback: Value) -> Value {
+  case fields {
+    [] -> fallback
+    [Field(_, x), ..rest] -> case i { 0 -> x _ -> field_at(rest, i - 1, fallback) }
+  }
+}
+
 fn resolve(env: Env, locals: List(Binding), depth: Int, name: String, state: State) -> Eval {
+  case string.split(name, ".") {
+    [id, label] -> case local(locals, id) {
+      True -> case binding(env, locals, depth, id, state) { Eval(v, next) -> Eval(project(v, label), next) }
+      False -> global(env, name, state)
+    }
+    _ -> binding(env, locals, depth, name, state)
+  }
+}
+
+fn binding(env: Env, locals: List(Binding), depth: Int, name: String, state: State) -> Eval {
   case locals {
     [] -> global(env, name, state)
     [Binding(id, level, v), ..tail] -> case id == name {
-      False -> resolve(env, tail, depth, name, state)
+      False -> binding(env, tail, depth, name, state)
       True -> case level == depth {
         True -> Eval(v, state)
         False -> case v { Value(Effects(native, _), _, _, loan, safe, _, _) -> case state {
@@ -431,7 +460,7 @@ fn home(env: Env) -> Home {
 
 fn parameters_in(scope: Home, ps: List(syntax.Param)) -> List(syntax.Param) {
   list.map(ps, fn(p) { case p {
-    syntax.Param(at, name, b, n, hint) -> syntax.Param(at, name, b, n, contract(scope, hint))
+    syntax.Param(at, name, b, n, hint, label) -> syntax.Param(at, name, b, n, contract(scope, hint), label)
   } })
 }
 
@@ -507,7 +536,7 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
                   Error(_) -> Error(Nil)
                   Ok(syntax.Data(_, _, _, params, variants, alias)) -> {
                     let start = case alias { syntax.Inferred -> next syntax.Explicit(t) -> [Item(m, uses, params, t), ..next] }
-                    let more = list.fold(variants, start, fn(acc, v) { case v { syntax.Variant(_, _, ts) -> fields(m, uses, params, ts, acc) } })
+                    let more = list.fold(variants, start, fn(acc, v) { case v { syntax.Variant(_, _, ts, _) -> fields(m, uses, params, ts, acc) } })
                     prove(modules, more, set.insert(seen, k))
                   }
                 }
@@ -548,7 +577,7 @@ fn declared(env: Env, t: syntax.Annotation, e: Effects, loan: String) -> Value {
 fn parameters(env: Env, ps: List(syntax.Param), ts: List(syntax.Ref), forwards: Bool, row: Effects) -> Env {
   case ps {
     [] -> env
-    [syntax.Param(_, name, borrowed, noescape, hint), ..tail] -> {
+    [syntax.Param(_, name, borrowed, noescape, hint, _), ..tail] -> {
       let t = prefer(hint, first(ts))
       let e = case both(forwards, noescape) { True -> row False -> effects(t) }
       let loan = case either(borrowed, noescape) { True -> name False -> "" }
@@ -646,6 +675,10 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
         }
       } }
     } }
+    syntax.Call(_, "field$", [x, syntax.Text(_, label)]) -> {
+      use receiver <- result.try(expr(env, x, syntax.Inferred, state))
+      case receiver { Eval(v, next) -> Ok(Eval(project(v, label), next)) }
+    }
     syntax.Call(_, "echo$", [x, ..messages]) -> {
       // Like io.eprintln, synchronous output cannot occupy a CPU permit.
       let start = case env { Env(World(_, _, permits, _), _, _, _, _) -> include(state, Effects(permits, False)) }
@@ -661,11 +694,15 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     syntax.Call(_, name, args) -> case env { Env(_, _, _, depth, locals) -> {
       case resolve(env, locals, depth, name, state) { Eval(callee, next) -> case callee {
         Value(run, t, target, _, _, _, _) -> case is_constructor(locals, name) {
-          True -> construct(env, args, next, scalar())
+          True -> constructor_args(env, name, args, next)
           False -> {
             let ps = case target { Target(_, _, params, _, _) -> params _ -> [] }
             let start = case target { Target(_, _, _, _, True) -> next _ -> include(next, run) }
-            call(env, name, args, target, ps, inputs(t), output(t), start, pure(), Shareable)
+            use ordered <- result.try(case labels.labelled(args) {
+              False -> Ok(args)
+              True -> labels.arguments(args, syntax.labels(ps))
+            })
+            call(env, name, ordered, target, ps, inputs(t), output(t), start, pure(), Shareable)
           }
         }
       } }
@@ -709,22 +746,31 @@ fn pattern(env: Env, p: syntax.Pattern, v: Value) -> Env {
   case p {
     syntax.PName(_, name) -> case constructor(name) { True -> env False -> bind(env, name, v) }
     syntax.Constructor(_, "Alias$", [inner, alias]) -> pattern(pattern(env, inner, v), alias, v)
-    syntax.Constructor(_, name, ps) -> case env {
-      Env(_, "flint/dict", _, _, _) -> case name {
-        "KeyPolicy" -> unpack(env, ps, scalar(), [])
-        _ -> case v { Value(_, _, _, _, _, vs, _) -> unpack(env, ps, v, vs) }
-      }
-      _ -> case v { Value(_, _, _, _, _, vs, _) -> unpack(env, ps, v, vs) }
+    syntax.Constructor(at, name, ps) -> case env, name {
+      Env(_, "flint/dict", _, _, _), "KeyPolicy" -> unpack(env, ps, scalar(), [])
+      _, _ -> case v { Value(_, _, _, _, _, vs, _) -> case vs {
+        [] -> unpack(env, ps, v, [])
+        _ -> case list.find(ps, fn(p) { case p { syntax.Constructor(_, "Label$", _) -> True _ -> False } }) {
+          Error(_) -> unpack(env, ps, v, vs)
+          Ok(_) -> case labels.patterns(at, ps, list.map(vs, fn(f) { case f { Field(n, _) -> n } })) {
+            Ok(ordered) -> unpack(env, ordered, v, vs)
+            Error(_) -> unpack(env, ps, v, [])
+          }
+        }
+      } }
     }
     _ -> env
   }
 }
-fn unpack(env: Env, ps: List(syntax.Pattern), fallback: Value, vs: List(Value)) -> Env {
+fn unpack(env: Env, ps: List(syntax.Pattern), fallback: Value, vs: List(Field)) -> Env {
   case ps {
     [] -> env
+    [syntax.Constructor(_, "Label$", [syntax.PString(_, name), inner]), ..tail] ->
+      unpack(pattern(env, inner, project(fallback, name)), tail, fallback, vs)
+    [syntax.Constructor(_, "Rest$", [])] -> env
     [p, ..tail] -> case vs {
       [] -> unpack(pattern(env, p, fallback), tail, fallback, [])
-      [v, ..more] -> unpack(pattern(env, p, v), tail, fallback, more)
+      [Field(_, v), ..more] -> unpack(pattern(env, p, v), tail, fallback, more)
     }
   }
 }
@@ -753,16 +799,53 @@ fn branches(env: Env, at: syntax.Loc, subject: Value, arms: List(syntax.Arm), ex
   }
 }
 
+fn field_names(env: Env, name: String) -> List(String) {
+  case env { Env(World(_, modules, _, _), owner, imports, _, _) -> case member(owner, imports, name, False) {
+    Member(m, id) -> case dict.get(modules, m) {
+      Error(_) -> []
+      Ok(syntax.Module(_, _, data, _)) -> list.fold(data, [], fn(acc, d) { case d {
+        syntax.Data(_, _, _, _, tags, _) -> list.fold(tags, acc, fn(old, v) { case v {
+          syntax.Variant(_, n, _, names) -> case n == id { True -> names False -> old }
+        } })
+      } })
+    }
+  } }
+}
+
+fn constructor_args(env: Env, name: String, args: List(syntax.Expr), state: State) -> Result(Eval, String) {
+  let names = case string.find(name, "$") { Ok(_) -> [] _ -> field_names(env, name) }
+  case args {
+    [syntax.Call(at, "spread$", [base]), ..changes] -> {
+      use ordered <- result.try(labels.update(at, changes, names))
+      use checked <- result.try(expr(env, base, syntax.Inferred, state))
+      case checked { Eval(v, next) -> construct(env, ordered, names, next, scalar(), v, 0) }
+    }
+    _ -> {
+      use ordered <- result.try(case labels.labelled(args) { True -> labels.arguments(args, names) False -> Ok(args) })
+      construct(env, ordered, names, state, scalar(), scalar(), 0)
+    }
+  }
+}
+
 // Local destructuring recovers exact fields. A join or a call loses that
 // precision, so remember one incompatible nested callback until erasure.
-fn construct(env: Env, args: List(syntax.Expr), state: State, box: Value) -> Result(Eval, String) {
+fn construct(env: Env, args: List(syntax.Expr), names: List(String), state: State, box: Value, base: Value, i: Int) -> Result(Eval, String) {
   case box { Value(run, _, _, loan, safe, vs, bad) -> case args {
     [] -> Ok(Eval(Value(run, syntax.Inferred, Indirect, loan, safe, list.reverse(vs), bad), state))
-    [arg, ..tail] -> case expr(env, arg, syntax.Inferred, state) {
+    [arg, ..tail] -> case case arg {
+      syntax.Name(_, id) -> case id == labels.slot(i) {
+        True -> case base { Value(_, _, _, _, _, fields, _) -> Ok(Eval(field_at(fields, i, base), state)) }
+        False -> expr(env, arg, syntax.Inferred, state)
+      }
+      _ -> expr(env, arg, syntax.Inferred, state)
+    } {
       Error(msg) -> Error(msg)
       Ok(Eval(v, next)) -> case v { Value(e, t, _, other, ok, _, issue) -> {
         let lost = witness(bad, witness(issue, nested(t, syntax.Inferred)))
-        construct(env, tail, next, Value(join(run, e), syntax.Inferred, Indirect, witness(loan, other), combine(safe, ok), [v, ..vs], lost))
+        let label = case names { [] -> "" [n, ..] -> n }
+        let remaining = case names { [] -> [] [_, ..rest] -> rest }
+        let value = Value(join(run, e), syntax.Inferred, Indirect, witness(loan, other), combine(safe, ok), [Field(label, v), ..vs], lost)
+        construct(env, tail, remaining, next, value, base, i + 1)
       } }
     }
   } }
@@ -824,9 +907,9 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
     [arg, ..tail] -> {
       let scope = case target { Target("flint/task", "scope", _, _, _) -> True _ -> False }
       let key_new = case target { Target("flint/key", "new", _, _, _) -> True _ -> False }
-      let lends = case ps { [syntax.Param(_, _, b, n, _), .._] -> either(b, n) _ -> False }
+      let lends = case ps { [syntax.Param(_, _, b, n, _, _), .._] -> either(b, n) _ -> False }
       let forwards = case target {
-        Target(_, _, _, _, True) -> case ps { [syntax.Param(_, _, _, n, _), .._] -> n _ -> False }
+        Target(_, _, _, _, True) -> case ps { [syntax.Param(_, _, _, n, _, _), .._] -> n _ -> False }
         _ -> False
       }
       let slot = case forwards { True -> syntax.Inferred False -> task_slot(target, first(ts)) }

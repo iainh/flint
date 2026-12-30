@@ -228,6 +228,7 @@ const Value = struct {
     accepts_loan: bool = false,
     acquired: bool = false,
     fields: []const Value = &.{},
+    field_types: []const m.TypeRef = &.{},
     // Local patterns recover exact fields. Before dropping those fields at
     // a join or call boundary, check one witness of an unsafe erasure.
     field_conflict: ?Conflict = null,
@@ -536,6 +537,20 @@ const Frame = struct {
                 return .{ .signature = sig, .loan = child.captured_loan, .shareable = child.shareable, .capture = child.capture, .effects = child.effects, .accepts_loan = accepts };
             },
             .call => |call| {
+                if (std.mem.startsWith(u8, call.name, "access$")) {
+                    const box = try self.expr(call.args[0], null);
+                    const key = call.name[7..];
+                    if (std.fmt.parseUnsigned(usize, key, 10)) |i| {
+                        if (i < box.fields.len) return box.fields[i];
+                    } else |_| {
+                        for (box.field_types, 0..) |field, i| {
+                            if (eq(field.label, key) and i < box.fields.len) return box.fields[i];
+                        }
+                    }
+                    // As for a pattern on an unknown box, retain its loan
+                    // and the union of the possible callback restrictions.
+                    return box;
+                }
                 if (eq(call.name, "echo$")) {
                     const value = try self.eval(call.args[0], expected);
                     if (call.args.len == 2) _ = try self.expr(call.args[1], null);
@@ -546,10 +561,24 @@ const Frame = struct {
                 // As in specialize.Body.expr, a local wins over a constructor.
                 const callee = try self.resolve(call.name);
                 if (!callee.local and constructor(call.name)) {
-                    const fields = try self.a.alloc(Value, call.args.len);
+                    const update = call.labels.len != 0 and eq(call.labels[0], "..");
+                    const base = if (update) try self.expr(call.args[0], null) else Value{};
+                    const args = call.args[@intFromBool(update)..];
+                    const fields = try self.a.alloc(Value, args.len);
                     var box: Value = .{ .fields = fields, .shareable = true };
-                    for (call.args, fields) |arg, *field| {
-                        field.* = try self.expr(arg, null);
+                    const module, const member = qualified(self.module, call.name);
+                    for (self.modules) |mod| {
+                        if (!eq(mod.name, module)) continue;
+                        for (mod.types) |t| for (t.variants) |v| {
+                            if (eq(member, v.name)) box.field_types = v.fields;
+                        };
+                        break;
+                    }
+                    for (args, fields, 0..) |arg, *field, i| {
+                        field.* = if (update and arg.data == .name and eq(arg.data.name, "inherit$"))
+                            (if (i < base.fields.len) base.fields[i] else base)
+                        else
+                            try self.expr(arg, null);
                         box.shareable = box.shareable and field.shareable;
                         box.capture = try Signal.join(self.a, box.capture, field.capture);
                         if (field.loan) |loan| box.loan = loan;
