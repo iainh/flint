@@ -69,6 +69,26 @@ pub const Index = struct {
         if (s.kind != .module) try idx.occurrences.append(idx.a, .{ .symbol = s, .location = s.location, .declaration = true });
     }
 
+    // A qualified use requires a direct import. Resolve the cursor first,
+    // then visit only files that can contain other uses of this symbol.
+    pub fn search(idx: *Index, storage: A, s: *Symbol) !void {
+        if (s.kind == .variable) return;
+        idx.a = storage;
+        defer idx.a = undefined;
+        var files = idx.files.valueIterator();
+        while (files.next()) |entry| {
+            const file = entry.*;
+            if (file.walked or file.tokens.items.len == 0) continue;
+            if (!eq(file.mod.name, s.module)) {
+                for (file.mod.imports) |imp| {
+                    if (eq(imp.name, s.module)) break;
+                } else continue;
+            }
+            var walk = Walk{ .idx = idx, .file = file };
+            try walk.run();
+        }
+    }
+
     pub fn editable(idx: *Index, s: *Symbol) bool {
         if (s.external or s.kind == .module or eq(s.name, "_")) return false;
         if (s.kind == .variable) return true;
@@ -137,6 +157,7 @@ pub const File = struct {
     types: std.StringHashMapUnmanaged(*Symbol) = .empty,
     imports: std.StringHashMapUnmanaged(*File) = .empty,
     module: *Symbol = undefined,
+    walked: bool = false,
 
     fn at(file: *File, loc: m.Loc) ?usize {
         return file.offsets.get(.{ loc.line, loc.column });
@@ -371,6 +392,7 @@ const Walk = struct {
 
     fn run(w: *Walk) !void {
         const file = w.file;
+        file.walked = true;
         for (file.mod.imports) |imp| {
             const target = w.idx.files.get(imp.name) orelse continue;
             const i = file.at(imp.loc) orelse continue;
@@ -508,12 +530,13 @@ pub const Scope = enum {
     direct,
     completion,
     actions,
+    search,
     typed,
     workspace,
 
     pub fn covers(self: Scope, request: Scope) bool {
         if (self == request or self == .workspace or request == .outline) return true;
-        if (self == .actions) return request != .workspace;
+        if (self == .actions) return request != .workspace and request != .search;
         return switch (request) {
             .symbols, .direct => self == .typed or self == .completion,
             else => false,
@@ -526,9 +549,8 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
     var idx = Index{ .a = a };
     var d = m.Diagnostic{ .allocator = a };
     var available: std.StringHashMapUnmanaged(*project.Parsed) = .empty;
-    // Import suggestions need all declarations, but only the active file's
-    // references. Rename and workspace searches still walk every body.
-    const all_decls = scope == .completion or scope == .actions;
+    // Searches expand beyond the active file after resolving the cursor.
+    const all_decls = scope == .completion or scope == .actions or scope == .search;
     var sources: List(m.Module) = .empty;
     for (session.syntax.files) |*slot| {
         const path = (slot.source orelse return error.OutOfMemory).path;
@@ -578,7 +600,7 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
     } else false;
     const libs: []const c.Library = if (!needs_c) &.{} else if (project.parseManifest(&d, manifest_text)) |manifest| c.load(a, &d, manifest.libraries, &session.cache) catch &.{} else |_| &.{};
     const modules = if (foreign.resolve(a, &d, sources.items, libs, &session.embedded)) |bindings| bindings.modules else |_| sources.items;
-    if (scope == .typed or scope == .actions or scope == .workspace or (implicit and scope != .direct)) {
+    if (scope == .typed or scope == .actions or scope == .workspace or (implicit and scope != .direct and scope != .search)) {
         _ = specialize.analyze(scratch, &d, modules, &idx.inferred, focus) catch |err| if (err != error.InvalidProgram) return err;
     }
     for (modules, 0..) |resolved, i| {
@@ -618,7 +640,7 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
             try addModule(&idx, file);
         } else {
             const decls = if (external) try Declarations.library(&session.embedded, io, mod, fileUri) else try Declarations.local(available.get(mod.name).?, root, fileUri);
-            try decls.attach(&idx, focus == null or eq(mod.name, focus.?));
+            try decls.attach(&idx, focus == null or scope == .search or eq(mod.name, focus.?));
         }
     }
     var files = idx.files.valueIterator();

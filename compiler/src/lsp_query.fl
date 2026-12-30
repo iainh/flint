@@ -406,9 +406,9 @@ pub fn searches_calls(method: String) -> Bool {
 // Local requests need just one file. A qualified definition or hover also
 // needs the declaring module. Only global searches need every body.
 pub fn prepare(snapshot: navigation.Snapshot, owner: String, method: String, params: json.Value) -> navigation.Snapshot {
-  let whole = case method { "workspace/symbol" -> True "textDocument/rename" -> True _ -> searches_calls(method) }
+  let whole = case method { "workspace/symbol" -> True "textDocument/references" -> False _ -> searches_calls(method) }
   case whole {
-    True -> navigation.all(snapshot)
+    True -> navigation.search(snapshot, "")
     False -> {
       let local = navigation.load(snapshot, owner)
       case json.get(params, "position") {
@@ -420,12 +420,19 @@ pub fn prepare(snapshot: navigation.Snapshot, owner: String, method: String, par
           case hit {
             Missing -> local
             Found(_, navigation.Site(id, _, _, t, _)) -> {
-              let target = navigation.load(local, owner_of(id))
-              case method {
-                "textDocument/typeDefinition" -> case target { navigation.Snapshot(_, _, _, _, loaded) ->
-                  navigation.load(target, owner_of(type_id(actual(loaded, id, t))))
+              let module = owner_of(id)
+              let search = case method { "textDocument/references" -> True "textDocument/rename" -> True _ -> False }
+              case search {
+                True -> case string.find(id, "#") { Ok(_) -> local _ -> navigation.search(local, module) }
+                False -> {
+                  let target = navigation.load(local, module)
+                  case method {
+                    "textDocument/typeDefinition" -> case target { navigation.Snapshot(_, _, _, _, loaded) ->
+                      navigation.load(target, owner_of(type_id(actual(loaded, id, t))))
+                    }
+                    _ -> target
+                  }
                 }
-                _ -> target
               }
             }
           }

@@ -172,7 +172,7 @@ fn publish(root: String, docs: List(Doc), file: String, errors: String) -> Nil {
 fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
   case project { Project(root, docs, cache, _) -> {
     case docs {
-      [] -> editor.Done(editor.Report(editor.empty(), Ok(Nil)))
+      [] -> editor.closed()
       _ -> {
         let buffers = list.fold(docs, dict.new(key.string()), fn(acc, doc) {
           case doc { Doc(file, _, _, text) -> dict.insert(acc, file, text) }
@@ -345,7 +345,7 @@ fn drive(project: Project, file: String, uri: String, prior: Input, progress: ed
       Ok(Batch(_, input)) -> Checked(project, input)
       Error(input) -> case progress {
         editor.More(resume) -> drive(project, file, uri, input, resume(), enabled)
-        editor.Done(report) -> Checked(finish(project, file, report, enabled), input)
+        editor.Done(report, start, parsed, work) -> Checked(finish(project, file, editor.complete(report, start, parsed, work), enabled), input)
       }
     }
   } }
@@ -401,6 +401,14 @@ fn buffer(projects: List(Project), params: json.Value, missing: String, answer: 
         False -> acc
       } } })
     } })
+  }
+}
+
+fn check_stats(file: String, text: String, cache: editor.Cache) -> String {
+  case editor.stats(cache) { editor.Stats(elapsed, ok, parsed, checked, reason) ->
+    join(["{\"elapsedNs\":", int.to_string(elapsed), ",\"ok\":", case ok { True -> "true" False -> "false" },
+      ",\"parsedFiles\":", int.to_string(parsed), ",\"checked\":", int.to_string(checked),
+      ",\"unit\":\"modules\",\"reason\":", json.quote(reason), "}"])
   }
 }
 
@@ -522,6 +530,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
     Running(watch, enabled, cached) -> case method {
       "initialize" -> { reject(id, -32600, "Invalid request") state }
       "shutdown" -> { send(join(["\"id\":", id, ",\"result\":null"])) Shutdown }
+      "flint/checkStats" -> { send(join(["\"id\":", id, ",\"result\":", buffer(projects, params, "null", check_stats)])) state }
       "textDocument/formatting" -> { send(join(["\"id\":", id, ",\"result\":", buffer(projects, params, "[]", formatting)])) state }
       "textDocument/completion" -> { send(join(["\"id\":", id, ",\"result\":", typing(projects, stdlib, params, False)])) state }
       "textDocument/signatureHelp" -> { send(join(["\"id\":", id, ",\"result\":", typing(projects, stdlib, params, True)])) state }

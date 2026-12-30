@@ -76,8 +76,20 @@ const Document = struct {
     }
 };
 
+// Keep only scalars and static labels: the compiler report and cache events
+// borrow the check's request arena. Navigation may also replace syntax slots.
+const CheckStats = struct {
+    elapsedNs: i64 = 0,
+    ok: bool = false,
+    parsedFiles: usize = 0,
+    checked: usize = 0,
+    unit: Str = "functions",
+    reason: Str = "snapshot failed",
+};
+
 const Project = struct {
     session: flint.Session,
+    stats: ?CheckStats = null,
     docs: std.StringHashMapUnmanaged(Document) = .empty,
     previous: ?Str = null,
     related: bool,
@@ -150,6 +162,8 @@ const Project = struct {
         p.manifest = null;
         var path: ?Str = null;
         var problem: Diagnostic = undefined;
+        const start = std.Io.Timestamp.now(p.session.io, .awake);
+        var stats: CheckStats = .{};
         if (p.docs.count() != 0) {
             if (p.snapshot(a, root)) |current| {
                 var api = false;
@@ -163,6 +177,15 @@ const Project = struct {
                     error.Superseded => return,
                     else => return err,
                 };
+                stats.ok = result.ok;
+                stats.parsedFiles = result.parsed;
+                stats.checked = result.checked.len;
+                stats.reason = if (stats.checked == 0)
+                    (if (result.ok) "all function bodies reused" else "failed before checking new bodies")
+                else if (p.stats == null)
+                    "cold function cache"
+                else
+                    "no matching Core for body and dependencies";
                 if (!result.ok) {
                     path = "flint.toml";
                     if (result.location) |loc| {
@@ -188,6 +211,8 @@ const Project = struct {
         // Errors can leave a phase early. Check again before changing the
         // client's diagnostics or our record of the last published error.
         if (p.session.cancellation) |c| if (c.poll(c.context)) return;
+        stats.elapsedNs = @intCast(start.durationTo(std.Io.Timestamp.now(p.session.io, .awake)).toNanoseconds());
+        p.stats = stats;
         // The checker stops at its first error. Clear it even when the next
         // error belongs to another file or the last buffer just closed.
         if (p.previous) |old| {
@@ -311,6 +336,19 @@ fn update(io: std.Io, a: Allocator, input: *std.Io.Reader, w: *Writer, projects:
         p.deinit();
         heap.free(projects.fetchRemove(root).?.key);
     }
+}
+
+fn checkStats(a: Allocator, projects: *const Projects, raw: Value) !?CheckStats {
+    const params = std.json.parseFromValueLeaky(Params, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
+    const path = wire.filePath(a, params.textDocument.uri) catch return null;
+    const absolute = try std.fs.path.resolveAlloc(a, &.{path});
+    var dir = std.fs.path.dirname(absolute);
+    while (dir) |root| : (dir = std.fs.path.dirname(root)) {
+        const project = projects.getPtr(root) orelse continue;
+        const file = std.mem.trimStart(u8, absolute[root.len..], "/");
+        if (project.docs.contains(file)) return project.stats;
+    }
+    return null;
 }
 
 fn codeActions(a: Allocator, projects: *Projects, raw: Value) ![]const actions.Action {
@@ -448,6 +486,9 @@ pub fn serve(io: std.Io) !u8 {
             } else if (eql(u8, method, "shutdown")) {
                 state = .shutdown;
                 try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = null });
+            } else if (eql(u8, method, "flint/checkStats")) {
+                const stats = try checkStats(a, &projects, msg.object.get("params") orelse .null);
+                try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = stats });
             } else if (eql(u8, method, "textDocument/codeAction")) {
                 const result = try codeActions(a, &projects, msg.object.get("params") orelse .null);
                 try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = result });

@@ -325,11 +325,20 @@ pub fn load(snapshot: Snapshot, owner: String) -> Snapshot {
   } }
 }
 
-pub fn all(snapshot: Snapshot) -> Snapshot {
+// Qualified references cannot cross a module boundary without an import.
+// Keep previously loaded files even when the next search has a different owner.
+pub fn search(snapshot: Snapshot, owner: String) -> Snapshot {
   case snapshot { Snapshot(root, docs, current, index, files) -> {
-    let ready = list.fold(files, dict.new(key.string()), fn(acc, f) { case f { File(_, name, _, _) -> dict.insert(acc, name, f) } })
-    let complete = list.map(docs, fn(d) { case d { editor.Document(_, _, syntax.Module(name, _, _, _)) -> case dict.get(ready, name) {
-      Ok(f) -> f Error(_) -> materialize(root, d, index)
+    let ready = list.fold(files, set.new(key.string()), fn(acc, f) { case f { File(_, name, _, _) -> set.insert(acc, name) } })
+    let complete = list.fold(docs, files, fn(acc, d) { case d { editor.Document(_, _, syntax.Module(name, imports, _, _)) -> case set.contains(ready, name) {
+      True -> acc
+      False -> case case owner {
+        "" -> True
+        _ -> list.fold(imports, name == owner, fn(found, imp) { case found { True -> True False -> case imp { syntax.Import(_, path) -> path == owner } } })
+      } {
+        True -> [materialize(root, d, index), ..acc]
+        False -> acc
+      }
     } } })
     Snapshot(root, docs, current, index, complete)
   } }

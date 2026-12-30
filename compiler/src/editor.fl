@@ -8,6 +8,7 @@ import flint/int
 import flint/key
 import flint/list
 import flint/path
+import flint/process
 import flint/result
 import flint/set
 import flint/string
@@ -25,22 +26,36 @@ import verify
 type Parsed { Parsed(String, Result(syntax.Module, String)) }
 type Input { Input(String, String) }
 type Base { Ready(List(Input), Bool, Bool, headers.Index, Dict(String, core.Fun), contracts.Snapshot, specialize.Cache) }
-type Analysis { Analysis(Base, Result(Nil, String)) }
-pub type Cache { Cache(Dict(String, Parsed), Result(Base, Nil), List(source.Source)) }
+type Work { Work(Int, String) }
+pub type Stats { Stats(Int, Bool, Int, Int, String) }
+pub type Cache { Cache(Dict(String, Parsed), Result(Base, Nil), List(source.Source), Stats, String) }
 pub type Issue { Issue(String, String, Int, Int, String) }
 pub type Report { Report(Cache, Result(Nil, Issue)) }
 // A checkpoint owns only immutable values. Dropping the continuation
 // cancels this revision without publishing a half-checked cache.
-pub type Progress { Done(Report) More(fn() -> Progress) }
-type Trees { Trees(Dict(String, Parsed), Result(List(syntax.Module), String)) }
+pub type Progress { Done(Report, Int, Int, Work) More(fn() -> Progress) }
+type Trees { Trees(Dict(String, Parsed), Result(List(syntax.Module), String), Int) }
 
-pub fn empty() -> Cache { Cache(dict.new(key.string()), Error(Nil), []) }
+pub fn empty() -> Cache { Cache(dict.new(key.string()), Error(Nil), [], Stats(0, False, 0, 0, ""), "") }
+
+pub fn stats(cache: Cache) -> Stats { case cache { Cache(_, _, _, costs, _) -> costs } }
+
+// Only the coordinator reads the clock, never a worker-safe continuation.
+@native_only pub fn complete(report: Report, start: Int, parsed: Int, work: Work) -> Report {
+  case report { Report(Cache(trees, base, files, _, active), outcome) -> case work { Work(count, reason) -> {
+    let ok = case outcome { Ok(_) -> True Error(_) -> False }
+    let costs = Stats(process.monotonic_ns() - start, ok, parsed, count, reason)
+    Report(Cache(trees, base, files, costs, active), outcome)
+  } } }
+}
+
+pub fn closed() -> Progress { Done(Report(empty(), Ok(Nil)), 0, 0, Work(0, "")) }
 
 // The checker reports the second declaration. Search its namespace in
 // source order; a conflict with a reserved builtin has no earlier site.
 pub type Original { Original(syntax.Loc, String) None }
 pub fn original(cache: Cache, file: String, line: Int, col: Int, reason: String) -> Original {
-  case cache { Cache(parsed, _, _) -> case dict.get(parsed, file) {
+  case cache { Cache(parsed, _, _, _, _) -> case dict.get(parsed, file) {
     Ok(Parsed(_, Ok(syntax.Module(_, _, data, functions)))) -> {
       let prefix = syntax.diagnostic(file, syntax.Problem(line, col, ""))
       let first = case string.starts_with(reason, string.concat(prefix, "duplicate type: ")) {
@@ -74,7 +89,7 @@ pub fn original(cache: Cache, file: String, line: Int, col: Int, reason: String)
 // that exact snapshot, including files the checker hasn't reached yet.
 pub type Document { Document(String, String, syntax.Module) }
 pub fn documents(cache: Cache) -> List(Document) {
-  case cache { Cache(parsed, _, files) -> list.fold_right(files, [], fn(acc, file) {
+  case cache { Cache(parsed, _, files, _, _) -> list.fold_right(files, [], fn(acc, file) {
     case file { source.Source(name, data) -> case bytes.to_string(data) {
       Error(_) -> acc
       Ok(text) -> {
@@ -106,23 +121,22 @@ fn remaining(files: List(source.Source), old: Dict(String, Parsed), next: Dict(S
   } } })
 }
 
-fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(String, Parsed), rev: List(syntax.Module)) -> Trees {
+fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(String, Parsed), rev: List(syntax.Module), count: Int) -> Trees {
   case files {
-    [] -> Trees(next, Ok(list.reverse(rev)))
+    [] -> Trees(next, Ok(list.reverse(rev)), count)
     [source.Source(name, data), ..rest] -> case bytes.to_string(data) {
-      Error(_) -> Trees(next, Error(string.concat(name, ":1:1: invalid UTF-8")))
+      Error(_) -> Trees(next, Error(string.concat(name, ":1:1: invalid UTF-8")), count)
       Ok(text) -> {
-        let tree = case dict.get(old, name) {
-          Ok(Parsed(previous, cached)) -> case previous == text {
-            True -> cached
-            False -> parser.parse(source.Source(name, data))
-          }
-          Error(_) -> parser.parse(source.Source(name, data))
+        let hit = case dict.get(old, name) {
+          Ok(Parsed(previous, cached)) -> case previous == text { True -> Ok(cached) False -> Error(Nil) }
+          Error(_) -> Error(Nil)
         }
+        let tree = case hit { Ok(cached) -> cached _ -> parser.parse(source.Source(name, data)) }
+        let parsed = case hit { Ok(_) -> count _ -> count + 1 }
         let saved = dict.insert(next, name, Parsed(text, tree))
         case tree {
-          Ok(m) -> parse(rest, old, saved, [m, ..rev])
-          Error(e) -> Trees(remaining(rest, old, saved), Error(e))
+          Ok(m) -> parse(rest, old, saved, [m, ..rev], parsed)
+          Error(e) -> Trees(remaining(rest, old, saved), Error(e), parsed)
         }
       }
     }
@@ -155,8 +169,8 @@ pub fn affected(modules: List(syntax.Module), changed: List(String)) -> Set(Stri
 }
 
 type Split { Split(List(Input), List(syntax.Module), List(syntax.Module)) }
-fn partition(modules: List(syntax.Module), files: Dict(String, Parsed), active: String) -> Split {
-  let dirty = affected(modules, [active])
+fn partition(modules: List(syntax.Module), files: Dict(String, Parsed), active: List(String)) -> Split {
+  let dirty = affected(modules, active)
   list.fold_right(modules, Split([], [], []), fn(acc, m) { case m { syntax.Module(name, _, _, _) ->
     case acc { Split(inputs, stable, changed) -> {
       let path = "src/" |> string.concat(name) |> string.concat(".fl")
@@ -184,7 +198,7 @@ fn same(xs: List(Input), ys: List(Input)) -> Bool {
 // A failed check can leave the previous base in the cache. Verify every
 // dependency before extending it with current or recovered declarations.
 pub fn declarations(cache: Cache, docs: List(Document), stdlib: List(syntax.Module)) -> Result(headers.Index, String) {
-  case cache { Cache(_, base, _) -> {
+  case cache { Cache(_, base, _, _, _) -> {
     let build = fn() { headers.build(list.fold(docs, stdlib, fn(acc, d) { case d { Document(_, _, m) -> [m, ..acc] } })) }
     case base {
       Error(_) -> build()
@@ -205,13 +219,20 @@ pub fn declarations(cache: Cache, docs: List(Document), stdlib: List(syntax.Modu
   } }
 }
 
-fn prepare(old: Result(Base, Nil), inputs: List(Input), stable: List(syntax.Module), library: Bool, permits: Bool) -> Result(Base, String) {
-  let reuse = result.try(old, fn(base) { case base { Ready(previous, lib, tasks, _, _, _, _) ->
-    case lib == library {
-      True -> case permits == tasks { True -> case same(inputs, previous) { True -> Ok(base) False -> Error(Nil) } False -> Error(Nil) }
-      False -> Error(Nil)
-    }
-  } })
+fn reusable(old: Result(Base, Nil), inputs: List(Input), library: Bool, permits: Bool) -> Result(Base, String) {
+  case old {
+    Error(_) -> Error("cold dependency base")
+    Ok(base) -> case base { Ready(previous, lib, tasks, _, _, _, _) -> case lib == library {
+      False -> Error("library mode changed")
+      True -> case permits == tasks {
+        False -> Error("task permissions changed")
+        True -> case same(inputs, previous) { True -> Ok(base) False -> Error("dependency base inputs changed") }
+      }
+    } }
+  }
+}
+
+fn prepare(reuse: Result(Base, String), inputs: List(Input), stable: List(syntax.Module), library: Bool, permits: Bool) -> Result(Base, String) {
   case reuse {
     Ok(base) -> Ok(base)
     Error(_) -> {
@@ -228,28 +249,37 @@ fn phase(value: Result(a, String), fail: fn(String) -> Progress, next: fn(a) -> 
   case value { Error(e) -> fail(e) Ok(x) -> More(fn() { next(x) }) }
 }
 
-fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib: List(syntax.Module), library: Bool, files: Dict(String, Parsed), names: List(String), old: Result(Base, Nil), finish: fn(Result(Analysis, String)) -> Progress) -> Progress {
-  let fail = fn(e) { finish(Error(e)) }
+fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib: List(syntax.Module), library: Bool, files: Dict(String, Parsed), names: List(String), old: Result(Base, Nil), finish: fn(Result(Base, Nil), Result(Nil, String), Work) -> Progress) -> Progress {
+  let fail = fn(e) { finish(old, Error(e), Work(0, "resolution failed")) }
   use _ <- phase(resolve.check(modules, config), fail)
   case config {
     resolve.Manifest(_, []) -> {
-      let active = case names { [file, .._] -> case dict.get(files, file) {
-        Ok(Parsed(_, Ok(syntax.Module(name, _, _, _)))) -> name
-        _ -> ""
-      } _ -> "" }
+      let active = list.fold(names, [], fn(acc, file) { case dict.get(files, file) {
+        Ok(Parsed(_, Ok(syntax.Module(name, _, _, _)))) -> [name, ..acc]
+        _ -> acc
+      } })
       let permits = case contracts.permits_tasks(modules) { True -> True False -> contracts.permits_tasks(stdlib) }
       case partition(modules, files, active) { Split(inputs, clean, changed) -> {
         let stable = list.fold_right(stdlib, clean, fn(acc, m) { [m, ..acc] })
-        use base <- phase(prepare(old, inputs, stable, library, permits), fail)
+        // Count project modules submitted to the checker, excluding stdlib.
+        let count = fn(ms) { list.fold(ms, 0, fn(n, m) { n + 1 }) }
+        let reuse = reusable(old, inputs, library, permits)
+        let work = case reuse {
+          Ok(_) -> Work(count(changed), "dependency base reused; active modules and importers rechecked")
+          Error(reason) -> Work(count(modules), reason)
+        }
+        use base <- phase(prepare(reuse, inputs, stable, library, permits), fn(e) {
+          finish(old, Error(e), Work(count(clean), "dependency base rebuild failed"))
+        })
         case base { Ready(_, _, _, index, fs, solved, memo) -> {
           // Even an invalid first edit can establish a valid dependency base.
-          let invalid = fn(e) { finish(Ok(Analysis(base, Error(e)))) }
+          let invalid = fn(e) { finish(Ok(base), Error(e), work) }
           use extended <- phase(headers.extend(index, changed), invalid)
           use edits <- phase(check.bodies(extended, changed, []), invalid)
           use table <- phase(contracts.finish(solved, changed, library), invalid)
           case specialize.inspect(modules, clean, fs, edits, table, library, memo) {
             Error(e) -> invalid(e)
-            Ok(next) -> finish(Ok(Analysis(Ready(inputs, library, permits, index, fs, solved, next), Ok(Nil))))
+            Ok(next) -> finish(Ok(Ready(inputs, library, permits, index, fs, solved, next)), Ok(Nil), work)
           }
         } }
       } }
@@ -316,12 +346,14 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
 }
 
 @native_only pub fn inspect(root: String, buffers: Dict(String, String), names: List(String), cached: Cache, stdlib: List(syntax.Module)) -> Progress {
+  let start = process.monotonic_ns()
+  let failed = fn(problem) { Done(Report(cached, Error(problem)), start, 0, Work(0, "snapshot failed")) }
   case read_manifest(root, buffers) {
-    Error(e) -> Done(Report(cached, Error(Issue("flint.toml", "", 1, 1, e))))
+    Error(e) -> failed(Issue("flint.toml", "", 1, 1, e))
     Ok(manifest) -> case resolve.manifest(manifest) {
-      Error(e) -> Done(Report(cached, Error(locate("flint.toml", manifest, e))))
+      Error(e) -> failed(locate("flint.toml", manifest, e))
       Ok(config) -> case source.read(root, buffers) {
-        Error(e) -> Done(Report(cached, Error(Issue("flint.toml", manifest, 1, 1, e))))
+        Error(e) -> failed(Issue("flint.toml", manifest, 1, 1, e))
         Ok(disk) -> {
           let open = list.fold(names, [], fn(acc, name) { case name {
             "flint.toml" -> acc
@@ -331,19 +363,27 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
             }
           } })
           let files = merge(disk, open, [])
-          case cached { Cache(old, base, _) -> case parse(files, old, dict.new(key.string()), []) {
-            Trees(next, trees) -> {
+          case cached { Cache(old, base, _, previous, last) -> case parse(files, old, dict.new(key.string()), [], 0) {
+            Trees(next, trees, parsed) -> {
+              // Switching between an import and its caller should not rebuild
+              // unrelated dependencies. A second edit in one file narrows
+              // the working set again, even if many buffers remain open.
+              let current = case names { [file, .._] -> file _ -> "" }
+              let recent = case dict.get(buffers, last) {
+                Ok(_) -> case current == last { True -> [current] False -> [current, last] }
+                _ -> [current]
+              }
               let library = case dict.get(next, "src/main.fl") {
                 Ok(_) -> False
                 Error(_) -> case dict.get(next, "src/api.fl") { Ok(_) -> True _ -> False }
               }
-              let finish = fn(checked) { Done(case checked {
-                Ok(Analysis(updated, outcome)) -> Report(Cache(next, Ok(updated), files), result.map_error(outcome, fn(e) { issue(files, manifest, e) }))
-                Error(e) -> Report(Cache(next, base, files), Error(issue(files, manifest, e)))
-              }) }
+              let finish = fn(updated, outcome, work) {
+                let errors = result.map_error(outcome, fn(e) { issue(files, manifest, e) })
+                Done(Report(Cache(next, updated, files, previous, current), errors), start, parsed, work)
+              }
               case trees {
-                Error(e) -> finish(Error(e))
-                Ok(ms) -> check_project(config, ms, stdlib, library, next, names, base, finish)
+                Error(e) -> finish(base, Error(e), Work(0, "parse failed"))
+                Ok(ms) -> check_project(config, ms, stdlib, library, next, recent, base, finish)
               }
             }
           } }

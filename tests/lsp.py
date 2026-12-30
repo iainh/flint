@@ -368,6 +368,22 @@ class LanguageServer(unittest.TestCase):
                 self.assertIsNone(self.at('rename', main, call, newName=name))
         self.assertIsNone(self.at('prepareRename', main, token(caller, 'price')))
 
+    def test_search_closed_importers(self):
+        main = self.src / 'main.fl'
+        dep = self.src / 'price.fl'
+        closed = self.src / 'sale.fl'
+        dep.write_text('pub fn tax() -> Int { 2 }')
+        closed.write_text('import price\npub fn total() -> Int { price.tax() }')
+        source = 'import price\nimport sale\npub fn main() -> Int { price.tax() + sale.total() }'
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        for name, paths in [('tax', [main, dep, closed]), ('total', [main, closed])]:
+            site = token(source, name)
+            edits = self.at('rename', main, site, newName='amount')['changes']
+            self.assertEqual(set(edits), {path.as_uri() for path in paths})
+            refs = self.at('references', main, site, context={'includeDeclaration': True})
+            self.assertCountEqual([ref['uri'] for ref in refs], [path.as_uri() for path in paths])
+
     def test_rename_shadowing(self):
         main = self.src / 'main.fl'
         source = ('import flint/string\nfn add(value: Int) -> Int { value + 1 }\n'
@@ -815,6 +831,59 @@ class LanguageServer(unittest.TestCase):
         self.diagnostics(main, 2, 'type mismatch')
         self.change(main, 3, good)
         self.diagnostics(main, 3)
+
+    def test_check_stats(self):
+        main = self.src / 'main.fl'
+        dep = self.src / 'price.fl'
+        source = 'import price\npub fn main() -> Int { price.get() }\n'
+        price = 'pub fn get() -> Int { 42 }\n'
+        dep.write_text(price)
+
+        def stats(path=main):
+            return self.request('flint/checkStats', textDocument={'uri': path.as_uri()})
+
+        self.assertIsNone(stats())
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        cold = stats()
+        self.assertIs(cold['ok'], True)
+        self.assertGreater(cold['elapsedNs'], 0)
+        self.assertEqual(cold['parsedFiles'], 2)
+        self.assertEqual(cold['unit'], 'modules' if COMMAND == '--lsp' else 'functions')
+        self.assertEqual(cold['checked'], 2)
+        self.assertIn('cold', cold['reason'])
+        self.assertIsNone(stats(dep))  # Not open, even though it was parsed.
+        self.assertEqual(stats(), cold)  # Reading the report never starts a check.
+
+        self.change(main, 2, source)
+        self.diagnostics(main, 2)
+        warm = stats()
+        self.assertEqual(warm['parsedFiles'], 0)
+        self.assertEqual(warm['checked'], 1 if COMMAND == '--lsp' else 0)
+        self.assertIn('reused', warm['reason'])
+
+        self.open(dep, 1, price.replace('42', '43'))
+        self.diagnostics(dep, 1)
+        edited = stats(dep)
+        self.assertEqual(stats(), edited)  # Last completed check for the project.
+        self.assertEqual(edited['parsedFiles'], 1)
+        self.assertEqual(edited['checked'], 2 if COMMAND == '--lsp' else 1)
+        self.assertIn('inputs changed' if COMMAND == '--lsp' else 'body and dependencies', edited['reason'])
+
+        self.change(main, 3, source.replace('price.get()', 'price.get() + 1'))
+        self.diagnostics(main, 3)
+        if COMMAND == '--lsp':
+            self.assertIn('reused', stats()['reason'])
+
+        self.change(main, 4, 'pub fn main() -> Int { "unfinished')
+        self.diagnostics(main, 4, 'unterminated string')
+        failed = stats()
+        self.assertIs(failed['ok'], False)
+        self.assertEqual(failed['parsedFiles'], 1)
+        self.assertEqual(failed['checked'], 0)
+        self.assertIn('failed', failed['reason'])
+        self.send('textDocument/didClose', {'textDocument': {'uri': main.as_uri()}})
+        self.assertIsNone(stats())
 
     def test_manifest_and_cached_parse_error(self):
         main = self.src / 'main.fl'

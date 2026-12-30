@@ -122,6 +122,7 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
     const scope: nav.Scope = switch (method) {
         .@"textDocument/foldingRange", .@"textDocument/completion" => .outline,
         .@"textDocument/documentSymbol" => .symbols,
+        .@"textDocument/prepareRename", .@"textDocument/rename", .@"textDocument/references" => .search,
         .@"textDocument/semanticTokens/full", .@"textDocument/definition", .@"textDocument/documentHighlight" => .direct,
         .@"textDocument/inlayHint", .@"textDocument/hover", .@"textDocument/typeDefinition", .@"textDocument/signatureHelp" => .typed,
         else => .workspace,
@@ -206,6 +207,7 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
                 .@"textDocument/prepareRename", .@"textDocument/rename" => {
                     if (!idx.editable(s)) return send(a, w, id, null);
                     if (method == .@"textDocument/prepareRename") return send(a, w, id, .{ .range = hit.location.range, .placeholder = s.name });
+                    try idx.search(p.storage.allocator(), s);
                     if (!idx.canRename(a, s, params.newName)) return send(a, w, id, null);
                     const Edit = @import("actions.zig").Edit;
                     var groups: std.StringArrayHashMapUnmanaged(List(Edit)) = .empty;
@@ -220,6 +222,7 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
                     return send(a, w, id, .{ .changes = changes });
                 },
                 .@"textDocument/references" => {
+                    try idx.search(p.storage.allocator(), s);
                     var refs: List(nav.Location) = .empty;
                     const include = if (params.context) |ctx| ctx.includeDeclaration else false;
                     for (idx.occurrences.items) |ref| if (ref.symbol == s and (include or !ref.declaration)) try refs.append(a, ref.location);
