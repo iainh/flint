@@ -96,15 +96,19 @@ pub fn unbox(x: Box(a)) -> a { case x { Box(v) -> v } }
 import flint/io
 import flint/list
 import flint/string
+fn double(n: Int) -> Int { n * 2 }
 pub fn main() -> Nil {
   let prefix = data.unbox(data.Box(string.concat("i", "=")))
   let labels = list.map(["a", "bc"], fn(s) { string.concat(prefix, s) })
   io.println(list.fold(labels, "", fn(acc, s) { string.concat(acc, s) }))
   io.println(prefix)
   io.println_int(data.unbox(data.Box(42)))
+  let add = fn(n) { n + 1 }
+  let values = list.map(list.map([1, 3], add), double)
+  io.println_int(list.fold(values, add(4), fn(a, b) { a + b }))
 }
 ''')
-                self.build(compiler, project, 'probe', [(b'', 0, b'i=ai=bc\ni=\n42\n', b'')])
+                self.build(compiler, project, 'probe', [(b'', 0, b'i=ai=bc\ni=\n42\n17\n', b'')])
 
     def test_recursion(self):
         # src/tail.zig: the recursive call needs both old arguments before

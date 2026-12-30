@@ -368,10 +368,21 @@ fn lift(g: Gen, s: Scope, params: List(core.Param), body: core.Expr, captures: L
       Value(Gen(i, code, data, jobs, decls, err), id) -> {
         let job = Job(id, path, captures, params, body)
         let out = Gen(i, code, data, [job, ..jobs], decls, err)
-        let ts = list.map(captures, fn(item) { case item { Local(_, t, _) -> t } })
-        let vs = list.map(captures, fn(item) { case item { Local(_, _, v) -> v } })
         let pointer = join(["ptrtoint (ptr ", id, " to i64)"])
-        box(out, 0, [core.Con("Int", []), ..ts], [pointer, ..vs])
+        case captures {
+          // As for empty variants, the immortal header in src/rt.h makes
+          // copies and drops read-only. Field zero still selects this job.
+          [] -> {
+            let name = string.concat(id, ".closure")
+            let data = join([name, " = private constant [4 x i64] [i64 -1, i64 0, i64 0, i64 ", pointer, "], align 8"])
+            Value(global(out, data), join(["ptrtoint (ptr ", name, " to i64)"]))
+          }
+          _ -> {
+            let ts = list.map(captures, fn(item) { case item { Local(_, t, _) -> t } })
+            let vs = list.map(captures, fn(item) { case item { Local(_, _, v) -> v } })
+            box(out, 0, [core.Con("Int", []), ..ts], [pointer, ..vs])
+          }
+        }
       }
     }
   }
