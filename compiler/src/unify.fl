@@ -132,8 +132,9 @@ fn pairs(s: Solution, xs: List(core.Ty), ys: List(core.Ty)) -> Result(Solution, 
 // Constraints from a later call or case arm can determine the types of
 // earlier nodes. Materialize the solution once, after checking the body.
 pub fn solve(s: Solution, t: core.Ty) -> core.Ty {
-  case root(s, t) {
-    core.Con(n, []) -> core.Con(n, [])
+  let resolved = root(s, t)
+  case resolved {
+    core.Con(_, []) -> resolved
     core.Con(n, args) -> core.Con(n, list.map(args, fn(a) { solve(s, a) }))
     core.Fn(args, ret) -> core.Fn(list.map(args, fn(a) { solve(s, a) }), solve(s, ret))
     v -> v

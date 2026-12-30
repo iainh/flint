@@ -350,8 +350,19 @@ fn shareable(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(S
     [Item(_, _, _, syntax.Callback(_, _, _, _, _)), .._] -> False
     [Item(owner, imports, vars, syntax.Named(_, name, args)), ..tail] -> {
       let next = fields(owner, imports, vars, args, tail)
-      let known = list.fold(["Int", "Bool", "Nil", "String", "Result", "List", "Dict", "Set", "Key", "Array", ..vars], False,
-        fn(found, id) { either(found, name == id) })
+      let known = case name {
+        "Int" -> True
+        "Bool" -> True
+        "Nil" -> True
+        "String" -> True
+        "Result" -> True
+        "List" -> True
+        "Dict" -> True
+        "Set" -> True
+        "Key" -> True
+        "Array" -> True
+        _ -> list.fold(vars, False, fn(found, id) { either(found, name == id) })
+      }
       case known {
         True -> shareable(modules, next, seen)
         False -> case member(owner, imports, name) {
