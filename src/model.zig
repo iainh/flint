@@ -105,7 +105,8 @@ pub const Term = union(enum) { ret: Value, jump: Edge, branch: struct { cond: Va
 pub const Builtin = enum { read_line, parse, print, println, eprintln, to_string, concat, str_eq };
 pub const Target = union(enum) { function: u32, builtin: Builtin, foreign: Str };
 // Calls (except the read-only runtime operations in ir.zig), make, return
-// and edges consume managed arguments in Owned IR. A borrowed field lives
+// and edges consume counted arguments in Owned IR. Immortal constants can
+// be reused like scalars, even across blocks. A borrowed field lives
 // only inside its block and cannot outlive its box. copy retains, drop releases.
 pub const Inst = struct { loc: Loc, out: ?Value, op: union(enum) {
     constant: i64,

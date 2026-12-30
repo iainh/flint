@@ -61,6 +61,35 @@ pub fn order(a: Allocator, f: m.Function) ![]usize {
     return ids;
 }
 
+// Like PEP 683's immortal objects, literals and fieldless constructors have
+// a permanent reference count (rt.h). Track the opposite fact: a value needs
+// ownership accounting if *any* path can supply a heap reference. Core has
+// no back edges, so all inputs to a join are known before visiting its body.
+// Recompute this proof in the verifier rather than trusting an IR flag.
+fn countedValues(a: Allocator, f: m.Function, ids: []const usize) !Set {
+    var counted = try Set.initEmpty(a, f.values.len);
+    for (f.blocks[0].params) |v| if (m.managed(f.values[v])) {
+        counted.set(v);
+    };
+    for (ids) |id| {
+        const b = f.blocks[id];
+        for (b.insts) |inst| if (inst.out) |v| {
+            if (v >= f.values.len) return invalid;
+            if (inst.op == .literal or (inst.op == .make and inst.op.make.args.len == 0)) continue;
+            if (m.managed(f.values[v])) counted.set(v);
+        };
+        for (edges(b.term)) |maybe| if (maybe) |e| {
+            const params = f.blocks[e.block].params;
+            if (params.len != e.args.len) return invalid;
+            for (params, e.args) |v, arg| {
+                if (v >= f.values.len or arg >= f.values.len) return invalid;
+                if (counted.isSet(arg)) counted.set(v);
+            }
+        };
+    }
+    return counted;
+}
+
 pub fn verify(a: Allocator, p: m.Program) !void {
     if (p.types.len < 4) return invalid;
     for (p.types, 0..) |t, i| {
@@ -88,8 +117,18 @@ pub fn verify(a: Allocator, p: m.Program) !void {
         // through a fresh parameter must not invalidate that test.
         const origin = try a.alloc(V, f.values.len);
         for (origin, 0..) |*v, i| v.* = @intCast(i);
-        var c = Check{ .p = p, .f = f, .defined = try Set.initEmpty(a, f.values.len), .available = undefined, .tags = undefined, .origin = origin, .defs = defs };
-        for (try order(a, f)) |id| {
+        const ids = try order(a, f);
+        var c = Check{
+            .p = p,
+            .f = f,
+            .defined = try Set.initEmpty(a, f.values.len),
+            .available = undefined,
+            .tags = undefined,
+            .origin = origin,
+            .defs = defs,
+            .counted = if (p.stage == .owned) try countedValues(a, f, ids) else .{},
+        };
+        for (ids) |id| {
             const b = f.blocks[id];
             c.tags = facts[id];
             c.available = incoming[id].?;
@@ -117,7 +156,13 @@ pub fn verify(a: Allocator, p: m.Program) !void {
                     .branch => |br| c.refine(defs, br.cond, side == 0),
                     else => null,
                 };
+                // Counted boxes cross edges through fresh parameters below.
+                // Immortal boxes keep their SSA name, so a nested pattern
+                // still needs the outer tag proof after an inner guard.
                 var next: Facts = if (p.stage == .core) try c.tags.clone(a) else .empty;
+                if (p.stage == .owned) for (c.tags.keys(), c.tags.values()) |v, tag| {
+                    if (!c.counted.isSet(v)) try next.put(a, v, tag);
+                };
                 if (guard) |g| try next.put(a, g.base, g.tag);
                 for (params, e.args) |v, arg| {
                     if (v >= f.values.len) return invalid;
@@ -159,6 +204,7 @@ const Check = struct {
     tags: Facts,
     origin: []V,
     defs: []const ?*const m.Inst,
+    counted: Set,
 
     fn lender(c: Check, v: V) ?V {
         const def = c.defs[v] orelse return null;
@@ -174,7 +220,7 @@ const Check = struct {
         if (v >= c.f.values.len or !c.available.isSet(v)) return invalid;
         if (c.lender(v)) |base| if (consume or !c.available.isSet(base)) return invalid;
         const t = c.f.values[v];
-        if (consume and c.p.stage == .owned and m.managed(t)) c.available.unset(v);
+        if (consume and c.p.stage == .owned and c.counted.isSet(v)) c.available.unset(v);
         return t;
     }
     fn expect(c: *Check, v: V, t: Ty, consume: bool) !void {
@@ -183,7 +229,7 @@ const Check = struct {
     fn finish(c: Check) !void {
         if (c.p.stage == .owned) {
             var it = c.available.iterator(.{});
-            while (it.next()) |v| if (m.managed(c.f.values[v])) return invalid;
+            while (it.next()) |v| if (c.counted.isSet(v)) return invalid;
         }
     }
     fn args(c: *Check, vs: []const V, ts: []const Ty) !void {
@@ -319,10 +365,10 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
     try verify(a, p);
     const functions = try a.dupe(m.Function, p.functions);
     for (functions) |*f| {
-        var pass = Pass{ .a = a, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(a, f.values.len) };
+        const ids = try order(a, f.*);
+        var pass = Pass{ .a = a, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(a, f.values.len), .counted = try countedValues(a, f.*, ids) };
         try pass.types.appendSlice(a, f.values);
         try pass.blocks.appendSlice(a, f.blocks);
-        const ids = try order(a, f.*);
         std.mem.reverse(usize, ids);
         const extra = try a.alloc([]const V, ids.len);
         for (ids) |id| {
@@ -354,7 +400,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
                         // Like tag and field below, read first and discharge
                         // each dead input once, even for equal(s, s).
                         rev.items[index].op.call = .{ .target = .{ .foreign = symbol }, .args = try a.dupe(V, x.args) };
-                        for (x.args) |v| if (m.managed(f.values[v]) and !pass.live.isSet(v)) {
+                        for (x.args) |v| if (pass.counted.isSet(v) and !pass.live.isSet(v)) {
                             try rev.insert(a, index, drop(inst.loc, v));
                             pass.observe(v);
                         };
@@ -369,7 +415,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
                     // The last observation releases the box *after* the read.
                     .tag, .field => {
                         const v = if (inst.op == .tag) inst.op.tag else inst.op.field.base;
-                        if (!pass.live.isSet(v)) try rev.insert(a, index, drop(inst.loc, v));
+                        if (pass.counted.isSet(v) and !pass.live.isSet(v)) try rev.insert(a, index, drop(inst.loc, v));
                         pass.observe(v);
                     },
                     else => {},
@@ -378,8 +424,8 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
             for (b.params) |v| try pass.define(&rev, b.loc, v);
             std.mem.reverse(m.Inst, rev.items);
             b.insts = borrowFields(rev.items);
-            // Free managed uses become explicit block arguments, ordered by
-            // original SSA number. Scalar definitions still dominate directly.
+            // Only counted values need explicit ownership transfers. Scalars
+            // and immortal constants remain visible through SSA dominance.
             extra[id] = try pass.forward(&b);
             pass.blocks.items[id] = b;
         }
@@ -448,6 +494,7 @@ const Pass = struct {
     types: std.ArrayList(Ty),
     blocks: std.ArrayList(m.Block),
     live: Set,
+    counted: Set,
 
     fn fresh(s: *Pass, v: V) !V {
         const id: V = @intCast(s.types.items.len);
@@ -455,10 +502,10 @@ const Pass = struct {
         return id;
     }
     fn observe(s: *Pass, v: V) void {
-        if (m.managed(s.types.items[v])) s.live.set(v);
+        if (s.counted.isSet(v)) s.live.set(v);
     }
     fn define(s: *Pass, rev: *std.ArrayList(m.Inst), loc: m.Loc, v: V) !void {
-        if (m.managed(s.types.items[v]) and !s.live.isSet(v)) try rev.append(s.a, drop(loc, v));
+        if (s.counted.isSet(v) and !s.live.isSet(v)) try rev.append(s.a, drop(loc, v));
         s.live.unset(v);
     }
     fn move(s: *Pass, rev: *std.ArrayList(m.Inst), loc: m.Loc, args: []const V) ![]V {
@@ -720,6 +767,25 @@ test "a drop discharges exactly one obligation and cannot appear in Core" {
     try std.testing.expectError(invalid, verify(a, p));
 }
 
+test "a join needs a drop if even one incoming constructor has fields" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const types = types0 ++ [_]m.Type{.{ .name = "Option", .variants = &.{ &.{}, &.{m.int} } }};
+    var other = m.Inst{ .loc = loc0, .out = 3, .op = .{ .make = .{ .tag = 0, .args = &.{} } } };
+    const blocks = [_]m.Block{
+        .{ .loc = loc0, .params = &.{ 0, 1 }, .insts = &.{.{ .loc = loc0, .out = 2, .op = .{ .make = .{ .tag = 0, .args = &.{} } } }}, .term = .{ .branch = .{ .cond = 0, .yes = .{ .block = 2, .args = &.{2} }, .no = .{ .block = 1 } } } },
+        .{ .loc = loc0, .insts = (&other)[0..1], .term = .{ .jump = .{ .block = 2, .args = &.{3} } } },
+        .{ .loc = loc0, .params = &.{4}, .insts = &.{}, .term = .{ .ret = 1 } },
+    };
+    var p = m.Program{ .types = &types, .functions = &.{.{ .symbol = "choose", .values = &.{ m.boolean, m.int, 5, 5, 5 }, .result = m.int, .blocks = &blocks }} };
+    try std.testing.expectEqual(0, (try own(a, p)).functions[0].blocks[2].insts.len);
+    other.op.make = .{ .tag = 1, .args = &.{1} };
+    try std.testing.expectEqual(4, (try own(a, p)).functions[0].blocks[2].insts[0].op.drop);
+    p.stage = .owned;
+    try std.testing.expectError(invalid, verify(a, p));
+}
+
 test "print stable local IDs, escaped strings and last uses" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -740,9 +806,7 @@ test "print stable local IDs, escaped strings and last uses" {
         \\fn @twice -> t3
         \\  b0():
         \\    %0:t3 = literal "a\n\x00"
-        \\    %3:t3 = copy %0
-        \\    %2:t3 = copy %0
-        \\    %1:t3 = call concat(%2, %3)
+        \\    %1:t3 = call concat(%0, %0)
         \\    drop %1
         \\    ret %0
         \\

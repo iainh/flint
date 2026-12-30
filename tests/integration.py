@@ -112,6 +112,7 @@ import flint/string
 import field
 import str
 type Label { Text(String) Empty }
+type Entry { Missing Found(Int, String) }
 fn pick(label: Label, other: String) -> String {
   case label {
     Text(s) -> case s == other { True -> s False -> other }
@@ -127,6 +128,7 @@ fn show(label: Label) -> String {
 }
 pub fn main() -> Nil {
   io.println_int(field.borrow() + str.eq_borrow())
+  case Missing { Found(1, s) -> io.println(s) _ -> Nil }
   let word = string.concat("hé", "!")
   io.println(show(Text(word)))
   io.println(word)
