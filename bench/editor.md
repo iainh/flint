@@ -1,4 +1,52 @@
-# Flint 0.19.2 editor latency
+# Flint 0.19.5 editor latency
+
+Both servers met the warm request targets on every supported project. **Diagnostics still miss 10 ms** on larger projects. In the compiler, repairing a private function took 102 ms at p95 in Zig and 56 ms in Flint. Repairing an imported public signature took 104 ms and 195 ms respectively.
+
+## A first rename no longer needs every function body
+
+With `compiler/src/main.fl` open, renaming `resolve.manifest` as the first request after diagnostics fell from **416 to 44 ms in Flint** and **54 to 33 ms in Zig**. These are medians of three fresh sessions per binary, alternating the 0.19.4 release and 0.19.5 on the same 0.19.5 sources. All returned edits in four files. [Zig](../src/navigation.zig) still loads declarations across the project. Both servers now resolve the cursor before searching the declaring module and its direct importers, including closed files. A local binding needs only its own file.
+
+The [standard run](editor.py) below measures a different sequence. Launch ends at the first clean diagnostic. After 21 error and repair pairs, definition runs first, followed by completion, hover, rename and references. The first rename here benefits from earlier requests. Each first time is one observation in milliseconds. Peak RSS is the largest of four session peaks, in KiB.
+
+| Project | Server | Launch | First definition | First rename | Peak RSS |
+|---|---|---:|---:|---:|---:|
+| Receipt | Zig | 2.76 | 0.27 | 0.09 | 4,516 |
+| Receipt | Flint | 9.45 | 0.72 | 0.12 | 4,072 |
+| Compiler | Zig | 129.08 | 16.31 | 1.24 | 84,008 |
+| Compiler | Flint | 484.98 | 20.90 | 22.53 | 46,776 |
+| Generated | Zig | 158.19 | 11.02 | 82.83 | 144,328 |
+| Generated | Flint | 894.18 | 6.21 | 0.44 | 127,624 |
+| Directory | Zig | 94.81 | 30.17 | 27.85 | 86,908 |
+
+Warm cells show **median / p95 in milliseconds** across 20 samples. Targets at p95 are 5 ms for hover and definition, 20 ms for completion, 50 ms for references and 100 ms for rename.
+
+| Project | Server | Hover | Definition | Completion | References | Rename |
+|---|---|---:|---:|---:|---:|---:|
+| Receipt | Zig | 0.05 / 0.07 | 0.05 / 0.06 | 0.06 / 0.09 | 0.06 / 0.08 | 0.06 / 0.07 |
+| Receipt | Flint | 0.09 / 0.10 | 0.10 / 0.13 | 0.13 / 0.15 | 0.30 / 0.36 | 0.11 / 0.16 |
+| Compiler | Zig | 0.06 / 0.07 | 0.05 / 0.11 | 0.08 / 0.13 | 0.07 / 0.08 | 0.08 / 0.11 |
+| Compiler | Flint | 0.24 / 0.26 | 0.28 / 0.37 | 0.62 / 0.73 | 1.02 / 1.13 | 1.11 / 1.19 |
+| Generated | Zig | 0.09 / 0.14 | 0.08 / 0.19 | 1.07 / 1.23 | 0.11 / 0.16 | 0.40 / 0.60 |
+| Generated | Flint | 0.13 / 0.27 | 0.12 / 0.20 | 2.03 / 2.09 | 0.48 / 0.55 | 0.38 / 0.44 |
+| Directory | Zig | 0.08 / 0.17 | 0.07 / 0.20 | 1.14 / 1.31 | 0.06 / 0.08 | 0.08 / 0.18 |
+
+## Switching files no longer discards the whole dependency cache on every edit
+
+In the [Flint checker](../compiler/src/editor.fl), switching buffers keeps the previous file out of the reusable dependency base while it remains open. A second consecutive edit in the same file narrows the working set again. In successive 0.19.5 development runs before and after this change, two-buffer p95 fell from **1,098 to 15 ms** on the generated project and **471 to 185 ms** on the compiler. Single-file repair p95 was 6.35 and 7.12 ms on the generated project, 55.18 and 55.89 ms on the compiler. Use [checkStats](../README.md#try-unsaved-changes) to see whether the server rebuilt the base.
+
+These cells measure the full edit to diagnostics interval, again as median / p95 in milliseconds. Directory imports SQLite through C, so only Zig can check it. It has no local dependency for the last three cases.
+
+| Project | Server | Type error | Repair | Incomplete | Two unsaved | Signature error | Signature repair |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Receipt | Zig | 0.17 / 0.23 | 0.22 / 0.25 | 0.19 / 0.23 | 0.31 / 0.37 | 0.21 / 0.28 | 0.27 / 0.32 |
+| Receipt | Flint | 0.50 / 0.58 | 0.65 / 0.72 | 0.26 / 0.32 | 0.68 / 0.77 | 0.40 / 0.45 | 0.59 / 0.68 |
+| Compiler | Zig | 29.85 / 36.00 | 88.23 / 101.64 | 3.33 / 4.12 | 96.15 / 104.74 | 31.18 / 33.56 | 91.60 / 104.37 |
+| Compiler | Flint | 6.61 / 7.20 | 52.55 / 55.89 | 2.41 / 2.70 | 170.44 / 184.68 | 46.18 / 51.88 | 169.46 / 194.68 |
+| Generated | Zig | 29.77 / 38.71 | 103.19 / 116.99 | 5.76 / 6.80 | 95.58 / 103.94 | 27.07 / 34.18 | 90.64 / 110.56 |
+| Generated | Flint | 5.90 / 7.04 | 6.10 / 7.12 | 2.70 / 2.95 | 9.18 / 15.30 | 6.59 / 8.82 | 9.27 / 11.66 |
+| Directory | Zig | 24.30 / 26.71 | 24.07 / 25.95 | 0.40 / 0.52 | n/a | n/a | n/a |
+
+## The 0.19.2 baseline measured incremental indexing
 
 After a valid edit in the generated project, the first definition lookup fell from **886 to 4.45 ms in Flint** and **118 to 6.68 ms in Zig**. These times start after diagnostics. Including the check, the same edits took 14.69 ms in Flint and 99.38 ms in Zig.
 
@@ -119,12 +167,14 @@ Launch includes GNU time, initialization and the first successful check of `main
 
 After the last repair, the driver requests the same definition 21 times and verifies the destination file and line. It reports the first request separately from the next 20. The targets are `pricing.calculate_tax`, `resolve.manifest`, `part_0.add_0` and `find_user` respectively.
 
-The driver then requests completion and hover at the same position, one character into the function name. It checks that each response includes the expected name and discards the first of 21 samples per method.
+The driver then requests completion, hover, rename and references at the same position, one character into the function name. It checks the expected name, every edit and reference range, and discards the first of 21 samples per method for warm timings. It doesn’t apply the rename.
+
+The incomplete edit ends in an unfinished expression. The two-buffer case edits a caller that depends on a function present only in an unsaved import. The signature cases change just that function’s return type from `Int` to `Bool` and back. The driver waits for both the unchanged caller’s error or clearance and the edited dependency’s clean diagnostic.
 
 Three more sessions put definition, completion or semantic tokens first after each edit. Each session cycles three times through a valid edit, a type error, an unfinished function after the target, a repair, a saved dependency change and an unsaved dependency change. The last two cases also edit the caller. Directory has no local dependency, so it skips those cases. The driver moves declarations and adds unique functions to catch stale locations, completions and token ranges.
 
 `check_ms` runs from the first notification through the caller’s diagnostics. `request_ms` measures the next request alone. `edit_to_result_ms` spans both, including any additional checks triggered by a file notification or a second open buffer. The driver writes dependencies to disk outside the timer. It reports all three samples, their median and the maximum request time. Three observations aren’t enough to estimate p95.
 
-A failed check can stop before the compiler verifies the whole program. The repair has to finish. These timings don’t isolate individual phases, measure a backlog of edits or cover public signature changes. The [protocol tests](../tests/lsp.py) change an imported return type without editing the caller and check that hints and definitions update when the dependency opens and closes.
+A failed check can stop before the compiler verifies the whole program. The repair has to finish. These timings don’t isolate individual phases or measure a backlog of edits. The [protocol tests](../tests/lsp.py) also check that hints and definitions update when the dependency opens and closes.
 
 Measured on 30 December 2026 with two available Intel Xeon CPUs at 2.60 GHz, Linux 6.1 x86-64, glibc 2.41, Zig 0.17.1 and Clang 19.1.7.

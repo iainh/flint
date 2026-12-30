@@ -228,7 +228,7 @@ EOF
 
 ## Check unsaved files in an editor
 
-Put `flint` on your `PATH`. Both configurations below start `flint lsp` for `.fl` files and use `flint.toml` as the project marker.
+Put `flint` on your `PATH` and open the folder containing `flint.toml`. Choose [Neovim](#neovim), [Helix](#helix), [Zed](#zed) or [VS Code](#vs-code). All four setups start `flint lsp` for `.fl` files by default.
 
 ### Neovim
 
@@ -259,6 +259,14 @@ vim.api.nvim_create_autocmd('BufWritePre', {
 
 In insert mode, press `Ctrl-X Ctrl-O` to request completion. To see inferred types and ownership hints in the current buffer, run `:lua vim.lsp.inlay_hint.enable(true, { bufnr = 0 })`. Use `false` to hide them.
 
+For a function snippet, save this as `after/ftplugin/flint.lua` in your Neovim configuration. Press `Ctrl-G f` in insert mode and use `Tab` to move between fields.
+
+```lua
+vim.keymap.set('i', '<C-g>f', function()
+  vim.snippet.expand('fn ${1:name}(${2:x}: Int) -> Int {\n  ${0:x}\n}')
+end, { buffer = true })
+```
+
 ### Helix
 
 Add this to `~/.config/helix/languages.toml` on Linux or to `.helix/languages.toml` for one project:
@@ -284,7 +292,22 @@ To use the server written in Flint, set `command = "front"` and `args = ["--lsp"
 
 In insert mode, press `Ctrl-X` to request completion. Run `:set-option lsp.display-inlay-hints true` to show hints or use `false` to hide them.
 
-### Try unsaved changes in either editor
+For a simple function template, add this macro to the project’s `.helix/config.toml`. On a blank line in normal mode, press `Space` then `;`. This binding applies to all file types in the project.
+
+```toml
+[keys.normal.space]
+";" = "@ifn name(x: Int) -<gt> Int { x }<esc>"
+```
+
+### Zed
+
+Follow the [Zed setup](editors/zed) to prepare the Tree-sitter grammar and install the development extension. Open a `.fl` file and check that the language selector says **Flint**. Type `fn`, `main` or `case` to try the snippets.
+
+### VS Code
+
+Install the [Flint extension](editors/vscode) with **Extensions: Install from VSIX…** and open a trusted project. The extension includes TextMate highlighting and `fn`, `type` and `case` snippets. To switch to the self-hosted server, set `flint.server` to `front` and run **Flint: Restart Language Server**.
+
+### Try unsaved changes
 
 For `front --lsp`, put `front` on your `PATH` or use the absolute path to `compiler/build/front` from a source checkout. This server runs its own parser, checker and verifier without invoking `flint`, Zig or Clang. It checks library bodies but leaves C export ABI validation to `flint`. Use `flint lsp` for C imports and task features that `front` doesn’t support.
 
@@ -296,7 +319,15 @@ Both servers accept full-document changes and report the first compiler error pe
 
 In the unsaved example above, go to definition on `new_tax` to jump to `pricing.fl`. Hover over `tax` to see its inferred type. Both servers also support type definitions, references, occurrence highlighting, document outlines, workspace symbols, direct callers and callees, and folding.
 
-Both servers reuse unchanged declarations and standard library data across edits. A request for highlights or hints in one file no longer indexes every function body in the project. Finding all references still searches the whole project, including closed files. You can still navigate intact declarations while typing an incomplete function, though some inferred types may be missing.
+Both servers reuse unchanged declarations and standard library data across edits. Rename and find references check the declaring module and its direct importers, including closed files. You can still navigate intact declarations while typing an incomplete function, though some inferred types may be missing.
+
+To inspect the last completed check in Neovim, run this in an open Flint buffer:
+
+```vim
+:lua vim.lsp.buf_request(0, 'flint/checkStats', { textDocument = vim.lsp.util.make_text_document_params() }, function(err, result) vim.print(err or result) end)
+```
+
+The request reads the project’s last result without triggering another check. `elapsedNs` measures server time before publishing diagnostics, `ok` reports success and `parsedFiles` counts fresh parses. Read `checked` with `unit`: Zig counts functions that missed the body cache, while Flint counts project modules submitted for checking. `reason` explains what the server reused, why it had to recheck work or where it stopped. An unopened file returns `null`.
 
 Type `pricing.` to complete public functions and constructors. Both servers also complete locals and import paths. Selecting a suggestion from a missing module can add the import and qualify the name in your buffer. Signature help tracks the active argument in nested calls and pipelines. It uses named declarations, so it can’t show the signature of an inferred local callback. An incomplete block can also hide local suggestions if the parser can’t recover its scope.
 

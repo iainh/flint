@@ -340,8 +340,8 @@ Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved fil
 
 ## 0.19.5 · Verify editor integrations and tune latency
 
-- [ ] Test the receipt workflow in Neovim, Helix, Zed and VS Code. Supply setup instructions, `.fl` detection and snippets. Include a VS Code extension with a TextMate grammar and server restart command.
-- [ ] Publish end-to-end latency and peak memory for receipt, the compiler, a large generated project and a project with C imports. Include incomplete syntax, multiple unsaved files and public signature changes. Expose checking costs and invalidation reasons on demand. Report startup separately from warm median and p95. Aim for warm p95 below 5 ms for hover and definition, 10 ms from edit to diagnostics, 20 ms for completion, 50 ms for references and 100 ms for rename.
+- [x] Test the [receipt workflow](README.md#try-unsaved-changes) in [Neovim](README.md#neovim), [Helix](README.md#helix), [Zed](editors/zed) and [VS Code](editors/vscode). Supply setup instructions, `.fl` detection and snippets. Include a VS Code extension with a TextMate grammar and server restart command.
+- [x] Publish [end-to-end latency and peak memory](bench/editor.md) for receipt, the compiler, a large generated project and a project with C imports. Include incomplete syntax, multiple unsaved files and public signature changes. Expose checking costs and invalidation reasons on demand. Report startup separately from warm median and p95. Aim for warm p95 below 5 ms for hover and definition, 10 ms from edit to diagnostics, 20 ms for completion, 50 ms for references and 100 ms for rename.
 
 ## What measurements can change
 

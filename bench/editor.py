@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 from select import select
 import shutil
 from statistics import median
@@ -220,6 +221,86 @@ def measure_after_edits(compiler, project, command, target):
         assert not (project / 'build').exists() and path.read_text() == source
 
 
+def expected_sites(src, target):
+    # Each fixture uses direct calls, one definition and no aliased imports.
+    module, _, name = target.rpartition('.')
+    sites = []
+    for file in src.glob('*.fl'):
+        pattern = re.escape(target)
+        if module and file.stem == module:
+            pattern = 'fn ' + name
+        for line, text in enumerate(file.read_text().splitlines()):
+            for match in re.finditer(r'\b' + pattern + r'\(', text):
+                end = len(text[:match.end() - 1].encode('utf-16-le')) // 2
+                sites.append((file.as_uri(), line, end - len(name), line, end))
+    assert len(sites) >= 2, sites
+    return sorted(sites)
+
+
+def validate_sites(result, expected, new_name=None):
+    if new_name:
+        edits = result['changes']
+        assert all(group and all(e['newText'] == new_name for e in group) for group in edits.values()), edits
+        ranges = [(uri, edit['range']) for uri, group in edits.items() for edit in group]
+    else:
+        ranges = [(loc['uri'], loc['range']) for loc in result]
+    actual = sorted((uri, span['start']['line'], span['start']['character'],
+                     span['end']['line'], span['end']['character']) for uri, span in ranges)
+    assert actual == expected, (actual, expected)
+
+
+def measure_diagnostics(proc, path, source, module, version):
+    uri = path.as_uri()
+
+    def change(file_uri, version, text):
+        send(proc, 'textDocument/didChange', {'textDocument': {'uri': file_uri, 'version': version},
+                                              'contentChanges': [{'text': text}]})
+
+    samples = {'incomplete': []}
+    for i in range(21):
+        version += 1
+        text = source + f'\nfn unfinished_editor_probe() -> Int {{ {version} + (\n'
+        start = perf_counter_ns()
+        change(uri, version, text)
+        diagnostic(proc, uri, version, 'incomplete')
+        samples['incomplete'].append((perf_counter_ns() - start) / 1e6)
+        version += 1
+        change(uri, version, source)
+        diagnostic(proc, uri, version)
+
+    if module:
+        dependency = path.with_name(module + '.fl')
+        original = dependency.read_text()
+        dep_uri = dependency.as_uri()
+        signature = original + '\npub fn editor_signature() -> '
+        send(proc, 'textDocument/didOpen', {'textDocument': {'uri': dep_uri, 'languageId': 'flint',
+                                             'version': 1, 'text': signature + 'Int { 0 }\n'}})
+        diagnostic(proc, dep_uri, 1)
+        samples.update({'two-unsaved': [], 'signature-error': [], 'signature-repair': []})
+        dep_version = 1
+        for i in range(21):
+            version += 1
+            text = source + f'\nfn editor_caller() -> Int {{ {module}.editor_signature() + {version} }}\n'
+            start = perf_counter_ns()
+            change(uri, version, text)
+            diagnostic(proc, uri, version)
+            samples['two-unsaved'].append((perf_counter_ns() - start) / 1e6)
+            # Only the imported buffer changes. Both servers publish the
+            # caller's new error (or its clearance) before the edited file.
+            for kind, body in [('signature-error', f'Bool {{ {version} == 0 }}\n'),
+                               ('signature-repair', f'Int {{ {version} }}\n')]:
+                dep_version += 1
+                updated = signature + body
+                start = perf_counter_ns()
+                change(dep_uri, dep_version, updated)
+                diagnostic(proc, uri, version, 'type-error' if kind == 'signature-error' else 'valid')
+                diagnostic(proc, dep_uri, dep_version)
+                samples[kind].append((perf_counter_ns() - start) / 1e6)
+        assert dependency.read_text() == original
+    for kind, values in samples.items():
+        print(f'{kind} median / p95: {median(values[1:]):.2f} / {sorted(values[1:])[18]:.2f} ms')
+
+
 def measure(compiler, project, command, target):
     path = project / 'src/main.fl'
     source = path.read_text()
@@ -270,11 +351,18 @@ def measure(compiler, project, command, target):
                 loc, = loc
             assert loc['uri'] == dest.as_uri() and name in lines[loc['range']['start']['line']], loc
         print(f'definition first / warm median / p95: {times[0]:.2f} / {median(times[1:]):.2f} / {sorted(times[1:])[18]:.2f} ms')
-        for method in ('completion', 'hover'):
+        # Rename is the first cross-file search. Don't apply the edits.
+        sites = expected_sites(path.parent, target)
+        for method in ('completion', 'hover', 'rename', 'references'):
+            params = {'textDocument': {'uri': uri}, 'position': position}
+            if method == 'rename':
+                params['newName'] = name + '_renamed'
+            elif method == 'references':
+                params['context'] = {'includeDeclaration': True}
             times = []
             for i in range(21):
                 start = perf_counter_ns()
-                send(proc, 'textDocument/' + method, {'textDocument': {'uri': uri}, 'position': position}, id=i + 24)
+                send(proc, 'textDocument/' + method, params, id=i + 24)
                 reply = receive(proc)
                 times.append((perf_counter_ns() - start) / 1e6)
                 assert reply['id'] == i + 24, reply
@@ -282,9 +370,16 @@ def measure(compiler, project, command, target):
                 if method == 'completion':
                     items = result['items'] if isinstance(result, dict) else result
                     assert any(item['label'] == name for item in items), items
-                else:
+                elif method == 'hover':
                     assert name in str(result['contents']), result
-            print(f'{method} warm median / p95: {median(times[1:]):.2f} / {sorted(times[1:])[18]:.2f} ms')
+                else:
+                    validate_sites(result, sites, params.get('newName'))
+            warm = f'{median(times[1:]):.2f} / {sorted(times[1:])[18]:.2f} ms'
+            if method == 'rename':
+                print(f'rename first / warm median / p95: {times[0]:.2f} / {warm}')
+            else:
+                print(f'{method} warm median / p95: {warm}')
+        measure_diagnostics(proc, path, source, module, version)
         send(proc, 'shutdown', None, id=2)
         assert receive(proc) == {'jsonrpc': '2.0', 'id': 2, 'result': None}
         send(proc, 'exit', None)
@@ -299,7 +394,9 @@ if __name__ == '__main__':
         servers.append((Path(sys.argv[2]).resolve(), '--lsp'))
     for compiler, _ in servers:
         report_environment(compiler)
-    print('Existing warm timings: 1 warm-up + 20 samples. After-edit: 3 unique edits per case/method;')
+    print('Warm timings: 1 warm-up + 20 samples. Rename is the first cross-file search, before references.')
+    print('Two-unsaved edits the caller; signature-error and signature-repair edit only its unsaved import.')
+    print('After-edit: 3 unique edits per case/method;')
     print('independent sessions for definition, completion and semantic tokens; no preceding navigation request.')
     print('check_ms includes edit delivery and diagnostics; request_ms is the first request after diagnostics;')
     print('edit_to_result_ms includes both. Disk writes are prepared outside timers; filesystem stays warm.')
