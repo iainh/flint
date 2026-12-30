@@ -1,3 +1,4 @@
+import assist
 import editor
 import editor_path
 import flint/bytes
@@ -174,9 +175,12 @@ fn explain(reason: String) -> String {
       Ok(_) -> "A @no_suspend callback cannot wait. Move the suspending call outside the callback."
       _ -> case string.find(reason, "borrowed or @noescape value") {
         Ok(_) -> "The value is valid only during this call. Do not store it or return it in a closure."
-        _ -> case string.find(reason, "shareable") {
+        _ -> case string.find(reason, "must be shareable") {
           Ok(_) -> "Pass immutable data with shareable fields. Keep native handles and unverified callbacks on the caller."
-          _ -> ""
+          _ -> case string.find(reason, "proven shareable captures") {
+            Ok(_) -> "Use a callback whose captures are all safe to share between workers."
+            _ -> ""
+          }
         }
       }
     }
@@ -370,6 +374,20 @@ fn reject(id: String, code: Int, reason: String) -> Nil {
   send(join(["\"id\":", id, ",\"error\":{\"code\":", int.to_string(code), ",\"message\":", json.quote(reason), "}"]))
 }
 
+// Typing requests need the original buffer, even if recovery skipped the
+// current line. They don't need to type-check the navigation index.
+fn typing(projects: List(Project), stdlib: List(syntax.Module), params: json.Value, signature: Bool) -> String {
+  case editor_path.decode(document_uri(params)) {
+    Error(_) -> "null"
+    Ok(target) -> list.fold(projects, "null", fn(answer, p) { case p { Project(root, docs, cache, _) ->
+      list.fold(docs, answer, fn(acc, d) { case d { Doc(file, _, _, text) -> case path.join(root, file) == target {
+        True -> assist.answer(file, text, cache, stdlib, json.get(params, "position"), signature)
+        False -> acc
+      } } })
+    } })
+  }
+}
+
 fn request(state: State, method: String, params: json.Value, id: String, projects: List(Project), stdlib: List(syntax.Module)) -> State {
   case state {
     Fresh -> case method {
@@ -378,6 +396,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
           "\"hoverProvider\":true,\"definitionProvider\":true,\"typeDefinitionProvider\":true,\"referencesProvider\":true,",
           "\"inlayHintProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"type\",\"enumMember\",\"function\",\"variable\"],\"tokenModifiers\":[\"declaration\"]},\"full\":true},",
           "\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,",
+          "\"completionProvider\":{\"triggerCharacters\":[\".\",\"/\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},",
           "\"callHierarchyProvider\":true,\"foldingRangeProvider\":true}}"]))
         let watch = json.get(params, "capabilities") |> json.get("workspace") |> json.get("didChangeWatchedFiles")
         let diag = json.get(params, "capabilities") |> json.get("textDocument") |> json.get("publishDiagnostics")
@@ -390,6 +409,8 @@ fn request(state: State, method: String, params: json.Value, id: String, project
     Running(watch, enabled, cached) -> case method {
       "initialize" -> { reject(id, -32600, "Invalid request") state }
       "shutdown" -> { send(join(["\"id\":", id, ",\"result\":null"])) Shutdown }
+      "textDocument/completion" -> { send(join(["\"id\":", id, ",\"result\":", typing(projects, stdlib, params, False)])) state }
+      "textDocument/signatureHelp" -> { send(join(["\"id\":", id, ",\"result\":", typing(projects, stdlib, params, True)])) state }
       _ -> case lsp_query.supported(method) {
         False -> { reject(id, -32601, "Method not found") state }
         True -> {

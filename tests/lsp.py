@@ -56,6 +56,11 @@ class LanguageServer(unittest.TestCase):
                                      'general': {'positionEncodings': ['utf-16']},
                                      'textDocument': {
                                          'publishDiagnostics': {'versionSupport': True, 'relatedInformation': True},
+                                         'completion': {'completionItem': {'insertReplaceSupport': True}},
+                                         'signatureHelp': {'signatureInformation': {
+                                             'activeParameterSupport': True,
+                                             'parameterInformation': {'labelOffsetSupport': True},
+                                         }},
                                          'definition': {'linkSupport': True},
                                          'typeDefinition': {'linkSupport': True},
                                          'documentSymbol': {'hierarchicalDocumentSymbolSupport': True},
@@ -279,6 +284,152 @@ class LanguageServer(unittest.TestCase):
                 self.assertEqual(uri, dep.as_uri())
                 self.assertTrue(contains(span, token(text, 'choose')['start']), span)
 
+    def test_tokens_and_hints(self):
+        main = self.src / 'main.fl'
+        source = ('import flint/string\npub fn main() -> Nil {\n'
+                  '  let text = string.concat("é🪨", "b") let equal = text == "x"\n'
+                  '  let both = string.concat(text, text)\n  Nil\n}\n')
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        doc = {'uri': main.as_uri()}
+        provider = self.caps['semanticTokensProvider']
+        self.assertTrue(provider['full'])
+        legend = provider['legend']
+        declaration = 1 << legend['tokenModifiers'].index('declaration')
+        data = self.request('textDocument/semanticTokens/full', textDocument=doc)['data']
+        line = col = end = 0
+        decoded = []
+        for i in range(0, len(data), 5):
+            delta, offset, length, kind, flags = data[i:i + 5]
+            line += delta
+            col = offset if delta else col + offset
+            self.assertGreaterEqual(col, 0 if delta else end)
+            self.assertGreater(length, 0)
+            end = col + length
+            decoded.append((dict(line=line, character=col), length, legend['tokenTypes'][kind], bool(flags & declaration)))
+        self.assertIn((token(source, 'main')['start'], 4, 'function', True), decoded)
+        self.assertIn((token(source, 'equal')['start'], 5, 'variable', True), decoded)
+        self.assertIn((token(source, 'text', 1)['start'], 4, 'variable', False), decoded)
+        self.assertTrue(self.caps['inlayHintProvider'])
+        bounds = dict(start=token(source, 'text')['end'], end=token(source, 'Nil', 1)['start'])
+        hints = self.request('textDocument/inlayHint', textDocument=doc, range=bounds)
+        self.assertEqual([(h['position'], h['label'].strip()) for h in hints], [
+            (bounds['start'], ': String'), (token(source, 'equal')['end'], ': Bool'),
+            (token(source, 'text', 1)['start'], 'borrow'), (token(source, 'both')['end'], ': String'),
+            (token(source, 'text', 2)['start'], 'retain'), (token(source, 'text', 3)['start'], 'transfer')])
+        bounds = dict(start=token(source, 'text', 2)['start'], end=token(source, 'text', 3)['start'])
+        self.assertEqual(self.request('textDocument/inlayHint', textDocument=doc, range=bounds), hints[-2:-1])
+
+    def test_typing_capabilities(self):
+        for name in ('completionProvider', 'signatureHelpProvider'):
+            with self.subTest(provider=name):
+                self.assertIsInstance(self.caps.get(name), dict, self.caps)
+
+    def complete(self, main, version, marked):
+        self.change(main, version, marked.replace('|', ''))
+        result = self.request('textDocument/completion', textDocument={'uri': main.as_uri()},
+                              position=token(marked, '|')['start'])
+        items = result['items'] if isinstance(result, dict) else result
+        self.assertTrue(items, marked)
+        return items
+
+    def test_local_completion(self):
+        main = self.src / 'main.fl'
+        source = ('fn other(rate_elsewhere: Int) -> Int { rate_elsewhere }\n'
+                  'fn total(rate_base: Int) -> Int {\n'
+                  '  let rate_extra = case True {\n'
+                  '    True -> { let rate_inner = 2 rate_inner }\n'
+                  '    False -> 0\n  }\n'
+                  '  let amount = rate_base + rate_extra\n'
+                  '  let rate_later = 3\n  amount + rate_later\n}\n'
+                  'pub fn main() -> Int { total(1) }\n')
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        marked = source.replace('rate_extra', 'rate_bonus').replace('rate_base + rate_bonus', 'rate_|')
+        labels = {item['label'] for item in self.complete(main, 2, marked)}
+        self.assertTrue({'rate_base', 'rate_bonus'} <= labels, labels)
+        self.assertFalse({'rate_extra', 'rate_later', 'rate_elsewhere', 'rate_inner'} & labels, labels)
+
+    def test_qualified_completion(self):
+        main, caller, dep, callee = self.navigation_project()
+        self.change(dep, 3, callee + 'fn secret() -> Int { 1 }\ntype Hidden { HiddenBand }\n')
+        self.diagnostics(dep, 3)
+        marked = caller.split('price.choose')[0] + 'price.|'
+        labels = {item['label'].removeprefix('price.') for item in self.complete(main, 3, marked)}
+        self.assertTrue({'choose', 'score', 'High', 'Low'} <= labels, labels)
+        self.assertFalse({'original', 'points', 'secret', 'HiddenBand'} & labels, labels)
+        items = self.complete(main, 4, caller.replace('price.choose', 'price.ch|oose'))
+        choice = next(item for item in items if item['label'] == 'choose')
+        self.assertEqual(choice['textEdit'], {'range': token(caller, 'choose'), 'newText': 'choose'})
+
+    def test_import_completion(self):
+        main, _, _, _ = self.navigation_project()
+        for version, marked, expected in [(3, 'import pri|', 'price'),
+                                          (4, 'import flint/str|', 'string')]:
+            with self.subTest(source=marked):
+                labels = {item['label'].split('/')[-1] for item in self.complete(main, version, marked)}
+                self.assertIn(expected, labels)
+
+    def test_automatic_import(self):
+        main = self.src / 'main.fl'
+        (self.src / 'rates.fl').write_text('pub fn winter_rate() -> Int { 42 }\n')
+        source = 'import flint/string\npub fn main() -> Int { string.byte_length("é🪨") + 0 }\n'
+        main.write_text(source)
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        marked = source.replace('0', 'wint|()')
+        items = self.complete(main, 2, marked)
+        matches = [item for item in items if item['label'].split('.')[-1] == 'winter_rate']
+        self.assertTrue(matches, items)
+        item = matches[0]
+        self.assertTrue(item.get('additionalTextEdits'), item)
+        text = marked.replace('|', '')
+        primary = item.get('textEdit', {'range': token(text, 'wint'),
+                                        'newText': item.get('insertText', item['label'])})
+
+        # All positions refer to the original UTF-16 buffer, even after the import shifts lines.
+        lines = text.splitlines(keepends=True)
+
+        def offset(pos):
+            prefix = ''.join(lines[:pos['line']])
+            return len(prefix.encode('utf-16-le')) + 2 * pos['character']
+
+        edits = []
+        for edit in [primary, *item['additionalTextEdits']]:
+            span = edit['range'] if 'range' in edit else edit['replace']
+            edits.append((offset(span['start']), offset(span['end']), edit['newText']))
+        data = text.encode('utf-16-le')
+        limit = len(data)
+        for start, end, replacement in sorted(edits, reverse=True):
+            self.assertTrue(0 <= start <= end <= limit, edits)
+            data = data[:start] + replacement.encode('utf-16-le') + data[end:]
+            limit = start
+        edited = data.decode('utf-16-le')
+        self.assertIn('rates.winter_rate()', edited)
+        self.change(main, 3, edited)
+        self.diagnostics(main, 3)
+        self.assertEqual(main.read_text(), source)
+
+    def test_signature_help(self):
+        main = self.src / 'main.fl'
+        (self.src / 'rates.fl').write_text('pub fn add(left: Int, right: Int) -> Int { left + right }\n')
+        prefix = ('import rates\nfn total(a: Int, b: Int, c: Int) -> Int { a + b + c }\n'
+                  'pub fn main() -> Int { total(1, rates.add(')
+        self.open(main, 1, prefix + '2, 3), 4) }\n')
+        self.diagnostics(main, 1)
+        for version, suffix, name, active in [(2, '', 'add', 0), (3, '2, ', 'add', 1),
+                                              (4, '2, 3), ', 'total', 2)]:
+            with self.subTest(suffix=suffix):
+                text = prefix + suffix
+                self.change(main, version, text)
+                result = self.request('textDocument/signatureHelp', textDocument={'uri': main.as_uri()},
+                                      position=token(text + '|', '|')['start'])
+                self.assertTrue(result and result['signatures'], result)
+                signature = result['signatures'][result.get('activeSignature', 0)]
+                self.assertIn(name, signature['label'])
+                self.assertEqual(signature.get('activeParameter', result.get('activeParameter', 0)),
+                                 active, result)
+
     def test_duplicate_location(self):
         main = self.src / 'main.fl'
         source = ('fn cost() -> Int { 1 }\nfn cost() -> Int { 2 }\n'
@@ -432,7 +583,8 @@ class LanguageServer(unittest.TestCase):
         self.open(leaf, 1, good)
         self.diagnostics(leaf, 1)
         self.change(leaf, 2, 'pub fn value() -> Int { 1 }\n')
-        self.diagnostics(middle, None, '@no_suspend')
+        error = self.diagnostics(middle, None, '@no_suspend', full=True)
+        self.assertIn('cannot wait', error['message'])
         self.change(leaf, 3, good)
         self.diagnostics(middle, None)
         self.diagnostics(leaf, 3)
@@ -468,7 +620,8 @@ class LanguageServer(unittest.TestCase):
         for version, bad in [(2, good.replace('Box(Int)', 'Box(fn(Int) -> Int)').replace('Box(1)', 'Box(id)')),
                              (4, good.replace('Box(1)', 'id'))]:
             self.change(main, version, bad)
-            self.diagnostics(dep, None, 'shareable')
+            error = self.diagnostics(dep, None, 'shareable', full=True)
+            self.assertIn('Pass immutable data', error['message'])
             self.change(main, version + 1, good)
             self.diagnostics(dep, None)
             self.diagnostics(main, version + 1)

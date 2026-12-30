@@ -143,6 +143,14 @@ fn word(s: bytes.Bytes, begin: Int, i: Int, l: Int, col: Int, newline: Bool, num
   }
 }
 
+// Completion can start in the middle of an identifier, even before a digit.
+pub fn word_end(s: bytes.Bytes, i: Int) -> Int {
+  case word(s, i, i, 1, 1, False, False) {
+    Cursor(_, _, end, _, _) -> end
+    _ -> i
+  }
+}
+
 // Validate escapes here but leave both quotes and backslashes in the
 // spelling. Lexer.next reports a bad escape at the slash, even at EOF.
 fn escape(b: Int) -> Bool {

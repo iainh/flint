@@ -30,9 +30,9 @@ pub fn supported(method: String) -> Bool {
   }
 }
 
-fn join(parts: List(String)) -> String { writer.finish(list.fold(parts, writer.new(), writer.write)) }
+pub fn join(parts: List(String)) -> String { writer.finish(list.fold(parts, writer.new(), writer.write)) }
 
-fn separated(parts: List(String), sep: String) -> String {
+pub fn separated(parts: List(String), sep: String) -> String {
   case parts {
     [] -> ""
     [first, ..rest] -> writer.finish(list.fold(rest, writer.write(writer.new(), first), fn(w, part) {
@@ -41,13 +41,13 @@ fn separated(parts: List(String), sep: String) -> String {
   }
 }
 
-fn array(items: List(String)) -> String { join(["[", separated(items, ","), "]"]) }
+pub fn array(items: List(String)) -> String { join(["[", separated(items, ","), "]"]) }
 
 fn pos(l: Int, c: Int) -> String {
   join(["{\"line\":", int.to_string(l), ",\"character\":", int.to_string(c), "}"])
 }
 
-fn range(s: spans.Span) -> String {
+pub fn range(s: spans.Span) -> String {
   case s { spans.Span(a, b, c, d) -> join(["{\"start\":", pos(a, b), ",\"end\":", pos(c, d), "}"]) }
 }
 
@@ -55,7 +55,7 @@ pub fn location(uri: String, s: spans.Span) -> String {
   join(["{\"uri\":", json.quote(uri), ",\"range\":", range(s), "}"])
 }
 
-fn number(v: json.Value) -> Int { case v { json.Number(n) -> case int.parse(n) { Ok(i) -> i _ -> -1 } _ -> -1 } }
+pub fn number(v: json.Value) -> Int { case v { json.Number(n) -> case int.parse(n) { Ok(i) -> i _ -> -1 } _ -> -1 } }
 
 fn describe(t: core.Ty) -> String {
   case t {

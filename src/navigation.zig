@@ -6,6 +6,7 @@ const parser = @import("parser.zig");
 const project = @import("project.zig");
 const c = @import("cimport.zig");
 const specialize = @import("specialize.zig");
+pub const assist = @import("assist.zig");
 const Str = m.Str;
 const A = std.mem.Allocator;
 const List = std.ArrayList;
@@ -38,6 +39,7 @@ pub const Symbol = struct {
     inferred: bool = false,
     loan: bool = false,
     last_use: ?usize = null,
+    public: bool = false,
 };
 pub const Occurrence = struct { symbol: *Symbol, location: Location, caller: ?*Symbol = null, declaration: bool = false, ownership: ?enum { borrow, retain, transfer } = null };
 const Token = struct { text: Str, start: usize, range: Range, close: ?usize = null };
@@ -119,6 +121,32 @@ pub const File = struct {
         }
     }
 
+    pub fn declarations(file: *File, idx: *Index, scratch: A, d: *m.Diagnostic) !void {
+        try file.tokenize(scratch, idx.a, d);
+        for (file.mod.types) |t| {
+            if (try file.declare(idx, t.loc, t.name, .type, null)) |s| s.public = t.public;
+            for (t.variants) |v| {
+                const s = try file.declare(idx, v.loc, v.name, .constructor, t.name) orelse continue;
+                s.public = t.public;
+                if (v.fields.len == 0) continue;
+                const i = file.at(v.loc).?;
+                var depth: usize = 0;
+                for (file.tokens.items[i + 1 ..]) |token| {
+                    if (eq(token.text, "(")) depth += 1;
+                    if (!eq(token.text, ")")) continue;
+                    depth -= 1;
+                    if (depth == 0) {
+                        s.detail = try fmt(idx.a, "{s} -> {s}", .{ file.text[file.tokens.items[i].start .. token.start + 1], t.name });
+                        break;
+                    }
+                }
+            }
+        }
+        for (file.mod.functions) |f| {
+            if (try file.declare(idx, f.loc, f.name, .function, if (f.result) |r| r.name else null)) |s| s.public = f.public;
+        }
+    }
+
     fn declare(file: *File, idx: *Index, loc: m.Loc, name: Str, kind: Kind, ty: ?Str) !?*Symbol {
         const i = file.at(loc) orelse return null;
         const tokens = file.tokens.items;
@@ -167,12 +195,18 @@ const Walk = struct {
     caller: ?*Symbol = null,
     locals: List(*Symbol) = .empty,
     region: usize = 0,
+    probe: ?[*]const u8 = null,
+    visible: []const *Symbol = &.{},
 
     fn record(w: *Walk, s: *Symbol, r: Range, call: bool) !void {
         try w.idx.occurrences.append(w.idx.a, .{ .symbol = s, .location = .{ .uri = w.file.uri, .range = r }, .caller = if (call and s.kind == .function) w.caller else null });
     }
 
     fn use(w: *Walk, loc: m.Loc, name: Str, kind: enum { value, call, type, observe }) !void {
+        if (w.probe) |probe| {
+            if (name.ptr == probe) w.visible = try w.idx.a.dupe(*Symbol, w.locals.items);
+            return;
+        }
         var i = w.file.at(loc) orelse return;
         const tokens = w.file.tokens.items;
         var target = w.file;
@@ -302,7 +336,19 @@ const Walk = struct {
     }
 };
 
-fn source(name: Str) ?Str {
+// Walk a request-local copy with a name at the cursor. The normal binding
+// rules include patterns, desugared use callbacks and shadowing.
+pub fn localsAt(a: A, text: Str, offset: usize) ![]const *Symbol {
+    var d = m.Diagnostic{ .allocator = a };
+    var idx = Index{ .a = a };
+    var file = File{ .mod = try parser.parseModule(a, &d, "", "", text, true), .text = text, .uri = "", .external = false };
+    try file.tokenize(a, a, &d);
+    var walk = Walk{ .idx = &idx, .file = &file, .probe = text[offset..].ptr };
+    for (file.mod.functions) |f| try walk.function(f.params, f.result, f.body);
+    return walk.visible;
+}
+
+pub fn source(name: Str) ?Str {
     inline for (m.embedded_modules) |part| if (eq(name, "flint/" ++ part)) return @embedFile(part ++ ".fl");
     inline for (.{ "sqlite", "raylib" }) |part| if (eq(name, part)) return @embedFile(part ++ ".fl");
     return null;
@@ -367,17 +413,12 @@ pub fn build(a: A, scratch: A, cache: *@import("cache.zig").Cache, snapshot: pro
                     const args = try a.alloc(Str, f.params.len);
                     for (args, f.params) |*arg, t| arg.* = cType(t);
                     const detail = try fmt(a, "fn {s}({s}) -> {s}", .{ f.name, try std.mem.join(a, ", ", args), cType(f.result) });
-                    const s = try idx.add(.{ .kind = .function, .name = f.name, .module = mod.name, .external = true, .detail = detail, .extent = range, .location = .{ .uri = uri, .range = range } });
+                    const s = try idx.add(.{ .kind = .function, .name = f.name, .module = mod.name, .external = true, .public = true, .detail = detail, .extent = range, .location = .{ .uri = uri, .range = range } });
                     try file.values.put(a, f.name, s);
                 }
             };
         } else {
-            try file.tokenize(scratch, a, &d);
-            for (mod.types) |t| {
-                _ = try file.declare(&idx, t.loc, t.name, .type, null);
-                for (t.variants) |v| _ = try file.declare(&idx, v.loc, v.name, .constructor, t.name);
-            }
-            for (mod.functions) |f| _ = try file.declare(&idx, f.loc, f.name, .function, if (f.result) |r| r.name else null);
+            try file.declarations(&idx, scratch, &d);
         }
         file.module = try idx.add(.{ .kind = .module, .name = mod.name, .module = mod.name, .external = external, .detail = mod.name, .extent = zero, .location = .{ .uri = file.uri, .range = zero } });
     }

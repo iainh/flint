@@ -18,7 +18,7 @@ import syntax
 // Values use the checker's qualified names. A separate namespace keeps
 // type Box distinct from its constructor Box. Locals belong to a binding
 // site, not to the spelling of the variable or its enclosing function.
-pub type Role { Definition(String, Int, spans.Span, String, inferred: Bool) Read Call(String) Compare Owned(String) }
+pub type Role { Definition(String, Int, spans.Span, String, inferred: Bool) Read Call(String) Compare Owned(String) Visible(Dict(String, String)) }
 pub type Site { Site(String, spans.Span, Role, core.Ty) }
 pub type File { File(String, String, List(Site), List(spans.Span)) }
 type Context { Context(headers.Scope, spans.Layout, String, Dict(Int, core.Expr)) }
@@ -171,7 +171,10 @@ fn branches(ctx: Context, names: Dict(String, String), sites: List(Site), arms: 
 
 fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
   case scope { Scope(names, sites) -> case e {
-    syntax.Name(at, name) -> occurrence(ctx, names, sites, at, name, Read)
+    syntax.Name(at, name) -> case ctx {
+      Context(_, _, "", _) -> [Site(name, spans.Span(0, 0, 0, 0), Visible(names), unknown()), ..sites]
+      _ -> occurrence(ctx, names, sites, at, name, Read)
+    }
     syntax.Call(at, name, args) -> case ctx { Context(_, _, owner, _) -> {
       let start = occurrence(ctx, names, sites, at, name, Call(owner))
       list.fold(args, start, fn(acc, arg) { visit(ctx, Scope(names, acc), arg) })
@@ -203,6 +206,27 @@ fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
       case end { Scope(_, found) -> found }
     }
     _ -> sites
+  } }
+}
+
+// A repaired prefix ends in a synthetic name. Reuse the same scope walk as
+// references, including shadowing, case patterns and desugared use callbacks.
+pub fn locals(f: syntax.Function, marker: String) -> List(String) {
+  case f { syntax.Function(_, _, _, _, ps, _, body) -> {
+    let empty = dict.new(key.string())
+    let ctx = Context(headers.Scope("", empty), spans.read(""), "", dict.new(key.int()))
+    let sites = visit(ctx, parameters(ctx, Scope(empty, []), ps, []), body)
+    let names = list.fold_right(sites, empty, fn(acc, site) { case site {
+      Site(name, _, Visible(env), _) -> case name == marker { True -> env False -> acc }
+      _ -> acc
+    } })
+    list.fold(sites, [], fn(acc, site) { case site {
+      Site(id, _, Definition(name, _, _, _, _), _) -> case dict.get(names, name) {
+        Ok(current) -> case id == current { True -> [name, ..acc] False -> acc }
+        _ -> acc
+      }
+      _ -> acc
+    } })
   } }
 }
 

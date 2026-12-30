@@ -13,6 +13,8 @@ const eql = std.mem.eql;
 pub const Method = enum {
     @"textDocument/semanticTokens/full",
     @"textDocument/inlayHint",
+    @"textDocument/completion",
+    @"textDocument/signatureHelp",
     @"textDocument/hover",
     @"textDocument/definition",
     @"textDocument/typeDefinition",
@@ -30,7 +32,7 @@ const Params = struct {
     position: ?nav.Position = null,
     range: ?nav.Range = null,
     query: Str = "",
-    context: ?struct { includeDeclaration: bool } = null,
+    context: ?struct { includeDeclaration: bool = false } = null,
     item: ?struct { uri: Str, selectionRange: nav.Range, name: Str } = null,
 };
 const Outline = struct {
@@ -147,6 +149,16 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
             return send(a, w, id, outline.items);
         }
         const pos = if (params.item) |item| item.selectionRange.start else params.position orelse break;
+        if (method == .@"textDocument/completion" or method == .@"textDocument/signatureHelp") {
+            var files = idx.files.valueIterator();
+            while (files.next()) |f| {
+                if (!eql(u8, f.*.uri, canonical)) continue;
+                const cursor = try nav.assist.Cursor.init(a, f.*, pos) orelse break;
+                if (method == .@"textDocument/completion") return send(a, w, id, try cursor.complete(idx));
+                return send(a, w, id, try cursor.signature());
+            }
+            continue;
+        }
         for (idx.occurrences.items) |hit| {
             if (!eql(u8, hit.location.uri, canonical) or !hit.location.range.contains(pos)) continue;
             const s = hit.symbol;
@@ -198,7 +210,7 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
     switch (method) {
         .@"workspace/symbol" => try send(a, w, id, matches.items),
         .@"textDocument/semanticTokens/full" => try send(a, w, id, null),
-        .@"textDocument/definition", .@"textDocument/typeDefinition", .@"textDocument/hover", .@"textDocument/prepareCallHierarchy" => try send(a, w, id, null),
+        .@"textDocument/signatureHelp", .@"textDocument/definition", .@"textDocument/typeDefinition", .@"textDocument/hover", .@"textDocument/prepareCallHierarchy" => try send(a, w, id, null),
         else => try send(a, w, id, &[_]nav.Location{}),
     }
 }

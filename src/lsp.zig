@@ -20,7 +20,7 @@ fn explain(a: Allocator, message: Str) !Str {
         "A @no_suspend callback cannot wait. Move the suspending call outside the callback."
     else if (std.mem.find(u8, message, "borrowed or @noescape value") != null)
         "The value is valid only during this call. Do not store it or return it in a closure."
-    else if (std.mem.find(u8, message, "shareable") != null)
+    else if (std.mem.find(u8, message, "must be shareable") != null or std.mem.find(u8, message, "proven shareable captures") != null)
         "Pass immutable data with shareable fields. Keep native handles and unverified callbacks on the caller."
     else
         return message;
@@ -352,6 +352,8 @@ pub fn serve(io: std.Io) !u8 {
                 try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = .{ .capabilities = .{
                     .positionEncoding = "utf-16",
                     .textDocumentSync = .{ .openClose = true, .change = 1, .save = true },
+                    .completionProvider = .{ .triggerCharacters = .{ ".", "/" } },
+                    .signatureHelpProvider = .{ .triggerCharacters = .{ "(", "," } },
                     .hoverProvider = true,
                     .inlayHintProvider = true,
                     .semanticTokensProvider = .{ .legend = .{ .tokenTypes = .{ "type", "enumMember", "function", "variable", "namespace" }, .tokenModifiers = .{"declaration"} }, .full = true },

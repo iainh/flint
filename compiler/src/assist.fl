@@ -1,0 +1,312 @@
+import editor
+import flint/bytes
+import flint/dict
+import flint/int
+import flint/key
+import flint/list
+import flint/path
+import flint/string
+import headers
+import json
+import lexer
+import lsp_query
+import navigation
+import parser
+import spans
+import syntax
+
+// LSP counts UTF-16 units, while the lexer retains byte offsets.
+fn offset(data: bytes.Bytes, i: Int, lines: Int, units: Int) -> Int {
+  case lines {
+    0 -> case units {
+      0 -> i
+      _ -> case bytes.decode(data, i) {
+        Ok(bytes.Rune(10, _)) -> -1
+        Ok(bytes.Rune(r, next)) -> offset(data, next, 0, units - case r > 65535 { True -> 2 False -> 1 })
+        _ -> -1
+      }
+    }
+    _ -> case bytes.get_or(data, i, -1) {
+      -1 -> -1
+      10 -> offset(data, i + 1, lines - 1, units)
+      _ -> offset(data, i + 1, lines, units)
+    }
+  }
+}
+
+// Only commas directly inside the call advance its argument. The stack
+// also gives us the suffix needed to parse a half-written expression.
+type Frame { Frame(String, String, Int) }
+type Cursor { Cursor(List(Frame), List(String), String) Outside }
+
+fn push(previous: List(String), stack: List(Frame)) -> List(Frame) {
+  case previous {
+    ["fn", .._] -> [Frame(")", "", 0), ..stack]
+    [_, "fn", .._] -> [Frame(")", "", 0), ..stack]
+    [name, ".", alias, ..rest] -> [Frame(")", lsp_query.join([alias, ".", name]), case rest { ["|>", .._] -> 1 _ -> 0 }), ..stack]
+    [name, ..rest] -> [Frame(")", name, case rest { ["|>", .._] -> 1 _ -> 0 }), ..stack]
+    _ -> [Frame(")", "", 0), ..stack]
+  }
+}
+
+fn scan(ts: lexer.Cursor, end: Int, stack: List(Frame), previous: List(String), partial: String) -> Cursor {
+  case ts {
+    lexer.Stopped(_) -> Outside
+    lexer.Cursor(lexer.Token(kind, word, _, _, _), _, i, _, _) -> case i > end {
+      True -> Cursor(stack, previous, partial)
+      False -> {
+        let tail = case stack { [_, ..rest] -> rest _ -> [] }
+        let next = case word {
+          "(" -> push(previous, stack)
+          "[" -> [Frame("]", "", 0), ..stack]
+          "{" -> [Frame("}", "", 0), ..stack]
+          // A block ending in a let still needs a final expression.
+          "let" -> case stack { [Frame("}", _, _), .._] -> [Frame(" 0}", "", 0), ..tail] _ -> stack }
+          ")" -> tail
+          "]" -> tail
+          "}" -> tail
+          "," -> case stack { [Frame(")", callee, n), .._] -> [Frame(")", callee, n + 1), ..tail] _ -> stack }
+          _ -> stack
+        }
+        // Retain only a potential import, qualified name or pipe. In
+        // particular, a grouping '(' after a comma has no callee.
+        let words = case kind {
+          "name" -> [word, ..previous]
+          _ -> case word {
+            "fn" -> [word]
+            "import" -> [word]
+            "|>" -> [word]
+            "." -> [word, ..previous]
+            "/" -> [word, ..previous]
+            _ -> []
+          }
+        }
+        let prefix = case i == end { True -> case kind { "name" -> word _ -> "" } False -> "" }
+        scan(syntax.rest(ts), end, next, words, prefix)
+      }
+    }
+  }
+}
+
+fn active(stack: List(Frame)) -> Frame {
+  case stack {
+    [] -> Frame("", "", 0)
+    [Frame(_, "", _), ..rest] -> active(rest)
+    [call, .._] -> call
+  }
+}
+
+fn ref(t: syntax.Ref) -> String {
+  case t {
+    syntax.Named(_, name, []) -> name
+    syntax.Named(_, name, args) -> lsp_query.join([name, "(", lsp_query.separated(list.map(args, ref), ", "), ")"])
+    syntax.Callback(_, native, nosuspend, args, out) -> lsp_query.join([
+      case native { True -> "@native_only " False -> "" }, case nosuspend { True -> "@no_suspend " False -> "" },
+      "fn(", lsp_query.separated(list.map(args, ref), ", "), ") -> ", ref(out)])
+  }
+}
+
+fn annotation(a: syntax.Annotation, sep: String) -> String {
+  case a { syntax.Inferred -> "" syntax.Explicit(t) -> string.concat(sep, ref(t)) }
+}
+
+fn param(p: syntax.Param) -> String {
+  case p { syntax.Param(_, name, borrowed, noescape, a) -> lsp_query.join([
+    case borrowed { True -> "@borrow " False -> "" }, case noescape { True -> "@noescape " False -> "" },
+    name, annotation(a, ": ")]) }
+}
+
+fn signature(name: String, args: List(String), result: String, index: Int) -> String {
+  let label = lsp_query.join([name, "(", lsp_query.separated(args, ", "), ")", result])
+  let params = list.map(args, fn(arg) { lsp_query.join(["{\"label\":", json.quote(arg), "}"]) })
+  let n = case index < headers.length(args) { True -> index False -> 0 }
+  lsp_query.join(["{\"signatures\":[{\"label\":", json.quote(label), ",\"parameters\":", lsp_query.array(params),
+    "}],\"activeSignature\":0,\"activeParameter\":", int.to_string(n), "}"])
+}
+
+type Kind { Function(List(syntax.Param), syntax.Annotation) Constructor(List(syntax.Ref), String) TypeName }
+type Member { Member(String, Kind) }
+
+fn members(m: syntax.Module, local: Bool) -> List(Member) {
+  case m { syntax.Module(_, _, data, functions) -> {
+    let values = list.fold(functions, [], fn(acc, f) { case f { syntax.Function(_, name, public, _, ps, ret, _) -> {
+      let visible = case local { True -> True False -> public }
+      case visible { True -> [Member(name, Function(ps, ret)), ..acc] False -> acc }
+    } } })
+    list.fold(data, values, fn(acc, d) { case d { syntax.Data(_, ty, public, vars, variants) -> {
+      let visible = case local { True -> True False -> public }
+      case visible {
+        False -> acc
+        True -> {
+          let out = case vars { [] -> ty _ -> lsp_query.join([ty, "(", lsp_query.separated(vars, ", "), ")"]) }
+          let tags = list.fold(variants, acc, fn(a, v) { case v { syntax.Variant(_, name, fields) -> [Member(name, Constructor(fields, out)), ..a] } })
+          case list.fold(variants, False, fn(found, v) { case v { syntax.Variant(_, n, _) -> case n == ty { True -> True False -> found } } }) {
+            True -> tags False -> [Member(ty, TypeName), ..tags]
+          }
+        }
+      }
+    } } })
+  } }
+}
+
+fn help(modules: List(syntax.Module), scope: headers.Scope, call: Frame) -> String {
+  case call {
+    Frame(_, "Ok", i) -> signature("Ok", ["a"], " -> Result(a, e)", i)
+    Frame(_, "Error", i) -> signature("Error", ["e"], " -> Result(a, e)", i)
+    Frame(_, name, index) -> case headers.resolve(scope, syntax.Loc(1, 1), name) {
+    Error(_) -> "null"
+    Ok(id) -> list.fold(modules, "null", fn(acc, m) { case m { syntax.Module(owner, _, _, _) -> {
+      let local = case scope { headers.Scope(current, _) -> owner == current }
+      case string.starts_with(id, string.concat(owner, ".")) {
+        False -> acc
+        True -> list.fold(members(m, local), acc, fn(a, item) { case item { Member(n, kind) -> case headers.qualify(owner, n) == id {
+          False -> a
+          True -> case kind {
+            Function(ps, ret) -> signature(name, list.map(ps, param), annotation(ret, " -> "), index)
+            Constructor(fields, ty) -> signature(name, list.map(fields, ref), string.concat(" -> ", ty), index)
+            TypeName -> a
+          }
+        } } })
+      }
+    } } })
+  } }
+}
+
+fn edit(s: spans.Span, text: String) -> String {
+  lsp_query.join(["{\"range\":", lsp_query.range(s), ",\"newText\":", json.quote(text), "}"])
+}
+
+type Prefix { Prefix(String, spans.Span) }
+
+fn suggest(acc: List(String), prefix: Prefix, name: String, kind: Int, qualifier: String, extra: String) -> List(String) {
+  case prefix { Prefix(part, span) -> case string.starts_with(name, part) {
+    False -> acc
+    True -> {
+      let insert = string.concat(qualifier, name)
+      let detail = case qualifier { "" -> "" _ -> lsp_query.join([",\"detail\":", json.quote(insert)]) }
+      [lsp_query.join(["{\"label\":", json.quote(name), ",\"kind\":", int.to_string(kind), ",\"textEdit\":", edit(span, insert), detail, extra, "}"]), ..acc]
+    }
+  } }
+}
+
+fn complete(modules: List(syntax.Module), scope: headers.Scope, alias: String, prefix: Prefix, locals: List(String)) -> String {
+  case scope { headers.Scope(owner, imports) -> {
+    let start = case alias {
+      "" -> {
+        let names = list.fold(locals, [], fn(a, name) { suggest(a, prefix, name, 6, "", "") })
+        list.fold(["Ok", "Error", "True", "False", "Nil"], names, fn(a, name) { suggest(a, prefix, name, 4, "", "") })
+      }
+      _ -> []
+    }
+    let items = list.fold(modules, start, fn(acc, m) { case m {
+      syntax.Module("flint/builtin", _, _, _) -> acc
+      syntax.Module(target, _, _, _) -> {
+        let local = target == owner
+        let short = path.basename(target)
+        let imported = dict.get(imports, short)
+        let available = case local { True -> True False -> case imported { Ok(id) -> id == target _ -> True } }
+        let include = case alias { "" -> available _ -> case local { True -> False False -> case short == alias { True -> available False -> False } } }
+        case include {
+          False -> acc
+          True -> {
+            let qualify = case alias { "" -> local == False _ -> False }
+            let qualifier = case qualify { True -> string.concat(short, ".") False -> "" }
+            let extra = case local { True -> "" False -> case imported {
+              Ok(_) -> ""
+              _ -> lsp_query.join([",\"additionalTextEdits\":[", edit(spans.Span(0, 0, 0, 0), lsp_query.join(["import ", target, "\n"])), "]"])
+            } }
+            let base = case qualify { True -> suggest(acc, prefix, short, 9, "", extra) False -> acc }
+            list.fold(members(m, local), base, fn(a, item) { case item { Member(name, kind) -> {
+              let tag = case kind { Function(_, _) -> 3 Constructor(_, _) -> 4 TypeName -> 13 }
+              suggest(a, prefix, name, tag, qualifier, extra)
+            } } })
+          }
+        }
+      }
+    } })
+    lsp_query.array(list.reverse(items))
+  } }
+}
+
+fn paths(modules: List(syntax.Module), owner: String, prefix: Prefix) -> String {
+  lsp_query.array(list.fold(modules, [], fn(acc, m) { case m {
+    syntax.Module("flint/builtin", _, _, _) -> acc
+    syntax.Module(name, _, _, _) -> case name == owner {
+      True -> acc
+      False -> suggest(acc, prefix, name, 9, "", "")
+    }
+  } }))
+}
+
+fn import_path(previous: List(String), prefix: String) -> Result(String, Nil) {
+  case previous {
+    ["import", .._] -> Ok(prefix)
+    ["/", part, ..rest] -> import_path(rest, lsp_query.join([part, "/", prefix]))
+    _ -> Error(Nil)
+  }
+}
+
+fn repair(owner: String, before: String, prefix: String, stack: List(Frame), marker: String) -> syntax.Module {
+  let close = list.map(stack, fn(frame) { case frame { Frame(s, _, _) -> s } })
+  let start = case string.slice(before, 0, string.byte_length(before) - string.byte_length(prefix)) { Ok(s) -> s _ -> "" }
+  parser.recover(owner, bytes.from_string(lsp_query.join([start, marker, ..close])))
+}
+
+pub fn answer(file: String, text: String, cache: editor.Cache, stdlib: List(syntax.Module), position: json.Value, signature_help: Bool) -> String {
+  let line = lsp_query.number(json.get(position, "line"))
+  let col = lsp_query.number(json.get(position, "character"))
+  let data = bytes.from_string(text)
+  let end = offset(data, 0, line, col)
+  case string.slice(text, 0, end) {
+    Error(_) -> "null"
+    Ok(before) -> {
+      // An extra token distinguishes whitespace from a trailing comment.
+      let cursor = scan(lexer.scan(bytes.from_string(string.concat(before, " _"))), end, [], [], "")
+      case cursor {
+        Outside -> case signature_help { True -> "null" False -> "[]" }
+        Cursor(stack, words, prefix) -> {
+          let docs = editor.documents(cache)
+          let modules = list.fold(docs, stdlib, fn(acc, d) { case d { editor.Document(_, _, m) -> [m, ..acc] } })
+          let current = list.fold(docs, Error(Nil), fn(acc, d) { case d { editor.Document(pathname, _, m) ->
+            case pathname == file { True -> Ok(m) False -> acc }
+          } })
+          case current {
+            Error(_) -> "null"
+            Ok(syntax.Module(owner, imports, _, _)) -> {
+              let scope = case headers.scope(owner, imports) { Ok(s) -> s _ -> headers.Scope(owner, dict.new(key.string())) }
+              let previous = case prefix { "" -> words _ -> case words { [_, ..xs] -> xs _ -> [] } }
+              case signature_help {
+                True -> case active(stack) {
+                  Frame(_, "", _) -> "null"
+                  call -> case help(modules, scope, call) {
+                    // The missing declaration may be the enclosing function itself.
+                    "null" -> help([repair(owner, before, prefix, stack, "0")], scope, call)
+                    found -> found
+                  }
+                }
+                False -> {
+                  let stop = col + (lexer.word_end(data, end) - end)
+                  let range = Prefix(prefix, spans.Span(line, col - string.byte_length(prefix), line, stop))
+                  case import_path(previous, prefix) {
+                  Ok(part) -> paths(modules, owner, Prefix(part, spans.Span(line, col - string.byte_length(part), line, stop)))
+                  Error(_) -> case previous {
+                    [".", alias, .._] -> complete(modules, scope, alias, range, [])
+                    _ -> {
+                      let marker = "__flint_cursor"
+                      let repaired = repair(owner, before, prefix, stack, marker)
+                      let locals = case repaired { syntax.Module(_, _, _, fs) -> case list.reverse(fs) {
+                        [f, .._] -> navigation.locals(f, marker) _ -> []
+                      } }
+                      complete(modules, scope, "", range, locals)
+                    }
+                  }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
