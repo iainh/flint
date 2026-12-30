@@ -12,15 +12,21 @@ const directory = "build/.flint-cache/";
 pub const magic = "FLINT\x01";
 const header = magic.len + @sizeOf(Id);
 const max_bytes = 32 * 1024 * 1024;
-const max_entries = 4096;
+// Allow large projects with many small functions to fit under the byte cap.
+const max_entries = 32768;
 
 // Bump the compiler namespace when the meaning of a cached calculation changes.
-fn identify(target: Target, key: []const u8) Id {
+fn prefixHash(target: Target) Hash {
     var h = Hash.init(.{});
     h.update(magic ++ "flint-0.6\x00");
     h.update(target.abiId());
     h.update("\x00" ++ builtin.zig_version_string ++ "\x00");
     h.update(@embedFile("rt.h") ++ "\x00");
+    return h;
+}
+
+fn identify(cache: *const Cache, key: []const u8) Id {
+    var h = if (cache.target == Target.host) cache.host_prefix else prefixHash(cache.target);
     h.update(key);
     var id: Id = undefined;
     h.final(&id);
@@ -41,6 +47,7 @@ fn checksum(id: Id, data: []const u8) Id {
 pub const Event = struct { symbol: []const u8, reason: []const u8 };
 
 pub const Cache = struct {
+    host_prefix: Hash,
     io: std.Io,
     root: ?std.Io.Dir,
     // ROADMAP §0.6: select before starting workers, for both memory and disk.
@@ -55,7 +62,7 @@ pub const Cache = struct {
     bytes_written: usize = 0,
 
     pub fn init(io: std.Io, disk: bool) Cache {
-        return .{ .io = io, .root = if (disk) .cwd() else null };
+        return .{ .host_prefix = prefixHash(Target.host), .io = io, .root = if (disk) .cwd() else null };
     }
 
     pub fn deinit(self: *Cache) void {
@@ -112,7 +119,7 @@ pub const Cache = struct {
     }
 
     pub fn get(self: *Cache, a: Allocator, key: []const u8) ?[]const u8 {
-        const id = identify(self.target, key);
+        const id = identify(self, key);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.resident.get(id)) |data| return a.dupe(u8, data) catch null;
@@ -129,7 +136,7 @@ pub const Cache = struct {
 
     pub fn put(self: *Cache, key: []const u8, data: []const u8) void {
         if (data.len > max_bytes) return;
-        const id = identify(self.target, key);
+        const id = identify(self, key);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.remember(id, data);
@@ -184,7 +191,7 @@ test "disk readers see complete replacements and reject damaged or misplaced rec
     reader.root = tmp.dir;
     defer reader.deinit();
     const key = "a/\x00\xff";
-    const path = directory.* ++ std.fmt.bytesToHex(identify(writer.target, key), .lower);
+    const path = directory.* ++ std.fmt.bytesToHex(identify(&writer, key), .lower);
     writer.put(key, "old");
     try t.expectEqual(header + 3, writer.bytes_written);
     writer.target = .aarch64_linux_musl;
@@ -205,7 +212,7 @@ test "disk readers see complete replacements and reject damaged or misplaced rec
     var cold = Cache.init(t.io, true);
     cold.root = tmp.dir;
     defer cold.deinit();
-    const other = directory.* ++ std.fmt.bytesToHex(identify(cold.target, "b"), .lower);
+    const other = directory.* ++ std.fmt.bytesToHex(identify(&cold, "b"), .lower);
     try tmp.dir.writeFile(t.io, .{ .sub_path = &other, .data = buf[0 .. header + 3] });
     try t.expect(cold.get(t.allocator, "b") == null);
     for ([_]usize{ magic.len - 1, header }) |i| {
