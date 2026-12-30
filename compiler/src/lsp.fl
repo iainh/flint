@@ -126,12 +126,26 @@ fn frame(input: Input, wait: Bool) -> Input {
 
 type Doc { Doc(String, String, Int, String) }
 type Project { Project(String, List(Doc), editor.Cache, String) }
-type State { Fresh Running(Bool, Bool, Result(lsp_query.Index, Nil)) Shutdown }
+type Revision { Current(navigation.Snapshot) Stale(navigation.Snapshot) }
+type Views { Views(Dict(String, Revision), List(navigation.File)) }
+type State { Fresh Running(Bool, Bool, Views) Shutdown }
 
 fn related(state: State) -> Bool { case state { Running(_, enabled, _) -> enabled _ -> False } }
 
-fn invalidate(state: State) -> State {
-  case state { Running(watch, enabled, _) -> Running(watch, enabled, Error(Nil)) _ -> state }
+// Drop closed roots. Keep the previous revision only as input to the next
+// request. The server's own standard library is immutable for its lifetime.
+fn invalidate(state: State, projects: List(Project)) -> State {
+  case state {
+    Running(watch, enabled, Views(old, lib)) -> {
+      let retained = list.fold(projects, dict.new(key.string()), fn(acc, p) { case p { Project(root, _, _, _) -> case dict.get(old, root) {
+        Ok(Current(s)) -> dict.insert(acc, root, Stale(s))
+        Ok(prev) -> dict.insert(acc, root, prev)
+        _ -> acc
+      } } })
+      Running(watch, enabled, Views(retained, lib))
+    }
+    _ -> state
+  }
 }
 
 fn find(docs: List(Doc), name: String) -> Result(Doc, Nil) {
@@ -388,6 +402,65 @@ fn typing(projects: List(Project), stdlib: List(syntax.Module), params: json.Val
   }
 }
 
+type Selection { Selection(Dict(String, Revision), List(navigation.File)) }
+
+fn navigate(views: Views, method: String, params: json.Value, id: String, projects: List(Project), stdlib: List(syntax.Module)) -> Views {
+  let doc = case string.starts_with(method, "callHierarchy/") { True -> "item" False -> "textDocument" }
+  let absolute = case json.get(json.get(params, doc), "uri") {
+    json.Text(uri) -> case editor_path.decode(uri) { Ok(s) -> s _ -> "" }
+    _ -> ""
+  }
+  let workspace = method == "workspace/symbol"
+  // A nested project's src directory can also lie under an outer src.
+  // Only the nearest open root owns the document's unsaved changes.
+  let nearest = list.fold(projects, "", fn(best, p) { case p { Project(root, _, _, _) ->
+    case string.byte_length(root) > string.byte_length(best) {
+      False -> best
+      True -> case string.starts_with(absolute, path.join(root, "src/")) { True -> root False -> best }
+    }
+  } })
+  case views { Views(old, lib) -> {
+    let selected = list.fold(projects, Selection(old, []), fn(acc, p) { case p { Project(root, _, cache, _) -> {
+      case case workspace { True -> True False -> root == nearest } {
+        False -> acc
+        True -> case acc { Selection(roots, files) -> {
+          let snapshot = case dict.get(old, root) {
+            Ok(Current(s)) -> s
+            Ok(Stale(s)) -> navigation.project(root, cache, stdlib, Ok(s))
+            _ -> navigation.project(root, cache, stdlib, Error(Nil))
+          }
+          let start = string.byte_length(path.join(root, "src/"))
+          let owner = case workspace {
+            True -> ""
+            False -> case string.slice(absolute, start, string.byte_length(absolute) - start - 3) { Ok(s) -> s _ -> "" }
+          }
+          let ready = lsp_query.prepare(snapshot, owner, method, params)
+          case ready { navigation.Snapshot(_, _, _, _, fs) ->
+            Selection(dict.insert(roots, root, Current(ready)), list.fold(fs, files, fn(a, f) { [f, ..a] }))
+          }
+        } }
+      }
+    } } })
+    case selected { Selection(roots, files) -> {
+      let answer = fn(extra) { lsp_query.answer(list.fold(files, extra, fn(a, f) { [f, ..a] }), method, params, absolute) }
+      // Workspace symbols exclude the library. Searches need it up front;
+      // a single lookup can try the project before loading library sites.
+      let result = case workspace {
+        True -> answer([])
+        False -> case lib {
+          [] -> case lsp_query.searches_calls(method) { True -> "null" False -> answer([]) }
+          _ -> answer(lib)
+        }
+      }
+      let need = case lib { [] -> result == "null" _ -> False }
+      let loaded = case need { True -> case link.root() { Ok(root) -> navigation.library(root, stdlib) _ -> [] } False -> lib }
+      let body = case need { True -> answer(loaded) False -> result }
+      send(join(["\"id\":", id, ",\"result\":", body]))
+      Views(roots, loaded)
+    } }
+  } }
+}
+
 fn request(state: State, method: String, params: json.Value, id: String, projects: List(Project), stdlib: List(syntax.Module)) -> State {
   case state {
     Fresh -> case method {
@@ -401,7 +474,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
         let watch = json.get(params, "capabilities") |> json.get("workspace") |> json.get("didChangeWatchedFiles")
         let diag = json.get(params, "capabilities") |> json.get("textDocument") |> json.get("publishDiagnostics")
         let enabled = case json.get(diag, "relatedInformation") { json.BoolValue(True) -> True _ -> False }
-        Running(case json.get(watch, "dynamicRegistration") { json.BoolValue(True) -> True _ -> False }, enabled, Error(Nil))
+        Running(case json.get(watch, "dynamicRegistration") { json.BoolValue(True) -> True _ -> False }, enabled, Views(dict.new(key.string()), []))
       }
       _ -> { reject(id, -32002, "Server not initialized") Fresh }
     }
@@ -413,20 +486,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
       "textDocument/signatureHelp" -> { send(join(["\"id\":", id, ",\"result\":", typing(projects, stdlib, params, True)])) state }
       _ -> case lsp_query.supported(method) {
         False -> { reject(id, -32601, "Method not found") state }
-        True -> {
-          let index = case cached {
-            Ok(i) -> i
-            Error(_) -> {
-              let files = list.map(projects, fn(p) { case p { Project(root, _, cache, _) ->
-                lsp_query.Project(editor_path.encode(path.join(root, "src/")), navigation.project(root, cache, stdlib))
-              } })
-              let lib = case link.root() { Ok(root) -> navigation.library(root, stdlib) _ -> [] }
-              lsp_query.Index(files, lib)
-            }
-          }
-          send(join(["\"id\":", id, ",\"result\":", lsp_query.answer(index, method, params)]))
-          Running(watch, enabled, Ok(index))
-        }
+        True -> Running(watch, enabled, navigate(cached, method, params, id, projects, stdlib))
       }
     }
   }
@@ -454,16 +514,16 @@ fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module), inpu
                       Running(True, _, _) -> send("\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"flint-project\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/flint.toml\"},{\"globPattern\":\"**/src/**/*.fl\"}]}}]}")
                       _ -> Nil
                     }
-                    loop(Running(False, related(state), Error(Nil)), projects, stdlib, start_frame())
+                    loop(Running(False, related(state), Views(dict.new(key.string()), [])), projects, stdlib, start_frame())
                   }
                   "workspace/didChangeWatchedFiles" -> {
                     let next = list.map(projects, fn(p) {
                       case drive(p, "", "", start_frame(), begin(p, stdlib), related(state)) { Checked(next, _) -> next }
                     })
-                    loop(invalidate(state), next, stdlib, start_frame())
+                    loop(invalidate(state, next), next, stdlib, start_frame())
                   }
                   _ -> case update(method, params, projects, stdlib, related(state)) {
-                    Ok(Batch(next, rest)) -> loop(invalidate(state), next, stdlib, rest)
+                    Ok(Batch(next, rest)) -> loop(invalidate(state, next), next, stdlib, rest)
                     Error(_) -> loop(state, projects, stdlib, start_frame())
                   }
                 }

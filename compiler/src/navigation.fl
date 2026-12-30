@@ -9,6 +9,7 @@ import flint/int
 import flint/key
 import flint/list
 import flint/path
+import flint/set
 import flint/string
 import headers
 import live
@@ -269,14 +270,67 @@ fn file(uri: String, text: String, m: syntax.Module, index: headers.Index) -> Fi
   } }
 }
 
-pub fn project(root: String, cache: editor.Cache, stdlib: List(syntax.Module)) -> List(File) {
+// Keep a single revision per root. A file owns its sites and refers to
+// other modules by qualified name, never by a position in another file.
+pub type Snapshot { Snapshot(String, List(editor.Document), Dict(String, editor.Document), Result(headers.Index, String), List(File)) }
+
+pub fn project(root: String, cache: editor.Cache, stdlib: List(syntax.Module), previous: Result(Snapshot, Nil)) -> Snapshot {
   let docs = editor.documents(cache)
-  let modules = list.fold(docs, stdlib, fn(acc, d) { case d { editor.Document(_, _, m) -> [m, ..acc] } })
-  let index = case headers.build(modules) {
-    Ok(i) -> i
-    Error(_) -> headers.Index(dict.new(key.string()), dict.new(key.string()))
+  let index = editor.declarations(cache, docs, stdlib)
+  let current = list.fold(docs, dict.new(key.string()), fn(acc, d) { case d {
+    editor.Document(_, _, syntax.Module(name, _, _, _)) -> dict.insert(acc, name, d)
+  } })
+  let kept = case previous {
+    Ok(Snapshot(_, old, prior, Ok(_), files)) -> case index {
+      Error(_) -> []
+      Ok(_) -> {
+        let changes = list.fold(old, [], fn(acc, d) { case d { editor.Document(_, text, syntax.Module(name, _, _, _)) ->
+          case dict.get(current, name) {
+            Ok(editor.Document(_, next, _)) -> case text == next { True -> acc False -> [name, ..acc] }
+            _ -> [name, ..acc]
+          }
+        } })
+        // A new file can satisfy an import that previously failed.
+        let modules = list.map(docs, fn(d) { case d { editor.Document(_, _, m) -> m } })
+        let added = list.fold(modules, changes, fn(acc, m) { case m { syntax.Module(name, _, _, _) ->
+          case dict.get(prior, name) { Ok(_) -> acc _ -> [name, ..acc] }
+        } })
+        let dirty = editor.affected(modules, added)
+        list.fold_right(files, [], fn(acc, f) { case f { File(_, name, _, _) -> case set.contains(dirty, name) {
+          True -> acc False -> [f, ..acc]
+        } } })
+      }
+    }
+    _ -> []
   }
-  list.map(docs, fn(d) { case d { editor.Document(name, text, m) -> file(editor_path.encode(path.join(root, name)), text, m, index) } })
+  Snapshot(root, docs, current, index, kept)
+}
+
+fn materialize(root: String, d: editor.Document, index: Result(headers.Index, String)) -> File {
+  case d { editor.Document(name, text, m) -> {
+    let env = case index { Ok(i) -> i _ -> headers.Index(dict.new(key.string()), dict.new(key.string())) }
+    file(editor_path.encode(path.join(root, name)), text, m, env)
+  } }
+}
+
+pub fn load(snapshot: Snapshot, owner: String) -> Snapshot {
+  case snapshot { Snapshot(root, docs, current, index, files) -> case dict.get(current, owner) {
+    Error(_) -> snapshot
+    Ok(d) -> case list.fold(files, False, fn(found, f) { case f { File(_, name, _, _) -> case found { True -> True False -> name == owner } } }) {
+      True -> snapshot
+      False -> Snapshot(root, docs, current, index, [materialize(root, d, index), ..files])
+    }
+  } }
+}
+
+pub fn all(snapshot: Snapshot) -> Snapshot {
+  case snapshot { Snapshot(root, docs, current, index, files) -> {
+    let ready = list.fold(files, dict.new(key.string()), fn(acc, f) { case f { File(_, name, _, _) -> dict.insert(acc, name, f) } })
+    let complete = list.map(docs, fn(d) { case d { editor.Document(_, _, syntax.Module(name, _, _, _)) -> case dict.get(ready, name) {
+      Ok(f) -> f Error(_) -> materialize(root, d, index)
+    } } })
+    Snapshot(root, docs, current, index, complete)
+  } }
 }
 
 @native_only pub fn library(root: String, modules: List(syntax.Module)) -> List(File) {

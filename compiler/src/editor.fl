@@ -94,6 +94,18 @@ pub fn documents(cache: Cache) -> List(Document) {
   }) }
 }
 
+// A failed parse stops diagnostics, but a navigation request can still use
+// unchanged trees beyond that file. Keep only entries in this revision.
+fn remaining(files: List(source.Source), old: Dict(String, Parsed), next: Dict(String, Parsed)) -> Dict(String, Parsed) {
+  list.fold(files, next, fn(acc, file) { case file { source.Source(name, data) -> case dict.get(old, name) {
+    Ok(Parsed(previous, tree)) -> case bytes.to_string(data) {
+      Ok(text) -> case previous == text { True -> dict.insert(acc, name, Parsed(text, tree)) False -> acc }
+      _ -> acc
+    }
+    _ -> acc
+  } } })
+}
+
 fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(String, Parsed), rev: List(syntax.Module)) -> Trees {
   case files {
     [] -> Trees(next, Ok(list.reverse(rev)))
@@ -110,7 +122,7 @@ fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(Strin
         let saved = dict.insert(next, name, Parsed(text, tree))
         case tree {
           Ok(m) -> parse(rest, old, saved, [m, ..rev])
-          Error(e) -> Trees(saved, Error(e))
+          Error(e) -> Trees(remaining(rest, old, saved), Error(e))
         }
       }
     }
@@ -133,14 +145,18 @@ fn invalidate(edges: Dict(String, List(String)), todo: List(String), seen: Set(S
   }
 }
 
-type Split { Split(List(Input), List(syntax.Module), List(syntax.Module)) }
-fn partition(modules: List(syntax.Module), files: Dict(String, Parsed), active: String) -> Split {
+pub fn affected(modules: List(syntax.Module), changed: List(String)) -> Set(String) {
   let edges = list.fold(modules, dict.new(key.string()), fn(acc, m) { case m {
     syntax.Module(owner, imports, _, _) -> list.fold(imports, acc, fn(es, i) { case i {
       syntax.Import(_, name) -> dict.insert(es, name, [owner, ..readers(es, name)])
     } })
   } })
-  let dirty = invalidate(edges, [active], set.new(key.string()))
+  invalidate(edges, changed, set.new(key.string()))
+}
+
+type Split { Split(List(Input), List(syntax.Module), List(syntax.Module)) }
+fn partition(modules: List(syntax.Module), files: Dict(String, Parsed), active: String) -> Split {
+  let dirty = affected(modules, [active])
   list.fold_right(modules, Split([], [], []), fn(acc, m) { case m { syntax.Module(name, _, _, _) ->
     case acc { Split(inputs, stable, changed) -> {
       let path = "src/" |> string.concat(name) |> string.concat(".fl")
@@ -163,6 +179,30 @@ fn same(xs: List(Input), ys: List(Input)) -> Bool {
       [] -> False
     }
   }
+}
+
+// A failed check can leave the previous base in the cache. Verify every
+// dependency before extending it with current or recovered declarations.
+pub fn declarations(cache: Cache, docs: List(Document), stdlib: List(syntax.Module)) -> Result(headers.Index, String) {
+  case cache { Cache(_, base, _) -> {
+    let build = fn() { headers.build(list.fold(docs, stdlib, fn(acc, d) { case d { Document(_, _, m) -> [m, ..acc] } })) }
+    case base {
+      Error(_) -> build()
+      Ok(Ready(inputs, _, _, index, _, _, _)) -> {
+        let stable = list.fold(inputs, dict.new(key.string()), fn(acc, i) { case i { Input(name, text) -> dict.insert(acc, name, text) } })
+        let edits = list.fold(docs, [], fn(acc, d) { case d { Document(_, text, m) -> case m {
+          syntax.Module(name, _, _, _) -> case dict.get(stable, name) {
+            Ok(old) -> case old == text { True -> acc False -> [m, ..acc] }
+            _ -> [m, ..acc]
+          }
+        } } })
+        case headers.length(docs) == headers.length(inputs) + headers.length(edits) {
+          True -> headers.extend(index, edits)
+          False -> build()
+        }
+      }
+    }
+  } }
 }
 
 fn prepare(old: Result(Base, Nil), inputs: List(Input), stable: List(syntax.Module), library: Bool, permits: Bool) -> Result(Base, String) {

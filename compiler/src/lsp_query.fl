@@ -69,17 +69,21 @@ fn describe(t: core.Ty) -> String {
 
 type Found { Found(String, navigation.Site) Missing }
 
-fn definition(files: List(navigation.File), id: String) -> Found {
+fn owner_of(id: String) -> String {
   // The checker qualifies both globals and local binding IDs with their
   // owner. Type IDs have one extra colon to separate the two namespaces.
   let start = case string.starts_with(id, ":") { True -> 1 False -> 0 }
   case string.find(id, ".") {
-    Error(_) -> Missing
+    Error(_) -> ""
     Ok(dot) -> case string.slice(id, start, dot - start) {
-      Ok(owner) -> in_module(files, owner, id)
-      Error(_) -> Missing
+      Ok(owner) -> owner
+      Error(_) -> ""
     }
   }
+}
+
+fn definition(files: List(navigation.File), id: String) -> Found {
+  in_module(files, owner_of(id), id)
 }
 
 fn in_module(files: List(navigation.File), owner: String, id: String) -> Found {
@@ -286,6 +290,58 @@ fn hints(sites: List(navigation.Site), bounds: json.Value) -> String {
   } } }))
 }
 
+fn at(sites: List(navigation.Site), position: json.Value) -> Found {
+  let line = number(json.get(position, "line"))
+  let col = number(json.get(position, "character"))
+  list.fold(sites, Missing, fn(acc, site) { case site { navigation.Site(_, spans.Span(l, start, _, end), _, _) ->
+    case line == l { False -> acc True -> case col < start { True -> acc False -> case col < end { True -> Found("", site) False -> acc } } }
+  } })
+}
+
+pub fn searches_calls(method: String) -> Bool {
+  case method {
+    "textDocument/references" -> True
+    "callHierarchy/incomingCalls" -> True
+    "callHierarchy/outgoingCalls" -> True
+    _ -> False
+  }
+}
+
+// Local requests need just one file. A qualified definition or hover also
+// needs the declaring module. Only global searches need every body.
+pub fn prepare(snapshot: navigation.Snapshot, owner: String, method: String, params: json.Value) -> navigation.Snapshot {
+  case case searches_calls(method) { True -> True False -> method == "workspace/symbol" } {
+    True -> navigation.all(snapshot)
+    False -> {
+      let local = navigation.load(snapshot, owner)
+      case json.get(params, "position") {
+        json.Null -> local
+        pos -> case local { navigation.Snapshot(_, _, _, _, files) -> {
+          let hit = list.fold(files, Missing, fn(acc, f) { case f { navigation.File(_, name, sites, _) ->
+            case name == owner { True -> at(sites, pos) False -> acc }
+          } })
+          case hit {
+            Missing -> local
+            Found(_, navigation.Site(id, _, _, t)) -> {
+              let target = navigation.load(local, owner_of(id))
+              case method {
+                "textDocument/typeDefinition" -> case target { navigation.Snapshot(_, _, _, _, loaded) ->
+                  navigation.load(target, owner_of(type_id(actual(loaded, id, t))))
+                }
+                _ -> target
+              }
+            }
+          }
+        } }
+      }
+    }
+  }
+}
+
+fn actual(files: List(navigation.File), id: String, t: core.Ty) -> core.Ty {
+  case t { core.Var("") -> case definition(files, id) { Found(_, navigation.Site(_, _, _, decl)) -> decl _ -> t } _ -> t }
+}
+
 fn query(method: String, params: json.Value, files: List(navigation.File), file: navigation.File, position: json.Value) -> String {
   case file { navigation.File(_, _, sites, folds) -> case method {
     "textDocument/semanticTokens/full" -> tokens(ordered(sites, [], []))
@@ -294,20 +350,11 @@ fn query(method: String, params: json.Value, files: List(navigation.File), file:
     "textDocument/foldingRange" -> array(list.map(folds, fn(s) { case s { spans.Span(a, _, b, _) ->
       join(["{\"startLine\":", int.to_string(a), ",\"endLine\":", int.to_string(b), "}"])
     } }))
-    _ -> {
-      let line = number(json.get(position, "line"))
-      let col = number(json.get(position, "character"))
-      let hit = list.fold(sites, Missing, fn(acc, site) { case site { navigation.Site(_, spans.Span(l, start, _, end), _, _) ->
-        case line == l { False -> acc True -> case col < start { True -> acc False -> case col < end { True -> Found("", site) False -> acc } } }
-      } })
-      case hit {
+    _ -> case at(sites, position) {
         Missing -> "null"
         Found(_, navigation.Site(id, s, _, t)) -> case method {
           "textDocument/definition" -> locate(definition(files, id))
-          "textDocument/typeDefinition" -> {
-            let ty = case t { core.Var("") -> case definition(files, id) { Found(_, navigation.Site(_, _, _, decl)) -> decl _ -> t } _ -> t }
-            locate(definition(files, type_id(ty)))
-          }
+          "textDocument/typeDefinition" -> locate(definition(files, type_id(actual(files, id, t))))
           "textDocument/hover" -> hover(definition(files, id), s, t)
           "textDocument/references" -> {
             let include = case json.get(json.get(params, "context"), "includeDeclaration") { json.BoolValue(True) -> True _ -> False }
@@ -317,31 +364,21 @@ fn query(method: String, params: json.Value, files: List(navigation.File), file:
           "textDocument/prepareCallHierarchy" -> case item(definition(files, id)) { "" -> "null" target -> array([target]) }
           _ -> calls(files, id, method == "callHierarchy/incomingCalls")
         }
-      }
     }
   } }
 }
 
-pub type Project { Project(String, List(navigation.File)) }
-pub type Index { Index(List(Project), List(navigation.File)) }
-
-pub fn answer(index: Index, method: String, params: json.Value) -> String {
-  case index { Index(projects, library) -> case method {
-    "workspace/symbol" -> {
-      let all = list.fold(projects, [], fn(acc, p) { case p { Project(_, fs) -> list.fold(fs, acc, fn(a, f) { [f, ..a] }) } })
-      symbols(all, True, case json.get(params, "query") { json.Text(q) -> q _ -> "" })
-    }
+pub fn answer(files: List(navigation.File), method: String, params: json.Value, absolute: String) -> String {
+  case method {
+    "workspace/symbol" -> symbols(files, True, case json.get(params, "query") { json.Text(q) -> q _ -> "" })
     _ -> {
       let hierarchy = string.starts_with(method, "callHierarchy/")
       let doc = json.get(params, case hierarchy { True -> "item" False -> "textDocument" })
       let position = case hierarchy { True -> json.get(json.get(doc, "selectionRange"), "start") False -> json.get(params, "position") }
-      let uri = case json.get(doc, "uri") { json.Text(u) -> case editor_path.decode(u) { Ok(p) -> editor_path.encode(p) _ -> "" } _ -> "" }
-      let files = list.fold(projects, library, fn(acc, p) { case p { Project(prefix, fs) -> case string.starts_with(uri, prefix) {
-        True -> list.fold(fs, library, fn(a, f) { [f, ..a] }) False -> acc
-      } } })
+      let uri = editor_path.encode(absolute)
       list.fold(files, "null", fn(acc, f) { case f { navigation.File(u, _, _, _) -> case u == uri {
         True -> query(method, params, files, f, position) False -> acc
       } } })
     }
-  } }
+  }
 }
