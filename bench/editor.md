@@ -1,4 +1,32 @@
-# Flint 0.19.0 editor latency
+# Flint 0.19.1 editor latency
+
+Both servers answered repeated definition requests in under 0.4 ms at p95. **The first request after an edit still builds the index.** On the compiler this took 52 ms in Zig and 361 ms in Flint. Neither server met the 10 ms repair target on the compiler.
+
+| Project and server | First definition (ms) | Warm definition median / p95 (ms) | Session peak RSS (KiB) |
+|---|---:|---:|---:|
+| Receipt, `flint lsp` | 0.39 | 0.07 / 0.08 | 4,256 |
+| Receipt, `front --lsp` | 13.83 | 0.09 / 0.15 | 3,544 |
+| Compiler, `flint lsp` | 51.52 | 0.10 / 0.18 | 71,824 |
+| Compiler, `front --lsp` | 360.66 | 0.24 / 0.32 | 28,600 |
+| Generated, `flint lsp` | 130.25 | 0.14 / 0.34 | 158,148 |
+| Generated, `front --lsp` | 834.95 | 0.19 / 0.22 | 101,880 |
+| Directory, `flint lsp` | 24.23 | 0.06 / 0.10 | 86,796 |
+
+The [Zig server](../src/lsp.zig) keeps one index per project and discards temporary tokens and inference tables after the request. Rebuilding the index on every request took 147 ms at p95 on the generated project. The [Flint server](../compiler/src/lsp_query.fl) uses the module name in each symbol ID to skip unrelated files. Searching every module’s declarations took 9.62 ms at p95 on the same project.
+
+| Project and server | Launch to first check (ms) | Type error median / p95 (ms) | Repair median / p95 (ms) |
+|---|---:|---:|---:|
+| Receipt, `flint lsp` | 4.36 | 0.25 / 0.30 | 0.35 / 0.39 |
+| Receipt, `front --lsp` | 14.26 | 0.60 / 0.72 | 0.78 / 0.96 |
+| Compiler, `flint lsp` | 118.82 | 24.70 / 29.20 | 74.31 / 80.23 |
+| Compiler, `front --lsp` | 353.78 | 6.27 / 7.76 | 47.46 / 54.52 |
+| Generated, `flint lsp` | 128.94 | 25.24 / 28.17 | 83.16 / 94.16 |
+| Generated, `front --lsp` | 977.77 | 5.58 / 7.81 | 5.64 / 6.90 |
+| Directory, `flint lsp` | 92.91 | 20.82 / 22.71 | 20.86 / 22.74 |
+
+## The 0.19.0 baseline measured diagnostics alone
+
+The older run didn’t build a navigation index and used smaller compiler sources. The two releases’ session peaks and compiler timings aren’t matched comparisons.
 
 The self-hosted server met the 10 ms warm p95 target for reporting and clearing errors on receipt and the generated project. On the compiler itself it reported an error in 7 ms at p95, but clearing it took 45 ms. The Zig server met both targets only on receipt.
 
@@ -14,7 +42,7 @@ The self-hosted server met the 10 ms warm p95 target for reporting and clearing 
 
 ## Reuse trades first-check time and memory for faster edits
 
-The table above checks the current compiler. For a like-for-like comparison, the following runs used the same pre-optimization sources and benchmark driver from `84b8122` with both sets of binaries. Times are in milliseconds and peak RSS is in MiB. Launch is one observation per session.
+For a like-for-like comparison during 0.19.0 development, the following runs used the same pre-optimization sources and benchmark driver from `84b8122` with both sets of binaries. Times are in milliseconds and peak RSS is in MiB. Launch is one observation per session.
 
 | Project | Repair p95 before → after | Launch before → after | Peak RSS before → after |
 |---|---:|---:|---:|
@@ -30,7 +58,7 @@ The [Flint server](../compiler/src/editor.fl) rechecks the active module and its
 
 The [Zig cache](../src/cache.zig) now holds up to 32,768 entries instead of 4,096, still capped at 32 MiB of payload. This fits the generated project’s 16,384 small functions. Host lookups reuse the hash state for the common compiler, target and runtime header prefix. The measurements combine both changes.
 
-Both servers check only the newest valid edit in a consecutive burst for one document. Requests, other documents and partial frames end a burst. Neither server cancels a check already in progress. The driver waits for each diagnostic before sending the next edit, so the numbers above exclude this benefit.
+Both servers check only the newest valid edit in a consecutive burst for one document. In 0.19.1 they also stop between phases when a newer full edit arrives. Requests and other documents preserve their order. The driver waits for each diagnostic before sending the next edit, so these numbers exclude the benefit of cancellation.
 
 ## Repeat the comparison
 
@@ -45,6 +73,8 @@ python3 bench/editor.py zig-out/bin/flint compiler/build/front
 The [driver](editor.py) starts each server in turn in a fresh project copy without a build directory. It uses the [front-end generator](frontend.py) for 256 modules with 64 functions each and one importing module. It leaves the OS file cache warm. Only `flint lsp` checks directory because `front` doesn’t support SQLite C imports.
 
 Launch includes GNU time, initialization and the first successful check of `main.fl`. Each subsequent change sends the full source with an added private function returning `False` instead of an `Int`, or a repair with a new integer. After one warm-up pair the driver measures 20 pairs. Timing includes client JSON encoding, pipe transport and decoding the versioned diagnostic. It excludes editor debounce and rendering. The p95 is the 19th sorted sample. Peak RSS is the highest individual process peak for the session, including children, not their sum.
+
+After the last repair, the driver requests the same definition 21 times and verifies the destination file and line. It reports the first request separately from the next 20. The targets are `pricing.calculate_tax`, `resolve.manifest`, `part_0.add_0` and `find_user` respectively.
 
 A failed check can stop before the compiler verifies the whole program. The repair has to finish. These timings don’t isolate individual phases, measure a backlog of edits or cover public signature changes. The [protocol tests](../tests/lsp.py) check multiple unsaved files and recovery separately.
 

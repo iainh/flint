@@ -29,7 +29,7 @@ def receive(proc):
     return json.loads(proc.stdout.read(int(header.split(b':')[1])))
 
 
-def measure(compiler, project, command):
+def measure(compiler, project, command, target):
     path = project / 'src/main.fl'
     source = path.read_text()
     uri = path.as_uri()
@@ -61,6 +61,24 @@ def measure(compiler, project, command):
                 assert not errors, report
             if version >= 4:
                 samples[kind].append(elapsed)
+        # Keep lazy indexing out of the edit loop and measure its first use.
+        module, _, name = target.rpartition('.')
+        prefix = source[:source.rindex(target) + len(target) - len(name)]
+        position = {'line': prefix.count('\n'), 'character': len(prefix.split('\n')[-1]) + 1}
+        dest = project / 'src' / f'{module}.fl' if module else path
+        lines = dest.read_text().splitlines()
+        times = []
+        for i in range(21):
+            start = perf_counter_ns()
+            send(proc, 'textDocument/definition', {'textDocument': {'uri': uri}, 'position': position}, id=i + 3)
+            reply = receive(proc)
+            times.append((perf_counter_ns() - start) / 1e6)
+            assert reply['id'] == i + 3, reply
+            loc = reply['result']
+            if isinstance(loc, list):
+                loc, = loc
+            assert loc['uri'] == dest.as_uri() and name in lines[loc['range']['start']['line']], loc
+        print(f'definition first / warm median / p95: {times[0]:.2f} / {median(times[1:]):.2f} / {sorted(times[1:])[18]:.2f} ms')
         send(proc, 'shutdown', None, id=2)
         assert receive(proc) == {'jsonrpc': '2.0', 'id': 2, 'result': None}
         send(proc, 'exit', None)
@@ -75,7 +93,8 @@ if __name__ == '__main__':
         servers.append((Path(sys.argv[2]).resolve(), '--lsp'))
     for compiler, _ in servers:
         report_environment(compiler)
-    for case in ('examples/receipt', 'compiler', 'generated', 'examples/directory'):
+    for case, target in [('examples/receipt', 'pricing.calculate_tax'), ('compiler', 'resolve.manifest'),
+                         ('generated', 'part_0.add_0'), ('examples/directory', 'find_user')]:
         print(case)
         with TemporaryDirectory() as tmp:
             project = Path(tmp).resolve()
@@ -88,4 +107,4 @@ if __name__ == '__main__':
                 if case == 'examples/directory' and command == '--lsp':
                     continue  # front rejects C imports before type checking.
                 print(compiler.name, command)
-                measure(compiler, project, command)
+                measure(compiler, project, command, target)

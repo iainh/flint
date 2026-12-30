@@ -322,8 +322,8 @@ Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved fil
 
 ## 0.19.1 · Navigate source and improve diagnostics
 
-- [ ] Cancel obsolete checks already in progress, suppress their results and keep unaffected declarations available while typing incomplete code. Add related locations to diagnostics.
-- [ ] Index source spans, definitions, references, inferred types and documentation across modules. Support hover, go to definition and type definition, find references, occurrence highlighting, document outlines, workspace symbol search, call hierarchy and folding. Navigate into the standard library and original C headers.
+- [x] Cancel obsolete checks between phases, suppress their results and keep unaffected declarations available while typing incomplete code. Link duplicate declarations to their original locations.
+- [x] Index source spans, definitions, references, inferred types and documentation across modules in [Zig](src/navigation.zig) and [Flint](compiler/src/navigation.fl). Support hover, go to definition and type definition, find references, occurrence highlighting, document outlines, workspace symbol search, direct call hierarchy and folding. Navigate into the standard library in both servers and original C headers in `flint lsp`.
 
 ## 0.19.2 · Complete names and explain types
 

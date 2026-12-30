@@ -244,9 +244,11 @@ Open both [receipt](examples/receipt/src) files. Change `pricing.calculate_tax` 
 
 The server finds the nearest manifest for each local file. A project with `src/api.fl` and no `src/main.fl` uses library checks. Open documents override disk contents until you close them. The server reads other files on each check and requests file notifications from clients that support dynamic registration. It never links or writes build outputs. As with `flint check`, projects with C imports need Clang.
 
-Both servers accept full-document changes and report the first compiler error per project with UTF-16 positions. When several consecutive changes to the same document are already queued, the server checks only the newest valid version. It finishes a check already in progress and preserves the order of requests and edits to other files.
+Both servers accept full-document changes and report the first compiler error per project with UTF-16 positions. If your editor supports related locations, a duplicate declaration points back to the first declaration. The servers check for newer versions of the same document between compiler phases and before publishing diagnostics. A request or an edit to another document keeps its place in the queue.
 
-Navigation, completion and automated rename aren’t available yet. See the [editor timings](bench/editor.md) and [Tree-sitter setup](tree-sitter-flint) for syntax highlighting and structural editing.
+In the unsaved example above, go to definition on `new_tax` to jump to `pricing.fl`. Hover over `tax` to see its inferred type. Both servers also support type definitions, references, occurrence highlighting, document outlines, workspace symbols, direct callers and callees, and folding. They index open projects on the first navigation request after an edit. You can still navigate intact declarations while typing an incomplete function, though some inferred types may be missing.
+
+For standard library definitions, keep the archive’s `src/` beside the executables or the Zig installation’s `lib/flint/` beside `bin/`. Compiler intrinsics such as `flint/io` have no source file. Only `flint lsp` can jump to an imported C function’s original header. Completion and automated rename aren’t available yet. See the [editor timings](bench/editor.md) and [Tree-sitter setup](tree-sitter-flint).
 
 ## Write a project
 
