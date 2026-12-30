@@ -106,9 +106,9 @@ fn prune(p: core.Pat, names: Dict(String, core.Expr)) -> core.Pat {
 // Read copies in the test and release guard-only owners on success.
 fn arm_body(body: core.Expr, live: Live) -> Owned(core.Expr) {
   case body {
-    core.Expr(at, t, core.Let("guard$", test, then)) -> case expr(then, live) {
-      Owned(y, Live(names, log)) -> case expr(test, Live(names, [])) {
-        Owned(_, Live(all, uses)) -> case expr(test, Live(all, [])) {
+    core.Expr(at, t, core.Let("guard$", condition, then)) -> case expr(then, live) {
+      Owned(y, Live(names, log)) -> case expr(condition, Live(names, [])) {
+        Owned(_, Live(all, uses)) -> case expr(condition, Live(all, [])) {
           Owned(condition, _) -> {
             let success = core.Expr(at, t, core.Drop(added(uses, all, names, []), y))
             let before = Live(all, list.fold(uses, log, fn(acc, name) { [name, ..acc] }))

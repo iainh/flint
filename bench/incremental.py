@@ -22,9 +22,6 @@ PRICING = 'src/pricing.fl'
 SOURCE = (RECEIPT / PRICING).read_text()
 TAX = ['fl_pricing_calculate_tax']
 ALL = sorted(TAX + ['fl_main', 'fl_main_receipt', 'fl_main_invalid_input'])
-# Retain the pre-0.15 baseline: those compilers treated concat as a builtin.
-WITH_STRINGS = sorted(ALL + ['fl_0' + b'flint/string'.hex() + '_' + name for name in
-                             ('concat', 'byte_length', 'slice', 'starts_with', 'ends_with', 'find', 'split', 'hash')])
 
 
 def cli(compiler, project):
@@ -94,9 +91,14 @@ def measure(case, project, result, rate):
             raise RuntimeError(f'unexpected editor result: {fields}')
         return row
 
-    expected = {'clean': WITH_STRINGS if checked == WITH_STRINGS else ALL, 'warm': [], 'watch': TAX}[case]
+    # Library dependencies vary with the receipt's imports. Only the process
+    # entry wrapper is generated without a corresponding source declaration.
+    expected = {'clean': ALL, 'warm': [], 'watch': TAX}[case]
+    if case == 'clean':
+        expected = sorted(ALL + [name for name in checked if name.startswith('fl_0')])
+    emitted = sorted([*expected, 'fl_entry']) if case == 'clean' else expected
     hit = case == 'warm' and link == written == 0
-    if (not fields.get('ok', True) or checked != expected or generated != expected or
+    if (not fields.get('ok', True) or checked != expected or generated != emitted or
             not (hit or (link > 0 and written > 0))):
         raise RuntimeError(f'unexpected {case} work: {fields}')
     if 'peak_KiB' in fields:

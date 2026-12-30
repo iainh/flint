@@ -70,7 +70,7 @@ pub const Diagnostic = struct {
         return error.InvalidProgram;
     }
 };
-pub const Module = struct { name: Str, path: Str, imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false, needs_bits: bool = false, todos: []const Loc = &.{} };
+pub const Module = struct { name: Str, path: Str, docs: Str = "", imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false, needs_bits: bool = false, todos: []const Loc = &.{} };
 pub const Import = struct {
     loc: Loc,
     name: Str,
@@ -97,6 +97,8 @@ pub const TypeDecl = struct {
     loc: Loc,
     name: Str,
     public: bool,
+    internal: bool = false,
+    docs: Str = "",
     is_opaque: bool = false,
     deprecated: ?Str = null,
     // DESIGN §15: binding position determines which argument replaces each
@@ -109,12 +111,14 @@ pub const TypeDecl = struct {
         return t.public and !t.is_opaque;
     }
 };
-pub const Variant = struct { loc: Loc, name: Str, fields: []const TypeRef, deprecated: ?Str = null };
+pub const Variant = struct { loc: Loc, name: Str, fields: []const TypeRef, deprecated: ?Str = null, docs: Str = "" };
 pub const Param = struct { loc: Loc, name: Str, label: Str = "", ty: ?TypeRef, borrowed: bool = false, noescape: bool = false };
 pub const FnDecl = struct {
     loc: Loc,
     name: Str,
     public: bool,
+    internal: bool = false,
+    docs: Str = "",
     deprecated: ?Str = null,
     params: []const Param,
     result: ?TypeRef,
@@ -168,6 +172,8 @@ pub const Expr = struct {
             args: []const *const Expr,
             // Empty for positional calls; otherwise one label per argument.
             labels: []const Str = &.{},
+            // For x |> f(args), inference decides whether f(args) returns the callee.
+            piped: bool = false,
             // After specialization, project from this concrete constructor.
             projection: ?struct { index: u32, check_tag: bool } = null,
             // A discarded panic has no other constraint in Core.
@@ -186,6 +192,36 @@ pub const Expr = struct {
         lambda: struct { params: []const Param, body: *const Expr, result: ?TypeRef = null },
         match: struct { value: *const Expr, arms: []const Arm },
     },
+
+    // Evaluate the pipe input before producing the function that consumes it.
+    pub fn applyPipe(a: std.mem.Allocator, input: *const Expr, callee: *const Expr) !*const Expr {
+        const loc = callee.loc;
+        // An immediately applied anonymous function needs no closure. Bind
+        // the input before inferring field selections in its body.
+        if (callee.data == .lambda) {
+            const f = callee.data.lambda;
+            if (f.params.len == 1 and f.result == null) {
+                const p = f.params[0];
+                if (!p.borrowed and !p.noescape and p.ty == null) {
+                    const block = try a.create(Expr);
+                    block.* = .{ .loc = loc, .data = .{ .block = try a.dupe(Statement, &.{
+                        .{ .loc = p.loc, .binding = p.name, .value = input },
+                        .{ .loc = loc, .binding = null, .value = f.body },
+                    }) } };
+                    return block;
+                }
+            }
+        }
+        const nodes = try a.alloc(Expr, 3);
+        nodes[0] = .{ .loc = loc, .data = .{ .name = "0input" } };
+        nodes[1] = .{ .loc = loc, .data = .{ .call = .{ .name = "0callee", .args = try a.dupe(*const Expr, &.{&nodes[0]}) } } };
+        nodes[2] = .{ .loc = loc, .data = .{ .block = try a.dupe(Statement, &.{
+            .{ .loc = loc, .binding = "0input", .value = input },
+            .{ .loc = loc, .binding = "0callee", .value = callee },
+            .{ .loc = loc, .binding = null, .value = &nodes[1] },
+        }) } };
+        return &nodes[2];
+    }
 };
 pub const Statement = struct { loc: Loc, binding: ?Str, ty: ?TypeRef = null, value: *const Expr };
 pub const Arm = struct { pattern: Pattern, body: *const Expr };

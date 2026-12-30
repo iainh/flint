@@ -55,7 +55,7 @@ pub fn closed() -> Progress { Done(Report(empty(), Ok(Nil)), 0, 0, Work(0, "")) 
 pub type Original { Original(syntax.Loc, String) None }
 pub fn original(cache: Cache, file: String, line: Int, col: Int, reason: String) -> Original {
   case cache { Cache(parsed, _, _, _, _) -> case dict.get(parsed, file) {
-    Ok(Parsed(_, Ok(syntax.Module(_, _, data, functions)))) -> {
+    Ok(Parsed(_, Ok(syntax.Module(_, _, data, functions, _)))) -> {
       let prefix = syntax.diagnostic(file, syntax.Problem(line, col, ""))
       let first = case string.starts_with(reason, string.append(prefix, "duplicate type: ")) {
         True -> list.fold_right(data, None, fn(acc, d) { case d { syntax.Data(at, n, _, _, _, _) ->
@@ -172,7 +172,7 @@ fn invalidate(edges: Dict(String, List(String)), pending: List(String), seen: Se
 
 pub fn affected(modules: List(syntax.Module), changed: List(String)) -> Set(String) {
   let edges = list.fold(modules, dict.new(), fn(acc, m) { case m {
-    syntax.Module(owner, imports, _, _) -> list.fold(imports, acc, fn(es, i) { case i {
+    syntax.Module(owner, imports, _, _, _) -> list.fold(imports, acc, fn(es, i) { case i {
       syntax.Import(_, name, _, _) -> dict.insert(es, name, [owner, ..readers(es, name)])
     } })
   } })
@@ -190,7 +190,7 @@ fn partition(modules: List(syntax.Module), files: Dict(String, Parsed), active: 
     }
     _ -> affected(modules, active)
   }
-  list.fold_right(modules, Split([], [], []), fn(acc, m) { case m { syntax.Module(name, _, _, _) ->
+  list.fold_right(modules, Split([], [], []), fn(acc, m) { case m { syntax.Module(name, _, _, _, _) ->
     case acc { Split(inputs, stable, changed) -> {
       let path = "src/" |> string.append(name) |> string.append(".fl")
       case dict.get(files, path) {
@@ -228,7 +228,7 @@ pub fn declarations(cache: Cache, docs: List(Document), stdlib: List(syntax.Modu
       Ok(Ready(inputs, _, _, index, fs, _, _)) -> {
         let stable = list.fold(inputs, dict.new(), fn(acc, i) { case i { Input(name, text) -> dict.insert(acc, name, text) } })
         let edits = list.fold(docs, [], fn(acc, d) { case d { Document(_, text, m) -> case m {
-          syntax.Module(name, _, _, _) -> case dict.get(stable, name) {
+          syntax.Module(name, _, _, _, _) -> case dict.get(stable, name) {
             Ok(old) -> case old == text { True -> acc False -> [m, ..acc] }
             _ -> [m, ..acc]
           }
@@ -319,7 +319,7 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
   case config {
     resolve.Manifest(_, []) -> {
       let active = list.fold(names, [], fn(acc, file) { case dict.get(files, file) {
-        Ok(Parsed(_, Ok(syntax.Module(name, _, _, _)))) -> [name, ..acc]
+        Ok(Parsed(_, Ok(syntax.Module(name, _, _, _, _)))) -> [name, ..acc]
         _ -> acc
       } })
       let permits = case contracts.permits_tasks(modules) { True -> True False -> contracts.permits_tasks(stdlib) }

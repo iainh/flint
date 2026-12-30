@@ -13,7 +13,7 @@ type Frame { Frame(String, List(syntax.Import)) }
 
 pub fn check(modules: List(syntax.Module), manifest: Manifest) -> Result(Nil, String) {
   let sources = list.fold(modules, dict.new(), fn(index, module) {
-    case module { syntax.Module(name, imports, _, _) -> dict.insert(index, name, Pending(imports)) }
+    case module { syntax.Module(name, imports, _, _, _) -> dict.insert(index, name, Pending(imports)) }
   })
   // src/model.zig embedded_modules, plus io.
   let builtins = ["args", "bit_array", "bool", "bytes_tree", "lookup", "option", "string_tree", "task", "result", "set", "dict", "list", "array",
@@ -54,7 +54,7 @@ fn visit(roots: List(syntax.Module), stack: List(Frame), index: Dict(String, Sta
   case stack {
     [] -> case roots {
       [] -> Ok(Nil)
-      [syntax.Module(name, imports, _, _), ..rest] -> case dict.get(index, name) {
+      [syntax.Module(name, imports, _, _, _), ..rest] -> case dict.get(index, name) {
         Ok(Done) -> visit(rest, [], index)
         _ -> visit(rest, [Frame(name, imports)], dict.insert(index, name, Visiting))
       }

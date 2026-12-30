@@ -66,17 +66,20 @@ pub fn tuple(ts: lexer.Cursor, parsed: Many(a), make: fn(Loc, String, List(a)) -
 // Like src/model.zig, keep imports, data and functions in separate source
 // order. A location is relative to its module, so no node owns a path.
 pub type Loc { Loc(line: Int, column: Int) }
-pub type Module { Module(String, List(Import), List(Data), List(Function)) }
+pub type Module { Module(String, List(Import), List(Data), List(Function), docs: String) }
 pub type Import { Import(Loc, path: String, alias: String, members: List(Member)) }
 pub type Member { Member(Loc, is_type: Bool, name: String, alias: String) }
 pub type Deprecation { Current Deprecated(String) }
-pub type TypeInfo { TypeInfo(public: Bool, hidden: Bool, deprecation: Deprecation) }
+// Public includes package-visible declarations. Internal excludes them
+// from the external API, not from imports within this single package.
+pub type Metadata { Metadata(docs: String, internal: Bool, deprecation: Deprecation) }
+pub type TypeInfo { TypeInfo(public: Bool, hidden: Bool, metadata: Metadata) }
 pub type Data { Data(Loc, String, TypeInfo, List(String), List(Variant), alias: Annotation) }
-pub type Variant { Variant(Loc, String, List(Ref), labels: List(String), deprecation: Deprecation) }
+pub type Variant { Variant(Loc, String, List(Ref), labels: List(String), metadata: Metadata) }
 pub type Function { Function(Loc, String, Bool, Attributes, List(Param), Annotation, Expr) }
 // Native placement and suspension are independent. An empty export name
 // is distinct from an absent annotation until the export checker runs.
-pub type Attributes { Attributes(native_only: Bool, no_suspend: Bool, symbol: Export, deprecation: Deprecation) }
+pub type Attributes { Attributes(native_only: Bool, no_suspend: Bool, symbol: Export, metadata: Metadata) }
 // A constant is checked and specialized like a nullary function, but
 // references implicitly evaluate it and its body must be constant.
 pub type Export { PrivateSymbol Exported(String) Constant }
@@ -159,6 +162,17 @@ pub fn expr_loc(e: Expr) -> Loc {
     Lambda(at, _, _, _) -> at
     Block(at, _) -> at
     Match(at, _, _) -> at
+  }
+}
+
+// Evaluate the pipe input before producing the function that consumes it.
+pub fn apply_pipe(input: Expr, callee: Expr) -> Expr {
+  let at = expr_loc(callee)
+  case callee {
+    Lambda(_, [Param(loc, name, False, False, Inferred, "")], Inferred, body) ->
+      Block(at, [Bind(loc, name, Inferred, input), Evaluate(at, body)])
+    _ -> Block(at, [Bind(at, "0input", Inferred, input), Bind(at, "0callee", Inferred, callee),
+      Evaluate(at, Call(at, "0callee", [Name(at, "0input")]))])
   }
 }
 

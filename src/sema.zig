@@ -508,7 +508,12 @@ const Body = struct {
                     else => unreachable,
                 };
                 try b.guard(loc, try b.equal(loc, v, lit), miss);
-                return .{ .count = 0 };
+                return switch (p.data) {
+                    .int => |n| .{ .count = 0, .number = n },
+                    .float => |bits| .{ .count = 0, .number = bits },
+                    .string => |s| .{ .count = 0, .text = s },
+                    else => unreachable,
+                };
             },
             .name => |name| name_block: {
                 if (!isCtor(name)) {
@@ -540,11 +545,9 @@ const Body = struct {
             try b.c.unify(loc, b.ty(v), m.string);
             const text = args[0].data.string;
             const suffix = args[1];
-            if (text.len == 0) {
-                try b.bind(suffix.loc, suffix.data.name, v, base);
-                return .{};
-            }
             const prefix = try b.emit(loc, m.string, .{ .literal = text });
+            if (args.len == 3) try b.bind(args[2].loc, args[2].data.name, prefix, base);
+            // Gleam requires a default row even for an empty string prefix.
             const test_args = try b.a.dupe(V, &.{ v, prefix });
             const test_value = try b.emit(loc, m.boolean, .{ .call = .{ .target = .{ .foreign = "fl_string_starts_with" }, .args = test_args } });
             try b.guard(loc, test_value, miss);
@@ -554,7 +557,7 @@ const Body = struct {
                 const tail = try b.emit(suffix.loc, m.string, .{ .call = .{ .target = .{ .foreign = "fl_suffix" }, .args = tail_args } });
                 try b.bind(suffix.loc, suffix.data.name, tail, base);
             }
-            return .{ .count = 0 };
+            return .{ .count = 0, .text = text, .prefix = true };
         }
         const k = try b.c.constructor(loc, name);
         const fields = try b.c.fields(k);
@@ -571,7 +574,7 @@ const Body = struct {
         }
         const children = try b.a.alloc(Pat, args.len);
         for (args, fields, children, 0..) |arg, t, *child, i| {
-            // Keep the wildcard column for exhaustive(), but don't project
+            // Keep the wildcard column for covers(), but don't project
             // a value that bind() discards. For a managed field that would
             // retain and immediately release the child (runtime.c: fl_field).
             if (arg.data == .name and eq(arg.data.name, "_")) {
@@ -589,11 +592,12 @@ const Body = struct {
         const rows = try b.a.alloc(Row, arms.len);
         var covered: usize = 0;
         var miss: List(u32) = .empty;
-        for (arms, jumps, 0..) |arm, *jump, i| {
+        for (arms, jumps) |arm, *jump| {
             const base = b.locals.items.len;
             defer b.locals.shrinkRetainingCapacity(base);
             miss.clearRetainingCapacity();
             const shape = try b.pattern(arm.pattern, v, base, &miss);
+            if (try covers(b.a, rows[0..covered], &.{shape})) return b.c.d.fail(arm.pattern.loc, "unreachable case arm", .{});
             const body = arm.body;
             const stmts = if (body.data == .block) body.data.block else &.{};
             const guarded = stmts.len == 2 and eq(stmts[0].binding orelse "", "guard$");
@@ -609,10 +613,9 @@ const Body = struct {
             try b.c.unify(arm.body.loc, result, b.ty(out));
             jump.* = id(b.blocks.items.len);
             try b.finish(arm.body.loc, .{ .jump = .{ .block = undefined, .args = try one(b.a, out) } });
-            if (miss.items.len == 0 and i + 1 < arms.len) return b.c.d.fail(arms[i + 1].pattern.loc, "unreachable case arm", .{});
             for (miss.items) |block| b.blocks.items[block].term.branch.no.block = id(b.blocks.items.len);
         }
-        if (!try exhaustive(b.a, rows[0..covered])) return b.c.d.fail(loc, "non-exhaustive case: missing pattern for {s}", .{b.c.describe(b.ty(v))});
+        if (!try covers(b.a, rows[0..covered], &.{.{}})) return b.c.d.fail(loc, "non-exhaustive case: missing pattern for {s}", .{b.c.describe(b.ty(v))});
         if (miss.items.len != 0) try b.finish(loc, .unreachable_case);
         for (jumps) |block| b.blocks.items[block].term.jump.block = id(b.blocks.items.len);
         const param = try b.value(result);
@@ -625,9 +628,34 @@ const Body = struct {
 // matrix of rows, not individual fields: (True, True) and (False, False)
 // cover both tags in each column but miss two combinations. A literal has
 // an open domain (count 0), so only default rows can cover the remainder.
-const Pat = struct { count: ?usize = null, tag: u32 = 0, args: Row = &.{} };
+const Pat = struct {
+    count: ?usize = null,
+    tag: u32 = 0,
+    args: Row = &.{},
+    number: ?i64 = null,
+    text: ?Str = null,
+    prefix: bool = false,
+
+    fn includes(p: Pat, target: Pat, tag: usize) bool {
+        if (p.count == null) return true;
+        if (p.count.? != 0) return p.tag == tag;
+        if (p.number) |n| return target.number == n;
+        if (p.text) |s| {
+            const t = target.text orelse return false;
+            return if (p.prefix) std.mem.startsWith(u8, t, s) else !target.prefix and eq(t, s);
+        }
+        return false; // Dynamic bit-array reads are not comparable.
+    }
+};
 const Row = []const Pat;
-fn exhaustive(a: A, rows: []const Row) Error!bool {
+fn specializeRow(a: A, row: Row, arity: usize) Error!Row {
+    if (arity == 0) return row[1..];
+    const next = try a.alloc(Pat, arity + row.len - 1);
+    if (row[0].count == null) @memset(next[0..arity], .{}) else @memcpy(next[0..arity], row[0].args);
+    @memcpy(next[arity..], row[1..]);
+    return next;
+}
+fn covers(a: A, rows: []const Row, target: Row) Error!bool {
     if (rows.len == 0) return false;
     for (rows) |row| {
         for (row) |p| {
@@ -640,27 +668,21 @@ fn exhaustive(a: A, rows: []const Row) Error!bool {
         break;
     };
     const sub = try a.alloc(Row, rows.len);
-    for (0..@max(1, count)) |tag| {
-        var arity: usize = 0;
+    const head = target[0];
+    const start = head.tag;
+    for (start..if (head.count == null) @max(1, count) else start + 1) |tag| {
+        var arity: usize = head.args.len;
         for (rows) |row| if (row[0].count != null and row[0].tag == tag) {
             arity = row[0].args.len;
             break;
         };
         var n: usize = 0;
         for (rows) |row| {
-            const first = row[0];
-            if (first.count != null and (count == 0 or first.tag != tag)) continue;
-            if (arity == 0) {
-                sub[n] = row[1..];
-            } else {
-                const next = try a.alloc(Pat, arity + row.len - 1);
-                if (first.count == null) @memset(next[0..arity], .{}) else @memcpy(next[0..arity], first.args);
-                @memcpy(next[arity..], row[1..]);
-                sub[n] = next;
-            }
+            if (!row[0].includes(head, tag)) continue;
+            sub[n] = try specializeRow(a, row, arity);
             n += 1;
         }
-        if (!try exhaustive(a, sub[0..n])) return false;
+        if (!try covers(a, sub[0..n], try specializeRow(a, target, arity))) return false;
     }
     return true;
 }
@@ -911,7 +933,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             for (f.params, params) |p, *t| t.* = try c.annotation(p.loc, p.ty);
             const result = try c.annotation(f.loc, f.result);
             if (!library and !f.constant and eq(mod.name, "main") and eq(f.name, "main")) {
-                if (!f.public or params.len != 0) return d.fail(f.loc, "expected pub fn main() -> Int or Nil", .{});
+                if (!f.public or params.len != 0) return d.fail(f.loc, "expected pub fn main()", .{});
                 main_loc = f.loc;
                 main_index = index;
             }
@@ -921,7 +943,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
     }
     if (!library and main_index == null) {
         if (!c.scopes.contains("main")) return d.fail(main_loc, "missing main module", .{});
-        return d.fail(main_loc, "missing pub fn main() -> Int or Nil", .{});
+        return d.fail(main_loc, "missing pub fn main()", .{});
     }
     const functions = try a.alloc(m.Function, c.signatures.items.len);
     const symbols = function_symbols.items;
@@ -1012,10 +1034,6 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             } else if (m.managed(t)) return d.fail(inst.loc, "equality is not defined for {s}", .{c.types.items[t].name});
         };
     }
-    if (main_index) |entry| {
-        const result = functions[entry].result;
-        if (result != m.int and result != m.nil) return d.fail(main_loc, "expected pub fn main() -> Int or Nil", .{});
-    }
     if (queries) |qs| for (qs) |group| {
         if (group.hit or group.members.items.len == 0) continue;
         var w = core.Writer{ .a = a, .symbols = symbols };
@@ -1023,6 +1041,25 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
         cache.?.put(group.key.items, w.bytes.items);
     };
     if (resident) |snapshot| try snapshot.save(modules, functions, c.types.items[nominal_count..], hits.?);
+    // Keep the source function callable with its real return type. Only the
+    // process discards the result; ordinary ownership lowering drops it here.
+    if (main_index) |entry| {
+        const wrapper = m.Function{
+            .symbol = "fl_entry",
+            .public = true,
+            .result = m.nil,
+            .values = try a.dupe(Ty, &.{ functions[entry].result, m.nil }),
+            .blocks = try a.dupe(m.Block, &.{.{
+                .loc = main_loc,
+                .insts = try a.dupe(m.Inst, &.{
+                    .{ .loc = main_loc, .out = 0, .op = .{ .call = .{ .target = .{ .function = entry }, .args = &.{} } } },
+                    .{ .loc = main_loc, .out = 1, .op = .{ .constant = 0 } },
+                }),
+                .term = .{ .ret = 1 },
+            }}),
+        };
+        return .{ .types = c.types.items, .functions = try std.mem.concat(a, m.Function, &.{ functions, &.{wrapper} }) };
+    }
     return .{ .types = c.types.items, .functions = functions };
 }
 

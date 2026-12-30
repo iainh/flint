@@ -196,18 +196,18 @@ pub fn main() -> Nil { show(4) show(-2) show(0) }
         self.assertRegex(err, '(?i)cycl')
 
     def test_publication(self):
-        self.main.write_text('pub fn main() -> Int { 17 }\n')
+        self.main.write_text('import flint/process pub fn main() { process.set_exit_status(17) }\n')
         self.invoke(FLINT, 'build')
         exe = self.project / 'build/probe'
         original = exe.read_bytes()
-        self.main.write_text('pub fn main() -> Int { 23 }\n')
+        self.main.write_text('import flint/process pub fn main() { process.set_exit_status(23) }\n')
         # Change the source after linking, before the driver regains control.
         # Same-length edits catch revalidation based solely on file size.
         wrapper = self.project / 'cc'
         wrapper.write_text('''#!/bin/sh
 set -eu
 "$REAL_CC" "$@"
-echo 'pub fn main() -> Int { 31 }' > "$SOURCE"
+echo 'import flint/process pub fn main() { process.set_exit_status(31) }' > "$SOURCE"
 ''')
         wrapper.chmod(0o755)
         env = dict(os.environ, REAL_CC=shutil.which('cc'), SOURCE=str(self.main),
@@ -231,7 +231,8 @@ pub fn main() -> Int {
   mix(1, 2, 3, 4, 5, 6, 7, 8, 2, -1)
 }
 ''')
-        self.compare('', status=212)
+        # The shell ignores the result, but the C caller below still sees 212.
+        self.compare('')
         (self.project / 'caller.c').write_text('''#include <stdint.h>
 extern int64_t fl_main(void);
 extern int64_t fl_main_mix(int64_t, int64_t, int64_t, int64_t,

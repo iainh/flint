@@ -216,7 +216,7 @@ fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schem
               let parts = case name { "Result" -> ["flint/builtin", name] _ -> string.split(name, ".") }
               case parts {
                 [owner, id] -> case layout { Layout(modules, _) -> case dict.get(modules, owner) {
-                  Ok(syntax.Module(_, _, ds, _)) -> variants(layout, owner, id, ds, [t, ..stack], depth - 1, s)
+                  Ok(syntax.Module(_, _, ds, _, _)) -> variants(layout, owner, id, ds, [t, ..stack], depth - 1, s)
                   _ -> unsupported_schema(s, "equality is not defined for this type")
                 } }
                 _ -> unsupported_schema(s, "equality is not defined for this type")
@@ -304,7 +304,7 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
               use sub <- result.try(result.map_error(bind(scheme, sig, dict.new()), fn(why) {
                 name |> string.append(": ") |> string.append(why)
               }))
-              let symbol = case verify.same(scheme, sig) {
+              let symbol = case name == "main.main" && instances == [] || verify.same(scheme, sig) {
                 True -> name
                 False -> name |> string.append("$") |> string.append(int.to_string(id))
               }
@@ -401,9 +401,9 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
         use ref <- result.try(reference(ctx, work, loc, name, out))
         case ref { Step(symbol, w) -> done(core.Global(symbol), w) }
       }
-      core.Direct("assert$" as name, [test, message]) | core.Direct("panic$" as name, [test, message]) -> {
+      core.Direct("assert$" as name, [condition, message]) | core.Direct("panic$" as name, [condition, message]) -> {
         use checked <- result.try(expr(ctx, work, message))
-        case checked { Step(reason, w) -> done(core.Direct(name, [test, reason, location_text(ctx, loc)]), w) }
+        case checked { Step(reason, w) -> done(core.Direct(name, [condition, reason, location_text(ctx, loc)]), w) }
       }
       core.Direct("flint/string.describe", [item]) -> {
         use checked <- result.try(expr(ctx, work, item))
@@ -622,7 +622,9 @@ fn start(program: Program, library: Bool, initial: Work) -> Result(Step(List(cor
     False -> case program { Program(fs, _) -> case dict.get(fs, "main.main") {
       Error(_) -> Error("missing main.main")
       Ok(core.Fun(_, ps, t, _)) -> {
-        use root <- result.try(request(Context(program, dict.new(), []), initial, syntax.Loc(0, 0), "main.main", verify.signature(ps, t)))
+        // A process supplies no result constraint, even for a generic empty list.
+        let sig = subst(verify.signature(ps, t), dict.new())
+        use root <- result.try(request(Context(program, dict.new(), []), initial, syntax.Loc(0, 0), "main.main", sig))
         case root { Step(_, work) -> emit(program, work, []) }
       }
     } }
@@ -645,7 +647,7 @@ pub fn run(functions: List(core.Fun), modules: Dict(String, syntax.Module), decl
 // Keep source order across the partition: an earlier unused function can
 // request a concrete instance before a later one would default it to Nil.
 fn roots(project: List(syntax.Module), fs: Dict(String, core.Fun), saved: Dict(String, List(core.Fun))) -> List(core.Fun) {
-  list.fold_right(project, [], fn(acc, m) { case m { syntax.Module(owner, _, _, items) ->
+  list.fold_right(project, [], fn(acc, m) { case m { syntax.Module(owner, _, _, items, _) ->
     case dict.get(saved, owner) {
       Ok(xs) -> list.fold_right(xs, acc, fn(rest, f) { [f, ..rest] })
       Error(_) -> list.fold_right(items, acc, fn(rest, item) { case item {
@@ -661,7 +663,7 @@ fn roots(project: List(syntax.Module), fs: Dict(String, core.Fun), saved: Dict(S
 // A partition change invalidates the graph, not the proof of an unchanged
 // monomorphic leaf. Keep the remaining roots by module across promotions.
 fn pending(stable: List(syntax.Module), base: Dict(String, core.Fun), proofs: Dict(String, List(Proof)), saved: Dict(String, List(core.Fun))) -> Dict(String, List(core.Fun)) {
-  list.fold(stable, saved, fn(table, m) { case m { syntax.Module(owner, _, _, _) -> case dict.get(table, owner) {
+  list.fold(stable, saved, fn(table, m) { case m { syntax.Module(owner, _, _, _, _) -> case dict.get(table, owner) {
     Ok(_) -> table
     Error(_) -> {
       let remaining = list.fold_right(roots([m], base, table), [], fn(acc, f) {
@@ -724,7 +726,7 @@ fn reuse(program: Program, base: Dict(String, core.Fun), edits: List(core.Fun), 
 pub fn inspect(project: List(syntax.Module), stable: List(syntax.Module), base: Dict(String, core.Fun), edits: List(core.Fun), modules: Dict(String, syntax.Module), declarations: headers.Index, library: Bool, cache: Cache) -> Result(Cache, String) {
   use fs <- result.try(verify.extend_index(base, edits))
   let program = case declarations { headers.Index(_, values) -> Program(fs, Layout(modules, values)) }
-  let names = fn(acc, m) { case m { syntax.Module(name, _, _, _) -> [name, ..acc] } }
+  let names = fn(acc, m) { case m { syntax.Module(name, _, _, _, _) -> [name, ..acc] } }
   let order = list.fold(stable, [case library { True -> ":lib" False -> ":main" }, ..list.fold(project, [], names)], names)
   let hit = case cache {
     Verified(_, old, graph, _) -> case same_order(order, old) {

@@ -286,11 +286,14 @@ const Resolver = struct {
         const rest = T == m.Pattern and k.rest;
         if (!rest and k.labels.len == 0) return r.a.dupe(T, k.args);
         const labels = try r.slots(loc, k.name, update);
-        const skip: usize = @intFromBool(update);
+        // A fully supplied call consumes its own labels. The pipe input
+        // belongs to the returned function, not to a labelled slot.
+        const returned = T == Expr and k.piped and k.args.len == labels.len + 1;
+        const skip: usize = @intFromBool(update or returned);
         const result = try r.a.alloc(T, labels.len + skip);
         const used = try r.a.alloc(bool, labels.len);
         @memset(used, false);
-        if (update) result[0] = k.args[0];
+        if (skip != 0) result[0] = k.args[0];
         // Gleam reserves named slots first. Positional values, including
         // a pipe input or use callback, fill the remaining slots in order.
         for (k.labels[skip..], skip..) |label, i| {
@@ -309,7 +312,7 @@ const Resolver = struct {
             while (next < used.len and used[next]) next += 1;
             if (next == used.len) return r.d.fail(loc, "too many arguments for '{s}'", .{k.name});
             used[next] = true;
-            result[next] = arg;
+            result[next + skip] = arg;
         }
         // Gleam permits a redundant spread on purely positional variants,
         // including constructors with no fields.

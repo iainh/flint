@@ -1,4 +1,6 @@
 import flint/bytes
+import flint/dict
+import flint/list
 import flint/string
 import flint/writer
 
@@ -9,6 +11,71 @@ pub type Cursor { Cursor(Token, bytes.Bytes, Int, Int, Int) Stopped(Token) }
 
 pub fn scan(source: bytes.Bytes) -> Cursor {
   read(source, 0, 1, 1)
+}
+
+// Only gaps between tokens contain comments. In particular, a line that
+// starts with //// inside a multiline string is never documentation.
+pub type Docs { Docs(module: String, declarations: Dict(Int, Comment)) }
+pub type Comment { Comment(Bool, String) }
+
+fn offset(ts: Cursor) -> Int {
+  case ts { Cursor(Token(_, text, _, _, _), _, end, _, _) -> end - string.byte_length(text) _ -> -1 }
+}
+
+pub fn attached(docs: Docs, ts: Cursor, before: String) -> String {
+  case dict.get(docs.declarations, offset(ts)) {
+    Error(_) -> before
+    Ok(Comment(reset, text)) -> case reset || before == "" {
+      True -> text
+      False -> before |> string.append("\n") |> string.append(text)
+    }
+  }
+}
+
+pub fn documentation(s: bytes.Bytes) -> Docs {
+  case bytes.to_string(s) {
+    Ok(text) -> case string.find(text, "///") {
+      Ok(_) -> comments(s, scan(s), 0, [], dict.new())
+      _ -> Docs("", dict.new())
+    }
+    _ -> Docs("", dict.new())
+  }
+}
+
+fn body(line: String, prefix: Int) -> String {
+  let s = bytes.from_string(line)
+  let start = case bytes.get_or(s, prefix, -1) { 32 -> prefix + 1 _ -> prefix }
+  let stop = bytes.length(s) - case string.ends_with(line, "\r") { True -> 1 False -> 0 }
+  spelling(s, start, stop)
+}
+
+fn comments(s: bytes.Bytes, ts: Cursor, from: Int, lines: List(String), docs: Dict(Int, Comment)) -> Docs {
+  let end = case ts { Stopped(_) -> bytes.length(s) _ -> offset(ts) }
+  let #(module, items) = case end - from < 2 {
+    True -> #(lines, docs)
+    False -> {
+      let gap = string.split(spelling(s, from, end), "\n")
+      let #(all, decl, reset) = list.fold(gap, #(lines, [], False), fn(acc, row) {
+        let #(previous, current, detached) = acc
+        let line = string.trim_start(row)
+        case string.starts_with(line, "////") {
+          True -> #([body(line, 4), ..previous], current, detached)
+          False -> case string.starts_with(line, "///") {
+            True -> #(previous, [body(line, 3), ..current], detached)
+            False -> case line { "" -> acc _ -> #(previous, [], True) }
+          }
+        }
+      })
+      case decl, reset {
+        [], False -> #(all, docs)
+        _, _ -> #(all, dict.insert(docs, end, Comment(reset, string.join(list.reverse(decl), "\n"))))
+      }
+    }
+  }
+  case ts {
+    Stopped(_) -> Docs(string.join(list.reverse(module), "\n"), items)
+    Cursor(_, _, i, _, _) -> comments(s, next(ts), i, module, items)
+  }
 }
 
 // Only for navigation after a failed parse. Skip a malformed line, keeping
@@ -122,6 +189,7 @@ fn word_kind(text: String) -> String {
     "todo" -> "symbol"
     "use" -> "symbol"
     "unsafe" -> "symbol"
+    "as" | "if" | "echo" | "auto" | "delegate" | "derive" | "else" | "implement" | "macro" | "test" -> "symbol"
     _ -> "name"
   }
 }

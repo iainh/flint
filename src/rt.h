@@ -181,4 +181,6 @@ Word fl_concat(Word a, Word b);
 Word fl_str_eq_borrow(Word a, Word b);
 Word fl_str_eq(Word a, Word b);
 _Noreturn void fl_trap(const char *path, Word line, Word column, const char *reason);
-Word fl_main(void);
+Word fl_entry(void);
+Word fl_process_set_exit_status(Word code);
+Word fl_exit_status(void);

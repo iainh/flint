@@ -1,0 +1,36 @@
+type Item { Item(pair: #(Int, Bool)) }
+
+fn split(text: String) -> #(String, String) {
+  case text {
+    "é:" as head <> tail as whole if head <> tail == whole && tail != "" -> #(head, tail)
+    "é" as head <> tail | "!" as head <> tail -> #(head, tail)
+    "" as head <> tail -> #(head, tail)
+    _ -> panic
+  }
+}
+
+fn matches(item: Item, xs: List(Int), bits: BitArray) -> Bool {
+  case xs {
+    [n] if item.pair.0 + 1 == n && !item.pair.1 && { n % 2 == 1 || n == -1 }
+      && item == Item(#(2, False)) && xs == [n] && bits == <<n>> -> True
+    _ -> False
+  }
+}
+
+pub fn main() -> Nil {
+  // The right side sees the previous binding, even inside an escaping closure.
+  let value = "outer"
+  let value = fn() { value }
+  let #(_ignored, _ignored) = #(1, "two")
+  assert value() == "outer"
+  assert split("é:ok") == #("é:", "ok")
+  assert split("é:") == #("é", ":")
+  assert split("!ok") == #("!", "ok")
+  assert split("other") == #("", "other")
+  let assert #("id:" as label <> value, True) = #("id:123", True)
+  assert label == "id:"
+  assert value == "123"
+  assert matches(Item(#(2, False)), [3], <<3>>)
+  assert !matches(Item(#(2, False)), [3], <<4>>)
+  Nil
+}

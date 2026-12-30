@@ -595,14 +595,14 @@ fn parse_minimum(line: String) -> Result(Int, String) {
 
 Read `Result(Int, String)` as two possibilities. `Ok` carries an `Int` we can use to make a rule. `Error` carries a `String` we can show to the person running the program. Neither function prints anything. The caller decides what to do with the result.
 
-Replace `main` with this function:
+Add `import flint/process` and replace `main` with this function:
 
 ```flint
-pub fn main() -> Int {
+pub fn main() -> Nil {
   let first = schedule.Film("The Lake", 95)
   let second = schedule.Film("Night Train", 80)
   let evening = [first, schedule.Break(15), second]
-  case io.read_line() {
+  let status = case io.read_line() {
     Error(_) -> {
       io.println_error("Could not read a line.")
       1
@@ -618,6 +618,7 @@ pub fn main() -> Int {
       }
     }
   }
+  process.set_exit_status(status)
 }
 ```
 
@@ -632,7 +633,7 @@ The minimum cannot be negative.
 
 ### A count of zero is a success
 
-This time `main` returns an `Int`. The shell uses it as the program’s **exit status**. We return `0` when we have an answer and `1` when something went wrong. `io.println_error` sends a message to standard error, keeping it separate from the count on standard output.
+The shell ignores the value returned by `main`. `process.set_exit_status` tells it how the program finished: `0` when we have an answer and `1` when something went wrong. The call lets the program finish normally. `io.println_error` sends a message to standard error, keeping it separate from the count on standard output.
 
 In your shell, `echo $?` prints the status of the command you just ran. Try these commands in order:
 
@@ -1302,6 +1303,7 @@ Replace `src/main.fl` with this program. We’ll start with a seat number we alr
 
 ```flint
 import flint/io
+import flint/process
 import flint/result
 import sqlite
 
@@ -1321,12 +1323,13 @@ fn booking(seat: Int) -> Result(String, sqlite.Error) {
 }
 
 @native_only @no_suspend
-pub fn main() -> Int {
-  case booking(2) {
+pub fn main() -> Nil {
+  let status = case booking(2) {
     Ok(name) -> { io.println(name) 0 }
     Error(sqlite.NoRow) -> { io.println("Available") 0 }
     Error(_) -> { io.println_error("Could not check the booking") 1 }
   }
+  process.set_exit_status(status)
 }
 ```
 
@@ -1525,6 +1528,7 @@ Replace `src/main.fl` with this file:
 import flint/int
 import flint/io
 import flint/list
+import flint/process
 import flint/task
 
 fn tickets(count: Int) -> Int { count * 1200 }
@@ -1547,9 +1551,9 @@ fn report(sales: Result(List(Int), task.RuntimeFailure)) -> Int {
 }
 
 @native_only
-pub fn main() -> Int {
+pub fn main() -> Nil {
   let counts = [3, 1, 4, 2]
-  report(task.map(counts, tickets))
+  process.set_exit_status(report(task.map(counts, tickets)))
 }
 ```
 
@@ -1570,7 +1574,7 @@ The input and output types can differ. For example, if `format_sales` takes an `
 Replace the call to `report` in `main` with this line:
 
 ```flint
-  report(task.map_limit(counts, tickets, concurrency: 2))
+  process.set_exit_status(report(task.map_limit(counts, tickets, concurrency: 2)))
 ```
 
 `concurrency: 2` lets this batch run at most two callbacks at a time. `FLINT_WORKERS` sets the worker budget for the whole program. Which limit matters if you have only one worker?
@@ -1603,9 +1607,9 @@ Both sides of this `Result` carry an integer. `Ok` holds sales in cents. `Error`
 
 ```flint
 @native_only
-pub fn main() -> Int {
+pub fn main() -> Nil {
   let counts = [3, -1, 4, 2]
-  report(task.try_map_limit(counts, checked_tickets, concurrency: 2))
+  process.set_exit_status(report(task.try_map_limit(counts, checked_tickets, concurrency: 2)))
 }
 ```
 
@@ -1886,6 +1890,7 @@ Replace `src/main.fl` with this file. For now, assume the hour is between 0 and 
 ```flint
 import flint/int
 import flint/io
+import flint/process
 
 fn price(hour: Int) -> Int {
   case hour < 17 {
@@ -1894,14 +1899,15 @@ fn price(hour: Int) -> Int {
   }
 }
 
-pub fn main() -> Int {
-  case io.read_line() {
+pub fn main() -> Nil {
+  let status = case io.read_line() {
     Error(_) -> { io.println_error("Missing hour") 1 }
     Ok(line) -> case int.parse(line) {
       Error(_) -> { io.println_error("Enter a number") 1 }
       Ok(hour) -> { io.println_int(price(hour)) 0 }
     }
   }
+  process.set_exit_status(status)
 }
 ```
 
@@ -2019,6 +2025,7 @@ Replace `src/main.fl` with this file:
 import cinema/pricing
 import flint/int
 import flint/io
+import flint/process
 
 fn quote() -> Int {
   case io.read_line() {
@@ -2030,8 +2037,8 @@ fn quote() -> Int {
   }
 }
 
-pub fn main() -> Int {
-  quote()
+pub fn main() -> Nil {
+  process.set_exit_status(quote())
 }
 ```
 
@@ -2053,8 +2060,8 @@ Add `import flint/args` to the imports in `src/main.fl`. Keep `quote` and replac
 
 ```flint
 @native_only
-pub fn main() -> Int {
-  case args.matches("--rates") {
+pub fn main() -> Nil {
+  let status = case args.matches("--rates") {
     True -> {
       io.println_int(pricing.price(16))
       io.println_int(pricing.price(17))
@@ -2062,6 +2069,7 @@ pub fn main() -> Int {
     }
     False -> quote()
   }
+  process.set_exit_status(status)
 }
 ```
 
@@ -2264,6 +2272,7 @@ Replace `src/main.fl` with this file:
 import cinema/pricing
 import flint/io
 import flint/list
+import flint/process
 import flint/task
 
 fn valid(hour: Int) -> Bool {
@@ -2289,14 +2298,15 @@ fn total(hours: List(Int)) -> Result(Int, Nil) {
 }
 
 @native_only
-pub fn main() -> Int {
-  case task.read_ints() {
+pub fn main() -> Nil {
+  let status = case task.read_ints() {
     Error(_) -> { io.println_error("Enter whole hours") 1 }
     Ok(hours) -> case total(hours) {
       Error(_) -> { io.println_error("Hour outside 0 to 23") 1 }
       Ok(cents) -> { io.println_int(cents) 0 }
     }
   }
+  process.set_exit_status(status)
 }
 ```
 

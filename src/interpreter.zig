@@ -11,6 +11,8 @@ const rt = struct {
     extern fn fl_field(i64, i64) i64;
     extern fn fl_copy(i64) i64;
     extern fn fl_drop(i64) void;
+    extern fn fl_process_set_exit_status(i64) i64;
+    extern fn fl_exit_status() i64;
     extern fn fl_read_line() i64;
     extern fn fl_parse(i64) i64;
     extern fn fl_print(i64) i64;
@@ -26,7 +28,11 @@ const Allocator = std.mem.Allocator;
 pub fn run(a: Allocator, p: m.Program) !u8 {
     std.debug.assert(p.stage == .core);
     for (p.functions, 0..) |f, index| {
-        if (std.mem.eql(u8, f.symbol, "fl_main")) return @truncate(@as(u64, @bitCast(try eval(a, p, index, &.{}))));
+        if (std.mem.eql(u8, f.symbol, "fl_entry")) {
+            _ = rt.fl_process_set_exit_status(0);
+            _ = try eval(a, p, index, &.{});
+            return @intCast(rt.fl_exit_status());
+        }
     }
     return error.MissingMain;
 }
@@ -92,6 +98,7 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                     break :blk switch (call.target) {
                         .function => |callee| try eval(a, p, callee, words),
                         .foreign => |symbol| pure: {
+                            if (std.mem.eql(u8, symbol, "fl_process_set_exit_status")) break :pure rt.fl_process_set_exit_status(words[0]);
                             // Only runtime primitives linked into the evaluator are available.
                             // Their ABI consumes copies of Core's borrowed inputs.
                             inline for (.{

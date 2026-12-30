@@ -31,27 +31,27 @@ with tempfile.TemporaryDirectory() as tmp:
         # Change the cancellation position and capture the offset on a worker.
         # A missing row on either connection must unwind without a timer stall.
         main.write_text('''import flint/lookup
-@native_only pub fn main() -> Int {
+@native_only pub fn main() {
   let offset = 1
   let key = fn(x) { x + offset }
   let result = lookup.exchange([6, 0, 2], 1, key)
-  case result {
+  assert case result {
     Ok(lookup.Report([lookup.Found(a), lookup.Cancelled, lookup.Found(b)], 0, _, ns)) -> {
       case a == "user-7" {
-        True -> case b == "user-3" { True -> case ns > 0 { True -> 0 False -> 1 } False -> 1 }
-        False -> 1
+        True -> b == "user-3" && ns > 0
+        False -> False
       }
     }
-    _ -> 2
+    _ -> False
   }
 }''')
         run('run', *flags)
         for items in ('[6, 99, 2]', '[6, 0, 99]', '[6]'):
             main.write_text('''import flint/lookup
-@native_only pub fn main() -> Int {
-  case lookup.exchange(''' + items + ''', 1, fn(x) { x + 1 }) {
-    Error(_) -> 0
-    _ -> 1
+@native_only pub fn main() {
+  assert case lookup.exchange(''' + items + ''', 1, fn(x) { x + 1 }) {
+    Error(_) -> True
+    _ -> False
   }
 }''')
             run('run', *flags)

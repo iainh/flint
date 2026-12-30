@@ -31,7 +31,7 @@ fn imported(items: List(syntax.Import), alias: String) -> String {
 }
 
 fn member(m: syntax.Module, name: String, local: Bool) -> Bool {
-  case m { syntax.Module(_, _, data, functions) -> {
+  case m { syntax.Module(_, _, data, functions, _) -> {
     let fun = list.fold(functions, False, fn(found, f) { case f { syntax.Function(_, n, public, _, _, _, _) ->
       case n == name { True -> case local { True -> True False -> public } False -> found }
     } })
@@ -60,10 +60,10 @@ fn add_import(acc: List(String), uri: String, target: String) -> List(String) {
 }
 
 fn missing_import(ctx: Context, alias: String, name: String, acc: List(String)) -> List(String) {
-  case ctx { Context(uri, _, syntax.Module(owner, imports, _, _), modules, _) -> case imported(imports, alias) {
+  case ctx { Context(uri, _, syntax.Module(owner, imports, _, _, _), modules, _) -> case imported(imports, alias) {
     "" -> list.fold(modules, acc, fn(items, m) { case m {
-      syntax.Module("flint/builtin", _, _, _) -> items
-      syntax.Module(target, _, _, _) -> case target == owner {
+      syntax.Module("flint/builtin", _, _, _, _) -> items
+      syntax.Module(target, _, _, _, _) -> case target == owner {
         True -> items
         False -> case path.basename(target) == alias {
           False -> items
@@ -112,7 +112,7 @@ fn scan(ctx: Context, ts: lexer.Cursor, state: Scan) -> Scan {
 }
 
 fn unused(ctx: Context, used: Set(String), a: Int, b: Int, acc: List(String)) -> List(String) {
-  case ctx { Context(uri, text, syntax.Module(_, imports, _, _), _, _) ->
+  case ctx { Context(uri, text, syntax.Module(_, imports, _, _, _), _, _) ->
     list.fold(imports, acc, fn(items, item) { case item { syntax.Import(syntax.Loc(line, _), target, alias, _) -> {
       // Require an exact import prefix: never delete comments, another
       // declaration on the same line, or a multi-line module path.
@@ -213,11 +213,11 @@ fn simple(p: syntax.Pattern) -> Bool {
 }
 
 fn variants(ctx: Context, first: String, seen: List(String)) -> List(String) {
-  case ctx { Context(_, _, syntax.Module(owner, imports, _, _), modules, _) -> {
+  case ctx { Context(_, _, syntax.Module(owner, imports, _, _, _), modules, _) -> {
     let parts = string.split(first, ".")
     let target = case parts { [alias, _] -> imported(imports, alias) _ -> owner }
     let prefix = case parts { [alias, _] -> string.append(alias, ".") _ -> "" }
-    list.fold(modules, [], fn(out, m) { case m { syntax.Module(id, _, data, _) -> case target == id {
+    list.fold(modules, [], fn(out, m) { case m { syntax.Module(id, _, data, _, _) -> case target == id {
       False -> out
       True -> list.fold(data, out, fn(items, d) { case d { syntax.Data(_, _, syntax.TypeInfo(public, hidden, _), _, vs, _) -> {
         let names = list.map(vs, fn(v) { case v { syntax.Variant(_, n, _, _, _) -> string.append(prefix, n) } })
@@ -370,7 +370,7 @@ pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, f
       let ctx = Context(uri, text, m, modules, sites)
       let range = Selection(actions.offset(text, a, b), actions.offset(text, c, d), dict.new())
       let state = scan(ctx, lexer.scan(bytes.from_string(text)), Scan(range, set.new(), []))
-      case state { Scan(Selection(start, end, selected), used, items) -> case m { syntax.Module(_, _, data, functions) -> {
+      case state { Scan(Selection(start, end, selected), used, items) -> case m { syntax.Module(_, _, data, functions, _) -> {
         let q = Query(ctx, selected)
         let types = list.fold(data, unused(ctx, used, start, end, items), fn(xs, t) { case t { syntax.Data(_, _, _, _, vs, _) ->
           list.fold(vs, xs, fn(ys, v) { case v { syntax.Variant(_, _, fields, _, _) -> list.fold(fields, ys, fn(zs, x) { ref(q, zs, x) }) } })

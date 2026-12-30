@@ -46,32 +46,8 @@ pub fn extent(layout: Layout, at: syntax.Loc, selection: Span) -> Span {
   case layout { Layout(_, _, ends, _) -> case dict.get(ends, key_at(at)) { Ok(s) -> s _ -> selection } }
 }
 
-fn strip(row: String, i: Int) -> String {
-  case bytes.get_or(bytes.from_string(row), i, -1) {
-    32 -> strip(row, i + 1)
-    9 -> strip(row, i + 1)
-    _ -> case string.byte_slice(row, i, string.byte_length(row) - i) { Ok(s) -> s _ -> "" }
-  }
-}
-
-fn comments(rows: Dict(Int, String), line: Int, tail: String) -> String {
-  case dict.get(rows, line) {
-    Error(_) -> tail
-    Ok(row) -> {
-      let s = strip(row, 0)
-      case string.starts_with(s, "//") {
-        True -> {
-          let text = strip(s, case string.starts_with(s, "///") { True -> 3 False -> 2 })
-          comments(rows, line - 1, case tail { "" -> text _ -> text |> string.append("\n") |> string.append(tail) })
-        }
-        False -> case string.starts_with(s, "@") { True -> comments(rows, line - 1, tail) False -> tail }
-      }
-    }
-  }
-}
-
-pub fn docs(layout: Layout, at: syntax.Loc) -> String {
-  case layout { Layout(rows, _, _, _) -> case at { syntax.Loc(l, _) -> comments(rows, l - 1, "") } }
+pub fn qualifier(layout: Layout, at: syntax.Loc, text: String) -> Span {
+  case layout { Layout(rows, _, _, _) -> point(rows, at, string.byte_length(text)) }
 }
 
 type Open { Open(syntax.Loc, Int, syntax.Loc) }

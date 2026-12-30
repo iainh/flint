@@ -368,7 +368,7 @@ Press `gra` in Neovim or `Space a` in Helix for code actions. Both servers offer
 
 ## Write a project
 
-Use a `flint.toml` with a quoted `name` and optional `version`, as in [receipt](examples/receipt/flint.toml). Put `pub fn main() -> Int` or `pub fn main() -> Nil` in `src/main.fl`. An `Int` sets the process exit status. `Nil` means success. Import `src/shop/price.fl` as `import shop/price` and call its public functions as `price.name(...)`.
+Use a `flint.toml` with a quoted `name` and optional `version`, as in [receipt](examples/receipt/flint.toml). Put `pub fn main()` in `src/main.fl`. It takes no arguments and can return any type. The shell ignores the return value, including integers. To report a failure, import `flint/process` and call `process.set_exit_status(1)`. Execution continues and the last status wins. Normal completion defaults to zero. Import `src/shop/price.fl` as `import shop/price` and call its public functions as `price.name(...)`.
 
 Use `as` to rename a module or a selected name. Import a type with `type` and its constructors separately. For example, this program prints `Ada`:
 
@@ -434,13 +434,17 @@ fn route(method: String, path: String) -> String {
 }
 ```
 
-Each alternative must bind the same names at the same types. If the guard fails, matching continues. Guards can use comparisons, arithmetic, `!`, `&&` and `||`, but cannot call functions. The boolean operators `&&` and `||` skip their right operand when the left determines the answer.
+Each alternative must bind the same names at the same types. In `"id:" as label <> rest as whole`, `label` binds the prefix, `rest` the suffix and `whole` the original string. A name starting with `_` discards the value and cannot be read later.
+
+If the guard fails, matching continues. Guards can use field and tuple access, comparisons, arithmetic, `<>`, `!`, `&&` and `||`, but cannot call functions. The boolean operators `&&` and `||` skip their right operand when the left determines the answer. Flint rejects unreachable arms.
 
 Use `let assert [first, ..] = items as "expected an item"` when a mismatch should stop the program. Use `assert first > 0` to check a boolean condition. Both forms evaluate the subject once and the optional `as` message only on failure. A failed assertion prints the file, line, expression and any message to stderr and exits with status 70.
 
 `panic as "invalid state"` stops the program immediately. `todo` marks unfinished code and produces a warning even if that branch never runs. Both fit any result type, accept an optional string message and exit with status 70 if reached. Use `Result` for errors the caller can handle.
 
-Use one `_` in a call to create a function: `let inc = add(1, _)`. In a pipeline, the hole selects the input position: `2 |> sub(9, _)` calls `sub(9, 2)`. Flint evaluates the pipe input first, exactly once.
+Use one `_` in a call to create a function: `let inc = add(1, _)`. The other arguments run on each invocation. In a pipeline, the hole selects the input position: `2 |> sub(9, _)` calls `sub(9, 2)`. Flint evaluates the pipe input first, exactly once. Without a hole, `x |> f(y)` calls `f(x, y)` if `f` takes two arguments. If `f` takes one, Flint calls `f(y)` and passes `x` to the returned function.
+
+`use` passes the rest of the block as the final callback argument. For example, `use x, y <- pair` followed by `x + y` means `pair(fn(x, y) { x + y })`. Use `use <- run` for a callback with no parameters or `use #(x, y): #(Int, Int) <- read` for one tuple parameter. The provider decides whether and how often to invoke the callback.
 
 Use `echo` to inspect a value without changing it. For example, `items |> echo as "before" |> list.reverse` prints the source file, line number and `before` to stderr, then the list on the next line. It passes the original list to `list.reverse`. In `echo x + 1`, Flint prints the sum. An optional `as` message must be a string and runs after the value.
 

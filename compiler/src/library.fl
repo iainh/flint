@@ -4,14 +4,13 @@ import flint/list
 import flint/path
 import flint/result
 import flint/string
-import lexer
 import parser
 import syntax
 
 // src/sema.zig supplies io without a source file. Parsing its
 // signatures here lets ordinary name resolution and inference check calls.
 fn declarations(name: String, text: String) -> Result(syntax.Module, String) {
-  parser.library(name, lexer.scan(bytes.from_string(text)))
+  parser.library(name, bytes.from_string(text))
 }
 
 // src/specialize.zig defines these layouts. Declaration order is part of
@@ -25,7 +24,7 @@ fn builtins() -> Result(syntax.Module, String) {
     pub type Set(k) { SetRoot(Dict(k, Bool)) }"
   use tree <- result.try(declarations("builtin", text))
   case tree {
-    syntax.Module(name, imports, data, functions) -> {
+    syntax.Module(name, imports, data, functions, docs) -> {
       let types = list.map(data, fn(item) {
         case item {
           syntax.Data(at, "List", public, params, variants, alias) -> {
@@ -37,7 +36,7 @@ fn builtins() -> Result(syntax.Module, String) {
           _ -> item
         }
       })
-      Ok(syntax.Module(name, imports, types, functions))
+      Ok(syntax.Module(name, imports, types, functions, docs))
     }
   }
 }
@@ -61,7 +60,7 @@ fn read(dir: String, names: List(String), modules: List(syntax.Module)) -> Resul
       let file = path.join(dir, string.append(name, ".fl"))
       case fs.read(file) {
         Error(e) -> Error(file |> string.append(": ") |> string.append(e))
-        Ok(data) -> case parser.library(name, lexer.scan(data)) {
+        Ok(data) -> case parser.library(name, data) {
           Error(e) -> Error(e)
           Ok(tree) -> read(dir, rest, [tree, ..modules])
         }

@@ -11,9 +11,10 @@ module.exports = grammar({
   word: $ => $.identifier,
   extras: $ => [/\s/, $.comment, $.doc_comment],
   externals: $ => [$._subtract],
-  // A deprecated declaration can be a function, constant or type until
+  // An annotated declaration can be a function, constant or type until
   // the token following its optional visibility modifier.
-  conflicts: $ => [[$.type_declaration, $.constant_declaration, $.function_declaration]],
+  conflicts: $ => [[$.type_declaration, $.constant_declaration, $.function_declaration],
+    [$._pattern, $.prefix_pattern]],
   inline: $ => [$._part],
 
   rules: {
@@ -38,10 +39,11 @@ module.exports = grammar({
     qualified_name: $ => prec.right(12, seq(field('module', $._part), '.', repeat(seq(field('module', $._part), '.')), field('name', $._part))),
 
     deprecated: $ => seq('@', 'deprecated', '(', $.string, ')'),
-    type_declaration: $ => seq(optional($.deprecated), optional('pub'), optional('opaque'), 'type', field('name', $.identifier),
+    internal: _ => seq('@', 'internal'),
+    type_declaration: $ => seq(repeat(choice($.internal, $.deprecated)), optional('pub'), optional('opaque'), 'type', field('name', $.identifier),
       optional(seq('(', series($.type_parameter), ')')),
       choice(seq('{', repeat1($.variant), '}'), seq('=', field('alias', $._type)))),
-    constant_declaration: $ => seq(optional($.deprecated), optional('pub'), 'const', field('name', $.identifier),
+    constant_declaration: $ => seq(repeat(choice($.internal, $.deprecated)), optional('pub'), 'const', field('name', $.identifier),
       optional(seq(':', field('type', $._type))), '=', field('value', $._expression)),
     type_parameter: _ => /[a-z][a-zA-Z_0-9]*/,
     variant: $ => seq(optional($.deprecated), field('name', $.identifier), optional(args($.variant_field))),
@@ -56,7 +58,7 @@ module.exports = grammar({
     parameter_attribute: _ => seq('@', choice('borrow', 'noescape')),
     parameter: $ => seq(repeat($.parameter_attribute), optional(field('label', $.identifier)), field('name', $.identifier),
       optional(seq(':', field('type', $._type)))),
-    function_declaration: $ => seq(repeat(choice($.contract, $.export, $.deprecated)), optional('pub'),
+    function_declaration: $ => seq(repeat(choice($.contract, $.export, $.internal, $.deprecated)), optional('pub'),
       'fn', field('name', $.identifier), $._signature, field('body', $.block)),
     _signature: $ => seq($.parameters, optional(seq('->', field('result', $._type)))),
     parameters: $ => args($.parameter),
@@ -65,8 +67,8 @@ module.exports = grammar({
     assert_statement: $ => seq('assert', field('condition', $._expression), optional($._echo_message)),
     let_statement: $ => seq('let', choice($._binding, seq('assert', $._binding, optional($._echo_message)))),
     _binding: $ => seq(field('name', $._pattern), optional(seq(':', field('type', $._type))), '=', field('value', $._expression)),
-    use_statement: $ => seq('use', optional(seq($.parameter, repeat(seq(',', $.parameter)))),
-      '<-', choice($.call, $.pipeline)),
+    use_statement: $ => seq('use', optional(series($.use_binding)), '<-', choice($._name, $.call, $.pipeline)),
+    use_binding: $ => seq(repeat($.parameter_attribute), field('name', $._pattern), optional(seq(':', field('type', $._type)))),
 
     _expression: $ => $._operand,
     _operand: $ => choice($._name, $.integer, $.float, $.string, $.list, $.bit_array, $.tuple, $.pipeline, $.call, $.lambda, $.block,
@@ -97,7 +99,8 @@ module.exports = grammar({
     failure_expression: $ => prec.right(seq(choice('panic', 'todo'), optional($._echo_message))),
     _echo_message: $ => seq('as', field('message', $._operand)),
     echo_step: $ => prec.right(9, seq('echo', optional($._echo_message))),
-    pipeline: $ => prec.left(5, seq(field('input', $._operand), '|>', field('target', choice($._name, $.call, $.echo_step)))),
+    pipeline: $ => prec.left(5, seq(field('input', $._operand), '|>', field('target', choice($._name, $.call,
+      $.echo_step, $.lambda, $.block, $.case_expression, $.parenthesized_expression)))),
     negation: $ => prec(9, seq(choice('-', '!'), $._operand)),
     binary_expression: $ => choice(...[
       ['||'], ['&&'],
@@ -113,7 +116,7 @@ module.exports = grammar({
     bit_array_pattern: $ => seq('<<', optional(series($.bit_array_pattern_segment)), '>>'),
     bit_array_pattern_segment: $ => bitSegment($, $._pattern),
     tuple_pattern: $ => seq('#', args($._pattern)),
-    prefix_pattern: $ => seq($.string, '<>', $.identifier),
+    prefix_pattern: $ => seq($.string, optional(seq('as', $.identifier)), '<>', $.identifier),
     alias_pattern: $ => seq($._pattern, 'as', $.identifier),
     negative_pattern: $ => seq('-', choice($.integer, $.float)),
     constructor_pattern: $ => seq(field('name', $._name), '(', optional(seq(choice('..',

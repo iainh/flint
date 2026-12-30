@@ -1,4 +1,5 @@
 import flint/bytes
+import flint/int
 import flint/list
 import flint/result
 import flint/string
@@ -69,13 +70,13 @@ fn binding(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(s
   let next = case asserted { True -> syntax.rest(keyword) False -> keyword }
   use parsed <- result.try(pattern(next, depth))
   case parsed { syntax.Parsed(pat, after) -> {
-    let simple = !asserted && case pat { syntax.PName(_, name) -> literal.binding(name) && syntax.text(next) == name _ -> False }
+    let simple = !asserted && case pat { syntax.PName(_, name) -> literal.binding(name) && literal.binding_name(syntax.text(next)) == name _ -> False }
     use hint <- result.try(types.annotation(after, depth))
     case hint { syntax.Parsed(t, equal) -> {
       use rhs <- result.try(syntax.expect(equal, "="))
       use subject <- result.try(expression(rhs, case simple { True -> depth False -> depth + 1 }, tasks))
       case subject { syntax.Parsed(x, tail) -> case simple {
-        True -> Ok(syntax.Parsed(Simple(syntax.Bind(syntax.loc(ts), syntax.text(next), t, x)), tail))
+        True -> Ok(syntax.Parsed(Simple(syntax.Bind(syntax.loc(ts), literal.binding_name(syntax.text(next)), t, x)), tail))
         False -> case asserted {
           False -> Ok(syntax.Parsed(Destructure(pat, t, x, []), tail))
           True -> {
@@ -108,11 +109,11 @@ fn statements(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, tasks: List(syn
     }
     "assert" -> case expression(syntax.rest(ts), depth, tasks) {
       Error(e) -> Error(e)
-      Ok(syntax.Parsed(test, tail)) -> case failure(ts, tail, depth, tasks) {
+      Ok(syntax.Parsed(condition, tail)) -> case failure(ts, tail, depth, tasks) {
         Error(e) -> Error(e)
         Ok(syntax.Parsed(fail, rest)) -> {
           let at = syntax.loc(ts)
-          let value = logical(at, test, syntax.Name(at, "Nil"), fail)
+          let value = logical(at, condition, syntax.Name(at, "Nil"), fail)
           statements(start, rest, depth, tasks, [syntax.Evaluate(at, value), ..rev])
         }
       }
@@ -153,6 +154,35 @@ fn statements(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, tasks: List(syn
   }
 }
 
+type UseParam { Plain(syntax.Param) Matched(syntax.Param, syntax.Pattern) }
+
+fn use_param(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(UseParam), syntax.Problem) {
+  case syntax.text(ts) {
+    "@" -> {
+      use parsed <- result.try(types.param(ts, depth))
+      case parsed { syntax.Parsed(p, tail) -> Ok(syntax.Parsed(Plain(p), tail)) }
+    }
+    _ -> {
+      use parsed <- result.try(pattern(ts, depth))
+      case parsed { syntax.Parsed(pat, after) -> {
+        use hint <- result.try(types.annotation(after, depth))
+        case hint { syntax.Parsed(t, tail) -> {
+          let loc = syntax.loc(ts)
+          let simple = case pat { syntax.PName(_, n) -> literal.binding(n) && syntax.text(ts) == n _ -> False }
+          let arg = case simple {
+            True -> Plain(syntax.Param(loc, syntax.text(ts), False, False, t, ""))
+            False -> {
+              let slot = case loc { syntax.Loc(l, c) -> "0use" <> int.to_string(l) <> "$" <> int.to_string(c) }
+              Matched(syntax.Param(loc, slot, False, False, t, ""), pat)
+            }
+          }
+          Ok(syntax.Parsed(arg, tail))
+        } }
+      } }
+    }
+  }
+}
+
 // DESIGN §§14–15: append the rest of the block as the provider's last
 // argument. Nested use statements therefore close from the inside out.
 fn use_call(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
@@ -160,17 +190,31 @@ fn use_call(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(
   case depth >= 256 {
     True -> Error(syntax.problem(next, "nesting too deep"))
     False -> {
-      use params <- result.try(types.use_params(next, depth + 1))
+      use params <- result.try(case syntax.text(next) {
+        "<-" -> Ok(syntax.Many([], next))
+        _ -> types.items(next, depth + 1, False, use_param, [])
+      })
       case params {
         syntax.Many(args, arrow) -> {
           use rhs <- result.try(syntax.expect(arrow, "<-"))
           use provider <- result.try(expression(rhs, depth + 1, tasks))
-          case provider {
+          let target = case provider {
+            syntax.Parsed(syntax.Name(loc, name), tail) -> syntax.Parsed(syntax.Call(loc, name, []), tail)
+            syntax.Parsed(syntax.Call(loc, name, [syntax.Call(_, "pipe$", [input]), ..xs]), tail) -> syntax.Parsed(syntax.Call(loc, name, [input, ..xs]), tail)
+            _ -> provider
+          }
+          case target {
+            syntax.Parsed(syntax.Call(syntax.Loc(l, c), "panic$", _), _) | syntax.Parsed(syntax.Call(syntax.Loc(l, c), "echo$", _), _) -> Error(syntax.Problem(l, c, "expected a call after '<-'"))
             syntax.Parsed(syntax.Call(loc, name, values), body) -> {
               use parsed <- result.try(statements(body, body, depth + 1, tasks, []))
               case parsed {
                 syntax.Parsed(value, rest) -> {
-                  let callback = syntax.Lambda(syntax.loc(ts), args, syntax.Inferred, value)
+                  let ps = list.map(args, fn(arg) { case arg { Plain(p) | Matched(p, _) -> p } })
+                  let inner = list.fold_right(args, value, fn(acc, arg) { case arg {
+                    Plain(_) -> acc
+                    Matched(syntax.Param(at, slot, _, _, _, _), pat) -> syntax.Match(at, syntax.Name(at, slot), [syntax.Arm(pat, acc, False)])
+                  } })
+                  let callback = syntax.Lambda(syntax.loc(ts), ps, syntax.Inferred, inner)
                   let items = list.fold_right(values, [callback], fn(acc, item) { [item, ..acc] })
                   Ok(syntax.Parsed(syntax.Call(loc, name, items), rest))
                 }
@@ -269,11 +313,25 @@ fn alternatives(ts: lexer.Cursor, depth: Int, arity: Int, rev: List(syntax.Patte
   } }
 }
 
+// Grouping parentheses and pipelines disappear during expression lowering.
+fn guard_tokens(ts: lexer.Cursor, can_call: Bool) -> Result(Nil, syntax.Problem) {
+  case ts {
+    lexer.Stopped(_) -> Ok(Nil)
+    _ -> case syntax.text(ts) {
+      "->" -> Ok(Nil)
+      "|>" -> Error(syntax.problem(ts, "invalid case guard"))
+      "(" if !can_call -> Error(syntax.problem(ts, "invalid case guard"))
+      text -> guard_tokens(syntax.rest(ts), syntax.kind(ts) == "name" || text == "#")
+    }
+  }
+}
+
 fn arm_body(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import)) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
   case syntax.text(ts) {
     "if" -> {
-      use test <- result.try(expression(syntax.rest(ts), depth, tasks))
-      case test { syntax.Parsed(condition, arrow) -> {
+      use _ <- result.try(guard_tokens(syntax.rest(ts), False))
+      use guard <- result.try(expression(syntax.rest(ts), depth, tasks))
+      case guard { syntax.Parsed(condition, arrow) -> {
         use rhs <- result.try(syntax.expect(arrow, "->"))
         use parsed <- result.try(expression(rhs, depth, tasks))
         case parsed { syntax.Parsed(body, rest) -> {
@@ -463,7 +521,7 @@ fn named_call(loc: syntax.Loc, name: String, prefix: List(syntax.Expr), items: L
   case found {
     [] -> case prefix {
       [input, ..] -> case labels.labelled(explicit) {
-        False -> Ok(syntax.Parsed(syntax.Call(loc, name, items), end))
+        False -> Ok(syntax.Parsed(syntax.Call(loc, name, [syntax.Call(loc, "pipe$", [input]), ..explicit]), end))
         True -> {
           let slot = syntax.Call(loc, "implicit$", [syntax.Name(loc, "0capture")])
           let body = syntax.Call(loc, name, [slot, ..explicit])
@@ -800,6 +858,10 @@ fn climb(parsed: Result(syntax.Parsed(syntax.Expr), syntax.Problem), depth: Int,
             let target = syntax.rest(ts)
             let step = case syntax.text(target) {
               "echo" -> echo_expr(syntax.loc(target), lhs, syntax.rest(target), depth, tasks)
+              "fn" | "{" | "case" | "(" -> {
+                use parsed <- result.try(primary(target, depth, tasks))
+                case parsed { syntax.Parsed(callee, end) -> Ok(syntax.Parsed(syntax.apply_pipe(lhs, callee), end)) }
+              }
               _ -> named(target, depth, tasks, [lhs])
             }
             climb(step, depth, tasks, minimum)

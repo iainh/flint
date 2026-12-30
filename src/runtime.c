@@ -1152,10 +1152,21 @@ Word fl_args_matches(Word value) {
     return matches;
 }
 
+// Workers can set the status too. Read it only after the entry scope joins.
+static _Atomic unsigned char exit_status;
+
+Word fl_process_set_exit_status(Word code) {
+    exit_status = (unsigned char)code;
+    return 0;
+}
+
+Word fl_exit_status(void) { return exit_status; }
+
 #ifndef FLINT_NO_MAIN
 int main(int argc, char **argv) {
     arg_count = argc;
     arguments = argv;
-    return (int)fl_main();
+    fl_entry();
+    return (int)fl_exit_status();
 }
 #endif

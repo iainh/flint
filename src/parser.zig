@@ -50,6 +50,7 @@ pub const Lexer = struct {
     loc: Loc,
     d: *model.Diagnostic,
     after_dot: bool = false,
+    trivia: Str = "",
 
     // A separator must be followed by a digit, even just after a prefix,
     // decimal point or exponent marker.
@@ -82,9 +83,12 @@ pub const Lexer = struct {
 
     pub fn next(l: *Lexer) Error!Token {
         const previous_line = l.loc.line;
+        const before = l.rest;
+        l.trivia = "";
         while (l.rest.len != 0) {
             if (std.mem.startsWith(u8, l.rest, "//")) {
                 while (l.rest.len != 0 and l.rest[0] != '\n') try l.skip();
+                l.trivia = before[0 .. before.len - l.rest.len];
             } else if (std.ascii.isWhitespace(l.rest[0])) try l.skip() else break;
         }
         const start = l.rest;
@@ -98,7 +102,7 @@ pub const Lexer = struct {
             'a'...'z', 'A'...'Z', '_' => {
                 while (l.rest.len != 0 and (std.ascii.isAlphanumeric(l.rest[0]) or l.rest[0] == '_')) try l.skip();
                 t.kind = .name;
-                inline for (.{ "import", "pub", "opaque", "type", "const", "fn", "case", "let", "assert", "use", "unsafe", "panic", "todo" }) |word| {
+                inline for (.{ "import", "pub", "opaque", "type", "const", "fn", "case", "let", "assert", "use", "unsafe", "panic", "todo", "if", "as", "echo", "auto", "delegate", "derive", "else", "implement", "macro", "test" }) |word| {
                     if (eql(u8, start[0 .. start.len - l.rest.len], word)) t.kind = .symbol;
                 }
             },
@@ -207,7 +211,7 @@ pub fn parseModule(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: 
             while (p.tok.kind != .eof and !p.at("import") and !p.at("pub") and !p.at("type") and !p.at("const") and !p.at("fn") and !p.at("@")) try p.advance();
         };
     }
-    return .{ .name = name, .path = path, .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args, .needs_bits = p.needs_bits, .todos = p.todos.items };
+    return .{ .name = name, .path = path, .docs = try std.mem.join(a, "\n", p.module_docs.items), .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args, .needs_bits = p.needs_bits, .todos = p.todos.items };
 }
 
 const Declarations = struct {
@@ -242,6 +246,8 @@ const Declarations = struct {
         const attrs = try p.attributes(true);
         const fn_only = attrs.native_only or attrs.no_suspend or attrs.export_name != null;
         const public = try p.take("pub");
+        // Internal declarations are public within this package, not private.
+        if (attrs.internal) |loc| if (!public) return p.lexer.d.fail(loc, "@internal requires a public declaration", .{});
         if (!fn_only and (p.at("opaque") or p.at("type"))) {
             const is_opaque = try p.take("opaque");
             try p.expect("type");
@@ -249,6 +255,8 @@ const Declarations = struct {
             if (is_opaque and t.alias != null) return p.lexer.d.fail(t.loc, "type aliases cannot be opaque", .{});
             t.is_opaque = is_opaque;
             t.deprecated = attrs.deprecated;
+            t.internal = attrs.internal != null;
+            t.docs = attrs.docs;
             try decls.types.append(p.a, t);
         } else if (!fn_only and try p.take("const")) {
             const name = try p.identifier();
@@ -257,7 +265,7 @@ const Declarations = struct {
             try p.expect("=");
             const body = try p.expression();
             try p.checkDepth(body, 0);
-            try decls.functions.append(p.a, .{ .loc = name.loc, .name = name.text, .public = public, .deprecated = attrs.deprecated, .constant = true, .no_suspend = true, .params = &.{}, .result = ty, .body = body });
+            try decls.functions.append(p.a, .{ .loc = name.loc, .name = name.text, .public = public, .internal = attrs.internal != null, .docs = attrs.docs, .deprecated = attrs.deprecated, .constant = true, .no_suspend = true, .params = &.{}, .result = ty, .body = body });
         } else if (try p.take("fn")) {
             const decl = try p.function(public, attrs);
             try p.checkDepth(decl.body, 0);
@@ -275,6 +283,9 @@ const Parser = struct {
     named_args: bool = false,
     needs_bits: bool = false,
     todos: List(Loc) = .empty,
+    module_docs: List(Str) = .empty,
+    docs: List(Str) = .empty,
+    in_attributes: bool = false,
     recover: bool = false,
 
     const max_depth = 256;
@@ -307,6 +318,21 @@ const Parser = struct {
 
     fn advance(p: *Parser) Error!void {
         p.tok = if (p.recover) try p.lexer.nextRecovering() else try p.lexer.next();
+        if (!p.in_attributes) p.docs.clearRetainingCapacity();
+        if (p.lexer.trivia.len == 0) return;
+        var lines = std.mem.tokenizeScalar(u8, p.lexer.trivia, '\n');
+        while (lines.next()) |line| {
+            const text = std.mem.trimStart(u8, line, &std.ascii.whitespace);
+            if (text.len == 0) continue;
+            const module = std.mem.startsWith(u8, text, "////");
+            if (!std.mem.startsWith(u8, text, "///")) {
+                p.docs.clearRetainingCapacity();
+                continue;
+            }
+            const body = std.mem.trimEnd(u8, text[if (module) @as(usize, 4) else 3..], "\r");
+            const target = if (module) &p.module_docs else &p.docs;
+            try target.append(p.a, if (std.mem.startsWith(u8, body, " ")) body[1..] else body);
+        }
     }
 
     fn at(p: *Parser, text: Str) bool {
@@ -354,18 +380,24 @@ const Parser = struct {
         return items.items;
     }
 
-    const Attributes = struct { native_only: bool = false, no_suspend: bool = false, export_name: ?Str = null, deprecated: ?Str = null };
+    const Attributes = struct { native_only: bool = false, no_suspend: bool = false, export_name: ?Str = null, deprecated: ?Str = null, internal: ?Loc = null, docs: Str = "" };
 
     // DESIGN §15 and the suspension and placement contracts apply to both
     // functions and callback slots. Only declarations can name a C export.
     fn attributes(p: *Parser, declaration: bool) Error!Attributes {
         var attrs: Attributes = .{};
-        while (try p.take("@")) {
+        p.in_attributes = declaration;
+        defer p.in_attributes = false;
+        while (p.at("@")) {
+            const start = p.tok.loc;
+            try p.advance();
             const attr = try p.identifier();
             if (eql(u8, attr.text, "native_only") and !attrs.native_only) {
                 attrs.native_only = true;
             } else if (eql(u8, attr.text, "no_suspend") and !attrs.no_suspend) {
                 attrs.no_suspend = true;
+            } else if (declaration and eql(u8, attr.text, "internal") and attrs.internal == null) {
+                attrs.internal = start;
             } else if (declaration and eql(u8, attr.text, "deprecated") and attrs.deprecated == null) {
                 try p.expect("(");
                 if (p.tok.kind != .string) return p.lexer.d.fail(p.tok.loc, "expected a deprecation message", .{});
@@ -381,6 +413,7 @@ const Parser = struct {
                 try p.expect(")");
             } else return p.lexer.d.fail(attr.loc, "invalid or repeated function annotation '@{s}'", .{attr.text});
         }
+        if (declaration) attrs.docs = try std.mem.join(p.a, "\n", p.docs.items);
         return attrs;
     }
 
@@ -455,12 +488,12 @@ const Parser = struct {
         var variants: List(model.Variant) = .empty;
         while (!p.at("}")) {
             const attrs = try p.attributes(true);
-            if (attrs.native_only or attrs.no_suspend or attrs.export_name != null)
+            if (attrs.native_only or attrs.no_suspend or attrs.export_name != null or attrs.internal != null)
                 return p.lexer.d.fail(p.tok.loc, "invalid variant annotation", .{});
             const tag = try p.identifier();
             const fields: []const model.TypeRef = if (p.at("(")) try p.args(model.TypeRef, field) else &.{};
             try p.checkLabels(fields);
-            try variants.append(p.a, .{ .loc = tag.loc, .name = tag.text, .fields = fields, .deprecated = attrs.deprecated });
+            try variants.append(p.a, .{ .loc = tag.loc, .name = tag.text, .fields = fields, .deprecated = attrs.deprecated, .docs = attrs.docs });
         }
         if (variants.items.len == 0) return p.lexer.d.fail(p.tok.loc, "expected a variant", .{});
         try p.advance();
@@ -494,7 +527,7 @@ const Parser = struct {
             name = try p.identifier();
         }
         const ty = if (try p.take(":")) try p.typeRef() else null;
-        return .{ .loc = name.loc, .name = name.text, .label = label, .ty = ty, .borrowed = borrowed, .noescape = noescape };
+        return .{ .loc = name.loc, .name = if (name.text[0] == '_') "_" else name.text, .label = label, .ty = ty, .borrowed = borrowed, .noescape = noescape };
     }
 
     fn function(p: *Parser, public: bool, attrs: Attributes) Error!model.FnDecl {
@@ -505,6 +538,8 @@ const Parser = struct {
             .loc = name.loc,
             .name = name.text,
             .public = public,
+            .internal = attrs.internal != null,
+            .docs = attrs.docs,
             .deprecated = attrs.deprecated,
             .params = params,
             .result = if (try p.take("->")) try p.typeRef() else null,
@@ -566,15 +601,33 @@ const Parser = struct {
                 try p.enter();
                 defer p.depth -= 1;
                 var params: List(model.Param) = .empty;
+                var patterns: List(struct { pattern: model.Pattern, name: Str }) = .empty;
                 if (!p.at("<-")) while (true) {
-                    try params.append(p.a, try p.param());
+                    if (p.at("@")) {
+                        try params.append(p.a, try p.param());
+                    } else {
+                        const pat = try p.pattern();
+                        const ty = if (try p.take(":")) try p.typeRef() else null;
+                        const name = if (pat.data == .name and !std.ascii.isUpper(pat.data.name[0]) and std.mem.findScalar(u8, pat.data.name, '.') == null) pat.data.name else blk: {
+                            const slot = try std.fmt.allocPrint(p.a, "0use{d}${d}", .{ pat.loc.line, pat.loc.column });
+                            try patterns.append(p.a, .{ .pattern = pat, .name = slot });
+                            break :blk slot;
+                        };
+                        try params.append(p.a, .{ .loc = pat.loc, .name = name, .ty = ty });
+                    }
                     if (!try p.take(",")) break;
                 };
                 try p.expect("<-");
                 const provider = try p.expression();
-                if (provider.data != .call or eql(u8, provider.data.call.name, "panic$")) return p.lexer.d.fail(provider.loc, "expected a call after '<-'", .{});
-                const call = provider.data.call;
-                const body = try p.statements(p.tok.loc);
+                const target = if (provider.data == .name) try p.node(provider.loc, .{ .call = .{ .name = provider.data.name, .args = &.{} } }) else provider;
+                if (target.data != .call or eql(u8, target.data.call.name, "panic$") or eql(u8, target.data.call.name, "echo$")) return p.lexer.d.fail(provider.loc, "expected a call after '<-'", .{});
+                const call = target.data.call;
+                var body = try p.statements(p.tok.loc);
+                while (patterns.pop()) |item| {
+                    const subject = try p.node(item.pattern.loc, .{ .name = item.name });
+                    const arms = try p.a.dupe(model.Arm, &.{.{ .pattern = item.pattern, .body = body }});
+                    body = try p.node(item.pattern.loc, .{ .match = .{ .value = subject, .arms = arms } });
+                }
                 const callback = try p.node(start, .{ .lambda = .{ .params = params.items, .body = body } });
                 const values = try std.mem.concat(p.a, *const Expr, &.{ call.args, &.{callback} });
                 const labels = if (call.labels.len == 0) call.labels else try std.mem.concat(p.a, Str, &.{ call.labels, &.{""} });
@@ -881,17 +934,29 @@ const Parser = struct {
         if (try p.take("[")) return p.list(loc, model.Pattern, pattern);
         if (p.tok.kind == .string) {
             const literal: model.Pattern = .{ .loc = loc, .data = .{ .string = try p.string() } };
+            var lookahead = p.lexer;
+            const left: ?model.Pattern = if (p.at("as") and (try lookahead.next()).kind == .name and eql(u8, (try lookahead.next()).text, "<>")) blk: {
+                try p.advance();
+                const alias = try p.identifier();
+                if (!std.ascii.isLower(alias.text[0])) return p.lexer.d.fail(alias.loc, "invalid alias", .{});
+                break :blk .{ .loc = alias.loc, .data = .{ .name = alias.text } };
+            } else null;
             if (!try p.take("<>")) return literal;
             const suffix = try p.identifier();
             if (std.ascii.isUpper(suffix.text[0])) return p.lexer.d.fail(suffix.loc, "invalid suffix binding", .{});
-            const fields = try p.a.dupe(model.Pattern, &.{ literal, .{ .loc = suffix.loc, .data = .{ .name = suffix.text } } });
+            const fields = try p.a.alloc(model.Pattern, if (left == null) 2 else 3);
+            fields[0] = literal;
+            fields[1] = .{ .loc = suffix.loc, .data = .{ .name = if (suffix.text[0] == '_') "_" else suffix.text } };
+            if (left) |binding| fields[2] = binding;
             return .{ .loc = loc, .data = .{ .constructor = .{ .name = "Prefix$", .args = fields } } };
         }
         const negative = try p.take("-");
         if (p.tok.isFloat()) return .{ .loc = loc, .data = .{ .float = try p.floatBits(negative) } };
         if (negative or p.tok.kind == .number) return .{ .loc = loc, .data = .{ .int = try p.integer(negative) } };
         const name = try p.qualified(".");
-        if (!p.at("(")) return .{ .loc = loc, .data = .{ .name = name } };
+        // A named discard documents the ignored value but introduces no
+        // binding, even when the same spelling appears twice in a pattern.
+        if (!p.at("(")) return .{ .loc = loc, .data = .{ .name = if (name[0] == '_') "_" else name } };
         var labels: List(Str) = .empty;
         var rest = false;
         const fields = try p.arguments(model.Pattern, &labels, &rest);
@@ -908,6 +973,19 @@ const Parser = struct {
         while (try p.take(",")) try fields.append(p.a, try item(p));
         count.* = fields.items.len;
         return p.tuple(loc, T, fields.items);
+    }
+
+    // Check syntax that ordinary expression lowering erases before validGuard.
+    fn caseGuard(p: *Parser) Error!*const Expr {
+        var lexer = p.lexer;
+        var token = p.tok;
+        var can_call = false;
+        while (token.kind != .eof and !eql(u8, token.text, "->")) : (token = try lexer.next()) {
+            if (eql(u8, token.text, "|>") or (eql(u8, token.text, "(") and !can_call))
+                return p.lexer.d.fail(token.loc, "invalid case guard", .{});
+            can_call = token.kind == .name or eql(u8, token.text, "#");
+        }
+        return p.expression();
     }
 
     fn match(p: *Parser) Error!*const Expr {
@@ -932,7 +1010,7 @@ const Parser = struct {
             p.depth += extra;
             defer p.depth -= extra;
             const guard_loc = p.tok.loc;
-            const condition = if (try p.take("if")) try p.expression() else null;
+            const condition = if (try p.take("if")) try p.caseGuard() else null;
             try p.expect("->");
             var body = try p.expression();
             if (condition) |test_expr| body = try p.node(guard_loc, .{ .block = try p.a.dupe(model.Statement, &.{
@@ -1038,7 +1116,8 @@ const Parser = struct {
 
     fn namedCall(p: *Parser, loc: Loc, name: Str, input: ?*const Expr) Error!*const Expr {
         var labels: List(Str) = .empty;
-        const args_in = if (p.at("(")) try p.callArgs(name, input != null, &labels) else &.{};
+        const parens = p.at("(");
+        const args_in = if (parens) try p.callArgs(name, input != null, &labels) else &.{};
         var hole: ?usize = null;
         for (args_in, 0..) |arg, i| {
             if (arg.data != .name or !eql(u8, arg.data.name, "_")) continue;
@@ -1051,14 +1130,14 @@ const Parser = struct {
                 // still precede the explicit arguments of the call.
                 try labels.insert(p.a, 0, "|>");
                 const values = try std.mem.concat(p.a, *const Expr, &.{ &.{try p.node(loc, .{ .name = "0capture" })}, args_in });
-                const body = try p.node(loc, .{ .call = .{ .name = name, .args = values, .labels = labels.items } });
+                const body = try p.node(loc, .{ .call = .{ .name = name, .args = values, .labels = labels.items, .piped = true } });
                 return p.node(loc, .{ .block = try p.a.dupe(model.Statement, &.{
                     .{ .loc = loc, .binding = "0capture", .value = input.? },
                     .{ .loc = loc, .binding = null, .value = body },
                 }) });
             }
             const values = if (input) |v| try std.mem.concat(p.a, *const Expr, &.{ &.{v}, args_in }) else args_in;
-            return p.node(loc, .{ .call = .{ .name = name, .args = values, .labels = labels.items } });
+            return p.node(loc, .{ .call = .{ .name = name, .args = values, .labels = labels.items, .piped = input != null and parens } });
         };
         const at_hole = args_in[index].loc;
         const values = try p.a.dupe(*const Expr, args_in);
@@ -1195,10 +1274,10 @@ const Parser = struct {
                 continue;
             }
             // Gleam compiler-core/src/ast.rs: pipe binds above comparisons
-            // but below addition. Its RHS is a named call, not an expression.
+            // but below addition. Bind non-name callees after the input.
             if (minimum <= 6 and try p.take("|>")) {
                 const target = p.tok.loc;
-                lhs = if (try p.take("echo")) try p.echoExpr(target, lhs) else try p.namedCall(target, try p.qualified("."), lhs);
+                lhs = if (try p.take("echo")) try p.echoExpr(target, lhs) else if (p.at("fn") or p.at("{") or p.at("case") or p.at("(")) try Expr.applyPipe(p.a, lhs, try p.primary()) else try p.namedCall(target, try p.qualified("."), lhs);
                 continue;
             }
             if (p.at("||") or p.at("&&")) {
@@ -1339,12 +1418,12 @@ test "logical branches and reordered pipes respect precedence and evaluate the i
     defer arena.deinit();
     const a = arena.allocator();
     var d = model.Diagnostic{ .allocator = a };
-    const m = try parse(a, &d, "m", "m.fl", "fn f(x) { !x || read() + 1 |> sub(other(), _) == 2 && test() }");
+    const m = try parse(a, &d, "m", "m.fl", "fn f(x) { !x || read() + 1 |> sub(other(), _) == 2 && check() }");
     const disjunction = m.functions[0].body.data.block[0].value.data.match;
     try testing.expectEqualStrings("x", disjunction.value.data.match.value.data.name);
     try testing.expectEqualStrings("True", disjunction.arms[0].body.data.name);
     const conjunction = disjunction.arms[1].body.data.match;
-    try testing.expectEqualStrings("test", conjunction.arms[0].body.data.call.name);
+    try testing.expectEqualStrings("check", conjunction.arms[0].body.data.call.name);
     try testing.expectEqualStrings("False", conjunction.arms[1].body.data.name);
     const comparison = conjunction.value.data.binary;
     try testing.expectEqual(model.Operator.eq, comparison.op);

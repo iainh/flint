@@ -60,7 +60,16 @@ fn global(ctx: Context, at: syntax.Loc, name: String) -> String {
 
 fn reference(ctx: Context, acc: List(Site), id: String, at: syntax.Loc, name: String, role: Role, t: core.Ty, names: Dict(String, String)) -> List(Site) {
   case ctx {
-    Context(_, layout, _, Typed(_)) -> [Site(id, spans.name(layout, at, name), role, t, names), ..acc]
+    Context(headers.Scope(_, imports), layout, _, Typed(_)) -> {
+      let sites = [Site(id, spans.name(layout, at, name), role, t, names), ..acc]
+      case string.split(name, ".") {
+        [alias, _] -> case dict.get(imports, alias) {
+          Ok(path) -> [Site(string.append(path, "."), spans.qualifier(layout, at, alias), Read, unknown(), names), ..sites]
+          _ -> sites
+        }
+        _ -> sites
+      }
+    }
     Context(_, _, _, Warnings(messages)) -> case dict.get(messages, id) {
       Error(_) -> acc
       Ok(reason) -> {
@@ -250,21 +259,21 @@ fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
 
 // Index once per project.
 pub fn deprecations(modules: List(syntax.Module)) -> Dict(String, String) {
-  list.fold(modules, dict.new(), fn(index, m) { case m { syntax.Module(owner, _, data, functions) -> {
+  list.fold(modules, dict.new(), fn(index, m) { case m { syntax.Module(owner, _, data, functions, _) -> {
     let types = list.fold(data, index, fn(acc, d) { case d {
       syntax.Data(_, name, syntax.TypeInfo(_, _, status), _, tags, _) -> {
-        let next = case status {
+        let next = case status.deprecation {
           syntax.Current -> acc
           syntax.Deprecated(message) -> dict.insert(acc, string.append(":", headers.qualify(owner, name)), message)
         }
-        list.fold(tags, next, fn(a, v) { case v { syntax.Variant(_, tag, _, _, own) -> case own, status {
+        list.fold(tags, next, fn(a, v) { case v { syntax.Variant(_, tag, _, _, own) -> case own.deprecation, status.deprecation {
           syntax.Deprecated(message), _ | _, syntax.Deprecated(message) -> dict.insert(a, headers.qualify(owner, tag), message)
           _, _ -> a
         } } })
       }
     } })
     list.fold(functions, types, fn(acc, f) { case f {
-      syntax.Function(_, name, _, syntax.Attributes(_, _, _, syntax.Deprecated(message)), _, _, _) -> dict.insert(acc, headers.qualify(owner, name), message)
+      syntax.Function(_, name, _, syntax.Attributes(_, _, _, syntax.Metadata(_, _, syntax.Deprecated(message))), _, _, _) -> dict.insert(acc, headers.qualify(owner, name), message)
       _ -> acc
     } })
   } } })
@@ -274,7 +283,7 @@ pub fn deprecations(modules: List(syntax.Module)) -> Dict(String, String) {
 // shadowing and annotations are still available, but specialization cannot
 // cause a warning to be reported more than once.
 pub fn warnings(messages: Dict(String, String), m: syntax.Module) -> List(Warning) {
-  case m { syntax.Module(owner, imports, data, functions) -> case headers.scope(owner, imports) {
+  case m { syntax.Module(owner, imports, data, functions, _) -> case headers.scope(owner, imports) {
     Error(_) -> []
     Ok(scope) -> {
       let ctx = Context(scope, spans.read(""), owner, Warnings(messages))
@@ -328,22 +337,27 @@ pub fn locals(f: syntax.Function, marker: String) -> List(String) {
   } }
 }
 
-fn definition(layout: spans.Layout, at: syntax.Loc, id: String, name: String, kind: Int, t: core.Ty) -> Site {
+fn definition(layout: spans.Layout, at: syntax.Loc, id: String, name: String, kind: Int, t: core.Ty, doc: String) -> Site {
   let selection = spans.name(layout, at, name)
-  Site(id, selection, Definition(name, kind, spans.extent(layout, at, selection), spans.docs(layout, at), False), t, dict.new())
+  Site(id, selection, Definition(name, kind, spans.extent(layout, at, selection), doc, False), t, dict.new())
 }
 
 fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved) -> File {
-  case solved_types { check.Solved(index, saved) -> case m { syntax.Module(owner, imports, data, functions) -> {
+  case solved_types { check.Solved(index, saved) -> case m { syntax.Module(owner, imports, data, functions, comments) -> {
     let layout = spans.read(text)
     let scope = case headers.scope(owner, imports) { Ok(s) -> s _ -> headers.Scope(owner, dict.new()) }
     let ctx = Context(scope, layout, "", Typed(dict.new()))
-    let types = list.fold(data, [], fn(acc, d) { case d { syntax.Data(at, name, _, _, variants, alias) -> {
+    let zero = spans.Span(0, 0, 0, 0)
+    let module = Site(string.append(owner, "."), zero, Definition(owner, 2, zero, comments, False), unknown(), dict.new())
+    let modules = list.fold(imports, [module], fn(acc, item) { case item { syntax.Import(at, path, _, _) ->
+      [Site(string.append(path, "."), spans.qualifier(layout, at, path), Read, unknown(), dict.new()), ..acc]
+    } })
+    let types = list.fold(data, modules, fn(acc, d) { case d { syntax.Data(at, name, info, _, variants, alias) -> {
       let id = headers.qualify(owner, name)
       let ty = core.Con(id, [])
-      let decl = definition(layout, at, string.append(":", id), name, 10, ty)
-      list.fold(variants, annotation(ctx, [decl, ..acc], alias), fn(sites, v) { case v { syntax.Variant(loc, tag, fields, _, _) -> {
-        let ctor = definition(layout, loc, headers.qualify(owner, tag), tag, 22, ty)
+      let decl = definition(layout, at, string.append(":", id), name, 10, ty, info.metadata.docs)
+      list.fold(variants, annotation(ctx, [decl, ..acc], alias), fn(sites, v) { case v { syntax.Variant(loc, tag, fields, _, meta) -> {
+        let ctor = definition(layout, loc, headers.qualify(owner, tag), tag, 22, ty, meta.docs)
         list.fold(fields, [ctor, ..sites], fn(a, x) { ref(ctx, a, x) })
       } } })
     } } })
@@ -364,8 +378,8 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
       let table = case fun { Ok(f) -> case live.function(f) { core.Fun(_, _, _, x) -> solved(empty, x) } _ -> empty }
       let local = Context(scope, layout, id, Typed(table))
       let decl = case attrs {
-        syntax.Attributes(_, _, syntax.Constant, _) -> definition(layout, at, id, name, 14, case ty { core.Fn([], out) -> out _ -> ty })
-        _ -> definition(layout, at, id, name, 12, ty)
+        syntax.Attributes(_, _, syntax.Constant, meta) -> definition(layout, at, id, name, 14, case ty { core.Fn([], out) -> out _ -> ty }, meta.docs)
+        _ -> definition(layout, at, id, name, 12, ty, attrs.metadata.docs)
       }
       let start = Scope(dict.new(), annotation(local, [decl, ..acc], ret))
       let ts = case ty { core.Fn(args, _) -> args _ -> [] }
@@ -394,13 +408,13 @@ pub fn project(root: String, cache: editor.Cache, stdlib: List(syntax.Module), p
   let docs = editor.documents(cache)
   let index = editor.declarations(cache, docs, stdlib)
   let current = list.fold(docs, dict.new(), fn(acc, d) { case d {
-    editor.Document(_, _, syntax.Module(name, _, _, _)) -> dict.insert(acc, name, d)
+    editor.Document(_, _, syntax.Module(name, _, _, _, _)) -> dict.insert(acc, name, d)
   } })
   let kept = case previous {
     Ok(Snapshot(_, old, prior, Ok(_), files)) -> case index {
       Error(_) -> []
       Ok(_) -> {
-        let changes = list.fold(old, [], fn(acc, d) { case d { editor.Document(_, text, syntax.Module(name, _, _, _)) ->
+        let changes = list.fold(old, [], fn(acc, d) { case d { editor.Document(_, text, syntax.Module(name, _, _, _, _)) ->
           case dict.get(current, name) {
             Ok(editor.Document(_, next, _)) -> case text == next { True -> acc False -> [name, ..acc] }
             _ -> [name, ..acc]
@@ -408,7 +422,7 @@ pub fn project(root: String, cache: editor.Cache, stdlib: List(syntax.Module), p
         } })
         // A new file can satisfy an import that previously failed.
         let modules = list.map(docs, fn(d) { case d { editor.Document(_, _, m) -> m } })
-        let added = list.fold(modules, changes, fn(acc, m) { case m { syntax.Module(name, _, _, _) ->
+        let added = list.fold(modules, changes, fn(acc, m) { case m { syntax.Module(name, _, _, _, _) ->
           case dict.get(prior, name) { Ok(_) -> acc _ -> [name, ..acc] }
         } })
         let dirty = editor.affected(modules, added)
@@ -447,7 +461,7 @@ pub fn load(snapshot: Snapshot, owner: String) -> Snapshot {
 pub fn search(snapshot: Snapshot, owner: String) -> Snapshot {
   case snapshot { Snapshot(root, docs, current, index, files) -> {
     let ready = list.fold(files, set.new(), fn(acc, f) { case f { File(_, name, _, _) -> set.insert(acc, name) } })
-    let complete = list.fold(docs, files, fn(acc, d) { case d { editor.Document(_, _, syntax.Module(name, imports, _, _)) -> case set.contains(ready, name) {
+    let complete = list.fold(docs, files, fn(acc, d) { case d { editor.Document(_, _, syntax.Module(name, imports, _, _, _)) -> case set.contains(ready, name) {
       True -> acc
       False -> case case owner {
         "" -> True
@@ -468,7 +482,7 @@ pub fn search(snapshot: Snapshot, owner: String) -> Snapshot {
   }
   case checked {
     Error(_) -> []
-    Ok(env) -> list.fold(modules, [], fn(acc, m) { case m { syntax.Module(owner, _, _, _) -> {
+    Ok(env) -> list.fold(modules, [], fn(acc, m) { case m { syntax.Module(owner, _, _, _, _) -> {
       let source = path.join(path.join(root, "src"), string.append(path.basename(owner), ".fl"))
       case fs.read(source) {
         Ok(data) -> case bytes.to_string(data) { Ok(text) -> [file(editor_path.encode(source), text, m, env), ..acc] _ -> acc }

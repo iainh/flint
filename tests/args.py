@@ -17,15 +17,17 @@ class Args(unittest.TestCase):
         self.main = self.project / 'src/main.fl'
         self.main.parent.mkdir()
         self.main.write_text('''import flint/args
+import flint/process
 @native_only @no_suspend
-pub fn main() -> Int {
-  case args.matches("--release") {
+pub fn main() {
+  let status = case args.matches("--release") {
     True -> 11
     False -> case args.matches("") {
       True -> 12
       False -> case args.matches("café * $HOME") { True -> 13 False -> 14 }
     }
   }
+  process.set_exit_status(status)
 }
 ''')
 
@@ -43,9 +45,10 @@ pub fn main() -> Int {
         # proc_pid_cmdline(5): read the NUL-separated argv after exec while
         # the program waits on stdin. matches alone can't prove argument order.
         self.main.write_text('''import flint/io
-pub fn main() -> Int {
+import flint/process
+pub fn main() {
   io.println("ready")
-  case io.read_line() { Ok(_) -> 1 Error(_) -> 0 }
+  process.set_exit_status(case io.read_line() { Ok(_) -> 1 Error(_) -> 0 })
 }
 ''')
         args = ['one two', '', '--', '--release', 'last']
@@ -72,8 +75,9 @@ pub fn main() -> Int {
 
     def test_non_utf8_argument(self):
         self.main.write_text('''import flint/args
-@native_only pub fn main() -> Int {
-  case args.all() { Ok(_) -> 0 Error(_) -> 17 }
+import flint/process
+@native_only pub fn main() {
+  process.set_exit_status(case args.all() { Ok(_) -> 0 Error(_) -> 17 })
 }
 ''')
         for flags in ([], ['--release']):

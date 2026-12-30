@@ -1,6 +1,7 @@
 import flint/int
 import flint/io
 import flint/list
+import flint/process
 import flint/result
 import flint/string
 import sqlite
@@ -27,9 +28,10 @@ fn report(rows: List(Int)) -> String {
 }
 
 @native_only @no_suspend
-pub fn main() -> Int {
-  case amounts() {
+pub fn main() -> Nil {
+  let status = case amounts() {
     Ok(rows) -> { io.println(report(rows)) 0 }
     Error(_) -> { io.println_error("could not read sales") 1 }
   }
+  process.set_exit_status(status)
 }

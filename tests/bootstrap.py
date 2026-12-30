@@ -201,7 +201,7 @@ pub fn main() -> Int {
   }
 }
 ''')
-        cases = [(b'', 17, b'', b''),
+        cases = [(b'', 0, b'', b''),
                  (b'panic\n', 70, b'', b'src/main.fl:5: panic: `panic` expression evaluated.\n'),
                  (b'todo\n', 70, b'reason\n', b'src/main.fl:6: todo: not finished\n'),
                  (b'empty\n', 70, b'', b'src/main.fl:7: panic\n')]
@@ -227,6 +227,32 @@ pub fn main() -> Int {
             with self.subTest(compiler=compiler):
                 self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
         self.invoke(project, FLINT, 'interpret')
+
+    def test_main_result(self):
+        project = self.project()
+        for source, status in [
+            ('pub fn main() { 97 }', 0),
+            ('pub fn main() { [] } fn typed() -> List(Int) { main() }', 0),
+            ('pub fn main() { fn(x) { x } }', 0),
+            ('import flint/process pub fn main() { '
+             'process.set_exit_status(3) process.set_exit_status(269) '
+             'Ok(["a" <> "b"]) }', 13),
+        ]:
+            (project / 'src/main.fl').write_text(source)
+            for compiler in (FLINT, FRONT):
+                with self.subTest(compiler=compiler, source=source):
+                    self.build(compiler, project, 'probe', [(b'', status, b'', b'')])
+            self.invoke(project, FLINT, 'interpret', status=status)
+
+    def test_language_semantics(self):
+        project = self.project()
+        for name in ('calls', 'patterns'):
+            shutil.copy(ROOT / f'tests/semantics_{name}.fl', project / 'src/main.fl')
+            for compiler in (FLINT, FRONT):
+                with self.subTest(compiler=compiler, name=name):
+                    self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
+            if name == 'patterns':
+                self.invoke(project, FLINT, 'interpret')
 
     def test_portable_library(self):
         # Build one client so every module sees the same import graph and
@@ -356,14 +382,15 @@ pub fn main() -> Int {
   let wrap = box.new
   assert b == wrap(7)
   assert case box.Red { box.Red -> True box.Green -> False }
-  box.read(b)
+  assert box.read(b) == 7
+  0
 }
 ''')
                 warning = self.invoke(project, compiler, command).stderr
                 self.assertIn(b'src/main.fl:3:', warning)
                 self.assertEqual(warning.count(b'Use new instead'), 1, warning)
                 self.assertEqual(warning.count(b'Use Green'), 2, warning)
-                self.build(compiler, project, 'probe', [(b'', 7, b'', b'')])
+                self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
             for expr in ('box.Wrap(2)', 'b.value', 'box.Wrap(..b, value: 2)',
                          'case b { box.Wrap(x) -> x }'):
                 with self.subTest(compiler=compiler, expr=expr):
@@ -629,8 +656,8 @@ pub fn main() -> Nil { io.println(pick(True, 5)) io.println(pick(False, 5)) }
         # A block nests one let per statement in Core. Check that no pass
         # needs a stack frame for each, or rescans the rest of the block.
         many = 'pub fn main() -> Int { ' + '1 ' * 100_000 + '0 }\n'
-        live = 'pub fn main() -> Int {\n' + ''.join(f'let a{i} = {i}\n' for i in range(500))
-        live += ''.join(f'let b{i} = a{i} + 1\n' for i in range(500)) + 'b499 % 7 }\n'
+        live = 'import flint/process pub fn main() {\n' + ''.join(f'let a{i} = {i}\n' for i in range(500))
+        live += ''.join(f'let b{i} = a{i} + 1\n' for i in range(500)) + 'process.set_exit_status(b499 % 7) }\n'
         for source, status in [(many, 0), (live, 500 % 7)]:
             with self.subTest(source=source[:40]):
                 project = self.project()
@@ -688,6 +715,23 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
             ('fn f(x: Bool) { case x { True() -> 1 _ -> 0 } }' + end, b'unknown name'),
             ('fn f() { case Nil { Nil -> 1 _ -> 0 } }' + end, b'unreachable case arm'),
             ('fn main() -> Int { 0 }', b'pub fn main'),
+            ('pub fn main(x) { x }', b'pub fn main'),
+            ('@internal fn f() { 1 }' + end, b'@internal requires a public declaration'),
+            ('@internal @internal pub const c = 1' + end, b'invalid or repeated'),
+            ('pub fn main() { let test = 1 0 }', b'expected a name'),
+            ('pub fn main() { let _ignored = 1 _ignored }', b'unknown name'),
+            ('fn f(_x) { _x }' + end, b'unknown name'),
+            ('fn once(k: fn(Int) -> Int) { k(1) } pub fn main() { use <- once 42 }', b'arity'),
+            ('fn once(k: fn(Int) -> Int) { k(1) } pub fn main() { use x: String <- once 42 }', b'type mismatch'),
+            ('fn once(k: fn(Int) -> Int) { k(1) } pub fn main() { { use x <- once x } x }', b'unknown name'),
+            ('fn flag(k: fn(Bool) -> Int) { k(True) } pub fn main() { use True <- flag 1 }', b'non-exhaustive'),
+            ('fn one(x: Int) { x } pub fn main() { 1 |> one(1) }', b'not callable'),
+            ('pub fn main() { 1 |> fn(x, y) { x } }', b'expects 2 arguments'),
+            ('fn f(x: String) { case x { "a" as h <> h -> 1 _ -> 0 } }' + end, b'duplicate binding'),
+            ('fn f(x: String) { case x { "a" <> _ -> 1 "ab" <> _ -> 2 _ -> 0 } }' + end, b'unreachable case arm'),
+            ('fn f(n: Int) { case n { _ if [n + 1] == [1] -> 1 _ -> 0 } }' + end, b'invalid case guard'),
+            ('fn f(n: Int) { case n { 1 -> 1 0x1 -> 2 _ -> 0 } }' + end, b'unreachable case arm'),
+            ('fn f(b: Bool) { case b, b { True, _ -> 1 False, False -> 2 _, False -> 3 _, _ -> 4 } }' + end, b'unreachable case arm'),
             ('fn plus_one(x) { x + 1 } pub fn main() -> Int { plus_one("x") }', b'type mismatch'),
             ('pub fn main() -> Int { case True { False -> 1 } }', b'non-exhaustive'),
             ('pub fn main() -> Int { echo 2 as False }', b'type mismatch'),

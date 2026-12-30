@@ -80,9 +80,9 @@ static void report(const char *name, Counts row) {
 }
 
 // runtime.c's main sets up args before calling the generated entry point.
-Word __real_fl_main(void);
-Word __wrap_fl_main(void) {
-    Word status = __real_fl_main();
+Word __real_fl_entry(void);
+Word __wrap_fl_entry(void) {
+    Word result = __real_fl_entry();
 #define REPORT(name) report(#name, by_##name)
     REPORT(malloc);
     REPORT(calloc);
@@ -101,5 +101,5 @@ Word __wrap_fl_main(void) {
     REPORT(fl_drop);
     REPORT(fl_str_eq);
     report("other", other);
-    return status;
+    return result;
 }

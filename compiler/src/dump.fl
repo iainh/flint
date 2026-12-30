@@ -135,6 +135,7 @@ fn expr(w: writer.Writer, e: syntax.Expr) -> writer.Writer {
     syntax.Text(loc, s) -> close(start(w, "string", loc, s))
     syntax.Name(loc, name) -> close(start(w, "name", loc, name))
     syntax.Call(_, "label$", [syntax.Text(_, key), x]) -> expr(label(w, key), x)
+    syntax.Call(_, "pipe$", [x]) -> expr(w, x)
     syntax.Call(_, "implicit$", [x]) -> expr(label(w, "|>"), x)
     syntax.Call(_, "spread$", [x]) -> expr(label(w, ".."), x)
     syntax.Call(loc, "field$", [x, syntax.Text(_, key)]) -> start(w, "call", loc, string.append("access$", key)) |> expr(x) |> close()
@@ -184,7 +185,7 @@ fn declaration(w: writer.Writer, f: syntax.Function) -> writer.Writer {
 pub fn trees(w: writer.Writer, modules: List(syntax.Module)) -> writer.Writer {
   list.fold(modules, w, fn(acc, m) {
     case m {
-      syntax.Module(name, imports, types, functions) -> {
+      syntax.Module(name, imports, types, functions, _) -> {
         let head = list.fold(imports, record(acc, "module", 1, 1, name), fn(out, imp) {
           case imp { syntax.Import(loc, path, _, _) -> close(start(out, "import", loc, path)) }
         })

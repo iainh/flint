@@ -321,9 +321,9 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
         True -> case dict.get(data, id) {
           Ok(_) -> Error(issue(scope, at, string.append("duplicate type: ", name)))
           Error(_) -> {
-            use _ <- result.try(case status {
+            use _ <- result.try(case status.deprecation {
               syntax.Current -> Ok(Nil)
-              syntax.Deprecated(_) -> case list.find(tags, fn(v: syntax.Variant) { v.deprecation != syntax.Current }) {
+              syntax.Deprecated(_) -> case list.find(tags, fn(v: syntax.Variant) { v.metadata.deprecation != syntax.Current }) {
                 Ok(syntax.Variant(loc, _, _, _, _)) -> Error(issue(scope, loc, "custom type already deprecated"))
                 Error(_) -> Ok(Nil)
               }
@@ -384,7 +384,7 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
 fn collect(index: Index, modules: List(syntax.Module), first: Bool) -> Result(Index, String) {
   case modules {
     [] -> Ok(index)
-    [syntax.Module(name, items, types, functions), ..rest] -> {
+    [syntax.Module(name, items, types, functions, _), ..rest] -> {
       use env <- result.try(scope(name, items))
       use next <- result.try(declarations(index, env, types, functions, first))
       case first {
@@ -428,7 +428,7 @@ pub fn extend(base: Index, modules: List(syntax.Module)) -> Result(Index, String
   use complete <- result.try(collect(index, modules, False))
   // Check even unused selections once all declarations are available.
   use _ <- result.try(list.fold(modules, Ok(Nil), fn(acc, m) { case m {
-    syntax.Module(owner, imports, _, _) -> list.fold(imports, acc, fn(result_so_far, i) { case i {
+    syntax.Module(owner, imports, _, _, _) -> list.fold(imports, acc, fn(result_so_far, i) { case i {
       syntax.Import(_, _, _, []) -> result_so_far
       syntax.Import(_, path, _, members) -> {
         use _ <- result.try(result_so_far)

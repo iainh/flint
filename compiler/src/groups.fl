@@ -79,7 +79,7 @@ fn visit(graph: Dict(String, List(String)), walk: Walk, name: String) -> Walk {
 // Only imports with holes in their public interface need a body check
 // before their callers. Navigation can leave all other modules lazy.
 fn inferred(m: syntax.Module) -> Bool {
-  case m { syntax.Module(_, _, _, items) -> list.fold(items, False, fn(found, f) { case f {
+  case m { syntax.Module(_, _, _, items, _) -> list.fold(items, False, fn(found, f) { case f {
     syntax.Function(_, _, True, _, _, syntax.Inferred, _) -> True
     syntax.Function(_, _, True, _, ps, _, _) -> list.fold(ps, found, fn(acc, p) { case p {
       syntax.Param(_, _, _, _, syntax.Inferred, _) -> True _ -> acc
@@ -91,13 +91,13 @@ fn inferred(m: syntax.Module) -> Bool {
 pub fn modules(items: List(syntax.Module), partial: Bool) -> List(syntax.Module) {
   let pending = case partial { True -> list.filter(items, inferred) False -> items }
   let by_name = list.fold(pending, dict.new(), fn(acc, m) {
-    case m { syntax.Module(name, _, _, _) -> dict.insert(acc, name, m) }
+    case m { syntax.Module(name, _, _, _, _) -> dict.insert(acc, name, m) }
   })
   let graph = list.fold(pending, dict.new(), fn(acc, m) { case m {
-    syntax.Module(name, imports, _, _) -> dict.insert(acc, name, list.map(imports, fn(i) { case i { syntax.Import(_, n, _, _) -> n } }))
+    syntax.Module(name, imports, _, _, _) -> dict.insert(acc, name, list.map(imports, fn(i) { case i { syntax.Import(_, n, _, _) -> n } }))
   } })
   let pass = list.fold(pending, Walk(set.new(), []), fn(w, m) {
-    case m { syntax.Module(name, _, _, _) -> visit(graph, w, name) }
+    case m { syntax.Module(name, _, _, _, _) -> visit(graph, w, name) }
   })
   case pass { Walk(_, roots) -> list.fold(roots, [], fn(acc, id) {
     case dict.get(by_name, id) { Ok(m) -> [m, ..acc] Error(_) -> acc }

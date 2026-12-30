@@ -1,5 +1,10 @@
 import flint/bytes
 
+// Set the low eight bits returned to the shell after main finishes. Unlike
+// exiting immediately, this lets scopes join workers and release resources.
+@no_suspend
+pub fn set_exit_status(code: Int) -> Nil {}
+
 // Exit code or negative signal number, then standard output and standard error.
 pub type Output { Output(Int, bytes.Bytes, bytes.Bytes) }
 

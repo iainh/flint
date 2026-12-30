@@ -18,7 +18,7 @@ pub fn parse(file: source.Source) -> Result(syntax.Module, String) {
         True -> Error(string.append(path, ":1:1: reserved module prefix flint/"))
         False -> case string.starts_with(name, "c/") {
           True -> Error(string.append(path, ":1:1: reserved module prefix c/"))
-          False -> case parse_items(lexer.scan(data), name, [], [], [], [], False) {
+          False -> case parse_items(lexer.scan(data), name, [], [], [], [], False, lexer.documentation(data)) {
             Ok(tree) -> Ok(tree)
             Error(issue) -> Error(syntax.diagnostic(path, issue))
           }
@@ -31,9 +31,9 @@ pub fn parse(file: source.Source) -> Result(syntax.Module, String) {
 // Only navigation may skip a broken declaration. Resume at a declaration
 // keyword, never at an anonymous fn or inside a string or comment.
 pub fn recover(name: String, data: bytes.Bytes) -> syntax.Module {
-  case parse_items(lexer.scan(data), name, [], [], [], [], True) {
+  case parse_items(lexer.scan(data), name, [], [], [], [], True, lexer.documentation(data)) {
     Ok(m) -> m
-    Error(_) -> syntax.Module(name, [], [], [])
+    Error(_) -> syntax.Module(name, [], [], [], "")
   }
 }
 
@@ -53,25 +53,25 @@ fn resume(ts: lexer.Cursor) -> lexer.Cursor {
 
 type Item { Import(syntax.Import) Data(syntax.Data) Function(syntax.Function) }
 fn parse_items(ts: lexer.Cursor, name: String, tasks: List(syntax.Import), imports: List(syntax.Import),
-               data: List(syntax.Data), functions: List(syntax.Function), tolerant: Bool) -> Result(syntax.Module, syntax.Problem) {
+               data: List(syntax.Data), functions: List(syntax.Function), tolerant: Bool, docs: lexer.Docs) -> Result(syntax.Module, syntax.Problem) {
   case ts {
     lexer.Stopped(lexer.Token("error", reason, l, c, _)) -> case tolerant {
       False -> Error(syntax.Problem(l, c, reason))
-      True -> Ok(syntax.Module(name, list.reverse(imports), list.reverse(data), list.reverse(functions)))
+      True -> Ok(syntax.Module(name, list.reverse(imports), list.reverse(data), list.reverse(functions), docs.module))
     }
-    lexer.Stopped(_) -> Ok(syntax.Module(name, list.reverse(imports), list.reverse(data), list.reverse(functions)))
-    _ -> case declaration(ts, name, tasks) {
+    lexer.Stopped(_) -> Ok(syntax.Module(name, list.reverse(imports), list.reverse(data), list.reverse(functions), docs.module))
+    _ -> case declaration(ts, name, tasks, docs) {
       Error(e) -> case tolerant {
         False -> Error(e)
-        True -> parse_items(resume(syntax.rest(ts)), name, tasks, imports, data, functions, True)
+        True -> parse_items(resume(syntax.rest(ts)), name, tasks, imports, data, functions, True, docs)
       }
       Ok(syntax.Parsed(item, tail)) -> case item {
         Import(i) -> {
           let enabled = case i { syntax.Import(_, "flint/task", _, _) -> [i, ..tasks] _ -> tasks }
-          parse_items(tail, name, enabled, [i, ..imports], data, functions, tolerant)
+          parse_items(tail, name, enabled, [i, ..imports], data, functions, tolerant, docs)
         }
-        Data(d) -> parse_items(tail, name, tasks, imports, [d, ..data], functions, tolerant)
-        Function(f) -> parse_items(tail, name, tasks, imports, data, [f, ..functions], tolerant)
+        Data(d) -> parse_items(tail, name, tasks, imports, [d, ..data], functions, tolerant, docs)
+        Function(f) -> parse_items(tail, name, tasks, imports, data, [f, ..functions], tolerant, docs)
       }
     }
   }
@@ -116,7 +116,7 @@ fn members(ts: lexer.Cursor, acc: List(syntax.Member)) -> Result(syntax.Many(syn
   }
 }
 
-fn constant(ts: lexer.Cursor, tasks: List(syntax.Import), public: Bool, status: syntax.Deprecation) -> Result(syntax.Parsed(Item), syntax.Problem) {
+fn constant(ts: lexer.Cursor, tasks: List(syntax.Import), public: Bool, status: syntax.Metadata) -> Result(syntax.Parsed(Item), syntax.Problem) {
   let name = syntax.text(ts)
   case syntax.kind(ts) == "name" && literal.binding(name) && !string.starts_with(name, "_") {
     True -> {
@@ -137,7 +137,7 @@ fn constant(ts: lexer.Cursor, tasks: List(syntax.Import), public: Bool, status: 
   }
 }
 
-fn declaration(ts: lexer.Cursor, name: String, tasks: List(syntax.Import)) -> Result(syntax.Parsed(Item), syntax.Problem) {
+fn declaration(ts: lexer.Cursor, name: String, tasks: List(syntax.Import), docs: lexer.Docs) -> Result(syntax.Parsed(Item), syntax.Problem) {
   case syntax.peek(ts) {
     lexer.Token(_, "import", _, _, _) -> {
       let start = syntax.rest(ts)
@@ -158,10 +158,14 @@ fn declaration(ts: lexer.Cursor, name: String, tasks: List(syntax.Import)) -> Re
         }
       }
     }
-    _ -> case types.attributes(ts, True) {
+    _ -> case types.attributes(ts, docs) {
       Error(e) -> Error(e)
       Ok(syntax.Parsed(attrs, after)) -> {
         let public = syntax.text(after) == "pub"
+        use _ <- result.try(case attrs.metadata.internal && !public {
+          True -> Error(syntax.problem(ts, "@internal requires a public declaration"))
+          False -> Ok(Nil)
+        })
         let start = case public { True -> syntax.rest(after) False -> after }
         case syntax.text(start) {
           "const" | "type" | "opaque" -> case attrs {
@@ -170,7 +174,7 @@ fn declaration(ts: lexer.Cursor, name: String, tasks: List(syntax.Import)) -> Re
               keyword -> {
                 let hidden = keyword == "opaque"
                 use next <- result.try(syntax.expect(case hidden { True -> syntax.rest(start) False -> start }, "type"))
-                use parsed <- result.try(types.declaration(next, syntax.TypeInfo(public, hidden, status)))
+                use parsed <- result.try(types.declaration(next, syntax.TypeInfo(public, hidden, status), docs))
                 case parsed { syntax.Parsed(item, tail) -> Ok(syntax.Parsed(Data(item), tail)) }
               }
             }
@@ -189,9 +193,9 @@ fn declaration(ts: lexer.Cursor, name: String, tasks: List(syntax.Import)) -> Re
 
 // parse rejects the reserved prefix before reaching declarations. Only
 // the compiler's own library loader can enable public runtime stubs.
-pub fn library(name: String, ts: lexer.Cursor) -> Result(syntax.Module, String) {
+pub fn library(name: String, data: bytes.Bytes) -> Result(syntax.Module, String) {
   let id = string.append("flint/", name)
-  case parse_items(ts, id, [], [], [], [], False) {
+  case parse_items(lexer.scan(data), id, [], [], [], [], False, lexer.documentation(data)) {
     Ok(tree) -> Ok(tree)
     Error(issue) -> Error(syntax.diagnostic(id, issue))
   }
@@ -271,6 +275,7 @@ fn depth(e: syntax.Expr, level: Int) -> Depth {
 fn arguments(args: List(syntax.Expr), level: Int) -> Depth {
   case args {
     [] -> WithinLimit
+    [syntax.Call(_, "pipe$", [input]), ..rest] -> arguments([input, ..rest], level)
     [arg, ..rest] -> case depth(arg, level) {
       WithinLimit -> arguments(rest, level)
       problem -> problem

@@ -212,7 +212,7 @@ pub fn collect(files: List(navigation.File), uri: String, file: String, text: St
             Invalid -> []
             w -> case parser.parse(source.Source(file, data)) {
               Error(_) -> []
-              Ok(syntax.Module(_, _, _, functions)) -> case selectable(w, functions) {
+              Ok(syntax.Module(_, _, _, functions, _)) -> case selectable(w, functions) {
                 False -> []
                 True -> list.fold(files, [], fn(acc, f) { case f { navigation.File(path, _, sites, _) -> case path == uri {
                   True -> edits(sites, uri, text, selection, value) False -> acc

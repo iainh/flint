@@ -1,5 +1,6 @@
 import flint/int
 import flint/io
+import flint/process
 import flint/result
 import sqlite
 
@@ -42,12 +43,13 @@ fn show(id: Int) -> Int {
 }
 
 @native_only @no_suspend
-pub fn main() -> Int {
-  case io.read_line() {
+pub fn main() -> Nil {
+  let status = case io.read_line() {
     Ok(line) -> case int.parse(line) {
       Ok(id) -> show(id)
       Error(_) -> { io.println_error("invalid input") 1 }
     }
     Error(_) -> { io.println_error("invalid input") 1 }
   }
+  process.set_exit_status(status)
 }

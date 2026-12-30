@@ -1,5 +1,6 @@
 import flint/array
 import flint/dict
+import flint/process
 import flint/set
 import raylib
 
@@ -42,14 +43,13 @@ fn loop(current: Board, history: List(Board), depth: Int) -> Nil {
 }
 
 @native_only
-pub fn main() -> Int {
+pub fn main() -> Nil {
   case raylib.ray_open() {
-    False -> 1
+    False -> process.set_exit_status(1)
     True -> {
       let board = Board(dict.new(), set.new(), array.new(48, 0))
       loop(board, [], 0)
       raylib.ray_close()
-      0
     }
   }
 }

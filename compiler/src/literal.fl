@@ -205,12 +205,12 @@ pub fn bit_options(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, parse: Par
     let flags = scale + encoding + case order { "little" | "native" -> 512 _ -> 0 } + case sign { "signed" -> 1024 _ -> 0 }
     let sized = case size { Ok(_) -> True _ -> False }
     let reason = case True {
-      _ if !matching && (sign != "" || name == "bytes") -> "signedness and bytes are only allowed in bit array patterns"
+      _ if !matching && { sign != "" || name == "bytes" } -> "signedness and bytes are only allowed in bit array patterns"
       _ if sign != "" && kind != "int" -> "only integer segments allow signedness"
       _ if order != "" && kind != "int" && kind != "float" && encoding == 0 -> "invalid endianness for bit array segment"
       _ if unit != 0 && !sized -> "bit array unit requires a size"
       _ if matching && kind == "string" && default != "string" -> "UTF string patterns require a string literal"
-      _ if sized && (kind == "string" || kind == "codepoint") -> "UTF segments cannot have a size"
+      _ if sized && { kind == "string" || kind == "codepoint" } -> "UTF segments cannot have a size"
       _ -> ""
     }
     case reason {
@@ -297,6 +297,12 @@ pub fn binding(name: String) -> Bool {
   case c < 65 { True -> True False -> c > 90 }
 }
 
+// Keep the source spelling in tokens for editors. A named discard has no
+// identity during checking or ownership analysis, just like a bare _.
+pub fn binding_name(name: String) -> String {
+  case string.starts_with(name, "_") { True -> "_" False -> name }
+}
+
 fn atom(ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
   case depth >= 256 {
     True -> Error(syntax.problem(ts, "nesting too deep"))
@@ -313,14 +319,25 @@ fn atom(ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(
         Ok(syntax.Parsed(s, tail)) -> {
           let at = syntax.Loc(l, c)
           let literal = syntax.PString(at, s)
-          case syntax.text(tail) {
+          let alias = syntax.rest(tail)
+          let named = syntax.text(tail) == "as" && syntax.text(syntax.rest(alias)) == "<>"
+          let op = case named { True -> syntax.rest(alias) False -> tail }
+          case syntax.text(op) {
             "<>" -> {
-              let next = syntax.rest(tail)
+              let next = syntax.rest(op)
+              use left <- result.try(case named {
+                False -> Ok([])
+                True -> case syntax.kind(alias) == "name" && binding(syntax.text(alias)) && !string.starts_with(syntax.text(alias), "_") {
+                  True -> Ok([syntax.PName(syntax.loc(alias), syntax.text(alias))])
+                  False -> Error(syntax.problem(alias, "invalid alias"))
+                }
+              })
               case syntax.kind(next) {
                 "name" -> {
-                  let suffix = syntax.PName(syntax.loc(next), syntax.text(next))
+                  let name = case string.starts_with(syntax.text(next), "_") { True -> "_" False -> syntax.text(next) }
+                  let suffix = syntax.PName(syntax.loc(next), name)
                   case binding(syntax.text(next)) {
-                    True -> Ok(syntax.Parsed(syntax.Constructor(at, "Prefix$", [literal, suffix]), syntax.rest(next)))
+                    True -> Ok(syntax.Parsed(syntax.Constructor(at, "Prefix$", [literal, suffix, ..left]), syntax.rest(next)))
                     False -> Error(syntax.problem(next, "invalid suffix binding"))
                   }
                 }
@@ -340,7 +357,7 @@ fn atom(ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(
             use args <- result.try(fields(syntax.rest(tail), depth + 1, [], True, parse))
             case args { syntax.Many(nodes, rest) -> Ok(syntax.Parsed(syntax.Constructor(syntax.loc(ts), name, nodes), rest)) }
           }
-          _ -> Ok(syntax.Parsed(syntax.PName(syntax.loc(ts), name), tail))
+          _ -> Ok(syntax.Parsed(syntax.PName(syntax.loc(ts), binding_name(name)), tail))
         }
       }
     }

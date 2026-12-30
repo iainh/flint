@@ -370,9 +370,9 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 - [x] Infer omitted public parameters and returns, including recursive groups, higher-order functions and unconstrained generic results. Invalidate callers when an inferred interface changes.
 - [x] Support local annotations, type holes, transparent generic aliases and private or public constants. Check constant dependencies, cycles, list spreads, concatenation and function values. A block ending in `let` returns the assigned value.
 - [x] Support record updates in constants alongside record expressions. Preserve field labels in `echo` output.
-- [ ] Match Gleam’s `main` rules. Migrate programs that rely on an integer return value for process status to explicit exit handling. Preserve ownership, worker and C ABI checks.
+- [x] Accept any result from a public, zero-argument `main`. Release the result at the process boundary and use [explicit exit status](src/process.fl) in the compiler and examples.
 - [x] Warn on uses of `@deprecated` functions, constants, types and individual variants in the CLI and editor.
-- [ ] Preserve module and declaration docs (`////`, `///`), implement `@internal` visibility and test reserved names, shadowing and unused discards.
+- [x] Preserve module and declaration docs (`////`, `///`) in [editor hovers](tests/lsp.py), support `@internal` within the project and test reserved names, shadowing and named discards.
 
 ### 3. Implement expressions and observable behaviour
 
@@ -386,15 +386,15 @@ The release target is **19/19 focused examples and 61/63 lesson behaviours** on 
 - [x] Test consistent dictionary hashes, including signed zero and colliding keys.
 - [x] Compare and hash bit arrays by length and contents, including unaligned views and partial bytes.
 - [x] Support declaration labels distinct from parameter names, reordered and shorthand arguments and constructor labels. Check duplicate, unknown and missing arguments. Evaluate reordered arguments in declaration order.
-- [ ] Test anonymous functions, returned functions, `|> echo` and [Gleam’s arity rules](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/type_/pipe.rs). Test side effects at capture creation and invocation.
-- [ ] Complete `use` with bare functions, zero or multiple bindings, annotations and destructuring. Check callback arity and scope. Exercise callbacks invoked zero, once or repeatedly, including escaping closures and nested `use`.
+- [x] Test anonymous functions, returned functions, `|> echo` and [Gleam’s arity rules](https://github.com/gleam-lang/gleam/blob/v1.20.0/compiler-core/src/type_/pipe.rs). [Trace side effects](tests/semantics_calls.fl) at capture creation and invocation.
+- [x] Complete `use` with bare functions, zero or multiple bindings, annotations and destructuring. Check callback arity and scope. Exercise callbacks invoked zero, once or repeatedly, including escaping closures and nested `use`.
 
 ### 4. Complete data types and pattern matching
 
 - [x] Add tuples in types, expressions and patterns, exhaustive `let` destructuring, unnamed list tails, literal string prefixes with suffix bindings, `as` aliases, multiple subjects, alternatives and boolean guards. Require compatible bindings across alternatives. Continue matching after failed guards and exclude guarded rows from coverage.
 - [x] Add nested numeric tuple access, labelled record construction and patterns, rest patterns, field access on known receivers, fields common to variants, variant narrowing and immutable updates. Test generic fields, shorthand, spreads, inaccessible fields and updates that would invalidate the type.
 - [x] Hide opaque constructors, fields and patterns outside the defining module.
-- [ ] Complete named string prefixes, guard expressions and redundant arm diagnostics. Check against Gleam’s positive and negative pattern cases.
+- [x] Support [named string prefixes and guard expressions](tests/semantics_patterns.fl). Diagnose redundant arms, including overlapping prefixes and multiple subjects. Flint treats unreachable arms as errors.
 - [x] Implement bit arrays in expressions, constants and patterns. Cover unaligned segments, concatenation, binary tails, sizes and units, signed integers, floats, byte order, UTF strings and codepoints. [Test dynamic sizes, invalid encodings, truncation, short input and out-of-bounds reads](tests/bit_arrays.fl) on both architectures.
 
 ### 5. Supply the Gleam library surface and define native boundaries

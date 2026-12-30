@@ -159,7 +159,7 @@ fn run(path) {
                 self.compare(self.project, '--tree', False)
         for text in ['import missing', 'import a/', 'fn f(){ "🙂" + }', 'fn f(){ 9223372036854775808 }',
                      'type Box(a,a) { Box(a) }', 'type Box(X) {}', 'type Empty {}', '@bad fn f(){ 1 }',
-                     'fn f(@borrow @borrow x){ x }', 'fn f(){ use x <- y x }', 'fn f(){ let n = }',
+                     'fn f(@borrow @borrow x){ x }', 'fn f(){ use x <- 1 x }', 'fn f(){ let n = }',
                      'fn f(){ case 1 {} }', 'fn f(){ [1, ..x, y] }', 'fn f(){ 1 |> }', 'fn f( { !',
                      'fn f(){ [1, ..] }', 'fn f(xs){ case xs { [1, .., x] -> x } }',
                      '@ex🙂ort', 'fn f(@b&row n) { n }', 'fn f(){ use <- a & }',

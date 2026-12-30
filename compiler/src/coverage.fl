@@ -1,9 +1,10 @@
 import flint/list
+import flint/string
 
 // Maranget (2007), §3, as in src/sema.zig. Keep fields of a pattern
 // together: (True, True) and (False, False) miss both mixed pairs. An
 // open domain (Int or String) needs a default row, regardless of literals.
-pub type Shape { Any Tag(Int, Int, List(Shape)) }
+pub type Shape { Any Tag(Int, Int, List(Shape)) Number(Int) Text(String, Bool) }
 
 fn defaults(row: List(Shape)) -> Bool {
   case row { [] -> True [Any, ..rest] -> defaults(rest) _ -> False }
@@ -32,24 +33,40 @@ fn prepend(args: List(Shape), tail: List(Shape)) -> List(Shape) {
   list.fold_right(args, tail, fn(rest, p) { [p, ..rest] })
 }
 
-fn branches(rows: List(List(Shape)), tag: Int) -> Bool {
-  let wild = fields(rows, tag)
+// A wildcard query must be covered in every branch. A concrete query
+// needs just the rows that include its head, including shorter prefixes.
+fn branches(rows: List(List(Shape)), tag: Int, head: Shape, tail: List(Shape)) -> Bool {
+  let args = case head { Any -> fields(rows, tag) Tag(_, _, xs) -> xs _ -> [] }
+  let wild = case head { Any -> args _ -> list.map(args, fn(_) { Any }) }
   let sub = list.fold(rows, [], fn(acc, row) {
     case row {
       [Any, ..rest] -> [prepend(wild, rest), ..acc]
-      [Tag(i, _, args), ..rest] -> case i == tag { True -> [prepend(args, rest), ..acc] False -> acc }
+      [Tag(i, count, xs), ..rest] -> case count > 0 && i == tag { True -> [prepend(xs, rest), ..acc] False -> acc }
+      [Number(n), ..rest] -> case head { Number(m) if m == n -> [rest, ..acc] _ -> acc }
+      [Text(s, prefix), ..rest] -> case head {
+        Text(t, longer) -> case prefix && string.starts_with(t, s) || !longer && t == s { True -> [rest, ..acc] False -> acc }
+        _ -> acc
+      }
       [] -> acc
     }
   })
-  case exhaustive(sub) { False -> False True -> case tag > 0 { True -> branches(rows, tag - 1) False -> True } }
+  case covers(sub, prepend(args, tail)), head {
+    False, _ -> False
+    True, Any if tag > 0 -> branches(rows, tag - 1, head, tail)
+    True, _ -> True
+  }
 }
 
-pub fn exhaustive(rows: List(List(Shape))) -> Bool {
-  case rows {
-    [] -> False
-    _ -> case list.fold(rows, False, fn(found, row) { case found { True -> True False -> defaults(row) } }) {
+pub fn covers(rows: List(List(Shape)), target: List(Shape)) -> Bool {
+  case rows, target {
+    [], _ -> False
+    _, [] -> True
+    _, [head, ..tail] -> case list.any(rows, defaults) {
       True -> True
-      False -> branches(rows, count(rows) - 1)
+      False -> {
+        let tag = case head { Any -> count(rows) - 1 Tag(i, _, _) -> i _ -> -1 }
+        branches(rows, tag, head, tail)
+      }
     }
   }
 }

@@ -2,6 +2,7 @@ import flint/args
 import flint/int
 import flint/io
 import flint/lookup
+import flint/process
 import flint/string
 
 // The client numbers requests from zero. The server's CPU callback
@@ -35,8 +36,8 @@ fn check(replies: List(lookup.Reply), ok: Int, cancelled: Int, live: Int) -> Int
 }
 
 @native_only
-pub fn main() -> Int {
-  case args.matches("--self-test") {
+pub fn main() -> Nil {
+  let status = case args.matches("--self-test") {
     False -> { io.println_error("usage: lookup --self-test") 2 }
     True -> case lookup.exchange([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 0, user_id) {
       Ok(lookup.Report(replies, live, retries, _)) -> case retries > 0 {
@@ -46,4 +47,5 @@ pub fn main() -> Int {
       _ -> { io.println_error("lookup failed") 1 }
     }
   }
+  process.set_exit_status(status)
 }

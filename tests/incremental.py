@@ -109,7 +109,8 @@ class Incremental(unittest.TestCase):
         cold = self.timed()
         # Check the receipt and its imported functions without tying restart
         # behavior to the number of other functions in each library module.
-        self.assertCountEqual(cold['checked'], cold['generated'])
+        # The process wrapper is generated from main's signature after checking.
+        self.assertCountEqual([*cold['checked'], 'fl_entry'], cold['generated'])
         self.assertTrue({'fl_main', 'fl_main_receipt', 'fl_main_invalid_input', TAX,
                          'fl_0' + b'flint/int'.hex() + '_parse',
                          'fl_0' + b'flint/string'.hex() + '_concat'} <= set(cold['checked']))

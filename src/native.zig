@@ -669,9 +669,10 @@ test "self calls through nested joins swap register and stack arguments and reta
         \\  }
         \\}
         \\fn count(n: Int) -> Int { case n { 0 -> 0 _ -> count(n - 1) + 1 } }
-        \\pub fn main() -> Int { loop(100001, 1, 2, "a", "b", "c", 5, 6, 3, 4) - 3412 + count(3) - 3 }
+        \\pub fn main() -> Nil { assert loop(100001, 1, 2, "a", "b", "c", 5, 6, 3, 4) == 3412 assert count(3) == 3 }
     );
-    const core = try @import("sema.zig").lower(a, &d, &.{main});
+    const modules = try @import("specialize.zig").lower(a, &d, &.{main});
+    const core = try @import("sema.zig").lower(a, &d, modules);
     const owned = try @import("ir.zig").own(a, core);
     try @import("ir.zig").verify(a, owned);
     try std.testing.expectEqual(0, try @import("interpreter.zig").run(std.heap.c_allocator, core));

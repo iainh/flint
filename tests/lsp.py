@@ -307,6 +307,38 @@ class LanguageServer(unittest.TestCase):
                 parts = contents if isinstance(contents, list) else [contents]
                 self.assertIn(expected, '\n'.join(p if isinstance(p, str) else p['value'] for p in parts))
 
+    def test_documentation_hover(self):
+        main, dep = self.src / 'main.fl', self.src / 'price.fl'
+        caller = ('import price as rates\npub fn main() -> Nil {\n'
+                  '  let band: rates.Band = rates.High\n'
+                  '  let total = rates.score(band) + rates.base + rates.extra\n  Nil\n}\n')
+        callee = ('//// Prices in €\n//// Per day.\n'
+                  '/// A tariff.\n@internal pub type Band {\n  /// Peak.\n  High\n}\n'
+                  '@internal\n/// Daily minimum.\npub const base = 1\n'
+                  '/// Detached.\n// Implementation detail.\npub const extra = 0\n'
+                  '/// Compute.\n///\n///   Example.\n@internal\npub fn score(b: Band) -> Int { 2 }\n'
+                  'pub const text = "not docs\n//// inside a string"\n')
+        main.write_text(caller)
+        dep.write_text(callee)
+        self.open(main, 1, caller)
+        self.diagnostics(main, 1)
+
+        def docs(word, occurrence=0):
+            value = self.at('hover', main, token(caller, word, occurrence))['contents']['value']
+            return value.partition('\n\n')[2]
+
+        self.assertEqual(docs('price'), 'Prices in €\nPer day.')
+        self.assertEqual(docs('rates', 1), 'Prices in €\nPer day.')
+        self.assertEqual(docs('Band'), 'A tariff.')
+        self.assertEqual(docs('High'), 'Peak.')
+        self.assertEqual(docs('base'), 'Daily minimum.')
+        self.assertEqual(docs('extra'), '')
+        self.assertEqual(docs('score'), 'Compute.\n\n  Example.')
+        self.open(dep, 1, callee.replace('Prices', 'Costs').replace('Compute.', 'Calculate.'))
+        self.diagnostics(dep, 1)
+        self.assertEqual(docs('price'), 'Costs in €\nPer day.')
+        self.assertEqual(docs('score'), 'Calculate.\n\n  Example.')
+
     def test_index_after_dependency_change(self):
         main, dep = self.src / 'main.fl', self.src / 'price.fl'
         caller = 'import price\npub fn main() -> Int { let rate = price.current() 0 }\n'

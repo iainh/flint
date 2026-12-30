@@ -1,5 +1,6 @@
 import flint/int
 import flint/io
+import flint/process
 import flint/string
 import pricing
 
@@ -16,12 +17,13 @@ fn receipt(amount: Int) -> Int {
   0
 }
 
-pub fn main() -> Int {
-  case io.read_line() {
+pub fn main() -> Nil {
+  let status = case io.read_line() {
     Ok(line) -> case int.parse(line) {
       Ok(amount) -> receipt(amount)
       Error(_) -> invalid_input()
     }
     Error(_) -> invalid_input()
   }
+  process.set_exit_status(status)
 }

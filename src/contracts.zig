@@ -560,6 +560,13 @@ const Frame = struct {
                 }
                 // As in specialize.Body.expr, a local wins over a constructor.
                 const callee = try self.resolve(call.name);
+                if (call.piped) if (callee.signature) |sig| {
+                    if (sig.args.len == call.args.len) {
+                        const factory = try self.a.create(m.Expr);
+                        factory.* = .{ .loc = e.loc, .data = .{ .call = .{ .name = call.name, .args = call.args[1..] } } };
+                        return self.eval(try m.Expr.applyPipe(self.a, call.args[0], factory), expected);
+                    }
+                };
                 if (!callee.local and constructor(call.name)) {
                     const update = call.labels.len != 0 and eq(call.labels[0], "..");
                     const base = if (update) try self.expr(call.args[0], null) else Value{};

@@ -1,0 +1,79 @@
+import flint/bytes
+import flint/fs
+
+type Box { Box(Int) }
+
+fn skip(_callback: fn() -> Int) -> Int { 7 }
+fn once(callback: fn() -> Int) -> Int { callback() }
+fn twice(callback: fn(Int) -> Int) -> Int { callback(1) + callback(2) }
+fn parts(callback: fn(#(Int, Int), Box, Int) -> Int) -> Int {
+  callback(#(1, 2), Box(3), 4)
+}
+fn keep(callback: fn(Int) -> Int) -> fn(Int) -> Int { callback }
+fn saved(offset: Int) -> fn(Int) -> Int {
+  use x <- keep
+  x + offset
+}
+
+fn sub(a: Int, b: Int) -> Int { a - b }
+fn scale(by factor: Int) -> fn(Int) -> Int { fn(x) { x * factor } }
+fn increment() -> fn(Int) -> Int { fn(x) { x + 1 } }
+
+fn mark(path: String, tag: String, value: Int) -> Int {
+  let assert Ok(data) = fs.read(path)
+  let assert Ok(previous) = bytes.to_string(data)
+  assert fs.write(path, bytes.from_string(previous <> tag)) == Ok(Nil)
+  value
+}
+
+@native_only
+pub fn main() -> Nil {
+  let skipped = {
+    use <- skip
+    panic
+  }
+  assert skipped == 7
+  let x = 20
+  let run = twice
+  let total = {
+    use <- once()
+    use #(a, b): #(Int, Int), Box(c), d: Int <- parts
+    use x: Int <- run
+    a + b + c + d + x
+  }
+  assert total == 23
+  assert x == 20
+  let first = {
+    use pair, _, _ <- parts
+    pair.0
+  }
+  assert first == 1
+  let add = saved(x)
+  assert add(2) == 22
+  assert add(5) == 25
+
+  assert 3 |> fn(x) { x + 1 } |> sub(1) |> scale(2) |> increment() == 7
+  assert #(2, 4) |> fn(pair) { pair.1 } == 4
+  assert 5 |> fn(n: Int) -> Int { n + x } == 25
+  assert 4 |> scale(by: 3) == 12
+  let factory = scale
+  assert 5 |> factory(4) == 20
+  assert 4 |> sub(10, _) == 6
+  let double = 2 |> scale
+  assert 7 |> double == 14
+
+  // Captured arguments run on every invocation, never at creation.
+  let assert Ok(dir) = fs.temp_dir("calls-")
+  let file = dir <> "/trace"
+  assert fs.write(file, bytes.from_string("")) == Ok(Nil)
+  let capture = sub(mark(file, "c", 10), _)
+  assert fs.read(file) == Ok(bytes.from_string(""))
+  assert capture(mark(file, "a", 2)) == 8
+  assert capture(1) == 9
+  assert mark(file, "i", 3) |> scale(mark(file, "f", 2)) == 6
+  assert mark(file, "x", 4) |> sub(mark(file, "y", 9), _) == 5
+  assert fs.read(file) == Ok(bytes.from_string("accifxy"))
+  assert fs.remove(file) == Ok(Nil)
+  assert fs.remove(dir) == Ok(Nil)
+  Nil
+}

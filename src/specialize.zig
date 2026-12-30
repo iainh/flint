@@ -86,6 +86,7 @@ const Use = struct {
     captures: []const Binding = &.{},
     projection: ?Projection = null,
     update_base: ?Ty = null,
+    returned_pipe: ?Expr = null,
 };
 
 // A replayed type and a freshly inferred one need not share any nodes.
@@ -275,6 +276,7 @@ const Check = struct {
         }
         if (v.name.len == 0) return c.unify(loc, v, u);
         if (u.rigid or v.rigid) return c.d.fail(loc, "type mismatch: rigid type variable cannot unify '{s}' with '{s}'", .{ u.displayName(), v.displayName() });
+        if (eq(u.name, "fn") and eq(v.name, "fn") and u.args.len != v.args.len) return c.d.fail(loc, "type mismatch: expected function of arity {d}, got {d}", .{ u.args.len - 1, v.args.len - 1 });
         if (!eq(u.name, v.name) or u.args.len != v.args.len) return c.d.fail(loc, "type mismatch: expected {s}, got {s}", .{ u.displayName(), v.displayName() });
         for (u.args, v.args) |l, r| try c.unify(loc, l, r);
     }
@@ -507,7 +509,8 @@ const Check = struct {
         // Concrete targets are already in the initial work list.
         if (c.events) |events| if (f.polymorphic) try events.append(c.a, .{ .call = .{ .target = f.id(), .sig = sig, .loc = loc } });
         for (f.instances.items) |inst| if (inst.sig.same(sig)) return inst.name;
-        const name = if (f.sig.generic()) try fmt(c.a, "0spec{s}{s}", .{ try sig.identity(c.a), f.decl.name }) else f.decl.name;
+        const entry = f.instances.items.len == 0 and eq(f.decl.name, "main") and eq(c.mods[f.mod].name, "main");
+        const name = if (!entry and f.sig.generic()) try fmt(c.a, "0spec{s}{s}", .{ try sig.identity(c.a), f.decl.name }) else f.decl.name;
         const inst = Instance{ .f = f, .sig = sig, .name = name, .caller = loc };
         try f.instances.append(c.a, inst);
         try c.work.append(c.a, inst);
@@ -747,17 +750,28 @@ fn patternTag(p: m.Pattern) ?Str {
     };
 }
 
-fn validGuard(e: Expr) bool {
+fn validGuard(e: Expr, constant: bool) bool {
     return switch (e.data) {
         .int, .float, .string, .name => true,
-        .call => |x| std.mem.startsWith(u8, x.name, "access$") and validGuard(x.args[0]),
-        .neg => |x| validGuard(x),
-        .binary => |x| validGuard(x.lhs) and validGuard(x.rhs),
-        .block => |xs| xs.len == 1 and xs[0].binding == null and validGuard(xs[0].value),
+        .call => |x| blk: {
+            if (x.labels.len != 0) return false; // Record update, after label ordering.
+            if (std.mem.startsWith(u8, x.name, "access$")) {
+                const receiver = x.args[0].data;
+                return !constant and (receiver == .name or (receiver == .call and std.mem.startsWith(u8, receiver.call.name, "access$") and validGuard(x.args[0], false)));
+            }
+            // Constructor arguments use the constant grammar, not arbitrary guards.
+            const concat = eq(x.name, "concat$");
+            if (!concat and !constructor(x.name) and !std.mem.startsWith(u8, x.name, m.bit_prefix)) return false;
+            for (x.args) |arg| if (!validGuard(arg, constant or !concat)) return false;
+            break :blk true;
+        },
+        .neg => |x| (x.data == .int or x.data == .float) and x.loc.line == e.loc.line and x.loc.column == e.loc.column + 1,
+        .binary => |x| !constant and validGuard(x.lhs, false) and validGuard(x.rhs, false),
+        .block => |xs| !constant and xs.len == 1 and xs[0].binding == null and validGuard(xs[0].value, false),
         // Only logical operators put their patterns at the operator itself.
-        .match => |x| x.arms.len == 2 and x.arms[0].pattern.loc.line == e.loc.line and
-            x.arms[0].pattern.loc.column == e.loc.column and validGuard(x.value) and
-            validGuard(x.arms[0].body) and validGuard(x.arms[1].body),
+        .match => |x| !constant and x.arms.len == 2 and x.arms[0].pattern.loc.line == e.loc.line and
+            x.arms[0].pattern.loc.column == e.loc.column and validGuard(x.value, false) and
+            validGuard(x.arms[0].body, false) and validGuard(x.arms[1].body, false),
         else => false,
     };
 }
@@ -899,6 +913,7 @@ const Body = struct {
         }
         if (eq(name, "Alias$") or eq(name, "Prefix$")) {
             try b.pattern(&args[0], t);
+            if (args.len == 3) try b.bind(args[2].data.name, t);
             const alias = args[1].data.name;
             try b.bind(alias, t);
             if (!eq(alias, "_")) b.locals.items[b.locals.items.len - 1].variant = patternTag(args[0]);
@@ -982,11 +997,21 @@ const Body = struct {
                     try c.unify(loc, callable, try c.ty("fn", args));
                 }
                 const sig = callable.root();
-                if (!eq(sig.name, "fn")) return c.d.fail(loc, "'{s}' is not callable", .{x.name});
+                const display = if (eq(x.name, "0callee")) "pipe target" else x.name;
+                if (!eq(sig.name, "fn")) return c.d.fail(loc, "'{s}' is not callable", .{display});
+                // Gleam pipe.rs: only a call already supplied with all its
+                // arguments applies its result to the left-hand value.
+                if (x.piped and sig.args.len == x.args.len) {
+                    const callee = try c.node(loc, .{ .call = .{ .name = x.name, .args = x.args[1..] } });
+                    const block = try m.Expr.applyPipe(c.a, x.args[0], callee);
+                    const result = try b.expr(block);
+                    try b.f.uses.put(c.a, e, .{ .sig = result, .returned_pipe = block });
+                    return result;
+                }
                 if (sig.args.len != x.args.len + 1) {
                     // foreign.zig marks uppercase C names with an unspellable
                     // leading digit so they aren't treated as constructors.
-                    const name = if (std.mem.find(u8, x.name, ".0")) |dot| try fmt(c.a, "{s}{s}", .{ x.name[0 .. dot + 1], x.name[dot + 2 ..] }) else x.name;
+                    const name = if (std.mem.find(u8, x.name, ".0")) |dot| try fmt(c.a, "{s}{s}", .{ x.name[0 .. dot + 1], x.name[dot + 2 ..] }) else display;
                     const arity = sig.args.len - 1;
                     return c.d.fail(loc, "'{s}' expects {d} argument{s}, got {d}", .{ name, arity, if (arity == 1) "" else "s", x.args.len });
                 }
@@ -1045,7 +1070,7 @@ const Body = struct {
                     if (s.ty) |r| try c.unify(s.value.loc, try c.annotation(b.f.mod, b.f, &.{}, r), last.?);
                     if (s.binding) |n| {
                         if (eq(n, "guard$")) {
-                            if (!validGuard(s.value)) return c.d.fail(s.loc, "invalid case guard", .{});
+                            if (!validGuard(s.value, false)) return c.d.fail(s.loc, "invalid case guard", .{});
                             try c.unify(s.loc, try c.atom("Bool"), last.?);
                         }
                         const variant = b.known(s.value);
@@ -1209,7 +1234,7 @@ const Instance = struct {
         if (c.events) |events| try events.append(c.a, .{ .closure = .{ .sig = sig, .variant = fam.variants.getLast(), .arm = fam.arms.getLast() } });
         return c.node(loc, .{ .call = .{ .name = try fmt(c.a, "0:0closures.{s}", .{tag}), .args = values } });
     }
-    // Maranget (2007), as in sema.exhaustive: preserve each nested column
+    // Maranget (2007), as in sema.covers: preserve each nested column
     // of the pattern matrix. Only replace generic constructor identities.
     fn pattern(inst: *Instance, c: *Check, p: *const m.Pattern) Error!m.Pattern {
         if (inst.f.generic_patterns.count() == 0 and !c.mods[inst.f.mod].needs_bits) return p.*;
@@ -1242,6 +1267,7 @@ const Instance = struct {
             },
             .call => |x| {
                 const use = inst.f.uses.get(e).?;
+                if (use.returned_pipe) |block| return inst.expr(c, block);
                 const sig = try c.substitute(use.sig, &inst.sub, true);
                 if (use.projection) |p| return c.node(loc, .{ .call = .{
                     .name = try c.ctorRef(loc, p.constructor, sig),
@@ -1446,6 +1472,12 @@ fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, 
             return d.fail(f.decl.loc, "C exports require a concrete signature", .{});
     }
     if (inferred != null) return modules;
+    // The process provides no type context for main's result (e.g. []).
+    // Reserve the unmangled symbol before any typed caller requests it.
+    for (functions.items) |f| if (eq(f.decl.name, "main") and eq(modules[f.mod].name, "main") and f.sig.generic()) {
+        var sub: Sub = .empty;
+        _ = try c.instance(f, try c.substitute(f.sig, &sub, true), f.decl.loc);
+    };
     // Enqueue before expanding, so recursive calls reuse their own instance.
     // Check otherwise unused definitions too (including match coverage).
     var next: usize = 0;

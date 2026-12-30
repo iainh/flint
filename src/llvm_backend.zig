@@ -457,7 +457,7 @@ test "only a copied apply borrows the environment; the final call takes its capt
         \\  case first { Box(Pair(s, n)) -> case last { Pair(t, k) -> case s == t { True -> n + k False -> 0 } } }
         \\}
         \\fn run(s: String) -> Int { twice(fn(n) { Pair(s, n) }) }
-        \\pub fn main() -> Int { run(int.to_string(42)) }
+        \\pub fn main() -> Nil { assert run(int.to_string(42)) == 3 }
     ;
     const mod = try @import("parser.zig").parse(a, &d, "main", "main.fl", source);
     const numbers = try @import("parser.zig").parse(a, &d, "flint/int", "<flint/int>", "@no_suspend pub fn to_string(value: Int) -> String {}");
@@ -475,7 +475,7 @@ test "only a copied apply borrows the environment; the final call takes its capt
     // One borrowed Pair and its two scalar projections across both calls.
     try std.testing.expectEqual(3, std.mem.count(u8, ir, "load i64, ptr %slot"));
     const run = try runObject(a, try emit(a, std.testing.io, &d, e.p, Target.host));
-    try std.testing.expect(run.term == .exited and run.term.exited == 3);
+    try std.testing.expect(run.term.success());
 }
 
 test "only a proved countdown earns unsigned remainder and a signed fallback" {

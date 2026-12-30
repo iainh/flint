@@ -64,7 +64,7 @@ pub type Snapshot { Snapshot(World, Bool) }
 
 pub fn permits_tasks(modules: List(syntax.Module)) -> Bool {
   list.fold(modules, False, fn(acc, m) {
-    case m { syntax.Module(_, imports, _, _) -> list.fold(imports, acc, fn(found, i) {
+    case m { syntax.Module(_, imports, _, _, _) -> list.fold(imports, acc, fn(found, i) {
       case i { syntax.Import(_, "flint/task", _, _) -> True _ -> found }
     }) }
   })
@@ -85,10 +85,10 @@ pub fn finish(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Re
 pub fn extend(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Result(Snapshot, String) {
   let previous = case base { Snapshot(World(_, index, _, _), _) -> index }
   let index = list.fold(modules, previous, fn(acc, m) {
-    case m { syntax.Module(owner, _, _, _) -> dict.insert(acc, owner, m) }
+    case m { syntax.Module(owner, _, _, _, _) -> dict.insert(acc, owner, m) }
   })
   let jobs = list.fold(modules, [], fn(acc, m) {
-    case m { syntax.Module(owner, imports, _, fs) -> list.fold(fs, acc, fn(tail, f) { case f {
+    case m { syntax.Module(owner, imports, _, fs, _) -> list.fold(fs, acc, fn(tail, f) { case f {
       syntax.Function(at, name, public, attrs, ps, ret, body) -> {
         let home = Home(index, owner, imports)
         let decl = syntax.Function(at, name, public, attrs, parameters_in(home, ps), contract(home, ret), body)
@@ -205,8 +205,9 @@ fn solve(work: Work, world: World, users: Dict(String, List(Reader))) -> Result(
 
 fn check_job(job: Job, world: World) -> Result(Checked, String) {
   case job {
-    Job("main", imports, syntax.Function(at, "main", False, _, _, _, _)) ->
-      Error(diagnostic(Env(world, "main", imports, 0, []), at, "expected pub fn main() -> Int or Nil"))
+    Job("main", imports, syntax.Function(at, "main", False, _, _, _, _))
+    | Job("main", imports, syntax.Function(at, "main", True, _, [_, ..], _, _)) ->
+      Error(diagnostic(Env(world, "main", imports, 0, []), at, "expected pub fn main()"))
     Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol, _), ps, ret, body)) -> {
       let id = qualified(owner, name)
       let env = Env(world, owner, imports, 0, [])
@@ -479,7 +480,7 @@ fn expand(scope: Home, t: syntax.Ref, vars: List(String), args: List(syntax.Ref)
       case syntax.type_argument(vars, args, name) {
         Ok(actual) -> actual
         Error(_) -> case member(owner, imports, name, True) { Member(m, id) -> case dict.get(modules, m) {
-          Ok(syntax.Module(_, uses, ds, _)) -> case definition(ds, id) {
+          Ok(syntax.Module(_, uses, ds, _, _)) -> case definition(ds, id) {
             Ok(syntax.Data(_, _, _, params, _, syntax.Explicit(rhs))) -> {
               let resolved = expand(Home(modules, m, uses), rhs, params, list.map(fields, child))
               case resolved {
@@ -534,7 +535,7 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
               True -> prove(modules, next, seen)
               False -> case dict.get(modules, m) {
                 Error(_) -> Error(Nil)
-                Ok(syntax.Module(_, uses, ds, _)) -> case definition(ds, id) {
+                Ok(syntax.Module(_, uses, ds, _, _)) -> case definition(ds, id) {
                   Error(_) -> case name {
                     "BitArray" | "UtfCodepoint" -> prove(modules, next, seen)
                     _ -> Error(Nil)
@@ -702,6 +703,17 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
         }
       } }
     }
+    syntax.Call(at, name, [syntax.Call(_, "pipe$", [input]), ..args]) | syntax.Call(at, name, [syntax.Call(_, "implicit$", [input]), ..args]) -> {
+      // Match check.invocation before checking effects and borrowed slots.
+      let full = case env { Env(_, _, _, depth, locals) -> case resolve(env, locals, depth, name, state) {
+        Eval(Value(_, t, _, _, _, _, _), _) -> callback(t) && list.length(inputs(t)) == list.length(args)
+      } }
+      let applied = case full {
+        True -> syntax.apply_pipe(input, syntax.Call(at, name, args))
+        False -> syntax.Call(at, name, [input, ..args])
+      }
+      eval(env, applied, expected, state)
+    }
     syntax.Call(_, name, args) -> case env { Env(_, _, _, depth, locals) -> {
       case resolve(env, locals, depth, name, state) { Eval(callee, next) -> case callee {
         Value(run, t, target, _, _, _, _) -> case is_constructor(locals, name) {
@@ -812,7 +824,7 @@ fn field_names(env: Env, name: String) -> List(String) {
   case env { Env(World(_, modules, _, _), owner, imports, _, _) -> case member(owner, imports, name, False) {
     Member(m, id) -> case dict.get(modules, m) {
       Error(_) -> []
-      Ok(syntax.Module(_, _, data, _)) -> list.fold(data, [], fn(acc, d) { case d {
+      Ok(syntax.Module(_, _, data, _, _)) -> list.fold(data, [], fn(acc, d) { case d {
         syntax.Data(_, _, _, _, tags, _) -> list.fold(tags, acc, fn(old, v) { case v {
           syntax.Variant(_, n, _, names, _) -> case n == id { True -> names False -> old }
         } })
@@ -903,7 +915,7 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
           let owner = case target {
             Indirect -> env
             Target(m, _, _, _, _) -> case env { Env(w, _, _, _, _) -> case w { World(_, modules, _, _) -> case dict.get(modules, m) {
-              Ok(syntax.Module(_, imports, _, _)) -> Env(w, m, imports, 0, [])
+              Ok(syntax.Module(_, imports, _, _, _)) -> Env(w, m, imports, 0, [])
               _ -> env
             } } }
           }

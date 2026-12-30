@@ -113,7 +113,7 @@ type Kind { Function(List(syntax.Param), syntax.Annotation) Constructor(List(syn
 type Member { Member(String, Kind) }
 
 fn members(m: syntax.Module, local: Bool) -> List(Member) {
-  case m { syntax.Module(_, _, data, functions) -> {
+  case m { syntax.Module(_, _, data, functions, _) -> {
     let values = list.fold(functions, [], fn(acc, f) { case f { syntax.Function(_, name, public, _, ps, ret, _) -> {
       let visible = case local { True -> True False -> public }
       case visible { True -> [Member(name, Function(ps, ret)), ..acc] False -> acc }
@@ -161,7 +161,7 @@ fn help(modules: List(syntax.Module), scope: headers.Scope, call: Frame) -> Stri
     Frame(_, "Error", i, _) -> signature("Error", ["e"], " -> Result(a, e)", i)
     Frame(_, name, index, label) -> case headers.resolve(scope, syntax.Loc(1, 1), name) {
     Error(_) -> "null"
-    Ok(id) -> list.fold(modules, "null", fn(acc, m) { case m { syntax.Module(owner, _, _, _) -> {
+    Ok(id) -> list.fold(modules, "null", fn(acc, m) { case m { syntax.Module(owner, _, _, _, _) -> {
       let local = case scope { headers.Scope(current, _) -> owner == current }
       case string.starts_with(id, string.append(owner, ".")) {
         False -> acc
@@ -205,8 +205,8 @@ fn complete(modules: List(syntax.Module), scope: headers.Scope, alias: String, p
       _ -> []
     }
     let items = list.fold(modules, start, fn(acc, m) { case m {
-      syntax.Module("flint/builtin", _, _, _) -> acc
-      syntax.Module(target, _, _, _) -> {
+      syntax.Module("flint/builtin", _, _, _, _) -> acc
+      syntax.Module(target, _, _, _, _) -> {
         let local = target == owner
         let short = case dict.get(imports, alias) { Ok(id) -> case id == target { True -> alias False -> path.basename(target) } _ -> path.basename(target) }
         let imported = dict.get(imports, short)
@@ -236,8 +236,8 @@ fn complete(modules: List(syntax.Module), scope: headers.Scope, alias: String, p
 
 fn paths(modules: List(syntax.Module), owner: String, prefix: Prefix) -> String {
   lsp_query.array(list.fold(modules, [], fn(acc, m) { case m {
-    syntax.Module("flint/builtin", _, _, _) -> acc
-    syntax.Module(name, _, _, _) -> case name == owner {
+    syntax.Module("flint/builtin", _, _, _, _) -> acc
+    syntax.Module(name, _, _, _, _) -> case name == owner {
       True -> acc
       False -> suggest(acc, prefix, name, 9, "", "")
     }
@@ -277,7 +277,7 @@ pub fn answer(file: String, text: String, cache: editor.Cache, stdlib: List(synt
           } })
           case current {
             Error(_) -> "null"
-            Ok(syntax.Module(owner, imports, _, _)) -> {
+            Ok(syntax.Module(owner, imports, _, _, _)) -> {
               let scope = case headers.scope(owner, imports) { Ok(s) -> s _ -> headers.Scope(owner, dict.new()) }
               let previous = case prefix { "" -> words _ -> case words { [_, ..xs] -> xs _ -> [] } }
               case signature_help {
@@ -299,7 +299,7 @@ pub fn answer(file: String, text: String, cache: editor.Cache, stdlib: List(synt
                     _ -> {
                       let marker = "__flint_cursor"
                       let repaired = repair(owner, before, prefix, stack, marker)
-                      let locals = case repaired { syntax.Module(_, _, _, fs) -> case list.reverse(fs) {
+                      let locals = case repaired { syntax.Module(_, _, _, fs, _) -> case list.reverse(fs) {
                         [f, .._] -> navigation.locals(f, marker) _ -> []
                       } }
                       complete(modules, scope, "", range, locals)

@@ -20,6 +20,14 @@ Both compilers matched Gleam’s output for *Bit arrays*. The [shared native tes
 
 Run `python3 tests/gleam.py zig-out/bin/flint --tour ../language-tour` or `python3 tests/gleam.py compiler/build/front --front --tour ../language-tour` against the pinned checkout below. Neither needs Gleam. Lessons 61–62 require foreign targets. Both compilers run lesson 63’s portable body after removing the foreign annotations. It still counts as a rejection in the complete-source total.
 
+## Language semantics
+
+The [entry point tests](tests/bootstrap.py) run programs returning integers, generic lists, closures and owned data. A public `main` takes no arguments. The launcher discards its result and returns success unless the program calls `process.set_exit_status` or fails. Calling `main()` from Flint still returns its value.
+
+The [call tests](tests/semantics_calls.fl) trace argument evaluation across captures, pipes and returned functions. They also exercise nested `use` callbacks that can escape, run repeatedly or never run. The [pattern tests](tests/semantics_patterns.fl) cover prefix and whole-string bindings, guard failure, shadowing and named discards. Flint rejects unreachable arms that Gleam reports as warnings.
+
+Both editors show `////` module docs and `///` declaration docs on hover. `@internal` requires a public declaration and leaves it accessible to other modules in the project. Flint has no external package boundary to enforce.
+
 ## Portable standard library
 
 All 353 public functions in the 19 modules of `gleam_stdlib` 1.3.2 have `flint/` counterparts with matching names, argument counts and labels. The [bootstrap test](tests/bootstrap.py) builds seven clients together and runs the same assertions through both native compilers and the interpreter. These checks sample behaviour; they don’t prove equivalence for every input.

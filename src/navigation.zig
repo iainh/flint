@@ -198,10 +198,14 @@ pub const File = struct {
     pub fn declarations(file: *File, idx: *Index, scratch: A, d: *m.Diagnostic) !void {
         try file.tokenize(scratch, idx.a, d);
         for (file.mod.types) |t| {
-            if (try file.declare(idx, t.loc, t.name, .type, null)) |s| s.public = t.public;
+            if (try file.declare(idx, t.loc, t.name, .type, null)) |s| {
+                s.public = t.public;
+                s.docs = t.docs;
+            }
             for (t.variants) |v| {
                 const s = try file.declare(idx, v.loc, v.name, .constructor, t.name) orelse continue;
                 s.public = t.constructorsPublic();
+                s.docs = v.docs;
                 if (v.fields.len == 0) continue;
                 const i = file.at(v.loc).?;
                 var depth: usize = 0;
@@ -217,7 +221,10 @@ pub const File = struct {
             }
         }
         for (file.mod.functions) |f| {
-            if (try file.declare(idx, f.loc, f.name, if (f.constant) .constant else .function, if (f.result) |r| r.name else null)) |s| s.public = f.public;
+            if (try file.declare(idx, f.loc, f.name, if (f.constant) .constant else .function, if (f.result) |r| r.name else null)) |s| {
+                s.public = f.public;
+                s.docs = f.docs;
+            }
         }
     }
 
@@ -229,7 +236,6 @@ pub const File = struct {
         const r = tokens[at_name].range;
         var extent = r;
         var detail = name;
-        var docs: Str = "";
         if (kind == .function or kind == .type or kind == .constant) {
             var start = i -| 1;
             if (start > 0 and eq(tokens[start - 1].text, "opaque")) start -= 1;
@@ -246,25 +252,13 @@ pub const File = struct {
                 if (token.close) |end| extent.end = tokens[end].range.end;
                 break;
             }
-            var before = file.text[0..tokens[start].start];
-            before = before[0 .. std.mem.findScalarLast(u8, before, '\n') orelse 0];
-            var lines = std.mem.splitBackwardsScalar(u8, before, '\n');
-            var comments: List(Str) = .empty;
-            while (lines.next()) |line| {
-                const trimmed = std.mem.trim(u8, line, " \t\r");
-                if (std.mem.startsWith(u8, trimmed, "@")) continue;
-                if (!std.mem.startsWith(u8, trimmed, "//")) break;
-                try comments.append(idx.a, std.mem.trimStart(u8, trimmed, "/ "));
-            }
-            std.mem.reverse(Str, comments.items);
-            docs = try std.mem.join(idx.a, "\n", comments.items);
         }
         const inferred = try specialize.describe(idx.a, idx.inferred, name) orelse ty;
         if (inferred) |t| {
             if (kind == .variable or kind == .constructor) detail = try fmt(idx.a, "{s}: {s}", .{ name, t });
             if (kind == .function and ty == null) detail = try fmt(idx.a, "{s} -> {s}", .{ detail, t });
         }
-        const s = try idx.add(.{ .name = name, .module = file.mod.name, .kind = kind, .detail = detail, .docs = docs, .ty = inferred, .extent = extent, .location = .{ .uri = file.uri, .range = r }, .external = file.external });
+        const s = try idx.add(.{ .name = name, .module = file.mod.name, .kind = kind, .detail = detail, .ty = inferred, .extent = extent, .location = .{ .uri = file.uri, .range = r }, .external = file.external });
         if (kind == .type) try file.types.put(idx.a, name, s) else if (kind != .variable) try file.values.put(idx.a, name, s);
         return s;
     }
@@ -556,7 +550,7 @@ pub const Declarations = struct {
 fn addModule(idx: *Index, file: *File) !void {
     const zero = span(0, 0, 0);
     const name = file.mod.name;
-    file.module = try idx.add(.{ .kind = .module, .name = name, .module = name, .external = file.external, .detail = name, .extent = zero, .location = .{ .uri = file.uri, .range = zero } });
+    file.module = try idx.add(.{ .kind = .module, .name = name, .module = name, .external = file.external, .detail = name, .docs = file.mod.docs, .extent = zero, .location = .{ .uri = file.uri, .range = zero } });
 }
 
 pub const Scope = enum {

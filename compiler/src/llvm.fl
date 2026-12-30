@@ -425,10 +425,10 @@ fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tag: String, t: core.Ty, mis
   case a {
     core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, tag, miss, []) {
       Bindings(out, pending) -> case body {
-        core.Expr(_, _, core.Let("guard$", test, core.Expr(_, _, core.Drop(extra, success)))) -> case prepare(out, pending, -1, []) {
+        core.Expr(_, _, core.Let("guard$", condition, core.Expr(_, _, core.Drop(extra, success)))) -> case prepare(out, pending, -1, []) {
           Bindings(ready, bindings) -> {
             let scope = list.fold(bindings, s, extend)
-            case expr(ready, scope, test, False) {
+            case expr(ready, scope, condition, False) {
               Value(next, cond) -> case fresh(next, "accepted") {
                 Value(marked, yes) -> {
                   // Invert the test so the fallthrough block cleans up only the projections.
@@ -739,9 +739,19 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
   let start = Gen(0, [], runtime, [], dict.insert(dict.new(), "fl_str_eq", "fl_str_eq"), "")
   let generated = list.fold(functions, start, fn(g, f) {
     case live.function(f) {
-      core.Fun(name, params, _, body) -> {
+      core.Fun(name, params, result_type, body) -> {
         let path = case string.split(name, ".") { [m, .._] -> join(["src/", m, ".fl"]) _ -> name }
-        case constant(g, path, False) {
+        // Only the process caller discards main's result. Keep ordinary
+        // calls typed and release the returned reference exactly once.
+        let entry = case name {
+          "main.main" -> {
+            let call = line(g, "define i64 @fl_entry() {\n%r = call i64 @fl_main()")
+            let cleanup = case live.managed(result_type) { True -> line(call, "call void @fl_drop(i64 %r)") False -> call }
+            line(cleanup, "ret i64 0\n}")
+          }
+          _ -> g
+        }
+        case constant(entry, path, False) {
           Value(out, id) -> lifted(function(out, names, name, Job(symbol(name), id, [], params, body)), names)
         }
       }

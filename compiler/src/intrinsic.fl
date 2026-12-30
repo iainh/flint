@@ -123,6 +123,7 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/path.basename" -> Ok("fl_path_basename")
     "flint/path.dirname" -> Ok("fl_path_dirname")
     "flint/process.run" -> Ok("fl_process_run")
+    "flint/process.set_exit_status" -> Ok("fl_process_set_exit_status")
     "flint/process.monotonic_ns" -> Ok("fl_process_monotonic_ns")
     "flint/array.array_new" -> case result {
       core.Con("Array", [item]) -> case live.managed(item) {
