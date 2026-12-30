@@ -16,11 +16,10 @@ fn amounts() -> Result(List(Int), sqlite.Error) {
 fn add(total: Int, amount: Int) -> Int { total + amount }
 
 fn report(rows: List(Int)) -> String {
-  // Tax belongs to each sale. Truncating after summing would change refunds.
-  let taxes = list.map(rows, fn(amount) { amount * 13 / 100 })
   let count = list.fold(rows, 0, fn(n, _) { n + 1 })
   let net = list.fold(rows, 0, add)
-  let tax = list.fold(taxes, 0, add)
+  // Truncate each sale before adding it, without building a list of taxes.
+  let tax = list.fold(rows, 0, fn(total, amount) { total + amount * 13 / 100 })
   let label = string.concat("rows=", int.to_string(count))
   let subtotal = string.concat(" net=", int.to_string(net))
   let charge = string.concat(" tax=", int.to_string(tax))
