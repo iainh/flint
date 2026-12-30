@@ -1,3 +1,4 @@
+import core
 import flint/int
 import flint/list
 import flint/string
@@ -172,4 +173,61 @@ pub fn trees(w: writer.Writer, modules: List(syntax.Module)) -> writer.Writer {
       }
     }
   })
+}
+
+// DESIGN §13: inspect the checked program before ownership inserts copies
+// and drops. Keep structural types, since an Int and a String occupy the
+// same machine word but require different field masks and cleanup.
+fn ty(w: writer.Writer, t: core.Ty) -> writer.Writer {
+  case t {
+    core.Con(name, args) -> close(list.fold(args, record(w, "type", 0, 0, name), ty))
+    core.Var(name) -> close(record(w, "var", 0, 0, name))
+    core.Fn(args, out) -> list.fold(args, record(w, "callback", 0, 0, ""), ty) |> ty(out) |> close()
+  }
+}
+
+fn core_param(w: writer.Writer, p: core.Param) -> writer.Writer {
+  case p { core.Param(name, t) -> record(w, "param", 0, 0, name) |> ty(t) |> close() }
+}
+
+fn pat(w: writer.Writer, p: core.Pat) -> writer.Writer {
+  case p {
+    core.Bind(name, t) -> record(w, "bind", 0, 0, name) |> ty(t) |> close()
+    core.Exact(n) -> close(record(w, "exact", 0, 0, int.to_string(n)))
+    core.Literal(s) -> close(record(w, "literal", 0, 0, s))
+    core.Tag(n, children) -> close(list.fold(children, record(w, "tag", 0, 0, int.to_string(n)), pat))
+  }
+}
+
+fn term(w: writer.Writer, e: core.Expr) -> writer.Writer {
+  case e {
+    core.Expr(loc, t, node) -> {
+      let out = case node {
+        core.Number(n) -> start(w, "constant", loc, int.to_string(n))
+        core.Text(s) -> start(w, "literal", loc, s)
+        core.Local(name) -> start(w, "local", loc, name)
+        core.Global(name) -> start(w, "global", loc, name)
+        core.Direct(name, args) -> list.fold(args, start(w, "call", loc, name), term)
+        core.Apply(f, args) -> list.fold(args, term(start(w, "apply", loc, ""), f), term)
+        core.Make(tag, args) -> list.fold(args, start(w, "make", loc, int.to_string(tag)), term)
+        core.Binary(op, a, b) -> start(w, "binary", loc, op_name(op)) |> term(a) |> term(b)
+        core.Neg(a) -> start(w, "neg", loc, "") |> term(a)
+        core.Let(name, value, body) -> start(w, "let", loc, name) |> term(value) |> term(body)
+        core.Lambda(params, body) -> list.fold(params, start(w, "lambda", loc, ""), core_param) |> term(body)
+        core.Match(value, arms) -> list.fold(arms, term(start(w, "match", loc, ""), value), fn(acc, a) {
+          case a { core.Arm(p, body) -> pat(acc, p) |> term(body) }
+        })
+      }
+      close(ty(out, t))
+    }
+  }
+}
+
+pub fn program(functions: List(core.Fun)) -> String {
+  list.fold(functions, writer.new(), fn(w, f) {
+    case f {
+      core.Fun(name, params, result, body) -> list.fold(params, record(w, "fn", 0, 0, name), core_param)
+        |> ty(result) |> term(body) |> close()
+    }
+  }) |> writer.finish()
 }
