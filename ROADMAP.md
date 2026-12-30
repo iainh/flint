@@ -253,11 +253,11 @@ flint run
 
 ## 0.16.5 · Avoid unnecessary reference counts and result boxes
 
-- [ ] Borrow live inputs to string comparisons and byte reads. Borrow intermediate fields only while their owner stays alive. Verify ownership and preserve transfers to callers, closures and tasks.
-- [ ] Avoid temporary `Result` boxes when slicing bytes and validating UTF-8 for token spelling. Keep bounds checks, diagnostics and public interfaces unchanged.
-- [ ] Compare LLVM output and optimization choices with Zig, Rust and Clang. Measure promising changes before adopting them.
-- [ ] Check development and release builds on x86-64 and ARM64 Linux, including the separate static musl target. Compare trees and diagnostics with Zig and run sanitizers.
-- [ ] Measure allocations, time and peak memory against 0.16.4. Target 20% less time on the 257-file project and 25% less on the dense block.
+- [x] Borrow live inputs to string comparisons and byte reads. Borrow intermediate fields only while their owner stays alive. Verify ownership and preserve transfers to callers, closures and tasks.
+- [x] Avoid temporary `Result` boxes when slicing bytes and validating UTF-8 for token spelling. Keep bounds checks, diagnostics and public interfaces unchanged.
+- [x] [Compare LLVM output with Zig, Rust and Clang](bench/llvm.md). Keep `-O2` and describe runtime reads and return values to LLVM.
+- [x] Check development and release builds on x86-64 and ARM64 Linux under QEMU, including the separate static musl target. Match Zig on 1,211 differential inputs and run address and undefined behaviour sanitizers.
+- [x] [Measure allocations, time and peak memory against 0.16.4](bench/frontend.md). Median time fell 24.4% on 257 files and 34.9% on the dense block, exceeding the 20% and 25% targets.
 
 ## 0.17.0 · Compile Flint programs in Flint
 

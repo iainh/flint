@@ -1,5 +1,23 @@
 # Front-end performance
 
+## 0.16.5: borrowing cuts parsing time by 24.4% on 257 files
+
+Median parsing time fell 34.9% on the dense block and 23.6% on the compiler itself. Flint still took 2.37× as long as Zig on 257 files and 4.96× as long on the dense block. Peak resident memory barely changed on either input. Both parsers keep the syntax tree until they finish.
+
+| Input | Zig ms | 0.16.4 ms | 0.16.5 ms | Zig KiB | 0.16.4 KiB | 0.16.5 KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Receipt | 1.94 | 2.41 | 2.39 | 1,156 | 1,972 | 2,032 |
+| Front end | 4.18 | 11.76 | 8.99 | 2,690 | 3,564 | 3,546 |
+| Generated, 257 files | 36.63 | 114.81 | 86.78 | 27,442 | 26,776 | 26,780 |
+| Dense block | 24.11 | 183.74 | 119.57 | 28,296 | 25,386 | 25,390 |
+| Early error | 2.79 | 3.07 | 3.03 | 2,692 | 2,926 | 2,922 |
+
+On the generated input, the [0.16.4](frontend-165-baseline-alloc.csv) and [0.16.5](frontend-165-current-alloc.csv) serial profiles show calls to `fl_copy` falling from 3,823,517 to 1,306,592. String comparisons and byte reads borrow their inputs. The parser can also borrow a token while its cursor stays alive, then retain only the string it returns.
+
+Each of 131,591 token slices now validates UTF-8 and copies the spelling without allocating two temporary `Result` boxes. That accounts for all 263,182 fewer allocations (2,003,465 to 1,740,283). Cumulative requests fell from 91,332,851 to 82,911,027 bytes. These short-lived boxes explain why allocation savings need not translate into lower peak memory.
+
+The [300 samples](frontend-165.csv) and [summary](frontend-165-summary.csv) use 20 shuffled rounds after warm-up, two CPUs, Zig 0.17.1 and Clang 19.1.7 on x86-64 Linux. Both releases parsed the same 79,769 bytes of compiler source. For the allocation comparison, use each release’s object and runtime sources with the current profiler and inputs. The [LLVM comparison](llvm.md) isolates code generation changes from the ownership changes. Regenerate the summary with `python3 bench/frontend.py --summary bench/frontend-165.csv`.
+
 ## 0.16.4: parsing the generated project takes 30.9% less time
 
 Throughput rose from 3.57 to 5.16 MiB/s and median peak resident memory fell 13.9%. The Flint front end took 3.3× as long as Zig on the generated project and 7.2× as long on the dense block. The table compares medians within the same run.
