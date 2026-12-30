@@ -317,11 +317,12 @@ Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved fil
 - [x] Check the grammar against [compiler fixtures](tree-sitter-flint/test/fixtures.py). Test recovery during incomplete edits. Add indentation, folds, text objects and Markdown highlighting in documentation comments. Keep structural editing available without a server.
 - [x] Implement [`flint lsp`](src/lsp.zig) over standard input and output. Discover application and library projects, reuse the resident checker and track all open documents by version. Reconcile saves, closes, file changes and manifest edits without linking or writing build outputs.
 - [x] Implement [`front --lsp`](compiler/src/lsp.fl) in Flint. Run the same editor tests at every bootstrap stage without build tools on the search path. Keep C imports and export ABI checks in `flint`.
+- [x] Reuse checked bodies, contracts and verified specializations in the [Flint editor](compiler/src/editor.fl). Reduce [Zig cache](src/cache.zig) eviction and hashing costs. Coalesce consecutive queued edits to the same document in both servers.
 - [x] [Test versioned diagnostics](tests/lsp.py) with UTF-16 ranges and severity. [Measure edit latency and peak memory](bench/editor.md) on four projects.
 
 ## 0.19.1 · Navigate source and improve diagnostics
 
-- [ ] Cancel obsolete checks, suppress superseded results and keep unaffected declarations available while typing incomplete code. Add related locations to diagnostics.
+- [ ] Cancel obsolete checks already in progress, suppress their results and keep unaffected declarations available while typing incomplete code. Add related locations to diagnostics.
 - [ ] Index source spans, definitions, references, inferred types and documentation across modules. Support hover, go to definition and type definition, find references, occurrence highlighting, document outlines, workspace symbol search, call hierarchy and folding. Navigate into the standard library and original C headers.
 
 ## 0.19.2 · Complete names and explain types

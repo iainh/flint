@@ -244,7 +244,9 @@ Open both [receipt](examples/receipt/src) files. Change `pricing.calculate_tax` 
 
 The server finds the nearest manifest for each local file. A project with `src/api.fl` and no `src/main.fl` uses library checks. Open documents override disk contents until you close them. The server reads other files on each check and requests file notifications from clients that support dynamic registration. It never links or writes build outputs. As with `flint check`, projects with C imports need Clang.
 
-This version accepts full-document changes and reports the first compiler error per project with UTF-16 positions. It checks edits in order and ignores older document versions. Navigation, completion and automated rename aren’t available yet. See the [editor timings](bench/editor.md) and [Tree-sitter setup](tree-sitter-flint) for syntax highlighting and structural editing.
+Both servers accept full-document changes and report the first compiler error per project with UTF-16 positions. When several consecutive changes to the same document are already queued, the server checks only the newest valid version. It finishes a check already in progress and preserves the order of requests and edits to other files.
+
+Navigation, completion and automated rename aren’t available yet. See the [editor timings](bench/editor.md) and [Tree-sitter setup](tree-sitter-flint) for syntax highlighting and structural editing.
 
 ## Write a project
 
