@@ -234,7 +234,7 @@ Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(
 
 The experimental [Flint compiler](compiler/src/main.fl) is called `front`. It can compile itself, the receipt calculator and the batch example. The default `flint` command still uses the Zig implementation. Use `flint` for incremental builds, cross-compilation, C imports, exported libraries, task scopes and fallible task maps. `front` rejects a project that uses these features, even in a function nobody calls.
 
-Install Clang 15 or later and the libc development files. Keep `front` alongside the extracted `src/` and `compiler/` directories. From the root of the Linux archive, build a second compiler, then use it to compile the calculator:
+Install Clang 15 or later and the libc development files. Keep `front` alongside the extracted `src/`, `compiler/` and `build/` directories. From the root of the Linux archive, build a second compiler, then use it to compile the calculator:
 
 ```sh
 (cd compiler && ../front --build)
@@ -250,7 +250,9 @@ Use `--check` to stop after verification, `--core` to print the specialized expr
 
 For parsing alone, use `--tree` to see the syntax after Flint rewrites pipes, lists and callbacks. Use `--tokens` for raw spelling and locations. A `+` before a token kind marks a preceding line break. Both dumps prefix values with their byte lengths so embedded newlines are unambiguous. Lines and columns start at one and count Unicode scalars. Synthetic flags with no source location use `0 0`.
 
-To build from a source checkout, run `zig build -Doptimize=fast`, then `(cd compiler && ../zig-out/bin/flint build --release)`. Run `compiler/build/front` from a project directory. The default is `--parallel`. Set `FLINT_WORKERS` to limit CPU workers or use `--serial` to bypass the worker pool. Both report the first parse error in path order.
+To build from a source checkout, run `zig build -Doptimize=fast`, then `(cd compiler && ../zig-out/bin/flint build --release)`. Run `sh compiler/build-runtime.sh` at the repository root to precompile the C runtime for your host. The archive includes this object. **Rerun the script after changing the runtime, its headers or `compiler/support.c`.** Remove `build/front-runtime.o` to compile from C sources on every build instead.
+
+Run `compiler/build/front` from a project directory. The default is `--parallel`. Set `FLINT_WORKERS` to limit CPU workers or use `--serial` to bypass the worker pool. Both report the first parse error in path order.
 
 The parser reads tokens on demand from a snapshot of each file. It can reject a malformed declaration without scanning the rest of the file. Valid projects still need memory for their syntax trees. See [how Flint compares with Zig](bench/frontend.md).
 

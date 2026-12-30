@@ -277,6 +277,12 @@ flint run
 - [x] [Build stage 1](tests/bootstrap.py) with Zig's Flint compiler. Have Flint rebuild itself twice without invoking that compiler. Compare normalized stage 2 and 3 output and run the same conformance suite.
 - [x] Publish [matched compilation and generated-program benchmarks](bench/bootstrap.md), including phase times, peak memory, medians and p95. List remaining dependencies and parity gaps before deciding whether to switch defaults. Keep `flint` as the default.
 
+## 0.18.1 · Close the largest bootstrap performance gaps
+
+- [x] Link a [precompiled host runtime](compiler/build-runtime.sh) and retain the source-only bootstrap path.
+- [x] [Propagate changed contracts to their dependants](compiler/src/contracts.fl) without rescanning unrelated functions. Check both declaration orders and preserve diagnostics.
+- [x] [Share closures without captures](compiler/src/llvm.fl) and [repeat the matched comparison](bench/bootstrap.md) against Zig.
+
 ## 0.19.0 · Edit, navigate and refactor Flint projects
 
 Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved files and check the result before saving. Introduce a type error, fix it and verify that the diagnostic clears. A separate CLI build must still see only saved sources. Use [Gleam’s language server](https://github.com/gleam-lang/gleam/tree/main/language-server) and [Tree-sitter support](https://github.com/gleam-lang/tree-sitter-gleam) as editor benchmarks. Keep Flint’s grammar independent.

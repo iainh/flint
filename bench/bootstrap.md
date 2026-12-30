@@ -1,4 +1,29 @@
-# Flint 0.18.0 compiler comparison
+# Flint compiler comparison
+
+## 0.18.1 cuts small builds to 84–94 ms
+
+`front` now links a [precompiled runtime](../compiler/build-runtime.sh), rechecks only functions that depend on changed contracts and shares immutable closures when they capture nothing. In 20 matched rounds it rebuilt the compiler 11% faster than `flint` with 18% less peak memory. Keep `flint` as the default: small builds still took 11–47% longer, and the [feature gaps](#bootstrapping-still-needs-a-native-toolchain) remain.
+
+Each cell shows median / p95 in ms. The first column comes from the earlier 0.18.0 run below. Only the last two columns ran in pairs on the same sources. The compiler itself changed between versions. See the [0.18.1 samples](bootstrap-181.csv) and [summary](bootstrap-181-summary.csv) for all phases, peak memory and executable sizes.
+
+| Workload | 0.18.0 `front` | 0.18.1 `front` | 0.18.1 `flint` |
+|---|---:|---:|---:|
+| Build compiler | 4,785 / 5,219 | 4,264 / 4,624 | 4,816 / 5,229 |
+| Build receipt | 741 / 825 | 85 / 105 | 58 / 71 |
+| Build batch | 715 / 784 | 87 / 99 | 61 / 70 |
+| Build arithmetic | 734 / 818 | 84 / 94 | 64 / 83 |
+| Build lists | 743 / 815 | 94 / 115 | 85 / 112 |
+| Run compiler on itself (`--check`) | 689 / 758 | 548 / 590 | 508 / 610 |
+| Run arithmetic | 66.89 / 70.30 | 70.97 / 78.76 | 69.92 / 73.28 |
+| Run lists | 117.97 / 136.90 | 106.64 / 121.10 | 100.99 / 123.04 |
+
+Receipt publication fell from 727 to 69 ms at the median. The runner builds the host object once before timing, as in the archive. Without `build/front-runtime.o`, `front` still compiles the runtime from source.
+
+Contract checking fell from 428 to 263 ms on the compiler itself. In a separate five-round test using the [400-call chain](chains.py) with `--build --timings`, caller-first `contracts_ns` fell from 2,050 to 11.4 ms and callee-first from 11.8 to 7.6 ms. The [checker](../compiler/src/contracts.fl) records resolved references on its first pass, then revisits affected callers in the same order as the old scans.
+
+The list result depends on the run. With freshly built programs above, the `front` executable took 5.6% longer than the Zig-built one. In 30 shuffled runs of fixed executables, the medians were 115.9 ms for the old `front`, 93.4 ms for the new `front` and 94.3 ms for `flint`. Both comparisons use the same checksum. Neither establishes a consistent lead for the new code.
+
+## 0.18.0 baseline
 
 Keep the Zig implementation (`flint`) as the default. The compiler written in Flint (`front`) can rebuild itself without Zig, but it took **9.5–13.8 times as long** to build the four small programs. Its own rebuild took 11% longer and used 18% less peak memory.
 
@@ -49,12 +74,12 @@ The [bootstrap test](../tests/bootstrap.py) uses `flint build --release` for sta
 
 ## Reproduce the comparison
 
-The 30 December 2026 run used two Intel Xeon CPUs at 2.60 GHz on x86-64 Linux 6.1.190+, glibc 2.41, Zig 0.17.1, Clang 19.1.7, GCC 14.2 and GNU ld 2.44. Install Python 3 and GNU time at `/usr/bin/time`. From a source checkout:
+Both runs on 30 December 2026 used two Intel Xeon CPUs at 2.60 GHz on x86-64 Linux 6.1.190+, glibc 2.41, Zig 0.17.1, Clang 19.1.7, GCC 14.2 and GNU ld 2.44. Install Python 3 and GNU time at `/usr/bin/time`. Use the matching source checkout for each version:
 
 ```sh
 zig build -Doptimize=fast
 python3 bench/bootstrap.py zig-out/bin/flint --output bootstrap.csv > bootstrap-summary.csv
-python3 bench/bootstrap.py --summary bench/bootstrap.csv
+python3 bench/bootstrap.py --summary bench/bootstrap-181.csv
 ```
 
 The [runner](bootstrap.py) builds stage 2 before timing it. It pins both compilers to the same two CPUs, sets `FLINT_WORKERS=2`, shuffles projects and compiler order within pairs and discards one warm-up round. It removes the build directory before every sample without flushing the OS file cache. Both builds use Clang `-O2` and request timings. The runner checks exit status, stdout and program stderr before saving a round.
