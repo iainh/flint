@@ -167,6 +167,23 @@ fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
   } }
 }
 
+fn explain(reason: String) -> String {
+  let help = case string.find(reason, "requires @native_only placement") {
+    Ok(_) -> "Run native-only work on the caller before starting the worker, then pass the result."
+    _ -> case string.find(reason, "may suspend in a @no_suspend context") {
+      Ok(_) -> "A @no_suspend callback cannot wait. Move the suspending call outside the callback."
+      _ -> case string.find(reason, "borrowed or @noescape value") {
+        Ok(_) -> "The value is valid only during this call. Do not store it or return it in a closure."
+        _ -> case string.find(reason, "shareable") {
+          Ok(_) -> "Pass immutable data with shareable fields. Keep native handles and unverified callbacks on the caller."
+          _ -> ""
+        }
+      }
+    }
+  }
+  case help { "" -> reason _ -> join([reason, "\n", help]) }
+}
+
 fn finish(project: Project, changed: String, report: editor.Report, enabled: Bool) -> Project {
   case project { Project(root, docs, _, previous) -> {
     case report { editor.Report(next, outcome) -> {
@@ -188,7 +205,7 @@ fn finish(project: Project, changed: String, report: editor.Report, enabled: Boo
             }
           }
           publish(root, docs, file, join(["{\"source\":\"flint\",\"severity\":1,\"range\":", editor_path.range(text, line, col),
-            ",\"message\":", json.quote(reason), extra, "}"]))
+            ",\"message\":", json.quote(explain(reason)), extra, "}"]))
         }
       }
       case changed { "" -> Nil _ -> case changed == current {
@@ -359,6 +376,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
       "initialize" -> {
         send(join(["\"id\":", id, ",\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},",
           "\"hoverProvider\":true,\"definitionProvider\":true,\"typeDefinitionProvider\":true,\"referencesProvider\":true,",
+          "\"inlayHintProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"type\",\"enumMember\",\"function\",\"variable\"],\"tokenModifiers\":[\"declaration\"]},\"full\":true},",
           "\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,",
           "\"callHierarchyProvider\":true,\"foldingRangeProvider\":true}}"]))
         let watch = json.get(params, "capabilities") |> json.get("workspace") |> json.get("didChangeWatchedFiles")

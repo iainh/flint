@@ -13,6 +13,20 @@ const heap = std.heap.c_allocator;
 const nav = @import("lsp_navigation.zig");
 const Position = flint.navigation.Position;
 const Related = struct { location: flint.navigation.Location, message: Str };
+fn explain(a: Allocator, message: Str) !Str {
+    const help: Str = if (std.mem.find(u8, message, "requires @native_only placement") != null)
+        "Run native-only work on the caller before starting the worker, then pass the result."
+    else if (std.mem.find(u8, message, "may suspend in a @no_suspend context") != null)
+        "A @no_suspend callback cannot wait. Move the suspending call outside the callback."
+    else if (std.mem.find(u8, message, "borrowed or @noescape value") != null)
+        "The value is valid only during this call. Do not store it or return it in a closure."
+    else if (std.mem.find(u8, message, "shareable") != null)
+        "Pass immutable data with shareable fields. Keep native handles and unverified callbacks on the caller."
+    else
+        return message;
+    return std.fmt.allocPrint(a, "{s}\n{s}", .{ message, help });
+}
+
 const Diagnostic = struct {
     range: flint.navigation.Range,
     severity: u8 = 1,
@@ -138,13 +152,13 @@ const Project = struct {
                             text = file.text;
                             break;
                         };
-                        problem = diagnostic(text, loc.line, loc.column, result.diagnostic);
+                        problem = diagnostic(text, loc.line, loc.column, try explain(a, result.diagnostic));
                         if (p.related) if (result.original) |first| {
                             const uri = if (p.docs.get(first.path)) |doc| doc.uri else try wire.fileUri(a, try std.fs.path.join(a, &.{ root, first.path }));
                             const range = diagnostic(text, first.line, first.column, "").range;
                             problem.relatedInformation = try a.dupe(Related, &.{.{ .location = .{ .uri = uri, .range = range }, .message = "First declared here" }});
                         };
-                    } else problem = diagnostic("", 1, 1, result.diagnostic);
+                    } else problem = diagnostic("", 1, 1, try explain(a, result.diagnostic));
                 }
             } else |err| {
                 path = "flint.toml";
@@ -339,6 +353,8 @@ pub fn serve(io: std.Io) !u8 {
                     .positionEncoding = "utf-16",
                     .textDocumentSync = .{ .openClose = true, .change = 1, .save = true },
                     .hoverProvider = true,
+                    .inlayHintProvider = true,
+                    .semanticTokensProvider = .{ .legend = .{ .tokenTypes = .{ "type", "enumMember", "function", "variable", "namespace" }, .tokenModifiers = .{"declaration"} }, .full = true },
                     .definitionProvider = true,
                     .typeDefinitionProvider = true,
                     .referencesProvider = true,

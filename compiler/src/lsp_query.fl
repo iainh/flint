@@ -6,12 +6,15 @@ import flint/key
 import flint/list
 import flint/string
 import flint/writer
+import headers
 import json
 import navigation
 import spans
 
 pub fn supported(method: String) -> Bool {
   case method {
+    "textDocument/inlayHint" -> True
+    "textDocument/semanticTokens/full" -> True
     "textDocument/hover" -> True
     "textDocument/definition" -> True
     "textDocument/typeDefinition" -> True
@@ -85,7 +88,7 @@ fn in_module(files: List(navigation.File), owner: String, id: String) -> Found {
     [navigation.File(uri, name, sites, _), ..rest] -> case name == owner {
       False -> in_module(rest, owner, id)
       True -> list.fold(sites, Missing, fn(acc, site) { case site {
-        navigation.Site(n, _, navigation.Definition(_, _, _, _), _) -> case n == id { True -> Found(uri, site) False -> acc }
+        navigation.Site(n, _, navigation.Definition(_, _, _, _, _), _) -> case n == id { True -> Found(uri, site) False -> acc }
         _ -> acc
       } })
     }
@@ -98,7 +101,7 @@ fn locate(target: Found) -> String {
 
 fn hover(target: Found, selection: spans.Span, actual: core.Ty) -> String {
   case target {
-    Found(_, navigation.Site(_, _, navigation.Definition(name, kind, _, doc), t)) -> {
+    Found(_, navigation.Site(_, _, navigation.Definition(name, kind, _, doc, _), t)) -> {
       let detail = case kind {
         10 -> string.concat("type ", name)
         12 -> case t {
@@ -126,7 +129,7 @@ fn symbol(name: String, kind: Int, full: spans.Span, selection: spans.Span, uri:
 
 fn item(target: Found) -> String {
   case target {
-    Found(uri, navigation.Site(_, s, navigation.Definition(name, 12, full, _), _)) -> symbol(name, 12, full, s, uri)
+    Found(uri, navigation.Site(_, s, navigation.Definition(name, 12, full, _, _), _)) -> symbol(name, 12, full, s, uri)
     _ -> ""
   }
 }
@@ -134,7 +137,7 @@ fn item(target: Found) -> String {
 fn symbols(files: List(navigation.File), workspace: Bool, query: String) -> String {
   array(list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, owner, sites, _) -> {
     list.fold_right(sites, acc, fn(out, site) { case site {
-      navigation.Site(_, s, navigation.Definition(name, kind, full, _), _) -> case kind {
+      navigation.Site(_, s, navigation.Definition(name, kind, full, _, _), _) -> case kind {
         13 -> out
         _ -> case workspace {
           False -> [symbol(name, kind, full, s, ""), ..out]
@@ -155,7 +158,7 @@ fn references(files: List(navigation.File), id: String, include: Bool, highlight
     list.fold_right(sites, acc, fn(out, site) { case site { navigation.Site(n, s, role, _) -> case id == n {
       False -> out
       True -> {
-        let decl = case role { navigation.Definition(_, _, _, _) -> True _ -> False }
+        let decl = case role { navigation.Definition(_, _, _, _, _) -> True _ -> False }
         case highlight {
           True -> [join(["{\"range\":", range(s), ",\"kind\":", case decl { True -> "3" False -> "2" }, "}"]), ..out]
           False -> case include { True -> [location(uri, s), ..out] False -> case decl { True -> out False -> [location(uri, s), ..out] } }
@@ -197,8 +200,96 @@ fn calls(files: List(navigation.File), id: String, incoming: Bool) -> String {
   })) }
 }
 
+// Syntax groups types before functions and visits a binding after its value.
+// LSP deltas instead follow source order, including on a single line.
+fn before(l: Int, c: Int, row: Int, col: Int) -> Bool {
+  case l == row { True -> c < col False -> l < row }
+}
+
+fn merge(xs: List(navigation.Site), ys: List(navigation.Site), rev: List(navigation.Site)) -> List(navigation.Site) {
+  case xs {
+    [] -> list.fold(rev, ys, fn(a, s) { [s, ..a] })
+    [x, ..xt] -> case ys {
+      [] -> list.fold(rev, xs, fn(a, s) { [s, ..a] })
+      [y, ..yt] -> case x { navigation.Site(_, spans.Span(l, c, _, _), _, _) -> case y {
+        navigation.Site(_, spans.Span(row, col, _, _), _, _) -> case before(l, c, row, col) {
+          True -> merge(xt, ys, [x, ..rev])
+          False -> merge(xs, yt, [y, ..rev])
+        }
+      } }
+    }
+  }
+}
+
+fn ordered(xs: List(navigation.Site), left: List(navigation.Site), right: List(navigation.Site)) -> List(navigation.Site) {
+  case xs {
+    [x, y, ..rest] -> ordered(rest, [x, ..left], [y, ..right])
+    _ -> case left {
+      [] -> xs
+      _ -> merge(ordered(left, [], []), ordered(case xs { [x] -> [x, ..right] _ -> right }, [], []), [])
+    }
+  }
+}
+
+fn token_kind(id: String) -> Int {
+  case string.starts_with(id, ":") {
+    True -> 0
+    False -> case string.find(id, "#") {
+      Ok(_) -> 3
+      _ -> case string.split(id, ".") {
+        [_, name] -> case headers.upper(name) { True -> 1 False -> 2 }
+        _ -> -1
+      }
+    }
+  }
+}
+
+type Tokens { Tokens(Int, Int, Int, List(String)) }
+fn tokens(sites: List(navigation.Site)) -> String {
+  let result = list.fold(sites, Tokens(0, 0, 0, []), fn(acc, site) { case acc {
+    Tokens(row, col, last, rev) -> case site { navigation.Site(id, spans.Span(l, c, _, end), role, _) -> {
+      let kind = token_kind(id)
+      case before(l, c, row, last) { True -> acc False -> case kind {
+        -1 -> acc
+        _ -> {
+          let delta = case l == row { True -> c - col False -> c }
+          let flag = case role { navigation.Definition(_, _, _, _, _) -> "1" _ -> "0" }
+          let data = separated([int.to_string(l - row), int.to_string(delta), int.to_string(end - c), int.to_string(kind), flag], ",")
+          Tokens(l, c, end, [data, ..rev])
+        }
+      } }
+    } }
+  } })
+  case result { Tokens(_, _, _, rev) -> join(["{\"data\":", array(list.reverse(rev)), "}"]) }
+}
+
+fn hints(sites: List(navigation.Site), bounds: json.Value) -> String {
+  let start = json.get(bounds, "start")
+  let end = json.get(bounds, "end")
+  let a = number(json.get(start, "line"))
+  let b = number(json.get(start, "character"))
+  let x = number(json.get(end, "line"))
+  let y = number(json.get(end, "character"))
+  array(list.fold_right(sites, [], fn(acc, site) { case site { navigation.Site(_, spans.Span(l, c, _, stop), role, t) -> {
+    let col = case role { navigation.Owned(_) -> c _ -> stop }
+    case before(l, col, a, b) { True -> acc False -> case before(l, col, x, y) {
+      False -> acc
+      True -> {
+        let label = case role {
+          navigation.Owned(op) -> string.concat(op, " ")
+          navigation.Definition(_, 13, _, _, True) -> case describe(t) { "_" -> "" ty -> string.concat(": ", ty) }
+          _ -> ""
+        }
+        case label { "" -> acc _ -> [join(["{\"position\":", pos(l, col), ",\"label\":", json.quote(label), "}"]), ..acc] }
+      }
+    } }
+  } } }))
+}
+
 fn query(method: String, params: json.Value, files: List(navigation.File), file: navigation.File, position: json.Value) -> String {
   case file { navigation.File(_, _, sites, folds) -> case method {
+    "textDocument/semanticTokens/full" -> tokens(ordered(sites, [], []))
+    "textDocument/inlayHint" -> hints(ordered(sites, [], []), json.get(params, "range"))
     "textDocument/documentSymbol" -> symbols([file], False, "")
     "textDocument/foldingRange" -> array(list.map(folds, fn(s) { case s { spans.Span(a, _, b, _) ->
       join(["{\"startLine\":", int.to_string(a), ",\"endLine\":", int.to_string(b), "}"])

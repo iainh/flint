@@ -788,6 +788,12 @@ pub fn lower(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Modul
 // nodes, not a snapshot of their names before later uses constrain them.
 pub const Inferred = std.AutoHashMapUnmanaged([*]const u8, Ty);
 
+pub fn managed(types: Inferred, name: Str) bool {
+    const ty = types.get(name.ptr) orelse return false;
+    const t = ty.root();
+    return !t.variable() and !eq(t.name, "Int") and !eq(t.name, "Bool") and !eq(t.name, "Nil");
+}
+
 pub fn describe(a: A, types: Inferred, name: Str) !?Str {
     const t = types.get(name.ptr) orelse return null;
     var buf: List(u8) = .empty;

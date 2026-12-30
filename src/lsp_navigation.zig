@@ -11,6 +11,8 @@ const List = std.ArrayList;
 const eql = std.mem.eql;
 
 pub const Method = enum {
+    @"textDocument/semanticTokens/full",
+    @"textDocument/inlayHint",
     @"textDocument/hover",
     @"textDocument/definition",
     @"textDocument/typeDefinition",
@@ -26,6 +28,7 @@ pub const Method = enum {
 const Params = struct {
     textDocument: ?struct { uri: Str } = null,
     position: ?nav.Position = null,
+    range: ?nav.Range = null,
     query: Str = "",
     context: ?struct { includeDeclaration: bool } = null,
     item: ?struct { uri: Str, selectionRange: nav.Range, name: Str } = null,
@@ -58,6 +61,54 @@ fn send(a: A, w: *Writer, id: Value, result: anytype) !void {
     try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = result });
 }
 
+fn earlier(x: nav.Position, y: nav.Position) bool {
+    return if (x.line == y.line) x.character < y.character else x.line < y.line;
+}
+
+fn sourceOrder(_: void, x: *const nav.Occurrence, y: *const nav.Occurrence) bool {
+    return earlier(x.location.range.start, y.location.range.start);
+}
+
+const Hint = struct { position: nav.Position, label: Str };
+
+fn annotate(a: A, w: *Writer, id: Value, method: Method, idx: *nav.Index, uri: Str, requested: ?nav.Range) !void {
+    var hits: List(*const nav.Occurrence) = .empty;
+    for (idx.occurrences.items) |*hit| if (eql(u8, hit.location.uri, uri)) try hits.append(a, hit);
+    std.mem.sort(*const nav.Occurrence, hits.items, {}, sourceOrder);
+    var hints: List(Hint) = .empty;
+    var data: List(usize) = .empty;
+    var prev = nav.Position{ .line = 0, .character = 0 };
+    var end = prev;
+    for (hits.items) |hit| {
+        const r = hit.location.range;
+        if (earlier(r.start, end) or r.end.line != r.start.line or r.end.character <= r.start.character) continue;
+        end = r.end;
+        if (method == .@"textDocument/inlayHint") {
+            const pos = if (hit.declaration) r.end else r.start;
+            if (requested) |bounds| if (earlier(pos, bounds.start) or !earlier(pos, bounds.end)) continue;
+            const label = if (hit.declaration and hit.symbol.inferred) blk: {
+                const ty = hit.symbol.ty orelse continue;
+                if (eql(u8, ty, "?")) continue;
+                break :blk try std.fmt.allocPrint(a, ": {s}", .{ty});
+            } else if (hit.ownership) |ownership| try std.fmt.allocPrint(a, "{s} ", .{@tagName(ownership)}) else continue;
+            try hints.append(a, .{ .position = pos, .label = label });
+        } else {
+            const kind: usize = switch (hit.symbol.kind) {
+                .type => 0,
+                .constructor => 1,
+                .function => 2,
+                .variable => 3,
+                .module => 4,
+            };
+            const delta = r.start.line - prev.line;
+            try data.appendSlice(a, &.{ delta, if (delta == 0) r.start.character - prev.character else r.start.character, r.end.character - r.start.character, kind, @intFromBool(hit.declaration) });
+            prev = r.start;
+        }
+    }
+    if (method == .@"textDocument/inlayHint") return send(a, w, id, hints.items);
+    return send(a, w, id, .{ .data = data.items });
+}
+
 pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, raw: Value) !void {
     const params = std.json.parseFromValueLeaky(Params, a, raw, .{ .ignore_unknown_fields = true }) catch return wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = -32602, .message = "Invalid params" } });
     const uri = if (params.item) |item| item.uri else if (params.textDocument) |doc| doc.uri else "";
@@ -73,6 +124,11 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
                 if (s.external or s.kind == .variable or s.kind == .module or std.ascii.findIgnoreCase(s.name, params.query) == null) continue;
                 try matches.append(a, .{ .name = s.name, .kind = @backingInt(s.kind), .location = s.location, .containerName = s.module });
             }
+            continue;
+        }
+        if (method == .@"textDocument/inlayHint" or method == .@"textDocument/semanticTokens/full") {
+            var files = idx.files.valueIterator();
+            while (files.next()) |f| if (eql(u8, f.*.uri, canonical)) return annotate(a, w, id, method, idx, canonical, params.range);
             continue;
         }
         if (method == .@"textDocument/foldingRange") {
@@ -141,6 +197,7 @@ pub fn respond(a: A, w: *Writer, projects: anytype, id: Value, method: Method, r
     }
     switch (method) {
         .@"workspace/symbol" => try send(a, w, id, matches.items),
+        .@"textDocument/semanticTokens/full" => try send(a, w, id, null),
         .@"textDocument/definition", .@"textDocument/typeDefinition", .@"textDocument/hover", .@"textDocument/prepareCallHierarchy" => try send(a, w, id, null),
         else => try send(a, w, id, &[_]nav.Location{}),
     }

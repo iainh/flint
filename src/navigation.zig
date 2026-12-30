@@ -35,8 +35,11 @@ pub const Symbol = struct {
     docs: Str = "",
     ty: ?Str = null,
     external: bool = false,
+    inferred: bool = false,
+    loan: bool = false,
+    last_use: ?usize = null,
 };
-pub const Occurrence = struct { symbol: *Symbol, location: Location, caller: ?*Symbol = null, declaration: bool = false };
+pub const Occurrence = struct { symbol: *Symbol, location: Location, caller: ?*Symbol = null, declaration: bool = false, ownership: ?enum { borrow, retain, transfer } = null };
 const Token = struct { text: Str, start: usize, range: Range, close: ?usize = null };
 
 fn span(line: usize, col: usize, len: usize) Range {
@@ -163,12 +166,13 @@ const Walk = struct {
     file: *File,
     caller: ?*Symbol = null,
     locals: List(*Symbol) = .empty,
+    region: usize = 0,
 
     fn record(w: *Walk, s: *Symbol, r: Range, call: bool) !void {
         try w.idx.occurrences.append(w.idx.a, .{ .symbol = s, .location = .{ .uri = w.file.uri, .range = r }, .caller = if (call and s.kind == .function) w.caller else null });
     }
 
-    fn use(w: *Walk, loc: m.Loc, name: Str, kind: enum { value, call, type }) !void {
+    fn use(w: *Walk, loc: m.Loc, name: Str, kind: enum { value, call, type, observe }) !void {
         var i = w.file.at(loc) orelse return;
         const tokens = w.file.tokens.items;
         var target = w.file;
@@ -183,7 +187,22 @@ const Walk = struct {
             while (j != 0) {
                 j -= 1;
                 const local = w.locals.items[j];
-                if (eq(local.name, name)) return w.record(local, tokens[i].range, false);
+                if (!eq(local.name, name)) continue;
+                try w.record(local, tokens[i].range, false);
+                const ty = local.ty orelse return;
+                if (!specialize.managed(w.idx.inferred, local.name)) return;
+                const uses = w.idx.occurrences.items;
+                if (local.last_use) |prev| uses[prev].ownership = .retain;
+                local.last_use = null;
+                // Never infer a transfer across mutually exclusive arms or
+                // closure boundaries from the textual order of their uses.
+                if (local.loan or (kind == .observe and eq(ty, "String"))) {
+                    uses[uses.len - 1].ownership = .borrow;
+                } else if (j >= w.region) {
+                    uses[uses.len - 1].ownership = .transfer;
+                    local.last_use = uses.len - 1;
+                }
+                return;
             }
         }
         if (i >= tokens.len or !eq(tokens[i].text, key)) return;
@@ -198,7 +217,10 @@ const Walk = struct {
 
     fn bind(w: *Walk, loc: m.Loc, name: Str, ty: ?Str) !void {
         if (eq(name, "_")) return;
-        if (try w.file.declare(w.idx, loc, name, .variable, ty)) |s| try w.locals.append(w.idx.a, s);
+        if (try w.file.declare(w.idx, loc, name, .variable, ty)) |s| {
+            s.inferred = ty == null;
+            try w.locals.append(w.idx.a, s);
+        }
     }
 
     fn pattern(w: *Walk, p: m.Pattern) !void {
@@ -215,9 +237,14 @@ const Walk = struct {
     fn function(w: *Walk, params: []const m.Param, result: ?m.TypeRef, body: *const m.Expr) A.Error!void {
         const base = w.locals.items.len;
         defer w.locals.shrinkRetainingCapacity(base);
+        const outer = w.region;
+        w.region = base;
+        defer w.region = outer;
         for (params) |p| {
             if (p.ty) |ty| try w.annotation(ty);
+            const before = w.locals.items.len;
             try w.bind(p.loc, p.name, if (p.ty) |ty| ty.name else null);
+            if (w.locals.items.len > before) w.locals.items[before].loan = p.borrowed or p.noescape;
         }
         if (result) |ty| try w.annotation(ty);
         try w.expr(body);
@@ -234,8 +261,9 @@ const Walk = struct {
             },
             .neg, .unsafe_block => |x| try w.expr(x),
             .binary => |x| {
-                try w.expr(x.lhs);
-                try w.expr(x.rhs);
+                for ([_]*const m.Expr{ x.lhs, x.rhs }) |operand| {
+                    if (operand.data == .name) try w.use(operand.loc, operand.data.name, .observe) else try w.expr(operand);
+                }
             },
             .lambda => |f| try w.function(f.params, f.result, f.body),
             .block => |stmts| for (stmts) |s| {
@@ -244,6 +272,9 @@ const Walk = struct {
             },
             .match => |x| {
                 try w.expr(x.value);
+                const outer = w.region;
+                w.region = base;
+                defer w.region = outer;
                 for (x.arms) |arm| {
                     try w.pattern(arm.pattern);
                     try w.expr(arm.body);

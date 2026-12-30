@@ -11,13 +11,14 @@ import flint/list
 import flint/path
 import flint/string
 import headers
+import live
 import spans
 import syntax
 
 // Values use the checker's qualified names. A separate namespace keeps
 // type Box distinct from its constructor Box. Locals belong to a binding
 // site, not to the spelling of the variable or its enclosing function.
-pub type Role { Definition(String, Int, spans.Span, String) Read Call(String) }
+pub type Role { Definition(String, Int, spans.Span, String, inferred: Bool) Read Call(String) Compare Owned(String) }
 pub type Site { Site(String, spans.Span, Role, core.Ty) }
 pub type File { File(String, String, List(Site), List(spans.Span)) }
 type Context { Context(headers.Scope, spans.Layout, String, Dict(Int, core.Expr)) }
@@ -37,7 +38,8 @@ fn solved(acc: Dict(Int, core.Expr), e: core.Expr) -> Dict(Int, core.Expr) {
       core.Make(_, args) -> list.fold(args, next, solved)
       core.Binary(_, a, b) -> solved(solved(next, a), b)
       core.Neg(x) -> solved(next, x)
-      core.Lambda(_, body) -> solved(next, body)
+      core.Closure(_, _, body) -> solved(next, body)
+      core.Drop(_, body) -> solved(next, body)
       core.Match(x, arms) -> list.fold(arms, solved(next, x), fn(out, arm) { case arm { core.Arm(_, body) -> solved(out, body) } })
       _ -> next
     }
@@ -67,13 +69,13 @@ fn annotation(ctx: Context, acc: List(Site), a: syntax.Annotation) -> List(Site)
   case a { syntax.Inferred -> acc syntax.Explicit(t) -> ref(ctx, acc, t) }
 }
 
-fn bind(ctx: Context, scope: Scope, at: syntax.Loc, name: String, t: core.Ty) -> Scope {
+fn bind(ctx: Context, scope: Scope, at: syntax.Loc, name: String, t: core.Ty, inferred: Bool) -> Scope {
   case name {
     "_" -> scope
     _ -> case scope { Scope(names, sites) -> case ctx { Context(_, layout, owner, _) -> {
       let id = owner |> string.concat("#") |> string.concat(int.to_string(spans.key_at(at)))
       let range = spans.name(layout, at, name)
-      Scope(dict.insert(names, name, id), [Site(id, range, Definition(name, 13, range, ""), t), ..sites])
+      Scope(dict.insert(names, name, id), [Site(id, range, Definition(name, 13, range, "", inferred), t), ..sites])
     } } }
   }
 }
@@ -84,9 +86,29 @@ fn parameters(ctx: Context, scope: Scope, ps: List(syntax.Param), types: List(co
     [syntax.Param(at, name, _, _, a), ..rest] -> case scope { Scope(names, sites) -> {
       let t = case types { [x, .._] -> x _ -> unknown() }
       let tail = case types { [_, ..xs] -> xs _ -> [] }
-      let next = bind(ctx, Scope(names, annotation(ctx, sites, a)), at, name, t)
+      let next = bind(ctx, Scope(names, annotation(ctx, sites, a)), at, name, t, case a { syntax.Inferred -> True _ -> False })
       parameters(ctx, next, rest, tail)
     } }
+  }
+}
+
+fn ownership(e: core.Expr, role: Role) -> Role {
+  case e { core.Expr(_, t, node) -> case t {
+    core.Var(_) -> role
+    core.Con("String", _) -> case role { Compare -> Owned("borrow") _ -> owned_use(node, role) }
+    _ -> case live.managed(t) {
+      False -> role
+      True -> owned_use(node, role)
+    }
+  } }
+}
+
+fn owned_use(node: core.Node, role: Role) -> Role {
+  case node {
+    core.Copy(_) -> Owned("retain")
+    core.Local(_) -> Owned("transfer")
+    core.Borrow(_) -> Owned("borrow")
+    _ -> role
   }
 }
 
@@ -96,8 +118,14 @@ fn occurrence(ctx: Context, names: Dict(String, String), sites: List(Site), at: 
     "List$Nil" -> sites
     _ -> case ctx { Context(_, layout, _, _) -> {
       let id = case dict.get(names, name) { Ok(local) -> local _ -> global(ctx, at, name) }
-      let t = case typed(ctx, at) { Ok(x) -> core.ty(x) _ -> unknown() }
-      [Site(id, spans.name(layout, at, name), role, t), ..sites]
+      let checked = typed(ctx, at)
+      let t = case checked { Ok(x) -> core.ty(x) _ -> unknown() }
+      let use_role = case checked {
+        Ok(core.Expr(_, _, core.Apply(f, _))) -> ownership(f, role)
+        Ok(x) -> ownership(x, role)
+        _ -> role
+      }
+      [Site(id, spans.name(layout, at, name), use_role, t), ..sites]
     } }
   }
 }
@@ -108,7 +136,7 @@ fn pattern(ctx: Context, scope: Scope, p: syntax.Pattern, checked: core.Pat) -> 
       let ctor = case string.find(name, ".") { Ok(_) -> True _ -> headers.upper(name) }
       case ctor {
         True -> Scope(names, occurrence(ctx, names, sites, at, name, Read))
-        False -> bind(ctx, scope, at, name, case checked { core.Bind(_, t) -> t _ -> unknown() })
+        False -> bind(ctx, scope, at, name, case checked { core.Bind(_, t) -> t _ -> unknown() }, True)
       }
     }
     syntax.Constructor(at, name, args) -> {
@@ -148,7 +176,12 @@ fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
       let start = occurrence(ctx, names, sites, at, name, Call(owner))
       list.fold(args, start, fn(acc, arg) { visit(ctx, Scope(names, acc), arg) })
     } }
-    syntax.Binary(_, _, a, b) -> visit(ctx, Scope(names, visit(ctx, scope, a)), b)
+    syntax.Binary(_, _, a, b) -> list.fold([a, b], sites, fn(acc, operand) {
+      case operand {
+        syntax.Name(at, name) -> occurrence(ctx, names, acc, at, name, Compare)
+        _ -> visit(ctx, Scope(names, acc), operand)
+      }
+    })
     syntax.Unsafe(_, x) -> visit(ctx, scope, x)
     syntax.Neg(_, x) -> visit(ctx, scope, x)
     syntax.Lambda(at, ps, ret, body) -> {
@@ -164,7 +197,7 @@ fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
         syntax.Evaluate(_, x) -> Scope(locals, visit(ctx, env, x))
         syntax.Bind(at, name, x) -> {
           let t = case typed(ctx, at) { Ok(core.Expr(_, _, core.Let(_, v, _))) -> core.ty(v) _ -> unknown() }
-          bind(ctx, Scope(locals, visit(ctx, env, x)), at, name, t)
+          bind(ctx, Scope(locals, visit(ctx, env, x)), at, name, t, True)
         }
       } } })
       case end { Scope(_, found) -> found }
@@ -175,7 +208,7 @@ fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
 
 fn definition(layout: spans.Layout, at: syntax.Loc, id: String, name: String, kind: Int, t: core.Ty) -> Site {
   let selection = spans.name(layout, at, name)
-  Site(id, selection, Definition(name, kind, spans.extent(layout, at, selection), spans.docs(layout, at)), t)
+  Site(id, selection, Definition(name, kind, spans.extent(layout, at, selection), spans.docs(layout, at), False), t)
 }
 
 fn file(uri: String, text: String, m: syntax.Module, index: headers.Index) -> File {
@@ -201,7 +234,7 @@ fn file(uri: String, text: String, m: syntax.Module, index: headers.Index) -> Fi
         _ -> case headers.lookup(index, scope, at, name) { Ok(headers.Value(_, _, t)) -> t _ -> unknown() }
       }
       let empty = dict.new(key.int())
-      let table = case fun { Ok(core.Fun(_, _, _, x)) -> solved(empty, x) _ -> empty }
+      let table = case fun { Ok(f) -> case live.function(f) { core.Fun(_, _, _, x) -> solved(empty, x) } _ -> empty }
       let local = Context(scope, layout, id, table)
       let decl = definition(layout, at, id, name, 12, ty)
       let start = Scope(dict.new(key.string()), annotation(local, [decl, ..acc], ret))
