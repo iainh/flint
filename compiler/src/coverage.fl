@@ -1,0 +1,55 @@
+import flint/list
+
+// Maranget (2007), §3, as in src/sema.zig. Keep fields of a pattern
+// together: (True, True) and (False, False) miss both mixed pairs. An
+// open domain (Int or String) needs a default row, regardless of literals.
+pub type Shape { Any Tag(Int, Int, List(Shape)) }
+
+fn defaults(row: List(Shape)) -> Bool {
+  case row { [] -> True [Any, ..rest] -> defaults(rest) _ -> False }
+}
+
+fn count(rows: List(List(Shape))) -> Int {
+  case rows {
+    [] -> 0
+    [[Tag(_, n, _), .._], .._] -> n
+    [_, ..rest] -> count(rest)
+  }
+}
+
+fn fields(rows: List(List(Shape)), tag: Int) -> List(Shape) {
+  case rows {
+    [] -> []
+    [[Tag(i, _, args), .._], ..rest] -> case i == tag {
+      True -> list.map(args, fn(_) { Any })
+      False -> fields(rest, tag)
+    }
+    [_, ..rest] -> fields(rest, tag)
+  }
+}
+
+fn prepend(args: List(Shape), tail: List(Shape)) -> List(Shape) {
+  list.fold_right(args, tail, fn(rest, p) { [p, ..rest] })
+}
+
+fn branches(rows: List(List(Shape)), tag: Int) -> Bool {
+  let wild = fields(rows, tag)
+  let sub = list.fold(rows, [], fn(acc, row) {
+    case row {
+      [Any, ..rest] -> [prepend(wild, rest), ..acc]
+      [Tag(i, _, args), ..rest] -> case i == tag { True -> [prepend(args, rest), ..acc] False -> acc }
+      [] -> acc
+    }
+  })
+  case exhaustive(sub) { False -> False True -> case tag > 0 { True -> branches(rows, tag - 1) False -> True } }
+}
+
+pub fn exhaustive(rows: List(List(Shape))) -> Bool {
+  case rows {
+    [] -> False
+    _ -> case list.fold(rows, False, fn(found, row) { case found { True -> True False -> defaults(row) } }) {
+      True -> True
+      False -> branches(rows, count(rows) - 1)
+    }
+  }
+}

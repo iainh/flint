@@ -1,0 +1,413 @@
+import core
+import coverage
+import flint/dict
+import flint/int
+import flint/key
+import flint/list
+import flint/result
+import flint/set
+import flint/string
+import groups
+import headers
+import syntax
+import unify
+
+// DESIGN §15. Environments are lexical snapshots; constraints and the
+// supply of fresh names flow left to right, even between distinct arms.
+type Env { Env(headers.Index, headers.Scope, List(core.Param), Set(String)) }
+type State { State(Int, unify.Solution) }
+type Checked(a) { Checked(a, State) }
+
+fn problem(env: Env, at: syntax.Loc, message: String) -> String {
+  case env { Env(_, scope, _, _) -> headers.issue(scope, at, message) }
+}
+
+fn prefix(n: Int) -> String { "?" |> string.concat(int.to_string(n)) |> string.concat(":") }
+
+fn constrain(env: Env, state: State, at: syntax.Loc, x: core.Ty, y: core.Ty) -> Result(State, String) {
+  case state { State(n, s) -> case unify.same(s, x, y) {
+    Error(e) -> Error(problem(env, at, e))
+    Ok(next) -> Ok(State(n, next))
+  } }
+}
+
+fn ty(e: core.Expr) -> core.Ty { case e { core.Expr(_, t, _) -> t } }
+
+fn local(ps: List(core.Param), name: String) -> Result(core.Ty, Nil) {
+  case ps {
+    [] -> Error(Nil)
+    [core.Param(id, t), ..rest] -> case id == name { True -> Ok(t) False -> local(rest, name) }
+  }
+}
+
+fn extend(env: Env, ps: List(core.Param)) -> Env {
+  case env { Env(index, scope, locals, owner) -> {
+    let next = list.fold(ps, locals, fn(acc, p) { case p { core.Param("_", _) -> acc _ -> [p, ..acc] } })
+    Env(index, scope, next, owner)
+  } }
+}
+
+fn bind(env: Env, at: syntax.Loc, name: String, t: core.Ty, ps: List(core.Param)) -> Result(List(core.Param), String) {
+  let invalid = case string.find(name, ".") { Ok(_) -> True Error(_) -> headers.upper(name) }
+  case invalid {
+    True -> Error(problem(env, at, string.concat("invalid binding: ", name)))
+    False -> case local(ps, name) {
+      Ok(_) -> case name { "_" -> Ok([core.Param(name, t), ..ps]) _ -> Error(problem(env, at, string.concat("duplicate binding: ", name))) }
+      Error(_) -> Ok([core.Param(name, t), ..ps])
+    }
+  }
+}
+
+fn params(env: Env, ps: List(syntax.Param), ts: List(core.Ty), acc: List(core.Param)) -> Result(List(core.Param), String) {
+  case ps {
+    [] -> Ok(list.reverse(acc))
+    [syntax.Param(at, name, _, _, _), ..rest] -> case ts {
+      [] -> Error(problem(env, at, "missing parameter type"))
+      [t, ..tail] -> {
+        use next <- result.try(bind(env, at, name, t, acc))
+        params(env, rest, tail, next)
+      }
+    }
+  }
+}
+
+type Callee { Local(String) Global(headers.Target) }
+type Use { Use(Callee, core.Ty, State) }
+
+fn lookup(env: Env, state: State, at: syntax.Loc, name: String) -> Result(Use, String) {
+  case env { Env(index, scope, locals, owner) -> case local(locals, name) {
+    Ok(t) -> Ok(Use(Local(name), t, state))
+    Error(_) -> case headers.lookup(index, scope, at, name) {
+      Error(e) -> Error(e)
+      Ok(headers.Value(_, target, t)) -> case state { State(n, s) -> {
+        let recursive = case target { headers.Function(_) -> set.contains(owner, name) _ -> False }
+        let sig = case recursive { True -> t False -> unify.instance(prefix(n), t) }
+        Ok(Use(Global(target), sig, State(n + 1, s)))
+      } }
+    }
+  } }
+}
+
+// A constructor used as a callback is a lambda, not a reference to a
+// nonexistent global symbol. Its synthetic parameters cannot capture text
+// from source, since $ is not a legal identifier character.
+fn constructor(at: syntax.Loc, tag: Int, args: List(core.Ty), ret: core.Ty, ps: List(core.Param), xs: List(core.Expr)) -> core.Expr {
+  case args {
+    [] -> {
+      let made = core.Expr(at, ret, core.Make(tag, list.reverse(xs)))
+      case ps {
+        [] -> made
+        _ -> {
+          let ordered = list.reverse(ps)
+          let ts = list.map(ordered, fn(p) { case p { core.Param(_, t) -> t } })
+          core.Expr(at, core.Fn(ts, ret), core.Lambda(ordered, made))
+        }
+      }
+    }
+    [t, ..rest] -> {
+      let id = string.concat("$", int.to_string(headers.length(ps)))
+      constructor(at, tag, rest, ret, [core.Param(id, t), ..ps], [core.Expr(at, t, core.Local(id)), ..xs])
+    }
+  }
+}
+
+fn value(env: Env, state: State, at: syntax.Loc, name: String) -> Result(Checked(core.Expr), String) {
+  case lookup(env, state, at, name) {
+    Error(e) -> Error(e)
+    Ok(Use(Local(id), t, next)) -> Ok(Checked(core.Expr(at, t, core.Local(id)), next))
+    Ok(Use(Global(headers.Function(id)), t, next)) -> Ok(Checked(core.Expr(at, t, core.Global(id)), next))
+    Ok(Use(Global(headers.Scalar(i)), core.Fn([], t), next)) -> Ok(Checked(core.Expr(at, t, core.Number(i)), next))
+    Ok(Use(Global(headers.Constructor(tag, _)), core.Fn(args, ret), next)) -> Ok(Checked(constructor(at, tag, args, ret, [], []), next))
+    _ -> Error(problem(env, at, "invalid constructor signature"))
+  }
+}
+
+fn arguments(env: Env, state: State, xs: List(syntax.Expr), ts: List(core.Ty), acc: List(core.Expr)) -> Result(Checked(List(core.Expr)), String) {
+  case xs {
+    [] -> Ok(Checked(list.reverse(acc), state))
+    [x, ..rest] -> case ts {
+      [] -> Error(problem(env, syntax.expr_loc(x), "unexpected argument"))
+      [t, ..tail] -> case expr(env, state, x) {
+        Error(e) -> Error(e)
+        Ok(Checked(y, next)) -> {
+          use solved <- result.try(constrain(env, next, syntax.expr_loc(x), t, ty(y)))
+          arguments(env, solved, rest, tail, [y, ..acc])
+        }
+      }
+    }
+  }
+}
+
+fn unknowns(n: Int, count: Int, acc: List(core.Ty)) -> List(core.Ty) {
+  case count { 0 -> acc _ -> unknowns(n, count - 1, [core.Var(string.concat(prefix(n), int.to_string(count))), ..acc]) }
+}
+
+fn call(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target: Callee, sig: core.Ty, state: State) -> Result(Checked(core.Expr), String) {
+  case state { State(n, s) -> case unify.root(s, sig) {
+    core.Var(_) -> {
+      let arrow = core.Fn(unknowns(n, headers.length(args), []), core.Var(prefix(n)))
+      use next <- result.try(constrain(env, State(n + 1, s), at, sig, arrow))
+      call(env, at, name, args, target, arrow, next)
+    }
+    core.Con(_, _) -> Error(problem(env, at, string.concat(name, " is not callable")))
+    core.Fn(ts, ret) -> case headers.length(args) == headers.length(ts) {
+      False -> Error(problem(env, at, name |> string.concat(" expects ") |> string.concat(int.to_string(headers.length(ts)))
+        |> string.concat(" arguments, got ") |> string.concat(int.to_string(headers.length(args)))))
+      True -> case arguments(env, state, args, ts, []) {
+        Error(e) -> Error(e)
+        Ok(Checked(xs, next)) -> {
+          let node = case target {
+            Local(id) -> core.Apply(core.Expr(at, sig, core.Local(id)), xs)
+            Global(headers.Function(id)) -> core.Direct(id, xs)
+            Global(headers.Constructor(tag, _)) -> core.Make(tag, xs)
+            Global(headers.Scalar(i)) -> core.Number(i)
+          }
+          Ok(Checked(core.Expr(at, ret, node), next))
+        }
+      }
+    }
+  } }
+}
+
+fn lambda(env: Env, state: State, at: syntax.Loc, ps: List(syntax.Param), ret: syntax.Annotation, body: syntax.Expr) -> Result(Checked(core.Expr), String) {
+  case env { Env(index, scope, _, _) -> case state { State(n, s) -> case headers.signature(index, scope, at, prefix(n), False, ps, ret) {
+    Error(e) -> Error(e)
+    Ok(core.Fn(args, out)) -> {
+      use bindings <- result.try(params(env, ps, args, []))
+      case expr(extend(env, bindings), State(n + 1, s), body) {
+        Error(e) -> Error(e)
+        Ok(Checked(x, next)) -> {
+          use solved <- result.try(constrain(env, next, syntax.expr_loc(body), out, ty(x)))
+          Ok(Checked(core.Expr(at, core.Fn(args, out), core.Lambda(bindings, x)), solved))
+        }
+      }
+    }
+    _ -> Error(problem(env, at, "invalid lambda signature"))
+  } } }
+}
+
+fn binary(env: Env, state: State, at: syntax.Loc, op: syntax.Op, x: core.Expr, y: core.Expr) -> Result(Checked(core.Expr), String) {
+  let number = core.Con("Int", [])
+  let boolean = core.Con("Bool", [])
+  let equality = case op { syntax.Eq -> True syntax.Ne -> True _ -> False }
+  use next <- result.try(case equality {
+    True -> constrain(env, state, at, ty(x), ty(y))
+    False -> case x { core.Expr(left, t, _) -> case y { core.Expr(right, u, _) -> {
+      use first <- result.try(constrain(env, state, left, number, t))
+      constrain(env, first, right, number, u)
+    } } }
+  })
+  let after = case equality {
+    False -> next
+    True -> case next { State(n, s) -> State(n, unify.equality(s, at, ty(x))) }
+  }
+  let t = case op { syntax.Add -> number syntax.Sub -> number syntax.Mul -> number syntax.Div -> number syntax.Rem -> number _ -> boolean }
+  Ok(Checked(core.Expr(at, t, core.Binary(op, x, y)), after))
+}
+
+fn block(env: Env, state: State, at: syntax.Loc, items: List(syntax.Stmt)) -> Result(Checked(core.Expr), String) {
+  case items {
+    [] -> Ok(Checked(core.Expr(at, core.Con("Nil", []), core.Number(0)), state))
+    [syntax.Evaluate(_, x)] -> expr(env, state, x)
+    [syntax.Evaluate(loc, x), ..rest] -> block(env, state, at, [syntax.Bind(loc, "_", x), ..rest])
+    [syntax.Bind(loc, name, x), ..rest] -> case expr(env, state, x) {
+      Error(e) -> Error(e)
+      Ok(Checked(value, next)) -> {
+        use bindings <- result.try(bind(env, loc, name, ty(value), []))
+        case block(extend(env, bindings), next, at, rest) {
+          Error(e) -> Error(e)
+          Ok(Checked(tail, solved)) -> Ok(Checked(core.Expr(loc, ty(tail), core.Let(name, value, tail)), solved))
+        }
+      }
+    }
+  }
+}
+
+type Pattern { Pattern(core.Pat, coverage.Shape, List(core.Param), State) }
+
+fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.Param)) -> Result(Pattern, String) {
+  case p {
+    syntax.PInt(at, i) -> {
+      use next <- result.try(constrain(env, state, at, t, core.Con("Int", [])))
+      Ok(Pattern(core.Exact(i), coverage.Tag(0, 0, []), ps, next))
+    }
+    syntax.PString(at, text) -> {
+      use next <- result.try(constrain(env, state, at, t, core.Con("String", [])))
+      Ok(Pattern(core.Literal(text), coverage.Tag(0, 0, []), ps, next))
+    }
+    syntax.PName(at, name) -> {
+      let ctor = case string.find(name, ".") { Ok(_) -> True Error(_) -> headers.upper(name) }
+      case ctor {
+        True -> pattern(env, state, syntax.Constructor(at, name, []), t, ps)
+        False -> {
+          use next <- result.try(bind(env, at, name, t, ps))
+          Ok(Pattern(core.Bind(name, t), coverage.Any, next, state))
+        }
+      }
+    }
+    syntax.Constructor(at, name, args) -> case lookup(env, state, at, name) {
+      Error(e) -> Error(e)
+      Ok(Use(Global(headers.Scalar(i)), core.Fn([], out), next)) -> case args {
+        [] -> {
+          use solved <- result.try(constrain(env, next, at, t, out))
+          let count = case name { "Nil" -> 1 _ -> 2 }
+          Ok(Pattern(core.Exact(i), coverage.Tag(i, count, []), ps, solved))
+        }
+        _ -> Error(problem(env, at, string.concat(name, " expects no fields")))
+      }
+      Ok(Use(Global(headers.Constructor(tag, count)), core.Fn(ts, out), next)) -> case headers.length(ts) == headers.length(args) {
+        False -> Error(problem(env, at, string.concat("wrong number of fields in pattern: ", name)))
+        True -> {
+          use solved <- result.try(constrain(env, next, at, t, out))
+          fields(env, solved, tag, count, args, ts, ps, [], [])
+        }
+      }
+      _ -> Error(problem(env, at, string.concat("expected a constructor: ", name)))
+    }
+  }
+}
+
+fn fields(env: Env, state: State, tag: Int, count: Int, args: List(syntax.Pattern), ts: List(core.Ty), ps: List(core.Param), acc: List(core.Pat), shapes: List(coverage.Shape)) -> Result(Pattern, String) {
+  case args {
+    [] -> Ok(Pattern(core.Tag(tag, list.reverse(acc)), coverage.Tag(tag, count, list.reverse(shapes)), ps, state))
+    [x, ..rest] -> case ts {
+      [] -> Error("missing field type")
+      [t, ..tail] -> case pattern(env, state, x, t, ps) {
+        Error(e) -> Error(e)
+        Ok(Pattern(p, shape, bindings, next)) -> fields(env, next, tag, count, rest, tail, bindings, [p, ..acc], [shape, ..shapes])
+      }
+    }
+  }
+}
+
+fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty, items: List(syntax.Arm), acc: List(core.Arm), rows: List(List(coverage.Shape))) -> Result(Checked(core.Expr), String) {
+  case items {
+    [] -> case coverage.exhaustive(rows) {
+      False -> Error(problem(env, at, "non-exhaustive case"))
+      True -> Ok(Checked(core.Expr(at, out, core.Match(subject, list.reverse(acc))), state))
+    }
+    [syntax.Arm(p, body), ..rest] -> case rows {
+      [[coverage.Any], .._] -> Error(problem(env, syntax.expr_loc(body), "unreachable case arm"))
+      _ -> case pattern(env, state, p, ty(subject), []) {
+        Error(e) -> Error(e)
+        Ok(Pattern(pat, shape, bindings, next)) -> case expr(extend(env, bindings), next, body) {
+          Error(e) -> Error(e)
+          Ok(Checked(x, after)) -> {
+            use solved <- result.try(constrain(env, after, syntax.expr_loc(body), out, ty(x)))
+            arms(env, solved, at, subject, out, rest, [core.Arm(pat, x), ..acc], [[shape], ..rows])
+          }
+        }
+      }
+    }
+  }
+}
+
+fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), String) {
+  case e {
+    syntax.Integer(at, i) -> Ok(Checked(core.Expr(at, core.Con("Int", []), core.Number(i)), state))
+    syntax.Text(at, text) -> Ok(Checked(core.Expr(at, core.Con("String", []), core.Text(text)), state))
+    syntax.Unsafe(_, x) -> expr(env, state, x)
+    syntax.Name(at, name) -> value(env, state, at, name)
+    syntax.Call(at, name, args) -> case lookup(env, state, at, name) {
+      Error(error) -> Error(error)
+      Ok(Use(target, sig, next)) -> call(env, at, name, args, target, sig, next)
+    }
+    syntax.Neg(at, x) -> case expr(env, state, x) {
+      Error(error) -> Error(error)
+      Ok(Checked(y, next)) -> {
+        let number = core.Con("Int", [])
+        use solved <- result.try(constrain(env, next, syntax.expr_loc(x), number, ty(y)))
+        Ok(Checked(core.Expr(at, number, core.Neg(y)), solved))
+      }
+    }
+    syntax.Binary(at, op, x, y) -> case expr(env, state, x) {
+      Error(error) -> Error(error)
+      Ok(Checked(left, next)) -> case expr(env, next, y) {
+        Error(error) -> Error(error)
+        Ok(Checked(right, after)) -> binary(env, after, at, op, left, right)
+      }
+    }
+    syntax.Block(at, items) -> block(env, state, at, items)
+    syntax.Lambda(at, ps, ret, body) -> lambda(env, state, at, ps, ret, body)
+    syntax.Match(at, x, items) -> case expr(env, state, x) {
+      Error(error) -> Error(error)
+      Ok(Checked(subject, State(n, s))) -> arms(env, State(n + 1, s), at, subject, core.Var(prefix(n)), items, [], [])
+    }
+  }
+}
+
+fn functions(index: headers.Index, scope: headers.Scope, group: Set(String), items: List(syntax.Function), state: State, acc: List(core.Fun)) -> Result(Checked(List(core.Fun)), String) {
+  case items {
+    [] -> case state { State(_, s) -> case unify.validate(s) {
+      Ok(_) -> Ok(Checked(acc, state))
+      Error(at) -> Error(headers.issue(scope, at, "equality is not defined for this type"))
+    } }
+    [syntax.Function(at, name, _, _, ps, _, body), ..rest] -> case headers.lookup(index, scope, at, name) {
+      Error(e) -> Error(e)
+      Ok(headers.Value(_, headers.Function(id), core.Fn(ts, ret))) -> {
+        let env = Env(index, scope, [], group)
+        use bindings <- result.try(params(env, ps, ts, []))
+        case body {
+          syntax.Block(_, []) -> case string.starts_with(id, "flint/") {
+            True -> functions(index, scope, group, rest, state, acc)
+            False -> Error(problem(env, at, "expected a final expression"))
+          }
+          _ -> case expr(extend(env, bindings), state, body) {
+            Error(e) -> Error(e)
+            Ok(Checked(x, after)) -> case x { core.Expr(loc, actual, _) -> {
+              use solved <- result.try(constrain(env, after, loc, ret, actual))
+              functions(index, scope, group, rest, solved, [core.Fun(id, bindings, ret, x), ..acc])
+            } }
+          }
+        }
+      }
+      _ -> Error(headers.issue(scope, at, "expected a function"))
+    }
+  }
+}
+
+// A recursive use sees the group's provisional signature. Outside the
+// group, instantiate only the solved signature, never its original holes.
+fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax.Function)), done: Dict(String, core.Fun)) -> Result(Dict(String, core.Fun), String) {
+  case remaining {
+    [] -> Ok(done)
+    [items, ..rest] -> {
+      let group = list.fold(items, set.new(key.string()), fn(names, item) {
+        case item { syntax.Function(_, n, _, _, _, _, _) -> set.insert(names, n) }
+      })
+      case functions(index, scope, group, items, State(0, unify.empty()), []) {
+        Error(e) -> Error(e)
+        Ok(Checked(fs, State(_, s))) -> case index { headers.Index(data, values) -> {
+          let next = list.fold(fs, values, fn(acc, f) { case f { core.Fun(id, _, _, _) -> case dict.get(acc, id) {
+            Ok(headers.Value(public, target, t)) -> dict.insert(acc, id, headers.Value(public, target, unify.solve(s, t)))
+            Error(_) -> acc
+          } } })
+          let checked = list.fold(fs, done, fn(acc, f) { case f { core.Fun(id, _, _, _) -> dict.insert(acc, id, unify.finish(s, f)) } })
+          infer(headers.Index(data, next), scope, rest, checked)
+        } }
+      }
+    }
+  }
+}
+
+fn bodies(index: headers.Index, modules: List(syntax.Module), acc: List(core.Fun)) -> Result(List(core.Fun), String) {
+  case modules {
+    [] -> Ok(list.reverse(acc))
+    [syntax.Module(name, imports, _, items), ..rest] -> {
+      use scope <- result.try(headers.scope(name, imports))
+      use checked <- result.try(infer(index, scope, groups.order(items), dict.new(key.string())))
+      let next = list.fold(items, acc, fn(fs, item) {
+        case item { syntax.Function(_, n, _, _, _, _, _) -> case dict.get(checked, headers.qualify(name, n)) {
+          Ok(f) -> [f, ..fs]
+          Error(_) -> fs
+        } }
+      })
+      bodies(index, rest, next)
+    }
+  }
+}
+
+pub fn check(modules: List(syntax.Module)) -> Result(List(core.Fun), String) {
+  use index <- result.try(headers.build(modules))
+  bodies(index, modules, [])
+}

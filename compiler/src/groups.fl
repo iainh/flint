@@ -1,0 +1,98 @@
+import flint/dict
+import flint/key
+import flint/list
+import flint/set
+import syntax
+
+// DESIGN §15: a private signature may need its body. Solve recursive
+// groups together, callees before callers. Public signatures are complete
+// and imports cannot form cycles, so only local edges matter.
+fn parameters(names: Set(String), ps: List(syntax.Param)) -> Set(String) {
+  list.fold(ps, names, fn(acc, p) { case p { syntax.Param(_, n, _, _, _) -> set.delete(acc, n) } })
+}
+
+fn pattern(names: Set(String), p: syntax.Pattern) -> Set(String) {
+  case p {
+    syntax.PName(_, n) -> set.delete(names, n)
+    syntax.Constructor(_, _, args) -> list.fold(args, names, pattern)
+    _ -> names
+  }
+}
+
+fn block(names: Set(String), xs: List(syntax.Stmt), acc: List(String)) -> List(String) {
+  case xs {
+    [] -> acc
+    [syntax.Bind(_, n, x), ..rest] -> block(set.delete(names, n), rest, edges(names, x, acc))
+    [syntax.Evaluate(_, x), ..rest] -> block(names, rest, edges(names, x, acc))
+  }
+}
+
+fn edges(names: Set(String), e: syntax.Expr, acc: List(String)) -> List(String) {
+  case e {
+    syntax.Name(_, n) -> case set.contains(names, n) { True -> [n, ..acc] False -> acc }
+    syntax.Call(at, n, args) -> list.fold(args, edges(names, syntax.Name(at, n), acc), fn(a, x) { edges(names, x, a) })
+    syntax.Lambda(_, ps, _, x) -> edges(parameters(names, ps), x, acc)
+    syntax.Block(_, xs) -> block(names, xs, acc)
+    syntax.Neg(_, x) -> edges(names, x, acc)
+    syntax.Unsafe(_, x) -> edges(names, x, acc)
+    syntax.Binary(_, _, x, y) -> edges(names, y, edges(names, x, acc))
+    syntax.Match(_, x, arms) -> list.fold(arms, edges(names, x, acc), fn(a, arm) {
+      case arm { syntax.Arm(p, body) -> edges(pattern(names, p), body, a) }
+    })
+    _ -> acc
+  }
+}
+
+type Graph { Graph(Dict(String, List(String)), Dict(String, List(String))) }
+type Walk { Walk(Set(String), List(String)) }
+type Groups { Groups(Set(String), List(List(syntax.Function))) }
+
+fn adjacent(graph: Dict(String, List(String)), name: String) -> List(String) {
+  case dict.get(graph, name) { Ok(xs) -> xs Error(_) -> [] }
+}
+
+// Kosaraju's two passes. Visiting callers first in reverse finish order
+// on the transposed graph isolates one component per new root. Prepending
+// those components puts the dependencies first.
+fn visit(graph: Dict(String, List(String)), walk: Walk, name: String) -> Walk {
+  case walk { Walk(seen, order) -> case set.contains(seen, name) {
+    True -> walk
+    False -> {
+      let start = Walk(set.insert(seen, name), order)
+      case list.fold(adjacent(graph, name), start, fn(w, n) { visit(graph, w, n) }) {
+        Walk(done, tail) -> Walk(done, [name, ..tail])
+      }
+    }
+  } }
+}
+
+pub fn order(items: List(syntax.Function)) -> List(List(syntax.Function)) {
+  let names = list.map(items, fn(f) { case f { syntax.Function(_, n, _, _, _, _, _) -> n } })
+  let all = list.fold(names, set.new(key.string()), set.insert)
+  let functions = list.fold(items, dict.new(key.string()), fn(acc, f) {
+    case f { syntax.Function(_, n, _, _, _, _, _) -> dict.insert(acc, n, f) }
+  })
+  let graph = list.fold(items, Graph(dict.new(key.string()), dict.new(key.string())), fn(g, f) {
+    case g { Graph(forward, back) -> case f { syntax.Function(_, n, _, _, ps, _, body) -> {
+      let deps = edges(parameters(all, ps), body, [])
+      let reverse = list.fold(deps, back, fn(acc, id) { dict.insert(acc, id, [n, ..adjacent(acc, id)]) })
+      Graph(dict.insert(forward, n, deps), reverse)
+    } } }
+  })
+  case graph { Graph(forward, back) -> {
+    let start = Walk(set.new(key.string()), [])
+    let pass = list.fold(names, start, fn(w, n) { visit(forward, w, n) })
+    case pass { Walk(_, roots) -> {
+      let groups = list.fold(roots, Groups(set.new(key.string()), []), fn(acc, root) {
+        case acc { Groups(seen, result) -> case visit(back, Walk(seen, []), root) {
+          Walk(_, []) -> acc
+          Walk(done, ids) -> {
+            let members = list.fold(ids, [], fn(fs, id) { case dict.get(functions, id) { Ok(f) -> [f, ..fs] Error(_) -> fs } })
+            Groups(done, [members, ..result])
+          }
+        } }
+      })
+      case groups { Groups(_, result) -> result }
+    } }
+  } }
+}

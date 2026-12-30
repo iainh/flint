@@ -1,0 +1,177 @@
+import core
+import flint/dict
+import flint/key
+import flint/list
+import flint/result
+import flint/string
+import syntax
+
+// DESIGN §15: only inference variables (prefixed with ?) can acquire a
+// definition. An annotated a is rigid in its own body. At a use site one
+// fresh prefix renames the entire scheme, including phantom arguments.
+type Equality { Equality(syntax.Loc, core.Ty) }
+pub type Solution { Solution(Dict(String, core.Ty), List(Equality)) }
+
+pub fn empty() -> Solution { Solution(dict.new(key.string()), []) }
+
+// A callback's context may determine its argument type after checking
+// the comparison. Core has no equality dictionary for generic operands.
+pub fn equality(s: Solution, at: syntax.Loc, t: core.Ty) -> Solution {
+  case s { Solution(links, pending) -> Solution(links, [Equality(at, t), ..pending]) }
+}
+
+pub fn validate(s: Solution) -> Result(Nil, syntax.Loc) {
+  case s { Solution(_, pending) -> list.fold(pending, Ok(Nil), fn(acc, item) {
+    case item { Equality(at, t) -> case root(s, t) {
+      core.Con("String", []) -> acc core.Con("Int", []) -> acc
+      core.Con("Nil", []) -> acc core.Con("Bool", []) -> acc
+      _ -> Error(at)
+    } }
+  }) }
+}
+
+pub fn instance(prefix: String, t: core.Ty) -> core.Ty {
+  case t {
+    core.Var(name) -> core.Var(string.concat(prefix, name))
+    core.Con(_, []) -> t
+    core.Con(name, args) -> core.Con(name, list.map(args, fn(a) { instance(prefix, a) }))
+    core.Fn(args, ret) -> core.Fn(list.map(args, fn(a) { instance(prefix, a) }), instance(prefix, ret))
+  }
+}
+
+pub fn root(s: Solution, t: core.Ty) -> core.Ty {
+  case t {
+    core.Var(name) -> case s {
+      Solution(links, _) -> case dict.get(links, name) {
+        Error(_) -> t
+        Ok(next) -> root(s, next)
+      }
+    }
+    _ -> t
+  }
+}
+
+fn occurs(s: Solution, name: String, t: core.Ty) -> Bool {
+  case root(s, t) {
+    core.Var(other) -> other == name
+    core.Con(_, args) -> contains(s, name, args)
+    core.Fn(args, ret) -> contains(s, name, [ret, ..args])
+  }
+}
+
+fn contains(s: Solution, name: String, args: List(core.Ty)) -> Bool {
+  case args {
+    [] -> False
+    [first, ..rest] -> case occurs(s, name, first) {
+      True -> True
+      False -> contains(s, name, rest)
+    }
+  }
+}
+
+fn link(s: Solution, name: String, t: core.Ty) -> Result(Solution, String) {
+  case occurs(s, name, t) {
+    True -> Error("infinite type (polymorphic recursion is unsupported)")
+    False -> case s { Solution(links, pending) -> Ok(Solution(dict.insert(links, name, t), pending)) }
+  }
+}
+
+pub fn describe(t: core.Ty) -> String {
+  case t { core.Var(n) -> n core.Con(n, _) -> n core.Fn(_, _) -> "fn" }
+}
+
+pub fn same(s: Solution, expected: core.Ty, actual: core.Ty) -> Result(Solution, String) {
+  let x = root(s, expected)
+  let y = root(s, actual)
+  case x {
+    core.Var(n) -> case y {
+      core.Var(m) -> case n == m { True -> Ok(s) False -> variables(s, x, y) }
+      _ -> variables(s, x, y)
+    }
+    core.Con(n, args) -> case y {
+      core.Con(m, fields) -> case n == m { True -> pairs(s, args, fields) False -> mismatch(x, y) }
+      _ -> variables(s, x, y)
+    }
+    core.Fn(args, ret) -> case y {
+      core.Fn(fields, out) -> pairs(s, [ret, ..args], [out, ..fields])
+      _ -> variables(s, x, y)
+    }
+  }
+}
+
+fn variables(s: Solution, x: core.Ty, y: core.Ty) -> Result(Solution, String) {
+  case flexible(x) {
+    True -> link(s, describe(x), y)
+    False -> case flexible(y) { True -> link(s, describe(y), x) False -> mismatch(x, y) }
+  }
+}
+
+fn flexible(t: core.Ty) -> Bool {
+  case t { core.Var(n) -> string.starts_with(n, "?") _ -> False }
+}
+
+fn mismatch(x: core.Ty, y: core.Ty) -> Result(Solution, String) {
+  Error("type mismatch: expected " |> string.concat(describe(x)) |> string.concat(", got ") |> string.concat(describe(y)))
+}
+
+fn pairs(s: Solution, xs: List(core.Ty), ys: List(core.Ty)) -> Result(Solution, String) {
+  case xs {
+    [] -> case ys { [] -> Ok(s) _ -> Error("type mismatch: different arity") }
+    [x, ..rest] -> case ys {
+      [] -> Error("type mismatch: different arity")
+      [y, ..tail] -> {
+        use next <- result.try(same(s, x, y))
+        pairs(next, rest, tail)
+      }
+    }
+  }
+}
+
+// Constraints from a later call or case arm can determine the types of
+// earlier nodes. Materialize the solution once, after checking the body.
+pub fn solve(s: Solution, t: core.Ty) -> core.Ty {
+  case root(s, t) {
+    core.Con(n, []) -> core.Con(n, [])
+    core.Con(n, args) -> core.Con(n, list.map(args, fn(a) { solve(s, a) }))
+    core.Fn(args, ret) -> core.Fn(list.map(args, fn(a) { solve(s, a) }), solve(s, ret))
+    v -> v
+  }
+}
+
+fn params(s: Solution, ps: List(core.Param)) -> List(core.Param) {
+  list.map(ps, fn(p) { case p { core.Param(n, t) -> core.Param(n, solve(s, t)) } })
+}
+
+fn pattern(s: Solution, p: core.Pat) -> core.Pat {
+  case p {
+    core.Bind(n, t) -> core.Bind(n, solve(s, t))
+    core.Tag(i, fields) -> core.Tag(i, list.map(fields, fn(f) { pattern(s, f) }))
+    _ -> p
+  }
+}
+
+fn expr(s: Solution, e: core.Expr) -> core.Expr {
+  case e {
+    core.Expr(at, t, node) -> {
+      let visit = fn(x) { expr(s, x) }
+      let next = case node {
+        core.Direct(n, args) -> core.Direct(n, list.map(args, visit))
+        core.Apply(f, args) -> core.Apply(visit(f), list.map(args, visit))
+        core.Make(i, args) -> core.Make(i, list.map(args, visit))
+        core.Binary(op, x, y) -> core.Binary(op, visit(x), visit(y))
+        core.Neg(x) -> core.Neg(visit(x))
+        core.Let(n, x, y) -> core.Let(n, visit(x), visit(y))
+        core.Lambda(ps, x) -> core.Lambda(params(s, ps), visit(x))
+        core.Match(x, arms) -> core.Match(visit(x), list.map(arms, fn(a) {
+          case a { core.Arm(p, body) -> core.Arm(pattern(s, p), visit(body)) }
+        }))
+        _ -> node
+      }
+      core.Expr(at, solve(s, t), next)
+    }
+  }
+}
+
+pub fn finish(s: Solution, f: core.Fun) -> core.Fun {
+  case f { core.Fun(n, ps, ret, body) -> core.Fun(n, params(s, ps), solve(s, ret), expr(s, body)) }
+}

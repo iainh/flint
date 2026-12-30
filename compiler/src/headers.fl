@@ -1,0 +1,313 @@
+import core
+import flint/bytes
+import flint/dict
+import flint/int
+import flint/key
+import flint/list
+import flint/result
+import flint/string
+import syntax
+
+// DESIGN §§13, 15: collect nominal identities before resolving fields,
+// then collect signatures before checking bodies. The module path survives
+// in Core; only the source spelling depends on the caller's imports.
+pub type Scope { Scope(String, Dict(String, String)) }
+pub type Data { Data(Bool, Int) }
+pub type Target { Function(String) Constructor(Int, Int) Scalar(Int) }
+pub type Value { Value(Bool, Target, core.Ty) }
+pub type Index { Index(Dict(String, Data), Dict(String, Value)) }
+
+pub fn length(xs: List(a)) -> Int { list.fold(xs, 0, fn(n, _) { n + 1 }) }
+
+pub fn qualify(owner: String, name: String) -> String {
+  case owner { "flint/builtin" -> name _ -> owner |> string.concat(".") |> string.concat(name) }
+}
+
+pub fn issue(scope: Scope, at: syntax.Loc, message: String) -> String {
+  case scope { Scope(path, _) -> case at {
+    syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.concat(path) |> string.concat(".fl"), syntax.Problem(l, c, message))
+  } }
+}
+
+fn imports(scope: Scope, items: List(syntax.Import)) -> Result(Scope, String) {
+  case items {
+    [] -> Ok(scope)
+    [syntax.Import(at, path), ..rest] -> case scope { Scope(owner, names) -> {
+      let alias = list.fold(string.split(path, "/"), path, fn(_, part) { part })
+      case dict.get(names, alias) {
+        Ok(_) -> Error(issue(scope, at, string.concat("duplicate import: ", alias)))
+        Error(_) -> imports(Scope(owner, dict.insert(names, alias, path)), rest)
+      }
+    } }
+  }
+}
+
+pub fn scope(name: String, items: List(syntax.Import)) -> Result(Scope, String) {
+  imports(Scope(name, dict.new(key.string())), items)
+}
+
+fn resolve(scope: Scope, at: syntax.Loc, name: String) -> Result(String, String) {
+  case scope { Scope(owner, names) -> case string.split(name, ".") {
+    [_] -> Ok(qualify(owner, name))
+    [alias, member] -> case dict.get(names, alias) {
+      Ok("flint/builtin") -> Error(issue(scope, at, "private module flint/builtin"))
+      Ok(path) -> Ok(qualify(path, member))
+      Error(_) -> Error(issue(scope, at, string.concat("unknown module: ", alias)))
+    }
+    _ -> Error(issue(scope, at, string.concat("invalid name: ", name)))
+  } }
+}
+
+fn trusted(scope: Scope) -> Bool {
+  case scope {
+    Scope("flint/builtin", _) -> True
+    Scope("flint/key", _) -> True
+    Scope("flint/dict", _) -> True
+    Scope("flint/set", _) -> True
+    _ -> False
+  }
+}
+
+fn visible(scope: Scope, id: String, public: Bool) -> Bool {
+  case public { True -> True False -> case scope {
+    Scope(owner, _) -> string.starts_with(id, string.concat(owner, "."))
+  } }
+}
+
+pub fn upper(name: String) -> Bool {
+  let first = bytes.get_or(bytes.from_string(name), 0, -1)
+  case first < 65 { True -> False False -> first <= 90 }
+}
+
+fn variable(name: String) -> Bool {
+  let first = bytes.get_or(bytes.from_string(name), 0, -1)
+  case first < 97 { True -> False False -> case first > 122 {
+    True -> False
+    False -> case string.find(name, ".") { Ok(_) -> False Error(_) -> True }
+  } }
+}
+
+type Context { Context(Scope, Dict(String, Data), Result(List(String), Nil)) }
+
+fn refs(ctx: Context, items: List(syntax.Ref)) -> Result(List(core.Ty), String) {
+  case items {
+    [] -> Ok([])
+    [first, ..rest] -> {
+      use t <- result.try(ref(ctx, first))
+      use tail <- result.try(refs(ctx, rest))
+      Ok([t, ..tail])
+    }
+  }
+}
+
+fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
+  case item {
+    syntax.Callback(_, _, _, args, ret) -> {
+      use params <- result.try(refs(ctx, args))
+      use out <- result.try(ref(ctx, ret))
+      Ok(core.Fn(params, out))
+    }
+    syntax.Named(at, name, args) -> case ctx { Context(scope, data, bound) -> case variable(name) {
+      True -> case args {
+        [] -> case bound {
+          Error(_) -> Ok(core.Var(name))
+          Ok(names) -> case list.fold(names, False, fn(found, n) { case found { True -> True False -> n == name } }) {
+            True -> Ok(core.Var(name))
+            False -> Error(issue(scope, at, string.concat("unbound type variable: ", name)))
+          }
+        }
+        _ -> Error(issue(scope, at, string.concat("type variable takes no arguments: ", name)))
+      }
+      False -> {
+        use id <- result.try(case string.find(name, ".") {
+          Ok(_) -> resolve(scope, at, name)
+          Error(_) -> case dict.get(data, name) {
+            Ok(_) -> case name { "Trie" -> case trusted(scope) {
+              True -> Ok(name) False -> Error(issue(scope, at, "private type 'Trie'"))
+            } _ -> Ok(name) }
+            Error(_) -> resolve(scope, at, name)
+          }
+        })
+        case id {
+          "flint/task.RuntimeFailure" -> case args {
+            [] -> Ok(core.Con("flint/task.Failure", [core.Con("Int", [])]))
+            _ -> Error(issue(scope, at, "RuntimeFailure takes no type arguments"))
+          }
+          _ -> case dict.get(data, id) {
+            Error(_) -> Error(issue(scope, at, string.concat("unknown type: ", name)))
+            Ok(Data(public, arity)) -> case visible(scope, id, public) {
+              False -> Error(issue(scope, at, string.concat("private type: ", name)))
+              True -> case length(args) == arity {
+                False -> Error(issue(scope, at, string.concat("wrong number of type arguments for ", name)))
+                True -> {
+                  use fields <- result.try(refs(ctx, args))
+                  Ok(core.Con(id, fields))
+                }
+              }
+            }
+          }
+        }
+      }
+    } }
+  }
+}
+
+fn annotation(ctx: Context, a: syntax.Annotation, id: String, at: syntax.Loc, public: Bool) -> Result(core.Ty, String) {
+  case a {
+    syntax.Explicit(t) -> ref(ctx, t)
+    syntax.Inferred -> case public {
+      True -> case ctx { Context(scope, _, _) -> Error(issue(scope, at, "public functions require complete signatures")) }
+      False -> Ok(core.Var(id))
+    }
+  }
+}
+
+pub fn signature(index: Index, scope: Scope, at: syntax.Loc, prefix: String, public: Bool, ps: List(syntax.Param), ret: syntax.Annotation) -> Result(core.Ty, String) {
+  case index { Index(data, _) -> {
+    let ctx = Context(scope, data, Error(Nil))
+    use args <- result.try(parameters(ctx, prefix, public, ps, 0))
+    use t <- result.try(annotation(ctx, ret, string.concat(prefix, "out"), at, public))
+    Ok(core.Fn(args, t))
+  } }
+}
+
+fn parameters(ctx: Context, prefix: String, public: Bool, ps: List(syntax.Param), i: Int) -> Result(List(core.Ty), String) {
+  case ps {
+    [] -> Ok([])
+    [syntax.Param(at, _, _, _, a), ..rest] -> {
+      use t <- result.try(annotation(ctx, a, string.concat(prefix, int.to_string(i)), at, public))
+      use tail <- result.try(parameters(ctx, prefix, public, rest, i + 1))
+      Ok([t, ..tail])
+    }
+  }
+}
+
+fn reserved(name: String) -> Bool {
+  case name { "True" -> True "False" -> True "Nil" -> True "Ok" -> True "Error" -> True _ -> False }
+}
+
+fn declare(index: Index, scope: Scope, at: syntax.Loc, name: String, value: Value) -> Result(Index, String) {
+  case index { Index(data, values) -> case scope { Scope(owner, _) -> {
+    let id = qualify(owner, name)
+    let duplicate = case dict.get(values, id) { Ok(_) -> True Error(_) -> case owner {
+      "flint/builtin" -> False _ -> reserved(name)
+    } }
+    case duplicate {
+      True -> Error(issue(scope, at, string.concat("duplicate declaration: ", name)))
+      False -> Ok(Index(data, dict.insert(values, id, value)))
+    }
+  } } }
+}
+
+fn variants(index: Index, ctx: Context, ret: core.Ty, public: Bool, items: List(syntax.Variant), tag: Int, count: Int) -> Result(Index, String) {
+  case items {
+    [] -> Ok(index)
+    [syntax.Variant(at, name, fields), ..rest] -> case ctx { Context(scope, _, _) -> case upper(name) {
+      False -> Error(issue(scope, at, "variant names must start with an uppercase letter"))
+      True -> case length(fields) > 64 {
+        True -> Error(issue(scope, at, "at most 64 fields per variant"))
+        False -> {
+          use args <- result.try(refs(ctx, fields))
+          let value = Value(public, Constructor(tag, count), core.Fn(args, ret))
+          use next <- result.try(declare(index, scope, at, name, value))
+          variants(next, ctx, ret, public, rest, tag + 1, count)
+        }
+      }
+    } }
+  }
+}
+
+fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions: List(syntax.Function), first: Bool) -> Result(Index, String) {
+  case index { Index(data, values) -> case scope { Scope(owner, _) -> case types {
+    [syntax.Data(at, name, public, vars, tags), ..rest] -> {
+      let id = qualify(owner, name)
+      let count = length(tags)
+      use next <- result.try(case first {
+        True -> case dict.get(data, id) {
+          Ok(_) -> Error(issue(scope, at, string.concat("duplicate type: ", name)))
+          Error(_) -> Ok(Index(dict.insert(data, id, Data(public, length(vars))), values))
+        }
+        False -> {
+          let duplicate = case owner { "flint/builtin" -> False _ -> case dict.get(data, name) { Ok(_) -> True Error(_) -> False } }
+          case duplicate {
+            True -> Error(issue(scope, at, string.concat("duplicate type: ", name)))
+            False -> variants(index, Context(scope, data, Ok(vars)), core.Con(id, list.map(vars, fn(n) { core.Var(n) })), public, tags, 0, count)
+          }
+        }
+      })
+      declarations(next, scope, rest, functions, first)
+    }
+    [] -> case first {
+      True -> Ok(index)
+      False -> case functions {
+        [] -> Ok(index)
+        [syntax.Function(at, name, public, _, ps, ret, _), ..rest] -> case upper(name) {
+          True -> Error(issue(scope, at, "function names cannot start with an uppercase letter"))
+          False -> {
+            let id = qualify(owner, name)
+            use t <- result.try(signature(index, scope, at, "?" |> string.concat(id) |> string.concat(":"), public, ps, ret))
+            use next <- result.try(declare(index, scope, at, name, Value(public, Function(id), t)))
+            declarations(next, scope, [], rest, False)
+          }
+        }
+      }
+    }
+  } } }
+}
+
+fn collect(index: Index, modules: List(syntax.Module), first: Bool) -> Result(Index, String) {
+  case modules {
+    [] -> Ok(index)
+    [syntax.Module(name, items, types, functions), ..rest] -> {
+      use env <- result.try(scope(name, items))
+      use next <- result.try(declarations(index, env, types, functions, first))
+      collect(next, rest, first)
+    }
+  }
+}
+
+pub fn build(modules: List(syntax.Module)) -> Result(Index, String) {
+  let scalars = list.fold(["Int", "Bool", "Nil", "String"], dict.new(key.string()), fn(acc, name) {
+    dict.insert(acc, name, Data(True, 0))
+  })
+  let data = dict.insert(scalars, "Array", Data(True, 1))
+  use index <- result.try(collect(Index(data, dict.new(key.string())), modules, True))
+  collect(index, modules, False)
+}
+
+// Only list syntax and Result cross the built-in module boundary. The
+// collection implementations may also destructure their private layouts.
+fn builtin(scope: Scope, name: String) -> Bool {
+  case name {
+    "Ok" -> True "Error" -> True "List$Nil" -> True "List$Cons" -> True
+    _ -> case upper(name) { True -> trusted(scope) False -> False }
+  }
+}
+
+pub fn lookup(index: Index, scope: Scope, at: syntax.Loc, name: String) -> Result(Value, String) {
+  case name {
+    "True" -> Ok(Value(True, Scalar(1), core.Fn([], core.Con("Bool", []))))
+    "False" -> Ok(Value(True, Scalar(0), core.Fn([], core.Con("Bool", []))))
+    "Nil" -> Ok(Value(True, Scalar(0), core.Fn([], core.Con("Nil", []))))
+    _ -> case index { Index(_, values) -> {
+      use id <- result.try(case builtin(scope, name) {
+        True -> case dict.get(values, name) { Ok(_) -> Ok(name) Error(_) -> resolve(scope, at, name) }
+        False -> resolve(scope, at, name)
+      })
+      case dict.get(values, id) {
+        Error(_) -> Error(issue(scope, at, string.concat("unknown name: ", name)))
+        Ok(Value(public, target, t)) -> {
+          let allowed = case id {
+            "flint/bytes.RawBytes" -> False "flint/writer.RawWriter" -> False
+            "flint/task.RawScope" -> False "flint/task.RawHandle" -> False
+            _ -> visible(scope, id, public)
+          }
+          case allowed {
+            True -> Ok(Value(public, target, t))
+            False -> Error(issue(scope, at, string.concat("private declaration: ", name)))
+          }
+        }
+      }
+    } }
+  }
+}
