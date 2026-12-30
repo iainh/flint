@@ -287,6 +287,11 @@ def stages(root, flint):
         project = root / f'stage{number}' / 'compiler'
         shutil.copytree(ROOT / 'compiler', project, ignore=shutil.ignore_patterns('build'))
         (project.parent / 'src').symlink_to(ROOT / 'src')
+        # Stage 1 must bootstrap from source. Stage 2 must then build stage 3
+        # using only the packaged object, even with support.c unavailable.
+        if number == 2:
+            subprocess.run(['sh', 'compiler/build-runtime.sh', project.parent], cwd=ROOT, check=True)
+            (project / 'support.c').unlink()
         if number == 1:
             subprocess.run([flint, 'build', '--release'], cwd=project, check=True, timeout=180)
         else:

@@ -23,11 +23,23 @@ import flint/string
 }
 
 fn compile(base: String, input: String, output: String) -> Result(Nil, String) {
-  let src = path.join(base, "src")
-  let runtime = list.map(["runtime.c", "bytes.c", "string.c", "fs.c", "path.c", "process.c",
-    "batch.c", "pool.c", "task_map.c"], fn(file) { path.join(src, file) })
-  let flags = ["-O2", "-pthread", "-Wno-override-module", "-I", src, "-o", output, input,
-    path.join(base, "compiler/support.c"), ..runtime]
+  // compiler/build-runtime.sh packages one relocatable object. As in
+  // src/compiler.zig, link it from the toolchain, never from the project.
+  let dir = path.join(base, "build")
+  let packaged = case fs.entries_with_suffix(dir, ".o") {
+    Ok(files) -> list.fold(files, False, fn(found, file) { case file { "front-runtime.o" -> True _ -> found } })
+    Error(_) -> False
+  }
+  let inputs = case packaged {
+    True -> [path.join(dir, "front-runtime.o")]
+    False -> {
+      let src = path.join(base, "src")
+      let runtime = list.map(["runtime.c", "bytes.c", "string.c", "fs.c", "path.c", "process.c",
+        "batch.c", "pool.c", "task_map.c"], fn(file) { path.join(src, file) })
+      ["-I", src, path.join(base, "compiler/support.c"), ..runtime]
+    }
+  }
+  let flags = ["-O2", "-pthread", "-Wno-override-module", "-o", output, input, ..inputs]
   case process.run("clang", flags) {
     Error(e) -> Error(string.concat("clang: ", e))
     Ok(process.Output(0, _, _)) -> Ok(Nil)

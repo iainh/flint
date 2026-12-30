@@ -107,6 +107,9 @@ def main():
             shutil.copy(ROOT / path / 'flint.toml', root / path)
         compiler = root / 'compiler'
         shutil.copy(ROOT / 'compiler/support.c', compiler)
+        # Match the release layout. Prepare the host runtime once, outside
+        # the timed builds, just as flint embeds it when building the CLI.
+        subprocess.run(['sh', 'compiler/build-runtime.sh', root], cwd=ROOT, check=True)
         zig = [args.flint.resolve(), 'build', '--release']
         subprocess.run(zig, cwd=compiler, check=True)
         subprocess.run([compiler / 'build/front', '--build'], cwd=compiler, check=True)
