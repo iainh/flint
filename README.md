@@ -302,7 +302,19 @@ Type `pricing.` to complete public functions and constructors. Both servers also
 
 Editors that support semantic tokens can distinguish types, constructors, functions and variables. Optional hints show inferred types after bindings and ownership before uses. In `string.concat(text, text)`, if this is the last use of `text`, the first argument **retains** a reference and the second **transfers** the original. A **borrow** observes the value without taking ownership. These hints describe source-level uses. The compiler may optimize away copies, and the Zig server omits uncertain transfers across branches and closures.
 
-For standard library definitions, keep the archive’s `src/` beside the executables or the Zig installation’s `lib/flint/` beside `bin/`. Compiler intrinsics such as `flint/io` have no source file. Only `flint lsp` can jump to an imported C function’s original header. Automated rename isn’t available yet. See the [editor timings](bench/editor.md) and [Tree-sitter setup](tree-sitter-flint).
+For standard library definitions, keep the archive’s `src/` beside the executables or the Zig installation’s `lib/flint/` beside `bin/`. Compiler intrinsics such as `flint/io` have no source file. Only `flint lsp` can jump to an imported C function’s original header. See the [editor timings](bench/editor.md) and [Tree-sitter setup](tree-sitter-flint).
+
+### Rename and refactor
+
+Place the cursor on `calculate_tax` in [receipt](examples/receipt/src/main.fl). Press `grn` in Neovim or `Space r` in Helix and enter `sales_tax`. The editor updates the declaration in `pricing.fl` and the call in `main.fl`. Rename follows resolved references, leaving shadowed names, comments and strings alone. It skips external declarations and rejects conflicting names. Fix syntax errors first so the server can find every reference.
+
+Press `gra` in Neovim or `Space a` in Helix for code actions. Both servers offer these edits:
+
+- On a qualified name, add a missing import. On an unused import, remove it.
+- On `case`, add missing arms for simple patterns. On an unknown local function or type name, create a declaration. Replace placeholder bodies with your implementation.
+- On a function name or parameter, insert its inferred type when the server can express it in the signature. `let` bindings and patterns only support hints.
+- Select a complete expression to extract a binding or private function. The binding stays in a block at the original evaluation site. The function takes the selected expression’s local variables as arguments.
+- Select a complete call or pipeline to switch between forms such as `sub(tap(8), tap(3))` and `tap(8) |> sub(tap(3))`. Both evaluate `tap(8)` first, exactly once.
 
 ## Write a project
 

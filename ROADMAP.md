@@ -336,7 +336,7 @@ Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved fil
 
 ## 0.19.4 · Rename and refactor across files
 
-- [ ] Rename symbols across files without changing shadowed names. Offer fixes for missing imports and case arms, unused imports and missing functions or types. Add inferred annotations, extract bindings and functions and convert between pipelines and nested calls without changing evaluation order.
+- [x] [Rename symbols across files](tests/lsp.py) without changing shadowed names. Offer fixes for missing imports and case arms, unused imports and missing functions or types. Add inferred annotations, extract bindings and functions and convert between pipelines and nested calls without changing evaluation order in [Zig](src/refactor.zig) and [Flint](compiler/src/refactor.fl).
 
 ## 0.19.5 · Verify editor integrations and tune latency
 
