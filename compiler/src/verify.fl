@@ -80,6 +80,10 @@ fn scalar(name: String) -> Bool {
   case name { "Int" -> True "Bool" -> True "Nil" -> True "String" -> True _ -> False }
 }
 
+pub fn primitive(t: core.Ty) -> Bool {
+  case t { core.Con(name, []) -> scalar(name) _ -> False }
+}
+
 // src/ir.zig: Check.instruction. Bool and Nil share Int's representation
 // but admit fewer constants, including when testing a literal pattern.
 fn number(t: core.Ty, n: Int) -> Result(Nil, String) {
@@ -213,7 +217,7 @@ fn binary(op: syntax.Op, a: core.Ty, t: core.Ty) -> Result(Nil, String) {
   let bool = core.Con("Bool", [])
   let equality = case op { syntax.Eq -> True syntax.Ne -> True _ -> False }
   use _ <- result.try(require(case equality {
-    True -> case a { core.Con(name, []) -> scalar(name) _ -> False }
+    True -> primitive(a)
     False -> same(a, int)
   }, "invalid Core operands"))
   require(same(t, case op {

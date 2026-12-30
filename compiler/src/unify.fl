@@ -15,7 +15,9 @@ pub type Solution { Solution(Dict(String, core.Ty), List(Equality)) }
 pub fn empty() -> Solution { Solution(dict.new(key.string()), []) }
 
 // A callback's context may determine its argument type after checking
-// the comparison. Core has no equality dictionary for generic operands.
+// the comparison. A private caller can still choose the type of an
+// inferred operand, so specialize.fl checks each concrete instance.
+// As in src/specialize.zig, an annotated a promises to work for any type.
 pub fn equality(s: Solution, at: syntax.Loc, t: core.Ty) -> Solution {
   case s { Solution(links, pending) -> Solution(links, [Equality(at, t), ..pending]) }
 }
@@ -25,7 +27,7 @@ pub fn validate(s: Solution) -> Result(Nil, syntax.Loc) {
     case item { Equality(at, t) -> case root(s, t) {
       core.Con("String", []) -> acc core.Con("Int", []) -> acc
       core.Con("Nil", []) -> acc core.Con("Bool", []) -> acc
-      _ -> Error(at)
+      other -> case flexible(other) { True -> acc False -> Error(at) }
     } }
   }) }
 }

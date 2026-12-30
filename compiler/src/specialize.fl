@@ -150,13 +150,28 @@ fn request(ctx: Context, work: Work, name: String, sig: core.Ty) -> Result(Step(
 fn reference(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Result(Step(String), String) {
   case request(ctx, work, name, sig) {
     Ok(step) -> Ok(step)
-    Error(reason) -> case ctx {
-      Context(_, _, [owner, .._]) -> case string.split(owner, ".") {
-        [m, _] -> case loc { syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.concat(m) |> string.concat(".fl"), syntax.Problem(l, c, reason)) |> Error() }
-        _ -> Error(reason)
-      }
-      _ -> Error(reason)
+    Error(reason) -> Error(located(ctx, loc, reason))
+  }
+}
+
+fn located(ctx: Context, loc: syntax.Loc, reason: String) -> String {
+  case ctx {
+    Context(_, _, [owner, .._]) -> case string.split(owner, ".") {
+      [m, _] -> case loc { syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.concat(m) |> string.concat(".fl"), syntax.Problem(l, c, reason)) }
+      _ -> reason
     }
+    _ -> reason
+  }
+}
+
+// src/sema.zig compares the four built-in scalar types after resolving
+// each instance. An inferred operand can be an Int at one call and a List
+// at another, so checking the generic body alone would reject both.
+fn comparable(op: syntax.Op, t: core.Ty) -> Bool {
+  case op {
+    syntax.Eq -> verify.primitive(t)
+    syntax.Ne -> verify.primitive(t)
+    _ -> True
   }
 }
 
@@ -212,7 +227,10 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
         use lhs <- result.try(expr(ctx, work, x))
         case lhs { Step(a, w) -> {
           use rhs <- result.try(expr(ctx, w, y))
-          case rhs { Step(b, next) -> done(core.Binary(op, a, b), next) }
+          case rhs { Step(b, next) -> case comparable(op, verify.ty(a)) {
+            True -> done(core.Binary(op, a, b), next)
+            False -> Error(located(ctx, loc, "equality is not defined for this type"))
+          } }
         } }
       }
       core.Neg(x) -> {
