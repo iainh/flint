@@ -296,13 +296,13 @@ fn expect(scope: Scope, e: core.Expr, t: core.Ty) -> Result(Nil, String) {
   expr(scope, e)
 }
 
-pub fn check(functions: List(core.Fun)) -> Result(Nil, String) {
+pub fn check(functions: List(core.Fun), library: Bool) -> Result(Nil, String) {
   use fs <- result.try(index(functions))
-  use _ <- result.try(case dict.get(fs, "main.main") {
+  use _ <- result.try(case library { True -> Ok(Nil) False -> case dict.get(fs, "main.main") {
     Ok(core.Fun(_, [], core.Con("Int", []), _)) -> Ok(Nil)
     Ok(core.Fun(_, [], core.Con("Nil", []), _)) -> Ok(Nil)
     _ -> Error("expected main.main() -> Int or Nil")
-  })
+  } })
   list.fold(functions, Ok(Nil), fn(acc, f) {
     use _ <- result.try(acc)
     case f { core.Fun(name, ps, t, body) -> {

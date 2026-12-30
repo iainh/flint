@@ -1,0 +1,157 @@
+import check
+import contracts
+import flint/bytes
+import flint/dict
+import flint/fs
+import flint/int
+import flint/key
+import flint/list
+import flint/path
+import flint/result
+import flint/string
+import parser
+import resolve
+import source
+import specialize
+import syntax
+
+// A revision owns exactly one parse per current path, including failures.
+// Never reuse a typed result on the strength of a single file's contents.
+type Parsed { Parsed(String, Result(syntax.Module, String)) }
+pub type Cache { Cache(Dict(String, Parsed)) }
+pub type Issue { Issue(String, String, Int, Int, String) }
+pub type Report { Report(Cache, Result(Nil, Issue)) }
+type Trees { Trees(Dict(String, Parsed), Result(List(syntax.Module), String)) }
+
+pub fn empty() -> Cache { Cache(dict.new(key.string())) }
+
+fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(String, Parsed), rev: List(syntax.Module)) -> Trees {
+  case files {
+    [] -> Trees(next, Ok(list.reverse(rev)))
+    [source.Source(name, data), ..rest] -> case bytes.to_string(data) {
+      Error(_) -> Trees(next, Error(string.concat(name, ":1:1: invalid UTF-8")))
+      Ok(text) -> {
+        let tree = case dict.get(old, name) {
+          Ok(Parsed(previous, cached)) -> case previous == text {
+            True -> cached
+            False -> parser.parse(source.Source(name, data))
+          }
+          Error(_) -> parser.parse(source.Source(name, data))
+        }
+        let saved = dict.insert(next, name, Parsed(text, tree))
+        case tree {
+          Ok(m) -> parse(rest, old, saved, [m, ..rev])
+          Error(e) -> Trees(saved, Error(e))
+        }
+      }
+    }
+  }
+}
+
+fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib: List(syntax.Module), library: Bool) -> Result(Nil, String) {
+  use _ <- result.try(resolve.check(modules, config))
+  case config {
+    resolve.Manifest(_, []) -> {
+      let all = list.fold_right(stdlib, modules, fn(acc, m) { [m, ..acc] })
+      use generic <- result.try(check.check(all))
+      use index <- result.try(contracts.check(all, library))
+      case library {
+        True -> specialize.check_library(generic, index)
+        False -> {
+          use _ <- result.try(specialize.run(generic, index))
+          Ok(Nil)
+        }
+      }
+    }
+    _ -> Error("flint.toml:1:1: C imports require the Zig compiler")
+  }
+}
+
+// syntax.diagnostic prefixes messages with a project-relative path. Match
+// whole known names, since Unix paths and messages can both contain colons.
+fn locate(name: String, text: String, message: String) -> Issue {
+  let offset = string.byte_length(name) + 1
+  case string.slice(message, offset, string.byte_length(message) - offset) {
+    Ok(s) -> case string.split(s, ":") {
+      [l, c, .._] -> case int.parse(l) {
+        Ok(line) -> case int.parse(c) { Ok(col) -> Issue(name, text, line, col, message) _ -> Issue(name, text, 1, 1, message) }
+        _ -> Issue(name, text, 1, 1, message)
+      }
+      _ -> Issue(name, text, 1, 1, message)
+    }
+    _ -> Issue(name, text, 1, 1, message)
+  }
+}
+
+fn issue(files: List(source.Source), manifest: String, message: String) -> Issue {
+  case files {
+    [] -> locate("flint.toml", manifest, message)
+    [source.Source(name, data), ..rest] -> case string.starts_with(message, string.concat(name, ":")) {
+      True -> locate(name, case bytes.to_string(data) { Ok(text) -> text _ -> "" }, message)
+      False -> issue(rest, manifest, message)
+    }
+  }
+}
+
+fn before(x: bytes.Bytes, y: bytes.Bytes, i: Int) -> Bool {
+  let a = bytes.get_or(x, i, -1)
+  let b = bytes.get_or(y, i, -1)
+  case a == b { False -> a < b True -> case a { -1 -> False _ -> before(x, y, i + 1) } }
+}
+
+// source.read omits shadowed files. Merge sorted buffers, including files
+// that have never been saved, in the same order as the command line.
+fn merge(disk: List(source.Source), open: List(source.Source), rev: List(source.Source)) -> List(source.Source) {
+  case open {
+    [] -> list.fold(rev, disk, fn(acc, x) { [x, ..acc] })
+    [source.Source(name, data), ..tail] -> case disk {
+      [] -> list.fold(rev, open, fn(acc, x) { [x, ..acc] })
+      [source.Source(file, content), ..rest] -> case before(bytes.from_string(name), bytes.from_string(file), 0) {
+        True -> merge(disk, tail, [source.Source(name, data), ..rev])
+        False -> merge(rest, open, [source.Source(file, content), ..rev])
+      }
+    }
+  }
+}
+
+fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, String) {
+  case dict.get(buffers, "flint.toml") {
+    Ok(text) -> Ok(text)
+    Error(_) -> {
+      use data <- result.try(fs.read_limit(path.join(root, "flint.toml"), 1024 * 1024))
+      result.map_error(bytes.to_string(data), fn(_) { "invalid UTF-8" })
+    }
+  }
+}
+
+@native_only pub fn inspect(root: String, buffers: Dict(String, String), names: List(String), cached: Cache, stdlib: List(syntax.Module)) -> Report {
+  case read_manifest(root, buffers) {
+    Error(e) -> Report(cached, Error(Issue("flint.toml", "", 1, 1, e)))
+    Ok(manifest) -> case resolve.manifest(manifest) {
+      Error(e) -> Report(cached, Error(locate("flint.toml", manifest, e)))
+      Ok(config) -> case source.read(root, buffers) {
+        Error(e) -> Report(cached, Error(Issue("flint.toml", manifest, 1, 1, e)))
+        Ok(disk) -> {
+          let open = list.fold(names, [], fn(acc, name) { case name {
+            "flint.toml" -> acc
+            _ -> case dict.get(buffers, name) {
+              Ok(text) -> merge(acc, [source.Source(name, bytes.from_string(text))], [])
+              _ -> acc
+            }
+          } })
+          let files = merge(disk, open, [])
+          case cached { Cache(old) -> case parse(files, old, dict.new(key.string()), []) {
+            Trees(next, trees) -> {
+              let library = case dict.get(next, "src/main.fl") {
+                Ok(_) -> False
+                Error(_) -> case dict.get(next, "src/api.fl") { Ok(_) -> True _ -> False }
+              }
+              let outcome = result.try(trees, fn(ms) { check_project(config, ms, stdlib, library) })
+              Report(Cache(next), result.map_error(outcome, fn(e) { issue(files, manifest, e) }))
+            }
+          } }
+        }
+      }
+    }
+  }
+}

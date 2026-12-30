@@ -1,0 +1,296 @@
+import editor
+import editor_path
+import flint/bytes
+import flint/dict
+import flint/fs
+import flint/int
+import flint/io
+import flint/key
+import flint/list
+import flint/path
+import flint/result
+import flint/string
+import flint/writer
+import json
+import library
+import link
+import syntax
+
+// LSP 3.17. Transport counts UTF-8 bytes, not characters. Never send
+// compiler progress or human-readable errors on the protocol stream.
+fn join(parts: List(String)) -> String {
+  writer.finish(list.fold(parts, writer.new(), writer.write))
+}
+
+fn send(fields: String) -> Nil {
+  let body = join(["{\"jsonrpc\":\"2.0\",", fields, "}"])
+  io.print(join(["Content-Length: ", int.to_string(string.byte_length(body)), "\r\n\r\n", body]))
+}
+
+fn length_header(line: bytes.Bytes, expected: bytes.Bytes, i: Int) -> Bool {
+  case bytes.get(expected, i) {
+    Error(_) -> True
+    Ok(c) -> {
+      let b = bytes.get_or(line, i, -1)
+      let lower = case b >= 65 { True -> case b <= 90 { True -> b + 32 False -> b } False -> b }
+      case lower == c { True -> length_header(line, expected, i + 1) False -> False }
+    }
+  }
+}
+
+fn size(data: bytes.Bytes, i: Int, n: Int, ended: Bool) -> Int {
+  let c = bytes.get_or(data, i, -1)
+  case c {
+    -1 -> n
+    32 -> size(data, i + 1, n, n >= 0)
+    9 -> size(data, i + 1, n, n >= 0)
+    _ -> case ended {
+      True -> -1
+      False -> case c < 48 { True -> -1 False -> case c > 57 {
+        True -> -1
+        False -> {
+          let next = case n { -1 -> c - 48 _ -> n * 10 + c - 48 }
+          case next > 16777216 { True -> -1 False -> size(data, i + 1, next, False) }
+        }
+      } }
+    }
+  }
+}
+
+fn frame(count: Int, left: Int) -> Result(String, String) {
+  case io.read_line() {
+    Error(e) -> case left { 8192 -> Error(e) _ -> Error("truncated LSP header") }
+    Ok("") -> case bytes.read_stdin(count) {
+      Error(_) -> Error("missing length or truncated LSP body")
+      Ok(data) -> result.map_error(bytes.to_string(data), fn(_) { "invalid UTF-8" })
+    }
+    Ok(line) -> {
+      let remaining = left - string.byte_length(line) - 2
+      let data = bytes.from_string(line)
+      case remaining < 2 {
+        True -> Error("LSP header too large")
+        False -> case length_header(data, bytes.from_string("content-length:"), 0) {
+          False -> frame(count, remaining)
+          True -> case count {
+            -1 -> case size(data, 15, -1, False) {
+              -1 -> Error("invalid Content-Length")
+              n -> frame(n, remaining)
+            }
+            _ -> Error("duplicate Content-Length")
+          }
+        }
+      }
+    }
+  }
+}
+
+type Doc { Doc(String, String, Int, String) }
+type Project { Project(String, List(Doc), editor.Cache, String) }
+type State { Fresh Watching Running Shutdown }
+
+fn find(docs: List(Doc), name: String) -> Result(Doc, Nil) {
+  case docs {
+    [] -> Error(Nil)
+    [Doc(file, uri, v, text), ..rest] -> case file == name {
+      True -> Ok(Doc(file, uri, v, text))
+      False -> find(rest, name)
+    }
+  }
+}
+
+fn publish(root: String, docs: List(Doc), file: String, errors: String) -> Nil {
+  let target = case find(docs, file) {
+    Ok(Doc(_, uri, version, _)) -> join([json.quote(uri), ",\"version\":", int.to_string(version)])
+    Error(_) -> json.quote(editor_path.encode(path.join(root, file)))
+  }
+  send(join(["\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":", target,
+    ",\"diagnostics\":[", errors, "]}"]))
+}
+
+fn refresh(project: Project, changed: String, stdlib: List(syntax.Module)) -> Project {
+  case project { Project(root, docs, cache, previous) -> {
+    let report = case docs {
+      [] -> editor.Report(editor.empty(), Ok(Nil))
+      _ -> {
+        let buffers = list.fold(docs, dict.new(key.string()), fn(acc, doc) {
+          case doc { Doc(file, _, _, text) -> dict.insert(acc, file, text) }
+        })
+        let names = list.map(docs, fn(doc) { case doc { Doc(file, _, _, _) -> file } })
+        editor.inspect(root, buffers, names, cache, stdlib)
+      }
+    }
+    case report { editor.Report(next, outcome) -> {
+      let current = case outcome { Ok(_) -> "" Error(editor.Issue(file, _, _, _, _)) -> file }
+      case previous { "" -> Nil _ -> case previous == current {
+        True -> Nil
+        False -> case previous == changed { True -> Nil False -> publish(root, docs, previous, "") }
+      } }
+      case outcome {
+        Ok(_) -> Nil
+        Error(editor.Issue(file, text, line, col, reason)) -> publish(root, docs, file,
+          join(["{\"source\":\"flint\",\"severity\":1,\"range\":", editor_path.range(text, line, col),
+            ",\"message\":", json.quote(reason), "}"]))
+      }
+      case changed { "" -> Nil _ -> case changed == current {
+        True -> Nil False -> publish(root, docs, changed, "")
+      } }
+      Project(root, docs, next, current)
+    } }
+  } }
+}
+
+fn edit(method: String, params: json.Value, file: String, uri: String, docs: List(Doc)) -> Result(List(Doc), Nil) {
+  let doc = json.get(params, "textDocument")
+  let version = case json.get(doc, "version") { json.Number(s) -> int.parse(s) _ -> Error("") }
+  case method {
+    "textDocument/didOpen" -> case find(docs, file) {
+      Ok(_) -> Error(Nil)
+      Error(_) -> case version {
+        Ok(v) -> case json.get(doc, "text") { json.Text(s) -> Ok([Doc(file, uri, v, s), ..docs]) _ -> Error(Nil) }
+        _ -> Error(Nil)
+      }
+    }
+    "textDocument/didSave" -> Ok(docs)
+    _ -> {
+      use previous <- result.try(find(docs, file))
+      let rest = list.fold(docs, [], fn(acc, d) { case d { Doc(name, _, _, _) -> case name == file {
+        True -> acc False -> [d, ..acc]
+      } } })
+      case method {
+        "textDocument/didClose" -> Ok(rest)
+        "textDocument/didChange" -> case previous { Doc(_, _, old, _) -> case version {
+          Ok(v) -> case v > old {
+            False -> Error(Nil)
+            True -> case json.get(params, "contentChanges") {
+              json.Items(items) -> {
+                let last = list.fold(items, json.Null, fn(_, x) { x })
+                case json.get(last, "range") {
+                  json.Null -> case json.get(last, "text") {
+                    json.Text(s) -> Ok([Doc(file, uri, v, s), ..rest])
+                    _ -> Error(Nil)
+                  }
+                  _ -> Error(Nil)
+                }
+              }
+              _ -> Error(Nil)
+            }
+          }
+          _ -> Error(Nil)
+        } }
+        _ -> Error(Nil)
+      }
+    }
+  }
+}
+
+fn discover(dir: String, projects: List(Project)) -> Result(String, Nil) {
+  let known = list.fold(projects, False, fn(acc, p) { case p { Project(root, _, _, _) -> case root == dir { True -> True False -> acc } } })
+  case known {
+    True -> Ok(dir)
+    False -> case fs.read_limit(path.join(dir, "flint.toml"), 1048576) {
+      Ok(_) -> Ok(dir)
+      Error("StreamTooLong") -> Ok(dir)
+      Error(_) -> case dir { "/" -> Error(Nil) _ -> discover(path.dirname(dir), projects) }
+    }
+  }
+}
+
+fn update(method: String, params: json.Value, projects: List(Project), stdlib: List(syntax.Module)) -> Result(List(Project), Nil) {
+  let uri = case json.get(json.get(params, "textDocument"), "uri") { json.Text(s) -> s _ -> "" }
+  use absolute <- result.try(editor_path.decode(uri))
+  use root <- result.try(discover(path.dirname(absolute), projects))
+  let start = case root { "/" -> 1 _ -> string.byte_length(root) + 1 }
+  use file <- result.try(string.slice(absolute, start, string.byte_length(absolute) - start))
+  use _ <- result.try(case file {
+    "flint.toml" -> Ok(Nil)
+    _ -> case string.starts_with(file, "src/") {
+      False -> Error(Nil)
+      True -> case string.ends_with(file, ".fl") { True -> Ok(Nil) False -> Error(Nil) }
+    }
+  })
+  let project = list.fold(projects, Project(root, [], editor.empty(), ""), fn(acc, p) {
+    case p { Project(dir, _, _, _) -> case dir == root { True -> p False -> acc } }
+  })
+  case project { Project(_, docs, cache, previous) -> {
+    use changed <- result.try(edit(method, params, file, uri, docs))
+    let next = refresh(Project(root, changed, cache, previous), file, stdlib)
+    let other = list.fold(projects, [], fn(acc, p) { case p { Project(dir, _, _, _) -> case dir == root {
+      True -> acc False -> [p, ..acc]
+    } } })
+    case changed { [] -> Ok(other) _ -> Ok([next, ..other]) }
+  } }
+}
+
+fn reject(id: String, code: Int, reason: String) -> Nil {
+  send(join(["\"id\":", id, ",\"error\":{\"code\":", int.to_string(code), ",\"message\":", json.quote(reason), "}"]))
+}
+
+fn request(state: State, method: String, params: json.Value, id: String) -> State {
+  case state {
+    Fresh -> case method {
+      "initialize" -> {
+        send(join(["\"id\":", id, ",\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true}}}"]))
+        let watch = json.get(params, "capabilities") |> json.get("workspace") |> json.get("didChangeWatchedFiles")
+        case json.get(watch, "dynamicRegistration") { json.BoolValue(True) -> Watching _ -> Running }
+      }
+      _ -> { reject(id, -32002, "Server not initialized") Fresh }
+    }
+    Shutdown -> { reject(id, -32600, "Invalid request") Shutdown }
+    _ -> case method {
+      "initialize" -> { reject(id, -32600, "Invalid request") state }
+      "shutdown" -> { send(join(["\"id\":", id, ",\"result\":null"])) Shutdown }
+      _ -> { reject(id, -32601, "Method not found") state }
+    }
+  }
+}
+
+fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module)) -> Int {
+  case frame(-1, 8192) {
+    Error("end of input") -> 0
+    Error(e) -> { io.eprintln(e) 1 }
+    Ok(body) -> case json.parse(body) {
+      Error(_) -> { reject("null", -32700, "Parse error") loop(state, projects, stdlib) }
+      Ok(msg) -> case json.get(msg, "method") {
+        json.Text(method) -> {
+          let params = json.get(msg, "params")
+          let id = case json.get(msg, "id") { json.Text(s) -> json.quote(s) json.Number(n) -> n _ -> "" }
+          case id {
+            "" -> case method {
+              "exit" -> case state { Shutdown -> 0 _ -> 1 }
+              _ -> case state {
+                Fresh -> loop(state, projects, stdlib)
+                Shutdown -> loop(state, projects, stdlib)
+                _ -> case method {
+                  "initialized" -> {
+                    case state {
+                      Watching -> send("\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"flint-project\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/flint.toml\"},{\"globPattern\":\"**/src/**/*.fl\"}]}}]}")
+                      _ -> Nil
+                    }
+                    loop(Running, projects, stdlib)
+                  }
+                  "workspace/didChangeWatchedFiles" -> {
+                    let next = list.map(projects, fn(p) { refresh(p, "", stdlib) })
+                    loop(state, next, stdlib)
+                  }
+                  _ -> case update(method, params, projects, stdlib) {
+                    Ok(next) -> loop(state, next, stdlib)
+                    Error(_) -> loop(state, projects, stdlib)
+                  }
+                }
+              }
+            }
+            _ -> loop(request(state, method, params, id), projects, stdlib)
+          }
+        }
+        _ -> loop(state, projects, stdlib)
+      }
+    }
+  }
+}
+
+@native_only pub fn serve() -> Int {
+  case result.try(link.root(), fn(root) { library.load(root, []) }) {
+    Ok(stdlib) -> loop(Fresh, [], stdlib)
+    Error(e) -> { io.eprintln(e) 1 }
+  }
+}

@@ -3,6 +3,7 @@ import flint/bytes
 import flint/dict
 import flint/key
 import flint/list
+import flint/result
 import flint/set
 import flint/string
 import syntax
@@ -40,13 +41,30 @@ fn forward(owner: String, params: List(syntax.Param)) -> Bool {
   }
 }
 
-pub fn check(modules: List(syntax.Module)) -> Result(Dict(String, syntax.Module), String) {
+// The editor can check library bodies and their effects without linking a
+// C library. Never accept an export in the executable compiler path.
+fn exports(jobs: List(Job), library: Bool, found: Bool) -> Result(Nil, String) {
+  case jobs {
+    [] -> case library == found { True -> Ok(Nil) False -> Error("flint.toml:1:1: library needs at least one C export") }
+    [Job(owner, _, syntax.Function(at, _, public, syntax.Attributes(_, _, syntax.Exported(_)), _, _, _)), ..rest] -> {
+      let reason = case library { False -> "C exports require the Zig compiler" True -> "C exports must be public" }
+      case both(library, public) {
+        True -> exports(rest, library, True)
+        False -> case at { syntax.Loc(l, c) -> Error(syntax.diagnostic("src/" |> string.concat(owner) |> string.concat(".fl"), syntax.Problem(l, c, reason))) }
+      }
+    }
+    [_, ..rest] -> exports(rest, library, found)
+  }
+}
+
+pub fn check(modules: List(syntax.Module), library: Bool) -> Result(Dict(String, syntax.Module), String) {
   let index = list.fold(modules, dict.new(key.string()), fn(acc, m) {
     case m { syntax.Module(owner, _, _, _) -> dict.insert(acc, owner, m) }
   })
   let jobs = list.fold(modules, [], fn(acc, m) {
     case m { syntax.Module(owner, imports, _, fs) -> list.fold(fs, acc, fn(tail, f) { [Job(owner, imports, f), ..tail] }) }
   })
+  use _ <- result.try(exports(jobs, library, False))
   let globals = list.fold(jobs, dict.new(key.string()), fn(acc, job) {
     case job {
       Job(owner, _, syntax.Function(_, name, public, syntax.Attributes(native, sync, symbol), ps, ret, _)) -> {
@@ -158,8 +176,6 @@ fn solve(work: Work, world: World, users: Dict(String, List(Reader))) -> Result(
 
 fn check_job(job: Job, world: World) -> Result(Checked, String) {
   case job {
-    Job(owner, imports, syntax.Function(at, _, _, syntax.Attributes(_, _, syntax.Exported(_)), _, _, _)) ->
-      Error(diagnostic(Env(world, owner, imports, 0, []), at, "C exports require the Zig compiler"))
     Job("main", imports, syntax.Function(at, "main", False, _, _, _, _)) ->
       Error(diagnostic(Env(world, "main", imports, 0, []), at, "expected pub fn main() -> Int or Nil"))
     Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol), ps, ret, body)) -> {

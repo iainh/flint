@@ -392,6 +392,7 @@ def conformance(flint, fronts):
     FLINT = flint
     for FRONT in fronts:
         print(f'Conformance: {FRONT}', file=sys.stderr, flush=True)
+        subprocess.run([sys.executable, ROOT / 'tests/lsp.py', FRONT, '--lsp'], check=True, timeout=60)
         if not unittest.main(module=__name__, argv=[sys.argv[0]], exit=False).result.wasSuccessful():
             sys.exit(1)
 

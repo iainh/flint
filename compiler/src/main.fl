@@ -3,9 +3,11 @@ import contracts
 import dump
 import flint/args
 import flint/bytes
+import flint/dict
 import flint/fs
 import flint/int
 import flint/io
+import flint/key
 import flint/list
 import flint/process
 import flint/result
@@ -16,6 +18,7 @@ import lexer
 import library
 import link
 import llvm
+import lsp
 import parser
 import resolve
 import source
@@ -86,7 +89,7 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String,
       let loaded = stamp(timed)
       use generic <- result.try(check.check(all))
       let checked = stamp(timed)
-      use index <- result.try(contracts.check(all))
+      use index <- result.try(contracts.check(all, False))
       let contracted = stamp(timed)
       use functions <- result.try(specialize.run(generic, index))
       let specialized = stamp(timed)
@@ -198,7 +201,7 @@ fn run(mode: String) -> Int {
     Error(e) -> { io.eprintln(string.concat("flint.toml: ", e)) 1 }
     Ok(data) -> case manifest_string(data) {
       Error(_) -> { io.eprintln("flint.toml:1:1: invalid UTF-8") 1 }
-      Ok(manifest) -> case source.read() {
+      Ok(manifest) -> case source.read("", dict.new(key.string())) {
         Error(e) -> { io.eprintln(e) 1 }
         Ok(files) -> case project(files, manifest, mode, start) {
           Error(e) -> { io.eprintln(e) 1 }
@@ -217,10 +220,11 @@ fn run(mode: String) -> Int {
     Ok(["--tree"]) -> run("--tree")
     Ok(["--tokens"]) -> run("--tokens")
     Ok(["--check"]) -> run("--check")
+    Ok(["--lsp"]) -> lsp.serve()
     Ok(["--core"]) -> run("--core")
     Ok(["--llvm"]) -> run("--llvm")
     Ok(["--build"]) -> run("--build")
     Ok(["--build", "--timings"]) -> run("--timings")
-    _ -> { io.eprintln("usage: front [--serial|--parallel|--tokens|--tree|--check|--core|--llvm|--build [--timings]]") 2 }
+    _ -> { io.eprintln("usage: front [--serial|--parallel|--tokens|--tree|--check|--lsp|--core|--llvm|--build [--timings]]") 2 }
   }
 }

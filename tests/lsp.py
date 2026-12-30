@@ -1,4 +1,4 @@
-"""Exercise the stdio language server: python3 tests/lsp.py path/to/flint."""
+"""Exercise either server: python3 tests/lsp.py path/to/flint or path/to/front --lsp."""
 
 import json
 import os
@@ -24,7 +24,8 @@ class LanguageServer(unittest.TestCase):
         self.src = self.project / 'src'
         self.src.mkdir(parents=True)
         (self.project / 'flint.toml').write_text('name = "probe"\n')
-        self.server = subprocess.Popen([FLINT, 'lsp'], cwd=self.root,
+        self.server = subprocess.Popen([FLINT, COMMAND], cwd=self.root,
+                                       env=dict(os.environ, PATH=str(self.root)),
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.addCleanup(self.server.stdin.close)
         self.addCleanup(self.server.stdout.close)
@@ -190,4 +191,5 @@ class LanguageServer(unittest.TestCase):
 
 if __name__ == '__main__':
     FLINT = Path(sys.argv.pop(1)).resolve()
+    COMMAND = sys.argv.pop(1) if sys.argv[1:2] == ['--lsp'] else 'lsp'
     unittest.main()

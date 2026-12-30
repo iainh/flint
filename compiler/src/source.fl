@@ -1,4 +1,5 @@
 import flint/bytes
+import flint/dict
 import flint/fs
 import flint/list
 import flint/path
@@ -9,33 +10,36 @@ pub type Source { Source(String, bytes.Bytes) }
 // DESIGN §13: take one snapshot on the native thread. Workers receive owned
 // bytes, never a path they could reopen after an edit. Sorting a
 // directory as "a/" places it after "a.fl", as sorting full paths would.
-@native_only pub fn read() -> Result(List(Source), String) {
-  case walk("src", []) {
+@native_only pub fn read(root: String, buffers: Dict(String, String)) -> Result(List(Source), String) {
+  case walk(root, "src", buffers, []) {
     Ok(files) -> Ok(list.reverse(files))
     Error(e) -> Error(e)
   }
 }
 
-fn walk(dir: String, files: List(Source)) -> Result(List(Source), String) {
-  case fs.entries_with_suffix(dir, ".fl") {
+fn walk(root: String, dir: String, buffers: Dict(String, String), files: List(Source)) -> Result(List(Source), String) {
+  case fs.entries_with_suffix(path.join(root, dir), ".fl") {
     Error(e) -> Error(string.concat(dir, string.concat(": ", e)))
-    Ok(names) -> collect(dir, names, files)
+    Ok(names) -> collect(root, dir, names, buffers, files)
   }
 }
 
-fn collect(dir: String, names: List(String), files: List(Source)) -> Result(List(Source), String) {
+fn collect(root: String, dir: String, names: List(String), buffers: Dict(String, String), files: List(Source)) -> Result(List(Source), String) {
   case names {
     [] -> Ok(files)
     [name, ..tail] -> {
       let file = path.join(dir, name)
       case string.ends_with(name, "/") {
-        True -> case walk(file, files) {
+        True -> case walk(root, file, buffers, files) {
           Error(e) -> Error(e)
-          Ok(next) -> collect(dir, tail, next)
+          Ok(next) -> collect(root, dir, tail, buffers, next)
         }
-        False -> case fs.read(file) {
-          Error(e) -> Error(string.concat(file, string.concat(": ", e)))
-          Ok(data) -> collect(dir, tail, [Source(file, data), ..files])
+        False -> case dict.get(buffers, file) {
+          Ok(_) -> collect(root, dir, tail, buffers, files)
+          Error(_) -> case fs.read(path.join(root, file)) {
+            Error(e) -> Error(string.concat(file, string.concat(": ", e)))
+            Ok(data) -> collect(root, dir, tail, buffers, [Source(file, data), ..files])
+          }
         }
       }
     }
