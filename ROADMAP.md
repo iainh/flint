@@ -274,8 +274,8 @@ flint run
 
 ## 0.18.0 · Bootstrap and compare both compilers
 
-- [ ] Build stage 1 with Zig's Flint compiler. Have Flint rebuild itself twice without invoking that compiler. Compare normalized stage 2 and 3 output and run the same conformance suite.
-- [ ] Publish matched compilation and generated-program benchmarks, including phase times, peak memory, medians and p95. List remaining dependencies and parity gaps before deciding whether to switch defaults.
+- [x] [Build stage 1](tests/bootstrap.py) with Zig's Flint compiler. Have Flint rebuild itself twice without invoking that compiler. Compare normalized stage 2 and 3 output and run the same conformance suite.
+- [x] Publish [matched compilation and generated-program benchmarks](bench/bootstrap.md), including phase times, peak memory, medians and p95. List remaining dependencies and parity gaps before deciding whether to switch defaults. Keep `flint` as the default.
 
 ## 0.19.0 · Edit, navigate and refactor Flint projects
 

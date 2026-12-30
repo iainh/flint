@@ -244,6 +244,8 @@ echo 200 | examples/receipt/build/receipt
 
 Expect `tax=26 total=226`. Neither build calls Zig or `flint`. `front` reads the project's `flint.toml` and `src/`, checks types and contracts, specializes reachable functions and verifies [typed Core](compiler/src/core.fl). It tracks last uses while emitting LLVM, then invokes Clang to compile the IR and link the C runtime. A successful build replaces `build/<project name>`.
 
+Use `front --build --timings` to print phase times in nanoseconds to standard error after a successful build. See the [matched build and program benchmarks](bench/bootstrap.md) for what each phase measures and why `flint` remains the default.
+
 Use `--check` to stop after verification, `--core` to print the specialized expression trees or `--llvm` to print the generated IR. These commands leave the build directory untouched. The [conformance tests](tests/bootstrap.py) compare selected Core operations, diagnostics and program behaviour with Zig. The two compilers use different IR representations and can report errors in different orders.
 
 For parsing alone, use `--tree` to see the syntax after Flint rewrites pipes, lists and callbacks. Use `--tokens` for raw spelling and locations. A `+` before a token kind marks a preceding line break. Both dumps prefix values with their byte lengths so embedded newlines are unambiguous. Lines and columns start at one and count Unicode scalars. Synthetic flags with no source location use `0 0`.
@@ -266,6 +268,8 @@ python3 bench/incremental.py zig-out/bin/flint
 ```
 
 The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds.
+
+To repeat the bootstrap check from the extracted archive, run `python3 tests/bootstrap.py ./flint ./front`. The test builds stage 1 with `flint`, then stages 2 and 3 with the preceding `front`. Only `clang` and `ld` are on `PATH` for those two rebuilds. The test compares the LLVM each stage emits for the compiler and runs the same conformance suite on all three stages and the packaged `front`.
 
 The [seven-language comparison](bench/compare/README.md) measures build times, startup and batch throughput against Zig, Rust, OCaml, Gleam, Blood and Roc. See the [tool versions and reproduction command](bench/compare/method.md) to repeat it. Those extra toolchains are optional for Flint development.
 
