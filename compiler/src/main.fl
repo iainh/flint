@@ -1,3 +1,5 @@
+import check
+import contracts
 import dump
 import flint/args
 import flint/bytes
@@ -10,9 +12,13 @@ import flint/string
 import flint/task
 import flint/writer
 import lexer
+import library
+import link
+import llvm
 import parser
 import resolve
 import source
+import specialize
 import syntax
 
 // task.map keeps each parse error as a value. try_map would race to report
@@ -57,13 +63,41 @@ fn load(files: List(source.Source), manifest: String, serial: Bool) -> Result(Pr
   Ok(Project(config, modules))
 }
 
+// The bootstrap compiler accepts application projects only. Reject C
+// manifests before checking so an unused import cannot look supported.
+fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String) -> Result(String, String) {
+  case config {
+    resolve.Manifest(name, []) -> {
+      use root <- result.try(link.root())
+      use all <- result.try(library.load(root, modules))
+      use generic <- result.try(check.check(all))
+      use index <- result.try(contracts.check(all))
+      use functions <- result.try(specialize.run(generic, index))
+      case mode {
+        "--check" -> Ok("")
+        "--core" -> Ok(dump.program(functions))
+        "--llvm" -> llvm.emit(functions)
+        _ -> {
+          use ir <- result.try(llvm.emit(functions))
+          link.build(root, name, ir)
+        }
+      }
+    }
+    _ -> Error("C imports require the Zig compiler")
+  }
+}
+
 fn project(files: List(source.Source), manifest: String, mode: String) -> Result(String, String) {
   case mode {
     "--tokens" -> tokens(files, writer.new())
     _ -> case load(files, manifest, mode == "--serial") {
       Error(e) -> Error(e)
-      Ok(Project(_, modules)) -> case mode {
+      Ok(Project(config, modules)) -> case mode {
         "--tree" -> Ok(writer.finish(dump.trees(writer.new(), modules)))
+        "--check" -> compile(config, modules, mode)
+        "--core" -> compile(config, modules, mode)
+        "--llvm" -> compile(config, modules, mode)
+        "--build" -> compile(config, modules, mode)
         _ -> {
           let count = list.fold(modules, 0, fn(n, _) { n + 1 })
           Ok(string.concat("ok=", string.concat(int.to_string(count), "\n")))
@@ -144,6 +178,10 @@ fn run(mode: String) -> Int {
     Ok(["--serial"]) -> run("--serial")
     Ok(["--tree"]) -> run("--tree")
     Ok(["--tokens"]) -> run("--tokens")
-    _ -> { io.eprintln("usage: front [--serial|--parallel|--tokens|--tree]") 2 }
+    Ok(["--check"]) -> run("--check")
+    Ok(["--core"]) -> run("--core")
+    Ok(["--llvm"]) -> run("--llvm")
+    Ok(["--build"]) -> run("--build")
+    _ -> { io.eprintln("usage: front [--serial|--parallel|--tokens|--tree|--check|--core|--llvm|--build]") 2 }
   }
 }
