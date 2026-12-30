@@ -8,6 +8,12 @@ pub type Rune { Rune(Int, Int) }
 @native_only @no_suspend
 pub fn read_stdin(count: Int) -> Result(Bytes, Nil) {}
 
+// Extend prefix to limit bytes (at most 16 MiB), stopping after LF in
+// line mode. With wait=False, return a short prefix rather than waiting.
+// Requires exclusive use of stdin. EOF before completion returns Error(Nil).
+@native_only @no_suspend
+pub fn read_stdin_part(prefix: Bytes, limit: Int, line: Bool, wait: Bool) -> Result(Bytes, Nil) {}
+
 @no_suspend
 pub fn from_string(text: String) -> Bytes {}
 @no_suspend

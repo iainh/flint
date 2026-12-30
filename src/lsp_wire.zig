@@ -3,9 +3,36 @@ const testing = std.testing;
 
 const max_header = 8 * 1024;
 const max_body = 16 * 1024 * 1024;
+pub const max_frame = max_header + max_body;
 
 /// The caller owns the raw body. Only EOF between frames returns null.
 pub fn read(a: std.mem.Allocator, reader: *std.Io.Reader) !?[]const u8 {
+    const length = try readHeader(reader) orelse return null;
+    return try reader.readAllocAll(a, length);
+}
+
+/// Look ahead without consuming a partial frame. The caller can toss the
+/// returned byte count if this frame supersedes the pending notification.
+pub fn queued(reader: *std.Io.Reader) !?struct { body: []const u8, size: usize } {
+    while (true) {
+        var buffered = std.Io.Reader.fixed(reader.buffered());
+        const length = readHeader(&buffered) catch |err| switch (err) {
+            error.EndOfStream => null,
+            else => return err,
+        };
+        if (length) |n| if (buffered.bufferedLen() >= n) {
+            return .{ .body = buffered.buffered()[0..n], .size = buffered.seek + n };
+        };
+        var fds = [_]std.posix.pollfd{.{ .fd = std.Io.File.stdin().handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, 0) == 0) return null;
+        reader.fillMore() catch |err| switch (err) {
+            error.EndOfStream => return null,
+            else => return err,
+        };
+    }
+}
+
+fn readHeader(reader: *std.Io.Reader) !?usize {
     var header: [max_header]u8 = undefined;
     var start: usize = 0;
     var length: ?usize = null;
@@ -17,7 +44,7 @@ pub fn read(a: std.mem.Allocator, reader: *std.Io.Reader) !?[]const u8 {
         if (byte.* != '\n') continue;
         if (i == start or header[i - 1] != '\r') return error.InvalidHeader;
         const line = header[start .. i - 1];
-        if (line.len == 0) return try reader.readAllocAll(a, length orelse return error.MissingContentLength);
+        if (line.len == 0) return length orelse return error.MissingContentLength;
         start = i + 1;
 
         const colon = std.mem.findScalar(u8, line, ':') orelse return error.InvalidHeader;

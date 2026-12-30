@@ -57,30 +57,66 @@ fn size(data: bytes.Bytes, i: Int, n: Int, ended: Bool) -> Int {
   }
 }
 
-fn frame(count: Int, left: Int) -> Result(String, String) {
-  case io.read_line() {
-    Error(e) -> case left { 8192 -> Error(e) _ -> Error("truncated LSP header") }
-    Ok("") -> case bytes.read_stdin(count) {
-      Error(_) -> Error("missing length or truncated LSP body")
-      Ok(data) -> result.map_error(bytes.to_string(data), fn(_) { "invalid UTF-8" })
+// A speculative read can stop anywhere, including inside a UTF-8 scalar.
+// Keep bytes until the complete body is ready to decode.
+type Input {
+  Header(Int, Int, bytes.Bytes)
+  Body(Int, bytes.Bytes)
+  Ready(Result(json.Value, Nil))
+  Failed(String)
+}
+
+fn start_frame() -> Input { Header(-1, 8192, bytes.from_string("")) }
+
+fn header_count(raw: bytes.Bytes, count: Int) -> Result(Int, String) {
+  case length_header(raw, bytes.from_string("content-length:"), 0) {
+    False -> Ok(count)
+    True -> case count {
+      -1 -> case bytes.slice(raw, 0, bytes.length(raw) - 2) {
+        Error(_) -> Error("invalid header")
+        Ok(line) -> case size(line, 15, -1, False) {
+          -1 -> Error("invalid Content-Length")
+          length -> Ok(length)
+        }
+      }
+      _ -> Error("duplicate Content-Length")
     }
-    Ok(line) -> {
-      let remaining = left - string.byte_length(line) - 2
-      let data = bytes.from_string(line)
-      case remaining < 2 {
-        True -> Error("LSP header too large")
-        False -> case length_header(data, bytes.from_string("content-length:"), 0) {
-          False -> frame(count, remaining)
-          True -> case count {
-            -1 -> case size(data, 15, -1, False) {
-              -1 -> Error("invalid Content-Length")
-              n -> frame(n, remaining)
-            }
-            _ -> Error("duplicate Content-Length")
-          }
+  }
+}
+
+fn frame(input: Input, wait: Bool) -> Input {
+  case input {
+    Body(count, prefix) -> case bytes.read_stdin_part(prefix, count, False, wait) {
+      Error(_) -> Failed("missing length or truncated LSP body")
+      Ok(data) -> case bytes.length(data) == count {
+        False -> Body(count, data)
+        True -> case bytes.to_string(data) {
+          Ok(text) -> Ready(json.parse(text))
+          Error(_) -> Failed("invalid UTF-8")
         }
       }
     }
+    Header(count, left, prefix) -> case bytes.read_stdin_part(prefix, left, True, wait) {
+      Error(_) -> case left { 8192 -> Failed("end of input") _ -> Failed("truncated LSP header") }
+      Ok(raw) -> {
+        let n = bytes.length(raw)
+        let remaining = left - n
+        case bytes.get_or(raw, n - 1, -1) {
+          10 -> case bytes.get_or(raw, n - 2, -1) {
+            13 -> case n {
+              2 -> frame(Body(count, bytes.from_string("")), wait)
+              _ -> case header_count(raw, count) {
+                Ok(length) -> frame(Header(length, remaining, bytes.from_string("")), wait)
+                Error(e) -> Failed(e)
+              }
+            }
+            _ -> Failed("invalid header")
+          }
+          _ -> case remaining { 0 -> Failed("LSP header too large") _ -> Header(count, left, raw) }
+        }
+      }
+    }
+    _ -> input
   }
 }
 
@@ -195,8 +231,40 @@ fn discover(dir: String, projects: List(Project)) -> Result(String, Nil) {
   }
 }
 
-fn update(method: String, params: json.Value, projects: List(Project), stdlib: List(syntax.Module)) -> Result(List(Project), Nil) {
-  let uri = case json.get(json.get(params, "textDocument"), "uri") { json.Text(s) -> s _ -> "" }
+type Batch(a) { Batch(List(a), Input) }
+
+fn document_uri(params: json.Value) -> String {
+  case json.get(json.get(params, "textDocument"), "uri") { json.Text(s) -> s _ -> "" }
+}
+
+// Apply the same version and full-text checks to each queued change, but
+// refresh only once. Return the first unrelated or partial frame untouched.
+fn drain(file: String, uri: String, docs: List(Doc)) -> Batch(Doc) {
+  let input = frame(start_frame(), False)
+  let pending = Batch(docs, input)
+  case input {
+    Ready(Ok(msg)) -> case json.get(msg, "method") {
+      json.Text("textDocument/didChange") -> case json.get(msg, "id") {
+        json.Null -> {
+          let params = json.get(msg, "params")
+          case document_uri(params) == uri {
+            False -> pending
+            True -> case edit("textDocument/didChange", params, file, uri, docs) {
+              Ok(next) -> drain(file, uri, next)
+              Error(_) -> drain(file, uri, docs)
+            }
+          }
+        }
+        _ -> pending
+      }
+      _ -> pending
+    }
+    _ -> pending
+  }
+}
+
+fn update(method: String, params: json.Value, projects: List(Project), stdlib: List(syntax.Module)) -> Result(Batch(Project), Nil) {
+  let uri = document_uri(params)
   use absolute <- result.try(editor_path.decode(uri))
   use root <- result.try(discover(path.dirname(absolute), projects))
   let start = case root { "/" -> 1 _ -> string.byte_length(root) + 1 }
@@ -212,12 +280,18 @@ fn update(method: String, params: json.Value, projects: List(Project), stdlib: L
     case p { Project(dir, _, _, _) -> case dir == root { True -> p False -> acc } }
   })
   case project { Project(_, docs, cache, previous) -> {
-    use changed <- result.try(edit(method, params, file, uri, docs))
-    let next = refresh(Project(root, changed, cache, previous), file, stdlib)
-    let other = list.fold(projects, [], fn(acc, p) { case p { Project(dir, _, _, _) -> case dir == root {
-      True -> acc False -> [p, ..acc]
-    } } })
-    case changed { [] -> Ok(other) _ -> Ok([next, ..other]) }
+    use first <- result.try(edit(method, params, file, uri, docs))
+    let batch = case method {
+      "textDocument/didChange" -> drain(file, uri, first)
+      _ -> Batch(first, start_frame())
+    }
+    case batch { Batch(changed, input) -> {
+      let next = refresh(Project(root, changed, cache, previous), file, stdlib)
+      let other = list.fold(projects, [], fn(acc, p) { case p { Project(dir, _, _, _) -> case dir == root {
+        True -> acc False -> [p, ..acc]
+      } } })
+      Ok(Batch(case changed { [] -> other _ -> [next, ..other] }, input))
+    } }
   } }
 }
 
@@ -244,12 +318,12 @@ fn request(state: State, method: String, params: json.Value, id: String) -> Stat
   }
 }
 
-fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module)) -> Int {
-  case frame(-1, 8192) {
-    Error("end of input") -> 0
-    Error(e) -> { io.eprintln(e) 1 }
-    Ok(body) -> case json.parse(body) {
-      Error(_) -> { reject("null", -32700, "Parse error") loop(state, projects, stdlib) }
+fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module), input: Input) -> Int {
+  case frame(input, True) {
+    Failed("end of input") -> 0
+    Failed(e) -> { io.eprintln(e) 1 }
+    Ready(parsed) -> case parsed {
+      Error(_) -> { reject("null", -32700, "Parse error") loop(state, projects, stdlib, start_frame()) }
       Ok(msg) -> case json.get(msg, "method") {
         json.Text(method) -> {
           let params = json.get(msg, "params")
@@ -258,39 +332,40 @@ fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module)) -> I
             "" -> case method {
               "exit" -> case state { Shutdown -> 0 _ -> 1 }
               _ -> case state {
-                Fresh -> loop(state, projects, stdlib)
-                Shutdown -> loop(state, projects, stdlib)
+                Fresh -> loop(state, projects, stdlib, start_frame())
+                Shutdown -> loop(state, projects, stdlib, start_frame())
                 _ -> case method {
                   "initialized" -> {
                     case state {
                       Watching -> send("\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"flint-project\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/flint.toml\"},{\"globPattern\":\"**/src/**/*.fl\"}]}}]}")
                       _ -> Nil
                     }
-                    loop(Running, projects, stdlib)
+                    loop(Running, projects, stdlib, start_frame())
                   }
                   "workspace/didChangeWatchedFiles" -> {
                     let next = list.map(projects, fn(p) { refresh(p, "", stdlib) })
-                    loop(state, next, stdlib)
+                    loop(state, next, stdlib, start_frame())
                   }
                   _ -> case update(method, params, projects, stdlib) {
-                    Ok(next) -> loop(state, next, stdlib)
-                    Error(_) -> loop(state, projects, stdlib)
+                    Ok(Batch(next, rest)) -> loop(state, next, stdlib, rest)
+                    Error(_) -> loop(state, projects, stdlib, start_frame())
                   }
                 }
               }
             }
-            _ -> loop(request(state, method, params, id), projects, stdlib)
+            _ -> loop(request(state, method, params, id), projects, stdlib, start_frame())
           }
         }
-        _ -> loop(state, projects, stdlib)
+        _ -> loop(state, projects, stdlib, start_frame())
       }
     }
+    _ -> { io.eprintln("incomplete LSP frame") 1 }
   }
 }
 
 @native_only pub fn serve() -> Int {
   case result.try(link.root(), fn(root) { library.load(root, []) }) {
-    Ok(stdlib) -> loop(Fresh, [], stdlib)
+    Ok(stdlib) -> loop(Fresh, [], stdlib, start_frame())
     Error(e) -> { io.eprintln(e) 1 }
   }
 }

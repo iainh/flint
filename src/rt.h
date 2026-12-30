@@ -49,6 +49,7 @@ Word fl_read_line(void);
 Word fl_args_matches(Word value);
 Word fl_args_all(void);
 Word fl_bytes_read_stdin(Word count);
+Word fl_bytes_read_stdin_part(Word prefix, Word limit, Word line, Word wait);
 Word fl_bytes_from_string(Word text);
 Word fl_bytes_to_string(Word bytes);
 Word fl_bytes_length(Word bytes);

@@ -55,12 +55,15 @@ class LanguageServer(unittest.TestCase):
         self.assertFalse((self.project / 'build').exists())
         self.assertFalse((self.root / 'build').exists())
 
-    def send(self, method, params, request_id=None):
+    def frame(self, method, params, request_id=None):
         message = {'jsonrpc': '2.0', 'method': method, 'params': params}
         if request_id is not None:
             message['id'] = request_id
         body = json.dumps(message, ensure_ascii=False).encode()
-        self.server.stdin.write(f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
+        return f'Content-Length: {len(body)}\r\n\r\n'.encode() + body
+
+    def send(self, method, params, request_id=None):
+        self.server.stdin.write(self.frame(method, params, request_id))
         self.server.stdin.flush()
 
     def messages(self, expected):
@@ -117,6 +120,57 @@ class LanguageServer(unittest.TestCase):
                 self.assertEqual(items[0]['severity'], 1)
                 return items[0]['range']
 
+    def test_queued_changes(self):
+        main = self.src / 'main.fl'
+        other = self.root / 'src/main.fl'
+        good = 'pub fn main() -> Int { 0 }\n'
+        bad = good.replace('0', 'missing')
+        for path in (main, other):
+            self.open(path, 1, good)
+            self.diagnostics(path, 1)
+
+        def change(version, text, path=main):
+            return self.frame('textDocument/didChange', {
+                'textDocument': {'uri': path.as_uri(), 'version': version},
+                'contentChanges': [{'text': text}]})
+
+        def burst(data):
+            # One atomic write queues every frame before the first check.
+            fd = self.server.stdin.fileno()
+            self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+            self.assertEqual(os.write(fd, data), len(data))
+
+        def report(path, version, error=False):
+            message = next(self.messages(f'version {version}'))
+            self.assertEqual(message['method'], 'textDocument/publishDiagnostics')
+            params = message['params']
+            self.assertEqual((params['uri'], params['version']), (path.as_uri(), version))
+            self.assertEqual(bool(params['diagnostics']), error)
+
+        ranged = self.frame('textDocument/didChange', {
+            'textDocument': {'uri': main.as_uri(), 'version': 100},
+            'contentChanges': [{'range': {}, 'text': good}]})
+        burst(change(2, good) + change(4, bad) + change(3, good) + change(4, good) + ranged
+              + self.frame('unknown', {}, 99) + change(5, good)
+              + change(2, good, other) + change(6, good))
+        report(main, 4, True)
+        self.assertEqual(next(self.messages('request barrier'))['id'], 99)
+        report(main, 5)
+        report(other, 2)
+        report(main, 6)
+
+        # The completed edit must publish before we finish the next header
+        # or UTF-8 scalar, and the partial bytes must survive that check.
+        for v in (7, 9):
+            following = change(v + 1, good + '// é\n')
+            cut = 8 if v == 7 else following.index('é'.encode()) + 1
+            burst(change(v, bad) + following[:cut])
+            try:
+                report(main, v, True)
+            finally:
+                burst(following[cut:])
+            report(main, v + 1)
+
     def test_unsaved_rename(self):
         main = self.src / 'main.fl'
         dep = self.src / 'price.fl'
@@ -147,6 +201,57 @@ class LanguageServer(unittest.TestCase):
         main.write_text(caller.replace('original', 'latest'))
         self.send('textDocument/didSave', {'textDocument': {'uri': main.as_uri()}})
         self.diagnostics(main, 9, 'latest')
+
+    def test_dependency_edits(self):
+        main = self.src / 'main.fl'
+        middle = self.src / 'middle.fl'
+        leaf = self.src / 'leaf.fl'
+        main.write_text('import middle\n@no_suspend pub fn main() -> Int { middle.value() }\n')
+        middle.write_text('import leaf\n@no_suspend pub fn value() -> Int { leaf.value() }\n')
+        good = '@no_suspend pub fn value() -> Int { 1 }\n'
+        self.open(leaf, 1, good)
+        self.diagnostics(leaf, 1)
+        self.change(leaf, 2, 'pub fn value() -> Int { 1 }\n')
+        self.diagnostics(middle, None, '@no_suspend')
+        self.change(leaf, 3, good)
+        self.diagnostics(middle, None)
+        self.diagnostics(leaf, 3)
+        self.change(leaf, 4, '@no_suspend pub fn value() -> Bool { True }\n')
+        self.diagnostics(middle, None, 'type mismatch')
+        self.change(leaf, 5, good)
+        self.diagnostics(middle, None)
+
+    def test_task_import_changes_unchanged_io_contract(self):
+        main = self.src / 'main.fl'
+        dep = self.src / 'console.fl'
+        dep.write_text('import flint/io\npub fn read() -> Nil { let x = io.read_line() Nil }\n')
+        serial = 'import console\npub fn main() -> Nil { console.read() }\n'
+        self.open(main, 1, serial)
+        self.diagnostics(main, 1)
+        self.change(main, 2, 'import flint/task\n' + serial)
+        self.diagnostics(dep, None, '@native_only')
+        self.change(main, 3, serial)
+        self.diagnostics(dep, None)
+        self.diagnostics(main, 3)
+
+    def test_generic_worker_transfer(self):
+        main = self.src / 'main.fl'
+        dep = self.src / 'workers.fl'
+        dep.write_text('import flint/task\n'
+                       'pub fn run(x: a) -> Nil { let rows = task.map([x], fn(_) { 1 }) Nil }\n')
+        good = ('import workers\ntype Box { Box(Int) }\nfn id(n: Int) -> Int { n }\n'
+                'pub fn main() -> Nil { workers.run(Box(1)) }\n')
+        self.open(main, 1, good)
+        self.diagnostics(main, 1)
+        # First change the representation behind the same nominal signature,
+        # then request a new instance of the unchanged generic function.
+        for version, bad in [(2, good.replace('Box(Int)', 'Box(fn(Int) -> Int)').replace('Box(1)', 'Box(id)')),
+                             (4, good.replace('Box(1)', 'id'))]:
+            self.change(main, version, bad)
+            self.diagnostics(dep, None, 'shareable')
+            self.change(main, version + 1, good)
+            self.diagnostics(dep, None)
+            self.diagnostics(main, version + 1)
 
     def test_utf16_and_recovery(self):
         main = self.src / 'main.fl'

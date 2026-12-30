@@ -1,6 +1,10 @@
 #include "rt.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 static Word invalid(Word owner) {
     fl_drop(owner);
@@ -12,17 +16,44 @@ static Word ok_owned(Word value) {
 }
 
 Word fl_bytes_read_stdin(Word count) {
+    return fl_bytes_read_stdin_part(fl_literal("", 0), count, 0, 1);
+}
+
+Word fl_bytes_read_stdin_part(Word prefix, Word limit, Word line, Word wait) {
     FlBuffer buffer = {0};
-    if (count < 0 || count > 16 * 1024 * 1024 || !fl_buffer_grow(&buffer, count))
-        return fl_make(1, 1, 0, (Word[]){0}); // Error(Nil)
-    // getline in fl_read_line may have buffered part of the body. fread
-    // consumes those bytes and waits for the rest even on a fragmented pipe.
-    buffer.len = fread(buffer.data, 1, buffer.cap, stdin);
-    if (buffer.len != buffer.cap) {
-        free(buffer.storage);
-        return fl_make(1, 1, 0, (Word[]){0}); // Error(Nil)
+    if (limit < fl_length(prefix) || limit > 16 * 1024 * 1024) return invalid(prefix);
+    if (limit == fl_length(prefix)) return ok_owned(prefix);
+    if (!fl_buffer_grow(&buffer, limit))
+        return invalid(prefix);
+    buffer.len = fl_length(prefix);
+    memcpy(buffer.data, fl_bytes(prefix), buffer.len);
+    fl_drop(prefix);
+
+    // poll alone misses bytes already buffered by stdio. Drain those too,
+    // restoring blocking mode before returning to the caller.
+    int flags = 0;
+    if (!wait) {
+        flags = fcntl(STDIN_FILENO, F_GETFL);
+        if (flags < 0 || fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) goto failed;
     }
+    if (line) {
+        while (buffer.len < buffer.cap) {
+            int c = getc(stdin);
+            if (c == EOF) break;
+            buffer.data[buffer.len++] = (char)c;
+            if (c == '\n') break;
+        }
+    } else {
+        buffer.len += fread(buffer.data + buffer.len, 1, buffer.cap - buffer.len, stdin);
+    }
+    int blocked = ferror(stdin) && (errno == EAGAIN || errno == EWOULDBLOCK);
+    if (!wait && fcntl(STDIN_FILENO, F_SETFL, flags) < 0) goto failed;
+    if (!wait && blocked) clearerr(stdin);
+    if (ferror(stdin) || feof(stdin)) goto failed;
     return ok_owned(fl_buffer_finish(&buffer));
+failed:
+    free(buffer.storage);
+    return fl_make(1, 1, 0, (Word[]){0}); // Error(Nil)
 }
 
 // Both types own the same immutable, length-delimited allocation (rt.h).

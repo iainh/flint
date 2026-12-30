@@ -142,7 +142,19 @@ const Params = struct {
     contentChanges: []const struct { text: Str, range: ?Value = null } = &.{},
 };
 
-fn update(io: std.Io, a: Allocator, w: *Writer, projects: *Projects, action: Action, params: Params) !void {
+fn replace(open: *Document, params: Params) !bool {
+    const version = params.textDocument.version orelse return false;
+    if (version <= open.version or params.contentChanges.len == 0) return false;
+    const last = params.contentChanges[params.contentChanges.len - 1];
+    if (last.range != null) return false;
+    const text = try heap.dupe(u8, last.text);
+    heap.free(open.text);
+    open.text = text;
+    open.version = version;
+    return true;
+}
+
+fn update(io: std.Io, a: Allocator, input: *std.Io.Reader, w: *Writer, projects: *Projects, action: Action, params: Params) !void {
     const doc = params.textDocument;
     const raw = wire.filePath(a, doc.uri) catch return;
     const absolute = try std.fs.path.resolveAlloc(a, &.{raw});
@@ -171,14 +183,21 @@ fn update(io: std.Io, a: Allocator, w: *Writer, projects: *Projects, action: Act
         },
         .didChange => {
             const open = p.docs.getPtr(path) orelse return;
-            const version = doc.version orelse return;
-            if (version <= open.version or params.contentChanges.len == 0) return;
-            const last = params.contentChanges[params.contentChanges.len - 1];
-            if (last.range != null) return;
-            const text = try heap.dupe(u8, last.text);
-            heap.free(open.text);
-            open.text = text;
-            open.version = version;
+            if (!try replace(open, params)) return;
+            // A request, another document or an incomplete frame ends the
+            // burst. Leave it untouched for the normal dispatch loop.
+            while (wire.queued(input) catch null) |frame| {
+                var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer scratch.deinit();
+                const next = std.json.parseFromSliceLeaky(Value, scratch.allocator(), frame.body, .{}) catch break;
+                if (next != .object or next.object.contains("id")) break;
+                const method = next.object.get("method") orelse break;
+                if (method != .string or !eql(u8, method.string, "textDocument/didChange")) break;
+                const change = std.json.parseFromValueLeaky(Params, scratch.allocator(), next.object.get("params") orelse break, .{ .ignore_unknown_fields = true }) catch break;
+                if (!eql(u8, change.textDocument.uri, doc.uri)) break;
+                _ = try replace(open, change);
+                input.toss(frame.size);
+            }
         },
         .didClose => {
             const removed = p.docs.fetchRemove(path) orelse return;
@@ -199,9 +218,10 @@ fn reject(a: Allocator, w: *Writer, id: ?Value, code: i32, message: Str) !void {
 }
 
 pub fn serve(io: std.Io) !u8 {
-    var in_buf: [8192]u8 = undefined;
+    const in_buf = try heap.alloc(u8, wire.max_frame);
+    defer heap.free(in_buf);
     var out_buf: [4096]u8 = undefined;
-    var input = std.Io.File.stdin().readerStreaming(io, &in_buf);
+    var input = std.Io.File.stdin().readerStreaming(io, in_buf);
     var output = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &output.interface;
     var projects: Projects = .empty;
@@ -272,7 +292,7 @@ pub fn serve(io: std.Io) !u8 {
         } else if (std.mem.cutPrefix(u8, method, "textDocument/")) |suffix| {
             const action = std.meta.stringToEnum(Action, suffix) orelse continue;
             const params = std.json.parseFromValueLeaky(Params, a, msg.object.get("params") orelse continue, .{ .ignore_unknown_fields = true }) catch continue;
-            try update(io, a, w, &projects, action, params);
+            try update(io, a, &input.interface, w, &projects, action, params);
         }
     }
 }
