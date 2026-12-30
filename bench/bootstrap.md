@@ -1,5 +1,44 @@
 # Flint compiler comparison
 
+## 0.18.4 reduces Clang memory and halves peak memory for large reads
+
+On the same 0.18.3 compiler project, `flint` emitted 32% less LLVM. Clang used 7% less peak memory and the median clean build took 4% less time. `front` emitted 6.5% less LLVM, but its median build took 1.5% longer. The build times overlap across versions, especially for `front`.
+
+| Driver | LLVM bytes, 0.18.3 → 0.18.4 | Clang peak RSS (KiB) | Clean build (s) |
+|---|---:|---:|---:|
+| `flint build --release` | 5,981,714 → 4,089,681 | 164,844 → 153,036 | 4.83 → 4.63 |
+| `front --build` | 2,618,650 → 2,448,326 | 133,080 → 132,540 | 4.00 → 4.06 |
+
+The [Zig backend](../src/llvm_backend.zig) now emits `phi` instructions to select incoming values at branch joins. This removes temporary stack slots and the corresponding stores and loads. The [self-hosted backend](../compiler/src/llvm.fl) shares repeated literals and diagnostic paths, reducing string globals from 2,129 to 656. It keeps the two layouts separate even when their bytes match. All four modules passed LLVM verification and contained 386 `musttail` calls.
+
+The [build samples](builds-184.csv) cover five shuffled pairs after one warm-up, with two workers on Linux x86-64. Each run removed the build directory and used Clang 19.1.7 at `-O2`. The median wall time includes a wrapper that saved the LLVM input and measured Clang with GNU time. Clang compiles and links in one invocation for `front`, which used the packaged runtime. Each resulting compiler checked the same project.
+
+### File and pipe reads no longer need a second full buffer
+
+The [runtime](../src/runtime.c) reserves space for the byte array header and terminator before reading. It can then return the allocation directly. The [read benchmark](read.c) checks every byte of a 32 MiB file, either read directly or captured from `cat`. Both paths peaked near 33 MiB instead of 65 MiB.
+
+| Workload | 0.18.3 median / p95 (ms) | 0.18.4 median / p95 (ms) | Median peak RSS (KiB), earlier → updated |
+|---|---:|---:|---:|
+| File read | 52.18 / 55.84 | 31.30 / 34.53 | 66,886 → 34,200 |
+| Subprocess capture | 73.80 / 77.70 | 51.93 / 56.29 | 67,096 → 34,396 |
+| Map and fold, `flint` | 62.57 / 67.57 | 61.44 / 71.30 | 1,774 → 1,758 |
+| Map and fold, `front` | 53.87 / 60.89 | 53.77 / 58.78 | 1,764 → 1,766 |
+| Large list, `flint` | 130.26 / 137.45 | 128.55 / 136.81 | 62,608 → 62,612 |
+| Large list, `front` | 122.78 / 139.56 | 122.97 / 132.33 | 62,660 → 62,646 |
+| Check compiler (`front --check`) | 376.74 / 398.85 | 371.01 / 403.06 | 17,694 → 17,626 |
+| Emit compiler IR (`front --llvm`) | 553.16 / 577.16 | 542.37 / 571.60 | 20,258 → 20,112 |
+
+The [runtime samples](runtime-184.csv) use 20 shuffled pairs after one warm-up, seed 184 and the list sizes below. Cleanup now scans only the set bits in a box’s ownership mask. List timings changed little and both 650,000-item lists still coexist at peak. The samples also include the 32 MiB writer as a control.
+
+To repeat the reads, set `src` to each release’s `src` directory and run these commands from the 0.18.4 checkout. The input repeats all 256 byte values, including zero.
+
+```sh
+dir=$(mktemp -d)
+clang -O2 -DFLINT_NO_MAIN -I"$src" bench/read.c "$src/runtime.c" "$src/fs.c" "$src/process.c" -o "$dir/read"
+python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)) * 131072)' > "$dir/data"
+(cd "$dir" && /usr/bin/time -f '%e %M' ./read file && /usr/bin/time -f '%e %M' ./read pipe)
+```
+
 ## 0.18.3 halves peak memory for streamed output
 
 The [stream program](programs/stream/src/main.fl) appends one 8 KiB block 4,096 times, finishes the writer and checks all 32 MiB of output. The [runtime](../src/runtime.c) now grows an exclusively owned buffer with `realloc` and returns it as a string without a separate full-size copy. A later append to a shared writer preserves the finished snapshot. Peak RSS fell from 65.3 to 33.3 MiB with either compiler. The input matters: when the [C benchmark](stdlib.c) held the whole 32 MiB input and its separate lines in memory, both versions peaked near 98 MiB.

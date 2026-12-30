@@ -295,6 +295,12 @@ flint run
 - [x] [Borrow live string operands](compiler/src/llvm.fl) when neither side can consume the other’s owner.
 - [x] [Stream LLVM and reuse per-function storage](src/llvm_backend.zig). [Measure](bench/bootstrap.md) the compiler and Clang separately and check [32 MiB of output](bench/programs/stream/src/main.fl) with both compilers.
 
+## 0.18.4 · Reduce LLVM size and input buffering
+
+- [x] [Emit LLVM phi nodes directly](src/llvm_backend.zig) and [check nested joins after arithmetic guards](tests/integration.py).
+- [x] [Pool repeated strings and diagnostic paths](compiler/src/llvm.fl) without mixing their layouts. [Measure clean builds and Clang memory](bench/bootstrap.md) at `-O2`.
+- [x] [Read files and subprocess output into the final byte buffer](src/runtime.c). [Check every byte](bench/read.c) and compare peak memory. Skip unowned fields when releasing boxes.
+
 ## 0.19.0 · Edit, navigate and refactor Flint projects
 
 Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved files and check the result before saving. Introduce a type error, fix it and verify that the diagnostic clears. A separate CLI build must still see only saved sources. Use [Gleam’s language server](https://github.com/gleam-lang/gleam/tree/main/language-server) and [Tree-sitter support](https://github.com/gleam-lang/tree-sitter-gleam) as editor benchmarks. Keep Flint’s grammar independent.
