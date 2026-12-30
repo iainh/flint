@@ -3,6 +3,11 @@ pub type Bytes { RawBytes(Int) }
 // Unicode scalar value and the byte offset immediately after it.
 pub type Rune { Rune(Int, Int) }
 
+// Read exactly count bytes from the same stream as io.read_line. Counts
+// outside 0 through 16 MiB, short input and read errors return Error(Nil).
+@native_only @no_suspend
+pub fn read_stdin(count: Int) -> Result(Bytes, Nil) {}
+
 @no_suspend
 pub fn from_string(text: String) -> Bytes {}
 @no_suspend

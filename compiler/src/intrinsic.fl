@@ -38,6 +38,7 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/string.find" -> Ok("fl_string_find")
     "flint/string.split" -> Ok("fl_string_split")
     "flint/string.hash" -> Ok("fl_string_hash")
+    "flint/bytes.read_stdin" -> Ok("fl_bytes_read_stdin")
     "flint/bytes.from_string" -> Ok("fl_bytes_from_string")
     "flint/bytes.to_string" -> Ok("fl_bytes_to_string")
     "flint/bytes.length" -> Ok("fl_bytes_length")

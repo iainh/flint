@@ -13,7 +13,7 @@ ARM64 = '--arm64' in sys.argv
 
 
 class Stdlib(unittest.TestCase):
-    def compare(self, source, expected='', *, args=(), reject=False):
+    def compare(self, source, expected='', *, args=(), reject=False, stdin=None):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
             (project / 'flint.toml').write_text('name = "probe"\nversion = "0.1.0"\n')
@@ -37,8 +37,37 @@ class Stdlib(unittest.TestCase):
                     with tempfile.TemporaryDirectory() as work:
                         p = subprocess.run([*command, *args], cwd=work, capture_output=True,
                                            env=dict(os.environ, FLINT_WORKERS='2'),
-                                           text=True, timeout=20)
+                                           text=True, input=stdin, timeout=20)
                         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, expected, ''))
+
+    def test_read_stdin(self):
+        # The maximum legal body spans many pipe writes. Split a UTF-8 scalar
+        # across two reads to check that neither read requires valid text.
+        body = '\0' + 'x' * (16777216 - 2) + 'é'
+        self.compare('''import flint/bytes
+import flint/io
+
+@native_only @no_suspend fn read(n: Int) -> Int {
+  case bytes.read_stdin(n) { Ok(b) -> bytes.length(b) Error(_) -> -1 }
+}
+@native_only pub fn main() -> Nil {
+  io.println_int(read(-1))
+  io.println_int(read(16777217))
+  io.println_int(read(0))
+  case io.read_line() { Ok(s) -> io.println(s) Error(_) -> io.println("missing") }
+  case bytes.read_stdin(16777216) {
+    Ok(b) -> {
+      io.println_int(bytes.get_or(b, 0, -1))
+      io.println_int(bytes.get_or(b, 16777215, -1))
+    }
+    Error(_) -> io.println("short")
+  }
+  case bytes.read_stdin(1) { Ok(b) -> io.println_int(bytes.get_or(b, 0, -1)) Error(_) -> Nil }
+  case io.read_line() { Ok(s) -> io.println(s) Error(_) -> io.println("missing") }
+  io.println_int(read(2))
+  io.println_int(read(1))
+}
+''', '-1\n-1\n0\nheader\n0\n195\n169\nnext\n-1\n-1\n', stdin='header\r\n' + body + 'next\nx')
 
     def test_bytes(self):
         # RFC 3629 §4 excludes overlong forms, surrogates and scalars above
@@ -231,12 +260,12 @@ fn text(b: bytes.Bytes) -> String { case bytes.to_string(b) { Ok(s) -> s Error(_
     def test_native_only(self):
         # DESIGN §17: infer placement through a private helper. Returning the
         # input keeps worker transfer checks independent of the OS result type.
-        for expr in ('args.all()', 'fs.read("x")', 'fs.write("x", bytes.from_string(""))',
+        for expr in ('args.all()', 'bytes.read_stdin(1)', 'fs.read("x")', 'fs.write("x", bytes.from_string(""))',
                      'fs.mkdir("x")', 'fs.list("x")', 'fs.rename("x", "y")',
                      'fs.remove("x")', 'process.run("/bin/true", [])'):
             with self.subTest(expr=expr):
                 imports = 'import flint/' + expr.split('.')[0] + '\n'
-                if 'bytes.' in expr:
+                if 'bytes.' in expr and not expr.startswith('bytes.'):
                     imports += 'import flint/bytes\n'
                 self.compare(imports + '''import flint/task
 fn local(n: Int) -> Int { let result = ''' + expr + ''' n }

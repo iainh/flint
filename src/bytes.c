@@ -1,4 +1,5 @@
 #include "rt.h"
+#include <stdio.h>
 #include <stdlib.h>
 
 static Word invalid(Word owner) {
@@ -8,6 +9,20 @@ static Word invalid(Word owner) {
 
 static Word ok_owned(Word value) {
     return fl_make(0, 1, 1, &value);
+}
+
+Word fl_bytes_read_stdin(Word count) {
+    FlBuffer buffer = {0};
+    if (count < 0 || count > 16 * 1024 * 1024 || !fl_buffer_grow(&buffer, count))
+        return fl_make(1, 1, 0, (Word[]){0}); // Error(Nil)
+    // getline in fl_read_line may have buffered part of the body. fread
+    // consumes those bytes and waits for the rest even on a fragmented pipe.
+    buffer.len = fread(buffer.data, 1, buffer.cap, stdin);
+    if (buffer.len != buffer.cap) {
+        free(buffer.storage);
+        return fl_make(1, 1, 0, (Word[]){0}); // Error(Nil)
+    }
+    return ok_owned(fl_buffer_finish(&buffer));
 }
 
 // Both types own the same immutable, length-delimited allocation (rt.h).
