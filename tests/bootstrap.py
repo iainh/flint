@@ -241,6 +241,11 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
         # inferred operands once it knows their type.
         end = '\npub fn main() -> Int { 0 }'
         for source, diagnostic in [
+            # Proving Box's fields for Int must still leave the callback
+            # argument to check when another instantiation is captured.
+            ('import flint/task\ntype Box(a) { Box(a) }\n'
+             'fn safe(x: Box(Int)) { Nil }\n'
+             'fn bad(x: Box(fn(Int) -> Int)) { task.map([1], fn(n) { let ignored = x n }) }' + end, b'shareable'),
             ('import flint/task\ntype Box { Box(fn(Int) -> Int) } fn id(x: Int) -> Int { x }\n'
              'fn f() { let rows = task.map([Box(id)], fn(_) { 1 }) Nil }' + end, b'shareable'),
             ('import flint/task\nfn f(s: task.Scope) -> task.Scope { s }' + end, b'task.Scope'),

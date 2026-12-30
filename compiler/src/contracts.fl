@@ -13,7 +13,7 @@ import syntax
 type Effects { Effects(Bool, Bool) }
 type Target { Target(String, String, List(syntax.Param), syntax.Annotation, Bool) Indirect }
 type Global { Global(Target, Effects) }
-type World { World(Dict(String, Global), Dict(String, syntax.Module), Bool) }
+type World { World(Dict(String, Global), Dict(String, syntax.Module), Bool, Set(String)) }
 type Job { Job(String, List(syntax.Import), syntax.Function) }
 
 fn either(x: Bool, y: Bool) -> Bool { case x { True -> True False -> y } }
@@ -68,7 +68,21 @@ pub fn check(modules: List(syntax.Module)) -> Result(Dict(String, syntax.Module)
     let pos = case rest { Done -> 0 Pending(_, i, _, _, _) -> i - 1 }
     Pending(0, pos, job, rest, Done)
   })
-  case solve(work, World(globals, index, permits), dict.new(key.string())) {
+  // Parameter types recur across jobs and solver rounds. Keep the nominal
+  // proofs for this module index only. A failed walk proves nothing about
+  // its partially visited definitions, including recursive ones.
+  let proven = list.fold(jobs, set.new(key.string()), fn(known, job) {
+    case job { Job(owner, imports, syntax.Function(_, _, _, _, ps, _, _)) ->
+      list.fold(ps, known, fn(acc, p) { case p {
+        syntax.Param(_, _, _, _, syntax.Explicit(r)) -> case prove(index, [Item(owner, imports, [], r)], acc) {
+          Ok(next) -> next
+          Error(_) -> acc
+        }
+        _ -> acc
+      } })
+    }
+  })
+  case solve(work, World(globals, index, permits, proven), dict.new(key.string())) {
     Ok(_) -> Ok(index)
     Error(e) -> Error(e)
   }
@@ -152,7 +166,7 @@ fn check_job(job: Job, world: World) -> Result(Checked, String) {
       let env = Env(world, owner, imports, 0, [])
       let private = case symbol { syntax.PrivateSymbol -> public == False _ -> False }
       let bound = Effects(either(native, private), both(sync == False, case symbol { syntax.PrivateSymbol -> True _ -> False }))
-      case world { World(globals, modules, permits) -> case dict.get(globals, id) {
+      case world { World(globals, modules, permits, proven) -> case dict.get(globals, id) {
         Ok(Global(Target(m, f, params, result_type, forwards), old)) -> {
           // list and result inherit exactly their @noescape argument's row.
           // Check the helper itself against every possible caller promise.
@@ -163,7 +177,7 @@ fn check_job(job: Job, world: World) -> Result(Checked, String) {
               True -> Ok(Checked(refs, Stable))
               False -> {
                 let next = Global(Target(m, f, params, result_type, forwards), join(old, actual))
-                Ok(Checked(refs, Grew(id, World(dict.insert(globals, id, next), modules, permits))))
+                Ok(Checked(refs, Grew(id, World(dict.insert(globals, id, next), modules, permits, proven))))
               }
             }
           }
@@ -303,7 +317,7 @@ fn constructor(name: String) -> Bool {
 // Record a read after local shadowing and import resolution, even if the
 // function is only named here and invoked later through a callback alias.
 fn global(env: Env, name: String, state: State) -> Eval {
-  case env { Env(World(globals, _, permits), owner, imports, _, _) -> case member(owner, imports, name) {
+  case env { Env(World(globals, _, permits, _), owner, imports, _, _) -> case member(owner, imports, name) {
     Member("flint/io", _) -> Eval(plain(Effects(permits, False), Unknown), state)
     Member(m, f) -> {
       let key_id = qualified(m, f)
@@ -345,9 +359,12 @@ fn definition(ds: List(syntax.Data), name: String) -> Result(syntax.Data, Nil) {
   }
 }
 fn shareable(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(String)) -> Bool {
+  case prove(modules, work, seen) { Ok(_) -> True Error(_) -> False }
+}
+fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(String)) -> Result(Set(String), Nil) {
   case work {
-    [] -> True
-    [Item(_, _, _, syntax.Callback(_, _, _, _, _)), .._] -> False
+    [] -> Ok(seen)
+    [Item(_, _, _, syntax.Callback(_, _, _, _, _)), .._] -> Error(Nil)
     [Item(owner, imports, vars, syntax.Named(_, name, args)), ..tail] -> {
       let next = fields(owner, imports, vars, args, tail)
       let known = case name {
@@ -364,22 +381,22 @@ fn shareable(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(S
         _ -> list.fold(vars, False, fn(found, id) { either(found, name == id) })
       }
       case known {
-        True -> shareable(modules, next, seen)
+        True -> prove(modules, next, seen)
         False -> case member(owner, imports, name) {
-          Member("flint/task", id) -> case id { "Failure" -> shareable(modules, next, seen) _ -> False }
-          Member("sqlite", "Connection") -> False
-          Member("sqlite", "Statement") -> False
+          Member("flint/task", id) -> case id { "Failure" -> prove(modules, next, seen) _ -> Error(Nil) }
+          Member("sqlite", "Connection") -> Error(Nil)
+          Member("sqlite", "Statement") -> Error(Nil)
           Member(m, id) -> {
             let k = qualified(m, id)
             case set.contains(seen, k) {
-              True -> shareable(modules, next, seen)
+              True -> prove(modules, next, seen)
               False -> case dict.get(modules, m) {
-                Error(_) -> False
+                Error(_) -> Error(Nil)
                 Ok(syntax.Module(_, uses, ds, _)) -> case definition(ds, id) {
-                  Error(_) -> False
+                  Error(_) -> Error(Nil)
                   Ok(syntax.Data(_, _, _, params, variants)) -> {
                     let more = list.fold(variants, next, fn(acc, v) { case v { syntax.Variant(_, _, ts) -> fields(m, uses, params, ts, acc) } })
-                    shareable(modules, more, set.insert(seen, k))
+                    prove(modules, more, set.insert(seen, k))
                   }
                 }
               }
@@ -407,10 +424,10 @@ pub fn transferable(modules: Dict(String, syntax.Module), t: core.Ty) -> Bool {
 }
 
 fn declared(env: Env, t: syntax.Annotation, e: Effects, loan: String) -> Value {
-  case env { Env(World(_, modules, _), owner, imports, _, _) -> {
+  case env { Env(World(_, modules, _, proven), owner, imports, _, _) -> {
     let safe = case t {
       syntax.Explicit(syntax.Named(_, "task$item", _)) -> True
-      syntax.Explicit(r) -> shareable(modules, [Item(owner, imports, [], r)], set.new(key.string()))
+      syntax.Explicit(r) -> shareable(modules, [Item(owner, imports, [], r)], proven)
       _ -> False
     }
     Value(e, t, Indirect, loan, case safe { True -> Shareable False -> Unknown }, [], "")
@@ -663,10 +680,10 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
           // Unqualified result types refer to the callee's declarations.
           let owner = case target {
             Indirect -> env
-            Target(m, _, _, _, _) -> case env { Env(World(globals, modules, permits), _, _, _, _) -> case dict.get(modules, m) {
-              Ok(syntax.Module(_, imports, _, _)) -> Env(World(globals, modules, permits), m, imports, 0, [])
+            Target(m, _, _, _, _) -> case env { Env(w, _, _, _, _) -> case w { World(_, modules, _, _) -> case dict.get(modules, m) {
+              Ok(syntax.Module(_, imports, _, _)) -> Env(w, m, imports, 0, [])
               _ -> env
-            } }
+            } } }
           }
           Ok(Eval(declared(owner, ret, effects(ret), ""), state))
         }
