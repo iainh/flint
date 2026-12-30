@@ -1,4 +1,4 @@
-"""ROADMAP 0.17.0: python3 tests/bootstrap.py /path/to/flint /path/to/front"""
+"""ROADMAP 0.18.0: python3 tests/bootstrap.py /path/to/flint [packaged-front]"""
 
 from pathlib import Path
 import re
@@ -20,7 +20,7 @@ RECEIPT = (
 class Bootstrap(unittest.TestCase):
     def project(self, path=None):
         # Both compilers publish build/<name>. Never let one run the other's
-        # binary or overwrite the front executable supplied on the command line.
+        # binary or overwrite a compiler under test.
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -243,6 +243,19 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
                     self.assertIn(b'main.fl:', err)
                     self.assertIn(diagnostic, err)
 
+    def test_build_timings(self):
+        project = self.project('examples/receipt')
+        result = self.invoke(project, FRONT, '--build', '--timings')
+        self.assertEqual(result.stdout, b'')
+        phases = dict(line.split('=') for line in result.stderr.decode().splitlines())
+        total = int(phases.pop('total_ns'))
+        self.assertEqual(set(phases), {'parse_ns', 'library_ns', 'sema_ns', 'contracts_ns',
+                                       'specialize_ns', 'codegen_ns', 'publish_ns'})
+        self.assertTrue(all(int(value) >= 0 for value in phases.values()))
+        self.assertGreater(int(phases['publish_ns']), 0)
+        self.assertEqual(sum(map(int, phases.values())), total)
+        self.assertTrue((project / 'build/receipt').is_file())
+
     def test_failed_link_preserves_output(self):
         project = self.project('examples/receipt')
         build = project / 'build'
@@ -259,19 +272,57 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
         self.assertEqual(binary.read_bytes(), b'previous executable')
         self.assertEqual(list(build.iterdir()), [binary])
 
-    def test_self_build(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
-        (root / 'src').symlink_to(ROOT / 'src')
-        project = root / 'compiler'
+
+def stages(root, flint):
+    # link.root locates the library and runtime relative to compiler/build/front.
+    # Give each stage a fresh build directory so it cannot reuse an old output.
+    # Only Clang and its linker are on PATH for the two self-builds.
+    tools = root / 'tools'
+    tools.mkdir()
+    for name in ('clang', 'ld'):
+        (tools / name).symlink_to(Path(shutil.which(name)).resolve())
+    env = {'PATH': str(tools)}
+    fronts = []
+    for number in (1, 2, 3):
+        project = root / f'stage{number}' / 'compiler'
         shutil.copytree(ROOT / 'compiler', project, ignore=shutil.ignore_patterns('build'))
-        self.invoke(project, FRONT, '--check')
-        self.invoke(project, FRONT, '--build')
-        self.build(project / 'build/front', self.project('examples/receipt'), 'receipt', RECEIPT)
+        (project.parent / 'src').symlink_to(ROOT / 'src')
+        if number == 1:
+            subprocess.run([flint, 'build', '--release'], cwd=project, check=True, timeout=180)
+        else:
+            subprocess.run([fronts[-1], '--build'], cwd=project, env=env, check=True, timeout=180)
+        front = project / 'build/front'
+        fronts.append(front)
+
+        # --llvm emits the same module that --build passes to Clang, before
+        # native linker metadata. Paths are already project-relative. Compare
+        # stage 2 and 3 inputs (from 1 and 2), then verify 3 reproduces them.
+        ir = subprocess.check_output([front, '--llvm'], cwd=project, env=env, timeout=120)
+        if number == 1:
+            if not re.search(rb'(?m)^define ', ir):
+                raise AssertionError('missing compiler LLVM definitions')
+            expected = ir
+        elif ir != expected:
+            offset = next((i for i, (a, b) in enumerate(zip(expected, ir)) if a != b),
+                          min(len(expected), len(ir)))
+            raise AssertionError(f'stage {number} LLVM differs from stage 1 at byte {offset}')
+    return fronts
+
+
+def conformance(flint, fronts):
+    global FLINT, FRONT
+    FLINT = flint
+    for FRONT in fronts:
+        print(f'Conformance: {FRONT}', file=sys.stderr, flush=True)
+        if not unittest.main(module=__name__, argv=[sys.argv[0]], exit=False).result.wasSuccessful():
+            sys.exit(1)
 
 
 if __name__ == '__main__':
-    FLINT = Path(sys.argv.pop(1)).resolve()
-    FRONT = Path(sys.argv.pop(1)).resolve()
-    unittest.main()
+    flint = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory() as tmp:
+        fronts = stages(Path(tmp), flint)
+        # An archive can also check its shipped front without using it as seed.
+        if len(sys.argv) > 2:
+            fronts.append(Path(sys.argv[2]).resolve())
+        conformance(flint, fronts)

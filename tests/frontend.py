@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 
+import bootstrap
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -237,13 +239,15 @@ if __name__ == '__main__':
         stage = Path(tmp) / 'compiler'
         shutil.copytree(ROOT / 'compiler', stage, ignore=shutil.ignore_patterns('build'))
         (stage.parent / 'src').symlink_to(ROOT / 'src')
-        for flags in ([], ['--release']):
-            subprocess.run([flint, 'build', *flags], cwd=stage, check=True, timeout=180)
-            FRONT = [stage / 'build/front']
+        # Keep debug coverage and reuse the release bootstrap for both suites.
+        subprocess.run([flint, 'build'], cwd=stage, check=True, timeout=180)
+        fronts = bootstrap.stages(Path(tmp), flint)
+        for front in [stage / 'build/front', *fronts]:
+            FRONT = [front]
             if not unittest.main(argv=[sys.argv[0]], exit=False).result.wasSuccessful():
                 sys.exit(1)
 
-        subprocess.run([sys.executable, ROOT / 'tests/bootstrap.py', flint, *FRONT], check=True)
+        bootstrap.conformance(flint, fronts)
 
         # The tree dump deliberately omits build metadata. Exercise the same
         # manifest API a code generator consumes, including linker order.
