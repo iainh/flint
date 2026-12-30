@@ -18,7 +18,7 @@ type Scope { Scope(Set(String), String, String, Dict(String, Local)) }
 type Job { Job(String, String, List(Local), List(core.Param), core.Expr) }
 // Instructions accumulate in reverse order. Keep globals separate so a
 // literal or a lifted lambda can be discovered in the middle of a block.
-type Gen { Gen(Int, List(String), List(String), List(Job), List(String), String) }
+type Gen { Gen(Int, List(String), List(String), List(Job), Dict(String, String), String) }
 type Value { Value(Gen, String) }
 type Args { Args(Gen, List(String)) }
 type Bindings { Bindings(Gen, List(Local)) }
@@ -95,8 +95,10 @@ fn operand(g: Gen, s: Scope, name: String) -> Value {
 // Emit a declaration or shared constant the first time a body needs it.
 fn once(g: Gen, name: String, text: String) -> Gen {
   case g { Gen(i, code, data, jobs, decls, err) -> {
-    let found = list.fold(decls, False, fn(hit, d) { case hit { True -> True False -> d == name } })
-    case found { True -> g False -> Gen(i, code, [text, ..data], jobs, [name, ..decls], err) }
+    case dict.get(decls, name) {
+      Ok(_) -> g
+      Error(_) -> Gen(i, code, [text, ..data], jobs, dict.insert(decls, name, name), err)
+    }
   } }
 }
 
@@ -135,20 +137,28 @@ fn escape(b: bytes.Bytes, i: Int, w: writer.Writer) -> String {
 }
 
 fn constant(g: Gen, text: String, boxed: Bool) -> Value {
-  case fresh(g, "@s") {
-    Value(out, id) -> {
-      let n = string.byte_length(text)
-      let layout = join(["[", num(n + 1), " x i8]"])
-      let data = join([layout, " c\"", escape(bytes.from_string(text), 0, writer.new()), "\\00\""])
-      let prefix = string.concat(id, " = private unnamed_addr constant ")
-      case boxed {
-        False -> Value(global(out, string.concat(prefix, data)), id)
-        // Immortal header, zero mask and tag, length, then bytes (rt.h).
-        True -> Value(global(out, join([prefix, "{i64,i64,i64,i64,", layout,
-          "} {i64 -1,i64 0,i64 0,i64 ", num(n), ",", data, "}, align 8"])), join(["ptrtoint (ptr ", id, " to i64)"]))
+  // Keep raw trap paths and boxed strings distinct from each other and symbols.
+  let name = string.concat(case boxed { True -> "str:" False -> "path:" }, text)
+  case g { Gen(i, code, globals, jobs, decls, err) -> {
+    case dict.get(decls, name) {
+      Ok(v) -> Value(g, v)
+      Error(_) -> {
+        let id = string.concat("@s", num(i))
+        let n = string.byte_length(text)
+        let layout = join(["[", num(n + 1), " x i8]"])
+        let data = join([layout, " c\"", escape(bytes.from_string(text), 0, writer.new()), "\\00\""])
+        let prefix = string.concat(id, " = private unnamed_addr constant ")
+        let definition = case boxed {
+          False -> string.concat(prefix, data)
+          // Immortal header, zero mask and tag, length, then bytes (rt.h).
+          True -> join([prefix, "{i64,i64,i64,i64,", layout,
+            "} {i64 -1,i64 0,i64 0,i64 ", num(n), ",", data, "}, align 8"])
+        }
+        let v = case boxed { False -> id True -> join(["ptrtoint (ptr ", id, " to i64)"]) }
+        Value(Gen(i + 1, code, [definition, ..globals], jobs, dict.insert(decls, name, v), err), v)
       }
     }
-  }
+  } }
 }
 
 fn arguments(g: Gen, s: Scope, args: List(core.Expr)) -> Args {
@@ -588,7 +598,7 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     "@.div_zero = private unnamed_addr constant [17 x i8] c\"division by zero\\00\"",
     "@.rem_zero = private unnamed_addr constant [18 x i8] c\"remainder by zero\\00\"",
     ..list.map(["add", "sub", "mul"], fn(op) { join(["declare {i64,i1} @llvm.s", op, ".with.overflow.i64(i64, i64)"]) })]
-  let start = Gen(0, [], runtime, [], ["fl_str_eq"], "")
+  let start = Gen(0, [], runtime, [], dict.insert(dict.new(key.string()), "fl_str_eq", "fl_str_eq"), "")
   let generated = list.fold(functions, start, fn(g, f) {
     case live.function(f) {
       core.Fun(name, params, _, body) -> {

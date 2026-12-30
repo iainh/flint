@@ -150,6 +150,7 @@ pub fn main() -> Nil {
     def test_string_comparison_ownership(self):
         # The last y moves. The block consumes the outer x before returning
         # the inner one, so the left x needs its own reference too.
+        # The boxed path must not reuse the raw diagnostic path's storage.
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/io
 import flint/int
@@ -160,9 +161,12 @@ fn compare(x: String, y: String) -> Nil {
   show(y == y)
   show(x != { io.println(x) let x = int.to_string(9) x })
 }
-pub fn main() -> Nil { compare(int.to_string(7), int.to_string(8)) }
+pub fn main() -> Nil {
+  compare(int.to_string(7), int.to_string(8))
+  io.println("src/main.fl")
+}
 ''')
-        self.build(FRONT, project, 'probe', [(b'', 0, b'no\nno\nyes\n7\nyes\n', b'')])
+        self.build(FRONT, project, 'probe', [(b'', 0, b'no\nno\nyes\n7\nyes\nsrc/main.fl\n', b'')])
 
     def test_shadowed_owner(self):
         # compiler/src/live.fl: the first arm releases what the second uses.
