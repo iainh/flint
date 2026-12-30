@@ -1,9 +1,13 @@
 import core
+import flint/dict
+import flint/key
 import flint/list
+import syntax
 
 // DESIGN §§12, 14. A name live after a use needs a copy. Its last use
-// transfers the owner. Keep lexical names local to their binding scope:
-// a parameter, let or pattern can hide a name from the enclosing function.
+// transfers the owner. Walk each function once, from its result back to
+// its parameters, and record those choices in Core. Asking for the free
+// names of the remaining block at every let would take cubic time.
 pub fn managed(t: core.Ty) -> Bool {
   case t {
     core.Con("Int", _) -> False
@@ -13,59 +17,169 @@ pub fn managed(t: core.Ty) -> Bool {
   }
 }
 
-pub fn has(names: List(String), name: String) -> Bool {
-  case names {
-    [] -> False
-    [x, ..xs] -> case x == name { True -> True False -> has(xs, name) }
-  }
+// Map each live name to a use of its current binding. The list logs names
+// as they become live, since a dictionary has no traversal. A log entry can
+// outlast its binding or refer to one that an inner scope hid. Read the
+// binding, and therefore its type, only from the dictionary.
+type Live { Live(Dict(String, core.Expr), List(String)) }
+type Owned(a) { Owned(a, Live) }
+
+fn none() -> Dict(String, core.Expr) { dict.new(key.string()) }
+
+// Put back what a scope hid, or forget the name if it hid nothing.
+fn restore(names: Dict(String, core.Expr), name: String, old: Result(core.Expr, Nil)) -> Dict(String, core.Expr) {
+  case old { Ok(e) -> dict.insert(names, name, e) Error(_) -> dict.delete(names, name) }
 }
 
-pub fn add(names: List(String), name: String) -> List(String) {
-  case has(names, name) { True -> names False -> [name, ..names] }
+fn use_name(e: core.Expr, name: String, live: Live) -> Owned(core.Expr) {
+  case live { Live(names, log) -> case dict.get(names, name) {
+    Ok(_) -> case e { core.Expr(at, t, _) -> Owned(core.Expr(at, t, core.Copy(name)), live) }
+    Error(_) -> Owned(e, Live(restore(names, name, Ok(e)), [name, ..log]))
+  } }
 }
 
-pub fn without(names: List(String), name: String) -> List(String) {
-  case names {
-    [] -> []
-    [x, ..xs] -> case x == name { True -> xs False -> [x, ..without(xs, name)] }
-  }
-}
-
-fn unbind(names: List(String), p: core.Pat) -> List(String) {
-  case p {
-    core.Bind(name, _) -> without(names, name)
-    core.Tag(_, fields) -> list.fold(fields, names, unbind)
-    _ -> names
-  }
-}
-
-pub fn arm(a: core.Arm) -> List(String) {
-  case a { core.Arm(p, body) -> unbind(free(body), p) }
-}
-
-pub fn arms(items: List(core.Arm)) -> List(String) {
-  list.fold(items, [], fn(acc, a) { list.fold(arm(a), acc, add) })
-}
-
-pub fn before(after: List(String), e: core.Expr) -> List(String) {
-  list.fold(free(e), after, add)
-}
-
-pub fn free(e: core.Expr) -> List(String) {
-  case e {
-    core.Expr(_, _, node) -> case node {
-      core.Local(name) -> [name]
-      core.Direct(_, args) -> list.fold(args, [], before)
-      core.Apply(f, args) -> list.fold(args, free(f), before)
-      core.Make(_, fields) -> list.fold(fields, [], before)
-      core.Binary(_, a, b) -> before(free(b), a)
-      core.Neg(x) -> free(x)
-      core.Let(name, value, body) -> before(without(free(body), name), value)
-      core.Lambda(params, body) -> list.fold(params, free(body), fn(names, param) {
-        case param { core.Param(name, _) -> without(names, name) }
-      })
-      core.Match(x, items) -> before(arms(items), x)
-      _ -> []
+// Logged names in live but not base, once each.
+fn added(log: List(String), live: Dict(String, core.Expr), base: Dict(String, core.Expr), acc: List(core.Expr)) -> List(core.Expr) {
+  case log {
+    [] -> acc
+    [name, ..rest] -> case dict.get(live, name) {
+      Error(_) -> added(rest, live, base, acc)
+      Ok(e) -> case dict.get(base, name) {
+        Ok(_) -> added(rest, live, base, acc)
+        Error(_) -> added(rest, live, restore(base, name, Ok(e)), [e, ..acc])
+      }
     }
   }
+}
+
+// Evaluation runs left to right, so visit operands right to left.
+fn operands(xs: List(core.Expr), live: Live) -> Owned(List(core.Expr)) {
+  list.fold_right(xs, Owned([], live), fn(acc, x) {
+    case acc { Owned(ys, after) -> case expr(x, after) { Owned(y, before) -> Owned([y, ..ys], before) } }
+  })
+}
+
+// A let can hide a name that is still live outside its block. Remember
+// its use, then restore it before visiting the value.
+type Binding { Binding(syntax.Loc, String, core.Expr, Result(core.Expr, Nil)) }
+
+fn block(e: core.Expr, live: Live, bindings: List(Binding)) -> Owned(core.Expr) {
+  case e {
+    core.Expr(at, _, core.Let(name, value, body)) -> case live { Live(names, log) ->
+      block(body, Live(restore(names, name, Error(Nil)), log), [Binding(at, name, value, dict.get(names, name)), ..bindings])
+    }
+    _ -> list.fold(bindings, expr(e, live), fn(acc, b) {
+      case acc { Owned(body, Live(names, log)) -> case b { Binding(at, name, value, hidden) -> {
+        // An unused result has no owner in the body. The emitter releases
+        // a value bound to _ as soon as it has been computed.
+        let id = case dict.get(names, name) { Ok(_) -> name Error(_) -> "_" }
+        case expr(value, Live(restore(names, name, hidden), log)) {
+          Owned(x, before) -> Owned(core.Expr(at, core.ty(body), core.Let(id, x, body)), before)
+        }
+      } } }
+    })
+  }
+}
+
+fn bound(p: core.Pat, acc: List(String)) -> List(String) {
+  case p {
+    core.Bind("_", _) -> acc
+    core.Bind(name, _) -> [name, ..acc]
+    core.Tag(_, fields) -> list.fold(fields, acc, fn(names, f) { bound(f, names) })
+    _ -> acc
+  }
+}
+
+fn prune(p: core.Pat, names: Dict(String, core.Expr)) -> core.Pat {
+  case p {
+    core.Bind(name, t) -> case dict.get(names, name) { Ok(_) -> p Error(_) -> core.Bind("_", t) }
+    core.Tag(tag, fields) -> core.Tag(tag, list.map(fields, fn(f) { prune(f, names) }))
+    _ -> p
+  }
+}
+
+// Leave the arm's names in its Live, minus those the pattern binds.
+fn arm(a: core.Arm, after: Dict(String, core.Expr)) -> Owned(core.Arm) {
+  case a { core.Arm(p, body) -> {
+    let ids = bound(p, [])
+    let inner = list.fold(ids, after, fn(acc, id) { restore(acc, id, Error(Nil)) })
+    case expr(body, Live(inner, [])) {
+      Owned(x, Live(names, log)) -> {
+        let outer = list.fold(ids, names, fn(acc, id) { restore(acc, id, dict.get(after, id)) })
+        Owned(core.Arm(prune(p, names), x), Live(outer, log))
+      }
+    }
+  } }
+}
+
+// Each arm must consume every name that any arm consumes. Drop those it
+// doesn't use on entry, before a tail call could leave the function.
+fn arms(items: List(core.Arm), live: Live) -> Owned(List(core.Arm)) {
+  case live { Live(after, log) -> {
+    let visited = list.map(items, fn(a) { arm(a, after) })
+    let union = list.fold(visited, Live(after, []), fn(acc, item) {
+      case item { Owned(_, Live(live, uses)) -> case acc { Live(base, _) ->
+        list.fold(added(uses, live, base, []), acc, fn(state, e) {
+          case e { core.Expr(_, _, core.Local(name)) -> case use_name(e, name, state) { Owned(_, next) -> next } _ -> state }
+        })
+      } }
+    })
+    case union { Live(names, all) -> {
+      let owned = list.map(visited, fn(item) {
+        case item { Owned(core.Arm(p, core.Expr(at, t, node)), Live(used, _)) -> {
+          let unused = added(all, names, used, [])
+          core.Arm(p, core.Expr(at, t, core.Drop(unused, core.Expr(at, t, node))))
+        } }
+      })
+      Owned(owned, Live(names, list.fold(all, log, fn(acc, name) { [name, ..acc] })))
+    } }
+  } }
+}
+
+type Function { Function(List(core.Param), core.Expr, Live) }
+
+fn abstraction(params: List(core.Param), body: core.Expr) -> Function {
+  case expr(body, Live(none(), [])) {
+    Owned(x, Live(names, log)) -> {
+      let used = list.map(params, fn(p) {
+        case p { core.Param(name, t) -> case dict.get(names, name) { Ok(_) -> p Error(_) -> core.Param("_", t) } }
+      })
+      let free = list.fold(params, names, fn(acc, p) { case p { core.Param(name, _) -> restore(acc, name, Error(Nil)) } })
+      Function(used, x, Live(free, log))
+    }
+  }
+}
+
+fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
+  case e { core.Expr(at, t, node) -> {
+    let done = fn(next, before) { Owned(core.Expr(at, t, next), before) }
+    case node {
+      core.Local(name) -> use_name(e, name, live)
+      core.Direct(name, args) -> case operands(args, live) { Owned(xs, before) -> done(core.Direct(name, xs), before) }
+      core.Make(tag, args) -> case operands(args, live) { Owned(xs, before) -> done(core.Make(tag, xs), before) }
+      core.Apply(f, args) -> case operands(args, live) {
+        Owned(xs, middle) -> case expr(f, middle) { Owned(g, before) -> done(core.Apply(g, xs), before) }
+      }
+      core.Binary(op, a, b) -> case expr(b, live) {
+        Owned(y, middle) -> case expr(a, middle) { Owned(x, before) -> done(core.Binary(op, x, y), before) }
+      }
+      core.Neg(a) -> case expr(a, live) { Owned(x, before) -> done(core.Neg(x), before) }
+      core.Let(_, _, _) -> block(e, live, [])
+      core.Match(value, items) -> case arms(items, live) {
+        Owned(cases, middle) -> case expr(value, middle) { Owned(x, before) -> done(core.Match(x, cases), before) }
+      }
+      core.Lambda(params, body) -> case abstraction(params, body) {
+        Function(ps, x, Live(free, log)) -> case operands(added(log, free, none(), []), live) {
+          Owned(captures, before) -> done(core.Closure(captures, ps, x), before)
+        }
+      }
+      _ -> Owned(e, live)
+    }
+  } }
+}
+
+pub fn function(f: core.Fun) -> core.Fun {
+  case f { core.Fun(name, params, result, body) -> case abstraction(params, body) {
+    Function(ps, x, _) -> core.Fun(name, ps, result, x)
+  } }
 }

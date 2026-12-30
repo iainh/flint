@@ -1,3 +1,4 @@
+import flint/list
 import syntax
 
 // Types use canonical module paths, e.g. syntax.Module, flint/bytes.Bytes.
@@ -19,6 +20,23 @@ pub type Node {
   Let(String, Expr, Expr)
   Lambda(List(Param), Expr)
   Match(Expr, List(Arm))
+  // Only live.fl creates these, after verification. Local then moves its
+  // owner, Copy retains it, and Drop releases names before its body runs.
+  Copy(String)
+  Drop(List(Expr), Expr)
+  Closure(List(Expr), List(Param), Expr)
 }
 pub type Arm { Arm(Pat, Expr) }
 pub type Pat { Bind(String, Ty) Exact(Int) Literal(String) Tag(Int, List(Pat)) }
+
+pub fn ty(e: Expr) -> Ty { case e { Expr(_, t, _) -> t } }
+
+// A block of n statements is a chain of n nested lets. Passes walk it with
+// a tail call, saving the bindings in reverse, then rebuild it here. Stack
+// use then depends on expression depth, which the parser limits.
+pub type Step { Step(syntax.Loc, String, Expr) }
+pub fn sequence(steps: List(Step), body: Expr) -> Expr {
+  list.fold(steps, body, fn(tail, step) {
+    case step { Step(at, name, value) -> Expr(at, ty(tail), Let(name, value, tail)) }
+  })
+}

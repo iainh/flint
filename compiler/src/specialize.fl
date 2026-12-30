@@ -196,6 +196,19 @@ fn arm(ctx: Context, work: Work, a: core.Arm) -> Result(Step(core.Arm), String) 
   } }
 }
 
+fn block(ctx: Context, work: Work, e: core.Expr, steps: List(core.Step)) -> Result(Step(core.Expr), String) {
+  case e {
+    core.Expr(at, _, core.Let(name, x, body)) -> case expr(ctx, work, x) {
+      Error(why) -> Error(why)
+      Ok(Step(value, next)) -> block(ctx, next, body, [core.Step(at, name, value), ..steps])
+    }
+    _ -> case expr(ctx, work, e) {
+      Error(why) -> Error(why)
+      Ok(Step(last, next)) -> Ok(Step(core.sequence(steps, last), next))
+    }
+  }
+}
+
 fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), String) {
   case e { core.Expr(loc, t, node) -> case ctx { Context(_, sub, _) -> {
     let out = subst(t, sub)
@@ -208,7 +221,7 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
       core.Direct(name, xs) -> {
         use args <- result.try(children(ctx, work, xs, expr))
         case args { Step(ys, w) -> {
-          use ref <- result.try(reference(ctx, w, loc, name, core.Fn(list.map(ys, verify.ty), out)))
+          use ref <- result.try(reference(ctx, w, loc, name, core.Fn(list.map(ys, core.ty), out)))
           case ref { Step(symbol, next) -> done(core.Direct(symbol, ys), next) }
         } }
       }
@@ -227,7 +240,7 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
         use lhs <- result.try(expr(ctx, work, x))
         case lhs { Step(a, w) -> {
           use rhs <- result.try(expr(ctx, w, y))
-          case rhs { Step(b, next) -> case comparable(op, verify.ty(a)) {
+          case rhs { Step(b, next) -> case comparable(op, core.ty(a)) {
             True -> done(core.Binary(op, a, b), next)
             False -> Error(located(ctx, loc, "equality is not defined for this type"))
           } }
@@ -237,13 +250,7 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
         use value <- result.try(expr(ctx, work, x))
         case value { Step(y, w) -> done(core.Neg(y), w) }
       }
-      core.Let(n, x, body) -> {
-        use value <- result.try(expr(ctx, work, x))
-        case value { Step(y, w) -> {
-          use inner <- result.try(expr(ctx, w, body))
-          case inner { Step(b, next) -> done(core.Let(n, y, b), next) }
-        } }
-      }
+      core.Let(_, _, _) -> block(ctx, work, e, [])
       core.Lambda(ps, body) -> {
         use inner <- result.try(expr(ctx, work, body))
         case inner { Step(b, w) -> done(core.Lambda(params(ps, sub), b), w) }

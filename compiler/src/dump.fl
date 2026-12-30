@@ -199,8 +199,22 @@ fn pat(w: writer.Writer, p: core.Pat) -> writer.Writer {
   }
 }
 
+// Print a block without nesting. Every let has the type of its last
+// expression, so its closing records follow in one run.
+fn block(w: writer.Writer, e: core.Expr, depth: Int) -> writer.Writer {
+  case e {
+    core.Expr(loc, _, core.Let(name, value, body)) -> block(term(start(w, "let", loc, name), value), body, depth + 1)
+    _ -> finish(term(w, e), core.ty(e), depth)
+  }
+}
+
+fn finish(w: writer.Writer, t: core.Ty, depth: Int) -> writer.Writer {
+  case depth { 0 -> w _ -> finish(close(ty(w, t)), t, depth - 1) }
+}
+
 fn term(w: writer.Writer, e: core.Expr) -> writer.Writer {
   case e {
+    core.Expr(_, _, core.Let(_, _, _)) -> block(w, e, 0)
     core.Expr(loc, t, node) -> {
       let out = case node {
         core.Number(n) -> start(w, "constant", loc, int.to_string(n))
@@ -212,11 +226,12 @@ fn term(w: writer.Writer, e: core.Expr) -> writer.Writer {
         core.Make(tag, args) -> list.fold(args, start(w, "make", loc, int.to_string(tag)), term)
         core.Binary(op, a, b) -> start(w, "binary", loc, op_name(op)) |> term(a) |> term(b)
         core.Neg(a) -> start(w, "neg", loc, "") |> term(a)
-        core.Let(name, value, body) -> start(w, "let", loc, name) |> term(value) |> term(body)
         core.Lambda(params, body) -> list.fold(params, start(w, "lambda", loc, ""), core_param) |> term(body)
         core.Match(value, arms) -> list.fold(arms, term(start(w, "match", loc, ""), value), fn(acc, a) {
           case a { core.Arm(p, body) -> pat(acc, p) |> term(body) }
         })
+        // program prints Core before live.fl adds ownership.
+        _ -> start(w, "owned", loc, "")
       }
       close(ty(out, t))
     }

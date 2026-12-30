@@ -152,8 +152,16 @@ fn pattern(s: Solution, p: core.Pat) -> core.Pat {
   }
 }
 
+fn lets(s: Solution, e: core.Expr, steps: List(core.Step)) -> core.Expr {
+  case e {
+    core.Expr(at, _, core.Let(n, x, y)) -> lets(s, y, [core.Step(at, n, expr(s, x)), ..steps])
+    _ -> core.sequence(steps, expr(s, e))
+  }
+}
+
 fn expr(s: Solution, e: core.Expr) -> core.Expr {
   case e {
+    core.Expr(_, _, core.Let(_, _, _)) -> lets(s, e, [])
     core.Expr(at, t, node) -> {
       let visit = fn(x) { expr(s, x) }
       let next = case node {
@@ -162,7 +170,6 @@ fn expr(s: Solution, e: core.Expr) -> core.Expr {
         core.Make(i, args) -> core.Make(i, list.map(args, visit))
         core.Binary(op, x, y) -> core.Binary(op, visit(x), visit(y))
         core.Neg(x) -> core.Neg(visit(x))
-        core.Let(n, x, y) -> core.Let(n, visit(x), visit(y))
         core.Lambda(ps, x) -> core.Lambda(params(s, ps), visit(x))
         core.Match(x, arms) -> core.Match(visit(x), list.map(arms, fn(a) {
           case a { core.Arm(p, body) -> core.Arm(pattern(s, p), visit(body)) }

@@ -32,10 +32,6 @@ fn same_args(xs: List(core.Ty), ys: List(core.Ty)) -> Bool {
   }
 }
 
-pub fn ty(e: core.Expr) -> core.Ty {
-  case e { core.Expr(_, t, _) -> t }
-}
-
 pub fn signature(ps: List(core.Param), t: core.Ty) -> core.Ty {
   core.Fn(list.map(ps, fn(p) { case p { core.Param(_, a) -> a } }), t)
 }
@@ -229,7 +225,16 @@ fn binary(op: syntax.Op, a: core.Ty, t: core.Ty) -> Result(Nil, String) {
 // src/ir.zig: Check.use and Check.args. In expression Core, lexical scope
 // replaces dominance: a let is visible only in its body, a bind in its arm.
 fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
-  case scope { Scope(fs, env) -> case e { core.Expr(_, t, node) -> {
+  case scope { Scope(fs, env) -> case e {
+    // Call expr directly so a long block doesn't add a frame per let.
+    core.Expr(_, t, core.Let(n, value, body)) -> case expr(scope, value) {
+      Error(why) -> Error(why)
+      Ok(_) -> case same(core.ty(body), t) {
+        True -> expr(Scope(fs, [core.Param(n, core.ty(value)), ..env]), body)
+        False -> Error("wrong Core result type")
+      }
+    }
+    core.Expr(_, t, node) -> {
     use _ <- result.try(require(concrete(t), "generic Core expression"))
     case node {
       core.Number(n) -> number(t, n)
@@ -237,37 +242,33 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
       core.Local(n) -> case n { "_" -> Error("wildcard used as local") _ -> local(env, n, t) }
       core.Global(n) -> case t { core.Fn(_, _) -> target(fs, n, t) _ -> Error("non-function global") }
       core.Direct(n, xs) -> {
-        use _ <- result.try(target(fs, n, core.Fn(list.map(xs, ty), t)))
+        use _ <- result.try(target(fs, n, core.Fn(list.map(xs, core.ty), t)))
         arguments(scope, xs)
       }
       core.Apply(f, xs) -> {
         use _ <- result.try(expr(scope, f))
-        use _ <- result.try(require(same(ty(f), core.Fn(list.map(xs, ty), t)), "wrong application signature"))
+        use _ <- result.try(require(same(core.ty(f), core.Fn(list.map(xs, core.ty), t)), "wrong application signature"))
         arguments(scope, xs)
       }
       core.Make(tag, xs) -> {
         use args <- result.try(fields(t, tag))
         use _ <- result.try(case args {
-          Known(ts) -> require(same_args(ts, list.map(xs, ty)), "wrong constructor fields")
+          Known(ts) -> require(same_args(ts, list.map(xs, core.ty)), "wrong constructor fields")
           Nominal -> Ok(Nil)
         })
         arguments(scope, xs)
       }
       core.Binary(op, x, y) -> {
-        use _ <- result.try(require(same(ty(x), ty(y)), "different operand types"))
-        use _ <- result.try(binary(op, ty(x), t))
+        use _ <- result.try(require(same(core.ty(x), core.ty(y)), "different operand types"))
+        use _ <- result.try(binary(op, core.ty(x), t))
         arguments(scope, [x, y])
       }
       core.Neg(x) -> {
         use _ <- result.try(require(same(t, core.Con("Int", [])), "wrong negation type"))
         expect(scope, x, t)
       }
-      core.Let(n, value, body) -> {
-        use _ <- result.try(expr(scope, value))
-        expect(Scope(fs, [core.Param(n, ty(value)), ..env]), body, t)
-      }
       core.Lambda(ps, body) -> {
-        use _ <- result.try(require(same(t, signature(ps, ty(body))), "wrong lambda signature"))
+        use _ <- result.try(require(same(t, signature(ps, core.ty(body))), "wrong lambda signature"))
         use inner <- result.try(extend(ps, env))
         expr(Scope(fs, inner), body)
       }
@@ -278,19 +279,20 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
           _ -> list.fold(arms, Ok(Nil), fn(acc, arm) {
             use _ <- result.try(acc)
             case arm { core.Arm(p, body) -> {
-              use bindings <- result.try(pattern(p, Known([ty(x)]), []))
+              use bindings <- result.try(pattern(p, Known([core.ty(x)]), []))
               use inner <- result.try(extend(bindings, env))
               expect(Scope(fs, inner), body, t)
             } }
           })
         }
       }
+      _ -> Error("ownership operation in unverified Core")
     }
   } } }
 }
 
 fn expect(scope: Scope, e: core.Expr, t: core.Ty) -> Result(Nil, String) {
-  use _ <- result.try(require(same(ty(e), t), "wrong Core result type"))
+  use _ <- result.try(require(same(core.ty(e), t), "wrong Core result type"))
   expr(scope, e)
 }
 

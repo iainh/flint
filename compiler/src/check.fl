@@ -31,8 +31,6 @@ fn constrain(env: Env, state: State, at: syntax.Loc, x: core.Ty, y: core.Ty) -> 
   } }
 }
 
-fn ty(e: core.Expr) -> core.Ty { case e { core.Expr(_, t, _) -> t } }
-
 fn local(ps: List(core.Param), name: String) -> Result(core.Ty, Nil) {
   case ps {
     [] -> Error(Nil)
@@ -130,7 +128,7 @@ fn arguments(env: Env, state: State, xs: List(syntax.Expr), ts: List(core.Ty), a
       [t, ..tail] -> case expr(env, state, x) {
         Error(e) -> Error(e)
         Ok(Checked(y, next)) -> {
-          use solved <- result.try(constrain(env, next, syntax.expr_loc(x), t, ty(y)))
+          use solved <- result.try(constrain(env, next, syntax.expr_loc(x), t, core.ty(y)))
           arguments(env, solved, rest, tail, [y, ..acc])
         }
       }
@@ -183,7 +181,7 @@ fn lambda(env: Env, state: State, at: syntax.Loc, ps: List(syntax.Param), ret: s
       case expr(extend(env, bindings), State(n + 1, s), body) {
         Error(e) -> Error(e)
         Ok(Checked(x, next)) -> {
-          use solved <- result.try(constrain(env, next, syntax.expr_loc(body), out, ty(x)))
+          use solved <- result.try(constrain(env, next, syntax.expr_loc(body), out, core.ty(x)))
           Ok(Checked(core.Expr(at, core.Fn(args, out), core.Lambda(bindings, x)), solved))
         }
       }
@@ -197,7 +195,7 @@ fn binary(env: Env, state: State, at: syntax.Loc, op: syntax.Op, x: core.Expr, y
   let boolean = core.Con("Bool", [])
   let equality = case op { syntax.Eq -> True syntax.Ne -> True _ -> False }
   use next <- result.try(case equality {
-    True -> constrain(env, state, at, ty(x), ty(y))
+    True -> constrain(env, state, at, core.ty(x), core.ty(y))
     False -> case x { core.Expr(left, t, _) -> case y { core.Expr(right, u, _) -> {
       use first <- result.try(constrain(env, state, left, number, t))
       constrain(env, first, right, number, u)
@@ -205,25 +203,27 @@ fn binary(env: Env, state: State, at: syntax.Loc, op: syntax.Op, x: core.Expr, y
   })
   let after = case equality {
     False -> next
-    True -> case next { State(n, s) -> State(n, unify.equality(s, at, ty(x))) }
+    True -> case next { State(n, s) -> State(n, unify.equality(s, at, core.ty(x))) }
   }
   let t = case op { syntax.Add -> number syntax.Sub -> number syntax.Mul -> number syntax.Div -> number syntax.Rem -> number _ -> boolean }
   Ok(Checked(core.Expr(at, t, core.Binary(op, x, y)), after))
 }
 
-fn block(env: Env, state: State, at: syntax.Loc, items: List(syntax.Stmt)) -> Result(Checked(core.Expr), String) {
+// Collect the bindings before nesting them. A frame per statement would
+// overflow the stack on a long generated function.
+fn block(env: Env, state: State, at: syntax.Loc, items: List(syntax.Stmt), steps: List(core.Step)) -> Result(Checked(core.Expr), String) {
   case items {
-    [] -> Ok(Checked(core.Expr(at, core.Con("Nil", []), core.Number(0)), state))
-    [syntax.Evaluate(_, x)] -> expr(env, state, x)
-    [syntax.Evaluate(loc, x), ..rest] -> block(env, state, at, [syntax.Bind(loc, "_", x), ..rest])
+    [] -> Ok(Checked(core.sequence(steps, core.Expr(at, core.Con("Nil", []), core.Number(0))), state))
+    [syntax.Evaluate(_, x)] -> case expr(env, state, x) {
+      Error(e) -> Error(e)
+      Ok(Checked(last, next)) -> Ok(Checked(core.sequence(steps, last), next))
+    }
+    [syntax.Evaluate(loc, x), ..rest] -> block(env, state, at, [syntax.Bind(loc, "_", x), ..rest], steps)
     [syntax.Bind(loc, name, x), ..rest] -> case expr(env, state, x) {
       Error(e) -> Error(e)
-      Ok(Checked(value, next)) -> {
-        use bindings <- result.try(bind(env, loc, name, ty(value), []))
-        case block(extend(env, bindings), next, at, rest) {
-          Error(e) -> Error(e)
-          Ok(Checked(tail, solved)) -> Ok(Checked(core.Expr(loc, ty(tail), core.Let(name, value, tail)), solved))
-        }
+      Ok(Checked(value, next)) -> case bind(env, loc, name, core.ty(value), []) {
+        Error(e) -> Error(e)
+        Ok(bindings) -> block(extend(env, bindings), next, at, rest, [core.Step(loc, name, value), ..steps])
       }
     }
   }
@@ -295,12 +295,12 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
     }
     [syntax.Arm(p, body), ..rest] -> case rows {
       [[coverage.Any], .._] -> Error(problem(env, syntax.expr_loc(body), "unreachable case arm"))
-      _ -> case pattern(env, state, p, ty(subject), []) {
+      _ -> case pattern(env, state, p, core.ty(subject), []) {
         Error(e) -> Error(e)
         Ok(Pattern(pat, shape, bindings, next)) -> case expr(extend(env, bindings), next, body) {
           Error(e) -> Error(e)
           Ok(Checked(x, after)) -> {
-            use solved <- result.try(constrain(env, after, syntax.expr_loc(body), out, ty(x)))
+            use solved <- result.try(constrain(env, after, syntax.expr_loc(body), out, core.ty(x)))
             arms(env, solved, at, subject, out, rest, [core.Arm(pat, x), ..acc], [[shape], ..rows])
           }
         }
@@ -324,7 +324,7 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
       Error(error) -> Error(error)
       Ok(Checked(y, next)) -> {
         let number = core.Con("Int", [])
-        use solved <- result.try(constrain(env, next, syntax.expr_loc(x), number, ty(y)))
+        use solved <- result.try(constrain(env, next, syntax.expr_loc(x), number, core.ty(y)))
         Ok(Checked(core.Expr(at, number, core.Neg(y)), solved))
       }
     }
@@ -335,7 +335,7 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
         Ok(Checked(right, after)) -> binary(env, after, at, op, left, right)
       }
     }
-    syntax.Block(at, items) -> block(env, state, at, items)
+    syntax.Block(at, items) -> block(env, state, at, items, [])
     syntax.Lambda(at, ps, ret, body) -> lambda(env, state, at, ps, ret, body)
     syntax.Match(at, x, items) -> case expr(env, state, x) {
       Error(error) -> Error(error)
