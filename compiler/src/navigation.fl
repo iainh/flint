@@ -1,0 +1,236 @@
+import check
+import core
+import editor
+import editor_path
+import flint/bytes
+import flint/dict
+import flint/fs
+import flint/int
+import flint/key
+import flint/list
+import flint/path
+import flint/string
+import headers
+import spans
+import syntax
+
+// Values use the checker's qualified names. A separate namespace keeps
+// type Box distinct from its constructor Box. Locals belong to a binding
+// site, not to the spelling of the variable or its enclosing function.
+pub type Role { Definition(String, Int, spans.Span, String) Read Call(String) }
+pub type Site { Site(String, spans.Span, Role, core.Ty) }
+pub type File { File(String, String, List(Site), List(spans.Span)) }
+type Context { Context(headers.Scope, spans.Layout, String, Dict(Int, core.Expr)) }
+type Scope { Scope(Dict(String, String), List(Site)) }
+
+fn unknown() -> core.Ty { core.Var("") }
+
+// Core erases blocks, annotations and constructor names. Join solved
+// expressions back to syntax by position rather than by traversal order.
+fn solved(acc: Dict(Int, core.Expr), e: core.Expr) -> Dict(Int, core.Expr) {
+  case e { core.Expr(at, _, node) -> {
+    let next = dict.insert(acc, spans.key_at(at), e)
+    case node {
+      core.Let(_, value, body) -> solved(solved(next, value), body)
+      core.Direct(_, args) -> list.fold(args, next, solved)
+      core.Apply(_, args) -> list.fold(args, next, solved)
+      core.Make(_, args) -> list.fold(args, next, solved)
+      core.Binary(_, a, b) -> solved(solved(next, a), b)
+      core.Neg(x) -> solved(next, x)
+      core.Lambda(_, body) -> solved(next, body)
+      core.Match(x, arms) -> list.fold(arms, solved(next, x), fn(out, arm) { case arm { core.Arm(_, body) -> solved(out, body) } })
+      _ -> next
+    }
+  } }
+}
+
+fn typed(ctx: Context, at: syntax.Loc) -> Result(core.Expr, Nil) {
+  case ctx { Context(_, _, _, table) -> dict.get(table, spans.key_at(at)) }
+}
+
+fn global(ctx: Context, at: syntax.Loc, name: String) -> String {
+  case ctx { Context(scope, _, _, _) -> case headers.resolve(scope, at, name) { Ok(id) -> id _ -> "" } }
+}
+
+fn ref(ctx: Context, acc: List(Site), t: syntax.Ref) -> List(Site) {
+  case t {
+    syntax.Callback(_, _, _, args, ret) -> ref(ctx, list.fold(args, acc, fn(a, x) { ref(ctx, a, x) }), ret)
+    syntax.Named(at, name, args) -> case ctx { Context(_, layout, _, _) -> {
+      let id = global(ctx, at, name)
+      let site = Site(string.concat(":", id), spans.name(layout, at, name), Read, core.Con(id, []))
+      list.fold(args, [site, ..acc], fn(a, x) { ref(ctx, a, x) })
+    } }
+  }
+}
+
+fn annotation(ctx: Context, acc: List(Site), a: syntax.Annotation) -> List(Site) {
+  case a { syntax.Inferred -> acc syntax.Explicit(t) -> ref(ctx, acc, t) }
+}
+
+fn bind(ctx: Context, scope: Scope, at: syntax.Loc, name: String, t: core.Ty) -> Scope {
+  case name {
+    "_" -> scope
+    _ -> case scope { Scope(names, sites) -> case ctx { Context(_, layout, owner, _) -> {
+      let id = owner |> string.concat("#") |> string.concat(int.to_string(spans.key_at(at)))
+      let range = spans.name(layout, at, name)
+      Scope(dict.insert(names, name, id), [Site(id, range, Definition(name, 13, range, ""), t), ..sites])
+    } } }
+  }
+}
+
+fn parameters(ctx: Context, scope: Scope, ps: List(syntax.Param), types: List(core.Ty)) -> Scope {
+  case ps {
+    [] -> scope
+    [syntax.Param(at, name, _, _, a), ..rest] -> case scope { Scope(names, sites) -> {
+      let t = case types { [x, .._] -> x _ -> unknown() }
+      let tail = case types { [_, ..xs] -> xs _ -> [] }
+      let next = bind(ctx, Scope(names, annotation(ctx, sites, a)), at, name, t)
+      parameters(ctx, next, rest, tail)
+    } }
+  }
+}
+
+fn occurrence(ctx: Context, names: Dict(String, String), sites: List(Site), at: syntax.Loc, name: String, role: Role) -> List(Site) {
+  case name {
+    "List$Cons" -> sites
+    "List$Nil" -> sites
+    _ -> case ctx { Context(_, layout, _, _) -> {
+      let id = case dict.get(names, name) { Ok(local) -> local _ -> global(ctx, at, name) }
+      let t = case typed(ctx, at) { Ok(x) -> core.ty(x) _ -> unknown() }
+      [Site(id, spans.name(layout, at, name), role, t), ..sites]
+    } }
+  }
+}
+
+fn pattern(ctx: Context, scope: Scope, p: syntax.Pattern, checked: core.Pat) -> Scope {
+  case scope { Scope(names, sites) -> case p {
+    syntax.PName(at, name) -> {
+      let ctor = case string.find(name, ".") { Ok(_) -> True _ -> headers.upper(name) }
+      case ctor {
+        True -> Scope(names, occurrence(ctx, names, sites, at, name, Read))
+        False -> bind(ctx, scope, at, name, case checked { core.Bind(_, t) -> t _ -> unknown() })
+      }
+    }
+    syntax.Constructor(at, name, args) -> {
+      let fields = case checked { core.Tag(_, xs) -> xs _ -> [] }
+      patterns(ctx, Scope(names, occurrence(ctx, names, sites, at, name, Read)), args, fields)
+    }
+    _ -> scope
+  } }
+}
+
+fn patterns(ctx: Context, scope: Scope, args: List(syntax.Pattern), fields: List(core.Pat)) -> Scope {
+  case args {
+    [] -> scope
+    [p, ..rest] -> case fields {
+      [x, ..tail] -> patterns(ctx, pattern(ctx, scope, p, x), rest, tail)
+      [] -> patterns(ctx, pattern(ctx, scope, p, core.Exact(0)), rest, [])
+    }
+  }
+}
+
+fn branches(ctx: Context, names: Dict(String, String), sites: List(Site), arms: List(syntax.Arm), checked: List(core.Arm)) -> List(Site) {
+  case arms {
+    [] -> sites
+    [syntax.Arm(p, body), ..rest] -> {
+      let pat = case checked { [core.Arm(x, _), .._] -> x _ -> core.Exact(0) }
+      let tail = case checked { [_, ..xs] -> xs _ -> [] }
+      let next = pattern(ctx, Scope(names, sites), p, pat)
+      branches(ctx, names, visit(ctx, next, body), rest, tail)
+    }
+  }
+}
+
+fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
+  case scope { Scope(names, sites) -> case e {
+    syntax.Name(at, name) -> occurrence(ctx, names, sites, at, name, Read)
+    syntax.Call(at, name, args) -> case ctx { Context(_, _, owner, _) -> {
+      let start = occurrence(ctx, names, sites, at, name, Call(owner))
+      list.fold(args, start, fn(acc, arg) { visit(ctx, Scope(names, acc), arg) })
+    } }
+    syntax.Binary(_, _, a, b) -> visit(ctx, Scope(names, visit(ctx, scope, a)), b)
+    syntax.Unsafe(_, x) -> visit(ctx, scope, x)
+    syntax.Neg(_, x) -> visit(ctx, scope, x)
+    syntax.Lambda(at, ps, ret, body) -> {
+      let ts = case typed(ctx, at) { Ok(core.Expr(_, core.Fn(args, _), _)) -> args _ -> [] }
+      visit(ctx, parameters(ctx, Scope(names, annotation(ctx, sites, ret)), ps, ts), body)
+    }
+    syntax.Match(at, x, arms) -> {
+      let checked = case typed(ctx, at) { Ok(core.Expr(_, _, core.Match(_, xs))) -> xs _ -> [] }
+      branches(ctx, names, visit(ctx, scope, x), arms, checked)
+    }
+    syntax.Block(_, stmts) -> {
+      let end = list.fold(stmts, scope, fn(env, stmt) { case env { Scope(locals, _) -> case stmt {
+        syntax.Evaluate(_, x) -> Scope(locals, visit(ctx, env, x))
+        syntax.Bind(at, name, x) -> {
+          let t = case typed(ctx, at) { Ok(core.Expr(_, _, core.Let(_, v, _))) -> core.ty(v) _ -> unknown() }
+          bind(ctx, Scope(locals, visit(ctx, env, x)), at, name, t)
+        }
+      } } })
+      case end { Scope(_, found) -> found }
+    }
+    _ -> sites
+  } }
+}
+
+fn definition(layout: spans.Layout, at: syntax.Loc, id: String, name: String, kind: Int, t: core.Ty) -> Site {
+  let selection = spans.name(layout, at, name)
+  Site(id, selection, Definition(name, kind, spans.extent(layout, at, selection), spans.docs(layout, at)), t)
+}
+
+fn file(uri: String, text: String, m: syntax.Module, index: headers.Index) -> File {
+  case m { syntax.Module(owner, imports, data, functions) -> {
+    let layout = spans.read(text)
+    let scope = case headers.scope(owner, imports) { Ok(s) -> s _ -> headers.Scope(owner, dict.new(key.string())) }
+    let ctx = Context(scope, layout, "", dict.new(key.int()))
+    let types = list.fold(data, [], fn(acc, d) { case d { syntax.Data(at, name, _, _, variants) -> {
+      let id = headers.qualify(owner, name)
+      let ty = core.Con(id, [])
+      let decl = definition(layout, at, string.concat(":", id), name, 10, ty)
+      list.fold(variants, [decl, ..acc], fn(sites, v) { case v { syntax.Variant(loc, tag, fields) -> {
+        let ctor = definition(layout, loc, headers.qualify(owner, tag), tag, 22, ty)
+        list.fold(fields, [ctor, ..sites], fn(a, x) { ref(ctx, a, x) })
+      } } })
+    } } })
+    let checked = check.partial(index, scope, functions)
+    let sites = list.fold(functions, types, fn(acc, f) { case f { syntax.Function(at, name, _, _, ps, ret, body) -> {
+      let id = headers.qualify(owner, name)
+      let fun = dict.get(checked, id)
+      let ty = case fun {
+        Ok(core.Fun(_, args, out, _)) -> core.Fn(list.map(args, fn(p) { case p { core.Param(_, t) -> t } }), out)
+        _ -> case headers.lookup(index, scope, at, name) { Ok(headers.Value(_, _, t)) -> t _ -> unknown() }
+      }
+      let empty = dict.new(key.int())
+      let table = case fun { Ok(core.Fun(_, _, _, x)) -> solved(empty, x) _ -> empty }
+      let local = Context(scope, layout, id, table)
+      let decl = definition(layout, at, id, name, 12, ty)
+      let start = Scope(dict.new(key.string()), annotation(local, [decl, ..acc], ret))
+      let ts = case ty { core.Fn(args, _) -> args _ -> [] }
+      visit(local, parameters(local, start, ps, ts), body)
+    } } })
+    case layout { spans.Layout(_, _, _, folds) -> File(uri, owner, list.reverse(sites), folds) }
+  } }
+}
+
+pub fn project(root: String, cache: editor.Cache, stdlib: List(syntax.Module)) -> List(File) {
+  let docs = editor.documents(cache)
+  let modules = list.fold(docs, stdlib, fn(acc, d) { case d { editor.Document(_, _, m) -> [m, ..acc] } })
+  let index = case headers.build(modules) {
+    Ok(i) -> i
+    Error(_) -> headers.Index(dict.new(key.string()), dict.new(key.string()))
+  }
+  list.map(docs, fn(d) { case d { editor.Document(name, text, m) -> file(editor_path.encode(path.join(root, name)), text, m, index) } })
+}
+
+@native_only pub fn library(root: String, modules: List(syntax.Module)) -> List(File) {
+  case headers.build(modules) {
+    Error(_) -> []
+    Ok(index) -> list.fold(modules, [], fn(acc, m) { case m { syntax.Module(owner, _, _, _) -> {
+      let source = path.join(path.join(root, "src"), string.concat(path.basename(owner), ".fl"))
+      case fs.read(source) {
+        Ok(data) -> case bytes.to_string(data) { Ok(text) -> [file(editor_path.encode(source), text, m, index), ..acc] _ -> acc }
+        Error(_) -> acc
+      }
+    } } })
+  }
+}

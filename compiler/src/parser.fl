@@ -1,4 +1,5 @@
 import expr
+import flint/bytes
 import flint/list
 import flint/string
 import lexer
@@ -14,7 +15,7 @@ pub fn parse(file: source.Source) -> Result(syntax.Module, String) {
         True -> Error(string.concat(path, ":1:1: reserved module prefix flint/"))
         False -> case string.starts_with(name, "c/") {
           True -> Error(string.concat(path, ":1:1: reserved module prefix c/"))
-          False -> case declarations(lexer.scan(data), name, False, [], [], []) {
+          False -> case parse_items(lexer.scan(data), name, False, [], [], [], False) {
             Ok(tree) -> Ok(tree)
             Error(issue) -> Error(syntax.diagnostic(path, issue))
           }
@@ -24,20 +25,63 @@ pub fn parse(file: source.Source) -> Result(syntax.Module, String) {
   }
 }
 
-// Zig's model.Module groups imports, types and functions, but task syntax
-// only becomes available after the import in the original source order.
-fn declarations(ts: lexer.Cursor, name: String, tasks: Bool, imports: List(syntax.Import),
-                data: List(syntax.Data), functions: List(syntax.Function)) -> Result(syntax.Module, syntax.Problem) {
+// Only navigation may skip a broken declaration. Resume at a declaration
+// keyword, never at an anonymous fn or inside a string or comment.
+pub fn recover(name: String, data: bytes.Bytes) -> syntax.Module {
+  case parse_items(lexer.scan(data), name, False, [], [], [], True) {
+    Ok(m) -> m
+    Error(_) -> syntax.Module(name, [], [], [])
+  }
+}
+
+fn resume(ts: lexer.Cursor) -> lexer.Cursor {
+  case ts {
+    lexer.Stopped(_) -> ts
+    _ -> case syntax.text(ts) {
+      "import" -> ts
+      "pub" -> ts
+      "type" -> ts
+      "fn" -> case syntax.kind(syntax.rest(ts)) { "name" -> ts _ -> resume(syntax.rest(ts)) }
+      _ -> resume(syntax.rest(ts))
+    }
+  }
+}
+
+type Item { Import(syntax.Import) Data(syntax.Data) Function(syntax.Function) }
+fn parse_items(ts: lexer.Cursor, name: String, tasks: Bool, imports: List(syntax.Import),
+               data: List(syntax.Data), functions: List(syntax.Function), tolerant: Bool) -> Result(syntax.Module, syntax.Problem) {
+  case ts {
+    lexer.Stopped(lexer.Token("error", reason, l, c, _)) -> case tolerant {
+      False -> Error(syntax.Problem(l, c, reason))
+      True -> Ok(syntax.Module(name, list.reverse(imports), list.reverse(data), list.reverse(functions)))
+    }
+    lexer.Stopped(_) -> Ok(syntax.Module(name, list.reverse(imports), list.reverse(data), list.reverse(functions)))
+    _ -> case declaration(ts, name, tasks) {
+      Error(e) -> case tolerant {
+        False -> Error(e)
+        True -> parse_items(resume(syntax.rest(ts)), name, tasks, imports, data, functions, True)
+      }
+      Ok(syntax.Parsed(item, tail)) -> case item {
+        Import(i) -> {
+          let enabled = case i { syntax.Import(_, "flint/task") -> True _ -> tasks }
+          parse_items(tail, name, enabled, [i, ..imports], data, functions, tolerant)
+        }
+        Data(d) -> parse_items(tail, name, tasks, imports, [d, ..data], functions, tolerant)
+        Function(f) -> parse_items(tail, name, tasks, imports, data, [f, ..functions], tolerant)
+      }
+    }
+  }
+}
+
+fn declaration(ts: lexer.Cursor, name: String, tasks: Bool) -> Result(syntax.Parsed(Item), syntax.Problem) {
   case syntax.peek(ts) {
-    lexer.Token("eof", _, _, _, _) -> Ok(syntax.Module(name, list.reverse(imports), list.reverse(data), list.reverse(functions)))
     lexer.Token(_, "import", _, _, _) -> {
       let start = syntax.rest(ts)
       case syntax.qualified(start, "/") {
         Error(e) -> Error(e)
         Ok(syntax.Parsed(target, tail)) -> {
-          let enabled = case target { "flint/task" -> True _ -> tasks }
           let item = syntax.Import(syntax.loc(start), target)
-          declarations(tail, name, enabled, [item, ..imports], data, functions)
+          Ok(syntax.Parsed(Import(item), tail))
         }
       }
     }
@@ -51,12 +95,12 @@ fn declarations(ts: lexer.Cursor, name: String, tasks: Bool, imports: List(synta
             "@" -> Error(syntax.problem(start, "expected a declaration"))
             _ -> case types.declaration(syntax.rest(start), public) {
               Error(e) -> Error(e)
-              Ok(syntax.Parsed(item, tail)) -> declarations(tail, name, tasks, imports, [item, ..data], functions)
+              Ok(syntax.Parsed(item, tail)) -> Ok(syntax.Parsed(Data(item), tail))
             }
           }
           "fn" -> case function(syntax.rest(start), tasks, public, attrs, string.starts_with(name, "flint/")) {
             Error(e) -> Error(e)
-            Ok(syntax.Parsed(item, tail)) -> declarations(tail, name, tasks, imports, data, [item, ..functions])
+            Ok(syntax.Parsed(item, tail)) -> Ok(syntax.Parsed(Function(item), tail))
           }
           _ -> Error(syntax.problem(start, "expected a declaration"))
         }
@@ -69,7 +113,7 @@ fn declarations(ts: lexer.Cursor, name: String, tasks: Bool, imports: List(synta
 // the compiler's own library loader can enable public runtime stubs.
 pub fn library(name: String, ts: lexer.Cursor) -> Result(syntax.Module, String) {
   let id = string.concat("flint/", name)
-  case declarations(ts, id, False, [], [], []) {
+  case parse_items(ts, id, False, [], [], [], False) {
     Ok(tree) -> Ok(tree)
     Error(issue) -> Error(syntax.diagnostic(id, issue))
   }
@@ -104,13 +148,14 @@ fn finish(start: lexer.Cursor, tasks: Bool, public: Bool, attrs: syntax.Attribut
   }
   case expr.block(body, 0, tasks, stub) {
     Error(e) -> Error(e)
-    // Parser.advance reads past the closing brace before checkDepth runs.
-    Ok(syntax.Parsed(block, tail)) -> case syntax.peek(tail) {
-      lexer.Token("error", reason, l, c, _) -> Error(syntax.Problem(l, c, reason))
-      _ -> case depth(block, 0) {
-        TooDeep(syntax.Loc(l, c)) -> Error(syntax.Problem(l, c, "nesting too deep"))
-        WithinLimit -> Ok(syntax.Parsed(syntax.Function(syntax.loc(start), syntax.text(start), public, attrs, params, annotation, block), tail))
+    // Let parse_items handle a lexical error after a complete function so
+    // recovery keeps that function. Lexical errors still precede depth errors.
+    Ok(syntax.Parsed(block, tail)) -> case depth(block, 0) {
+      TooDeep(syntax.Loc(l, c)) -> case syntax.peek(tail) {
+        lexer.Token("error", reason, row, column, _) -> Error(syntax.Problem(row, column, reason))
+        _ -> Error(syntax.Problem(l, c, "nesting too deep"))
       }
+      WithinLimit -> Ok(syntax.Parsed(syntax.Function(syntax.loc(start), syntax.text(start), public, attrs, params, annotation, block), tail))
     }
   }
 }

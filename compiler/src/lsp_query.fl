@@ -1,0 +1,243 @@
+import core
+import editor_path
+import flint/dict
+import flint/int
+import flint/key
+import flint/list
+import flint/string
+import flint/writer
+import json
+import navigation
+import spans
+
+pub fn supported(method: String) -> Bool {
+  case method {
+    "textDocument/hover" -> True
+    "textDocument/definition" -> True
+    "textDocument/typeDefinition" -> True
+    "textDocument/references" -> True
+    "textDocument/documentHighlight" -> True
+    "textDocument/documentSymbol" -> True
+    "workspace/symbol" -> True
+    "textDocument/prepareCallHierarchy" -> True
+    "callHierarchy/incomingCalls" -> True
+    "callHierarchy/outgoingCalls" -> True
+    "textDocument/foldingRange" -> True
+    _ -> False
+  }
+}
+
+fn join(parts: List(String)) -> String { writer.finish(list.fold(parts, writer.new(), writer.write)) }
+
+fn separated(parts: List(String), sep: String) -> String {
+  case parts {
+    [] -> ""
+    [first, ..rest] -> writer.finish(list.fold(rest, writer.write(writer.new(), first), fn(w, part) {
+      w |> writer.write(sep) |> writer.write(part)
+    }))
+  }
+}
+
+fn array(items: List(String)) -> String { join(["[", separated(items, ","), "]"]) }
+
+fn pos(l: Int, c: Int) -> String {
+  join(["{\"line\":", int.to_string(l), ",\"character\":", int.to_string(c), "}"])
+}
+
+fn range(s: spans.Span) -> String {
+  case s { spans.Span(a, b, c, d) -> join(["{\"start\":", pos(a, b), ",\"end\":", pos(c, d), "}"]) }
+}
+
+pub fn location(uri: String, s: spans.Span) -> String {
+  join(["{\"uri\":", json.quote(uri), ",\"range\":", range(s), "}"])
+}
+
+fn number(v: json.Value) -> Int { case v { json.Number(n) -> case int.parse(n) { Ok(i) -> i _ -> -1 } _ -> -1 } }
+
+fn describe(t: core.Ty) -> String {
+  case t {
+    core.Var("") -> "_"
+    core.Var(n) -> case string.starts_with(n, "?") { True -> "_" False -> n }
+    core.Con(n, []) -> n
+    core.Con(n, args) -> join([n, "(", separated(list.map(args, describe), ", "), ")"])
+    core.Fn(args, out) -> join(["fn(", separated(list.map(args, describe), ", "), ") -> ", describe(out)])
+  }
+}
+
+type Found { Found(String, navigation.Site) Missing }
+
+fn definition(files: List(navigation.File), id: String) -> Found {
+  case files {
+    [] -> Missing
+    [navigation.File(uri, _, sites, _), ..rest] -> {
+      let found = list.fold(sites, Missing, fn(acc, site) { case site {
+        navigation.Site(n, _, navigation.Definition(_, _, _, _), _) -> case n == id { True -> Found(uri, site) False -> acc }
+        _ -> acc
+      } })
+      case found { Missing -> definition(rest, id) _ -> found }
+    }
+  }
+}
+
+fn locate(target: Found) -> String {
+  case target { Found(uri, navigation.Site(_, s, _, _)) -> location(uri, s) _ -> "null" }
+}
+
+fn hover(target: Found, selection: spans.Span, actual: core.Ty) -> String {
+  case target {
+    Found(_, navigation.Site(_, _, navigation.Definition(name, kind, _, doc), t)) -> {
+      let detail = case kind {
+        10 -> string.concat("type ", name)
+        12 -> case t {
+          core.Fn(args, ret) -> join(["fn ", name, "(", separated(list.map(args, describe), ", "), ") -> ", describe(ret)])
+          _ -> string.concat("fn ", name)
+        }
+        _ -> join([name, ": ", describe(case actual { core.Var("") -> t _ -> actual })])
+      }
+      let value = case doc { "" -> detail _ -> join([detail, "\n\n", doc]) }
+      join(["{\"contents\":{\"kind\":\"plaintext\",\"value\":", json.quote(value), "},\"range\":", range(selection), "}"])
+    }
+    _ -> "null"
+  }
+}
+
+fn type_id(t: core.Ty) -> String {
+  case t { core.Con(n, _) -> string.concat(":", n) core.Fn(_, out) -> type_id(out) _ -> "" }
+}
+
+fn symbol(name: String, kind: Int, full: spans.Span, selection: spans.Span, uri: String) -> String {
+  let extra = case uri { "" -> "" _ -> string.concat(",\"uri\":", json.quote(uri)) }
+  join(["{\"name\":", json.quote(name), ",\"kind\":", int.to_string(kind), ",\"range\":", range(full),
+    ",\"selectionRange\":", range(selection), extra, "}"])
+}
+
+fn item(target: Found) -> String {
+  case target {
+    Found(uri, navigation.Site(_, s, navigation.Definition(name, 12, full, _), _)) -> symbol(name, 12, full, s, uri)
+    _ -> ""
+  }
+}
+
+fn symbols(files: List(navigation.File), workspace: Bool, query: String) -> String {
+  array(list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, owner, sites, _) -> {
+    list.fold_right(sites, acc, fn(out, site) { case site {
+      navigation.Site(_, s, navigation.Definition(name, kind, full, _), _) -> case kind {
+        13 -> out
+        _ -> case workspace {
+          False -> [symbol(name, kind, full, s, ""), ..out]
+          True -> case string.find(name, query) {
+            Error(_) -> out
+            Ok(_) -> [join(["{\"name\":", json.quote(name), ",\"kind\":", int.to_string(kind), ",\"location\":",
+              location(uri, s), ",\"containerName\":", json.quote(owner), "}"]), ..out]
+          }
+        }
+      }
+      _ -> out
+    } })
+  } } }))
+}
+
+fn references(files: List(navigation.File), id: String, include: Bool, highlight: Bool) -> String {
+  array(list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, _, sites, _) -> {
+    list.fold_right(sites, acc, fn(out, site) { case site { navigation.Site(n, s, role, _) -> case id == n {
+      False -> out
+      True -> {
+        let decl = case role { navigation.Definition(_, _, _, _) -> True _ -> False }
+        case highlight {
+          True -> [join(["{\"range\":", range(s), ",\"kind\":", case decl { True -> "3" False -> "2" }, "}"]), ..out]
+          False -> case include { True -> [location(uri, s), ..out] False -> case decl { True -> out False -> [location(uri, s), ..out] } }
+        }
+      }
+    } } })
+  } } }))
+}
+
+// LSP groups all call sites for one directed edge in fromRanges. Those
+// ranges always belong to the caller, even on an outgoing request.
+type Edges { Edges(List(String), Dict(String, List(String))) }
+fn calls(files: List(navigation.File), id: String, incoming: Bool) -> String {
+  let edges = list.fold(files, Edges([], dict.new(key.string())), fn(acc, f) { case f { navigation.File(_, _, sites, _) -> {
+    list.fold(sites, acc, fn(out, site) { case site {
+      navigation.Site(callee, s, navigation.Call(caller), _) -> {
+        let match = case incoming { True -> callee False -> caller }
+        let other = case incoming { True -> caller False -> callee }
+        case match == id {
+          False -> out
+          True -> case out { Edges(keys, groups) -> case dict.get(groups, other) {
+            Ok(xs) -> Edges(keys, dict.insert(groups, other, [range(s), ..xs]))
+            Error(_) -> Edges([other, ..keys], dict.insert(groups, other, [range(s)]))
+          } }
+        }
+      }
+      _ -> out
+    } })
+  } } })
+  let field = case incoming { True -> "{\"from\":" False -> "{\"to\":" }
+  case edges { Edges(keys, groups) -> array(list.fold(keys, [], fn(acc, other) {
+    case item(definition(files, other)) {
+      "" -> acc
+      target -> case dict.get(groups, other) {
+        Ok(xs) -> [join([field, target, ",\"fromRanges\":", array(list.reverse(xs)), "}"]), ..acc]
+        _ -> acc
+      }
+    }
+  })) }
+}
+
+fn query(method: String, params: json.Value, files: List(navigation.File), file: navigation.File, position: json.Value) -> String {
+  case file { navigation.File(_, _, sites, folds) -> case method {
+    "textDocument/documentSymbol" -> symbols([file], False, "")
+    "textDocument/foldingRange" -> array(list.map(folds, fn(s) { case s { spans.Span(a, _, b, _) ->
+      join(["{\"startLine\":", int.to_string(a), ",\"endLine\":", int.to_string(b), "}"])
+    } }))
+    _ -> {
+      let line = number(json.get(position, "line"))
+      let col = number(json.get(position, "character"))
+      let hit = list.fold(sites, Missing, fn(acc, site) { case site { navigation.Site(_, spans.Span(l, start, _, end), _, _) ->
+        case line == l { False -> acc True -> case col < start { True -> acc False -> case col < end { True -> Found("", site) False -> acc } } }
+      } })
+      case hit {
+        Missing -> "null"
+        Found(_, navigation.Site(id, s, _, t)) -> case method {
+          "textDocument/definition" -> locate(definition(files, id))
+          "textDocument/typeDefinition" -> {
+            let ty = case t { core.Var("") -> case definition(files, id) { Found(_, navigation.Site(_, _, _, decl)) -> decl _ -> t } _ -> t }
+            locate(definition(files, type_id(ty)))
+          }
+          "textDocument/hover" -> hover(definition(files, id), s, t)
+          "textDocument/references" -> {
+            let include = case json.get(json.get(params, "context"), "includeDeclaration") { json.BoolValue(True) -> True _ -> False }
+            references(files, id, include, False)
+          }
+          "textDocument/documentHighlight" -> references([file], id, True, True)
+          "textDocument/prepareCallHierarchy" -> case item(definition(files, id)) { "" -> "null" target -> array([target]) }
+          _ -> calls(files, id, method == "callHierarchy/incomingCalls")
+        }
+      }
+    }
+  } }
+}
+
+pub type Project { Project(String, List(navigation.File)) }
+pub type Index { Index(List(Project), List(navigation.File)) }
+
+pub fn answer(index: Index, method: String, params: json.Value) -> String {
+  case index { Index(projects, library) -> case method {
+    "workspace/symbol" -> {
+      let all = list.fold(projects, [], fn(acc, p) { case p { Project(_, fs) -> list.fold(fs, acc, fn(a, f) { [f, ..a] }) } })
+      symbols(all, True, case json.get(params, "query") { json.Text(q) -> q _ -> "" })
+    }
+    _ -> {
+      let hierarchy = string.starts_with(method, "callHierarchy/")
+      let doc = json.get(params, case hierarchy { True -> "item" False -> "textDocument" })
+      let position = case hierarchy { True -> json.get(json.get(doc, "selectionRange"), "start") False -> json.get(params, "position") }
+      let uri = case json.get(doc, "uri") { json.Text(u) -> case editor_path.decode(u) { Ok(p) -> editor_path.encode(p) _ -> "" } _ -> "" }
+      let files = list.fold(projects, library, fn(acc, p) { case p { Project(prefix, fs) -> case string.starts_with(uri, prefix) {
+        True -> list.fold(fs, library, fn(a, f) { [f, ..a] }) False -> acc
+      } } })
+      list.fold(files, "null", fn(acc, f) { case f { navigation.File(u, _, _, _) -> case u == uri {
+        True -> query(method, params, files, f, position) False -> acc
+      } } })
+    }
+  } }
+}

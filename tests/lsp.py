@@ -4,11 +4,30 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from urllib.parse import unquote, urlsplit
+
+
+def token(text, name, occurrence=0):
+    start = -1
+    for _ in range(occurrence + 1):
+        start = text.index(name, start + 1)
+    line = text.count('\n', 0, start)
+    prefix = text[text.rfind('\n', 0, start) + 1:start]
+    column = len(prefix.encode('utf-16-le')) // 2
+    return {'start': {'line': line, 'character': column},
+            'end': {'line': line, 'character': column + len(name)}}
+
+
+def contains(span, position):
+    def key(p):
+        return p['line'], p['character']
+    return key(span['start']) <= key(position) < key(span['end'])
 
 
 class LanguageServer(unittest.TestCase):
@@ -35,9 +54,15 @@ class LanguageServer(unittest.TestCase):
         self.send('initialize', {'processId': None, 'rootUri': self.root.as_uri(),
                                  'capabilities': {
                                      'general': {'positionEncodings': ['utf-16']},
-                                     'textDocument': {'publishDiagnostics': {'versionSupport': True}},
+                                     'textDocument': {
+                                         'publishDiagnostics': {'versionSupport': True, 'relatedInformation': True},
+                                         'definition': {'linkSupport': True},
+                                         'typeDefinition': {'linkSupport': True},
+                                         'documentSymbol': {'hierarchicalDocumentSymbolSupport': True},
+                                     },
                                  }}, 1)
         caps = self.response(1)['capabilities']
+        self.caps = caps
         self.assertEqual(caps.get('positionEncoding', 'utf-16'), 'utf-16')
         sync = caps['textDocumentSync']
         if isinstance(sync, dict):
@@ -103,7 +128,7 @@ class LanguageServer(unittest.TestCase):
             'textDocument': {'uri': path.as_uri(), 'version': version},
             'contentChanges': [{'text': text}]})
 
-    def diagnostics(self, path, version, error=None):
+    def diagnostics(self, path, version, error=None, *, full=False):
         expected = f'{path.name} v{version}: {error or "clear"}'
         for message in self.messages(expected):
             if message.get('method') != 'textDocument/publishDiagnostics':
@@ -118,7 +143,200 @@ class LanguageServer(unittest.TestCase):
                     return
             elif error and error in items[0]['message']:
                 self.assertEqual(items[0]['severity'], 1)
-                return items[0]['range']
+                return items[0] if full else items[0]['range']
+
+    def request(self, method, **params):
+        self.send(method, params, 3)
+        return self.response(3)
+
+    def at(self, method, path, span, **params):
+        position = dict(span['start'])
+        position['character'] += 1
+        return self.request('textDocument/' + method, textDocument={'uri': path.as_uri()},
+                            position=position, **params)
+
+    def definition(self, path, span, method='definition'):
+        result = self.at(method, path, span)
+        if isinstance(result, list):
+            self.assertEqual(len(result), 1, result)
+            result = result[0]
+        self.assertIsInstance(result, dict)
+        if 'targetUri' in result:
+            return result['targetUri'], result['targetSelectionRange']
+        return result['uri'], result['range']
+
+    def navigation_project(self):
+        main = self.src / 'main.fl'
+        dep = self.src / 'price.fl'
+        caller = ('import price\npub fn main() -> Int {\n'
+                  '  let label = "é🪨🪨🪨🪨🪨🪨" let band = price.choose()\n'
+                  '  price.score(band) + price.score(band)\n}\n')
+        callee = ('pub type Band { Low High }\n'
+                  '/// Choose the winter rate.\n'
+                  'pub fn choose() -> Band { High }\n'
+                  'pub fn score(band: Band) -> Int {\n'
+                  '  case band { Low -> 1 High -> 2 }\n}\n')
+        for path, text in [(main, caller), (dep, callee)]:
+            path.write_text(text.replace('choose', 'original').replace('score', 'points'))
+        self.open(main, 1, main.read_text())
+        self.diagnostics(main, 1)
+        self.open(dep, 1, dep.read_text())
+        self.diagnostics(dep, 1)
+        self.change(dep, 2, callee)
+        self.change(main, 2, caller)
+        self.diagnostics(main, 2)
+        return main, caller, dep, callee
+
+    def test_navigation_capabilities(self):
+        for name in ('hover', 'definition', 'typeDefinition', 'references', 'documentHighlight',
+                     'documentSymbol', 'workspaceSymbol', 'callHierarchy', 'foldingRange'):
+            with self.subTest(provider=name):
+                value = self.caps.get(name + 'Provider')
+                self.assertTrue(value is True or isinstance(value, dict), self.caps)
+
+    def test_navigation(self):
+        main, caller, dep, callee = self.navigation_project()
+        local = token(caller, 'band', 1)
+        call = token(caller, 'choose')
+        for method, source, path, target in [
+                ('definition', call, dep, token(callee, 'choose')),
+                ('definition', local, main, token(caller, 'band')),
+                ('typeDefinition', local, dep, token(callee, 'Band'))]:
+            with self.subTest(method=method, source=source):
+                uri, span = self.definition(main, source, method)
+                self.assertEqual(uri, path.as_uri())
+                self.assertTrue(contains(span, target['start']), span)
+        for source, expected in [(local, 'Band'), (call, 'winter rate')]:
+            with self.subTest(hover=expected):
+                contents = self.at('hover', main, source)['contents']
+                parts = contents if isinstance(contents, list) else [contents]
+                self.assertIn(expected, '\n'.join(p if isinstance(p, str) else p['value'] for p in parts))
+
+    def test_occurrences(self):
+        main, caller, dep, callee = self.navigation_project()
+        calls = [token(caller, 'score', i) for i in range(2)]
+        for include in (False, True):
+            with self.subTest(includeDeclaration=include):
+                refs = self.at('references', main, calls[0], context={'includeDeclaration': include})
+                expected = [(main.as_uri(), span) for span in calls]
+                if include:
+                    expected.append((dep.as_uri(), token(callee, 'score')))
+                self.assertEqual(len(refs), len(expected))
+                for uri, span in expected:
+                    self.assertTrue(any(r['uri'] == uri and contains(r['range'], span['start'])
+                                        for r in refs), refs)
+        bands = [token(caller, 'band', i) for i in range(3)]
+        highlights = self.at('documentHighlight', main, bands[0])
+        self.assertCountEqual([h['range'] for h in highlights], bands)
+
+    def test_symbols_and_folding(self):
+        _, _, dep, callee = self.navigation_project()
+        doc = {'uri': dep.as_uri()}
+        with self.subTest(method='documentSymbol'):
+            outline = self.request('textDocument/documentSymbol', textDocument=doc)
+            for symbol in outline:
+                outline.extend(symbol.get('children', []))
+            for name in ('Band', 'choose', 'score'):
+                self.assertTrue(any(name in s['name'] and contains(
+                    s['selectionRange'] if 'selectionRange' in s else s['location']['range'],
+                    token(callee, name)['start']) for s in outline), outline)
+        with self.subTest(method='workspace/symbol'):
+            symbols = self.request('workspace/symbol', query='choos')
+            self.assertTrue(any('choose' in s['name'] and s['location']['uri'] == dep.as_uri()
+                                and contains(s['location']['range'], token(callee, 'choose')['start'])
+                                for s in symbols), symbols)
+        folds = self.request('textDocument/foldingRange', textDocument=doc)
+        line = token(callee, 'score')['start']['line']
+        self.assertTrue(any(f['startLine'] == line and f['endLine'] in (line + 1, line + 2)
+                            for f in folds), folds)
+
+    def test_calls(self):
+        main, caller, dep, callee = self.navigation_project()
+        calls = [token(caller, 'score', i) for i in range(2)]
+        for direction, path, text, name, field, other, target in [
+                ('incomingCalls', dep, callee, 'score', 'from', main, 'main'),
+                ('outgoingCalls', main, caller, 'main', 'to', dep, 'score')]:
+            with self.subTest(direction=direction):
+                items = self.at('prepareCallHierarchy', path, token(text, name))
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0]['uri'], path.as_uri())
+                edges = self.request('callHierarchy/' + direction, item=items[0])
+                ranges = [span for edge in edges if edge[field]['uri'] == other.as_uri()
+                          and target in edge[field]['name'] for span in edge['fromRanges']]
+                for call in calls:
+                    self.assertTrue(any(contains(r, call['start']) for r in ranges), edges)
+
+    def test_incomplete_navigation(self):
+        main, caller, dep, callee = self.navigation_project()
+        broken = '\n' + callee + 'fn unfinished() -> Int { "unfinished'
+        for version, text, error in [(3, broken, 'unterminated string'), (4, callee, None)]:
+            with self.subTest(version=version):
+                self.change(dep, version, text)
+                self.diagnostics(dep, version, error)
+                uri, span = self.definition(main, token(caller, 'choose'))
+                self.assertEqual(uri, dep.as_uri())
+                self.assertTrue(contains(span, token(text, 'choose')['start']), span)
+
+    def test_duplicate_location(self):
+        main = self.src / 'main.fl'
+        source = ('fn cost() -> Int { 1 }\nfn cost() -> Int { 2 }\n'
+                  'pub fn main() -> Int { cost() }\n')
+        self.open(main, 1, source)
+        item = self.diagnostics(main, 1, 'duplicate declaration', full=True)
+        self.assertEqual(item['range']['start']['line'], 1)
+        self.assertTrue(any(info['location']['uri'] == main.as_uri() and
+                            info['location']['range']['start']['line'] == 0
+                            for info in item.get('relatedInformation', [])), item)
+
+    def test_stdlib_definition(self):
+        main = self.src / 'main.fl'
+        source = 'import flint/string\npub fn main() -> Int { let s = string.concat("a", "b") 0 }\n'
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+        uri, span = self.definition(main, token(source, 'concat'))
+        target = urlsplit(uri)
+        self.assertTrue(target.scheme, uri)
+        self.assertNotEqual(uri, main.as_uri())
+        if target.scheme == 'file':
+            text = Path(unquote(target.path)).read_text()
+        else:
+            self.assertIn('string', unquote(uri))
+            text = (Path(__file__).resolve().parents[1] / 'src/string.fl').read_text()
+        self.assertTrue(contains(span, token(text, 'concat')['start']), span)
+
+    def test_c_definition(self):
+        if COMMAND == '--lsp':
+            self.skipTest('front does not import C headers')
+        # Only this test allows the importer to invoke Clang.
+        (self.root / 'clang').symlink_to(shutil.which('clang'))
+        (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
+        (self.project / 'api.h').write_text('#include "nested.h"\n')
+        header = self.project / 'nested.h'
+        main = self.src / 'main.fl'
+        source = 'import c/lib\n@native_only @no_suspend\npub fn main() -> Int { unsafe { lib.convert(42) } }\n'
+        for version in (1, 2):
+            text = '\n' * version + 'int other(int);\nint convert(int);\n'
+            header.write_text(text)
+            (self.open if version == 1 else self.change)(main, version, source)
+            self.diagnostics(main, version)
+            self.assertEqual(self.definition(main, token(source, 'convert')),
+                             (header.as_uri(), token(text, 'convert')))
+
+    def test_superseded_open(self):
+        # didOpen starts a check without draining didChange notifications.
+        # Queue both atomically so even a fast check sees the replacement.
+        uri = (self.src / 'main.fl').as_uri()
+        data = self.frame('textDocument/didOpen', {'textDocument': {
+            'uri': uri, 'languageId': 'flint', 'version': 1,
+            'text': 'pub fn main() -> Int { missing }'}})
+        data += self.frame('textDocument/didChange', {
+            'textDocument': {'uri': uri, 'version': 2},
+            'contentChanges': [{'text': 'pub fn main() -> Int { 42 }'}]})
+        fd = self.server.stdin.fileno()
+        self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+        self.assertEqual(os.write(fd, data), len(data))
+        report = next(self.messages('replacement'))['params']
+        self.assertEqual((report['uri'], report['version'], report['diagnostics']), (uri, 2, []))
 
     def test_queued_changes(self):
         main = self.src / 'main.fl'

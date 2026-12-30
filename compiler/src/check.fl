@@ -376,7 +376,7 @@ fn functions(index: headers.Index, scope: headers.Scope, group: Set(String), ite
 
 // A recursive use sees the group's provisional signature. Outside the
 // group, instantiate only the solved signature, never its original holes.
-fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax.Function)), done: Dict(String, core.Fun)) -> Result(Dict(String, core.Fun), String) {
+fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax.Function)), done: Dict(String, core.Fun), tolerant: Bool) -> Result(Dict(String, core.Fun), String) {
   case remaining {
     [] -> Ok(done)
     [items, ..rest] -> {
@@ -384,17 +384,29 @@ fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax
         case item { syntax.Function(_, n, _, _, _, _, _) -> set.insert(names, n) }
       })
       case functions(index, scope, group, items, State(0, unify.empty()), []) {
-        Error(e) -> Error(e)
+        Error(e) -> case tolerant {
+          True -> infer(index, scope, rest, done, True)
+          False -> Error(e)
+        }
         Ok(Checked(fs, State(_, s))) -> case index { headers.Index(data, values) -> {
           let next = list.fold(fs, values, fn(acc, f) { case f { core.Fun(id, _, _, _) -> case dict.get(acc, id) {
             Ok(headers.Value(public, target, t)) -> dict.insert(acc, id, headers.Value(public, target, unify.solve(s, t)))
             Error(_) -> acc
           } } })
           let checked = list.fold(fs, done, fn(acc, f) { case f { core.Fun(id, _, _, _) -> dict.insert(acc, id, unify.finish(s, f)) } })
-          infer(headers.Index(data, next), scope, rest, checked)
+          infer(headers.Index(data, next), scope, rest, checked, tolerant)
         } }
       }
     }
+  }
+}
+
+// A failed recursive group has no solved types. Other groups can still
+// contribute inferred signatures and local types to the editor.
+pub fn partial(index: headers.Index, scope: headers.Scope, items: List(syntax.Function)) -> Dict(String, core.Fun) {
+  case infer(index, scope, groups.order(items), dict.new(key.string()), True) {
+    Ok(done) -> done
+    Error(_) -> dict.new(key.string())
   }
 }
 
@@ -403,7 +415,7 @@ pub fn bodies(index: headers.Index, modules: List(syntax.Module), acc: List(core
     [] -> Ok(list.reverse(acc))
     [syntax.Module(name, imports, _, items), ..rest] -> {
       use scope <- result.try(headers.scope(name, imports))
-      use checked <- result.try(infer(index, scope, groups.order(items), dict.new(key.string())))
+      use checked <- result.try(infer(index, scope, groups.order(items), dict.new(key.string()), False))
       let next = list.fold(items, acc, fn(fs, item) {
         case item { syntax.Function(_, n, _, _, _, _, _) -> case dict.get(checked, headers.qualify(name, n)) {
           Ok(f) -> [f, ..fs]

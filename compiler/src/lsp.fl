@@ -14,6 +14,9 @@ import flint/writer
 import json
 import library
 import link
+import lsp_query
+import navigation
+import spans
 import syntax
 
 // LSP 3.17. Transport counts UTF-8 bytes, not characters. Never send
@@ -122,7 +125,13 @@ fn frame(input: Input, wait: Bool) -> Input {
 
 type Doc { Doc(String, String, Int, String) }
 type Project { Project(String, List(Doc), editor.Cache, String) }
-type State { Fresh Watching Running Shutdown }
+type State { Fresh Running(Bool, Bool, Result(lsp_query.Index, Nil)) Shutdown }
+
+fn related(state: State) -> Bool { case state { Running(_, enabled, _) -> enabled _ -> False } }
+
+fn invalidate(state: State) -> State {
+  case state { Running(watch, enabled, _) -> Running(watch, enabled, Error(Nil)) _ -> state }
+}
 
 fn find(docs: List(Doc), name: String) -> Result(Doc, Nil) {
   case docs {
@@ -158,7 +167,7 @@ fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
   } }
 }
 
-fn finish(project: Project, changed: String, report: editor.Report) -> Project {
+fn finish(project: Project, changed: String, report: editor.Report, enabled: Bool) -> Project {
   case project { Project(root, docs, _, previous) -> {
     case report { editor.Report(next, outcome) -> {
       let current = case outcome { Ok(_) -> "" Error(editor.Issue(file, _, _, _, _)) -> file }
@@ -168,9 +177,19 @@ fn finish(project: Project, changed: String, report: editor.Report) -> Project {
       } }
       case outcome {
         Ok(_) -> Nil
-        Error(editor.Issue(file, text, line, col, reason)) -> publish(root, docs, file,
-          join(["{\"source\":\"flint\",\"severity\":1,\"range\":", editor_path.range(text, line, col),
-            ",\"message\":", json.quote(reason), "}"]))
+        Error(editor.Issue(file, text, line, col, reason)) -> {
+          let first = case enabled { True -> editor.original(next, file, line, col, reason) False -> editor.None }
+          let extra = case first {
+            editor.None -> ""
+            editor.Original(at, name) -> {
+              let uri = case find(docs, file) { Ok(Doc(_, u, _, _)) -> u _ -> editor_path.encode(path.join(root, file)) }
+              let s = spans.name(spans.read(text), at, name)
+              join([",\"relatedInformation\":[{\"location\":", lsp_query.location(uri, s), ",\"message\":\"First declared here\"}]"])
+            }
+          }
+          publish(root, docs, file, join(["{\"source\":\"flint\",\"severity\":1,\"range\":", editor_path.range(text, line, col),
+            ",\"message\":", json.quote(reason), extra, "}"]))
+        }
       }
       case changed { "" -> Nil _ -> case changed == current {
         True -> Nil False -> publish(root, docs, changed, "")
@@ -279,7 +298,7 @@ type Checked { Checked(Project, Input) }
 
 // Leave a superseding edit for normal dispatch. Keep the accepted documents
 // and the last published cache, dropping only the obsolete continuation.
-fn drive(project: Project, file: String, uri: String, prior: Input, progress: editor.Progress) -> Checked {
+fn drive(project: Project, file: String, uri: String, prior: Input, progress: editor.Progress, enabled: Bool) -> Checked {
   case project { Project(_, docs, _, _) -> {
     let pending = case uri {
       "" -> Error(prior)
@@ -288,14 +307,14 @@ fn drive(project: Project, file: String, uri: String, prior: Input, progress: ed
     case pending {
       Ok(Batch(_, input)) -> Checked(project, input)
       Error(input) -> case progress {
-        editor.More(resume) -> drive(project, file, uri, input, resume())
-        editor.Done(report) -> Checked(finish(project, file, report), input)
+        editor.More(resume) -> drive(project, file, uri, input, resume(), enabled)
+        editor.Done(report) -> Checked(finish(project, file, report, enabled), input)
       }
     }
   } }
 }
 
-fn update(method: String, params: json.Value, projects: List(Project), stdlib: List(syntax.Module)) -> Result(Batch(Project), Nil) {
+fn update(method: String, params: json.Value, projects: List(Project), stdlib: List(syntax.Module), enabled: Bool) -> Result(Batch(Project), Nil) {
   let uri = document_uri(params)
   use absolute <- result.try(editor_path.decode(uri))
   use root <- result.try(discover(path.dirname(absolute), projects))
@@ -323,7 +342,7 @@ fn update(method: String, params: json.Value, projects: List(Project), stdlib: L
       let other = list.fold(projects, [], fn(acc, p) { case p { Project(dir, _, _, _) -> case dir == root {
         True -> acc False -> [p, ..acc]
       } } })
-      case drive(current, file, poll, input, begin(current, stdlib)) {
+      case drive(current, file, poll, input, begin(current, stdlib), enabled) {
         Checked(next, rest) -> Ok(Batch(case changed { [] -> other _ -> [next, ..other] }, rest))
       }
     } }
@@ -334,21 +353,42 @@ fn reject(id: String, code: Int, reason: String) -> Nil {
   send(join(["\"id\":", id, ",\"error\":{\"code\":", int.to_string(code), ",\"message\":", json.quote(reason), "}"]))
 }
 
-fn request(state: State, method: String, params: json.Value, id: String) -> State {
+fn request(state: State, method: String, params: json.Value, id: String, projects: List(Project), stdlib: List(syntax.Module)) -> State {
   case state {
     Fresh -> case method {
       "initialize" -> {
-        send(join(["\"id\":", id, ",\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true}}}"]))
+        send(join(["\"id\":", id, ",\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},",
+          "\"hoverProvider\":true,\"definitionProvider\":true,\"typeDefinitionProvider\":true,\"referencesProvider\":true,",
+          "\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,",
+          "\"callHierarchyProvider\":true,\"foldingRangeProvider\":true}}"]))
         let watch = json.get(params, "capabilities") |> json.get("workspace") |> json.get("didChangeWatchedFiles")
-        case json.get(watch, "dynamicRegistration") { json.BoolValue(True) -> Watching _ -> Running }
+        let diag = json.get(params, "capabilities") |> json.get("textDocument") |> json.get("publishDiagnostics")
+        let enabled = case json.get(diag, "relatedInformation") { json.BoolValue(True) -> True _ -> False }
+        Running(case json.get(watch, "dynamicRegistration") { json.BoolValue(True) -> True _ -> False }, enabled, Error(Nil))
       }
       _ -> { reject(id, -32002, "Server not initialized") Fresh }
     }
     Shutdown -> { reject(id, -32600, "Invalid request") Shutdown }
-    _ -> case method {
+    Running(watch, enabled, cached) -> case method {
       "initialize" -> { reject(id, -32600, "Invalid request") state }
       "shutdown" -> { send(join(["\"id\":", id, ",\"result\":null"])) Shutdown }
-      _ -> { reject(id, -32601, "Method not found") state }
+      _ -> case lsp_query.supported(method) {
+        False -> { reject(id, -32601, "Method not found") state }
+        True -> {
+          let index = case cached {
+            Ok(i) -> i
+            Error(_) -> {
+              let files = list.map(projects, fn(p) { case p { Project(root, _, cache, _) ->
+                lsp_query.Project(editor_path.encode(path.join(root, "src/")), navigation.project(root, cache, stdlib))
+              } })
+              let lib = case link.root() { Ok(root) -> navigation.library(root, stdlib) _ -> [] }
+              lsp_query.Index(files, lib)
+            }
+          }
+          send(join(["\"id\":", id, ",\"result\":", lsp_query.answer(index, method, params)]))
+          Running(watch, enabled, Ok(index))
+        }
+      }
     }
   }
 }
@@ -372,25 +412,25 @@ fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module), inpu
                 _ -> case method {
                   "initialized" -> {
                     case state {
-                      Watching -> send("\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"flint-project\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/flint.toml\"},{\"globPattern\":\"**/src/**/*.fl\"}]}}]}")
+                      Running(True, _, _) -> send("\"id\":\"watch\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"flint-project\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/flint.toml\"},{\"globPattern\":\"**/src/**/*.fl\"}]}}]}")
                       _ -> Nil
                     }
-                    loop(Running, projects, stdlib, start_frame())
+                    loop(Running(False, related(state), Error(Nil)), projects, stdlib, start_frame())
                   }
                   "workspace/didChangeWatchedFiles" -> {
                     let next = list.map(projects, fn(p) {
-                      case drive(p, "", "", start_frame(), begin(p, stdlib)) { Checked(next, _) -> next }
+                      case drive(p, "", "", start_frame(), begin(p, stdlib), related(state)) { Checked(next, _) -> next }
                     })
-                    loop(state, next, stdlib, start_frame())
+                    loop(invalidate(state), next, stdlib, start_frame())
                   }
-                  _ -> case update(method, params, projects, stdlib) {
-                    Ok(Batch(next, rest)) -> loop(state, next, stdlib, rest)
+                  _ -> case update(method, params, projects, stdlib, related(state)) {
+                    Ok(Batch(next, rest)) -> loop(invalidate(state), next, stdlib, rest)
                     Error(_) -> loop(state, projects, stdlib, start_frame())
                   }
                 }
               }
             }
-            _ -> loop(request(state, method, params, id), projects, stdlib, start_frame())
+            _ -> loop(request(state, method, params, id, projects, stdlib), projects, stdlib, start_frame())
           }
         }
         _ -> loop(state, projects, stdlib, start_frame())

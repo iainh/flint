@@ -1,0 +1,125 @@
+import flint/bytes
+import flint/dict
+import flint/key
+import flint/list
+import flint/string
+import lexer
+import syntax
+
+// Source locations are one-based scalar positions. Convert once when a
+// site enters the index. Identifiers and punctuation are ASCII.
+pub type Span { Span(Int, Int, Int, Int) }
+pub type Layout { Layout(Dict(Int, String), Dict(Int, syntax.Loc), Dict(Int, Span), List(Span)) }
+
+pub fn key_at(at: syntax.Loc) -> Int {
+  case at { syntax.Loc(l, c) -> l * 4294967296 + c }
+}
+
+fn units(data: bytes.Bytes, i: Int, left: Int, count: Int) -> Int {
+  case left {
+    0 -> count
+    _ -> case bytes.decode(data, i) {
+      Error(_) -> count
+      Ok(bytes.Rune(r, next)) -> units(data, next, left - 1, count + case r > 65535 { True -> 2 False -> 1 })
+    }
+  }
+}
+
+fn point(rows: Dict(Int, String), at: syntax.Loc, width: Int) -> Span {
+  case at { syntax.Loc(l, c) -> {
+    let start = case dict.get(rows, l) {
+      Ok(row) -> units(bytes.from_string(row), 0, c - 1, 0)
+      _ -> c - 1
+    }
+    Span(l - 1, start, l - 1, start + width)
+  } }
+}
+
+pub fn name(layout: Layout, at: syntax.Loc, text: String) -> Span {
+  case layout { Layout(rows, names, _, _) -> {
+    let loc = case dict.get(names, key_at(at)) { Ok(actual) -> actual _ -> at }
+    let member = list.fold(string.split(text, "."), text, fn(_, part) { part })
+    point(rows, loc, string.byte_length(member))
+  } }
+}
+
+pub fn extent(layout: Layout, at: syntax.Loc, selection: Span) -> Span {
+  case layout { Layout(_, _, ends, _) -> case dict.get(ends, key_at(at)) { Ok(s) -> s _ -> selection } }
+}
+
+fn strip(row: String, i: Int) -> String {
+  case bytes.get_or(bytes.from_string(row), i, -1) {
+    32 -> strip(row, i + 1)
+    9 -> strip(row, i + 1)
+    _ -> case string.slice(row, i, string.byte_length(row) - i) { Ok(s) -> s _ -> "" }
+  }
+}
+
+fn comments(rows: Dict(Int, String), line: Int, tail: String) -> String {
+  case dict.get(rows, line) {
+    Error(_) -> tail
+    Ok(row) -> {
+      let s = strip(row, 0)
+      case string.starts_with(s, "//") {
+        True -> {
+          let text = strip(s, case string.starts_with(s, "///") { True -> 3 False -> 2 })
+          comments(rows, line - 1, case tail { "" -> text _ -> text |> string.concat("\n") |> string.concat(tail) })
+        }
+        False -> case string.starts_with(s, "@") { True -> comments(rows, line - 1, tail) False -> tail }
+      }
+    }
+  }
+}
+
+pub fn docs(layout: Layout, at: syntax.Loc) -> String {
+  case layout { Layout(rows, _, _, _) -> case at { syntax.Loc(l, _) -> comments(rows, l - 1, "") } }
+}
+
+type Open { Open(syntax.Loc, Int, syntax.Loc) }
+// Keep the declaration pending until its opening brace. Nested callbacks
+// in a signature have no name and cannot claim the enclosing range.
+fn scan(ts: lexer.Cursor, layout: Layout, stack: List(Open), pending: Int, start: syntax.Loc) -> Layout {
+  case ts {
+    lexer.Stopped(_) -> layout
+    _ -> case layout { Layout(rows, names, ends, folds) -> {
+      let at = syntax.loc(ts)
+      let next = syntax.rest(ts)
+      case syntax.text(ts) {
+        "{" -> scan(next, layout, [Open(at, pending, start), ..stack], 0, at)
+        "}" -> case stack {
+          [] -> scan(next, layout, [], 0, at)
+          [Open(open, id, begin), ..rest] -> case point(rows, at, 1) { Span(l, _, _, end) -> {
+            let ranges = case point(rows, open, 1) { Span(a, b, _, _) -> case a < l {
+              True -> [Span(a, b, l, end), ..folds] False -> folds
+            } }
+            let closed = case id {
+              0 -> ends
+              _ -> case point(rows, begin, 1) { Span(a, b, _, _) -> dict.insert(ends, id, Span(a, b, l, end)) }
+            }
+            scan(next, Layout(rows, names, closed, ranges), rest, 0, at)
+          } }
+        }
+        "let" -> scan(next, Layout(rows, dict.insert(names, key_at(at), syntax.loc(next)), ends, folds), stack, pending, start)
+        word -> {
+          let decl = case word { "type" -> True "fn" -> syntax.kind(next) == "name" _ -> False }
+          case decl {
+            True -> scan(next, layout, stack, key_at(syntax.loc(next)), at)
+            False -> case syntax.text(next) {
+              "." -> scan(next, Layout(rows, dict.insert(names, key_at(at), syntax.loc(syntax.rest(next))), ends, folds), stack, pending, start)
+              _ -> scan(next, layout, stack, pending, start)
+            }
+          }
+        }
+      }
+    } }
+  }
+}
+
+fn lines(xs: List(String), n: Int, rows: Dict(Int, String)) -> Dict(Int, String) {
+  case xs { [] -> rows [s, ..rest] -> lines(rest, n + 1, dict.insert(rows, n, s)) }
+}
+
+pub fn read(text: String) -> Layout {
+  let rows = lines(string.split(text, "\n"), 1, dict.new(key.int()))
+  scan(lexer.scan(bytes.from_string(text)), Layout(rows, dict.new(key.int()), dict.new(key.int()), []), [], 0, syntax.Loc(1, 1))
+}

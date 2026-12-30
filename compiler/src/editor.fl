@@ -25,7 +25,7 @@ type Parsed { Parsed(String, Result(syntax.Module, String)) }
 type Input { Input(String, String) }
 type Base { Ready(List(Input), Bool, Bool, headers.Index, Dict(String, core.Fun), contracts.Snapshot, specialize.Cache) }
 type Analysis { Analysis(Base, Result(Nil, String)) }
-pub type Cache { Cache(Dict(String, Parsed), Result(Base, Nil)) }
+pub type Cache { Cache(Dict(String, Parsed), Result(Base, Nil), List(source.Source)) }
 pub type Issue { Issue(String, String, Int, Int, String) }
 pub type Report { Report(Cache, Result(Nil, Issue)) }
 // A checkpoint owns only immutable values. Dropping the continuation
@@ -33,7 +33,62 @@ pub type Report { Report(Cache, Result(Nil, Issue)) }
 pub type Progress { Done(Report) More(fn() -> Progress) }
 type Trees { Trees(Dict(String, Parsed), Result(List(syntax.Module), String)) }
 
-pub fn empty() -> Cache { Cache(dict.new(key.string()), Error(Nil)) }
+pub fn empty() -> Cache { Cache(dict.new(key.string()), Error(Nil), []) }
+
+// The checker reports the second declaration. Search its namespace in
+// source order; a conflict with a reserved builtin has no earlier site.
+pub type Original { Original(syntax.Loc, String) None }
+pub fn original(cache: Cache, file: String, line: Int, col: Int, reason: String) -> Original {
+  case cache { Cache(parsed, _, _) -> case dict.get(parsed, file) {
+    Ok(Parsed(_, Ok(syntax.Module(_, _, data, functions)))) -> {
+      let prefix = syntax.diagnostic(file, syntax.Problem(line, col, ""))
+      let first = case string.starts_with(reason, string.concat(prefix, "duplicate type: ")) {
+        True -> list.fold_right(data, None, fn(acc, d) { case d { syntax.Data(at, n, _, _, _) ->
+          case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> acc }
+        } })
+        False -> case string.starts_with(reason, string.concat(prefix, "duplicate declaration: ")) {
+          False -> None
+          True -> {
+            let fs = list.fold_right(functions, None, fn(acc, f) { case f { syntax.Function(at, n, _, _, _, _, _) ->
+              case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> acc }
+            } })
+            list.fold_right(data, fs, fn(acc, d) { case d { syntax.Data(_, _, _, _, vs) ->
+              list.fold_right(vs, acc, fn(out, v) { case v { syntax.Variant(at, n, _) ->
+                case string.ends_with(reason, string.concat(": ", n)) { True -> Original(at, n) False -> out }
+              } })
+            } })
+          }
+        }
+      }
+      case first {
+        Original(syntax.Loc(l, c), _) -> case l == line { True -> case c == col { True -> None False -> first } False -> first }
+        None -> None
+      }
+    }
+    _ -> None
+  } }
+}
+
+// Diagnostics stop at the first error. Navigation also needs the rest of
+// that exact snapshot, including files the checker hasn't reached yet.
+pub type Document { Document(String, String, syntax.Module) }
+pub fn documents(cache: Cache) -> List(Document) {
+  case cache { Cache(parsed, _, files) -> list.fold_right(files, [], fn(acc, file) {
+    case file { source.Source(name, data) -> case bytes.to_string(data) {
+      Error(_) -> acc
+      Ok(text) -> {
+        let tree = case dict.get(parsed, name) { Ok(Parsed(_, t)) -> t _ -> parser.parse(file) }
+        case tree {
+          Ok(m) -> [Document(name, text, m), ..acc]
+          Error(_) -> case string.slice(name, 4, string.byte_length(name) - 7) {
+            Ok(id) -> [Document(name, text, parser.recover(id, data)), ..acc]
+            Error(_) -> acc
+          }
+        }
+      }
+    } }
+  }) }
+}
 
 fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(String, Parsed), rev: List(syntax.Module)) -> Trees {
   case files {
@@ -232,15 +287,15 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
             }
           } })
           let files = merge(disk, open, [])
-          case cached { Cache(old, base) -> case parse(files, old, dict.new(key.string()), []) {
+          case cached { Cache(old, base, _) -> case parse(files, old, dict.new(key.string()), []) {
             Trees(next, trees) -> {
               let library = case dict.get(next, "src/main.fl") {
                 Ok(_) -> False
                 Error(_) -> case dict.get(next, "src/api.fl") { Ok(_) -> True _ -> False }
               }
               let finish = fn(checked) { Done(case checked {
-                Ok(Analysis(updated, outcome)) -> Report(Cache(next, Ok(updated)), result.map_error(outcome, fn(e) { issue(files, manifest, e) }))
-                Error(e) -> Report(Cache(next, base), Error(issue(files, manifest, e)))
+                Ok(Analysis(updated, outcome)) -> Report(Cache(next, Ok(updated), files), result.map_error(outcome, fn(e) { issue(files, manifest, e) }))
+                Error(e) -> Report(Cache(next, base, files), Error(issue(files, manifest, e)))
               }) }
               case trees {
                 Error(e) -> finish(Error(e))

@@ -47,7 +47,7 @@ pub fn scope(name: String, items: List(syntax.Import)) -> Result(Scope, String) 
   imports(Scope(name, dict.new(key.string())), items)
 }
 
-fn resolve(scope: Scope, at: syntax.Loc, name: String) -> Result(String, String) {
+pub fn resolve(scope: Scope, at: syntax.Loc, name: String) -> Result(String, String) {
   case scope { Scope(owner, names) -> case string.split(name, ".") {
     [_] -> Ok(qualify(owner, name))
     [alias, member] -> case dict.get(names, alias) {
