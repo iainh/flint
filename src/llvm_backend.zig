@@ -9,10 +9,6 @@ const Str = m.Str;
 
 pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Target) !Str {
     std.debug.assert(p.stage == .owned);
-    var text = std.Io.Writer.Allocating.init(a);
-    var e = Emitter{ .a = a, .w = &text.writer, .p = p };
-    try e.module(target);
-
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, "build");
     var nonce: [16]u8 = undefined;
@@ -21,7 +17,11 @@ pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Ta
     const file = try cwd.createFile(io, path, .{ .exclusive = true });
     defer cwd.deleteFile(io, path) catch {};
     defer file.close(io);
-    try file.writeStreamingAll(io, text.written());
+    var buffer: [16384]u8 = undefined;
+    var out = file.writerStreaming(io, &buffer);
+    var e = Emitter{ .a = a, .w = &out.interface, .p = p };
+    e.module(target) catch |err| return out.err orelse err;
+    try out.flush();
     const loc = m.Loc{ .path = "llvm", .line = 1, .column = 1 };
     const run = std.process.run(a, io, .{ .argv = &.{ "clang", target.clangArg(), "-x", "ir", "-O2", "-fPIC", "-c", path, "-o", "-" } }) catch |err|
         return d.fail(loc, "cannot run clang: {s}", .{@errorName(err)});
@@ -64,10 +64,13 @@ const Emitter = struct {
             \\declare i64 @fl_tag(i64) readonly nounwind willreturn
             \\
         );
+        var scratch = std.heap.ArenaAllocator.init(e.a);
+        defer scratch.deinit();
         for (e.p.functions, 0..) |f, id| {
-            const general = try ranges.analyze(e.a, f, null);
+            _ = scratch.reset(.retain_capacity);
+            const general = try ranges.analyze(scratch.allocator(), f, null);
             if (@import("countdown.zig").counter(e.p, id)) |counter| {
-                const fast = try ranges.analyze(e.a, f, counter);
+                const fast = try ranges.analyze(scratch.allocator(), f, counter);
                 // A safe decrement alone rarely pays for a second body.
                 // Require a division or remainder that loses its sign work.
                 for (general, fast) |before, after| {

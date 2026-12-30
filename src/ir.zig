@@ -90,7 +90,7 @@ fn countedValues(a: Allocator, f: m.Function, ids: []const usize) !Set {
     return counted;
 }
 
-pub fn verify(a: Allocator, p: m.Program) !void {
+pub fn verify(allocator: Allocator, p: m.Program) !void {
     if (p.types.len < 4) return invalid;
     for (p.types, 0..) |t, i| {
         if ((i <= m.string) != (t.variants.len == 0)) return invalid;
@@ -105,7 +105,12 @@ pub fn verify(a: Allocator, p: m.Program) !void {
         for (f.values) |ty| if (ty >= p.types.len) return invalid;
         for (f.blocks[0].params) |v| if (v >= f.values.len) return invalid;
     }
+    // No data-flow facts cross a function boundary.
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
     for (p.functions) |f| {
+        _ = scratch.reset(.retain_capacity);
         const incoming = try a.alloc(?Set, f.blocks.len);
         @memset(incoming, null);
         incoming[0] = try Set.initEmpty(a, f.values.len);
