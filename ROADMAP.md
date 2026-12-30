@@ -408,6 +408,47 @@ Both [Zig](src/parser.zig) and [Flint](compiler/src/expr.fl) already lower simpl
 - [ ] Extend the interpreter, native backends, both formatters and language servers, Tree-sitter and editor integrations alongside each feature. Check formatting round trips, diagnostics, completion, rename and navigation across aliases, labels and patterns. Test stale interfaces after unsaved edits.
 - [ ] Run the portable corpus in development and release builds on x86-64 and ARM64. Build the migrated compiler with the updated Zig compiler, then rebuild without Zig and compare stages 2 and 3. Run the migrated examples and publish the compatibility matrix with the release. Keep every native exception visible rather than counting skipped tests as passes.
 
+## 0.21.0 · Catch mistakes in Flint programs with `flint lint`
+
+Start with [tiles](examples/tiles/src/main.fl). In a scratch copy, replace the `case` that handles `array.set` with a bare `array.set(pixels, index, colour)` followed by `Board(next, selection, pixels)`. Verify that `flint check` accepts the edit even though it discards the updated pixels and ignores bounds errors. Require **one `discarded_result` warning** at the call, with help explaining how to handle `Ok` and `Error`. Restore the original and verify the warning clears. Build and run the restored example.
+
+Use [Gleam’s conventions](https://gleam.run/documentation/conventions-patterns-and-anti-patterns/) as a source of ideas. Define each rule against Flint’s `.fl` syntax, standard library and native behaviour. Keep formatting in `flint fmt` and language errors in `flint check`. Lint settings must never suppress type, ownership, task or ABI errors.
+
+### 1. Collect diagnostics without building an executable
+
+- [ ] Add `flint lint` and `flint lint --lib` to the [CLI](src/main.zig). Reuse [check-only compilation](src/compiler.zig) for project discovery, import resolution and type checking. Implement `front --lint` for projects the [self-hosted checker](compiler/src/check.fl) supports. Report findings only in project sources, once per source occurrence, regardless of how many callers or specializations use a function. Don’t link or publish build outputs.
+- [ ] Run syntax rules on source declarations. Collect resolved call targets, inferred types and pattern coverage during checking, before lowering loses the distinction between a discarded expression and a binding. Preserve source ranges through pipes and `use`. Skip rules that lack reliable facts after an error. Compare fresh and cached checks.
+- [ ] Give each rule a stable ID, group, default level and explanation. Report the file, range, level, ID, reason and suggested action. Sort by path, source position and ID. Return success for warnings alone and failure for denied findings, invalid configuration or compiler errors. Keep ordinary check and build behaviour unchanged.
+
+### 2. Start with mistakes the checker can identify precisely
+
+| Rule | Default | Report | Leave alone |
+| --- | --- | --- | --- |
+| `discarded_result` | Warn | A non-final, unbound expression of type `Result` | Returned, matched, passed along or explicitly discarded results |
+| `discarded_update` | Warn | A discarded collection returned by `flint/array.set_or_keep` or `flint/dict.insert` | Same-named user functions and updates already covered by `discarded_result` |
+| `unused_import` | Warn | An import or selective binding with no resolved uses | References in signatures, patterns and qualified calls |
+| `wildcard_variant` | Allow | A final `_` standing for one remaining visible constructor of a closed custom type | Open-ended inputs, opaque types, guards and partial payload matches |
+| `missing_annotation` | Allow | Missing parameter or return types on module functions, including inferred public interfaces | Anonymous functions and signatures the compiler already rejects |
+| `unqualified_value_import` | Allow | Selective imports of functions or constants | Types, constructors and module aliases |
+
+- [ ] Test each rule with a triggering example and a similar valid program. Cover shadowing, renamed imports, nested blocks, callback returns and pipelines. For `wildcard_variant`, add a constructor after replacing `_` with an explicit arm and verify the compiler reports the missing case.
+- [ ] Evaluate library panics, check-then-assert, redundant matches and naming conventions separately. Document exceptions before enabling a rule. Require allocation or runtime measurements before recommending a performance rewrite. Don’t infer that a callback is pure or that the runtime can reuse a collection from syntax alone.
+
+### 3. Make lint policy reproducible locally and in CI
+
+- [ ] Support `allow`, `warn` and `deny` for groups and rule IDs in `[lint]` in `flint.toml`. Apply defaults, manifest groups, manifest rules and then command-line overrides in order. Reject unknown names and levels with their location. Document each rule with a `.fl` example, a correction and a reason to allow it.
+- [ ] Test `flint lint --warn pedantic` with the opt-in rules above. Make `flint lint --deny warnings` fail on every enabled warning without enabling allowed rules. Run both commands against the same fixture and check output, exit status and unchanged source files.
+
+### 4. Share findings and safe fixes with editors
+
+- [ ] Publish the same IDs and ranges from both language servers. Recheck unsaved sources, affected callers and manifest changes. Extend [editor tests](tests/lsp.py) to cover stale diagnostics, cancellation, UTF-16 positions and clearing a warning without saving.
+- [ ] Share edits between `flint lint --fix` and editor actions. Start with [unused import removal](src/quickfix.zig) and [inferred annotations](src/refactor.zig) where the type can be written in scope. Skip overlapping edits and edits that lose comments. Recheck proposed changes before writing, refuse stale files and verify a second pass changes nothing. Never guess how to handle an error or silently discard it.
+
+### 5. Validate defaults on real Flint code
+
+- [ ] Run shared fixtures through Zig and the [bootstrap stages](tests/bootstrap.py). Compare IDs, levels, ranges, exit status and fixed sources on supported projects. Test native-only boundaries separately, including `flint lint --lib` on [clock](examples/clock). List unsupported cases explicitly.
+- [ ] Lint the self-hosted compiler, standard library and examples. Report findings by rule, review false positives and narrow noisy rules or keep them opt-in. Compare cold lint time with `flint check` and measure warm edit latency and peak memory on the [editor workloads](bench/editor.md). Publish the results before making warnings a CI gate.
+
 ## What measurements can change
 
 The [design experiments](DESIGN.md#what-the-prototype-must-demonstrate) use other tools and prototypes. They don't measure Flint. The [speed targets](DESIGN.md#7-what-counts-as-ultra-fast), including a private edit to a runnable executable in under 10 ms, are aspirations. **Publishing measurements is a gate. Hitting a particular time isn't.**
