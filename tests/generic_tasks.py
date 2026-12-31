@@ -98,21 +98,17 @@ fn scoped(name: String) -> Result(Array(String), task.RuntimeFailure) {
     let first = task.start(s, fn() { string.append(name, "!") })
     let unused = task.start(s, fn() { parse(Source(name, 42)) })
     task.discard(unused)
-    case task.await(first) {
-      Error(e) -> Error(e)
-      Ok(label) -> {
-        let saved = Module(label)
-        let next = task.start(s, fn() {
-          case saved {
-            Module(text) -> case text == label {
-              True -> array.new(2, text)
-              False -> array.new(0, "")
-            }
-          }
-        })
-        task.await(next)
+    let label = task.await(first)
+    let saved = Module(label)
+    let next = task.start(s, fn() {
+      case saved {
+        Module(text) -> case text == label {
+          True -> array.new(2, text)
+          False -> array.new(0, "")
+        }
       }
-    }
+    })
+    task.await(next)
   })
 }
 @native_only pub fn main() -> Nil {

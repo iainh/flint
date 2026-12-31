@@ -1,0 +1,272 @@
+// DESIGN §17 and src/task_await.zig: rewrite every task.await in a scope
+// body into
+//
+//   case await_status(h) { Ok(v) -> <rest of the body> Error(_) -> abandon() }
+//
+// task_rights.fl confines each await to its own scope callback, so abandon()
+// in tail position leaves only that function. Ownership (live.fl) then
+// drops every live value on the failure path, and src/task_scope.c reads the
+// abandoned flag instead of the placeholder result.
+//
+// A continuation can mention outer names. It never moves under a binding
+// unless it is closed: an await inside a let or case arm with an open
+// continuation first evaluates that construct to Result(_, Nil) and branches
+// on it once, outside the construct.
+import core
+import flint/int
+import flint/list
+import flint/result
+import flint/string
+import syntax
+
+type K { K(fn(core.Expr, Int) -> Result(#(core.Expr, Int), String), Bool, core.Ty) }
+type Fail { Abandon Step }
+
+pub fn rewrite(functions: List(core.Fun)) -> Result(List(core.Fun), String) {
+  list.try_map(functions, fn(f) {
+    let core.Fun(name, params, t, body) = f
+    case scopes(body) {
+      False -> Ok(f)
+      True -> {
+        use #(out, _) <- result.try(walk(module_of(name), body, 0))
+        Ok(core.Fun(name, params, t, out))
+      }
+    }
+  })
+}
+
+fn module_of(name: String) -> String {
+  let parts = string.split(name, ".")
+  string.join(list.take(parts, list.length(parts) - 1), ".")
+}
+
+fn problem(path: String, at: syntax.Loc, message: String) -> String {
+  syntax.diagnostic("src/" <> path <> ".fl", syntax.problem_at(at, message))
+}
+
+fn scopes(e: core.Expr) -> Bool {
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Direct("flint/task.scope", _) -> True
+    core.Direct(_, args) | core.Make(_, args) -> list.any(args, scopes)
+    core.Apply(f, args) -> scopes(f) || list.any(args, scopes)
+    core.Binary(_, x, y) -> scopes(x) || scopes(y)
+    core.Neg(x) -> scopes(x)
+    core.Let(_, v, b) -> scopes(v) || scopes(b)
+    core.Lambda(_, b) -> scopes(b)
+    core.Match(s, arms) -> scopes(s) || list.any(arms, fn(arm) { let core.Arm(_, b) = arm scopes(b) })
+    _ -> False
+  }
+}
+
+// An await inside a nested lambda belongs to another scope body, which
+// walk rewrites first.
+fn has(e: core.Expr) -> Bool {
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Direct("flint/task.await", _) -> True
+    core.Direct(_, args) | core.Make(_, args) -> list.any(args, has)
+    core.Apply(f, args) -> has(f) || list.any(args, has)
+    core.Binary(_, x, y) -> has(x) || has(y)
+    core.Neg(x) -> has(x)
+    core.Let(_, v, b) -> has(v) || has(b)
+    core.Match(s, arms) -> has(s) || list.any(arms, arm_has)
+    _ -> False
+  }
+}
+
+fn arm_has(arm: core.Arm) -> Bool {
+  let core.Arm(_, b) = arm
+  has(b)
+}
+
+fn walk_all(path: String, es: List(core.Expr), n: Int) -> Result(#(List(core.Expr), Int), String) {
+  use #(rev, n) <- result.map(list.try_fold(es, #([], n), fn(acc, e) {
+    let #(done, n) = acc
+    use #(out, n) <- result.map(walk(path, e, n))
+    #([out, ..done], n)
+  }))
+  #(list.reverse(rev), n)
+}
+
+// Rewrite scope bodies bottom-up so an inner scope's awaits are gone before
+// its enclosing body is rewritten.
+fn walk(path: String, e: core.Expr, n: Int) -> Result(#(core.Expr, Int), String) {
+  let core.Expr(at, t, node) = e
+  let rebuild = fn(node) { core.Expr(at, t, node) }
+  case node {
+    core.Direct("flint/task.scope", [core.Expr(lat, lt, core.Lambda(params, body))]) -> {
+      use #(body, n) <- result.try(walk(path, body, n))
+      use #(body, n) <- result.map(case has(body) {
+        False -> Ok(#(body, n))
+        True -> cps(path, body, identity(core.ty(body)), Abandon, n)
+      })
+      #(rebuild(core.Direct("flint/task.scope", [core.Expr(lat, lt, core.Lambda(params, body))])), n)
+    }
+    core.Direct(name, args) -> result.map(walk_all(path, args, n), fn(r) { #(rebuild(core.Direct(name, r.0)), r.1) })
+    core.Make(tag, args) -> result.map(walk_all(path, args, n), fn(r) { #(rebuild(core.Make(tag, r.0)), r.1) })
+    core.Apply(f, args) -> result.map(walk_all(path, [f, ..args], n), fn(r) {
+      case r.0 { [g, ..rest] -> #(rebuild(core.Apply(g, rest)), r.1) [] -> #(e, r.1) }
+    })
+    core.Binary(op, x, y) -> result.map(walk_all(path, [x, y], n), fn(r) {
+      case r.0 { [a, b] -> #(rebuild(core.Binary(op, a, b)), r.1) _ -> #(e, r.1) }
+    })
+    core.Neg(x) -> result.map(walk(path, x, n), fn(r) { #(rebuild(core.Neg(r.0)), r.1) })
+    core.Let(name, v, b) -> {
+      use #(v, n) <- result.try(walk(path, v, n))
+      use #(b, n) <- result.map(walk(path, b, n))
+      #(rebuild(core.Let(name, v, b)), n)
+    }
+    core.Lambda(params, b) -> result.map(walk(path, b, n), fn(r) { #(rebuild(core.Lambda(params, r.0)), r.1) })
+    core.Match(s, arms) -> {
+      use #(s, n) <- result.try(walk(path, s, n))
+      use #(rev, n) <- result.map(list.try_fold(arms, #([], n), fn(acc, arm) {
+        let #(done, n) = acc
+        let core.Arm(p, b) = arm
+        use #(b, n) <- result.map(walk(path, b, n))
+        #([core.Arm(p, b), ..done], n)
+      }))
+      #(rebuild(core.Match(s, list.reverse(rev))), n)
+    }
+    _ -> Ok(#(e, n))
+  }
+}
+
+fn identity(t: core.Ty) -> K {
+  K(fn(v, n) { Ok(#(v, n)) }, True, t)
+}
+
+fn apply(k: K, v: core.Expr, n: Int) -> Result(#(core.Expr, Int), String) {
+  let K(f, _, _) = k
+  f(v, n)
+}
+
+fn nil() -> core.Ty { core.Con("Nil", []) }
+
+fn failure(at: syntax.Loc, t: core.Ty, fail: Fail) -> core.Expr {
+  case fail {
+    Abandon -> core.Expr(at, t, core.Direct("flint/task.abandon", []))
+    Step -> core.Expr(at, t, core.Make(1, [core.Expr(at, nil(), core.Number(0))]))
+  }
+}
+
+// case scrutinee { Ok(bound) -> success Error(_) -> fail }
+fn branch(at: syntax.Loc, scrutinee: core.Expr, bound: String, bound_ty: core.Ty, success: core.Expr, fail: Fail, t: core.Ty) -> core.Expr {
+  core.Expr(at, t, core.Match(scrutinee, [
+    core.Arm(core.Tag(0, [core.Bind(bound, bound_ty)]), success),
+    core.Arm(core.Tag(1, [core.Bind("_", nil())]), failure(at, t, fail)),
+  ]))
+}
+
+// Evaluate a binding construct to Result(_, Nil), then continue outside it.
+fn wrap(path: String, e: core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr, Int), String) {
+  let core.Expr(at, et, _) = e
+  let K(_, _, kt) = k
+  let step = core.Con("Result", [et, nil()])
+  let ok = K(fn(v, n) { Ok(#(core.Expr(at, step, core.Make(0, [v])), n)) }, True, step)
+  use #(inner, n) <- result.try(cps(path, e, ok, Step, n))
+  let t = "0step" <> int.to_string(n)
+  use #(success, n) <- result.map(apply(k, core.Expr(at, et, core.Local(t)), n + 1))
+  #(branch(at, inner, t, et, success, fail, kt), n)
+}
+
+fn cps(path: String, e: core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr, Int), String) {
+  let core.Expr(at, t, node) = e
+  let K(_, closed, kt) = k
+  case has(e) {
+    False -> apply(k, e, n)
+    True -> case node {
+      core.Direct("flint/task.await", args) -> {
+        let v = "0await" <> int.to_string(n)
+        let status = core.Expr(at, core.Con("Result", [t, nil()]), core.Direct("flint/task.await_status", args))
+        use #(success, n) <- result.map(apply(k, core.Expr(at, t, core.Local(v)), n + 1))
+        #(branch(at, status, v, t, success, fail, kt), n)
+      }
+      core.Direct(name, args) -> arguments(path, args, [], fn(vs) { core.Expr(at, t, core.Direct(name, vs)) }, k, fail, n)
+      core.Make(tag, args) -> arguments(path, args, [], fn(vs) { core.Expr(at, t, core.Make(tag, vs)) }, k, fail, n)
+      core.Apply(f, args) -> arguments(path, [f, ..args], [], fn(vs) {
+        case vs { [g, ..rest] -> core.Expr(at, t, core.Apply(g, rest)) [] -> e }
+      }, k, fail, n)
+      core.Binary(op, x, y) -> arguments(path, [x, y], [], fn(vs) {
+        case vs { [a, b] -> core.Expr(at, t, core.Binary(op, a, b)) _ -> e }
+      }, k, fail, n)
+      core.Neg(x) -> arguments(path, [x], [], fn(vs) {
+        case vs { [a] -> core.Expr(at, t, core.Neg(a)) _ -> e }
+      }, k, fail, n)
+      core.Let(name, v, b) -> case closed {
+        False -> wrap(path, e, k, fail, n)
+        True -> case has(v) {
+          False -> {
+            use #(b, n) <- result.map(cps(path, b, k, fail, n))
+            #(core.Expr(at, kt, core.Let(name, v, b)), n)
+          }
+          True -> cps(path, v, K(fn(x, n) {
+            use #(b, n) <- result.map(cps(path, b, k, fail, n))
+            #(core.Expr(at, kt, core.Let(name, x, b)), n)
+          }, False, kt), fail, n)
+        }
+      }
+      core.Match(s, arms) -> case list.any(arms, arm_has), closed {
+        False, _ -> cps(path, s, K(fn(x, n) { apply(k, core.Expr(at, t, core.Match(x, arms)), n) }, False, kt), fail, n)
+        True, False -> wrap(path, e, k, fail, n)
+        True, True -> {
+          use #(rev, n) <- result.try(list.try_fold(arms, #([], n), fn(acc, arm) {
+            let #(done, n) = acc
+            let core.Arm(p, body) = arm
+            use #(body, n) <- result.map(arm_body(path, body, k, fail, n))
+            #([core.Arm(p, body), ..done], n)
+          }))
+          let arms = list.reverse(rev)
+          cps(path, s, K(fn(x, n) { Ok(#(core.Expr(at, kt, core.Match(x, arms)), n)) }, False, kt), fail, n)
+        }
+      }
+      _ -> Error(problem(path, at, "task.await cannot appear here; bind its result with let first"))
+    }
+  }
+}
+
+// check.fl keeps a case guard as the arm's leading let guard$.
+fn arm_body(path: String, body: core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr, Int), String) {
+  case body {
+    core.Expr(at, _, core.Let("guard$", condition, then)) -> case has(condition) {
+      True -> Error(problem(path, at, "task.await cannot appear in a case guard"))
+      False -> {
+        let K(_, _, kt) = k
+        use #(then, n) <- result.map(cps(path, then, k, fail, n))
+        #(core.Expr(at, kt, core.Let("guard$", condition, then)), n)
+      }
+    }
+    _ -> cps(path, body, k, fail, n)
+  }
+}
+
+fn pure(e: core.Expr) -> Bool {
+  case e {
+    core.Expr(_, _, core.Number(_)) | core.Expr(_, _, core.Text(_)) -> True
+    core.Expr(_, _, core.Local(_)) | core.Expr(_, _, core.Global(_)) -> True
+    _ -> False
+  }
+}
+
+// Evaluate operands left to right. Before an operand that can leave, bind
+// every earlier effectful operand so it still runs first.
+fn arguments(path: String, rest: List(core.Expr), done: List(core.Expr), build: fn(List(core.Expr)) -> core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr, Int), String) {
+  let K(_, _, kt) = k
+  case rest {
+    [] -> apply(k, build(list.reverse(done)), n)
+    [x, ..more] -> case list.any(more, has) {
+      False -> cps(path, x, K(fn(v, n) { apply(k, build(list.append(list.reverse(done), [v, ..more])), n) }, False, kt), fail, n)
+      True -> case !has(x) && pure(x) {
+        True -> arguments(path, more, [x, ..done], build, k, fail, n)
+        False -> {
+          let core.Expr(at, xt, _) = x
+          let name = "0arg" <> int.to_string(n)
+          cps(path, x, K(fn(v, n) {
+            use #(tail, n) <- result.map(arguments(path, more, [core.Expr(at, xt, core.Local(name)), ..done], build, k, fail, n))
+            #(core.Expr(at, kt, core.Let(name, v, tail)), n)
+          }, False, kt), fail, n + 1)
+        }
+      }
+    }
+  }
+}

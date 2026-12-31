@@ -129,14 +129,10 @@ fn compute(seed: Int) -> Result(Int, task.RuntimeFailure) {
   task.scope(fn(s) {
     let first = task.start(s, fn() { seed + 3 })
     let sibling = task.start(s, fn() { seed * 2 })
-    case task.await(first) {
-      Error(e) -> { task.discard(sibling) Error(e) }
-      Ok(n) -> {
-        let next = task.start(s, fn() { n * 5 })
-        task.discard(sibling)
-        task.await(next)
-      }
-    }
+    let n = task.await(first)
+    let next = task.start(s, fn() { n * 5 })
+    task.discard(sibling)
+    task.await(next)
   })
 }
 @native_only pub fn main() -> Nil {
@@ -144,6 +140,83 @@ fn compute(seed: Int) -> Result(Int, task.RuntimeFailure) {
 }
 ''')
         self.compare('35\n')
+
+    def test_await_positions(self):
+        # DESIGN §17: await returns the child's value wherever it appears.
+        # Effects before it still run first, and a continuation must keep
+        # seeing outer names even when an arm rebinds them.
+        self.main.write_text('''import flint/io
+import flint/string
+import flint/task
+
+@native_only fn trace(label: String, n: Int) -> Int { io.println(label) n }
+fn pair(a: Int, b: Int) -> Int { a * 100 + b }
+
+@native_only fn positions(flag: Bool) -> Result(#(Int, Int, String), task.RuntimeFailure) {
+  task.scope(fn(s) {
+    let x = 1
+    let h = task.start(s, fn() { 5 })
+    let g = task.start(s, fn() { string.append("ab", "cd") })
+    let k = task.start(s, fn() { 7 })
+    let y = case flag {
+      True -> {
+        let x = 100
+        task.await(h) + x
+      }
+      False -> {
+        task.discard(h)
+        0
+      }
+    }
+    let z = pair(trace("before", 3), task.await(k)) - x
+    #(y + x, z, string.append(task.await(g), "!"))
+  })
+}
+
+// An Error returned normally is data, and nested scopes keep their own
+// awaits: the inner scope runs inside a child and inside the body.
+@native_only fn nested() -> Result(Result(Int, String), task.RuntimeFailure) {
+  task.scope(fn(s) {
+    let outer = task.start(s, fn() {
+      case task.scope(fn(inner) {
+        let a = task.start(inner, fn() { 20 })
+        task.await(a) * 2
+      }) {
+        Ok(n) -> n
+        Error(_) -> -1
+      }
+    })
+    let here = task.scope(fn(inner) {
+      let b = task.start(inner, fn() { 2 })
+      task.await(b)
+    })
+    case here {
+      Ok(n) -> Ok(task.await(outer) + n)
+      Error(_) -> {
+        task.discard(outer)
+        Error("inner failed")
+      }
+    }
+  })
+}
+
+@native_only pub fn main() -> Nil {
+  case positions(True) {
+    Ok(#(y, z, label)) -> { io.println_int(y) io.println_int(z) io.println(label) }
+    Error(_) -> io.println("failed")
+  }
+  case positions(False) {
+    Ok(#(y, _, _)) -> io.println_int(y)
+    Error(_) -> io.println("failed")
+  }
+  case nested() {
+    Ok(Ok(n)) -> io.println_int(n)
+    Ok(Error(e)) -> io.println(e)
+    Error(_) -> io.println("failed")
+  }
+}
+''')
+        self.compare('before\n106\n306\nabcd!\nbefore\n1\n42\n')
 
     def test_worker_placement(self):
         self.main.write_text('''import flint/task
@@ -168,7 +241,7 @@ fn read(x: Int) -> Int { let line = io.read_line() x }
     def test_result_rights(self):
         for name, body in [
             ('double', 'task.discard(h) task.await(h)'),
-            ('missing', 'case flag { True -> task.await(h) False -> Ok(0) }'),
+            ('missing', 'case flag { True -> task.await(h) False -> 0 }'),
             ('capture', '''let other = task.start(s, fn() { task.discard(h) 2 })
     task.await(other)'''),
             ('owner', '''let other = task.start(s, fn() {

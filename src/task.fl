@@ -166,6 +166,12 @@ pub fn try_map_limit(items: List(a), work: fn(a) -> Result(b, e), concurrency: I
 /// Runs `body` with a structured task `Scope`, joining every child task
 /// started on that scope before returning.
 ///
+/// Returns `Ok` with the body's value once every child has finished. If a
+/// child cannot start, or an `await` cannot produce a value, the body stops
+/// at that `await`, the scope joins its children and returns
+/// `Error(TaskFailure(..))`. An `Error` the body returns normally is data:
+/// the scope wraps it in `Ok` like any other value.
+///
 /// Children inside one scope may return different types. Every handle
 /// created with `start` must be consumed exactly once with `await` or
 /// `discard` on every control-flow path.
@@ -176,17 +182,11 @@ pub fn try_map_limit(items: List(a), work: fn(a) -> Result(b, e), concurrency: I
 /// let sum = task.scope(fn(s) {
 ///   let a = task.start(s, fn() { 20 })
 ///   let b = task.start(s, fn() { 22 })
-///   case task.await(a) {
-///     Error(e) -> { task.discard(b) Error(e) }
-///     Ok(x) -> case task.await(b) {
-///       Ok(y) -> Ok(x + y)
-///       Error(e) -> Error(e)
-///     }
-///   }
+///   task.await(a) + task.await(b)
 /// })
 /// assert sum == Ok(42)
 /// ```
-pub fn scope(body: fn(Scope) -> Result(a, TaskFailure)) -> Result(a, TaskFailure) {}
+pub fn scope(body: fn(Scope) -> a) -> Result(a, TaskFailure) {}
 
 /// Starts a child task owned by `owner` and returns its linear `Handle(a)`.
 ///
@@ -206,6 +206,10 @@ pub fn start(owner: Scope, work: fn() -> a) -> Handle(a) {}
 
 /// Waits for `child` to finish and takes its result from its owning scope.
 ///
+/// DESIGN §17: if the child could not produce a value, or a sibling failed,
+/// `await` does not return. The scope body stops here, any live values are
+/// released, and the enclosing `scope` reports the failure after joining.
+///
 /// ```flint
 /// import flint/task
 ///
@@ -215,7 +219,13 @@ pub fn start(owner: Scope, work: fn() -> a) -> Handle(a) {}
 /// })
 /// assert out == Ok(42)
 /// ```
-pub fn await(child: Handle(a)) -> Result(a, TaskFailure) {}
+pub fn await(child: Handle(a)) -> a {}
+
+// src/task_await.zig and compiler/src/task_await.fl rewrite every await in
+// a scope body into a case on await_status. Its Error arm calls abandon in
+// tail position, which marks the body's result as never initialized.
+fn await_status(child: Handle(a)) -> Result(a, Nil) {}
+fn abandon() -> a {}
 
 /// Releases `child` without reading its result.
 ///
@@ -228,7 +238,7 @@ pub fn await(child: Handle(a)) -> Result(a, TaskFailure) {}
 /// let out = task.scope(fn(s) {
 ///   let unused = task.start(s, fn() { 99 })
 ///   task.discard(unused)
-///   Ok(1)
+///   1
 /// })
 /// assert out == Ok(1)
 /// ```

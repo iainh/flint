@@ -756,7 +756,9 @@ const Check = struct {
         const q = try c.resolve(f.mod, loc, name);
         const i = q.mod orelse return .{ .sig = try c.builtin(loc, q.path, q.name) };
         const decl = c.scopes[i].values.get(q.name) orelse return c.d.failWith(loc, "", try c.suggestValue(f.mod, name, q, locals), "unknown name '{s}'", .{name});
-        if (i != f.mod and !decl.public and !std.mem.startsWith(u8, name, m.bit_prefix)) return c.d.failWith(loc, "", try c.privateValueHint(i, q.name), "private declaration '{s}'", .{name});
+        // src/task_await.zig names the private await primitives directly.
+        const internal = std.mem.startsWith(u8, name, m.bit_prefix) or std.mem.startsWith(u8, name, "0:flint/task.");
+        if (i != f.mod and !decl.public and !internal) return c.d.failWith(loc, "", try c.privateValueHint(i, q.name), "private declaration '{s}'", .{name});
         const g = decl.target orelse {
             if (decl.sig.result().args.len == 0) return .{ .sig = decl.sig };
             // Freshen the entire scheme together, including phantom arguments
@@ -2339,8 +2341,10 @@ pub fn lowerResolved(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const
     return run(a, d, modules, null, null, null, null);
 }
 
-fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, focus: ?Str, editor: ?*Editor, reuse: ?[]const bool) ![]const m.Module {
+fn run(a: A, d: *m.Diagnostic, source: []const m.Module, inferred: ?*Inferred, focus: ?Str, editor: ?*Editor, reuse: ?[]const bool) ![]const m.Module {
     std.debug.assert(focus == null or inferred != null);
+    // DESIGN §17: give each task.await its failure exit before inference.
+    const modules = try @import("task_await.zig").rewrite(a, d, source);
     var c = Check{ .a = a, .d = d, .mods = modules, .scopes = try a.alloc(Scope, modules.len), .inferred = inferred };
     const out = try a.alloc(m.Module, modules.len + 1);
     var functions: List(*Function) = .empty;

@@ -37,6 +37,7 @@ import session
 import source
 import specialize
 import syntax
+import task_await
 
 // task.map keeps each parse error as a value. try_map would race to report
 // the fastest failure rather than the first path, unlike project.Snapshot.
@@ -222,6 +223,8 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
       use index <- result.try(contracts.finish(contracts.empty(permits), all, options.lib))
       let contracted = stamp(timed)
       let keep_all = libs != [] || { development && key != "" }
+      // DESIGN §17: give each task.await its failure exit before specializing.
+      use generic <- result.try(task_await.rewrite(generic))
       use functions <- result.try(specialize.run(generic, index, declarations, options.lib, keep_all))
       let specialized = stamp(timed)
       case mode {

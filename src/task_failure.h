@@ -14,6 +14,10 @@ enum {
     FL_TASK_CHILD_RUNTIME_FAILED,
 };
 
+// DESIGN §§17, 21: runtime-facing callbacks report whether they produced
+// a value. FL_ABNORMAL leaves the output untouched and the inputs released.
+typedef enum { FL_OK = 0, FL_ABNORMAL = 1 } FlInvokeStatus;
+
 // TaskFailure(Some(cause), []). Fieldless causes take no detail word.
 static inline Word fl_task_failure(Word cause, Word detail) {
     Word primary = cause == FL_TASK_LAUNCH_FAILED || cause == FL_TASK_WAIT_CAPACITY_FULL

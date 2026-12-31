@@ -221,12 +221,16 @@ void fl_group_wait(FlGroup *g, void *ctx) {
     pthread_mutex_unlock(&lock);
 }
 
-int fl_group_join(FlGroup *g) {
+int fl_group_join_status(FlGroup *g) {
     pthread_mutex_lock(&lock);
     g->closed = 1;
     drain(g, 0, NULL);
-    int success = !fl_group_cancelled(g);
+    int status = g->parent && fl_group_cancelled(g->parent->group) ? FL_GROUP_OUTER_CANCELLED
+                 : atomic_load(&g->cancelled)                     ? FL_GROUP_CANCELLED
+                                                                  : FL_GROUP_OK;
     pthread_mutex_unlock(&lock);
     free(g);
-    return success;
+    return status;
 }
+
+int fl_group_join(FlGroup *g) { return fl_group_join_status(g) == FL_GROUP_OK; }

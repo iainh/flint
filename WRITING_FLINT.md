@@ -1482,16 +1482,7 @@ fn total() -> Result(Int, task.RuntimeFailure) {
   task.scope(fn(s) {
     let sales = task.start(s, fn() { tickets(3) })
     let snacks = task.start(s, fn() { popcorn(2) })
-    case task.await(sales) {
-      Error(reason) -> {
-        task.discard(snacks)
-        Error(reason)
-      }
-      Ok(a) -> case task.await(snacks) {
-        Ok(b) -> Ok(a + b)
-        Error(reason) -> Error(reason)
-      }
-    }
+    task.await(sales) + task.await(snacks)
   })
 }
 
@@ -1509,15 +1500,27 @@ $ flint run
 4600
 ```
 
-`task.scope` gives the two tasks a common lifetime. Both calls to `task.start` happen before the first wait. Each call returns a **handle**. Think of it as a claim ticket for one result. `sales` is the handle for the ticket calculation. We get the actual amount, `3600`, when `task.await(sales)` returns `Ok(3600)`.
+`task.scope` gives the two tasks a common lifetime. Both calls to `task.start` happen before the first wait. Each call returns a **handle**. Think of it as a claim ticket for one result. `sales` is the handle for the ticket calculation. `task.await(sales)` waits for that task and gives us its amount, `3600`.
+
+If a task can’t produce its amount, `task.await` doesn’t return at all. The scope stops running our function there, waits for the other task and returns an `Error`. That’s why `total` returns a `Result` even though the function inside the scope just adds two numbers.
 
 ### Account for both handles
 
-Follow the two paths through the first `case`. If we get the ticket sales, we wait for the popcorn sales and add the two amounts. If we can’t get the ticket sales, we can’t give the manager a total. We call `task.discard(snacks)` because we no longer need that result.
+Suppose the manager only wants the snack sales on Mondays. Replace the last line inside the scope with this `case`, and add a `monday: Bool` parameter to `total`:
 
-**Discarding a result doesn’t stop the task.** The scope still waits for its children before returning. Each path must use each handle exactly once, either with `task.await` or with `task.discard`.
+```flint
+    case monday {
+      True -> {
+        task.discard(sales)
+        task.await(snacks)
+      }
+      False -> task.await(sales) + task.await(snacks)
+    }
+```
 
-Remove `task.discard(snacks)` and run `flint build`. Which path leaves a handle unused? Flint checks the error path even when the example usually succeeds. Restore the line and try `FLINT_WORKERS=1 flint run`. You should still get `4600`.
+On Mondays we call `task.discard(sales)` because we no longer need that result. **Discarding a result doesn’t stop the task.** The scope still waits for its children before returning. Each path must use each handle exactly once, either with `task.await` or with `task.discard`.
+
+Call `total(False)` in `main` and run the program. You should still get `4600`. Now remove `task.discard(sales)` and run `flint build`. Which path leaves a handle unused? Flint checks every path, even one this run never takes. Restore the line and try `FLINT_WORKERS=1 flint run`.
 
 ## Parallel processing
 

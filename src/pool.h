@@ -26,4 +26,9 @@ void fl_group_wait(FlGroup *group, void *ctx);
 // Close admission, drain all children and free the group. 0 means cancelled.
 int fl_group_join(FlGroup *group);
 
+// Like fl_group_join, but tell local from outer cancellation. DESIGN §17:
+// cancellation from an ancestor wins even when a local failure came first.
+enum { FL_GROUP_OK, FL_GROUP_CANCELLED, FL_GROUP_OUTER_CANCELLED };
+int fl_group_join_status(FlGroup *group);
+
 #endif
