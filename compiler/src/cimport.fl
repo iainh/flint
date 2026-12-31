@@ -2,6 +2,7 @@ import flint/bytes
 import flint/dict
 import flint/fs
 import flint/int
+import flint/io
 import flint/list
 import flint/path
 import flint/process
@@ -18,7 +19,7 @@ import syntax
 type Prototype { Prototype(String, syntax.Loc, String, List(String)) }
 type Tree { Tree(String, Int, Dict(String, String), Dict(String, Prototype)) }
 pub type Site { Site(String, String, String, syntax.Loc) }
-pub type Bindings { Bindings(List(syntax.Module), List(String), List(String), List(Site)) }
+pub type Bindings { Bindings(List(syntax.Module), List(Native), List(String), List(Site)) }
 
 fn text(v: json.Value, key: String) -> String {
   case json.get(v, key) { json.Text(s) -> s _ -> "" }
@@ -80,16 +81,402 @@ fn extract(tree: Tree, d: json.Value) -> Tree {
   }
 }
 
-fn clang(root: String, lib: resolve.Library, cross: Bool, flags: List(String)) -> Result(bytes.Bytes, String) {
-  let includes = list.flat_map(lib.headers, fn(h) { ["-include", h] })
-  let search = case root { "" -> [] _ -> ["-working-directory", root] }
-  let args = list.append(search, list.append(includes, ["-I.", "-std=c17", "-x", "c", ..list.append(flags, ["/dev/null"])]))
-  let error = "flint.toml:1:1: clang failed importing c/" <> lib.name <> ": "
+// Build environment, read once per compile. An unset or blank variable keeps
+// the current driver default. CC "" keeps the existing link driver choice.
+pub type Toolchain { Toolchain(clang: String, cc: String, cppflags: String, cflags: String, ldflags: String, pkg_config: String, verbose: Bool, custom: Bool) }
+
+// One section's selected recipe after paths and pkg-config are resolved.
+// Paths are absolute. Legacy units keep -include and the implicit -I.
+pub type Unit { Unit(name: String, legacy: Bool, includes: List(String), sources: List(String), compile: List(String), link: List(String)) }
+
+// A staged C translation unit: generated adapter text or a file on disk,
+// compiled with its owning section's arguments.
+pub type Native { Native(String, String, List(String)) }
+
+// /usr/bin/env -0 separates entries with NUL, so a value containing a
+// newline cannot forge another variable.
+@native_only fn environment() -> List(#(String, String)) {
+  case process.run("/usr/bin/env", ["-0"]) {
+    Ok(process.Output(0, data, _)) -> entries(data, 0, 0, [])
+    _ -> []
+  }
+}
+
+fn entries(data: bytes.Bytes, start: Int, i: Int, acc: List(#(String, String))) -> List(#(String, String)) {
+  case bytes.get_or(data, i, -1) {
+    -1 -> list.reverse(acc)
+    0 -> {
+      let item = result.try(bytes.slice(data, start, i - start), bytes.to_string)
+      let next = case result.try(item, fn(text) { string.split_once(text, "=") }) {
+        Ok(#(key, value)) -> case key {
+          "CLANG" | "CC" | "CPPFLAGS" | "CFLAGS" | "LDFLAGS" | "PKG_CONFIG" -> [#(key, value), ..acc]
+          _ -> acc
+        }
+        Error(_) -> acc
+      }
+      entries(data, i + 1, i + 1, next)
+    }
+    _ -> entries(data, start, i + 1, acc)
+  }
+}
+
+@native_only pub fn toolchain(verbose: Bool) -> Toolchain {
+  let env = environment()
+  let get = fn(name) { string.trim(result.unwrap(list.key_find(env, name), "")) }
+  let or = fn(value, default) { case value { "" -> default _ -> value } }
+  let custom = get("CLANG") != "" || get("CPPFLAGS") != "" || get("CFLAGS") != ""
+  Toolchain(or(get("CLANG"), "clang"), get("CC"), get("CPPFLAGS"), get("CFLAGS"), get("LDFLAGS"), or(get("PKG_CONFIG"), "pkg-config"), verbose, custom)
+}
+
+pub fn quiet(tools: Toolchain) -> Toolchain { Toolchain(..tools, verbose: False) }
+
+// Tool variables name one program. Arguments belong in the flag variables.
+pub fn check_tools(tools: Toolchain) -> Result(Nil, String) {
+  list.try_each([#("CLANG", tools.clang), #("CC", tools.cc), #("PKG_CONFIG", tools.pkg_config)], fn(item) {
+    let #(name, value) = item
+    case split_args(value) {
+      Ok([]) | Ok([_]) -> Ok(Nil)
+      _ -> Error(name <> " must name one program without arguments")
+    }
+  })
+}
+
+@native_only pub fn describe(tools: Toolchain) -> Nil {
+  let shown = fn(name, value, default) { name <> "=" <> value <> case value == default { True -> " (default)" False -> "" } }
+  let cc = case tools.cc { "" -> "CC unset (cc, or the C import driver when C modules are linked)" c -> "CC=" <> c }
+  io.println_error("front: " <> shown("CLANG", tools.clang, "clang") <> " " <> cc
+    <> " " <> shown("PKG_CONFIG", tools.pkg_config, "pkg-config"))
+  list.each([#("CPPFLAGS", tools.cppflags), #("CFLAGS", tools.cflags), #("LDFLAGS", tools.ldflags)], fn(item) {
+    let #(name, value) = item
+    case value { "" -> Nil _ -> io.println_error("front: " <> name <> "=" <> value) }
+  })
+}
+
+fn plain(data: bytes.Bytes, i: Int) -> Bool {
+  let c = bytes.get_or(data, i, -1)
+  case c {
+    -1 -> i > 0
+    _ -> {
+      let ok = { c >= 48 && c <= 57 } || { c >= 65 && c <= 90 } || { c >= 97 && c <= 122 } || list.contains([95, 46, 47, 61, 58, 44, 43, 45, 64, 37], c)
+      ok && plain(data, i + 1)
+    }
+  }
+}
+
+fn quote_arg(arg: String) -> String {
+  case plain(bytes.from_string(arg), 0) { True -> arg False -> "'" <> string.replace(arg, "'", "'\\''") <> "'" }
+}
+
+@native_only pub fn trace(tools: Toolchain, program: String, args: List(String)) -> Nil {
+  case tools.verbose {
+    True -> io.println_error("+ " <> string.join(list.map([program, ..args], quote_arg), " "))
+    False -> Nil
+  }
+}
+
+@native_only pub fn command(tools: Toolchain, program: String, args: List(String)) -> Result(process.Output, String) {
+  trace(tools, program, args)
+  process.run(program, args)
+}
+
+// POSIX shell word splitting without expansion: blanks separate words,
+// single quotes are literal, double quotes accept \" \\ \$ and \`, and an
+// unquoted backslash escapes the next byte. Never run a shell.
+pub fn split_args(text: String) -> Result(List(String), String) {
+  words(bytes.from_string(text), 0, 0, [], False, [])
+}
+
+fn words(data: bytes.Bytes, i: Int, quote: Int, word: List(Int), started: Bool, acc: List(String)) -> Result(List(String), String) {
+  let c = bytes.get_or(data, i, -1)
+  let finish = fn() {
+    case started {
+      False -> Ok(acc)
+      True -> result.map(result.map_error(result.try(bytes.from_list(list.reverse(word)), bytes.to_string), fn(_) { "invalid UTF-8 in arguments" }), fn(w) { [w, ..acc] })
+    }
+  }
+  let blank = c == 32 || c == 9 || c == 10 || c == 13
+  case quote {
+    0 -> case c {
+      -1 -> result.map(finish(), list.reverse)
+      39 | 34 -> words(data, i + 1, c, word, True, acc)
+      92 -> case bytes.get_or(data, i + 1, -1) {
+        -1 -> Error("trailing backslash in arguments")
+        // A backslash-newline pair joins lines, as in sh.
+        10 -> words(data, i + 2, 0, word, started, acc)
+        next -> words(data, i + 2, 0, [next, ..word], True, acc)
+      }
+      _ if blank -> result.try(finish(), fn(next) { words(data, i + 1, 0, [], False, next) })
+      _ -> words(data, i + 1, 0, [c, ..word], True, acc)
+    }
+    _ -> case c {
+      -1 -> Error("unterminated quote in arguments")
+      _ if c == quote -> words(data, i + 1, 0, word, True, acc)
+      92 if quote == 34 -> case bytes.get_or(data, i + 1, -1) {
+        34 | 92 | 36 | 96 -> words(data, i + 2, 34, [bytes.get_or(data, i + 1, 0), ..word], True, acc)
+        10 -> words(data, i + 2, 34, word, True, acc)
+        _ -> words(data, i + 1, 34, [92, ..word], True, acc)
+      }
+      _ -> words(data, i + 1, quote, [c, ..word], True, acc)
+    }
+  }
+}
+
+// Within Flint's ABI: reject target, width, char signedness, output mode
+// and tool-control overrides. Ordinary optimization, warning, include,
+// macro and linker options such as -fuse-ld=mold pass through.
+fn unsupported(arg: String) -> Bool {
+  let exact = ["-m32", "-mx32", "-m16", "-arch", "-target", "-funsigned-char", "-fsigned-char", "-fno-signed-char",
+    "-fno-unsigned-char", "-fshort-enums", "-fshort-wchar", "-c", "-S", "-E", "-o", "-x", "-r", "-shared", "-static",
+    "-static-pie", "-no-pie", "-nopie", "-nostdlib", "-nostartfiles", "-nodefaultlibs", "-fno-pic", "-fno-PIC", "-fno-pie",
+    "-fno-PIE", "-M", "-MM", "-MD", "-MMD", "-MF", "-MT", "-MQ", "-emit-llvm", "-fsyntax-only", "-Xclang", "-Xpreprocessor",
+    "-Xassembler", "-Xlinker", "-isysroot", "-include", "-imacros"]
+  let prefixes = ["@", "-B", "--target", "--sysroot", "-fplugin", "-fpass-plugin", "-specs", "--specs", "--config",
+    "-ccc-", "--driver-mode", "--gcc-toolchain", "--gcc-install-dir", "-mabi=", "-save-temps", "-Wl,-plugin", "-Wl,--plugin",
+    "-Wl,-shared", "-Wl,-r", "-Wl,-m,", "-Wl,-melf"]
+  list.contains(exact, arg) || list.any(prefixes, fn(p) { string.starts_with(arg, p) })
+}
+
+fn variable(name: String, value: String) -> Result(List(String), String) {
+  use args <- result.try(result.map_error(split_args(value), fn(e) { name <> ": " <> e }))
+  case list.find(args, unsupported) {
+    Ok(arg) -> Error(name <> " contains unsupported argument '" <> arg <> "'")
+    Error(_) -> Ok(args)
+  }
+}
+
+// CPPFLAGS and CFLAGS apply to every native C pass, including the import
+// preprocessor. They never reach LLVM IR compilation.
+pub fn compile_flags(tools: Toolchain) -> Result(List(String), String) {
+  use pre <- result.try(variable("CPPFLAGS", tools.cppflags))
+  use post <- result.try(variable("CFLAGS", tools.cflags))
+  Ok(list.append(pre, post))
+}
+
+pub fn link_flags(tools: Toolchain) -> Result(List(String), String) { variable("LDFLAGS", tools.ldflags) }
+
+fn output_text(output: Result(process.Output, String)) -> Result(String, String) {
+  case output {
+    Error(e) -> Error(e)
+    Ok(process.Output(0, out, _)) -> result.map_error(bytes.to_string(out), fn(_) { "invalid UTF-8 in output" })
+    Ok(process.Output(code, _, err)) -> Error(case string.trim(result.unwrap(bytes.to_string(err), "")) {
+      "" -> "exited with " <> int.to_string(code)
+      text -> text
+    })
+  }
+}
+
+// The importer assumes LP64 Linux with the host's plain char. Check the
+// effective driver once when CLANG, CPPFLAGS or CFLAGS could change that.
+@native_only fn abi(tools: Toolchain, flags: List(String)) -> Result(Nil, String) {
+  case tools.custom {
+    False -> Ok(Nil)
+    True -> {
+      use text <- result.try(result.map_error(output_text(command(tools, tools.clang, list.append(flags, ["-dM", "-E", "-x", "c", "/dev/null"]))),
+        fn(e) { "flint.toml:1:1: cannot query " <> tools.clang <> " macros: " <> e }))
+      let lines = string.split(text, "\n")
+      let host = process.host_target()
+      let arm = string.starts_with(host, "aarch64")
+      let required = ["#define __SIZEOF_POINTER__ 8", "#define __SIZEOF_LONG__ 8", "#define __SIZEOF_INT__ 4", "#define __SIZEOF_SHORT__ 2",
+        "#define __SIZEOF_LONG_LONG__ 8", "#define __linux__ 1", case arm { True -> "#define __aarch64__ 1" False -> "#define __x86_64__ 1" }]
+      let missing = list.find(required, fn(line) { !list.contains(lines, line) })
+      let unsigned = list.contains(lines, "#define __CHAR_UNSIGNED__ 1")
+      let problem = case missing, unsigned == arm {
+        Ok(line), _ -> Error("expected " <> string.drop_start(line, 8))
+        Error(_), False -> Error(case arm { True -> "expected unsigned plain char" False -> "expected signed plain char" })
+        Error(_), True -> Ok(Nil)
+      }
+      result.map_error(problem, fn(e) { "flint.toml:1:1: CLANG, CPPFLAGS or CFLAGS do not match the " <> host <> " ABI: " <> e })
+    }
+  }
+}
+
+// Canonical directories come from the kernel, not a tool on PATH.
+@native_only fn real_dir(path: String) -> Result(String, Nil) {
+  case fs.open_dir_at(-100, path, True) {
+    Error(_) -> Error(Nil)
+    Ok(fd) -> {
+      let resolved = fs.absolute_dir(fd)
+      fs.close(fd)
+      result.map_error(resolved, fn(_) { Nil })
+    }
+  }
+}
+
+// A regular file is its canonical directory plus its name. Only a final
+// symlink needs realpath(1) to find its target.
+@native_only fn real_file(file: String) -> Result(String, Nil) {
+  case fs.kind_at(-100, file) {
+    Ok(1) -> result.map(real_dir(path.dirname(file)), fn(dir) { path.join(dir, path.basename(file)) })
+    Ok(2) -> case process.run("realpath", ["-e", "--", file]) {
+      Ok(process.Output(0, out, _)) -> result.map(bytes.to_string(out), string.trim)
+      _ -> Error(Nil)
+    }
+    _ -> Error(Nil)
+  }
+}
+
+// Resolve a manifest-relative path and keep it inside the project, even
+// through symlinks. Only the selected recipe's paths are ever inspected.
+@native_only fn contained(base: String, lib: resolve.Library, field: String, rel: String, dir: Bool) -> Result(String, String) {
+  let kind = case dir { True -> "include directory" False -> "source" }
+  let full = base <> "/" <> rel
+  let found = case dir { True -> real_dir(full) False -> real_file(full) }
+  let fail = fn(problem) { Error(resolve.located(lib, field, "C " <> kind <> " '" <> rel <> "' " <> problem)) }
+  case found {
+    Error(_) -> case fs.kind_at(-100, full) {
+      Ok(0) | Error(_) -> fail("not found")
+      _ -> fail(case dir { True -> "is not a directory" False -> "is not a regular file" })
+    }
+    Ok(resolved) -> case string.starts_with(resolved, base <> "/") {
+      False -> fail("resolves outside the project")
+      True -> case !dir && result.is_ok(fs.entries(resolved)) {
+        True -> fail("is a directory")
+        False -> Ok(resolved)
+      }
+    }
+  }
+}
+
+// Installed metadata may only add include, macro, library path, library
+// and threading arguments. Join a separated -I or -L with its operand.
+fn metadata(words: List(String), cflags: Bool, acc: List(String)) -> Result(List(String), String) {
+  let size = fn(w) { string.byte_length(w) > 2 }
+  case words {
+    [] -> Ok(list.reverse(acc))
+    ["-I", dir, ..rest] if cflags -> metadata(rest, cflags, ["-I" <> dir, ..acc])
+    ["-isystem", dir, ..rest] if cflags -> metadata(rest, cflags, [dir, "-isystem", ..acc])
+    ["-L", dir, ..rest] if !cflags -> metadata(rest, cflags, ["-L" <> dir, ..acc])
+    [w, ..rest] -> {
+      let ok = w == "-pthread" || case cflags {
+        True -> size(w) && { string.starts_with(w, "-I") || string.starts_with(w, "-D") || string.starts_with(w, "-U") }
+        False -> size(w) && { string.starts_with(w, "-L") || string.starts_with(w, "-l") }
+      }
+      case ok { True -> metadata(rest, cflags, [w, ..acc]) False -> Error(w) }
+    }
+  }
+}
+
+@native_only fn discover(tools: Toolchain, lib: resolve.Library, field: String, recipe: resolve.Recipe) -> Result(#(List(String), List(String)), String) {
+  let module = recipe.pkg_config
+  let owner = "pkg-config module '" <> module <> "' for [c." <> lib.name <> "]"
+  case module {
+    "" -> Ok(#([], []))
+    _ -> {
+      let query = fn(args) { output_text(command(tools, tools.pkg_config, list.append(args, [module]))) }
+      let version = fn() { result.map(query(["--modversion"]), fn(v) { " (found " <> string.trim(v) <> ")" }) }
+      let absent = fn(e) { resolve.located(lib, field <> "pkg_config", owner <> " not found: " <> e) }
+      use _ <- result.try(case recipe.min_version {
+        "" -> Ok(Nil)
+        floor -> case query(["--atleast-version=" <> floor]) {
+          Ok(_) -> Ok(Nil)
+          Error(_) -> case version() {
+            Ok(found) -> Error(resolve.located(lib, field <> "min_version", owner <> " is older than " <> floor <> found))
+            Error(e) -> Error(absent(e))
+          }
+        }
+      })
+      let failed = fn(e) { resolve.located(lib, field <> "pkg_config", owner <> " failed: " <> e) }
+      use cflags <- result.try(result.map_error(query(["--cflags"]), failed))
+      use libs <- result.try(result.map_error(query(["--libs"]), failed))
+      case tools.verbose {
+        True -> io.println_error("front: c/" <> lib.name <> " uses pkg-config " <> module <> result.unwrap(version(), " (unknown version)"))
+        False -> Nil
+      }
+      let parse = fn(text, c) {
+        use args <- result.try(result.map_error(split_args(text), failed))
+        result.map_error(metadata(args, c, []), fn(arg) { resolve.located(lib, field <> "pkg_config", owner <> " produced unsupported argument '" <> arg <> "'") })
+      }
+      use compile <- result.try(parse(cflags, True))
+      use link <- result.try(parse(libs, False))
+      Ok(#(compile, link))
+    }
+  }
+}
+
+@native_only fn unit(base: String, tools: Toolchain, choice: resolve.Choice) -> Result(Unit, String) {
+  let resolve.Choice(lib, recipe, provider, reason) = choice
+  let field = case provider { "bundled" -> "bundled." _ -> "" }
+  case tools.verbose {
+    True -> io.println_error("front: c/" <> lib.name <> " provider " <> provider <> " (" <> reason <> ")")
+    False -> Nil
+  }
+  use sources <- result.try(list.try_map(recipe.sources, fn(s) { contained(base, lib, field <> "sources", s, False) }))
+  use dirs <- result.try(list.try_map(recipe.include_dirs, fn(d) { contained(base, lib, field <> "include_dirs", d, True) }))
+  use found <- result.try(discover(tools, lib, field, recipe))
+  let #(cflags, libs) = found
+  let legacy = resolve.legacy(lib)
+  let installed = resolve.installed(choice)
+  // Installed headers never search the project root, so a stray
+  // ./sqlite3.h cannot replace them. A wrapper names its own header.
+  let root = case legacy || installed { True -> [] False -> ["-I" <> base] }
+  let pthread = case list.contains(libs, "-pthread") && !list.contains(cflags, "-pthread") { True -> ["-pthread"] False -> [] }
+  let compile = list.flatten([list.map(dirs, fn(d) { "-I" <> d }), root, list.map(recipe.defines, fn(d) { "-D" <> d }), cflags, pthread])
+  let includes = list.map(lib.headers, fn(h) {
+    case !legacy && installed && sources != [] {
+      False -> h
+      True -> case contained(base, lib, "headers", h, False) { Ok(path) -> path Error(_) -> h }
+    }
+  })
+  Ok(Unit(lib.name, legacy, includes, sources, compile, list.append(libs, list.map(recipe.link, fn(l) { "-l" <> l }))))
+}
+
+// Every resolved argument, for change detection across polls.
+pub fn fingerprint(units: List(Unit)) -> String {
+  string.join(list.map(units, fn(u) {
+    string.join([u.name, case u.legacy { True -> "legacy" False -> "recipe" }, string.join(u.includes, "\t"), string.join(u.sources, "\t"),
+      string.join(u.compile, "\t"), string.join(u.link, "\t")], "\n")
+  }), "\n\n")
+}
+
+// Resolve selected recipes in declaration order. Validate the environment
+// and probe the driver only when the project declares C modules.
+@native_only pub fn prepare(root: String, choices: List(resolve.Choice), tools: Toolchain, cross: Bool) -> Result(List(Unit), String) {
+  case choices {
+    [] -> Ok([])
+    _ -> {
+      // Legacy sections never resolve project paths.
+      let local = list.any(choices, fn(c) { !resolve.legacy(c.lib) })
+      use base <- result.try(case local {
+        False -> Ok("")
+        True -> result.map_error(real_dir(case root { "" -> "." _ -> root }), fn(_) { "flint.toml:1:1: cannot resolve the project directory" })
+      })
+      use flags <- result.try(case cross { True -> Ok([]) False -> result.map_error(compile_flags(tools), fn(e) { "flint.toml:1:1: " <> e }) })
+      use _ <- result.try(case cross { True -> Ok(Nil) False -> abi(tools, flags) })
+      use units <- result.try(list.try_map(choices, fn(choice) { unit(base, tools, choice) }))
+      use _ <- result.try(list.try_fold(list.zip(choices, units), [], fn(seen, item) {
+        let #(choice, u) = item
+        list.try_fold(u.sources, seen, fn(known, file) {
+          case list.key_find(known, file) {
+            Ok(other) -> Error(resolve.located(choice.lib, case choice.provider { "bundled" -> "bundled.sources" _ -> "sources" },
+              "duplicate C source '" <> file <> "' (also in [c." <> other <> "])"))
+            Error(_) -> Ok([#(file, u.name), ..known])
+          }
+        })
+      }))
+      Ok(units)
+    }
+  }
+}
+
+fn clang(root: String, unit: Unit, tools: Toolchain, cross: Bool, flags: List(String)) -> Result(bytes.Bytes, String) {
+  let env = case cross { True -> [] False -> result.unwrap(compile_flags(tools), []) }
+  let includes = list.flat_map(unit.includes, fn(h) { ["-include", h] })
+  let args = case unit.legacy {
+    True -> {
+      let search = case root { "" -> [] _ -> ["-working-directory", root] }
+      list.flatten([search, includes, ["-I.", "-std=c17"], env, ["-x", "c"], flags, ["/dev/null"]])
+    }
+    // -include searches the working directory first. Use / so only the
+    // recipe's search path and the system directories supply headers, as
+    // for the angle includes in the adapter.
+    False -> list.flatten([["-working-directory", "/"], includes, ["-std=c17"], unit.compile, env, ["-x", "c"], flags, ["/dev/null"]])
+  }
+  let error = "flint.toml:1:1: clang failed importing c/" <> unit.name <> ": "
   let output = case cross {
     // As in src/cimport.zig, request a dependency file so Zig doesn't
     // try to cache a nonexistent object after a syntax-only invocation.
     True -> process.run("/usr/bin/env", ["-u", "CPATH", "-u", "C_INCLUDE_PATH", "zig", "cc", "-target", "aarch64-linux-musl", "-O2", "-c", "-MD", "-MF", "/dev/null", ..args])
-    False -> process.run("clang", args)
+    False -> command(tools, tools.clang, args)
   }
   case output {
     Error(e) -> Error(error <> e)
@@ -98,16 +485,35 @@ fn clang(root: String, lib: resolve.Library, cross: Bool, flags: List(String)) -
   }
 }
 
-// Include nested headers and search-path changes, even without a .fl edit.
-@native_only pub fn revision(root: String, libs: List(resolve.Library), cross: Bool) -> Result(List(bytes.Bytes), String) {
-  list.try_map(libs, fn(lib) { clang(root, lib, cross, ["-E", "-frewrite-includes"]) })
+// Every flag a staged C file of this unit receives, after -fPIC -O2.
+fn unit_flags(unit: Unit, tools: Toolchain, cross: Bool) -> List(String) {
+  let env = case cross { True -> [] False -> result.unwrap(compile_flags(tools), []) }
+  list.flatten([case unit.legacy { True -> ["-I."] False -> [] }, unit.compile, env])
 }
 
-fn declarations(root: String, lib: resolve.Library, cross: Bool) -> Result(Dict(String, Prototype), String) {
-  use raw <- result.try(clang(root, lib, cross, ["-fsyntax-only", "-Xclang", "-ast-dump=json"]))
-  let error = "flint.toml:1:1: clang failed importing c/" <> lib.name <> ": "
+// Include nested headers and search-path changes, even without a .fl edit.
+// Selected sources contribute their transitive headers and their bodies.
+// A source that cannot be preprocessed still contributes its bytes, so
+// check never reports implementation errors.
+@native_only pub fn revision(root: String, units: List(Unit), tools: Toolchain, cross: Bool) -> Result(List(bytes.Bytes), String) {
+  let silent = quiet(tools)
+  result.map(list.try_map(units, fn(u) {
+    use header <- result.try(clang(root, u, silent, cross, ["-E", "-frewrite-includes"]))
+    let bodies = list.map(u.sources, fn(file) {
+      case process.run(tools.clang, list.append(unit_flags(u, tools, cross), ["-E", "-frewrite-includes", file])) {
+        Ok(process.Output(0, out, _)) -> out
+        _ -> result.unwrap(fs.read(file), bytes.from_string("missing " <> file))
+      }
+    })
+    Ok([header, ..bodies])
+  }), list.flatten)
+}
+
+fn declarations(root: String, unit: Unit, tools: Toolchain, cross: Bool) -> Result(Dict(String, Prototype), String) {
+  use raw <- result.try(clang(root, unit, tools, cross, ["-fsyntax-only", "-Xclang", "-ast-dump=json"]))
+  let error = "flint.toml:1:1: clang failed importing c/" <> unit.name <> ": "
   use ast <- result.try(result.map_error(result.try(bytes.to_string(raw), json.parse), fn(_) { error <> "cannot read clang AST" }))
-  let char = case process.run("clang", ["-dumpmachine"]) {
+  let char = case process.run(tools.clang, ["-dumpmachine"]) {
     Ok(process.Output(0, target, _)) -> case bytes.to_string(target) { Ok("aarch64" <> _) -> "u8" _ -> "i8" }
     _ -> "i8"
   }
@@ -235,15 +641,23 @@ fn wrapper(base: String, name: String) -> Result(syntax.Module, String) {
   Ok(syntax.Module(name, imports, opaque_types, stubs, docs))
 }
 
-@native_only pub fn load(root: String, base: String, libs: List(resolve.Library), modules: List(syntax.Module), cross: Bool) -> Result(Bindings, String) {
+@native_only pub fn load(root: String, base: String, units: List(Unit), modules: List(syntax.Module), tools: Toolchain, cross: Bool) -> Result(Bindings, String) {
   let needed = list.flat_map(modules, fn(m) { let syntax.Module(_, imports, _, _, _) = m list.map(imports, fn(i) { i.path }) })
   let lookup = list.contains(needed, "flint/lookup")
-  use _ <- result.try(case lookup && !list.any(libs, fn(lib) { lib.name == "sqlite" }) {
-    True -> Error("flint/lookup requires [c.sqlite]") False -> Ok(Nil)
+  let sqlite = list.find(units, fn(u) { u.name == "sqlite" })
+  use _ <- result.try(case lookup, sqlite {
+    True, Error(_) -> Error("flint/lookup requires [c.sqlite]")
+    _, _ -> Ok(Nil)
   })
-  let native = case lookup { True -> ["lookup", "owner", "loopback", "reactor"] False -> [] }
-  let empty = Bindings([], [], list.map(native, fn(n) { path.join(base, "src/" <> n <> ".c") }), [])
-  case libs {
+  // The lookup owner includes sqlite3.h. Compile it with the selected
+  // SQLite recipe unless that recipe still uses the legacy final link.
+  let shims = case lookup { True -> list.map(["lookup", "owner", "loopback", "reactor"], fn(n) { path.join(base, "src/" <> n <> ".c") }) False -> [] }
+  let owner = path.join(base, "src/owner.c")
+  let empty = case sqlite {
+    Ok(u) if lookup && !u.legacy -> Bindings([], [Native("", owner, unit_flags(u, tools, cross))], list.filter(shims, fn(f) { f != owner }), [])
+    _ -> Bindings([], [], shims, [])
+  }
+  case units {
     [] -> Ok(empty)
     _ -> {
       use refs <- result.try(list.try_map(modules, fn(m) {
@@ -254,31 +668,41 @@ fn wrapper(base: String, name: String) -> Result(syntax.Module, String) {
           calls(scope, params([], ps), False, body, acc)
         })))
       }))
-      list.fold(libs, Ok(empty), fn(acc, lib) {
+      list.fold(units, Ok(empty), fn(acc, u) {
         use previous <- result.try(acc)
-        let Bindings(ms, sources, links, locations) = previous
-        use fs <- result.try(declarations(root, lib, cross))
-        let wrapped = list.contains(needed, lib.name) && { lib.name == "sqlite" || lib.name == "raylib" }
+        let Bindings(ms, natives, links, locations) = previous
+        use fs <- result.try(declarations(root, u, tools, cross))
+        let wrapped = list.contains(needed, u.name) && { u.name == "sqlite" || u.name == "raylib" }
         let sql = dict.has_key(fs, "sqlite3_open")
-        let linked = list.contains(lib.link, "sqlite3")
+        // Any selected implementation satisfies lookup: project or bundled
+        // sources, explicit libraries or pkg-config link arguments.
+        let implemented = u.sources != [] || u.link != []
         let window = dict.has_key(fs, "InitWindow")
-        use _ <- result.try(case lib.name {
+        use _ <- result.try(case u.name {
           "sqlite" if { wrapped || lookup } && !sql -> Error("[c.sqlite] must import sqlite3.h")
-          "sqlite" if lookup && !linked -> Error("flint/lookup requires sqlite3 in [c.sqlite] link")
+          "sqlite" if lookup && !implemented -> Error("flint/lookup requires an SQLite implementation in [c.sqlite]: sources, link or pkg_config")
           "raylib" if wrapped && !window -> Error("[c.raylib] must import raylib.h")
           _ -> Ok(Nil)
         })
-        use extra <- result.try(case wrapped { True -> result.map(wrapper(base, lib.name), fn(w) { [w, ..ms] }) False -> Ok(ms) })
+        use extra <- result.try(case wrapped { True -> result.map(wrapper(base, u.name), fn(w) { [w, ..ms] }) False -> Ok(ms) })
         use used <- result.try(list.fold(list.flatten(refs), Ok(Used(dict.new(), [], locations)), fn(prev, call) {
           use state <- result.try(prev)
-          require(lib.name, fs, state, call)
+          require(u.name, fs, state, call)
         }))
         let Used(done, code, sites) = used
-        let m = syntax.Module("c/" <> lib.name, [], [], dict.values(done), "")
-        let includes = list.map(lib.headers, fn(h) { "#include <" <> h <> ">\n" })
-        let next = case code { [] -> sources _ -> [string.join(list.append(includes, code), ""), ..sources] }
-        let inputs = case wrapped { True -> [path.join(base, "src/" <> lib.name <> ".c"), ..links] False -> links }
-        Ok(Bindings([m, ..extra], next, list.append(inputs, list.map(lib.link, fn(l) { "-l" <> l })), sites))
+        let m = syntax.Module("c/" <> u.name, [], [], dict.values(done), "")
+        let includes = list.map(u.includes, fn(h) { case string.starts_with(h, "/") { True -> "#include \"" <> h <> "\"\n" False -> "#include <" <> h <> ">\n" } })
+        let flags = unit_flags(u, tools, cross)
+        let adapter = case code { [] -> [] _ -> [Native(string.join(list.append(includes, code), ""), "", flags)] }
+        let wrapper_file = path.join(base, "src/" <> u.name <> ".c")
+        // Legacy sections keep the wrapper in the final link command.
+        let #(staged, inputs) = case wrapped, u.legacy {
+          True, True -> #([], [wrapper_file, ..links])
+          True, False -> #([Native("", wrapper_file, flags)], links)
+          False, _ -> #([], links)
+        }
+        let objects = list.flatten([natives, adapter, staged, list.map(u.sources, fn(file) { Native("", file, flags) })])
+        Ok(Bindings([m, ..extra], objects, list.append(inputs, u.link), sites))
       })
     }
   }

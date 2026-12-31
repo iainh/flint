@@ -30,7 +30,7 @@ fn stamp(files: List(String)) -> Result(String, Nil) {
 
 @native_only pub fn recipe(base: String, name: String, options: cli.Options, files: List(source.Source)) -> Recipe {
   let probe = "set -eu
-test -z \"${LIBRARY_PATH-}${GCC_EXEC_PREFIX-}${COMPILER_PATH-}${LD_PRELOAD-}${LD_LIBRARY_PATH-}${LD_AUDIT-}${LD_RUN_PATH-}${CPATH-}${C_INCLUDE_PATH-}${DEPENDENCIES_OUTPUT-}${GCC_SPECS-}${SOURCE_DATE_EPOCH-}${LDEMULATION-}${GNUTARGET-}\"
+test -z \"${LIBRARY_PATH-}${GCC_EXEC_PREFIX-}${COMPILER_PATH-}${LD_PRELOAD-}${LD_LIBRARY_PATH-}${LD_AUDIT-}${LD_RUN_PATH-}${CPATH-}${C_INCLUDE_PATH-}${DEPENDENCIES_OUTPUT-}${GCC_SPECS-}${SOURCE_DATE_EPOCH-}${LDEMULATION-}${GNUTARGET-}${CLANG-}${CC-}${CPPFLAGS-}${CFLAGS-}${LDFLAGS-}${PKG_CONFIG-}\"
 for tool in cc ld clang ar as objcopy nm; do
   case $(command -v $tool) in /bin/*|/usr/bin/*) ;; *) exit 1;; esac
 done

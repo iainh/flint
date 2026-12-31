@@ -39,7 +39,7 @@ fn succeeds(tool: String, args: List(String)) -> Bool {
 // shared literals out of that graph. Inline mandatory helpers up front,
 // then optimize ordinary calls within each name-based partition. As in
 // src/llvm_backend.zig, the final link always sees fresh data and runtime.
-fn partitioned(input: String, output: String, inputs: List(String)) -> Bool {
+fn partitioned(clang: String, input: String, output: String, inputs: List(String)) -> Bool {
   let bc = input <> ".bc"
   let data = input <> ".data.bc"
   let globals = input <> ".data.o"
@@ -48,7 +48,7 @@ fn partitioned(input: String, output: String, inputs: List(String)) -> Bool {
   let parts = list.map(["0", "1", "2", "3"], fn(n) { bc <> n })
   let objects = list.map(parts, fn(p) { p <> ".o" })
   let prepared = succeeds("flint-thinlto", [input, data, bc]) || {
-    succeeds("clang", ["-Wno-override-module", "-emit-llvm", "-c", "-Xclang", "-disable-llvm-passes", "-O2", input, "-o", bc])
+    succeeds(clang, ["-Wno-override-module", "-emit-llvm", "-c", "-Xclang", "-disable-llvm-passes", "-O2", input, "-o", bc])
       && succeeds("llvm-extract", ["--rglob=.*", bc, "-o", data])
       && succeeds("llvm-extract", ["--delete", "--rglob=.*", bc, "-o", code])
       && succeeds("opt", ["-passes=always-inline", "-discard-value-names", code, "-o", ready])
@@ -56,8 +56,8 @@ fn partitioned(input: String, output: String, inputs: List(String)) -> Bool {
       && list.all(parts, fn(p) { succeeds("opt", ["-passes=strip-dead-prototypes", "-module-summary", "-module-hash", p, "-o", p <> ".o"]) })
   }
   let ok = prepared
-    && succeeds("clang", ["-fPIC", "-c", data, "-o", globals])
-    && succeeds("clang", ["-fuse-ld=lld", "-Wl,-mllvm=-import-instr-limit=0,--gc-sections",
+    && succeeds(clang, ["-fPIC", "-c", data, "-o", globals])
+    && succeeds(clang, ["-fuse-ld=lld", "-Wl,-mllvm=-import-instr-limit=0,--gc-sections",
       "-Wl,--thinlto-jobs=2,--thinlto-cache-dir=build/.flint-cache,--thinlto-cache-policy=cache_size_bytes=256m",
       "-O2", "-pthread", "-o", output, globals, ..list.append(objects, inputs)])
   list.each([bc, data, globals, code, ready, ..list.append(parts, objects)], fs.remove)
@@ -77,21 +77,36 @@ fn musl() -> List(String) {
 }
 
 // Keep translation units separate: headers in unrelated libraries may
-// define conflicting macros or static helpers. Only adapters search the
-// project for headers. In the final command, -I. would also let ./string.h
-// replace libc's for the runtime and native shims. Always remove staged files.
-fn adapters(dir: String, bindings: cimport.Bindings, cc: String, flags: List(String), run: @native_only fn(List(String), List(String)) -> Result(String, String)) -> Result(String, String) {
-  let cimport.Bindings(_, code, links, _) = bindings
-  let files = list.index_map(code, fn(_, i) { path.join(dir, "c" <> int.to_string(i) <> ".c") })
-  let objects = list.map(files, fn(file) { file <> ".o" })
-  let status = list.try_map(list.zip(files, code), fn(item) {
-    let #(file, text) = item
-    use _ <- result.try(fs.write(file, bytes.from_string(text)))
-    result.map_error(tool(cc, list.append(flags, ["-I.", "-c", file, "-o", file <> ".o"])), fn(e) { "LinkFailed: " <> e })
+// define conflicting macros or static helpers. Each staged file gets only
+// its owning section's arguments; legacy adapters alone search the project
+// with -I. In the final command, -I. would also let ./string.h replace
+// libc's for the runtime and native shims. Number every object so files
+// with the same basename never collide. Always remove staged files.
+fn adapters(dir: String, bindings: cimport.Bindings, cc: String, flags: List(String), tools: cimport.Toolchain, run: @native_only fn(List(String), List(String)) -> Result(String, String)) -> Result(String, String) {
+  let cimport.Bindings(_, natives, links, _) = bindings
+  let staged = list.index_map(natives, fn(native, i) {
+    let cimport.Native(text, file, extra) = native
+    let id = path.join(dir, "c" <> int.to_string(i))
+    case text {
+      "" -> #("", file, id <> "-" <> path.basename(file) <> ".o", text, extra)
+      _ -> #(id <> ".c", id <> ".c", id <> ".c.o", text, extra)
+    }
   })
-  let #(libs, native) = list.partition(links, fn(arg) { string.starts_with(arg, "-l") })
+  let status = list.try_map(staged, fn(item) {
+    let #(written, file, object, text, extra) = item
+    use _ <- result.try(case written { "" -> Ok(Nil) _ -> fs.write(written, bytes.from_string(text)) })
+    cimport.trace(tools, cc, list.flatten([flags, extra, ["-c", file, "-o", object]]))
+    result.map_error(tool(cc, list.flatten([flags, extra, ["-c", file, "-o", object]])), fn(e) { "LinkFailed: " <> e })
+  })
+  let objects = list.map(staged, fn(item) { let #(_, _, object, _, _) = item object })
+  // Objects precede every library, pkg-config argument and -pthread.
+  let #(libs, native) = list.partition(links, fn(arg) { string.starts_with(arg, "-") })
   let outcome = result.try(status, fn(_) { run(list.append(objects, native), libs) })
-  list.each(list.append(files, objects), fs.remove)
+  list.each(staged, fn(item) {
+    let #(written, _, object, _, _) = item
+    case written { "" -> Nil _ -> { fs.remove(written) Nil } }
+    fs.remove(object)
+  })
   outcome
 }
 
@@ -99,7 +114,7 @@ fn dependencies(recipe: build_cache.Recipe, dir: String) -> List(String) {
   case recipe { build_cache.Disabled -> [] _ -> ["-Wl,--dependency-file=" <> dir <> "/link.d"] }
 }
 
-fn compile(base: String, input: String, output: String, large: Bool, cross: Bool, extra: List(String), recipe: build_cache.Recipe, foreign: Bool) -> Result(Nil, String) {
+fn compile(base: String, input: String, output: String, large: Bool, cross: Bool, extra: List(String), recipe: build_cache.Recipe, foreign: Bool, tools: cimport.Toolchain, ldflags: List(String)) -> Result(Nil, String) {
   // compiler/build-runtime.sh packages one relocatable object. As in
   // src/compiler.zig, link it from the toolchain, never from the project.
   let dir = path.join(base, "build")
@@ -118,7 +133,9 @@ fn compile(base: String, input: String, output: String, large: Bool, cross: Bool
   let object = input <> ".o"
   // Missing or incompatible optional LLVM tools leave the original input
   // intact. Report the normal Clang diagnostic if that path fails too.
-  let optimized = !cross && large && extra == [] && partitioned(input, output, inputs)
+  // CC names the link driver. The partitioned path links with Clang and
+  // LLD, so it runs only for the default driver.
+  let optimized = !cross && large && extra == [] && tools.cc == "" && partitioned(tools.clang, input, output, list.append(ldflags, inputs))
   case cross, optimized {
     True, _ -> {
       // Host objects and ThinLTO cache entries have the wrong ABI. Use
@@ -128,16 +145,22 @@ fn compile(base: String, input: String, output: String, large: Bool, cross: Bool
     }
     False, True -> Ok(Nil)
     False, False -> {
-      let helper = packaged && !foreign && succeeds("flint-llvm", [input, object])
+      let helper = packaged && !foreign && tools.clang == "clang" && succeeds("flint-llvm", [input, object])
+      // CFLAGS and CPPFLAGS are C-only. Keep them out of the IR pass.
+      let ir = ["-Wno-override-module", "-fPIC", "-O2", "-c", input, "-o", object]
       use _ <- result.try(case helper {
         True -> Ok(Nil)
-        False -> tool("clang", ["-Wno-override-module", "-fPIC", "-O2", "-c", input, "-o", object])
+        False -> { cimport.trace(tools, tools.clang, ir) tool(tools.clang, ir) }
       })
       // The bootstrap PATH contains only Clang and ld. Fall back only
       // when cc is absent, never after a custom driver rejects the link.
-      let driver = case !foreign && succeeds("/bin/sh", ["-c", "command -v cc"]) { True -> "cc" False -> "clang" }
-      let args = list.append(dependencies(recipe, path.dirname(input)), inputs)
-      result.map_error(tool(driver, ["-pie", "-O2", "-pthread", "-Wl,--gc-sections", "-o", output, object, ..args]), fn(e) { "LinkFailed: " <> e })
+      let driver = case tools.cc {
+        "" -> case !foreign && succeeds("/bin/sh", ["-c", "command -v cc"]) { True -> "cc" False -> tools.clang }
+        custom -> custom
+      }
+      let args = list.flatten([ldflags, ["-pie", "-O2", "-pthread", "-Wl,--gc-sections", "-o", output, object], dependencies(recipe, path.dirname(input)), inputs])
+      cimport.trace(tools, driver, args)
+      result.map_error(tool(driver, args), fn(e) { "LinkFailed: " <> e })
     }
   }
 }
@@ -156,7 +179,8 @@ fn tool(program: String, flags: List(String)) -> Result(Nil, String) {
 // Like src/compiler.zig, stage on the destination filesystem and publish
 // with rename(2). A failed link must not replace a working executable, even
 // when the running compiler is rebuilding itself.
-@native_only pub fn build(base: String, name: String, ir: String, cross: Bool, bindings: cimport.Bindings, validate: @native_only fn() -> Result(Nil, String), recipe: build_cache.Recipe, run: Result(List(String), Nil)) -> Result(String, String) {
+@native_only pub fn build(base: String, name: String, ir: String, cross: Bool, bindings: cimport.Bindings, validate: @native_only fn() -> Result(Nil, String), recipe: build_cache.Recipe, run: Result(List(String), Nil), tools: cimport.Toolchain) -> Result(String, String) {
+  use ldflags <- result.try(case cross { True -> Ok([]) False -> cimport.link_flags(tools) })
   // A concurrent build may already have created build/. Creating the
   // private directory below it checks that the parent is usable either way.
   fs.mkdir("build")
@@ -178,12 +202,12 @@ fn tool(program: String, flags: List(String)) -> Result(Nil, String) {
     Ok(dir) -> {
       let input = path.join(dir, "program.ll")
       let output = path.join(dir, "program")
-      let #(cc, flags) = case cross { True -> #("/usr/bin/env", musl()) False -> #("clang", ["-fPIC", "-O2"]) }
+      let #(cc, flags) = case cross { True -> #("/usr/bin/env", musl()) False -> #(tools.clang, ["-fPIC", "-O2"]) }
       let status = case fs.write(input, bytes.from_string(ir)) {
         Error(e) -> Error(e)
-        Ok(_) -> case adapters(dir, bindings, cc, flags, fn(files, links) {
+        Ok(_) -> case adapters(dir, bindings, cc, flags, tools, fn(files, links) {
           let cimport.Bindings(imports, _, _, _) = bindings
-          result.map(compile(base, input, output, string.byte_length(ir) >= 4 * 1024 * 1024, cross, list.append(files, links), recipe, imports != []), fn(_) { "" })
+          result.map(compile(base, input, output, string.byte_length(ir) >= 4 * 1024 * 1024, cross, list.append(files, links), recipe, imports != [], tools, ldflags), fn(_) { "" })
         }) {
           Error(e) -> Error(e)
           Ok(_) -> projects.publish(fn() {
@@ -282,7 +306,7 @@ fn archive(base: String, dir: String, runtime: String, ir: String, api: exports.
 
 // Inspect the actual relocatable runtime: optimizers can introduce libc
 // references that would bind to a user adapter during the partial link.
-@native_only pub fn library(base: String, name: String, modules: List(syntax.Module), declarations: headers.Index, functions: List(core.Fun), ir: String, header: Bool, bindings: cimport.Bindings, validate: @native_only fn() -> Result(Nil, String), recipe: build_cache.Recipe) -> Result(String, String) {
+@native_only pub fn library(base: String, name: String, modules: List(syntax.Module), declarations: headers.Index, functions: List(core.Fun), ir: String, header: Bool, bindings: cimport.Bindings, validate: @native_only fn() -> Result(Nil, String), recipe: build_cache.Recipe, tools: cimport.Toolchain) -> Result(String, String) {
   let check = ir == ""
   let packaged = case fs.entries_with_suffix(path.join(base, "build"), ".o") {
     Ok(files) -> list.contains(files, "front-library.o")
@@ -307,7 +331,7 @@ fn archive(base: String, dir: String, runtime: String, ir: String, api: exports.
     case check {
       True -> Ok("")
       False -> {
-        use _ <- result.try(adapters(dir, bindings, "clang", ["-O2", "-fPIC"], fn(files, links) { archive(base, dir, object, ir, api, files, list.append(dependencies(recipe, dir), links)) }))
+        use _ <- result.try(adapters(dir, bindings, "clang", ["-O2", "-fPIC"], tools, fn(files, links) { archive(base, dir, object, ir, api, files, list.append(dependencies(recipe, dir), links)) }))
         result.map(projects.publish(fn() {
           use _ <- result.try(validate())
           result.map(publish(dir, name, header), fn(_) { build_cache.save(recipe, dir) })

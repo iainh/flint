@@ -34,7 +34,8 @@ fn source_error(name: String, line: Int, column: Int, message: String) -> String
 fn externals(libs: List(Library), index: Dict(String, State)) -> Result(Dict(String, State), String) {
   case libs {
     [] -> Ok(index)
-    [Library(name, _, _), ..rest] -> {
+    [lib, ..rest] -> {
+      let name = lib.name
       let next = dict.insert(index, string.append("c/", name), Done)
       let wrapper = case name { "sqlite" -> True "raylib" -> True _ -> False }
       case wrapper {
@@ -99,12 +100,33 @@ fn visit(roots: List(syntax.Module), stack: List(Frame), index: Dict(String, Sta
 }
 
 // src/project.zig, Manifest and CSection. Keep headers and links in source
-// order, including repeated libraries on the linker command line.
+// order, including repeated libraries on the linker command line. A recipe
+// is the part a [c.name.bundled] child can replace: everything except the
+// module name and headers. Field lines locate later path and tool errors.
 pub type Manifest { Manifest(String, List(Library)) }
-pub type Library { Library(name: String, headers: List(String), link: List(String)) }
+pub type Recipe { Recipe(sources: List(String), include_dirs: List(String), defines: List(String), link: List(String), pkg_config: String, min_version: String) }
+pub type Library { Library(name: String, headers: List(String), system: Recipe, bundled: Result(Recipe, Nil), provider: String, line: Int, fields: List(#(String, Int))) }
+
+// A legacy section has only headers and link. It keeps the original
+// header lookup, adapter flags and every target that supported it.
+pub fn legacy(lib: Library) -> Bool {
+  let Recipe(sources, dirs, defines, _, pkg, _) = lib.system
+  sources == [] && dirs == [] && defines == [] && pkg == "" && lib.bundled == Error(Nil) && lib.provider == ""
+}
+
+pub fn field_line(lib: Library, field: String) -> Int {
+  result.unwrap(list.key_find(lib.fields, field), lib.line)
+}
+
+pub fn located(lib: Library, field: String, message: String) -> String {
+  issue(field_line(lib, field), message)
+}
+
+fn empty_recipe() -> Recipe { Recipe([], [], [], [], "", "") }
 
 // parseManifest rejects empty names and header lists, but link=[] counts
-// as a definition. Keep the declaration line for deferred header errors.
+// as a definition. Sections are newest first; a bundled child is a
+// separate section until the final pass attaches it to its parent.
 type Section { Section(Int, Bool, Library) }
 type Draft { Draft(String, Bool, List(Section)) }
 
@@ -129,36 +151,135 @@ fn parse(lines: List(String), number: Int, state: Draft) -> Result(Manifest, Str
     }
     [raw, ..rest] -> {
       let line = trim(raw, True)
-      case entry(line, number, state) {
-        Error(message) -> Error(issue(number, message))
-        Ok(next) -> parse(rest, number + 1, next)
+      // A value that opens an array may continue on the following lines.
+      case continued(line) {
+        False -> case entry(line, number, state) {
+          Error(message) -> Error(issue(number, message))
+          Ok(next) -> parse(rest, number + 1, next)
+        }
+        True -> case gather(rest, uncommented(line), 1) {
+          Error(_) -> Error(issue(number, "unterminated array"))
+          Ok(#(joined, used, tail)) -> case entry(joined, number, state) {
+            Error(message) -> Error(issue(number, message))
+            Ok(next) -> parse(tail, number + used, next)
+          }
+        }
       }
     }
   }
 }
 
-// Sections are newest first. Restore source order and let an earlier
-// missing header replace a later error, as in parseManifest's final pass.
+// Only key = [ ... lines continue. Quotes keep '#' and ']' literal.
+fn continued(line: String) -> Bool {
+  case at(line, 0) {
+    -1 | 35 | 91 -> False
+    _ -> case string.find(line, "=") {
+      Error(_) -> False
+      Ok(eq) -> {
+        let start = skip(line, eq + 1, False)
+        case at(line, start) { 91 -> !closed(line, start + 1, 0) _ -> False }
+      }
+    }
+  }
+}
+
+fn closed(text: String, i: Int, quote: Int) -> Bool {
+  let c = at(text, i)
+  case c {
+    -1 -> False
+    _ -> case quote {
+      0 -> case c {
+        35 -> False
+        93 -> True
+        34 | 39 -> closed(text, i + 1, c)
+        _ -> closed(text, i + 1, 0)
+      }
+      _ -> closed(text, i + 1, case c == quote { True -> 0 False -> quote })
+    }
+  }
+}
+
+// Drop a trailing comment outside quotes so joined lines stay one value.
+fn uncommented(line: String) -> String {
+  trim(part(line, 0, comment_at(line, 0, 0)), False)
+}
+
+fn comment_at(text: String, i: Int, quote: Int) -> Int {
+  let c = at(text, i)
+  case c {
+    -1 -> i
+    _ -> case quote {
+      0 -> case c {
+        35 -> i
+        34 | 39 -> comment_at(text, i + 1, c)
+        _ -> comment_at(text, i + 1, 0)
+      }
+      _ -> comment_at(text, i + 1, case c == quote { True -> 0 False -> quote })
+    }
+  }
+}
+
+fn gather(lines: List(String), text: String, used: Int) -> Result(#(String, Int, List(String)), Nil) {
+  case lines {
+    [] -> Error(Nil)
+    [raw, ..rest] -> {
+      let joined = text <> " " <> uncommented(trim(raw, True))
+      let start = case string.find(joined, "=") { Ok(eq) -> skip(joined, eq + 1, False) + 1 _ -> 0 }
+      case closed(joined, start, 0) {
+        True -> Ok(#(joined, used + 1, rest))
+        False -> gather(rest, joined, used + 1)
+      }
+    }
+  }
+}
+
+// Restore source order, attach bundled children and let an earlier
+// section's error replace a later one, as in parseManifest's final pass.
 fn libraries(sections: List(Section)) -> Result(List(Library), String) {
+  let children = list.filter_map(sections, fn(s) { case s { Section(_, True, lib) -> Ok(lib) _ -> Error(Nil) } })
   list.fold(sections, Ok([]), fn(acc, section) {
     case section {
-      Section(n, _, Library(name, [], _)) -> Error(issue(n, "missing headers for [c." |> string.append(name) |> string.append("]")))
-      Section(_, _, lib) -> case acc {
-        Ok(libs) -> Ok([lib, ..libs])
-        Error(_) -> acc
+      Section(_, True, _) -> acc
+      Section(_, False, lib) -> {
+        let child = list.find(children, fn(c) { c.name == lib.name })
+        let attached = case child {
+          Error(_) -> lib
+          Ok(c) -> Library(..lib, bundled: Ok(c.system), fields: list.append(lib.fields, c.fields))
+        }
+        case validate(attached) {
+          Error(e) -> Error(e)
+          Ok(_) -> case acc {
+            Ok(libs) -> Ok([attached, ..libs])
+            Error(_) -> acc
+          }
+        }
       }
     }
   })
 }
 
-fn declared(libs: List(Section), name: String) -> Bool {
-  case libs {
-    [] -> False
-    [Section(_, _, Library(id, _, _)), ..rest] -> case id == name {
-      True -> True
-      False -> declared(rest, name)
-    }
+fn validate(lib: Library) -> Result(Nil, String) {
+  let name = lib.name
+  let Recipe(sources, dirs, _, _, pkg, version) = lib.system
+  let replaced = case lib.bundled { Ok(_) -> True Error(_) -> False }
+  let hollow = case lib.bundled { Ok(Recipe([], [], _, _, _, _)) -> True _ -> False }
+  let checks = [
+    #(lib.headers == [], "", "missing headers for [c." <> name <> "]"),
+    #(version != "" && pkg == "", "min_version", "min_version requires pkg_config"),
+    #(!replaced && lib.provider != "", "provider", "provider requires [c." <> name <> ".bundled]"),
+    #(replaced && sources != [], "sources", "[c." <> name <> "] cannot list sources when [c." <> name <> ".bundled] replaces it"),
+    #(replaced && dirs != [], "include_dirs", "[c." <> name <> "] cannot list include_dirs when [c." <> name <> ".bundled] replaces it"),
+    #(hollow, "bundled", "[c." <> name <> ".bundled] requires sources or include_dirs"),
+  ]
+  case list.find(checks, fn(c) { let #(bad, _, _) = c bad }) {
+    Ok(#(_, "", message)) -> Error(issue(lib.line, message))
+    Ok(#(_, field, message)) -> Error(located(lib, field, message))
+    Error(_) -> Ok(Nil)
   }
+}
+
+fn find_section(libs: List(Section), name: String, child: Bool) -> Bool {
+  list.any(libs, fn(s) { case s { Section(_, kind, lib) -> kind == child && lib.name == name } })
 }
 
 fn entry(line: String, n: Int, state: Draft) -> Result(Draft, String) {
@@ -166,11 +287,17 @@ fn entry(line: String, n: Int, state: Draft) -> Result(Draft, String) {
     -1 -> Ok(state)
     35 -> Ok(state)
     91 -> {
-      use id <- result.try(section_name(line))
+      use header <- result.try(section_name(line))
+      let #(id, child) = header
       case state {
-        Draft(name, version, libs) -> case declared(libs, id) {
-          True -> Error("duplicate [c." |> string.append(id) |> string.append("]"))
-          False -> Ok(Draft(name, version, [Section(n, False, Library(id, [], [])), ..libs]))
+        Draft(name, version, libs) -> case find_section(libs, id, child), child {
+          True, False -> Error("duplicate [c." <> id <> "]")
+          True, True -> Error("duplicate [c." <> id <> ".bundled]")
+          False, True -> case find_section(libs, id, False) {
+            False -> Error("[c." <> id <> ".bundled] requires an earlier [c." <> id <> "]")
+            True -> Ok(Draft(name, version, [Section(n, True, Library(id, [], empty_recipe(), Error(Nil), "", n, [#("bundled", n)])), ..libs]))
+          }
+          False, False -> Ok(Draft(name, version, [Section(n, False, Library(id, [], empty_recipe(), Error(Nil), "", n, [])), ..libs]))
         }
       }
     }
@@ -182,7 +309,7 @@ fn entry(line: String, n: Int, state: Draft) -> Result(Draft, String) {
         case state {
           Draft(name, version, []) -> project(field, value, name, version)
           Draft(name, version, [lib, ..rest]) -> {
-            use updated <- result.try(dependency(field, value, lib))
+            use updated <- result.try(dependency(field, value, n, lib))
             Ok(Draft(name, version, [updated, ..rest]))
           }
         }
@@ -191,7 +318,7 @@ fn entry(line: String, n: Int, state: Draft) -> Result(Draft, String) {
   }
 }
 
-fn section_name(line: String) -> Result(String, String) {
+fn section_name(line: String) -> Result(#(String, Bool), String) {
   case string.find(line, "]") {
     Error(_) -> Error("unterminated section")
     Ok(end) -> {
@@ -202,9 +329,13 @@ fn section_name(line: String) -> Result(String, String) {
       case valid {
         False -> Error("expected [c.name]")
         True -> {
-          let id = part(line, 3, end)
+          let raw = part(line, 3, end)
+          let #(id, child) = case string.ends_with(raw, ".bundled") {
+            True -> #(part(raw, 0, string.byte_length(raw) - 8), True)
+            False -> #(raw, False)
+          }
           case allowed(id, 0, Module) {
-            True -> Ok(id)
+            True -> Ok(#(id, child))
             False -> Error("invalid C module name")
           }
         }
@@ -217,58 +348,200 @@ fn duplicate(field: String) -> String {
   "unknown or duplicate key '" |> string.append(field) |> string.append("'")
 }
 
-fn project(field: String, value: String, name: String, version: Bool) -> Result(Draft, String) {
+fn scalar(value: String) -> Result(String, String) {
   case string.byte_length(value) < 2 {
     True -> Error("expected quoted string")
     False -> {
       use end <- result.try(quoted(value, 0))
       case finished(value, end + 1) {
         False -> Error("unexpected text after value")
-        True -> case field {
-          "name" -> case name {
-            "" -> {
-              let id = part(value, 1, end)
-              case valid_project_name(id) {
-                True -> Ok(Draft(id, version, []))
-                False -> Error("invalid project name")
-              }
-            }
-            _ -> Error(duplicate(field))
-          }
-          "version" -> case version {
-            True -> Error(duplicate(field))
-            False -> Ok(Draft(name, True, []))
-          }
-          _ -> Error(duplicate(field))
-        }
+        True -> Ok(part(value, 1, end))
       }
     }
   }
 }
 
-fn dependency(field: String, value: String, lib: Section) -> Result(Section, String) {
-  case lib {
-    Section(n, linked, Library(name, headers, links)) -> case field {
-      "headers" -> case headers {
-        [] -> {
-          use values <- result.try(strings(value, Header))
-          case values {
-            [] -> Error("expected at least one C header")
-            _ -> Ok(Section(n, linked, Library(name, values, links)))
-          }
-        }
-        _ -> Error(duplicate(field))
-      }
-      "link" -> case linked {
-        True -> Error(duplicate(field))
-        False -> {
-          use values <- result.try(strings(value, Link))
-          Ok(Section(n, True, Library(name, headers, values)))
-        }
+fn project(field: String, value: String, name: String, version: Bool) -> Result(Draft, String) {
+  use text <- result.try(scalar(value))
+  case field {
+    "name" -> case name {
+      "" -> case valid_project_name(text) {
+        True -> Ok(Draft(text, version, []))
+        False -> Error("invalid project name")
       }
       _ -> Error(duplicate(field))
     }
+    "version" -> case version {
+      True -> Error(duplicate(field))
+      False -> Ok(Draft(name, True, []))
+    }
+    _ -> Error(duplicate(field))
   }
+}
+
+// A bundled child accepts only the replaceable recipe fields. The parent
+// also owns headers, the installed module and the default provider.
+fn dependency(field: String, value: String, n: Int, section: Section) -> Result(Section, String) {
+  let Section(start, child, lib) = section
+  let key = case child { True -> "bundled." <> field False -> field }
+  let common = case field { "sources" | "include_dirs" | "defines" | "link" -> True _ -> False }
+  let parent_only = case field { "headers" | "pkg_config" | "min_version" | "provider" -> True _ -> False }
+  let repeated = case list.key_find(lib.fields, key) { Ok(_) -> True Error(_) -> False }
+  case !repeated && { common || { parent_only && !child } } {
+    False -> Error(duplicate(field))
+    True -> {
+      let r = lib.system
+      use updated <- result.try(case field {
+        "headers" -> {
+          use values <- result.try(strings(value, Header))
+          case values {
+            [] -> Error("expected at least one C header")
+            _ -> Ok(Library(..lib, headers: values))
+          }
+        }
+        "link" -> result.map(strings(value, Link), fn(values) { Library(..lib, system: Recipe(..r, link: values)) })
+        "sources" -> result.map(paths(value, True), fn(values) { Library(..lib, system: Recipe(..r, sources: values)) })
+        "include_dirs" -> result.map(paths(value, False), fn(values) { Library(..lib, system: Recipe(..r, include_dirs: values)) })
+        "defines" -> result.map(defines(value), fn(values) { Library(..lib, system: Recipe(..r, defines: values)) })
+        "pkg_config" -> {
+          use text <- result.try(scalar(value))
+          case at(text, 0) != 45 && allowed(text, 0, Package) {
+            True -> Ok(Library(..lib, system: Recipe(..r, pkg_config: text)))
+            False -> Error("invalid pkg-config module '" <> text <> "'")
+          }
+        }
+        "min_version" -> {
+          use text <- result.try(scalar(value))
+          case at(text, 0) != 45 && allowed(text, 0, Package) {
+            True -> Ok(Library(..lib, system: Recipe(..r, min_version: text)))
+            False -> Error("invalid min_version '" <> text <> "'")
+          }
+        }
+        _ -> {
+          use text <- result.try(scalar(value))
+          case text {
+            "system" | "bundled" -> Ok(Library(..lib, provider: text))
+            _ -> Error("provider must be \"system\" or \"bundled\"")
+          }
+        }
+      })
+      Ok(Section(start, child, Library(..updated, fields: [#(key, n), ..updated.fields])))
+    }
+  }
+}
+
+// Paths stay relative to the manifest. Containment through symlinks is
+// checked only for the selected recipe, after provider selection.
+fn paths(value: String, source: Bool) -> Result(List(String), String) {
+  use values <- result.try(strings(value, Header))
+  use _ <- result.try(list.try_each(values, fn(p) {
+    let parts = string.split(p, "/")
+    case string.starts_with(p, "/") || list.contains(parts, "..") || list.contains(parts, "") {
+      True -> Error("invalid C path '" <> p <> "'")
+      False -> case source && !string.ends_with(p, ".c") {
+        True -> Error("C source '" <> p <> "' must be a .c file")
+        False -> Ok(Nil)
+      }
+    }
+  }))
+  unique_values(values, fn(p) { p }, "duplicate C path '")
+}
+
+fn defines(value: String) -> Result(List(String), String) {
+  use values <- result.try(strings(value, Raw))
+  use _ <- result.try(list.try_each(values, fn(d) {
+    case identifier(macro_name(d), 0) {
+      True -> Ok(Nil)
+      False -> Error("invalid C define '" <> d <> "'")
+    }
+  }))
+  unique_values(values, macro_name, "duplicate C define '")
+}
+
+pub fn macro_name(define: String) -> String {
+  case string.split_once(define, "=") { Ok(#(name, _)) -> name Error(_) -> define }
+}
+
+fn unique_values(values: List(String), key: fn(String) -> String, message: String) -> Result(List(String), String) {
+  use _ <- result.try(list.try_fold(values, [], fn(seen, v) {
+    case list.contains(seen, key(v)) {
+      True -> Error(message <> key(v) <> "'")
+      False -> Ok([key(v), ..seen])
+    }
+  }))
+  Ok(values)
+}
+
+fn identifier(text: String, i: Int) -> Bool {
+  let c = at(text, i)
+  case c {
+    -1 -> i > 0
+    95 -> identifier(text, i + 1)
+    _ -> case between(c, 65, 90) || between(c, 97, 122) || { i > 0 && between(c, 48, 57) } {
+      True -> identifier(text, i + 1)
+      False -> False
+    }
+  }
+}
+
+// Phase 3 selection. Validate every override against the declared
+// modules, then choose exactly one recipe per section before any path is
+// resolved or tool runs. Never fall back after a later failure.
+pub type Choice { Choice(lib: Library, recipe: Recipe, provider: String, reason: String) }
+
+pub fn installed(choice: Choice) -> Bool {
+  choice.provider == "system" || choice.recipe.pkg_config != ""
+}
+
+pub fn select(config: Manifest, system_libs: Bool, overrides: List(#(String, String))) -> Result(List(Choice), String) {
+  let Manifest(_, libs) = config
+  use _ <- result.try(list.try_fold(overrides, [], fn(seen, item) {
+    let #(name, value) = item
+    case list.contains(seen, name) {
+      True -> Error("--c-provider names " <> name <> " more than once")
+      False -> case list.find(libs, fn(lib) { lib.name == name }) {
+        Error(_) -> Error("--c-provider: unknown C module '" <> name <> "'")
+        Ok(lib) -> case lib.bundled, system_libs && value == "bundled" {
+          Error(_), _ -> Error("--c-provider: [c." <> name <> "] is fixed project code without [c." <> name <> ".bundled]")
+          Ok(_), True -> Error("--system-libs conflicts with --c-provider " <> name <> "=bundled")
+          Ok(_), False -> Ok([name, ..seen])
+        }
+      }
+    }
+  }))
+  let choices = list.map(libs, fn(lib) {
+    case lib.bundled {
+      Error(_) -> Choice(lib, lib.system, "fixed", "no [c." <> lib.name <> ".bundled]")
+      Ok(bundled) -> {
+        let #(provider, reason) = case system_libs, list.key_find(overrides, lib.name) {
+          True, _ -> #("system", "--system-libs")
+          False, Ok(value) -> #(value, "--c-provider")
+          False, Error(_) -> case lib.provider {
+            "" -> #("system", "default")
+            value -> #(value, "manifest provider")
+          }
+        }
+        case provider {
+          "bundled" -> Choice(lib, bundled, provider, reason)
+          _ -> Choice(lib, lib.system, provider, reason)
+        }
+      }
+    }
+  })
+  // Bundled code and an installed copy of the same module would both
+  // define its symbols in one executable.
+  use _ <- result.try(list.try_each(choices, fn(choice) {
+    let module = choice.lib.system.pkg_config
+    case choice.provider == "bundled" && module != "" {
+      False -> Ok(Nil)
+      True -> case list.find(choices, fn(other) { other.recipe.pkg_config == module }) {
+        Error(_) -> Ok(Nil)
+        Ok(other) -> Error(located(other.lib, "pkg_config", "[c." <> other.lib.name <> "] requests installed pkg-config module '"
+          <> module <> "' while [c." <> choice.lib.name <> "] selects its bundled copy"))
+      }
+    }
+  }))
+  Ok(choices)
 }
 
 // src/project.zig, strings. Scan by byte offset so long arrays don't copy
@@ -313,7 +586,7 @@ fn items(text: String, i: Int, kind: Kind, values: List(String)) -> Result(List(
   }
 }
 
-type Kind { Project Module Header Link }
+type Kind { Project Module Header Link Package Raw }
 
 fn between(c: Int, low: Int, high: Int) -> Bool {
   case c < low { True -> False False -> c <= high }
@@ -356,12 +629,13 @@ fn allowed(text: String, i: Int, kind: Kind) -> Bool {
   let c = at(text, i)
   case c {
     -1 -> i > 0
+    _ if kind == Raw -> allowed(text, i + 1, kind)
     _ -> {
       let valid = case c {
         95 -> case kind { Project -> i > 0 _ -> True }
         45 -> case kind { Module -> False _ -> i > 0 }
-        43 -> case kind { Header -> True Link -> True _ -> False }
-        46 -> case kind { Header -> True Link -> True _ -> False }
+        43 -> case kind { Header -> True Link -> True Package -> True _ -> False }
+        46 -> case kind { Header -> True Link -> True Package -> True _ -> False }
         32 -> case kind { Header -> True _ -> False }
         47 -> case kind { Header -> True _ -> False }
         _ -> case between(c, 48, 57) {

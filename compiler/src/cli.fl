@@ -7,6 +7,7 @@ import flint/string
 
 // The original --build spelling and the project CLI share the same driver.
 // Stop parsing at run's separator: even an empty argument is significant.
+// --verbose, --system-libs and --c-provider select and report C recipes.
 pub type Options {
   Options(
     timed: Bool,
@@ -18,12 +19,17 @@ pub type Options {
     check: Bool,
     format: diagnostics.Format,
     color: diagnostics.Color,
+    verbose: Bool,
+    system_libs: Bool,
+    providers: List(#(String, String)),
   )
 }
 
 pub fn defaults() -> Options {
-  Options(False, False, False, False, False, False, False, diagnostics.Human, diagnostics.Auto)
+  Options(False, False, False, False, False, False, False, diagnostics.Human, diagnostics.Auto, False, False, [])
 }
+
+fn c_flags() -> String { " [--verbose] [--system-libs] [--c-provider <name>=system|bundled]" }
 
 pub fn help(command: String) -> String {
   let diag = " [--format human|compact|json] [--color auto|always|never]"
@@ -31,10 +37,10 @@ pub fn help(command: String) -> String {
     "new" -> " <path> [--bin|--lib] [--name <name>] [--vcs git|none]"
     "init" -> " [path] [--bin|--lib] [--name <name>] [--vcs git|none]"
     "fmt" -> " [--check]" <> diag
-    "build" -> " [--release] [--target " <> process.host_target() <> "|aarch64-linux-musl] [--lib [--header]] [--timings]" <> diag
-    "run" -> " [--release]" <> diag <> " [-- args...]"
-    "watch" -> " [--stdio] [--lib [--header]]" <> diag
-    "check" -> " [--lib]" <> diag
+    "build" -> " [--release] [--target " <> process.host_target() <> "|aarch64-linux-musl] [--lib [--header]] [--timings]" <> c_flags() <> diag
+    "run" -> " [--release]" <> c_flags() <> diag <> " [-- args...]"
+    "watch" -> " [--stdio] [--lib [--header]]" <> c_flags() <> diag
+    "check" -> " [--lib]" <> c_flags() <> diag
     "editor" -> " [--lib]"
     "clean" | "interpret" | "core" | "owned" -> diag
     "" -> "<command> [options]\n\n  new init fmt check build run clean watch editor lsp interpret core owned\n  --serial --parallel --tokens --tree --llvm\n\nUse 'front <command> --help' for usage or 'front --version' for the compiler version."
@@ -65,17 +71,18 @@ fn split_run_acc(flags: List(String), before: List(String)) -> #(List(String), L
 
 pub fn options(command: String, flags: List(String)) -> Result(Options, Nil) {
   let diag = ["--format", "--color"]
+  let c = ["--verbose", "--system-libs", "--c-provider", ..diag]
   let allowed = case command {
-    "build" -> ["--release", "--lib", "--header", "--timings", "--target", ..diag]
-    "watch" -> ["--stdio", "--lib", "--header", ..diag]
+    "build" -> ["--release", "--lib", "--header", "--timings", "--target", ..c]
+    "watch" -> ["--stdio", "--lib", "--header", ..c]
     "editor" -> ["--lib"]
-    "check" -> ["--lib", ..diag]
-    "run" -> ["--release", ..diag]
+    "check" -> ["--lib", ..c]
+    "run" -> ["--release", ..c]
     "fmt" -> ["--check", ..diag]
     "clean" | "interpret" | "core" | "owned" | "llvm" -> diag
     _ -> []
   }
-  parse(flags, allowed, [], "", diagnostics.Human, diagnostics.Auto)
+  parse(flags, allowed, [], "", diagnostics.Human, diagnostics.Auto, [])
 }
 
 fn parse(
@@ -85,8 +92,10 @@ fn parse(
   target: String,
   format: diagnostics.Format,
   color: diagnostics.Color,
+  providers: List(#(String, String)),
 ) -> Result(Options, Nil) {
   let has = fn(flag) { list.any(seen, fn(x) { x == flag }) }
+  let choose = list.contains(allowed, "--c-provider")
   case flags {
     [] -> {
       let lib = has("--lib")
@@ -94,42 +103,47 @@ fn parse(
       let cross = target == "aarch64-linux-musl"
       case header && !lib || { cross && { !has("--release") || lib } } {
         True -> Error(Nil)
-        False -> Ok(Options(has("--timings"), cross, lib, header, has("--stdio"), has("--release"), has("--check"), format, color))
+        False -> Ok(Options(has("--timings"), cross, lib, header, has("--stdio"), has("--release"), has("--check"), format, color, has("--verbose"), has("--system-libs"), list.reverse(providers)))
       }
     }
     ["--format=" <> value, ..rest] -> case !has("--format") && list.any(allowed, fn(x) { x == "--format" }) {
       False -> Error(Nil)
       True -> {
         use next <- result.try(diagnostics.parse_format(value))
-        parse(rest, allowed, ["--format", ..seen], target, next, color)
+        parse(rest, allowed, ["--format", ..seen], target, next, color, providers)
       }
     }
     ["--color=" <> value, ..rest] -> case !has("--color") && list.any(allowed, fn(x) { x == "--color" }) {
       False -> Error(Nil)
       True -> {
         use next <- result.try(diagnostics.parse_color(value))
-        parse(rest, allowed, ["--color", ..seen], target, format, next)
+        parse(rest, allowed, ["--color", ..seen], target, format, next, providers)
       }
     }
-    [flag, ..rest] -> case !has(flag) && list.any(allowed, fn(x) { x == flag }) {
+    // The manifest check reports unknown, fixed and repeated module names.
+    ["--c-provider", value, ..more] if choose -> case string.split_once(value, "=") {
+      Ok(#(name, choice)) if name != "" && { choice == "system" || choice == "bundled" } -> parse(more, allowed, seen, target, format, color, [#(name, choice), ..providers])
+      _ -> Error(Nil)
+    }
+    [flag, ..rest] -> case flag != "--c-provider" && !has(flag) && list.any(allowed, fn(x) { x == flag }) {
       False -> Error(Nil)
       True -> case flag, rest {
         "--target", [value, ..more] -> case value == process.host_target() || value == "aarch64-linux-musl" {
-          True -> parse(more, allowed, [flag, ..seen], value, format, color)
+          True -> parse(more, allowed, [flag, ..seen], value, format, color, providers)
           False -> Error(Nil)
         }
         "--target", [] -> Error(Nil)
         "--format", [value, ..more] -> {
           use next <- result.try(diagnostics.parse_format(value))
-          parse(more, allowed, [flag, ..seen], target, next, color)
+          parse(more, allowed, [flag, ..seen], target, next, color, providers)
         }
         "--format", [] -> Error(Nil)
         "--color", [value, ..more] -> {
           use next <- result.try(diagnostics.parse_color(value))
-          parse(more, allowed, [flag, ..seen], target, format, next)
+          parse(more, allowed, [flag, ..seen], target, format, next, providers)
         }
         "--color", [] -> Error(Nil)
-        _, _ -> parse(rest, allowed, [flag, ..seen], target, format, color)
+        _, _ -> parse(rest, allowed, [flag, ..seen], target, format, color, providers)
       }
     }
   }

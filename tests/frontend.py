@@ -342,8 +342,8 @@ pub fn main() -> Nil {
   let text = "name='test-app'\n[c.z]\nlink=['z','a','z']\nheaders=['z.h','dir/a.h']\n[c.a]\nheaders=['b.h']\nlink=[]"
   case resolve.manifest(text) {
     Ok(resolve.Manifest("test-app", [
-      resolve.Library("z", ["z.h", "dir/a.h"], ["z", "a", "z"]),
-      resolve.Library("a", ["b.h"], [])
+      resolve.Library("z", ["z.h", "dir/a.h"], resolve.Recipe([], [], [], ["z", "a", "z"], "", ""), Error(Nil), "", 2, _),
+      resolve.Library("a", ["b.h"], resolve.Recipe([], [], [], [], "", ""), Error(Nil), "", 5, _)
     ])) -> Nil
     _ -> panic as "unexpected manifest or linker order"
   }

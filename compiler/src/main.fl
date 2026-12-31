@@ -99,23 +99,40 @@ type Product {
 }
 type Plan {
   Text(String)
-  Publish(String, resolve.Manifest, Revision, List(bytes.Bytes), cli.Options, cimport.Bindings, String, Product)
+  Publish(String, resolve.Manifest, Revision, List(bytes.Bytes), cli.Options, cimport.Toolchain, cimport.Bindings, String, Product)
+}
+
+// The selected C inputs: resolved recipes, including pkg-config output,
+// plus the preprocessed headers and sources they read. Watch compares them
+// on its slow poll and publication rechecks them, so a changed .pc file,
+// source body or newly shadowing header discards the stage.
+fn c_inputs(config: resolve.Manifest, options: cli.Options, tools: cimport.Toolchain) -> Result(List(bytes.Bytes), String) {
+  let silent = cimport.quiet(tools)
+  use choices <- result.try(resolve.select(config, options.system_libs, options.providers))
+  use units <- result.try(cimport.prepare("", choices, silent, options.cross))
+  fingerprint(units, silent, options.cross)
+}
+
+fn fingerprint(units: List(cimport.Unit), tools: cimport.Toolchain, cross: Bool) -> Result(List(bytes.Bytes), String) {
+  use texts <- result.try(cimport.revision("", units, tools, cross))
+  Ok([bytes.from_string(cimport.fingerprint(units)), ..texts])
 }
 
 fn execute(plan: Plan, recipe: build_cache.Recipe, run_args: Result(List(String), Nil)) -> Result(String, String) {
   case plan {
     Text(s) -> Ok(s)
-    Publish(root, resolve.Manifest(name, libs), revision, includes, options, bindings, ir, product) -> {
+    Publish(root, config, revision, includes, options, tools, bindings, ir, product) -> {
+      let resolve.Manifest(name, _) = config
       let validate = fn() {
-        case snapshot() == Ok(revision) && cimport.revision("", libs, options.cross) == Ok(includes) {
+        case snapshot() == Ok(revision) && c_inputs(config, options, tools) == Ok(includes) {
           True -> Ok(Nil)
           False -> Error("SourcesChangedDuringBuild")
         }
       }
       case product {
-        Library(modules, declarations, functions) -> link.library(root, name, modules, declarations, functions, ir, options.header, bindings, validate, recipe)
+        Library(modules, declarations, functions) -> link.library(root, name, modules, declarations, functions, ir, options.header, bindings, validate, recipe, tools)
         Application(Times(start, parsed, loaded, checked, contracted, specialized, emitted), _, _) -> {
-          use output <- result.try(link.build(root, name, ir, options.cross, bindings, validate, recipe, run_args))
+          use output <- result.try(link.build(root, name, ir, options.cross, bindings, validate, recipe, run_args, tools))
           case options.timed {
             True -> {
               let published = process.monotonic_ns()
@@ -141,15 +158,26 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
   let Revision(_, files) = revision
   case config {
     resolve.Manifest(_, libs) -> {
-      use _ <- result.try(case options.cross && list.any(libs, fn(lib) { lib.link != [] }) {
+      use _ <- result.try(case options.cross && list.any(libs, fn(lib) { lib.system.link != [] }) {
         True -> Error("flint.toml:1:1: external libraries are not supported for aarch64-linux-musl")
         False -> Ok(Nil)
       })
-      use includes <- result.try(cimport.revision("", libs, options.cross))
+      // Library exports and the musl target have no rules for compiled C
+      // recipes yet. Reject them before any path or tool is inspected.
+      use _ <- result.try(case options.lib || options.cross, list.find(libs, fn(lib) { !resolve.legacy(lib) }) {
+        True, Ok(lib) -> Error(resolve.located(lib, "", "[c." <> lib.name <> "] uses C recipe fields that " <> case options.lib { True -> "--lib" False -> "aarch64-linux-musl" } <> " builds do not support"))
+        _, _ -> Ok(Nil)
+      })
+      let tools = cimport.toolchain(options.verbose)
+      use _ <- result.try(cimport.check_tools(tools))
+      case options.verbose { True -> cimport.describe(tools) False -> Nil }
+      use choices <- result.try(resolve.select(config, options.system_libs, options.providers))
+      use units <- result.try(cimport.prepare("", choices, tools, options.cross))
+      use includes <- result.try(fingerprint(units, tools, options.cross))
       let timed = options.timed
       let parsed = stamp(timed)
       use root <- result.try(link.root())
-      use bindings <- result.try(cimport.load("", root, libs, modules, options.cross))
+      use bindings <- result.try(cimport.load("", root, units, modules, tools, options.cross))
       let cimport.Bindings(imports, _, _, _) = bindings
       use all <- result.try(library.load(root, list.append(modules, imports), files))
       let loaded = stamp(timed)
@@ -199,7 +227,7 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
       case mode {
         _ if options.lib -> {
           use ir <- result.try(case mode { "--check" -> Ok("") _ -> llvm.emit(functions) })
-          Ok(Publish(root, config, revision, includes, options, bindings, ir, Library(modules, declarations, functions)))
+          Ok(Publish(root, config, revision, includes, options, tools, bindings, ir, Library(modules, declarations, functions)))
         }
         "--check" -> Ok(Text(""))
         "--core" -> Ok(Text(dump.program(functions)))
@@ -225,7 +253,7 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
             True -> Application(times, session.names(edits), list.map(generated, session.symbol))
             False -> Application(times, [], [])
           }
-          Ok(Publish(root, config, revision, includes, options, bindings, program, product))
+          Ok(Publish(root, config, revision, includes, options, tools, bindings, program, product))
         }
       }
     }
@@ -388,15 +416,16 @@ fn snapshot() -> Result(Revision, String) {
 
 fn work(plan: Plan) -> #(List(String), List(String)) {
   case plan {
-    Publish(_, _, _, _, _, _, _, Application(_, checked, generated)) -> #(checked, generated)
-    Publish(_, _, _, _, _, _, _, Library(modules, _, functions)) -> #(session.names(modules), list.map(functions, fn(f) { let core.Fun(id, _, _, _) = f session.symbol(id) }))
+    Publish(_, _, _, _, _, _, _, _, Application(_, checked, generated)) -> #(checked, generated)
+    Publish(_, _, _, _, _, _, _, _, Library(modules, _, functions)) -> #(session.names(modules), list.map(functions, fn(f) { let core.Fun(id, _, _, _) = f session.symbol(id) }))
     _ -> #([], [])
   }
 }
 
 // Compare contents rather than mtimes. Keep the last successful output
 // through a broken save, and retry after a missing tool or header returns.
-fn watch(options: cli.Options, previous: Result(Revision, String), cache: editor.Cache, pending: Result(Plan, String), polls: Int) -> Int {
+// C inputs are outside the snapshot: compare them on the slow poll only.
+fn watch(options: cli.Options, previous: Result(Revision, String), cache: editor.Cache, pending: Result(Plan, String), polls: Int, tools: cimport.Toolchain, inputs: Result(List(bytes.Bytes), String)) -> Int {
   let request = case options.stdio { True -> io.read_line() False -> Ok("") }
   case request {
     Error("end of input") -> 0
@@ -405,23 +434,34 @@ fn watch(options: cli.Options, previous: Result(Revision, String), cache: editor
       let start = process.monotonic_ns()
       let current = snapshot()
       let same = previous == current
+      let slow = options.stdio || polls >= 9
       let retry = case pending { Ok(_) -> True Error(_) -> False } || case current {
         Ok(Revision(manifest, _)) -> case resolve.manifest(manifest) {
-          Ok(resolve.Manifest(name, [])) -> {
+          Ok(config) -> {
+            let resolve.Manifest(name, libs) = config
             let required = case options.lib {
               True -> ["lib" <> name <> ".a", "lib" <> name <> ".so", ..case options.header { True -> [name <> ".h"] False -> [] }]
               False -> [name]
             }
-            case fs.entries("build") {
+            let missing = case fs.entries("build") {
               Ok(paths) -> !list.all(required, fn(path) { list.contains(paths, path) })
               Error(_) -> True
             }
+            missing || { libs != [] && slow && c_inputs(config, options, tools) != inputs }
           }
           _ -> True
         }
         _ -> options.stdio
       }
-      let rebuild = !same || { retry && { options.stdio || polls >= 9 } }
+      let rebuild = !same || { retry && slow }
+      let state = case rebuild, current {
+        True, Ok(Revision(manifest, _)) -> case resolve.manifest(manifest) {
+          Ok(resolve.Manifest(_, [])) -> Ok([])
+          Ok(config) -> c_inputs(config, options, tools)
+          Error(e) -> Error(e)
+        }
+        _, _ -> inputs
+      }
       let #(next, link_again) = case rebuild, current {
         False, _ -> {
           let message = case pending { Error(e) -> e _ -> "" }
@@ -471,7 +511,7 @@ fn watch(options: cli.Options, previous: Result(Revision, String), cache: editor
         }
       }
       case options.stdio { False -> process.sleep_ms(100) True -> Nil }
-      watch(options, current, next, link_again, case rebuild { True -> 0 False -> polls + 1 })
+      watch(options, current, next, link_again, case rebuild { True -> 0 False -> polls + 1 }, tools, state)
     }
   }
 }
@@ -498,12 +538,12 @@ fn dispatch(command: String, flags: List(String)) -> Int {
       Error(_) -> cli.invalid(command, flags)
       Ok(options) -> case command {
         "editor" -> session.serve(options.lib)
-        _ -> watch(options, Error(""), editor.empty(), Error(""), 0)
+        _ -> watch(options, Error(""), editor.empty(), Error(""), 0, cimport.toolchain(False), Ok([]))
       }
     }
     "run", _ -> {
-      let #(own_flags, argv) = cli.split_run(flags)
-      case cli.options("run", own_flags) {
+      let #(before, argv) = cli.split_run(flags)
+      case cli.options("run", before) {
         Ok(options) -> run("--run", options, argv)
         Error(_) -> cli.invalid(command, flags)
       }

@@ -475,7 +475,13 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
                 }
               }
               let resolve.Manifest(_, libs) = config
-              let includes = cimport.revision(root, libs, False)
+              // Editors have no provider flags: use the manifest defaults.
+              let tools = cimport.toolchain(False)
+              let units = result.try(resolve.select(config, False, []), fn(choices) { cimport.prepare(root, choices, tools, False) })
+              let includes = result.try(units, fn(us) {
+                use texts <- result.try(cimport.revision(root, us, tools, False))
+                Ok([bytes.from_string(cimport.fingerprint(us)), ..texts])
+              })
               // A stdio editor has a fixed target. LSP also tracks the
               // active document and must still update the dependency base.
               let unchanged = case target, previous {
@@ -489,8 +495,9 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
                 Error(e) -> Error(e)
                 Ok(ms) -> {
                   use _ <- result.try(includes)
+                  use us <- result.try(units)
                   use base_dir <- result.try(link.root())
-                  cimport.load(root, base_dir, libs, ms, False)
+                  cimport.load(root, base_dir, us, ms, tools, False)
                 }
               }
               let locations = case bindings { Ok(cimport.Bindings(_, _, _, sites)) -> sites _ -> [] }
