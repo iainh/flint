@@ -542,6 +542,10 @@ pub fn main() {
                     self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
             if name == 'patterns':
                 self.invoke(project, FLINT, 'interpret')
+                # The release backend inlines string tests. Exercise it with
+                # the same guarded prefixes and embedded zeros as front.
+                self.invoke(project, FLINT, 'build', '--release')
+                self.invoke(project, project / 'build/probe')
 
     def test_portable_library(self):
         # Build one client so every module sees the same import graph and

@@ -1,5 +1,30 @@
 # Flint compiler comparison
 
+## Shared string length checks
+
+Both LLVM backends share length checks across neighbouring literals or prefixes of the same byte length. A four-byte miss took 57% less time with `flint build --release` and 51% less with self-built `front`. The first arm barely changed. Median probe builds stayed within 2 ms of the baseline.
+
+| Before → after, medians | `flint` | Self-built `front` |
+|---|---:|---:|
+| First literal `blue`, ms | 26.77 → 26.42 | 25.99 → 26.42 |
+| Sixth literal `navy`, ms | 39.46 → 27.08 | 32.96 → 26.27 |
+| Last prefix `io:abc`, ms | 50.45 → 26.53 | 43.72 → 26.61 |
+| Short miss `z`, ms | 36.73 → 26.39 | 32.66 → 26.62 |
+| Same-length miss `xxxx`, ms | 60.38 → 25.99 | 55.18 → 26.92 |
+| Same-length miss p95, ms | 68.19 → 35.82 | 59.94 → 29.52 |
+| Same-length miss peak RSS, KiB | 1,662 → 1,672 | 1,740 → 1,784 |
+| Executable bytes | 168,416 → 168,416 | 148,840 → 148,840 |
+| Clean build, ms | 137.18 → 139.05 | 166.51 → 164.88 |
+| Editor error / repair, ms | 0.57 / 0.76 → 0.53 / 0.74 | 0.59 / 0.98 → 0.66 / 1.07 |
+
+Inlining every borrowed comparison made [clean compiler builds](bootstrap.py) 6.8% slower with `flint` and 3.5% slower with `front`. The narrower rule left 911 of 1,082 borrowed comparisons in the self-hosted compiler as runtime calls. Four alternating pairs on identical sources after warm-up measured 10.61 → 11.09 s for `flint` and 9.83 → 9.55 s for `front`. Peak build RSS changed from 211,792 to 211,964 KiB and 191,920 to 192,702 KiB respectively.
+
+To check the remaining `flint` slowdown, we pinned both versions to the same single CPU and alternated their order for ten more clean build pairs after warm-up. Median elapsed time was 10.835 → 10.812 s and median CPU time was 10.785 → 10.765 s. The mean paired elapsed-time change was +1.4% with a sample standard deviation of 4.1 percentage points. The larger regression didn’t repeat, though these runs can’t rule out a small cost.
+
+Read the iteration count and string from stdin. Sum the one-based position of the first matching arm a million times in a tail-recursive loop. Try `blue`, `gold`, `pink`, `lime`, `teal`, `navy`, `red`, `green`, then the prefixes `id:`, `db:`, `fs:` and `io:` with ignored tails. Return zero on a miss. Use the [paired protocol below](#string-chains-and-aligned-bit-segments), replacing `acc + select(s)` with `acc + False` and back for editor timings. Valgrind counted 10 allocations per process at 100,000 iterations for every input before and after.
+
+[Maranget, §1](https://cambium.inria.fr/~maranget/papers/ml05e-maranget.pdf) describes avoiding repeated tests while preserving first-match priority. [OCaml’s string matcher](https://github.com/ocaml/ocaml/issues/6269) discriminates by length before contents. [Zig](../src/llvm_backend.zig) and [Flint](../compiler/src/llvm.fl) expose the byte count and guarded `memcmp` to LLVM. The x86-64 output shared one equality check across six four-byte literals and one minimum-length check across four three-byte prefixes. The timings include LLVM’s short constant comparisons as well as the shared checks. [Tests](../tests/semantics_patterns.fl) cover embedded zeros, UTF-8, exact matches after failed guards and escaping suffixes.
+
 ## Fixed-width bit matches
 
 Matching the same input 100,000 times now allocates nothing inside the loop. Constructing a fresh 64-bit input each time still allocates its bytes and view. The round trip took 51% less time with `flint` and 55% less with `front`. Peak RSS barely changed.

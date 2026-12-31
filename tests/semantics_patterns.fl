@@ -9,6 +9,19 @@ fn split(text: String) -> #(String, String) {
   }
 }
 
+// These literals have the same byte count but different scalar counts.
+// A failed guard must still allow an exact match or a later prefix.
+fn classify(text: String) -> String {
+  case text {
+    "a\u{0}b" -> "first"
+    "a\u{0}c" -> "second"
+    "é:" <> tail if tail == "yes" -> "guard"
+    "é:" -> "exact"
+    "id:" <> tail | "é:" <> tail -> tail
+    _ -> "miss"
+  }
+}
+
 fn matches(item: Item, xs: List(Int), bits: BitArray) -> Bool {
   case xs {
     [n] if item.pair.0 + 1 == n && !item.pair.1 && { n % 2 == 1 || n == -1 }
@@ -27,6 +40,13 @@ pub fn main() -> Nil {
   assert split("é:") == #("é", ":")
   assert split("!ok") == #("!", "ok")
   assert split("other") == #("", "other")
+  assert classify("a\u{0}c") == "second"
+  assert classify("a\u{0}b!") == "miss"
+  assert classify("é") == "miss"
+  assert classify("é:") == "exact"
+  assert classify("é:yes") == "guard"
+  assert classify("é:no") == "no"
+  assert classify("id:") == ""
   let assert #("id:" as label <> value, True) = #("id:123", True)
   assert label == "id:"
   assert value == "123"

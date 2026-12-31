@@ -339,24 +339,25 @@ fn guard(g: Gen, x: String, expected: String, miss: String) -> Gen {
 // attempt, before any branch to that arm's miss. Only the immutable outer
 // subject survives every miss (including guard failure). Aliases bind that
 // same subject; never share field tests, suffix owners or guard results.
-fn outer_test(g: Gen, p: core.Pat, x: String, seen: Dict(String, String)) -> Tested {
+fn outer_test(g: Gen, p: core.Pat, x: String, seen: Dict(String, String), shared: Bool) -> Tested {
   case p {
-    core.Alias(inner, _) -> outer_test(g, inner, x, seen)
+    core.Alias(inner, _) -> outer_test(g, inner, x, seen, shared)
     core.Tag(_, _) -> case dict.get(seen, "tag") {
       Ok(v) -> Tested(g, v, seen)
       Error(_) -> case call(g, "@fl_tag", [x]) {
         Value(out, v) -> Tested(out, v, dict.insert(seen, "tag", v))
       }
     }
-    // Both runtime helpers already check byte lengths. Reuse the entire
-    // comparison rather than adding a redundant length check to each arm.
+    // Reuse identical tests here. LLVM can also share the length checks
+    // across distinct literals after it inlines string_test below.
     core.Literal(text) | core.Prefix(text, _) -> {
       let callee = case p { core.Literal(_) -> "@fl_str_eq_borrow" _ -> "@fl_prefix_borrow" }
       let key = string.append(callee, text)
+      let target = case shared { True -> string.append(callee, ".match") False -> callee }
       case dict.get(seen, key) {
         Ok(v) -> Tested(g, v, seen)
         Error(_) -> case constant(g, text, True) {
-          Value(out, literal) -> case call(out, callee, [x, literal]) {
+          Value(out, literal) -> case call(out, target, [x, literal]) {
             Value(end, v) -> Tested(end, v, dict.insert(seen, key, v))
           }
         }
@@ -393,7 +394,7 @@ fn projections(g: Gen, fields: List(core.Pat), x: String, miss: String, acc: Lis
     [] -> Bindings(g, acc)
     [core.Bind("_", _), ..rest] -> projections(g, rest, x, miss, acc, i + 1)
     [p, ..rest] -> case call(g, "@fl_field_borrow", [x, num(i)]) {
-      Value(out, v) -> case outer_test(out, p, v, dict.new()) {
+      Value(out, v) -> case outer_test(out, p, v, dict.new(), False) {
         Tested(next, tested, _) -> case pattern(next, p, v, tested, miss, acc) {
           Bindings(end, more) -> projections(end, rest, x, miss, more, i + 1)
         }
@@ -482,23 +483,37 @@ fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, t: core.Ty, 
   }
 }
 
+// Only neighbouring tests of distinct strings can profit from inlining
+// here. Equality and prefix tests use different length predicates.
+fn shares_length(p: core.Pat, next: core.Pat) -> Bool {
+  case p, next {
+    core.Alias(inner, _), _ -> shares_length(inner, next)
+    _, core.Alias(inner, _) -> shares_length(p, inner)
+    core.Literal(a), core.Literal(b) | core.Prefix(a, _), core.Prefix(b, _) ->
+      string.byte_length(a) == string.byte_length(b) && a != b
+    _, _ -> False
+  }
+}
+
 // A non-tail match needs one join slot. Tail arms return directly so a
 // recursive call remains adjacent to its ret, even inside nested cases.
-fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, seen: Dict(String, String), t: core.Ty, slot: String, done: String) -> Value {
+fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, seen: Dict(String, String), t: core.Ty, slot: String, done: String, previous: Bool) -> Value {
   case items {
     [] -> case slot {
       "" -> Value(line(g, "unreachable"), "")
       _ -> assign(line(g, join(["unreachable\n", done, ":"])), string.append("load i64, ptr ", slot))
     }
-    [core.Arm(p, _) as a, ..rest] -> case outer_test(g, p, x, seen) {
-      Tested(start, tested, more) -> case fresh(start, "miss") {
+    [core.Arm(p, _) as a, ..rest] -> {
+      let following = case rest { [core.Arm(q, _), ..] -> shares_length(p, q) [] -> False }
+      let Tested(start, tested, more) = outer_test(g, p, x, seen, previous || following)
+      case fresh(start, "miss") {
         Value(out, miss) -> case branch(out, s, a, x, tested, t, miss, slot == "") {
           Value(end, v) -> {
             let next = case slot {
               "" -> end
               _ -> line(end, join(["store i64 ", v, ", ptr ", slot, "\nbr label %", done]))
             }
-            branches(line(next, string.append(miss, ":")), s, rest, x, more, t, slot, done)
+            branches(line(next, string.append(miss, ":")), s, rest, x, more, t, slot, done, following)
           }
         }
       }
@@ -656,10 +671,10 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
     }
     core.Expr(_, _, core.Match(value, items)) -> case expr(g, s, value, False) {
       Value(out, x) -> case tail {
-        True -> branches(out, s, items, x, dict.new(), core.ty(value), "", "")
+        True -> branches(out, s, items, x, dict.new(), core.ty(value), "", "", False)
         False -> case assign(out, "alloca i64") {
           Value(next, slot) -> case fresh(next, "done") {
-            Value(end, done) -> branches(end, s, items, x, dict.new(), core.ty(value), slot, done)
+            Value(end, done) -> branches(end, s, items, x, dict.new(), core.ty(value), slot, done, False)
           }
         }
       }
@@ -755,6 +770,21 @@ fn write(w: writer.Writer, text: String) -> writer.Writer {
   w |> writer.write(text) |> writer.write("\n")
 }
 
+// Maranget (2008), §1, and https://github.com/ocaml/ocaml/issues/6269:
+// discriminate by length before contents. Keep the arm order intact and
+// expose the immutable length to LLVM. As in rt.h, it follows three header
+// words. Only compare bytes after the whole literal is known to fit.
+fn string_test(name: String, predicate: String) -> String {
+  join(["define internal i64 @", name, "(i64 %a, i64 %b) alwaysinline {\n",
+    "%x = inttoptr i64 %a to ptr\n%y = inttoptr i64 %b to ptr\n",
+    "%xp = getelementptr i64, ptr %x, i64 3\n%yp = getelementptr i64, ptr %y, i64 3\n",
+    "%n = load i64, ptr %xp\n%m = load i64, ptr %yp\n",
+    "%fits = icmp ", predicate, " i64 %n, %m\nbr i1 %fits, label %compare, label %miss\n",
+    "compare:\n%xs = getelementptr i64, ptr %x, i64 4\n%ys = getelementptr i64, ptr %y, i64 4\n",
+    "%cmp = call i32 @memcmp(ptr %xs, ptr %ys, i64 %m)\n%same = icmp eq i32 %cmp, 0\n",
+    "%r = zext i1 %same to i64\nret i64 %r\nmiss:\nret i64 0\n}"])
+}
+
 pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
   let names = list.fold(functions, set.new(), fn(acc, f) {
     case f { core.Fun(name, _, _, _) -> set.insert(acc, name) }
@@ -768,8 +798,9 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     "define internal i64 @fl_tag(i64 %x) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%q = getelementptr i64, ptr %p, i64 2\n%t = load i32, ptr %q\n%r = zext i32 %t to i64\nret i64 %r\n}",
     "declare i64 @fl_field(i64, i64)",
     "define internal i64 @fl_field_borrow(i64 %x, i64 %i) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%j = add i64 %i, 3\n%q = getelementptr i64, ptr %p, i64 %j\n%r = load i64, ptr %q\nret i64 %r\n}",
-    "declare i64 @fl_str_eq(i64, i64)", "declare i64 @fl_str_eq_borrow(i64, i64)",
-    "declare i64 @fl_prefix_borrow(i64, i64)", "declare i64 @fl_suffix(i64, i64)",
+    "declare i32 @memcmp(ptr, ptr, i64)", "declare i64 @fl_str_eq(i64, i64)",
+    "declare i64 @fl_str_eq_borrow(i64, i64)", "declare i64 @fl_prefix_borrow(i64, i64)",
+    string_test("fl_str_eq_borrow.match", "eq"), string_test("fl_prefix_borrow.match", "uge"), "declare i64 @fl_suffix(i64, i64)",
     "declare void @fl_trap(ptr, i64, i64, ptr) cold noreturn",
     "@.overflow = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\"",
     ..list.map(["add", "sub", "mul"], fn(op) { join(["declare {i64,i1} @llvm.s", op, ".with.overflow.i64(i64, i64)"]) })]

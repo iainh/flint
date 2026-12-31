@@ -41,6 +41,7 @@ const Emitter = struct {
     proofs: []const ranges.Proof = &.{},
     names: []m.Value = &.{},
     borrow_apply: std.DynamicBitSetUnmanaged = .{},
+    shared_tests: std.DynamicBitSetUnmanaged = .{},
 
     // Only the generated dispatcher gets a private borrowing entry point.
     // Require one source of the environment type, so all block parameters
@@ -94,6 +95,7 @@ const Emitter = struct {
             \\declare i64 @fl_take_field(i64,i64)
             \\declare i64 @fl_copy(i64 returned)
             \\declare void @fl_drop(i64)
+            \\declare i32 @memcmp(ptr, ptr, i64)
             \\
         );
         e.borrow_apply = try .initEmpty(e.a, e.p.functions.len);
@@ -139,6 +141,36 @@ const Emitter = struct {
             } else try e.function(scratch.allocator(), f, id, general, "");
         }
         for (e.imports.keys(), e.imports.values()) |name, arity| {
+            // Maranget (2008), §1, and OCaml #6269: discriminate by length
+            // before contents. Inlining exposes the common length load and
+            // repeated bounds tests to LLVM without reordering guarded arms.
+            // rt.h: strings have a three-word header, byte count, then data.
+            const prefix = std.mem.eql(u8, name, "fl_prefix_borrow.match");
+            if (prefix or std.mem.eql(u8, name, "fl_str_eq_borrow.match")) {
+                try w.print(
+                    \\define internal i64 @{s}(i64 %a, i64 %b) alwaysinline {{
+                    \\  %x = inttoptr i64 %a to ptr
+                    \\  %y = inttoptr i64 %b to ptr
+                    \\  %xp = getelementptr i64, ptr %x, i64 3
+                    \\  %yp = getelementptr i64, ptr %y, i64 3
+                    \\  %n = load i64, ptr %xp
+                    \\  %m = load i64, ptr %yp
+                    \\  %fits = icmp {s} i64 %n, %m
+                    \\  br i1 %fits, label %compare, label %miss
+                    \\compare:
+                    \\  %xs = getelementptr i64, ptr %x, i64 4
+                    \\  %ys = getelementptr i64, ptr %y, i64 4
+                    \\  %cmp = call i32 @memcmp(ptr %xs, ptr %ys, i64 %m)
+                    \\  %same = icmp eq i32 %cmp, 0
+                    \\  %r = zext i1 %same to i64
+                    \\  ret i64 %r
+                    \\miss:
+                    \\  ret i64 0
+                    \\}}
+                    \\
+                , .{ name, if (prefix) "uge" else "eq" });
+                continue;
+            }
             try w.print("declare i64 @{s}(", .{name});
             // bytes.c shares the String representation without examining it.
             // The borrowed readers inspect memory behind integer handles,
@@ -321,7 +353,7 @@ const Emitter = struct {
                 }
                 const name = switch (c.target) {
                     .function => |id| e.p.functions[id].symbol,
-                    .foreign => |s| s,
+                    .foreign => |s| if (!e.shared_tests.isSet(v)) s else if (std.mem.eql(u8, s, "fl_prefix_borrow")) "fl_prefix_borrow.match" else "fl_str_eq_borrow.match",
                     .builtin => |id| switch (id) {
                         inline else => |builtin| "fl_" ++ @tagName(builtin),
                     },
@@ -341,6 +373,25 @@ const Emitter = struct {
         return if (f.public or std.mem.eql(u8, f.symbol, "fl_invoke_map")) "" else "internal ";
     }
 
+    // Only expand a borrowed test when the miss edge leads to another
+    // test of the same width. The final arm may drop its owner before
+    // branching. Keep all ownership instructions in their original blocks.
+    const StringBranch = struct { text: Str, subject: m.Value, prefix: bool };
+    fn stringBranch(b: m.Block) ?StringBranch {
+        if (b.term != .branch) return null;
+        var end = b.insts.len;
+        while (end > 0 and b.insts[end - 1].op == .drop) end -= 1;
+        if (end < 2) return null;
+        const literal = b.insts[end - 2];
+        const test_inst = b.insts[end - 1];
+        if (literal.op != .literal or test_inst.op != .call or test_inst.out != b.term.branch.cond) return null;
+        const call = test_inst.op.call;
+        if (call.target != .foreign or call.args.len != 2 or call.args[1] != literal.out) return null;
+        const prefix = std.mem.eql(u8, call.target.foreign, "fl_prefix_borrow");
+        if (!prefix and !std.mem.eql(u8, call.target.foreign, "fl_str_eq_borrow")) return null;
+        return .{ .text = literal.op.literal, .subject = call.args[0], .prefix = prefix };
+    }
+
     fn function(e: *Emitter, a: Allocator, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str) !void {
         e.proofs = proofs;
         const loan: ?m.Ty = if (std.mem.eql(u8, suffix, ".borrow")) f.values[f.blocks[0].params[0]] else null;
@@ -350,6 +401,20 @@ const Emitter = struct {
         try e.arguments(f.blocks[0].params);
         var tags: usize = 0;
         var fields: usize = 0;
+        e.shared_tests = try .initEmpty(a, f.values.len);
+        for (f.blocks) |b| {
+            const first = stringBranch(b) orelse continue;
+            const miss = b.term.branch.no;
+            const next = f.blocks[miss.block];
+            const second = stringBranch(next) orelse continue;
+            if (first.prefix != second.prefix or first.text.len != second.text.len or std.mem.eql(u8, first.text, second.text)) continue;
+            for (next.params, miss.args) |param, arg| {
+                if (param == second.subject and arg == first.subject) {
+                    e.shared_tests.set(b.term.branch.cond);
+                    e.shared_tests.set(next.term.branch.cond);
+                }
+            }
+        }
         for (f.blocks) |b| for (b.insts) |inst| {
             if (inst.op == .tag) tags += 1;
             if (inst.op == .make and inst.op.make.args.len > 4) fields = @max(fields, inst.op.make.args.len);
