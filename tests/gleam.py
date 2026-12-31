@@ -103,7 +103,7 @@ def check(args, name, source, value):
         (src / 'main.fl').write_text(entry)
         (src / 'lesson.fl').write_text(adapt(source, returns))
         command = 'check' if args.tour else 'build'
-        result = subprocess.run([args.flint, '--' + command if args.front else command], cwd=root, text=True,
+        result = subprocess.run([args.flint, '--' + command if args.front else command, '--format', 'compact'], cwd=root, text=True,
                                 capture_output=True, timeout=30)
         if result.returncode == 0:
             if not args.tour:
@@ -140,7 +140,7 @@ def run_lesson(args, name, expected):
 
         def compile_lesson(command, entry):
             (src / 'main.fl').write_text('import lesson\n' + entry)
-            return subprocess.run([args.flint, '--' + command if args.front else command],
+            return subprocess.run([args.flint, '--' + command if args.front else command, '--format', 'compact'],
                                   cwd=root, text=True, capture_output=True, timeout=30)
 
         if 'reject' in expected:

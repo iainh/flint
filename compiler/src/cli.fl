@@ -1,23 +1,42 @@
+import diagnostics
 import flint/io
 import flint/list
 import flint/process
+import flint/result
 import flint/string
 
 // The original --build spelling and the project CLI share the same driver.
 // Stop parsing at run's separator: even an empty argument is significant.
-pub type Options { Options(timed: Bool, cross: Bool, lib: Bool, header: Bool, stdio: Bool, release: Bool) }
+pub type Options {
+  Options(
+    timed: Bool,
+    cross: Bool,
+    lib: Bool,
+    header: Bool,
+    stdio: Bool,
+    release: Bool,
+    check: Bool,
+    format: diagnostics.Format,
+    color: diagnostics.Color,
+  )
+}
 
-pub fn defaults() -> Options { Options(False, False, False, False, False, False) }
+pub fn defaults() -> Options {
+  Options(False, False, False, False, False, False, False, diagnostics.Human, diagnostics.Auto)
+}
 
 pub fn help(command: String) -> String {
+  let diag = " [--format human|compact|json] [--color auto|always|never]"
   let args = case command {
     "new" -> " <path> [--bin|--lib] [--name <name>] [--vcs git|none]"
     "init" -> " [path] [--bin|--lib] [--name <name>] [--vcs git|none]"
-    "fmt" -> " [--check]"
-    "build" -> " [--release] [--target " <> process.host_target() <> "|aarch64-linux-musl] [--lib [--header]] [--timings]"
-    "run" -> " [--release] [-- args...]"
-    "watch" -> " [--stdio] [--lib [--header]]"
-    "editor" | "check" -> " [--lib]"
+    "fmt" -> " [--check]" <> diag
+    "build" -> " [--release] [--target " <> process.host_target() <> "|aarch64-linux-musl] [--lib [--header]] [--timings]" <> diag
+    "run" -> " [--release]" <> diag <> " [-- args...]"
+    "watch" -> " [--stdio] [--lib [--header]]" <> diag
+    "check" -> " [--lib]" <> diag
+    "editor" -> " [--lib]"
+    "clean" | "interpret" | "core" | "owned" -> diag
     "" -> "<command> [options]\n\n  new init fmt check build run clean watch editor lsp interpret core owned\n  --serial --parallel --tokens --tree --llvm\n\nUse 'front <command> --help' for usage or 'front --version' for the compiler version."
     _ -> ""
   }
@@ -32,17 +51,41 @@ pub fn help(command: String) -> String {
   2
 }
 
-pub fn options(command: String, flags: List(String)) -> Result(Options, Nil) {
-  let allowed = case command {
-    "build" -> ["--release", "--lib", "--header", "--timings", "--target"]
-    "watch" -> ["--stdio", "--lib", "--header"]
-    "editor" | "check" -> ["--lib"]
-    _ -> []
-  }
-  parse(flags, allowed, [], "")
+pub fn split_run(flags: List(String)) -> #(List(String), List(String)) {
+  split_run_acc(flags, [])
 }
 
-fn parse(flags: List(String), allowed: List(String), seen: List(String), target: String) -> Result(Options, Nil) {
+fn split_run_acc(flags: List(String), before: List(String)) -> #(List(String), List(String)) {
+  case flags {
+    [] -> #(list.reverse(before), [])
+    ["--", ..argv] -> #(list.reverse(before), argv)
+    [flag, ..rest] -> split_run_acc(rest, [flag, ..before])
+  }
+}
+
+pub fn options(command: String, flags: List(String)) -> Result(Options, Nil) {
+  let diag = ["--format", "--color"]
+  let allowed = case command {
+    "build" -> ["--release", "--lib", "--header", "--timings", "--target", ..diag]
+    "watch" -> ["--stdio", "--lib", "--header", ..diag]
+    "editor" -> ["--lib"]
+    "check" -> ["--lib", ..diag]
+    "run" -> ["--release", ..diag]
+    "fmt" -> ["--check", ..diag]
+    "clean" | "interpret" | "core" | "owned" | "llvm" -> diag
+    _ -> []
+  }
+  parse(flags, allowed, [], "", diagnostics.Human, diagnostics.Auto)
+}
+
+fn parse(
+  flags: List(String),
+  allowed: List(String),
+  seen: List(String),
+  target: String,
+  format: diagnostics.Format,
+  color: diagnostics.Color,
+) -> Result(Options, Nil) {
   let has = fn(flag) { list.any(seen, fn(x) { x == flag }) }
   case flags {
     [] -> {
@@ -51,18 +94,42 @@ fn parse(flags: List(String), allowed: List(String), seen: List(String), target:
       let cross = target == "aarch64-linux-musl"
       case header && !lib || { cross && { !has("--release") || lib } } {
         True -> Error(Nil)
-        False -> Ok(Options(has("--timings"), cross, lib, header, has("--stdio"), has("--release")))
+        False -> Ok(Options(has("--timings"), cross, lib, header, has("--stdio"), has("--release"), has("--check"), format, color))
+      }
+    }
+    ["--format=" <> value, ..rest] -> case !has("--format") && list.any(allowed, fn(x) { x == "--format" }) {
+      False -> Error(Nil)
+      True -> {
+        use next <- result.try(diagnostics.parse_format(value))
+        parse(rest, allowed, ["--format", ..seen], target, next, color)
+      }
+    }
+    ["--color=" <> value, ..rest] -> case !has("--color") && list.any(allowed, fn(x) { x == "--color" }) {
+      False -> Error(Nil)
+      True -> {
+        use next <- result.try(diagnostics.parse_color(value))
+        parse(rest, allowed, ["--color", ..seen], target, format, next)
       }
     }
     [flag, ..rest] -> case !has(flag) && list.any(allowed, fn(x) { x == flag }) {
       False -> Error(Nil)
       True -> case flag, rest {
         "--target", [value, ..more] -> case value == process.host_target() || value == "aarch64-linux-musl" {
-          True -> parse(more, allowed, [flag, ..seen], value)
+          True -> parse(more, allowed, [flag, ..seen], value, format, color)
           False -> Error(Nil)
         }
         "--target", [] -> Error(Nil)
-        _, _ -> parse(rest, allowed, [flag, ..seen], target)
+        "--format", [value, ..more] -> {
+          use next <- result.try(diagnostics.parse_format(value))
+          parse(more, allowed, [flag, ..seen], target, next, color)
+        }
+        "--format", [] -> Error(Nil)
+        "--color", [value, ..more] -> {
+          use next <- result.try(diagnostics.parse_color(value))
+          parse(more, allowed, [flag, ..seen], target, format, next)
+        }
+        "--color", [] -> Error(Nil)
+        _, _ -> parse(rest, allowed, [flag, ..seen], target, format, color)
       }
     }
   }

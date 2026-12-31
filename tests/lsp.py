@@ -727,7 +727,8 @@ class LanguageServer(unittest.TestCase):
         self.diagnostics(main, 1)
         self.change(main, 2, source.replace('3 * 4', '3 * 3'))
         item = self.diagnostics(main, 2, 'assertion is always false', full=True)
-        self.assertEqual(item['range']['start'], token(source, 'assert')['start'])
+        self.assertEqual(item['code'], 'false_assertion')
+        self.assertEqual(item['range'], token(source, 'assert'))
         self.change(main, 3, source)
         self.diagnostics(main, 3)
 
@@ -747,6 +748,7 @@ class LanguageServer(unittest.TestCase):
                   'pub fn main() -> Int { cost() }\n')
         self.open(main, 1, source)
         item = self.diagnostics(main, 1, 'duplicate declaration', full=True)
+        self.assertEqual(item['code'], 'duplicate_declaration')
         self.assertEqual(item['range']['start']['line'], 1)
         self.assertTrue(any(info['location']['uri'] == main.as_uri() and
                             info['location']['range']['start']['line'] == 0
@@ -1154,8 +1156,7 @@ class LanguageServer(unittest.TestCase):
         span = self.diagnostics(main, 1, 'missing')
         column = len(prefix.encode('utf-16-le')) // 2
         self.assertEqual(span['start'], {'line': 1, 'character': column})
-        self.assertEqual(span['end']['line'], 1)
-        self.assertTrue(column <= span['end']['character'] <= column + len('missing'), span)
+        self.assertEqual(span['end'], {'line': 1, 'character': column + len('missing')})
         self.change(main, 2, good.replace('0', 'False'))
         self.diagnostics(main, 2, 'type mismatch')
         self.change(main, 3, good)

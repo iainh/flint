@@ -169,6 +169,7 @@ Word fl_process_exec(Word path, Word args);
 Word fl_process_sleep_ms(Word ms);
 Word fl_process_host_target(void);
 Word fl_process_monotonic_ns(void);
+Word fl_process_stderr_color(void);
 Word fl_writer_new(void);
 Word fl_writer_write(Word buffer, Word text);
 Word fl_writer_finish(Word buffer);

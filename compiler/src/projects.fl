@@ -1,3 +1,4 @@
+import diagnostics
 import flint/bytes
 import flint/fs
 import flint/io
@@ -273,9 +274,12 @@ fn clean_project(manifest: String) -> Result(Nil, String) {
   }
 }
 
-@native_only pub fn clean(manifest: String) -> Int {
+@native_only pub fn clean(manifest: String, format: diagnostics.Format, color: diagnostics.Color) -> Int {
   case clean_project(manifest) {
     Ok(_) -> 0
-    Error(e) -> { io.println_error(e) 1 }
+    Error(e) -> {
+      io.print_error(diagnostics.render(diagnostics.from_raw(e, []), [], manifest, format, diagnostics.should_color(color)))
+      1
+    }
   }
 }

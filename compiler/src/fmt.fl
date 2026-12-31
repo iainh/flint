@@ -1,3 +1,4 @@
+import diagnostics
 import flint/bytes
 import flint/dict
 import flint/fs
@@ -28,15 +29,21 @@ fn prepare(files: List(source.Source), edits: List(Edit)) -> Result(List(Edit), 
   }
 }
 
-fn changes(manifest: String) -> Result(List(Edit), String) {
-  use _ <- result.try(resolve.manifest(manifest))
-  // source.read skips links under src, but opens src itself by name.
-  use entries <- result.try(fs.entries_with_suffix(".", "src"))
-  case list.fold(entries, False, fn(found, name) { case name { "src/" -> True _ -> found } }) {
-    False -> Error("src: expected a directory, not a link")
-    True -> {
-      use files <- result.try(source.read("", dict.new()))
-      prepare(files, [])
+fn changes(manifest: String) -> Result(#(List(source.Source), List(Edit)), #(List(source.Source), String)) {
+  case resolve.manifest(manifest) {
+    Error(e) -> Error(#([], e))
+    Ok(_) -> case fs.entries_with_suffix(".", "src") {
+      Error(e) -> Error(#([], e))
+      Ok(entries) -> case list.fold(entries, False, fn(found, name) { case name { "src/" -> True _ -> found } }) {
+        False -> Error(#([], "src: expected a directory, not a link"))
+        True -> case source.read("", dict.new()) {
+          Error(e) -> Error(#([], e))
+          Ok(files) -> case prepare(files, []) {
+            Error(e) -> Error(#(files, e))
+            Ok(edits) -> Ok(#(files, edits))
+          }
+        }
+      }
     }
   }
 }
@@ -54,10 +61,13 @@ fn publish(edits: List(Edit), check: Bool) -> Int {
   }
 }
 
-@native_only pub fn run(manifest: String, check: Bool) -> Int {
+@native_only pub fn run(manifest: String, check: Bool, format: diagnostics.Format, color: diagnostics.Color) -> Int {
   case changes(manifest) {
-    Error(e) -> { io.println_error(e) 1 }
-    Ok([]) -> 0
-    Ok(edits) -> publish(edits, check)
+    Error(#(files, e)) -> {
+      io.print_error(diagnostics.render(diagnostics.from_raw(e, []), files, manifest, format, diagnostics.should_color(color)))
+      1
+    }
+    Ok(#(_, [])) -> 0
+    Ok(#(_, edits)) -> publish(edits, check)
   }
 }

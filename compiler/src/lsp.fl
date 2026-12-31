@@ -1,4 +1,5 @@
 import assist
+import diagnostics
 import editor
 import editor_path
 import flint/bytes
@@ -187,26 +188,6 @@ fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
   } }
 }
 
-fn explain(reason: String) -> String {
-  let help = case string.find(reason, "requires @native_only placement") {
-    Ok(_) -> "Run native-only work on the caller before starting the worker, then pass the result."
-    _ -> case string.find(reason, "may suspend in a @no_suspend context") {
-      Ok(_) -> "A @no_suspend callback cannot wait. Move the suspending call outside the callback."
-      _ -> case string.find(reason, "borrowed or @noescape value") {
-        Ok(_) -> "The value is valid only during this call. Do not store it or return it in a closure."
-        _ -> case string.find(reason, "must be shareable") {
-          Ok(_) -> "Pass immutable data with shareable fields. Keep native handles and unverified callbacks on the caller."
-          _ -> case string.find(reason, "proven shareable captures") {
-            Ok(_) -> "Use a callback whose captures are all safe to share between workers."
-            _ -> ""
-          }
-        }
-      }
-    }
-  }
-  case help { "" -> reason _ -> join([reason, "\n", help]) }
-}
-
 fn warnings(root: String, docs: List(Doc), cache: editor.Cache) -> List(String) {
   let files = editor.checked_documents(cache)
   let notices = navigation.deprecations(list.map(files, fn(f) { case f { editor.Document(_, _, m) -> m } }))
@@ -217,8 +198,10 @@ fn warnings(root: String, docs: List(Doc), cache: editor.Cache) -> List(String) 
       let messages = list.map(items, fn(item) { case item {
         navigation.Warning(at, name, message) -> {
           let range = lsp_query.range(spans.name(layout, at, name))
-          let tags = case name { "todo" -> "" _ -> "\"tags\":[2]," }
-          join(["{\"source\":\"flint\",\"severity\":2,", tags, "\"range\":", range, ",\"message\":", json.quote(message), "}"])
+          let deprecated = name != "todo"
+          let diagnostics.Info(code, _, _) = diagnostics.classify(message, diagnostics.WarningSeverity, deprecated)
+          let tags = case deprecated { False -> "" True -> "\"tags\":[2]," }
+          join(["{\"source\":\"flint\",\"severity\":2,\"code\":", json.quote(code), ",", tags, "\"range\":", range, ",\"message\":", json.quote(message), "}"])
         }
       } })
       publish(root, docs, file, lsp_query.separated(messages, ","))
@@ -242,8 +225,12 @@ fn finish(project: Project, changed: String, report: editor.Report, enabled: Boo
               join([",\"relatedInformation\":[{\"location\":", lsp_query.location(uri, s), ",\"message\":\"First declared here\"}]"])
             }
           }
-          publish(root, docs, file, join(["{\"source\":\"flint\",\"severity\":1,\"range\":", editor_path.range(text, line, col),
-            ",\"message\":", json.quote(explain(reason)), extra, "}"]))
+          let clean = diagnostics.strip_prefix(reason)
+          let entry = diagnostics.resolve_entry(diagnostics.Entry("", "", diagnostics.ErrorSeverity, file, line, col, 0, clean, "", [], False))
+          let diagnostics.Entry(code, _, _, _, _, _, _, _, _, _, _) = entry
+          let range = diagnostics.lsp_range(text, line, col, 0)
+          publish(root, docs, file, join(["{\"source\":\"flint\",\"severity\":1,\"code\":", json.quote(code), ",\"range\":", range,
+            ",\"message\":", json.quote(diagnostics.lsp_message(entry)), extra, "}"]))
           [file]
         }
       }

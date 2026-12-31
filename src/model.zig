@@ -61,10 +61,21 @@ pub const Diagnostic = struct {
     allocator: std.mem.Allocator,
     warnings: std.ArrayList(Warning) = .empty,
     message: Str = "",
+    code: Str = "",
+    reason: Str = "",
+    hint: Str = "",
     location: ?Loc = null,
     original: ?Loc = null,
     pub fn fail(d: *Diagnostic, loc: Loc, comptime fmt: Str, args: anytype) error{ InvalidProgram, OutOfMemory } {
-        d.message = std.fmt.allocPrint(d.allocator, "{s}:{d}:{d}: " ++ fmt, .{ loc.path, loc.line, loc.column } ++ args) catch return error.OutOfMemory;
+        return d.failWith(loc, "", "", fmt, args);
+    }
+    pub fn failWith(d: *Diagnostic, loc: Loc, code: Str, hint: Str, comptime fmt: Str, args: anytype) error{ InvalidProgram, OutOfMemory } {
+        const prefix = std.fmt.allocPrint(d.allocator, "{s}:{d}:{d}: ", .{ loc.path, loc.line, loc.column }) catch return error.OutOfMemory;
+        const body = std.fmt.allocPrint(d.allocator, fmt, args) catch return error.OutOfMemory;
+        d.message = std.fmt.allocPrint(d.allocator, "{s}{s}", .{ prefix, body }) catch return error.OutOfMemory;
+        d.reason = d.message[prefix.len..];
+        d.code = code;
+        d.hint = hint;
         d.location = loc;
         d.location.?.path = d.message[0..loc.path.len];
         return error.InvalidProgram;

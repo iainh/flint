@@ -105,3 +105,17 @@ pub fn host_target() -> String {}
 /// ```
 @native_only @no_suspend
 pub fn monotonic_ns() -> Int {}
+
+/// Reports whether standard error is connected to a colour-capable terminal.
+///
+/// Returns `False` when standard error is redirected, `NO_COLOR` is set, or
+/// `TERM` is `"dumb"`.
+///
+/// ```flint
+/// import flint/process
+///
+/// let enabled = process.stderr_color()
+/// assert enabled == True || enabled == False
+/// ```
+@native_only @no_suspend
+pub fn stderr_color() -> Bool {}

@@ -495,7 +495,7 @@ pub fn main() -> Nil {
             ]:
                 with self.subTest(compiler=compiler, expr=expr):
                     main.write_text('pub fn main() {\n  ' + expr + '\n}\n')
-                    err = self.invoke(project, compiler, command, status=1).stderr
+                    err = self.invoke(project, compiler, command, '--format', 'compact', status=1).stderr
                     self.assertIn(b'src/main.fl:2:3: assertion pattern can never match', err)
             main.write_text('pub fn main() { let n = 3 case 7 { x if n < 3 -> x _ -> 0 } }')
             err = self.invoke(project, compiler, command, status=1).stderr
@@ -586,7 +586,7 @@ pub fn main() {
         for compiler, command in [(FLINT, 'check'), (FRONT, '--check')]:
             with self.subTest(compiler=compiler):
                 main.write_text(source.replace(' if value == Ok("yes")', ''))
-                err = self.invoke(project, compiler, command, status=1).stderr
+                err = self.invoke(project, compiler, command, '--format', 'compact', status=1).stderr
                 self.assertIn(b'src/main.fl:5:5: unreachable case arm', err)
                 main.write_text(source)
                 self.build(compiler, project, 'probe', [
@@ -614,12 +614,12 @@ pub fn main() -> Int {
                  (b'empty\n', 70, b'', b'src/main.fl:7: panic\n')]
         for compiler, command in [(FLINT, 'check'), (FRONT, '--check')]:
             with self.subTest(compiler=compiler):
-                warnings = self.invoke(project, compiler, command).stderr
+                warnings = self.invoke(project, compiler, command, '--format', 'compact').stderr
                 self.assertIn(b'src/main.fl:6:', warnings)
                 self.assertEqual(warnings.count(b'warning:'), 1, warnings)
                 self.build(compiler, project, 'probe', cases)
         for stdin, status, stdout, stderr in cases:
-            p = self.invoke(project, FLINT, 'interpret', stdin=stdin, status=status)
+            p = self.invoke(project, FLINT, 'interpret', '--format', 'compact', stdin=stdin, status=status)
             self.assertEqual(p.stdout, stdout)
             self.assertEqual(b''.join(line for line in p.stderr.splitlines(True) if b'warning:' not in line), stderr)
         main.write_text('pub fn main() { todo }')
@@ -1547,6 +1547,7 @@ def conformance(flint, fronts):
         print(f'Conformance: {FRONT}', file=sys.stderr, flush=True)
         subprocess.run([sys.executable, ROOT / 'tests/lsp.py', FRONT, '--lsp'], check=True, timeout=60)
         subprocess.run([sys.executable, ROOT / 'tests/format.py', FRONT, '--fmt'], check=True, timeout=60)
+        subprocess.run([sys.executable, ROOT / 'tests/diagnostics.py', FRONT], check=True, timeout=60)
         if not unittest.main(module=__name__, argv=[sys.argv[0]], exit=False).result.wasSuccessful():
             sys.exit(1)
 

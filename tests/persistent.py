@@ -19,7 +19,8 @@ class Collections(unittest.TestCase):
     def compare(self, expected='', *, reject=None):
         for command in [('interpret',), ('run',), ('run', '--release')]:
             with self.subTest(command=command):
-                p = subprocess.run([FLINT, *command], cwd=self.project,
+                extra = ['--format', 'compact'] if reject is not None else []
+                p = subprocess.run([FLINT, *command, *extra], cwd=self.project,
                                    capture_output=True, text=True, timeout=30)
                 if reject is None:
                     self.assertEqual((p.returncode, p.stdout, p.stderr), (0, expected, ''))

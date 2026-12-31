@@ -1,0 +1,704 @@
+import flint/bytes
+import flint/int
+import flint/list
+import flint/process
+import flint/result
+import flint/string
+import flint/writer
+import json
+import source
+import syntax
+
+pub type Severity {
+  ErrorSeverity
+  WarningSeverity
+}
+
+pub type Format {
+  Human
+  Compact
+  Json
+}
+
+pub type Color {
+  Auto
+  Always
+  Never
+}
+
+pub type Info {
+  Info(code: String, title: String, hint: String)
+}
+
+pub type Label {
+  Label(path: String, line: Int, column: Int, length: Int, message: String)
+}
+
+pub type Entry {
+  Entry(
+    code: String,
+    title: String,
+    severity: Severity,
+    path: String,
+    line: Int,
+    column: Int,
+    length: Int,
+    message: String,
+    hint: String,
+    labels: List(Label),
+    deprecated: Bool,
+  )
+}
+
+pub type SourceSpan {
+  SourceSpan(
+    line_text: String,
+    line_found: Bool,
+    line_index: Int,
+    scalar_len: Int,
+    display_col: Int,
+    display_width: Int,
+    utf16_start: Int,
+    utf16_end: Int,
+  )
+}
+
+pub fn parse_format(text: String) -> Result(Format, Nil) {
+  case text {
+    "human" -> Ok(Human)
+    "compact" -> Ok(Compact)
+    "json" -> Ok(Json)
+    _ -> Error(Nil)
+  }
+}
+
+pub fn parse_color(text: String) -> Result(Color, Nil) {
+  case text {
+    "auto" -> Ok(Auto)
+    "always" -> Ok(Always)
+    "never" -> Ok(Never)
+    _ -> Error(Nil)
+  }
+}
+
+@native_only pub fn should_color(mode: Color) -> Bool {
+  case mode {
+    Always -> True
+    Never -> False
+    Auto -> process.stderr_color()
+  }
+}
+
+fn has(haystack: String, needle: String) -> Bool {
+  string.contains(haystack, needle)
+}
+
+fn any_of(haystack: String, needles: List(String)) -> Bool {
+  list.any(needles, fn(n) { has(haystack, n) })
+}
+
+pub fn title_for(code: String, severity: Severity) -> String {
+  case code {
+    "deprecated" -> "DEPRECATED"
+    "todo_warning" -> "TODO"
+    "warning" -> "WARNING"
+    "native_only_in_worker" -> "WORKER PLACEMENT"
+    "suspend_in_no_suspend" -> "SUSPENSION"
+    "borrowed_escape" -> "BORROW ESCAPE"
+    "unshareable_worker_data" -> "WORKER DATA"
+    "task_right_error" -> "TASK RIGHTS"
+    "c_export_error" -> "C EXPORT"
+    "c_import_error" -> "C IMPORT"
+    "type_mismatch" -> "TYPE MISMATCH"
+    "non_exhaustive_case" -> "MISSING PATTERNS"
+    "unreachable_arm" -> "UNREACHABLE ARM"
+    "invalid_guard" -> "CASE GUARD"
+    "false_assertion" -> "FALSE ASSERTION"
+    "inconsistent_bindings" -> "INCONSISTENT BINDINGS"
+    "duplicate_declaration" -> "DUPLICATE DECLARATION"
+    "duplicate_type" -> "DUPLICATE TYPE"
+    "duplicate_name" -> "DUPLICATE NAME"
+    "import_cycle" -> "IMPORT CYCLE"
+    "unknown_module" -> "UNKNOWN MODULE"
+    "unknown_type" -> "UNKNOWN TYPE"
+    "field_error" -> "RECORD ERROR"
+    "argument_mismatch" -> "ARGUMENT MISMATCH"
+    "private_access" -> "PRIVATE ACCESS"
+    "unknown_name" -> "UNKNOWN NAME"
+    "constant_error" -> "CONSTANT ERROR"
+    "missing_main" -> "MISSING MAIN"
+    "syntax_error" -> "SYNTAX ERROR"
+    _ -> case severity {
+      WarningSeverity -> "WARNING"
+      ErrorSeverity -> "ERROR"
+    }
+  }
+}
+
+pub fn classify(reason: String, severity: Severity, deprecated: Bool) -> Info {
+  case severity {
+    WarningSeverity -> case deprecated {
+      True -> Info("deprecated", "DEPRECATED", "")
+      False -> case has(reason, "todo") {
+        True -> Info("todo_warning", "TODO", "")
+        False -> Info("warning", "WARNING", "")
+      }
+    }
+    ErrorSeverity -> classify_error(reason)
+  }
+}
+
+fn classify_error(reason: String) -> Info {
+  case any_of(reason, ["requires @native_only placement", "cannot erase @native_only placement", "native-only callback", "worker-safe"]) {
+    True -> Info("native_only_in_worker", "WORKER PLACEMENT", "Run native-only work on the caller before starting the worker, then pass the result.")
+    False -> case has(reason, "may suspend in a @no_suspend context") {
+      True -> Info("suspend_in_no_suspend", "SUSPENSION", "A @no_suspend callback cannot wait. Move the suspending call outside the callback.")
+      False -> case any_of(reason, ["borrowed or @noescape value", "scoped callback must @borrow"]) {
+        True -> Info("borrowed_escape", "BORROW ESCAPE", "The value is valid only during this call. Do not store it or return it in a closure.")
+        False -> case any_of(reason, ["must be shareable", "proven shareable captures"]) {
+          True -> Info("unshareable_worker_data", "WORKER DATA", "Pass immutable data with shareable fields. Keep native handles and unverified callbacks on the caller.")
+          False -> classify_error_other(reason)
+        }
+      }
+    }
+  }
+}
+
+fn classify_error_other(reason: String) -> Info {
+  case any_of(reason, ["task handle", "task right", "task.start", "task.scope", "flint/task", "opaque task constructor"]) {
+    True -> Info("task_right_error", "TASK RIGHTS", "")
+    False -> case any_of(reason, ["C export", "C context", "managed C", "@export(c", "reserved host runtime symbol"]) {
+      True -> Info("c_export_error", "C EXPORT", "")
+      False -> case any_of(reason, ["raw C imports", "C header", "C dependency", "C module", "external libraries"]) {
+        True -> Info("c_import_error", "C IMPORT", "")
+        False -> case any_of(reason, ["type mismatch", "infinite type", "cannot infer", "unresolved closure type", "type inference too deep", "expanding recursive type", "cyclic type alias", "type alias expansion too deep", "wrong number of type arguments", "takes no type arguments", "unbound type variable", "Result requires two type arguments", "equality is not defined", "equality schema"]) {
+          True -> Info("type_mismatch", "TYPE MISMATCH", "")
+          False -> classify_error_names(reason)
+        }
+      }
+    }
+  }
+}
+
+fn classify_error_names(reason: String) -> Info {
+  case has(reason, "non-exhaustive case") {
+    True -> Info("non_exhaustive_case", "MISSING PATTERNS", "")
+    False -> case has(reason, "unreachable case arm") {
+      True -> Info("unreachable_arm", "UNREACHABLE ARM", "")
+      False -> case has(reason, "case guard") {
+        True -> Info("invalid_guard", "CASE GUARD", "")
+        False -> case any_of(reason, ["assertion is always false", "assertion pattern can never match"]) {
+          True -> Info("false_assertion", "FALSE ASSERTION", "")
+          False -> case has(reason, "inconsistent alternative bindings") {
+            True -> Info("inconsistent_bindings", "INCONSISTENT BINDINGS", "")
+            False -> case any_of(reason, ["duplicate declaration", "duplicate binding"]) {
+              True -> Info("duplicate_declaration", "DUPLICATE DECLARATION", "")
+              False -> case has(reason, "duplicate type") {
+                True -> Info("duplicate_type", "DUPLICATE TYPE", "")
+                False -> case has(reason, "duplicate ") {
+                  True -> Info("duplicate_name", "DUPLICATE NAME", "")
+                  False -> classify_error_tail(reason)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn classify_error_tail(reason: String) -> Info {
+  case has(reason, "import cycle") {
+    True -> Info("import_cycle", "IMPORT CYCLE", "")
+    False -> case has(reason, "unknown module") {
+      True -> Info("unknown_module", "UNKNOWN MODULE", "")
+      False -> case has(reason, "unknown type") {
+        True -> Info("unknown_type", "UNKNOWN TYPE", "")
+        False -> case any_of(reason, ["unknown field", "not common to all variants", "record update", "tuple index", "expected a tuple"]) {
+          True -> Info("field_error", "RECORD ERROR", "")
+          False -> case any_of(reason, ["unknown label", "missing argument", "too many arguments", "unexpected argument", "expects ", "wrong number of fields", "labelled arguments", "positional field after labelled", "rest pattern"]) {
+            True -> Info("argument_mismatch", "ARGUMENT MISMATCH", "")
+            False -> case has(reason, "private ") {
+              True -> Info("private_access", "PRIVATE ACCESS", "")
+              False -> case any_of(reason, ["unknown name", "unknown variable", "unknown function", "is not callable", "expected a constructor", "expected a function"]) {
+                True -> Info("unknown_name", "UNKNOWN NAME", "")
+                False -> case any_of(reason, ["cyclic constant", "constant"]) {
+                  True -> Info("constant_error", "CONSTANT ERROR", "")
+                  False -> case any_of(reason, ["missing main", "missing pub fn main", "expected pub fn main"]) {
+                    True -> Info("missing_main", "MISSING MAIN", "")
+                    False -> case any_of(reason, ["expected ", "unexpected ", "unterminated ", "invalid ", "nesting too deep", "out of range", "not valid UTF-8", "bit array", "variant names", "function names", "opaque types", "type aliases", "@internal", "at most 64", "a type needs", "already deprecated", "unused type parameter", "missing "]) {
+                      True -> Info("syntax_error", "SYNTAX ERROR", "")
+                      False -> Info("compiler_error", "ERROR", "")
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn resolve_entry(entry: Entry) -> Entry {
+  let Entry(code, title, severity, path, line, column, length, message, hint, labels, deprecated) = entry
+  let Info(default_code, _, default_hint) = classify(message, severity, deprecated)
+  let final_code = case code { "" -> default_code _ -> code }
+  let final_title = case title { "" -> title_for(final_code, severity) _ -> title }
+  let final_hint = case hint { "" -> default_hint _ -> hint }
+  Entry(final_code, final_title, severity, path, line, column, length, message, final_hint, labels, deprecated)
+}
+
+pub fn lsp_message(entry: Entry) -> String {
+  let Entry(_, _, _, _, _, _, _, message, hint, _, _) = resolve_entry(entry)
+  case hint {
+    "" -> message
+    _ -> message <> "\n" <> hint
+  }
+}
+
+fn is_digit(b: Int) -> Bool {
+  b >= 48 && b <= 57
+}
+
+fn is_alpha(b: Int) -> Bool {
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_ident_start(b: Int) -> Bool {
+  is_alpha(b) || b == 95
+}
+
+fn is_ident_cont(b: Int) -> Bool {
+  is_alpha(b) || is_digit(b) || b == 95
+}
+
+fn scan_digits(data: bytes.Bytes, i: Int) -> Int {
+  case is_digit(bytes.get_or(data, i, -1)) {
+    True -> scan_digits(data, i + 1)
+    False -> i
+  }
+}
+
+// Parse "path:line:col: message" into structured fields when present.
+pub fn parse(raw: String) -> #(String, Int, Int, String) {
+  let data = bytes.from_string(raw)
+  parse_at(raw, data, 0)
+}
+
+fn parse_at(raw: String, data: bytes.Bytes, i: Int) -> #(String, Int, Int, String) {
+  case bytes.get_or(data, i, -1) {
+    -1 | 10 -> #("", 0, 0, raw)
+    58 -> {
+      let line_start = i + 1
+      let line_end = scan_digits(data, line_start)
+      case line_end > line_start && bytes.get_or(data, line_end, -1) == 58 {
+        False -> parse_at(raw, data, i + 1)
+        True -> {
+          let col_start = line_end + 1
+          let col_end = scan_digits(data, col_start)
+          case col_end > col_start && bytes.get_or(data, col_end, -1) == 58 && bytes.get_or(data, col_end + 1, -1) == 32 {
+            False -> parse_at(raw, data, i + 1)
+            True -> {
+              let path = result.unwrap(string.byte_slice(raw, 0, i), "")
+              let line_str = result.unwrap(string.byte_slice(raw, line_start, line_end - line_start), "")
+              let col_str = result.unwrap(string.byte_slice(raw, col_start, col_end - col_start), "")
+              let body = result.unwrap(string.byte_slice(raw, col_end + 2, string.byte_length(raw) - (col_end + 2)), "")
+              case int.parse(line_str), int.parse(col_str) {
+                Ok(l), Ok(c) if i > 0 -> #(path, l, c, body)
+                _, _ -> parse_at(raw, data, i + 1)
+              }
+            }
+          }
+        }
+      }
+    }
+    _ -> parse_at(raw, data, i + 1)
+  }
+}
+
+pub fn strip_prefix(raw: String) -> String {
+  let #(_, _, _, body) = parse(raw)
+  body
+}
+
+pub fn from_raw(raw: String, labels: List(Label)) -> Entry {
+  let #(path, line, col, message) = parse(raw)
+  Entry("", "", ErrorSeverity, path, line, col, 0, message, "", labels, False)
+}
+
+pub fn original_labels(modules: List(syntax.Module), file: String, line: Int, col: Int, message: String) -> List(Label) {
+  case string.starts_with(file, "src/") && string.ends_with(file, ".fl") {
+    False -> []
+    True -> {
+      let owner = result.unwrap(string.byte_slice(file, 4, string.byte_length(file) - 7), "")
+      case list.find(modules, fn(m) { let syntax.Module(name, _, _, _, _) = m name == owner }) {
+        Error(_) -> []
+        Ok(syntax.Module(_, _, data, functions, _)) -> {
+          let found = case string.starts_with(message, "duplicate type: ") {
+            True -> {
+              let target = string.drop_start(message, 16)
+              list.fold_right(data, 0, fn(acc, d) {
+                let syntax.Data(at, n, _, _, _, _) = d
+                case n == target { True -> at False -> acc }
+              })
+            }
+            False -> case string.starts_with(message, "duplicate declaration: ") {
+              False -> 0
+              True -> {
+                let target = string.drop_start(message, 23)
+                let fs = list.fold_right(functions, 0, fn(acc, f) {
+                  let syntax.Function(at, n, _, _, _, _, _) = f
+                  case n == target { True -> at False -> acc }
+                })
+                list.fold_right(data, fs, fn(acc, d) {
+                  let syntax.Data(_, _, _, _, vs, _) = d
+                  list.fold_right(vs, acc, fn(out, v) {
+                    let syntax.Variant(at, n, _, _, _) = v
+                    case n == target { True -> at False -> out }
+                  })
+                })
+              }
+            }
+          }
+          case found {
+            0 -> []
+            at -> case at == syntax.position(line, col) {
+              True -> []
+              False -> [Label(file, syntax.line(at), syntax.column(at), 0, "first declared here")]
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn scan_ident(data: bytes.Bytes, i: Int, end: Int) -> Int {
+  case i < end && is_ident_cont(bytes.get_or(data, i, -1)) {
+    True -> scan_ident(data, i + 1, end)
+    False -> i
+  }
+}
+
+fn scan_num_word(data: bytes.Bytes, i: Int, end: Int) -> Int {
+  let b = bytes.get_or(data, i, -1)
+  case i < end && (is_ident_cont(b) || b == 95) {
+    True -> scan_num_word(data, i + 1, end)
+    False -> i
+  }
+}
+
+fn scan_num_digits(data: bytes.Bytes, i: Int, end: Int) -> Int {
+  let b = bytes.get_or(data, i, -1)
+  case i < end && (is_digit(b) || b == 95) {
+    True -> scan_num_digits(data, i + 1, end)
+    False -> i
+  }
+}
+
+fn scan_string(data: bytes.Bytes, i: Int, end: Int) -> Int {
+  case i >= end {
+    True -> end
+    False -> case bytes.get_or(data, i, -1) {
+      92 -> case i + 1 < end { True -> scan_string(data, i + 2, end) False -> end }
+      34 -> i + 1
+      _ -> case bytes.decode(data, i) {
+        Ok(bytes.Rune(_, next)) -> scan_string(data, next, end)
+        Error(_) -> scan_string(data, i + 1, end)
+      }
+    }
+  }
+}
+
+fn token_end(row: String, data: bytes.Bytes, start: Int, end: Int) -> Int {
+  let b = bytes.get_or(data, start, -1)
+  case b {
+    -1 -> start
+    64 -> case start + 1 < end && is_ident_start(bytes.get_or(data, start + 1, -1)) {
+      True -> scan_ident(data, start + 2, end)
+      False -> start + 1
+    }
+    34 -> scan_string(data, start + 1, end)
+    _ -> case is_ident_start(b) {
+      True -> scan_ident(data, start + 1, end)
+      False -> case is_digit(b) {
+        True -> {
+          let p1 = scan_num_word(data, start + 1, end)
+          let p2 = case p1 + 1 < end && bytes.get_or(data, p1, -1) == 46 && is_digit(bytes.get_or(data, p1 + 1, -1)) {
+            True -> scan_num_word(data, p1 + 1, end)
+            False -> p1
+          }
+          let prev = bytes.get_or(data, p2 - 1, -1)
+          let sign = bytes.get_or(data, p2, -1)
+          case (prev == 101 || prev == 69) && p2 + 1 < end && (sign == 43 || sign == 45) && is_digit(bytes.get_or(data, p2 + 1, -1)) {
+            True -> scan_num_digits(data, p2 + 1, end)
+            False -> p2
+          }
+        }
+        False -> {
+          let three = case start + 3 <= end {
+            True -> result.unwrap(string.byte_slice(row, start, 3), "")
+            False -> ""
+          }
+          case three {
+            "<=." | ">=." -> start + 3
+            _ -> {
+              let two = case start + 2 <= end {
+                True -> result.unwrap(string.byte_slice(row, start, 2), "")
+                False -> ""
+              }
+              case two {
+                "->" | "|>" | "<-" | "<>" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | ".." | "<<" | ">>" | "+." | "-." | "*." | "/." | "<." | ">." | "#(" -> start + 2
+                _ -> case bytes.decode(data, start) {
+                  Ok(bytes.Rune(_, next)) -> next
+                  Error(_) -> start + 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn trim_cr(text: String) -> String {
+  case string.ends_with(text, "\r") {
+    True -> trim_cr(string.drop_end(text, 1))
+    False -> text
+  }
+}
+
+fn find_line(lines: List(String), idx: Int, target: Int) -> #(String, Bool, Int) {
+  case lines {
+    [] -> #("", False, idx)
+    [row, ..rest] -> case idx + 1 < target {
+      True -> case rest {
+        [] -> #(trim_cr(row), False, idx)
+        _ -> find_line(rest, idx + 1, target)
+      }
+      False -> #(trim_cr(row), True, idx)
+    }
+  }
+}
+
+fn walk_to_col(data: bytes.Bytes, pos: Int, end: Int, scalar: Int, target: Int, utf16: Int, display: Int) -> #(Int, Int, Int) {
+  case pos < end && scalar < target {
+    False -> #(pos, utf16, display)
+    True -> case bytes.decode(data, pos) {
+      Error(_) -> #(pos, utf16, display)
+      Ok(bytes.Rune(r, next)) -> {
+        let u = case r > 65535 { True -> 2 False -> 1 }
+        let d = case r == 9 { True -> 2 False -> 1 }
+        walk_to_col(data, next, end, scalar + 1, target, utf16 + u, display + d)
+      }
+    }
+  }
+}
+
+fn advance_scalars(data: bytes.Bytes, pos: Int, end: Int, count: Int) -> Int {
+  case count > 0 && pos < end {
+    False -> pos
+    True -> case bytes.decode(data, pos) {
+      Error(_) -> pos
+      Ok(bytes.Rune(_, next)) -> advance_scalars(data, next, end, count - 1)
+    }
+  }
+}
+
+fn measure_span(data: bytes.Bytes, pos: Int, end: Int, scalars: Int, display: Int, utf16: Int) -> #(Int, Int, Int) {
+  case pos < end {
+    False -> #(scalars, display, utf16)
+    True -> case bytes.decode(data, pos) {
+      Error(_) -> #(scalars, display, utf16)
+      Ok(bytes.Rune(r, next)) -> {
+        let u = case r > 65535 { True -> 2 False -> 1 }
+        let d = case r == 9 { True -> 2 False -> 1 }
+        measure_span(data, next, end, scalars + 1, display + d, utf16 + u)
+      }
+    }
+  }
+}
+
+pub fn span_at(text: String, line: Int, column: Int, explicit_len: Int) -> SourceSpan {
+  case text == "" || line <= 0 {
+    True -> SourceSpan("", False, 0, explicit_len, 0, int.max(explicit_len, 1), 0, 0)
+    False -> {
+      let #(row, found, idx) = find_line(string.split(text, "\n"), 0, line)
+      let data = bytes.from_string(row)
+      let end = bytes.length(data)
+      let #(pos, utf16_start, display_col) = walk_to_col(data, 0, end, 1, column, 0, 0)
+      case pos >= end {
+        True -> SourceSpan(row, found, idx, 0, display_col, 1, utf16_start, utf16_start)
+        False -> {
+          let stop = case explicit_len > 0 {
+            True -> advance_scalars(data, pos, end, explicit_len)
+            False -> token_end(row, data, pos, end)
+          }
+          let #(scalar_len, display_width, utf16_end) = measure_span(data, pos, stop, 0, 0, utf16_start)
+          SourceSpan(row, found, idx, scalar_len, display_col, int.max(display_width, 1), utf16_start, utf16_end)
+        }
+      }
+    }
+  }
+}
+
+pub fn lsp_range(text: String, line: Int, column: Int, explicit_len: Int) -> String {
+  let SourceSpan(_, _, idx, _, _, _, start, end) = span_at(text, line, column, explicit_len)
+  let n = int.to_string(idx)
+  "{\"start\":{\"line\":" <> n <> ",\"character\":" <> int.to_string(start)
+    <> "},\"end\":{\"line\":" <> n <> ",\"character\":" <> int.to_string(end) <> "}}"
+}
+
+fn find_source(path: String, files: List(source.Source), manifest: String) -> Result(String, Nil) {
+  case path {
+    "" -> Error(Nil)
+    "flint.toml" -> case manifest { "" -> Error(Nil) _ -> Ok(manifest) }
+    _ -> case list.find(files, fn(f) { let source.Source(p, _) = f p == path }) {
+      Ok(source.Source(_, data)) -> bytes.to_string(data)
+      Error(_) -> Error(Nil)
+    }
+  }
+}
+
+fn repeat(ch: String, count: Int, out: writer.Writer) -> writer.Writer {
+  case count <= 0 {
+    True -> out
+    False -> repeat(ch, count - 1, writer.write(out, ch))
+  }
+}
+
+fn write_expanded(out: writer.Writer, line: String) -> writer.Writer {
+  writer.write(out, string.replace(line, "\t", "  "))
+}
+
+fn write_snippet(
+  out: writer.Writer,
+  text: String,
+  line: Int,
+  column: Int,
+  explicit_len: Int,
+  marker: String,
+  marker_color: String,
+  use_color: Bool,
+) -> writer.Writer {
+  let SourceSpan(row, found, _, _, display_col, display_width, _, _) = span_at(text, line, column, explicit_len)
+  case found {
+    False -> out
+    True -> {
+      let num = int.to_string(line)
+      let gutter = string.byte_length(num)
+      let a = case use_color { True -> writer.write(out, "\u{1b}[2m") False -> out }
+      let b = a |> writer.write(num) |> writer.write(" |")
+      let c = case use_color { True -> writer.write(b, "\u{1b}[0m") False -> b }
+      let d = case row == "" {
+        True -> writer.write(c, "\n")
+        False -> c |> writer.write(" ") |> write_expanded(row) |> writer.write("\n")
+      }
+      let e = case use_color { True -> writer.write(d, "\u{1b}[2m") False -> d }
+      let f = repeat(" ", gutter, e) |> writer.write(" |")
+      let g = case use_color { True -> writer.write(f, "\u{1b}[0m") False -> f }
+      let h = repeat(" ", display_col, writer.write(g, " "))
+      let j = case use_color { True -> writer.write(h, marker_color) False -> h }
+      let k = repeat(marker, display_width, j)
+      let l = case use_color { True -> writer.write(k, "\u{1b}[0m") False -> k }
+      writer.write(l, "\n")
+    }
+  }
+}
+
+fn json_label(lbl: Label, files: List(source.Source), manifest: String) -> String {
+  let Label(path, line, col, explicit_len, message) = lbl
+  let len = case explicit_len > 0 {
+    True -> explicit_len
+    False -> case find_source(path, files, manifest) {
+      Ok(src) -> { let SourceSpan(_, _, _, s, _, _, _, _) = span_at(src, line, col, 0) s }
+      Error(_) -> 0
+    }
+  }
+  "{\"path\":" <> json.quote(path) <> ",\"line\":" <> int.to_string(line) <> ",\"column\":" <> int.to_string(col)
+    <> ",\"length\":" <> int.to_string(len) <> ",\"message\":" <> json.quote(message) <> "}"
+}
+
+pub fn render(entry: Entry, files: List(source.Source), manifest: String, format: Format, use_color: Bool) -> String {
+  let Entry(code, title, severity, path, line, col, length, message, hint, labels, _) = resolve_entry(entry)
+  case format {
+    Compact -> case path != "" && line > 0 {
+      True -> case severity {
+        WarningSeverity -> path <> ":" <> int.to_string(line) <> ":" <> int.to_string(col) <> ": warning: " <> message <> "\n"
+        ErrorSeverity -> path <> ":" <> int.to_string(line) <> ":" <> int.to_string(col) <> ": " <> message <> "\n"
+      }
+      False -> case severity {
+        WarningSeverity -> "warning: " <> message <> "\n"
+        ErrorSeverity -> message <> "\n"
+      }
+    }
+    Json -> {
+      let sev = case severity { WarningSeverity -> "warning" ErrorSeverity -> "error" }
+      let len = case length > 0 {
+        True -> length
+        False -> case find_source(path, files, manifest) {
+          Ok(src) -> { let SourceSpan(_, _, _, s, _, _, _, _) = span_at(src, line, col, 0) s }
+          Error(_) -> 0
+        }
+      }
+      let rendered_labels = string.join(list.map(labels, fn(l) { json_label(l, files, manifest) }), ",")
+      "{\"code\":" <> json.quote(code) <> ",\"severity\":" <> json.quote(sev)
+        <> ",\"title\":" <> json.quote(title) <> ",\"path\":" <> json.quote(path)
+        <> ",\"line\":" <> int.to_string(line) <> ",\"column\":" <> int.to_string(col)
+        <> ",\"length\":" <> int.to_string(len) <> ",\"message\":" <> json.quote(message)
+        <> ",\"hint\":" <> json.quote(hint) <> ",\"labels\":[" <> rendered_labels <> "]}\n"
+    }
+    Human -> {
+      let header_color = case severity { WarningSeverity -> "\u{1b}[33m" ErrorSeverity -> "\u{1b}[36m" }
+      let caret_color = case severity { WarningSeverity -> "\u{1b}[1;33m" ErrorSeverity -> "\u{1b}[1;31m" }
+      let prefix = "-- " <> title <> " [" <> code <> "] "
+      let loc = case path != "" && line > 0 {
+        True -> path <> ":" <> int.to_string(line) <> ":" <> int.to_string(col)
+        False -> ""
+      }
+      let used = string.byte_length(prefix) + case loc == "" { True -> 0 False -> 1 + string.byte_length(loc) }
+      let dashes = case used + 2 < 76 { True -> 76 - used False -> 2 }
+      let w0 = case use_color { True -> writer.write(writer.new(), header_color) False -> writer.new() }
+      let w1 = repeat("-", dashes, writer.write(w0, prefix))
+      let w2 = case loc == "" { True -> w1 False -> w1 |> writer.write(" ") |> writer.write(loc) }
+      let w3 = case use_color { True -> writer.write(w2, "\u{1b}[0m") False -> w2 }
+      let w4 = w3 |> writer.write("\n\n") |> writer.write(message) |> writer.write("\n")
+      let w5 = case line > 0 {
+        False -> w4
+        True -> case find_source(path, files, manifest) {
+          Error(_) -> w4
+          Ok(src) -> write_snippet(writer.write(w4, "\n"), src, line, col, length, "^", caret_color, use_color)
+        }
+      }
+      let w6 = list.fold(labels, w5, fn(acc, lbl) {
+        let Label(lp, ll, lc, lwidth, lmsg) = lbl
+        let a = writer.write(acc, "\n")
+        let b = case use_color { True -> writer.write(a, "\u{1b}[1;36mNote:\u{1b}[0m") False -> writer.write(a, "Note:") }
+        case lp != "" && ll > 0 {
+          False -> b |> writer.write(" ") |> writer.write(lmsg) |> writer.write("\n")
+          True -> {
+            let c = b |> writer.write(" ") |> writer.write(lmsg) |> writer.write(" (") |> writer.write(lp)
+              |> writer.write(":") |> writer.write(int.to_string(ll)) |> writer.write(":") |> writer.write(int.to_string(lc)) |> writer.write(")\n")
+            case find_source(lp, files, manifest) {
+              Error(_) -> c
+              Ok(src) -> write_snippet(c, src, ll, lc, lwidth, "-", "\u{1b}[36m", use_color)
+            }
+          }
+        }
+      })
+      let w7 = case hint == "" {
+        True -> w6
+        False -> {
+          let a = writer.write(w6, "\n")
+          let b = case use_color { True -> writer.write(a, "\u{1b}[1;36mHint:\u{1b}[0m") False -> writer.write(a, "Hint:") }
+          b |> writer.write(" ") |> writer.write(hint) |> writer.write("\n")
+        }
+      }
+      writer.finish(w7)
+    }
+  }
+}

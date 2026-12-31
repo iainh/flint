@@ -62,11 +62,11 @@ class Incremental(unittest.TestCase):
 
     def rejected(self, reason):
         previous = self.exe.read_bytes()
-        failure = self.invoke(FLINT, 'build', status=1)
+        failure = self.invoke(FLINT, 'build', '--format', 'compact', status=1)
         self.assertRegex(failure[1], reason)
         with self.clean():
-            self.assertEqual(failure, self.invoke(FLINT, 'build', status=1))
-        self.assertEqual(self.invoke(FLINT, 'run', status=1), failure)
+            self.assertEqual(failure, self.invoke(FLINT, 'build', '--format', 'compact', status=1))
+        self.assertEqual(self.invoke(FLINT, 'run', '--format', 'compact', status=1), failure)
         self.assertEqual(self.exe.read_bytes(), previous)
 
     def timed(self, *options):
@@ -334,7 +334,7 @@ case " $* " in *" -pie "*|*" -r "*) echo 'long labs(long);' > nested.h;; esac'''
         with self.tool('cc', '''
 if [ ! -f tried ]; then touch tried; exit 1; fi
 exec "$real" "$@"'''), subprocess.Popen(
-                [FLINT, 'watch'], cwd=self.project, stderr=subprocess.PIPE, text=True) as p:
+                [FLINT, 'watch', '--format', 'compact'], cwd=self.project, stderr=subprocess.PIPE, text=True) as p:
             try:
                 for expected in ['LinkFailed', 'built:']:
                     self.assertTrue(select.select([p.stderr], [], [], 10)[0], expected)
@@ -361,7 +361,7 @@ exec "$real" "$@"'''), subprocess.Popen(
             failure = build()
             self.assertIs(failure['ok'], False)
             with self.clean():
-                _, err = self.invoke(FLINT, 'build', status=1)
+                _, err = self.invoke(FLINT, 'build', '--format', 'compact', status=1)
                 self.assertEqual(failure['diagnostic'].rstrip(), err.rstrip())
             self.assertEqual(self.invoke(self.exe), (EDITED, ''))
             self.pricing.write_text(self.rate13)

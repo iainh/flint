@@ -88,7 +88,7 @@ import flint/process
         for args in (['run', 'x'], ['run', '--release', '--release'],
                      ['build', '--'], ['interpret', '--', 'x']):
             self.check([FLINT, *args], 2, 'usage:')
-        self.check([FLINT, 'interpret'], 1, 'ForeignCallRequiresNativeBuild')
+        self.check([FLINT, 'interpret', '--format', 'compact'], 1, 'ForeignCallRequiresNativeBuild')
 
 
 if __name__ == '__main__':

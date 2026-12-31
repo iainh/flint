@@ -27,7 +27,8 @@ class GenericTasks(unittest.TestCase):
                 command = [*RUNNER, project / 'build' / target / 'release/probe']
             for flags in builds:
                 with self.subTest(flags=flags):
-                    p = subprocess.run([FLINT, 'build', *flags], cwd=project,
+                    extra = ['--format', 'compact'] if reject is not None else []
+                    p = subprocess.run([FLINT, 'build', *flags, *extra], cwd=project,
                                        capture_output=True, text=True, timeout=180 if ARM64 else 30)
                     if reject is not None:
                         self.assertEqual((p.returncode, p.stdout), (1, ''), p.stderr)

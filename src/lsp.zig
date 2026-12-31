@@ -12,59 +12,43 @@ const heap = std.heap.c_allocator;
 
 const nav = @import("lsp_navigation.zig");
 const actions = @import("actions.zig");
+const diag = flint.diagnostics;
 const Position = flint.navigation.Position;
 const Related = struct { location: flint.navigation.Location, message: Str };
-fn explain(a: Allocator, message: Str) !Str {
-    const help: Str = if (std.mem.find(u8, message, "requires @native_only placement") != null)
-        "Run native-only work on the caller before starting the worker, then pass the result."
-    else if (std.mem.find(u8, message, "may suspend in a @no_suspend context") != null)
-        "A @no_suspend callback cannot wait. Move the suspending call outside the callback."
-    else if (std.mem.find(u8, message, "borrowed or @noescape value") != null)
-        "The value is valid only during this call. Do not store it or return it in a closure."
-    else if (std.mem.find(u8, message, "must be shareable") != null or std.mem.find(u8, message, "proven shareable captures") != null)
-        "Pass immutable data with shareable fields. Keep native handles and unverified callbacks on the caller."
-    else
-        return message;
-    return std.fmt.allocPrint(a, "{s}\n{s}", .{ message, help });
-}
 
 const Diagnostic = struct {
     range: flint.navigation.Range,
     severity: u8 = 1,
+    code: Str = "",
     deprecated: bool = false,
     source: Str = "flint",
     message: Str,
     relatedInformation: []const Related = &.{},
 
     pub fn jsonStringify(d: Diagnostic, out: *std.json.Stringify) !void {
-        if (d.deprecated) return out.write(.{ .range = d.range, .severity = d.severity, .source = d.source, .message = d.message, .tags = [_]u32{2} });
-        if (d.relatedInformation.len == 0) return out.write(.{ .range = d.range, .severity = d.severity, .source = d.source, .message = d.message });
-        try out.write(.{ .range = d.range, .severity = d.severity, .source = d.source, .message = d.message, .relatedInformation = d.relatedInformation });
+        if (d.deprecated) return out.write(.{ .range = d.range, .severity = d.severity, .code = d.code, .source = d.source, .message = d.message, .tags = [_]u32{2} });
+        if (d.relatedInformation.len == 0) return out.write(.{ .range = d.range, .severity = d.severity, .code = d.code, .source = d.source, .message = d.message });
+        try out.write(.{ .range = d.range, .severity = d.severity, .code = d.code, .source = d.source, .message = d.message, .relatedInformation = d.relatedInformation });
     }
 };
 
-// The lexer counts Unicode scalars starting at one. LSP counts UTF-16
-// units starting at zero. At EOF a diagnostic has an empty range.
-fn diagnostic(text: Str, line: u32, column: u32, message: Str) Diagnostic {
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var pos = Position{ .line = 0, .character = 0 };
-    var row = lines.next().?;
-    while (pos.line + 1 < line) : (pos.line += 1) row = lines.next() orelse break;
-    row = std.mem.trimEnd(u8, row, "\r");
-    var scalar: usize = 1;
-    var width: usize = 0;
-    while (row.len > 0) : (scalar += 1) {
-        const n = std.unicode.utf8ByteSequenceLength(row[0]) catch break;
-        if (n > row.len) break;
-        const units: usize = if (n == 4) 2 else 1;
-        if (scalar == column) {
-            width = units;
-            break;
-        }
-        pos.character += units;
-        row = row[n..];
-    }
-    return .{ .message = message, .range = .{ .start = pos, .end = .{ .line = pos.line, .character = pos.character + width } } };
+fn tokenRange(text: Str, line: u32, column: u32, explicit_len: u32) flint.navigation.Range {
+    const span = diag.spanAt(text, line, column, explicit_len);
+    return .{
+        .start = .{ .line = span.line_index, .character = span.utf16_start },
+        .end = .{ .line = span.line_index, .character = span.utf16_end },
+    };
+}
+
+fn diagnostic(a: Allocator, text: Str, line: u32, column: u32, explicit_len: u32, raw: diag.Entry) !Diagnostic {
+    const resolved = diag.resolveEntry(raw);
+    return .{
+        .range = tokenRange(text, line, column, explicit_len),
+        .severity = if (resolved.severity == .warning) 2 else 1,
+        .code = resolved.code,
+        .deprecated = resolved.deprecated,
+        .message = try diag.lspMessage(a, resolved),
+    };
 }
 
 const Document = struct {
@@ -186,10 +170,11 @@ const Project = struct {
                     const loc = warning.loc;
                     for (current.files) |file| {
                         if (!eql(u8, file.path, loc.path)) continue;
-                        var note = diagnostic(file.text, loc.line, loc.column, warning.message);
-                        note.severity = 2;
-                        note.deprecated = warning.deprecated;
-                        note.range.end.character = note.range.start.character + warning.width;
+                        const note = try diagnostic(a, file.text, loc.line, loc.column, @intCast(warning.width), .{
+                            .severity = .warning,
+                            .message = warning.message,
+                            .deprecated = warning.deprecated,
+                        });
                         const group = try groups.getOrPutValue(a, file.path, .empty);
                         try group.value_ptr.append(a, note);
                         break;
@@ -204,6 +189,7 @@ const Project = struct {
                 else
                     "no matching Core for body and dependencies";
                 if (!result.ok) {
+                    const reason = if (result.reason.len != 0) result.reason else result.diagnostic;
                     path = "flint.toml";
                     if (result.location) |loc| {
                         var text = current.manifest;
@@ -212,17 +198,28 @@ const Project = struct {
                             text = file.text;
                             break;
                         };
-                        problem = diagnostic(text, loc.line, loc.column, try explain(a, result.diagnostic));
+                        problem = try diagnostic(a, text, loc.line, loc.column, 0, .{
+                            .code = result.code,
+                            .message = reason,
+                            .hint = result.hint,
+                        });
                         if (p.related) if (result.original) |first| {
                             const uri = if (p.docs.get(first.path)) |doc| doc.uri else try wire.fileUri(a, try std.fs.path.join(a, &.{ root, first.path }));
-                            const range = diagnostic(text, first.line, first.column, "").range;
+                            var orig_text = text;
+                            if (!eql(u8, first.path, loc.path)) {
+                                for (current.files) |file| if (eql(u8, file.path, first.path)) {
+                                    orig_text = file.text;
+                                    break;
+                                };
+                            }
+                            const range = tokenRange(orig_text, first.line, first.column, 0);
                             problem.relatedInformation = try a.dupe(Related, &.{.{ .location = .{ .uri = uri, .range = range }, .message = "First declared here" }});
                         };
-                    } else problem = diagnostic("", 1, 1, try explain(a, result.diagnostic));
+                    } else problem = try diagnostic(a, "", 1, 1, 0, .{ .code = result.code, .message = reason, .hint = result.hint });
                 }
             } else |err| {
                 path = "flint.toml";
-                problem = diagnostic("", 1, 1, @errorName(err));
+                problem = try diagnostic(a, "", 1, 1, 0, .{ .message = @errorName(err) });
             }
         }
         // Errors can leave a phase early. Check again before changing the

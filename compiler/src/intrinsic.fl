@@ -159,6 +159,7 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/process.host_target" -> Ok("fl_process_host_target")
     "flint/process.set_exit_status" -> Ok("fl_process_set_exit_status")
     "flint/process.monotonic_ns" -> Ok("fl_process_monotonic_ns")
+    "flint/process.stderr_color" -> Ok("fl_process_stderr_color")
     "flint/array.array_new" -> case result {
       core.Con("Array", [item]) -> case live.managed(item) {
         True -> Ok("fl_array_new_managed")

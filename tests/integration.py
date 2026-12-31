@@ -202,7 +202,7 @@ pub fn main() -> Nil { show(4) show(-2) show(0) }
         ]:
             with self.subTest(source=bad):
                 self.main.write_text('pub fn main() -> Int { 0 }\n' + bad + '\n')
-                _, err = self.invoke(FLINT, 'build', status=1)
+                _, err = self.invoke(FLINT, 'build', '--format', 'compact', status=1)
                 self.assertRegex(err, rf'(?i)main\.fl:2:[1-9]\d*: .*({reason})')
                 self.assertFalse((self.project / 'build/probe').exists())
 

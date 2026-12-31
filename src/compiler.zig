@@ -15,6 +15,7 @@ const exports = @import("exports.zig");
 const Allocator = std.mem.Allocator;
 const Cache = @import("cache.zig").Cache;
 pub const Target = @import("target.zig").Target;
+pub const diagnostics = @import("diagnostics.zig");
 pub const navigation = @import("navigation.zig");
 pub const format = @import("format.zig").format;
 pub const parseSource = project.parseSource;
@@ -33,6 +34,9 @@ pub const Action = enum { build, run, interpret, core, owned, check };
 pub const Report = struct {
     ok: bool = true,
     diagnostic: m.Str = "",
+    code: m.Str = "",
+    reason: m.Str = "",
+    hint: m.Str = "",
     warnings: []const m.Warning = &.{},
     location: ?m.Loc = null,
     original: ?m.Loc = null,
@@ -91,7 +95,7 @@ pub const Session = struct {
     release: bool = false,
     run_args: []const m.Str = &.{},
     // `run` replaces this process and never returns a report on success.
-    on_warning: ?*const fn (Warning) void = null,
+    on_warning: ?struct { context: *anyopaque, emit: *const fn (*anyopaque, Warning, Snapshot) void } = null,
 
     pub fn init(io: std.Io, editor: bool) Session {
         var cache = Cache.init(io, !editor);
@@ -123,6 +127,9 @@ pub const Session = struct {
             report.ok = false;
             report.status = 1;
             report.diagnostic = if (d.message.len != 0) d.message else @errorName(err);
+            report.code = d.code;
+            report.reason = if (d.reason.len != 0) d.reason else report.diagnostic;
+            report.hint = d.hint;
             report.location = d.location;
             report.original = d.original;
         };
@@ -164,7 +171,7 @@ pub const Session = struct {
         const libs = try cimport.load(a, d, manifest.libraries, &self.cache);
         var bindings = try foreign.resolve(a, d, sources, libs, &self.embedded);
         bindings.modules = try @import("declarations.zig").resolve(a, d, bindings.modules);
-        if (self.on_warning) |emit| for (d.warnings.items) |warning| emit(warning);
+        if (self.on_warning) |cb| for (d.warnings.items) |warning| cb.emit(cb.context, warning, snapshot);
         // A shared library can be unloaded while the process-wide workers
         // are asleep in its code. Require a lifetime owner before embedding.
         if (bindings.tasks and self.library) return d.fail(.{ .path = "flint.toml", .line = 1, .column = 1 }, "flint/task requires an executable", .{});
@@ -337,6 +344,7 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
 }
 
 test {
+    _ = diagnostics;
     _ = @import("contracts.zig");
     _ = @import("task_rights.zig");
     _ = @import("specialize.zig");

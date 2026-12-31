@@ -1,5 +1,6 @@
 const std = @import("std");
 const flint = @import("flint");
+const diag = flint.diagnostics;
 const Str = []const u8;
 const eql = std.mem.eql;
 
@@ -49,14 +50,17 @@ const overview =
 
 fn help(command: Str) Str {
     const options = " [--bin|--lib] [--name <name>] [--vcs git|none]\n";
+    const diag_opts = " [--format human|compact|json] [--color auto|always|never]";
     if (eql(u8, command, "new")) return "usage: flint new <path>" ++ options;
     if (eql(u8, command, "init")) return "usage: flint init [path]" ++ options;
-    if (eql(u8, command, "fmt")) return "usage: flint fmt [--check]\n";
-    if (eql(u8, command, "build")) return comptime "usage: flint build [--release] [--target " ++ flint.Target.host.name() ++ "|aarch64-linux-musl] [--lib [--header]] [--timings]\n";
-    if (eql(u8, command, "run")) return "usage: flint run [--release] [-- args...]\n";
-    if (eql(u8, command, "watch")) return "usage: flint watch [--stdio] [--lib [--header]]\n";
-    inline for (.{ "editor", "check" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ " [--lib]\n";
-    inline for (.{ "clean", "interpret", "core", "owned", "lsp" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ "\n";
+    if (eql(u8, command, "fmt")) return "usage: flint fmt [--check]" ++ diag_opts ++ "\n";
+    if (eql(u8, command, "build")) return comptime "usage: flint build [--release] [--target " ++ flint.Target.host.name() ++ "|aarch64-linux-musl] [--lib [--header]] [--timings]" ++ diag_opts ++ "\n";
+    if (eql(u8, command, "run")) return "usage: flint run [--release]" ++ diag_opts ++ " [-- args...]\n";
+    if (eql(u8, command, "watch")) return "usage: flint watch [--stdio] [--lib [--header]]" ++ diag_opts ++ "\n";
+    if (eql(u8, command, "check")) return "usage: flint check [--lib]" ++ diag_opts ++ "\n";
+    if (eql(u8, command, "editor")) return "usage: flint editor [--lib]\n";
+    inline for (.{ "clean", "interpret", "core", "owned" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ diag_opts ++ "\n";
+    if (eql(u8, command, "lsp")) return "usage: flint lsp\n";
     return overview;
 }
 
@@ -70,9 +74,105 @@ fn unexpected(command: Str, arg: Str) u8 {
     return 2;
 }
 
-fn printWarning(warning: flint.Warning) void {
-    const loc = warning.loc;
-    std.debug.print("{s}:{d}:{d}: warning: {s}\n", .{ loc.path, loc.line, loc.column, warning.message });
+const Output = struct {
+    format: diag.Format = .human,
+    use_color: bool = false,
+
+    fn renderEntry(self: Output, a: std.mem.Allocator, entry: diag.Entry, snapshot: ?flint.Snapshot) void {
+        var sources: []diag.SourceFile = &.{};
+        var manifest: Str = "";
+        if (snapshot) |snap| {
+            manifest = snap.manifest;
+            if (a.alloc(diag.SourceFile, snap.files.len)) |items| {
+                for (snap.files, items) |f, *dst| dst.* = .{ .path = f.path, .text = f.text };
+                sources = items;
+            } else |_| {}
+        }
+        const text = diag.render(a, entry, sources, manifest, self.format, self.use_color) catch {
+            std.debug.print("{s}\n", .{entry.message});
+            return;
+        };
+        std.debug.print("{s}", .{text});
+    }
+
+    fn renderDiagnostic(self: Output, a: std.mem.Allocator, d: *const flint.Diagnostic, fallback: Str, snapshot: ?flint.Snapshot) void {
+        var labels_buf: [1]diag.Label = undefined;
+        var labels: []const diag.Label = &.{};
+        if (d.original) |orig| {
+            labels_buf[0] = .{ .path = orig.path, .line = orig.line, .column = orig.column, .message = "first declared here" };
+            labels = &labels_buf;
+        }
+        const reason = if (d.reason.len > 0) d.reason else if (d.message.len > 0) d.message else fallback;
+        self.renderEntry(a, .{
+            .code = d.code,
+            .path = if (d.location) |loc| loc.path else "",
+            .line = if (d.location) |loc| loc.line else 0,
+            .column = if (d.location) |loc| loc.column else 0,
+            .message = reason,
+            .hint = d.hint,
+            .labels = labels,
+        }, snapshot);
+    }
+
+    fn renderReport(self: Output, a: std.mem.Allocator, result: flint.Report, snapshot: flint.Snapshot) void {
+        var labels_buf: [1]diag.Label = undefined;
+        var labels: []const diag.Label = &.{};
+        if (result.original) |orig| {
+            labels_buf[0] = .{ .path = orig.path, .line = orig.line, .column = orig.column, .message = "first declared here" };
+            labels = &labels_buf;
+        }
+        self.renderEntry(a, .{
+            .code = result.code,
+            .path = if (result.location) |loc| loc.path else "",
+            .line = if (result.location) |loc| loc.line else 0,
+            .column = if (result.location) |loc| loc.column else 0,
+            .message = if (result.reason.len > 0) result.reason else result.diagnostic,
+            .hint = result.hint,
+            .labels = labels,
+        }, snapshot);
+    }
+
+    fn emitWarning(ctx: *anyopaque, warning: flint.Warning, snapshot: flint.Snapshot) void {
+        const self: *const Output = @ptrCast(@alignCast(ctx));
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        self.renderEntry(arena.allocator(), .{
+            .severity = .warning,
+            .path = warning.loc.path,
+            .line = warning.loc.line,
+            .column = warning.loc.column,
+            .length = @intCast(warning.width),
+            .message = warning.message,
+            .deprecated = warning.deprecated,
+        }, snapshot);
+    }
+};
+
+fn parseDiagFlag(args: []const Str, i: *usize, format: *?diag.Format, color: *?diag.Color) enum { none, ok, invalid } {
+    const arg = args[i.*];
+    if (eql(u8, arg, "--format")) {
+        if (format.* != null or i.* + 1 >= args.len) return .invalid;
+        i.* += 1;
+        format.* = diag.parseFormat(args[i.*]) orelse return .invalid;
+        return .ok;
+    }
+    if (std.mem.startsWith(u8, arg, "--format=")) {
+        if (format.* != null) return .invalid;
+        format.* = diag.parseFormat(arg["--format=".len..]) orelse return .invalid;
+        return .ok;
+    }
+    if (eql(u8, arg, "--color")) {
+        if (color.* != null or i.* + 1 >= args.len) return .invalid;
+        i.* += 1;
+        color.* = diag.parseColor(args[i.*]) orelse return .invalid;
+        return .ok;
+    }
+    if (std.mem.startsWith(u8, arg, "--color=")) {
+        if (color.* != null) return .invalid;
+        color.* = diag.parseColor(arg["--color=".len..]) orelse return .invalid;
+        return .ok;
+    }
+    return .none;
 }
 
 fn dispatch(init: std.process.Init) !u8 {
@@ -127,16 +227,37 @@ fn dispatch(init: std.process.Init) !u8 {
         return 0;
     }
     if (eql(u8, command, "fmt")) {
-        if (args.len > 3 or (args.len == 3 and !eql(u8, args[2], "--check"))) return usage(command);
-        return formatProject(a, init.io, args.len == 3);
+        var check_only = false;
+        var format_opt: ?diag.Format = null;
+        var color_opt: ?diag.Color = null;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            if (eql(u8, args[i], "--check") and !check_only) {
+                check_only = true;
+            } else switch (parseDiagFlag(args, &i, &format_opt, &color_opt)) {
+                .ok => {},
+                .invalid, .none => return usage(command),
+            }
+        }
+        const out = Output{ .format = format_opt orelse .human, .use_color = diag.shouldColor(color_opt orelse .auto) };
+        return formatProject(a, init.io, check_only, out);
     }
     if (eql(u8, command, "clean")) {
-        if (args.len != 2) return usage(command);
+        var format_opt: ?diag.Format = null;
+        var color_opt: ?diag.Color = null;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            switch (parseDiagFlag(args, &i, &format_opt, &color_opt)) {
+                .ok => {},
+                .invalid, .none => return usage(command),
+            }
+        }
+        const out = Output{ .format = format_opt orelse .human, .use_color = diag.shouldColor(color_opt orelse .auto) };
         // Cleaning must still work when src/ is missing or cannot parse.
         const text = try flint.readManifest(a, init.io);
         var d = flint.Diagnostic{ .allocator = a };
         const manifest = flint.parseManifest(&d, text) catch |err| {
-            std.debug.print("{s}\n", .{if (d.message.len > 0) d.message else diagnostic(err)});
+            out.renderDiagnostic(a, &d, diagnostic(err), .{ .manifest = text, .files = &.{} });
             return 1;
         };
         try @import("clean.zig").clean(a, init.io, manifest.name);
@@ -152,28 +273,46 @@ fn dispatch(init: std.process.Init) !u8 {
         // Session.execute (compiler.zig) validates exports even for .check,
         // but only a watch build can publish a header via exports.publish.
         var stdio = editor;
-        for (args[2..]) |arg| {
+        var format_opt: ?diag.Format = null;
+        var color_opt: ?diag.Color = null;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
             if (eql(u8, arg, "--stdio") and !stdio) {
                 stdio = true;
             } else if (eql(u8, arg, "--lib") and !session.library) {
                 session.library = true;
             } else if (eql(u8, arg, "--header") and !editor and !session.header) {
                 session.header = true;
+            } else if (!editor) {
+                switch (parseDiagFlag(args, &i, &format_opt, &color_opt)) {
+                    .ok => {},
+                    .invalid => return usage(command),
+                    .none => return unexpected(command, arg),
+                }
             } else return unexpected(command, arg);
         }
         if (session.header and !session.library) return usage(command);
-        if (stdio) try serve(&session) else try watch(&session);
+        var out = Output{ .format = format_opt orelse .human, .use_color = diag.shouldColor(color_opt orelse .auto) };
+        if (stdio) try serve(&session) else try watch(&session, &out);
         return 0;
     }
     const cmd = std.meta.stringToEnum(flint.Action, command) orelse return usage(command);
     var timings = false;
     var target: ?flint.Target = null;
+    var format_opt: ?diag.Format = null;
+    var color_opt: ?diag.Color = null;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (cmd == .run and eql(u8, arg, "--")) {
             session.run_args = args[i + 1 ..];
             break;
+        }
+        switch (parseDiagFlag(args, &i, &format_opt, &color_opt)) {
+            .ok => continue,
+            .invalid => return usage(command),
+            .none => {},
         }
         if (eql(u8, arg, "--release") and !session.release and (cmd == .build or cmd == .run)) {
             session.release = true;
@@ -208,9 +347,11 @@ fn dispatch(init: std.process.Init) !u8 {
         }
         session.cache.target = selected;
     }
-    session.on_warning = printWarning;
-    const result = try session.compile(a, try flint.Snapshot.read(a, init.io), cmd, .{});
-    if (!result.ok) std.debug.print("{s}\n", .{result.diagnostic});
+    var out = Output{ .format = format_opt orelse .human, .use_color = diag.shouldColor(color_opt orelse .auto) };
+    session.on_warning = .{ .context = @ptrCast(&out), .emit = Output.emitWarning };
+    const snapshot = try flint.Snapshot.read(a, init.io);
+    const result = try session.compile(a, snapshot, cmd, .{});
+    if (!result.ok) out.renderReport(a, result, snapshot);
     if (timings) {
         inline for (@typeInfo(flint.Report).@"struct".field_names) |field| {
             if (comptime std.mem.endsWith(u8, field, "_ns")) std.debug.print(field ++ "={d}\n", .{@field(result, field)});
@@ -223,7 +364,7 @@ fn dispatch(init: std.process.Init) !u8 {
     return result.status;
 }
 
-fn formatProject(a: std.mem.Allocator, io: std.Io, check: bool) !u8 {
+fn formatProject(a: std.mem.Allocator, io: std.Io, check: bool, out: Output) !u8 {
     const cwd = std.Io.Dir.cwd();
     // Snapshot skips links below src, but follows the root directory itself.
     const src = cwd.openDir(io, "src", .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -234,14 +375,14 @@ fn formatProject(a: std.mem.Allocator, io: std.Io, check: bool) !u8 {
     const disk = try flint.Snapshot.read(a, io);
     var d = flint.Diagnostic{ .allocator = a };
     _ = flint.parseManifest(&d, disk.manifest) catch |err| {
-        std.debug.print("{s}\n", .{if (d.message.len > 0) d.message else diagnostic(err)});
+        out.renderDiagnostic(a, &d, diagnostic(err), disk);
         return 1;
     };
     // Finish syntax validation for the entire snapshot before the first write.
     var edits: std.ArrayList(struct { path: Str, text: Str }) = .empty;
     for (disk.files) |file| {
         const text = flint.format(a, &d, file.path, file.text) catch |err| {
-            std.debug.print("{s}\n", .{if (d.message.len > 0) d.message else diagnostic(err)});
+            out.renderDiagnostic(a, &d, diagnostic(err), disk);
             return 1;
         };
         if (!eql(u8, text, file.text)) try edits.append(a, .{ .path = file.path, .text = text });
@@ -293,8 +434,8 @@ fn serve(session: *flint.Session) !void {
 
 // Compare complete revisions, not mtimes. Atomic editor saves, missed
 // notifications and file removals all have the same recovery path.
-fn watch(session: *flint.Session) !void {
-    session.on_warning = printWarning;
+fn watch(session: *flint.Session, out: *Output) !void {
+    session.on_warning = .{ .context = @ptrCast(out), .emit = Output.emitWarning };
     var previous: ?flint.Snapshot = null;
     var headers: ?[32]u8 = null;
     var saved = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -328,7 +469,7 @@ fn watch(session: *flint.Session) !void {
         defer scratch.deinit();
         const result = try session.compile(scratch.allocator(), disk, .build, .{});
         retry = result.retry;
-        if (result.ok) std.debug.print("built: {d} checked, {d} generated, {d} ns linking\n", .{ result.checked.len, result.generated.len, result.link_ns }) else std.debug.print("{s}\n", .{result.diagnostic});
+        if (result.ok) std.debug.print("built: {d} checked, {d} generated, {d} ns linking\n", .{ result.checked.len, result.generated.len, result.link_ns }) else out.renderReport(scratch.allocator(), result, disk);
         std.mem.swap(std.heap.ArenaAllocator, &saved, &revision);
         previous = disk;
     }

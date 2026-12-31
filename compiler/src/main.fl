@@ -3,6 +3,7 @@ import cimport
 import cli
 import contracts
 import core
+import diagnostics
 import dump
 import editor
 import exports
@@ -175,13 +176,16 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
       use bodies <- result.try(incremental.bodies(key, declarations, all, files, imports, options.cross))
       let #(generic, fs, edits, delta) = bodies
       let notices = navigation.deprecations(all)
+      let use_color = diagnostics.should_color(options.color)
       list.fold(modules, Nil, fn(_, m) { case m { syntax.Module(owner, _, _, _, _) -> {
         let file = "src/" |> string.append(owner) |> string.append(".fl")
         list.fold(navigation.warnings(notices, m), Nil, fn(_, warning) { case warning {
           navigation.Warning(at, name, message) -> {
             let c = syntax.column(at)
             let column = case string.find(name, ".") { Ok(i) -> c + i + 1 _ -> c }
-            io.println_error(syntax.diagnostic(file, syntax.Problem(syntax.line(at), column, string.append("warning: ", message))))
+            let member = list.fold(string.split(name, "."), name, fn(_, part) { part })
+            let entry = diagnostics.Entry("", "", diagnostics.WarningSeverity, file, syntax.line(at), column, string.byte_length(member), message, "", [], name != "todo")
+            io.print_error(diagnostics.render(entry, files, manifest_for_warning(revision), options.format, use_color))
           }
         } })
       } } })
@@ -228,11 +232,23 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
   }
 }
 
-fn project(files: List(source.Source), manifest: String, mode: String, start: Int, options: cli.Options, argv: List(String)) -> Result(String, String) {
+fn manifest_for_warning(revision: Revision) -> String {
+  let Revision(manifest, _) = revision
+  manifest
+}
+
+@native_only fn print_error(raw: String, modules: List(syntax.Module), files: List(source.Source), manifest: String, options: cli.Options) -> Nil {
+  let #(file, line, col, message) = diagnostics.parse(raw)
+  let labels = diagnostics.original_labels(modules, file, line, col, message)
+  let entry = diagnostics.Entry("", "", diagnostics.ErrorSeverity, file, line, col, 0, message, "", labels, False)
+  io.print_error(diagnostics.render(entry, files, manifest, options.format, diagnostics.should_color(options.color)))
+}
+
+fn project(files: List(source.Source), manifest: String, mode: String, start: Int, options: cli.Options, argv: List(String)) -> Result(String, #(List(syntax.Module), String)) {
   case mode {
-    "--tokens" -> tokens(files, writer.new())
+    "--tokens" -> result.map_error(tokens(files, writer.new()), fn(e) { #([], e) })
     _ -> case load(files, manifest, mode == "--serial") {
-      Error(e) -> Error(e)
+      Error(e) -> Error(#([], e))
       Ok(Project(config, modules)) -> case mode {
         "--tree" -> Ok(writer.finish(dump.trees(writer.new(), modules)))
         "--check" | "--core" | "--owned" | "--interpret" | "--llvm" | "--build" | "--run" | "build" -> {
@@ -244,7 +260,7 @@ fn project(files: List(source.Source), manifest: String, mode: String, start: In
             }
             _, _, _ -> Ok(build_cache.Disabled)
           }
-          use cache <- result.try(recipe)
+          use cache <- result.try(result.map_error(recipe, fn(e) { #(modules, e) }))
           let run_args = case mode { "--run" -> Ok(argv) _ -> Error(Nil) }
           let hit = case cache {
             build_cache.Disabled -> False
@@ -261,9 +277,9 @@ fn project(files: List(source.Source), manifest: String, mode: String, start: In
               Ok("")
             }
             False -> {
-              use plan <- result.try(compile(config, modules, Revision(manifest, files), mode, start, options))
+              use plan <- result.try(result.map_error(compile(config, modules, Revision(manifest, files), mode, start, options), fn(e) { #(modules, e) }))
               let before = stamp(options.timed)
-              use output <- result.try(execute(plan, cache, run_args))
+              use output <- result.try(result.map_error(execute(plan, cache, run_args), fn(e) { #(modules, e) }))
               case options.timed && mode == "build" {
                 True -> {
                   elapsed("link_ns=", before, process.monotonic_ns())
@@ -340,15 +356,15 @@ fn run(mode: String, options: cli.Options, argv: List(String)) -> Int {
     Error("No such file or directory") -> { io.println_error("flint.toml not found. Run 'flint init' to create a project.") 1 }
     Error(e) -> { io.println_error(string.append("flint.toml: ", e)) 1 }
     Ok(data) -> case manifest_string(data) {
-      Error(_) -> { io.println_error("flint.toml:1:1: invalid UTF-8") 1 }
+      Error(_) -> { print_error("flint.toml:1:1: invalid UTF-8", [], [], "", options) 1 }
       Ok(manifest) -> case mode {
-        "--fmt" -> fmt.run(manifest, False)
-        "--fmt-check" -> fmt.run(manifest, True)
-        "--clean" -> projects.clean(manifest)
+        "--fmt" -> fmt.run(manifest, False, options.format, options.color)
+        "--fmt-check" -> fmt.run(manifest, True, options.format, options.color)
+        "--clean" -> projects.clean(manifest, options.format, options.color)
         _ -> case source.read("", dict.new()) {
           Error(e) -> { io.println_error(e) 1 }
           Ok(files) -> case project(files, manifest, mode, start, options, argv) {
-            Error(e) -> { io.println_error(e) 1 }
+            Error(#(modules, e)) -> { print_error(e, modules, files, manifest, options) 1 }
             Ok(output) -> { io.print(output) 0 }
           }
         }
@@ -428,12 +444,16 @@ fn watch(options: cli.Options, previous: Result(Revision, String), cache: editor
             }
           }
           let #(names, generated) = case prepared { Ok(plan) if !reuse -> work(plan) _ -> #([], []) }
+          let parsed_modules = case trees { Ok(ms) -> ms Error(_) -> [] }
           let before = process.monotonic_ns()
           let published = result.try(prepared, fn(plan) { execute(plan, build_cache.Disabled, Error(Nil)) })
           let ns = case prepared { Ok(_) -> process.monotonic_ns() - before _ -> 0 }
           case published {
             Error(e) -> {
-              case options.stdio { True -> session.report(e, parsed, names, [], ns, start) False -> io.println_error(e) }
+              case options.stdio {
+                True -> session.report(e, parsed, names, [], ns, start)
+                False -> print_error(e, parsed_modules, files, manifest, options)
+              }
               #(fresh, prepared)
             }
             Ok(_) -> {
@@ -454,14 +474,21 @@ fn watch(options: cli.Options, previous: Result(Revision, String), cache: editor
 
 fn dispatch(command: String, flags: List(String)) -> Int {
   let plain = cli.defaults()
+  let compact = cli.Options(..plain, format: diagnostics.Compact)
   case command, flags {
     "version", [] -> { io.println("flint 0.19.6") 0 }
     "help", [] -> { io.println(cli.help("")) 0 }
     _, ["--help"] -> { io.println(cli.help(command)) 0 }
     "new", _ | "init", _ -> projects.run(command, flags)
-    "clean", [] -> run("--clean", plain, [])
-    "serial", [] | "parallel", [] | "tree", [] | "tokens", [] | "core", [] | "owned", [] | "interpret", [] | "llvm", [] | "fmt", [] -> run("--" <> command, plain, [])
-    "fmt", ["--check"] -> run("--fmt-check", plain, [])
+    "serial", [] | "parallel", [] | "tree", [] | "tokens", [] -> run("--" <> command, compact, [])
+    "clean", _ | "core", _ | "owned", _ | "interpret", _ | "llvm", _ -> case cli.options(command, flags) {
+      Ok(options) -> run("--" <> command, options, [])
+      Error(_) -> cli.invalid(command, flags)
+    }
+    "fmt", _ -> case cli.options(command, flags) {
+      Ok(options) -> run(case options.check { True -> "--fmt-check" False -> "--fmt" }, options, [])
+      Error(_) -> cli.invalid(command, flags)
+    }
     "lsp", [] -> lsp.serve()
     "watch", _ | "editor", _ -> case cli.options(command, flags) {
       Error(_) -> cli.invalid(command, flags)
@@ -470,10 +497,13 @@ fn dispatch(command: String, flags: List(String)) -> Int {
         _ -> watch(options, Error(""), editor.empty(), Error(""), 0)
       }
     }
-    "run", [] -> run("--run", plain, [])
-    "run", ["--", ..argv] -> run("--run", plain, argv)
-    "run", ["--release"] -> run("--run", cli.Options(..plain, release: True), [])
-    "run", ["--release", "--", ..argv] -> run("--run", cli.Options(..plain, release: True), argv)
+    "run", _ -> {
+      let #(own_flags, argv) = cli.split_run(flags)
+      case cli.options("run", own_flags) {
+        Ok(options) -> run("--run", options, argv)
+        Error(_) -> cli.invalid(command, flags)
+      }
+    }
     "build", _ | "check", _ -> case cli.options(command, flags) {
       Ok(options) -> run(case command { "build" -> "build" _ -> "--check" }, options, [])
       Error(_) -> cli.invalid(command, flags)
@@ -483,8 +513,9 @@ fn dispatch(command: String, flags: List(String)) -> Int {
 }
 
 @native_only pub fn main() -> Nil {
+  let compact = cli.Options(..cli.defaults(), format: diagnostics.Compact)
   let status = case args.all() {
-    Ok([]) -> run("--parallel", cli.defaults(), [])
+    Ok([]) -> run("--parallel", compact, [])
     Ok(["--build", ..flags]) -> case cli.options("build", flags) {
       Ok(options) -> run("--build", options, [])
       Error(_) -> cli.usage("build")
