@@ -88,6 +88,12 @@ fn parse(src: Source) -> Result(Module, Diagnostic) {
   }
 }
 
+@native_only fn pair(rows: Result(#(Module, Module), task.TryTaskFailure(Diagnostic))) -> Nil {
+  case rows {
+    Ok(#(x, y)) -> checked(Ok([x, y]))
+    Error(e) -> checked(Error(e))
+  }
+}
 // RuntimeFailure is an alias, so it unifies with the TaskFailure it names.
 fn numbers() -> Result(List(Int), task.TaskFailure) {
   task.map([7, 3], fn(n) { n * 2 })
@@ -118,11 +124,14 @@ fn scoped(name: String) -> Result(Array(String), task.RuntimeFailure) {
   let c = Source("gamma", 0)
   let d = Source("delta", 2)
   show(task.map([b, a, d, c], parse))
-  show(task.all { parse(c), parse(d), parse(b) })
+  case task.all { parse(c), parse(d), parse(b) } {
+    Ok(#(x, y, z)) -> show(Ok([x, y, z]))
+    Error(f) -> show(Error(f))
+  }
   checked(task.try_map([a, b, c], parse))
   checked(task.try_map_limit([c, a], parse, concurrency: 2))
-  checked(task.try_all { parse(a), parse(d) })
-  checked(task.try_all { parse(a), parse(c) })
+  pair(task.try_all { parse(a), parse(d) })
+  pair(task.try_all { parse(a), parse(c) })
   case numbers() {
     Ok(xs) -> list.fold(xs, Nil, fn(_, x) { io.println_int(x) })
     Error(_) -> io.println("numbers failed")

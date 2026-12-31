@@ -191,6 +191,10 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     // compiler/src/task_await.fl replaces every await with these two calls.
     "flint/task.await_status" -> Ok("fl_task_await_status")
     "flint/task.abandon" -> Ok("fl_task_abandon")
+    "flint/task.fail_fast" -> case args {
+      [core.Con("Result", [_, error])] -> Ok("fl_task_fail_fast_" <> mask(error))
+      _ -> Error("expected a Result for fail_fast")
+    }
     "flint/task.discard" -> Ok("fl_task_discard_run")
     _ -> Error(string.append("unsupported intrinsic: ", name))
   }

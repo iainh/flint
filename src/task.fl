@@ -11,6 +11,10 @@
 //// import flint/task
 ////
 //// assert task.map([1, 2, 3], fn(n) { n * 10 }) == Ok([10, 20, 30])
+////
+//// // A fixed group returns one value per expression, each with its own type.
+//// assert task.all { 1 + 1, "two" } == Ok(#(2, "two"))
+//// assert task.try_all { Ok(1), Error("no") } == Error(task.TryChildFailed("no", []))
 //// ```
 
 import flint/option.{type Option}
@@ -226,6 +230,20 @@ pub fn await(child: Handle(a)) -> a {}
 // tail position, which marks the body's result as never initialized.
 fn await_status(child: Handle(a)) -> Result(a, Nil) {}
 fn abandon() -> a {}
+
+// src/parser.zig and compiler/src/expr.fl lower try_all through these two.
+// Inside a child, fail_fast reports the first Error to the running scope,
+// which stops admitting work and returns Ok(Error(e)) after joining.
+@no_suspend
+fn fail_fast(result: Result(a, e)) -> Result(a, e) {}
+
+fn settle(result: Result(Result(a, e), TaskFailure)) -> Result(a, TryTaskFailure(e)) {
+  case result {
+    Ok(Ok(value)) -> Ok(value)
+    Ok(Error(error)) -> Error(TryChildFailed(error, []))
+    Error(failure) -> Error(TryRuntimeFailed(failure))
+  }
+}
 
 /// Releases `child` without reading its result.
 ///

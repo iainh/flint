@@ -289,16 +289,14 @@ const Encoder = struct {
                 try e.callArgs(c.args);
                 if (tasks.dispatch(e.p, e.f, c)) |d| {
                     if (d.unlimited) try e.imm(args[2], std.math.maxInt(i64));
-                    if (d.apply) |symbol| {
-                        const i = d.arity(c.args.len) - d.count;
-                        // The code pointer is among the first four arguments.
-                        // All four layout flags fit in registers on AAPCS64.
-                        try e.address(args[i - 1], .address, symbol);
-                        for (d.flags[0..d.count], i..) |flag, j| {
-                            if (arm64 or j < args.len) try e.imm(args[j], flag) else {
-                                try e.bytes(&.{ 0x48, 0xc7, 0x44, 0x24, @intCast((j - args.len) * cpu.word_bytes) });
-                                try e.disp(@intCast(flag));
-                            }
+                    const i = d.arity(c.args.len) - d.count;
+                    // The code pointer is among the first four arguments.
+                    // All four layout flags fit in registers on AAPCS64.
+                    if (d.apply) |symbol| try e.address(args[i - 1], .address, symbol);
+                    for (d.flags[0..d.count], i..) |flag, j| {
+                        if (arm64 or j < args.len) try e.imm(args[j], flag) else {
+                            try e.bytes(&.{ 0x48, 0xc7, 0x44, 0x24, @intCast((j - args.len) * cpu.word_bytes) });
+                            try e.disp(@intCast(flag));
                         }
                     }
                     try e.obj.call(d.name);

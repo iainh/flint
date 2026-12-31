@@ -24,6 +24,12 @@ pub fn dispatch(p: m.Program, f: m.Function, call: @FieldType(@FieldType(m.Inst,
     if (std.mem.endsWith(u8, name, "_await_status")) return .{ .name = "fl_task_await_status" };
     if (std.mem.endsWith(u8, name, "_abandon")) return .{ .name = "fl_task_abandon" };
     if (std.mem.endsWith(u8, name, "_discard")) return .{ .name = "fl_task_discard_run" };
+    // fail_fast keeps a reference to the first Error payload it sees.
+    if (std.mem.endsWith(u8, name, "_fail_fast")) return .{
+        .name = "fl_task_fail_fast",
+        .flags = .{ @intFromBool(m.managed(p.types[f.values[call.args[0]]].variants[1][0])), 0, 0, 0 },
+        .count = 1,
+    };
     const scope = std.mem.endsWith(u8, name, "_scope");
     const closure = f.values[call.args[if (scope) 0 else 1]];
     for (p.functions) |apply| {

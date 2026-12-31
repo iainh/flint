@@ -16,6 +16,7 @@ FlInvokeStatus fl_task_await_run(Word handle, Word *out_value);
 Word fl_task_await_status(Word handle);
 Word fl_task_discard_run(Word handle);
 Word fl_task_abandon(void);
+Word fl_task_fail_fast(Word result, Word error_managed);
 
 static const Word untouched = 0x5eed;
 
@@ -139,6 +140,33 @@ static void nested(void *ctx) {
     assert(out == untouched);
 }
 
+// try_all: the first child Error stops admission. The queued sibling never
+// runs, and the scope hands the error back as the body's own Error.
+static Word erroring(Word work) {
+    Word array = unpack(work);
+    return fl_task_fail_fast(fl_make(1, 1, 1, &array), 1);
+}
+
+static Word fails_fast(Word body, Word owner) {
+    Word queued = fl_task_start_run(fl_copy(owner), fl_copy(body), skipped, 1);
+    Word failing = fl_task_start_run(owner, fl_copy(body), erroring, 1);
+    Word value = untouched;
+    assert(fl_task_await_run(failing, &value) == FL_ABNORMAL && value == untouched);
+    fl_drop(queued);
+    fl_drop(body);
+    return fl_task_abandon();
+}
+
+static void first_error(void *ctx) {
+    Word array = *(Word *)ctx, out = untouched;
+    assert(fl_task_scope_run(capture(fl_copy(array)), fails_fast, 1, &out) == FL_OK);
+    assert(fl_tag(out) == 0);
+    Word error = fl_field(out, 0);
+    fl_drop(out);
+    assert(fl_tag(error) == 1 && fl_field_borrow(error, 0) == array);
+    fl_drop(error);
+}
+
 int main(void) {
     alarm(15);
     assert(!setenv("FLINT_WORKERS", "1", 1));
@@ -164,6 +192,11 @@ int main(void) {
     assert(leaked == value);
     fl_drop(leaked);
     failed(status, result, FL_TASK_LAUNCH_FAILED, 0);
+    exclusive(value);
+
+    FlGroup *owner = fl_group_new();
+    assert(owner && fl_group_start(owner, first_error, &value));
+    assert(fl_group_join_status(owner) == FL_GROUP_OK);
     exclusive(value);
 
     parent = fl_group_new();

@@ -111,14 +111,68 @@ import flint/task
   show_try(task.try_map([9, -7, 4], checked))
   show_try(task.try_map_limit([3, -2, 1], checked, concurrency: 2))
   show_try(task.try_map([5, 2, 8], checked))
-  show(task.all { twice(8), 3, 1, 4, 6, 8, 9, 0, 2, twice(7) })
-  show_try(task.try_all { checked(7), checked(-5) })
+  case task.all { twice(8), 3, 1, 4, 6, 8, 9, 0, 2, twice(7) } {
+    Ok(#(a, b, c, d, e, f, g, h, i, j)) -> ok([a, b, c, d, e, f, g, h, i, j])
+    Error(f) -> failure(f)
+  }
+  case task.try_all { checked(7), checked(-5) } {
+    Ok(#(a, b)) -> ok([a, b])
+    Error(task.TryChildFailed(n, [])) -> { io.println("child") io.println_int(n) }
+    Error(_) -> io.println("other")
+  }
   show([3, 4] |> task.map_limit(twice, concurrency: 1))
 }
 ''')
         self.compare('limit\n0\nlimit\n0\nlimit\n-3\nlimit\n-3\n' * 2 +
                      'ok\nok\nok\n8\n2\nok\n8\n2\nchild\n107\nchild\n102\nok\n10\n4\n16\n'
                      'ok\n16\n3\n1\n4\n6\n8\n9\n0\n2\n14\nchild\n105\nok\n6\n8\n')
+
+    def test_groups(self):
+        # DESIGN §17: each expression keeps its own type and its position in
+        # the tuple. try_all needs one error type and reports the first Error.
+        self.main.write_text('''import flint/io
+import flint/string
+import flint/task
+
+fn half(n: Int) -> Result(Int, String) {
+  case n % 2 == 0 { True -> Ok(n / 2) False -> Error(string.append("odd:", "n")) }
+}
+fn label(n: Int) -> Result(String, String) {
+  case n > 0 { True -> Ok(string.append("#", "x")) False -> Error("negative") }
+}
+@native_only fn report(r: Result(#(Int, String), task.TryTaskFailure(String))) -> Nil {
+  case r {
+    Ok(#(n, s)) -> { io.println_int(n) io.println(s) }
+    Error(task.TryChildFailed(e, [])) -> io.println(e)
+    Error(_) -> io.println("runtime")
+  }
+}
+@native_only pub fn main() -> Nil {
+  let suffix = string.append("!", "")
+  case task.all { string.append("a", suffix), 41 + 1, half(3), [1, 2] } {
+    Ok(#(text, n, odd, xs)) -> {
+      io.println(text)
+      io.println_int(n)
+      case odd { Ok(_) -> io.println("even") Error(e) -> io.println(e) }
+      case xs { [_, b] -> io.println_int(b) _ -> Nil }
+    }
+    Error(_) -> io.println("failed")
+  }
+  report(task.try_all { half(8), label(1) })
+  report(task.try_all { half(8), label(-1) })
+  report(task.try_all { half(7), label(2) })
+}
+''')
+        self.compare('a!\n42\nodd:n\n2\n4\n#x\nnegative\nodd:n\n')
+        self.main.write_text('''import flint/task
+fn half(n: Int) -> Result(Int, String) { Ok(n) }
+fn code(n: Int) -> Result(Int, Int) { Ok(n) }
+pub fn main() -> Nil {
+  let r = task.try_all { half(1), code(2) }
+  Nil
+}
+''')
+        self.compare(reject='mismatch|expected')
 
     def test_dependent_scope(self):
         # DESIGN §17: consume the sibling right on both paths. Discarding a
