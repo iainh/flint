@@ -16,6 +16,16 @@ RECEIPT = (
     (b'oops\n', 1, b'', b'invalid input\n'),
 )
 
+# A polymorphic combinator and a wrapper whose callback borrows a handle.
+SQLITE = '''import sqlite
+@native_only @no_suspend
+fn apply(f: @native_only @no_suspend fn(@native_only @no_suspend fn(a) -> b) -> c, x: @native_only @no_suspend fn(a) -> b) -> c { f(x) }
+@native_only @no_suspend
+fn open(cb: @native_only @no_suspend fn(sqlite.Connection) -> Result(a, sqlite.Error)) -> Result(a, sqlite.Error) { sqlite.with_connection("x.db", cb) }
+@native_only @no_suspend
+'''
+SQLITE_TOML = 'name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\nlink = ["sqlite3"]\n'
+
 
 class Bootstrap(unittest.TestCase):
     def project(self, path=None):
@@ -1399,14 +1409,47 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
              '@native_only @no_suspend fn leaf(n: Int) -> Int { n }', b'@native_only'),
             ('@native_only @no_suspend fn local() -> Int { 1 }\n'
              'pub fn main() -> Int { local() }', b'@native_only'),
+            # DESIGN §15: with_connection closes the handle when its callback
+            # returns. No callback may keep it, however the callback is named.
+            (SQLITE + 'fn steal(db: sqlite.Connection) -> Result(sqlite.Connection, sqlite.Error) { Ok(db) }' + end, b"'db' escapes"),
+            (SQLITE + 'fn grab(db: sqlite.Connection) { Ok(db) }\n'
+             '@native_only @no_suspend fn run(path: String) { sqlite.with_connection(path, grab) }' + end, b"'db' escapes"),
+            (SQLITE + 'fn run(path: String) { let f = fn(db) { Ok(db) } sqlite.with_connection(path, f) }' + end, b'must @borrow'),
+            (SQLITE + 'fn run(path: String) { sqlite.with_connection(path, { fn(db) { Ok(db) } }) }' + end, b"'db' escapes"),
+            (SQLITE + 'fn run() { apply(open, fn(db) { Ok(db) }) }' + end, b"'nested callback' must @borrow"),
+            (SQLITE + 'fn pass(cb: @native_only @no_suspend fn(a) -> Result(b, sqlite.Error)) -> Result(b, sqlite.Error) { Error(sqlite.NoRow) }\n'
+             '@native_only @no_suspend fn run() { let g = case True { True -> pass False -> open } apply(g, fn(db) { Ok(db) }) }' + end,
+             b"'nested callback' must @borrow"),
         ]:
             project = self.project()
             (project / 'src/main.fl').write_text(source + '\n')
+            if source.startswith(SQLITE):
+                (project / 'flint.toml').write_text(SQLITE_TOML)
             for compiler, mode in [(FLINT, 'check'), (FRONT, '--check')]:
                 with self.subTest(compiler=compiler, source=source):
                     err = self.invoke(project, compiler, mode, status=1).stderr
                     self.assertIn(b'main.fl:', err)
                     self.assertIn(diagnostic, err)
+
+    def test_sqlite_handle_helpers(self):
+        # A helper parameter that holds a handle lends it, so callers can
+        # pass a scoped handle to it and use the helper as the callback.
+        source = SQLITE + '''fn count(db: sqlite.Connection) -> Result(Nil, sqlite.Error) { sqlite.exec(db, "SELECT 1") }
+@native_only @no_suspend
+fn run(path: String) -> Result(Nil, sqlite.Error) {
+  use _ <- result.try(sqlite.with_connection(path, count))
+  use _ <- result.try(open(count))
+  use db <- sqlite.with_connection(path)
+  count(db)
+}
+pub fn main() -> Int { 0 }
+'''
+        project = self.project()
+        (project / 'flint.toml').write_text(SQLITE_TOML)
+        (project / 'src/main.fl').write_text(source.replace('import sqlite', 'import sqlite\nimport flint/result'))
+        for compiler, mode in [(FLINT, 'check'), (FRONT, '--check')]:
+            with self.subTest(compiler=compiler):
+                self.invoke(project, compiler, mode)
 
     def test_build_timings(self):
         project = self.project('examples/receipt')

@@ -175,8 +175,7 @@ pub fn checkChanged(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []c
         const decl = f.decl;
         for (decl.params) |p| {
             var value = try frame.declaredValue(p.ty);
-            if (input(p.ty, 0)) |arg| value.accepts_loan = frame.handle(arg);
-            if (p.borrowed or p.noescape) value.loan = p.name;
+            if (frame.lent(f, p)) value.loan = p.name;
             if (f.forwards() and p.noescape) value.effects = row;
             try frame.bind(p.name, value);
         }
@@ -229,8 +228,8 @@ const Value = struct {
     // a join or call boundary, check one witness of an unsafe erasure.
     field_conflict: ?Conflict = null,
 
-    fn erase(v: Value, d: *m.Diagnostic, loc: m.Loc) Error!void {
-        if (v.field_conflict orelse nested(v.signature, null)) |bad| return bad.report(d, loc, "nested callback");
+    fn erase(v: Value, d: *m.Diagnostic, loc: m.Loc, sqlite_path: ?Str) Error!void {
+        if (v.field_conflict orelse nested(sqlite_path, v.signature, null)) |bad| return bad.report(d, loc, "nested callback");
     }
 
     fn independent(v: Value, d: *m.Diagnostic, loc: m.Loc, destination: Str) Error!void {
@@ -260,14 +259,39 @@ fn signature(a: std.mem.Allocator, loc: m.Loc, params: []const m.Param, result: 
     return .{ .loc = loc, .name = "fn", .args = args };
 }
 
+// The expected type of a use continuation comes from the provider's
+// declaration, so resolve unqualified handles in that file, not the caller.
+fn isHandle(sqlite_path: ?Str, t: m.TypeRef) bool {
+    if (eq(t.name, "sqlite.Connection") or eq(t.name, "sqlite.Statement") or eq(t.name, "0:sqlite.Connection") or eq(t.name, "0:sqlite.Statement")) return true;
+    if (!eq(t.name, "Connection") and !eq(t.name, "Statement")) return false;
+    return sqlite_path != null and eq(sqlite_path.?, t.loc.path);
+}
+
+// Data can hold a handle at any depth. A callback that receives one is a
+// different contract, checked by its first input.
+fn holdsHandle(sqlite_path: ?Str, t: m.TypeRef) bool {
+    if (eq(t.name, "fn")) return false;
+    if (isHandle(sqlite_path, t)) return true;
+    for (t.args) |arg| if (holdsHandle(sqlite_path, arg)) return true;
+    return false;
+}
+
+// A value of type fn(Handle) -> r has been checked to borrow its handle:
+// at its definition, its parameter carries a loan (DESIGN §15).
+fn borrows(sqlite_path: ?Str, ty: ?m.TypeRef) bool {
+    return if (input(ty, 0)) |arg| isHandle(sqlite_path, arg) else false;
+}
+
 const Conflict = enum {
     placement,
     suspension,
+    borrow,
 
     fn report(self: Conflict, d: *m.Diagnostic, loc: m.Loc, name: Str) Error {
         return switch (self) {
             .placement => d.fail(loc, "'{s}' requires @native_only placement in a worker-safe context", .{name}),
             .suspension => d.fail(loc, "'{s}' may suspend in a @no_suspend context", .{name}),
+            .borrow => d.fail(loc, "'{s}' must @borrow its SQLite handle", .{name}),
         };
     }
 };
@@ -275,7 +299,9 @@ const Conflict = enum {
 // DESIGN §19 and https://doc.rust-lang.org/reference/subtyping.html#variance:
 // callers can supply every input the slot permits, and rely on every result
 // it promises. Reverse the comparison at EACH input, never at a result.
-fn nested(actual: ?m.TypeRef, expected: ?m.TypeRef) ?Conflict {
+// Erasing fn(Handle) -> r to fn(a) -> r would let a caller supply a
+// callback that keeps the handle after its provider closes it.
+fn nested(sqlite_path: ?Str, actual: ?m.TypeRef, expected: ?m.TypeRef) ?Conflict {
     const left = if (actual) |t| t.args else &.{};
     const right = if (expected) |t| t.args else &.{};
     if (left.len != 0 and right.len != 0 and left.len != right.len) return null; // Arity belongs to specialization.
@@ -286,14 +312,15 @@ fn nested(actual: ?m.TypeRef, expected: ?m.TypeRef) ?Conflict {
         if (x.signature == null and y.signature == null) continue;
         const from, const to = if (i + 1 == n) .{ x, y } else .{ y, x };
         if (from.effects.conflict(to.effects)) |bad| return bad;
-        if (nested(from.signature, to.signature)) |bad| return bad;
+        if (borrows(sqlite_path, to.signature) and !borrows(sqlite_path, from.signature)) return .borrow;
+        if (nested(sqlite_path, from.signature, to.signature)) |bad| return bad;
     }
     return null;
 }
 
 // A case can select either function: intersect accepted inputs and union
 // possible results. Keep the same variance rule at every nested function.
-fn merge(a: std.mem.Allocator, x: ?m.TypeRef, y: ?m.TypeRef, union_effects: bool) Error!?m.TypeRef {
+fn merge(a: std.mem.Allocator, sqlite_path: ?Str, x: ?m.TypeRef, y: ?m.TypeRef, union_effects: bool) Error!?m.TypeRef {
     var t = x orelse y orelse return null;
     const left = if (x) |s| s.args else &.{};
     const right = if (y) |s| s.args else &.{};
@@ -306,8 +333,14 @@ fn merge(a: std.mem.Allocator, x: ?m.TypeRef, y: ?m.TypeRef, union_effects: bool
     for (args, 0..) |*arg, i| {
         const lhs = if (i < left.len) typed(left[i]).signature else null;
         const rhs = if (i < right.len) typed(right[i]).signature else null;
-        if (try merge(a, lhs, rhs, if (i + 1 == args.len) union_effects else !union_effects)) |child| arg.* = child;
+        if (try merge(a, sqlite_path, lhs, rhs, if (i + 1 == args.len) union_effects else !union_effects)) |child| arg.* = child;
     }
+    // A possible result borrows only if both do; a demand holds if either does.
+    const hx = borrows(sqlite_path, x);
+    const hy = borrows(sqlite_path, y);
+    const want = if (union_effects) hx and hy else hx or hy;
+    if (args.len > 1 and want != isHandle(sqlite_path, args[0]))
+        args[0] = if (!want) .{ .loc = args[0].loc, .name = "" } else if (hx) left[0] else right[0];
     t.args = args;
     return t;
 }
@@ -330,12 +363,15 @@ const Frame = struct {
         if (!eq(name, "_")) try self.locals.append(self.a, .{ .name = name, .value = value });
     }
 
-    // The expected type of a use continuation comes from the provider's
-    // declaration, so resolve unqualified handles in that file, not the caller.
     fn handle(self: *Frame, t: m.TypeRef) bool {
-        if (eq(t.name, "sqlite.Connection") or eq(t.name, "sqlite.Statement") or eq(t.name, "0:sqlite.Connection") or eq(t.name, "0:sqlite.Statement")) return true;
-        if (!eq(t.name, "Connection") and !eq(t.name, "Statement")) return false;
-        return self.sqlite_path != null and eq(self.sqlite_path.?, t.loc.path);
+        return isHandle(self.sqlite_path, t);
+    }
+
+    // Outside the trusted provider, a parameter that holds a handle lends
+    // it whether or not it says @borrow, so its body cannot retain it.
+    fn lent(self: *Frame, f: *const Function, p: m.Param) bool {
+        if (p.borrowed or p.noescape) return true;
+        return !eq(f.module.name, "sqlite") and p.ty != null and holdsHandle(self.sqlite_path, p.ty.?);
     }
 
     // DESIGN §§16–18: a signature proves the shape of immutable data, but
@@ -343,6 +379,7 @@ const Frame = struct {
     // declaration, checking every variant, including imported records.
     fn declaredValue(self: *Frame, ty: ?m.TypeRef) Error!Value {
         var v = typed(ty);
+        v.accepts_loan = borrows(self.sqlite_path, v.signature);
         if (ty == null or v.signature != null) return v;
         const Item = struct { ty: m.TypeRef, params: []const Str = &.{} };
         var work: std.ArrayList(Item) = .empty;
@@ -423,7 +460,7 @@ const Frame = struct {
                 .signature = f.signature,
                 .shareable = true,
                 .effects = f.effects,
-                .accepts_loan = f.decl.params.len == 1 and f.decl.params[0].borrowed,
+                .accepts_loan = f.decl.params.len == 1 and self.lent(f, f.decl.params[0]),
             };
         };
         // DESIGN §19: synchronous stdio can still block the last permit.
@@ -445,7 +482,7 @@ const Frame = struct {
         if (typed(result).signature == null) {
             if (value.effects.native) return self.d.fail(e.loc, "returning a native-only callback requires an explicit @native_only function type", .{});
             if (value.effects.placement) |s| s.restrict(e.loc, "returned callback", .placement);
-            try value.erase(self.d, e.loc);
+            try value.erase(self.d, e.loc, self.sqlite_path);
         }
     }
 
@@ -453,7 +490,7 @@ const Frame = struct {
         const v = try self.eval(e, expected);
         if (expected) |t| if (eq(t.name, "fn")) {
             try v.effects.fits(self.d, e.loc, "callback", typed(t).effects);
-            if (nested(v.signature, t)) |bad| return bad.report(self.d, e.loc, "nested callback");
+            if (nested(self.sqlite_path, v.signature, t)) |bad| return bad.report(self.d, e.loc, "nested callback");
             if (input(t, 0)) |arg| if (self.handle(arg) and !v.accepts_loan)
                 return self.d.fail(e.loc, "scoped callback must @borrow its SQLite handle", .{});
         };
@@ -500,7 +537,7 @@ const Frame = struct {
                     } else {
                         if (branch.loan) |loan| joined.loan = loan;
                         try joined.effects.include(self.a, branch.effects);
-                        joined.signature = try merge(self.a, joined.signature, branch.signature, true);
+                        joined.signature = try merge(self.a, self.sqlite_path, joined.signature, branch.signature, true);
                         joined.shareable = joined.shareable and branch.shareable;
                         joined.capture = try Signal.join(self.a, joined.capture, branch.capture);
                         joined.accepts_loan = joined.accepts_loan and branch.accepts_loan;
@@ -524,7 +561,7 @@ const Frame = struct {
                     // A nested worker may capture the outer map item. Its
                     // concrete type is checked by specialize.transferable.
                     if (eq(ty.loc.path, "<flint/task>") and eq(ty.name, "a")) value.shareable = true;
-                    const borrowed = p.borrowed or self.handle(ty);
+                    const borrowed = p.borrowed or holdsHandle(self.sqlite_path, ty);
                     if (borrowed or p.noescape) value.loan = p.name;
                     if (i == 0) accepts = borrowed;
                     try child.bind(p.name, value);
@@ -589,7 +626,7 @@ const Frame = struct {
                         box.shareable = box.shareable and field.shareable;
                         box.capture = try Signal.join(self.a, box.capture, field.capture);
                         if (field.loan) |loan| box.loan = loan;
-                        box.field_conflict = box.field_conflict orelse field.field_conflict orelse nested(field.signature, null);
+                        box.field_conflict = box.field_conflict orelse field.field_conflict orelse nested(self.sqlite_path, field.signature, null);
                         try box.effects.include(self.a, field.effects);
                     }
                     return box;
@@ -624,8 +661,8 @@ const Frame = struct {
                         if (v.effects.native) return self.d.fail(arg.loc, "cannot erase @native_only placement through '{s}'", .{call.name});
                         if (v.effects.placement) |s| s.restrict(arg.loc, call.name, .placement);
                     }
-                    if (conditional or typed(slot).signature == null) try v.erase(self.d, arg.loc);
-                    const lends = if (p) |param| param.borrowed or param.noescape else i == 0 and slot != null and self.handle(slot.?);
+                    if (conditional or typed(slot).signature == null) try v.erase(self.d, arg.loc, self.sqlite_path);
+                    const lends = if (p) |param| self.lent(f.?, param) else i == 0 and slot != null and self.handle(slot.?);
                     if (!lends and !worker and !scope) try v.independent(self.d, arg.loc, call.name);
                 }
                 if (f) |target| {
@@ -760,6 +797,33 @@ test "SQLite continuations can keep a copy but not a loan or a closure over it" 
     try expectContract(query ++ "let alias = stmt Ok(fn() { sqlite.query_string(alias) }) }", "'stmt' escapes");
     try expectContract(query ++ "Ok(identity(db)) }", "'db' escapes through identity");
     try expectContract(query ++ "case True { True -> Error(sqlite.NoRow) False -> Ok(stmt) } }", "'stmt' escapes");
+}
+
+test "SQLite handles cannot escape through unannotated parameters or erased callbacks" {
+    const source =
+        \\import sqlite
+        \\@native_only @no_suspend
+        \\fn apply(f: @native_only @no_suspend fn(@native_only @no_suspend fn(a) -> b) -> c, x: @native_only @no_suspend fn(a) -> b) -> c { f(x) }
+        \\@native_only @no_suspend
+        \\fn open(cb: @native_only @no_suspend fn(sqlite.Connection) -> Result(a, sqlite.Error)) -> Result(a, sqlite.Error) { sqlite.with_connection("x.db", cb) }
+        \\@native_only @no_suspend
+        \\fn count(db: sqlite.Connection) -> Result(Nil, sqlite.Error) { sqlite.exec(db, "SELECT 1") }
+        \\
+    ;
+    const steal = "@native_only @no_suspend fn steal(db: sqlite.Connection) -> Result(sqlite.Connection, sqlite.Error) { Ok(db) }";
+    try expectContract(source ++ steal, "'db' escapes through return");
+    try expectContract(source ++ "@native_only @no_suspend fn run() { apply(open, fn(db) { Ok(db) }) }", "'nested callback' must @borrow");
+    try expectContract(source ++ "@native_only @no_suspend fn run() { let g = open apply(g, fn(db) { Ok(db) }) }", "'nested callback' must @borrow");
+    const pick = "@native_only @no_suspend fn pass(cb: @native_only @no_suspend fn(a) -> b) -> Result(a, sqlite.Error) { Error(sqlite.NoRow) } @native_only @no_suspend fn run() { ";
+    try expectContract(source ++ pick ++ "let g = case True { True -> pass False -> open } apply(g, fn(db) { Ok(db) }) }", "'nested callback' must @borrow");
+    try expectContract(source ++ pick ++ "let g = case True { True -> open False -> pass } apply(g, fn(db) { Ok(db) }) }", "'nested callback' must @borrow");
+    try expectContract(source ++ pick ++ "apply(pass, fn(db) { Ok(db) }) }", null);
+    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { let f = fn(db) { Ok(db) } sqlite.with_connection(path, f) }", "must @borrow");
+    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { sqlite.with_connection(path, { fn(db) { Ok(db) } }) }", "'db' escapes");
+    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { sqlite.with_connection(path, count) }", null);
+    try expectContract(source ++ "@native_only @no_suspend fn run() { open(count) }", null);
+    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { use db <- sqlite.with_connection(path) count(db) }", null);
+    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { let f = fn(db: sqlite.Connection) { count(db) } sqlite.with_connection(path, f) }", null);
 }
 
 test "check @noescape and @borrow where declared even without a caller" {

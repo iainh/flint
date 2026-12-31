@@ -107,8 +107,8 @@ pub fn extend(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Re
         let target = Target(owner, name, ps, ret, forward(owner, ps))
         // Reads share the declared signature across callers and solver rounds.
         let v = case symbol {
-          syntax.Constant -> Value(effects(ret), ret, Indirect, "", Shareable, [], "")
-          _ -> Value(Effects(native, suspends), signature(ps, [], ret), target, "", Shareable, [], "")
+          syntax.Constant -> Value(effects(ret), ret, Indirect, "", Shareable, [], "", False)
+          _ -> Value(Effects(native, suspends), signature(ps, [], ret), target, "", Shareable, [], "", accepts(owner, ps))
         }
         dict.insert(acc, qualified(owner, name), v)
       }
@@ -213,13 +213,13 @@ fn check_job(job: Job, world: World) -> Result(Checked, String) {
       let private = case symbol { syntax.PrivateSymbol -> public == False _ -> False }
       let bound = Effects(either(native, private), both(sync == False, case symbol { syntax.PrivateSymbol -> True _ -> False }))
       case world { World(globals, modules, permits, proven) -> case dict.get(globals, id) {
-        Ok(Value(_, _, Indirect, _, _, _, _)) -> {
+        Ok(Value(_, _, Indirect, _, _, _, _, _)) -> {
           // Constructing a constant is pure. Calling its value later uses
           // the callback's own contract, not the accessor's empty row.
           use checked <- result.try(check_rows([pure()], env, at, name, ps, ret, body, False))
           case checked { State(_, _, refs) -> Ok(Checked(refs, Stable)) }
         }
-        Ok(Value(old, sig, Target(m, f, params, result_type, forwards), _, _, _, _)) -> {
+        Ok(Value(old, sig, Target(m, f, params, result_type, forwards), _, _, _, _, borrowing)) -> {
           // list and result inherit exactly their @noescape argument's row.
           // Check the helper itself against every possible caller promise.
           let rows = case forwards { True -> [pure(), Effects(True, False), Effects(False, True), Effects(True, True)] False -> [bound] }
@@ -228,7 +228,7 @@ fn check_job(job: Job, world: World) -> Result(Checked, String) {
             Ok(State(actual, _, refs)) -> case either(forwards, conflict(actual, old) == "") {
               True -> Ok(Checked(refs, Stable))
               False -> {
-                let next = Value(join(old, actual), sig, Target(m, f, params, result_type, forwards), "", Shareable, [], "")
+                let next = Value(join(old, actual), sig, Target(m, f, params, result_type, forwards), "", Shareable, [], "", borrowing)
                 Ok(Checked(refs, Grew(id, World(dict.insert(globals, id, next), modules, permits, proven))))
               }
             }
@@ -244,7 +244,8 @@ fn check_rows(rows: List(Effects), env: Env, at: syntax.Loc, name: String, ps: L
   case rows {
     [] -> Ok(State(pure(), [], []))
     [row, ..tail] -> {
-      let frame = parameters(env, ps, [], forwards, row)
+      let trusted = case env { Env(_, owner, _, _, _) -> owner == "sqlite" }
+      let frame = parameters(env, ps, [], forwards, row, trusted == False)
       case check_body(frame, body, ret, []) {
         Error(e) -> Error(e)
         Ok(State(actual, _, refs)) -> case conflict(actual, row) {
@@ -284,10 +285,18 @@ fn arguments(ps: List(syntax.Param), ts: List(syntax.Ref)) -> List(syntax.Ref) {
 fn signature(ps: List(syntax.Param), ts: List(syntax.Ref), ret: syntax.Annotation) -> syntax.Annotation {
   syntax.Explicit(syntax.Callback(syntax.position(0, 0), False, False, arguments(ps, ts), ref(ret)))
 }
+// Erasing fn(Handle) -> r to fn(a) -> r would let a caller supply a
+// callback that keeps the handle after its provider closes it.
 fn compare(x: syntax.Annotation, y: syntax.Annotation) -> String {
   case either(callback(x), callback(y)) {
     False -> ""
-    True -> case conflict(effects(x), effects(y)) { "" -> nested(x, y) reason -> reason }
+    True -> case conflict(effects(x), effects(y)) {
+      "" -> case both(borrows(y), borrows(x) == False) {
+        True -> " must @borrow its SQLite handle"
+        False -> nested(x, y)
+      }
+      reason -> reason
+    }
   }
 }
 fn nested(x: syntax.Annotation, y: syntax.Annotation) -> String {
@@ -309,9 +318,23 @@ fn merge(x: syntax.Annotation, y: syntax.Annotation, wider: Bool) -> syntax.Anno
     True -> case effects(x) { Effects(a, b) -> case effects(y) { Effects(c, d) -> {
       let n = case wider { True -> either(a, c) False -> both(a, c) }
       let s = case wider { True -> either(b, d) False -> both(b, d) }
-      let args = merge_inputs(inputs(x), inputs(y), wider == False)
+      let args = lend(merge_inputs(inputs(x), inputs(y), wider == False), x, y, wider)
       syntax.Explicit(syntax.Callback(syntax.position(0, 0), n, s == False, args, ref(merge(output(x), output(y), wider))))
     } } }
+  }
+}
+// A possible result borrows only if both do; a demand holds if either does.
+fn lend(args: List(syntax.Ref), x: syntax.Annotation, y: syntax.Annotation, wider: Bool) -> List(syntax.Ref) {
+  let want = case wider { True -> both(borrows(x), borrows(y)) False -> either(borrows(x), borrows(y)) }
+  case args {
+    [head, ..tail] -> case want == handle(head) {
+      True -> args
+      False -> case want {
+        False -> [syntax.Named(syntax.position(0, 0), "", []), ..tail]
+        True -> case borrows(x) { True -> [ref(first(inputs(x))), ..tail] False -> [ref(first(inputs(y))), ..tail] }
+      }
+    }
+    [] -> args
   }
 }
 fn merge_inputs(xs: List(syntax.Ref), ys: List(syntax.Ref), wider: Bool) -> List(syntax.Ref) {
@@ -327,7 +350,9 @@ fn merge_inputs(xs: List(syntax.Ref), ys: List(syntax.Ref), wider: Bool) -> List
 type Transfer { Shareable Unknown NativeCapture }
 fn combine(x: Transfer, y: Transfer) -> Transfer { case x { Shareable -> y _ -> x } }
 type Field { Field(String, Value) }
-type Value { Value(Effects, syntax.Annotation, Target, String, Transfer, List(Field), String) }
+// The last field says that invoking the callback cannot retain the loan
+// it receives as its first argument (src/contracts.zig: accepts_loan).
+type Value { Value(Effects, syntax.Annotation, Target, String, Transfer, List(Field), String, Bool) }
 type Binding { Binding(String, Int, Value) }
 type Env { Env(World, String, List(syntax.Import), Int, List(Binding)) }
 type Capture { Capture(Int, String, Transfer) }
@@ -340,7 +365,7 @@ fn diagnostic(env: Env, at: syntax.Loc, message: String) -> String {
   }
 }
 fn witness(a: String, b: String) -> String { case a { "" -> b _ -> a } }
-fn plain(e: Effects, safe: Transfer) -> Value { Value(e, syntax.Inferred, Indirect, "", safe, [], "") }
+fn plain(e: Effects, safe: Transfer) -> Value { Value(e, syntax.Inferred, Indirect, "", safe, [], "", False) }
 fn scalar() -> Value { plain(pure(), Shareable) }
 fn include(state: State, e: Effects) -> State {
   case e {
@@ -399,7 +424,7 @@ fn global(env: Env, name: String, state: State) -> Eval {
 // Preserve the exact callback and loan of a known field. If a call or a
 // branch erased its layout, conservatively keep the whole box's contract.
 fn project(box: Value, label: String) -> Value {
-  case box { Value(_, _, _, _, _, fields, _) -> case int.parse(label) {
+  case box { Value(_, _, _, _, _, fields, _, _) -> case int.parse(label) {
     Ok(i) -> field_at(fields, i, box)
     _ -> list.fold(fields, box, fn(acc, field) { case field { Field(name, v) -> case name == label { True -> v False -> acc } } })
   } }
@@ -429,7 +454,7 @@ fn binding(env: Env, locals: List(Binding), depth: Int, name: String, state: Sta
       False -> binding(env, tail, depth, name, state)
       True -> case level == depth {
         True -> Eval(v, state)
-        False -> case v { Value(Effects(native, _), _, _, loan, safe, _, _) -> case state {
+        False -> case v { Value(Effects(native, _), _, _, loan, safe, _, _, _) -> case state {
           State(e, cs, refs) -> Eval(v, State(e, [Capture(level, loan, case native { True -> NativeCapture False -> safe }), ..cs], refs))
         } }
       }
@@ -448,6 +473,28 @@ fn definition(ds: List(syntax.Data), name: String) -> Result(syntax.Data, Nil) {
     [] -> Error(Nil)
     [d, ..tail] -> case d { syntax.Data(_, id, _, _, _, _) -> case id == name { True -> Ok(d) False -> definition(tail, name) } }
   }
+}
+
+// src/contracts.zig: isHandle, holdsHandle and borrows. contract() gives
+// each handle one canonical name, however its module was imported.
+fn handle(t: syntax.Ref) -> Bool {
+  case t { syntax.Named(_, "sqlite.Connection", _) | syntax.Named(_, "sqlite.Statement", _) -> True _ -> False }
+}
+// Data can hold a handle at any depth. A callback that receives one is a
+// different contract, checked by its first input.
+fn holds(t: syntax.Ref) -> Bool {
+  case t { syntax.Named(_, _, args) -> either(handle(t), list.any(args, holds)) _ -> False }
+}
+// A value of type fn(Handle) -> r has been checked to borrow its handle:
+// at its definition, its parameter carries a loan (DESIGN §15).
+fn borrows(t: syntax.Annotation) -> Bool { case inputs(t) { [h, .._] -> handle(h) [] -> False } }
+// Outside the trusted provider, a parameter that holds a handle lends it
+// whether or not it says @borrow, so its body cannot retain it.
+fn lent(owner: String, p: syntax.Param) -> Bool {
+  case p { syntax.Param(_, _, b, n, hint, _) -> either(either(b, n), both(owner != "sqlite", holds(ref(hint)))) }
+}
+fn accepts(owner: String, ps: List(syntax.Param)) -> Bool {
+  case ps { [p] -> lent(owner, p) _ -> False }
 }
 
 // Core erases callback attributes. Follow already checked aliases here
@@ -475,10 +522,13 @@ fn expand(scope: Home, t: syntax.Ref, vars: List(String), args: List(syntax.Ref)
   let child = fn(x) { expand(scope, x, vars, args) }
   case t {
     syntax.Callback(at, n, s, inputs, ret) -> syntax.Callback(at, n, s, list.map(inputs, child), child(ret))
-    syntax.Named(_, name, fields) -> case scope { Home(modules, owner, imports) -> {
+    syntax.Named(at, name, fields) -> case scope { Home(modules, owner, imports) -> {
       case syntax.type_argument(vars, args, name) {
         Ok(actual) -> actual
-        Error(_) -> case member(owner, imports, name, True) { Member(m, id) -> case dict.get(modules, m) {
+        Error(_) -> case member(owner, imports, name, True) {
+          Member("sqlite", "Connection") -> syntax.Named(at, "sqlite.Connection", [])
+          Member("sqlite", "Statement") -> syntax.Named(at, "sqlite.Statement", [])
+          Member(m, id) -> case dict.get(modules, m) {
           Ok(syntax.Module(_, uses, ds, _, _)) -> case definition(ds, id) {
             Ok(syntax.Data(_, _, _, params, _, syntax.Explicit(rhs))) -> {
               let resolved = expand(Home(modules, m, uses), rhs, params, list.map(fields, child))
@@ -490,9 +540,9 @@ fn expand(scope: Home, t: syntax.Ref, vars: List(String), args: List(syntax.Ref)
                 arrow -> arrow
               }
             }
-            _ -> t
+            _ -> syntax.Named(at, name, list.map(fields, child))
           }
-          _ -> t
+          _ -> syntax.Named(at, name, list.map(fields, child))
         } }
       }
     } }
@@ -576,17 +626,19 @@ fn declared(env: Env, t: syntax.Annotation, e: Effects, loan: String) -> Value {
       syntax.Explicit(r) -> shareable(modules, [Item(owner, imports, [], r)], proven)
       _ -> False
     }
-    Value(e, t, Indirect, loan, case safe { True -> Shareable False -> Unknown }, [], "")
+    Value(e, t, Indirect, loan, case safe { True -> Shareable False -> Unknown }, [], "", borrows(t))
   } }
 }
-fn parameters(env: Env, ps: List(syntax.Param), ts: List(syntax.Ref), forwards: Bool, row: Effects) -> Env {
+// Outside sqlite, a parameter holding a handle carries a loan even
+// without @borrow. Callers rely on that through lent and accepts.
+fn parameters(env: Env, ps: List(syntax.Param), ts: List(syntax.Ref), forwards: Bool, row: Effects, implicit: Bool) -> Env {
   case ps {
     [] -> env
     [syntax.Param(_, name, borrowed, noescape, hint, _), ..tail] -> {
       let t = prefer(hint, first(ts))
       let e = case both(forwards, noescape) { True -> row False -> effects(t) }
-      let loan = case either(borrowed, noescape) { True -> name False -> "" }
-      parameters(bind(env, name, declared(env, t, e, loan)), tail, rest(ts), forwards, row)
+      let loan = case either(either(borrowed, noescape), both(implicit, holds(ref(t)))) { True -> name False -> "" }
+      parameters(bind(env, name, declared(env, t, e, loan)), tail, rest(ts), forwards, row, implicit)
     }
   }
 }
@@ -600,12 +652,12 @@ fn escape(loan: String, dest: String) -> String {
 }
 fn nested_error(reason: String) -> String { case reason { "" -> "" _ -> string.append("'nested callback'", reason) } }
 fn erased(v: Value) -> String {
-  case v { Value(_, t, _, _, _, _, bad) -> nested_error(witness(bad, nested(t, syntax.Inferred))) }
+  case v { Value(_, t, _, _, _, _, bad, _) -> nested_error(witness(bad, nested(t, syntax.Inferred))) }
 }
 fn check_body(env: Env, body: syntax.Expr, ret: syntax.Annotation, refs: List(String)) -> Result(State, String) {
   case expr(env, body, ret, State(pure(), [], refs)) {
     Error(e) -> Error(e)
-    Ok(Eval(v, state)) -> case v { Value(Effects(native, _), _, _, loan, _, _, _) -> {
+    Ok(Eval(v, state)) -> case v { Value(Effects(native, _), _, _, loan, _, _, _, _) -> {
       // DESIGN §§14–15: a known scalar return copies bits out of its owner.
       let issue = case ret {
         syntax.Explicit(syntax.Named(_, "Int", _)) -> ""
@@ -630,9 +682,12 @@ fn expr(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     False -> value
     True -> case value {
       Error(msg) -> Error(msg)
-      Ok(Eval(Value(actual, t, _, _, _, _, _), _)) -> case conflict(actual, effects(expected)) {
+      Ok(Eval(Value(actual, t, _, _, _, _, _, borrowing), _)) -> case conflict(actual, effects(expected)) {
         "" -> case nested(t, expected) {
-          "" -> value
+          "" -> case both(borrows(expected), borrowing == False) {
+            True -> Error(diagnostic(env, syntax.expr_loc(e), "scoped callback must @borrow its SQLite handle"))
+            False -> value
+          }
           bad -> Error(diagnostic(env, syntax.expr_loc(e), nested_error(bad)))
         }
         bad -> Error(diagnostic(env, syntax.expr_loc(e), string.append("'callback'", bad)))
@@ -647,7 +702,7 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     syntax.Text(_, _) -> Ok(Eval(scalar(), state))
     syntax.Name(at, name) -> case env { Env(_, _, _, depth, locals) -> {
       let found = resolve(env, locals, depth, name, state)
-      case found { Eval(Value(_, _, target, _, _, _, _), _) -> case restricted(target) {
+      case found { Eval(Value(_, _, target, _, _, _, _, _), _) -> case restricted(target) {
         True -> Error(diagnostic(env, at, string.append(name, " must be called directly")))
         False -> Ok(found)
       } }
@@ -673,12 +728,13 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
       let ts = inputs(expected)
       let ps = parameters_in(home(env), params)
       let result_type = prefer(contract(home(env), ret), output(expected))
-      let child = parameters(Env(w, m, imports, depth + 1, locals), ps, ts, False, pure())
+      let child = parameters(Env(w, m, imports, depth + 1, locals), ps, ts, False, pure(), True)
       case state { State(outer, captures, refs) -> case check_body(child, body, result_type, refs) {
         Error(msg) -> Error(msg)
         Ok(State(run, cs, all_refs)) -> {
           let sig = signature(ps, ts, result_type)
-          Ok(close(cs, depth, Value(run, sig, Indirect, "", Shareable, [], ""), State(outer, captures, all_refs)))
+          let borrowing = case ps { [syntax.Param(_, _, b, _, hint, _), .._] -> either(b, holds(ref(prefer(hint, first(ts))))) [] -> False }
+          Ok(close(cs, depth, Value(run, sig, Indirect, "", Shareable, [], "", borrowing), State(outer, captures, all_refs)))
         }
       } }
     } }
@@ -705,7 +761,7 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     syntax.Call(at, name, [syntax.Call(_, "pipe$", [input]), ..args]) | syntax.Call(at, name, [syntax.Call(_, "implicit$", [input]), ..args]) -> {
       // Match check.invocation before checking effects and borrowed slots.
       let full = case env { Env(_, _, _, depth, locals) -> case resolve(env, locals, depth, name, state) {
-        Eval(Value(_, t, _, _, _, _, _), _) -> callback(t) && list.length(inputs(t)) == list.length(args)
+        Eval(Value(_, t, _, _, _, _, _, _), _) -> callback(t) && list.length(inputs(t)) == list.length(args)
       } }
       let applied = case full {
         True -> syntax.apply_pipe(input, syntax.Call(at, name, args))
@@ -715,7 +771,7 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     }
     syntax.Call(_, name, args) -> case env { Env(_, _, _, depth, locals) -> {
       case resolve(env, locals, depth, name, state) { Eval(callee, next) -> case callee {
-        Value(run, t, target, _, _, _, _) -> case is_constructor(locals, name) {
+        Value(run, t, target, _, _, _, _, _) -> case is_constructor(locals, name) {
           True -> constructor_args(env, name, args, next)
           False -> {
             let ps = case target { Target(_, _, params, _, _) -> params _ -> [] }
@@ -740,12 +796,12 @@ fn local(locals: List(Binding), name: String) -> Bool {
 fn close(cs: List(Capture), depth: Int, v: Value, state: State) -> Eval {
   case cs {
     [] -> Eval(v, state)
-    [Capture(level, loan, safe), ..tail] -> case v { Value(e, t, _, old, ok, _, _) -> {
+    [Capture(level, loan, safe), ..tail] -> case v { Value(e, t, _, old, ok, _, _, borrowing) -> {
       let next = case level < depth {
         False -> state
         True -> case state { State(run, outer, refs) -> State(run, [Capture(level, loan, safe), ..outer], refs) }
       }
-      close(tail, depth, Value(e, t, Indirect, witness(old, loan), combine(ok, safe), [], ""), next)
+      close(tail, depth, Value(e, t, Indirect, witness(old, loan), combine(ok, safe), [], "", borrowing), next)
     } }
   }
 }
@@ -769,7 +825,7 @@ fn pattern(env: Env, p: syntax.Pattern, v: Value) -> Env {
     syntax.Segment(_, _, inner, _, _) -> pattern(env, inner, plain(Effects(False, False), Shareable))
     syntax.PName(_, name) -> case constructor(name) { True -> env False -> bind(env, name, v) }
     syntax.Constructor(_, "Alias$", [inner, alias]) -> pattern(pattern(env, inner, v), alias, v)
-    syntax.Constructor(at, _, ps) -> case v { Value(_, _, _, _, _, vs, _) -> case vs {
+    syntax.Constructor(at, _, ps) -> case v { Value(_, _, _, _, _, vs, _, _) -> case vs {
       [] -> unpack(env, ps, v, [])
       _ -> case list.find(ps, fn(p) { case p { syntax.Constructor(_, "Label$", _) -> True _ -> False } }) {
         Error(_) -> unpack(env, ps, v, vs)
@@ -807,9 +863,9 @@ fn branches(env: Env, at: syntax.Loc, subject: Value, arms: List(syntax.Arm), ex
       Error(msg) -> Error(msg)
       Ok(Eval(v, next)) -> case acc {
         Error(_) -> branches(env, at, subject, tail, expected, next, Ok(v))
-        Ok(Value(a, x, f, loan, safe, _, bad)) -> case v { Value(b, y, g, other, ok, _, issue) -> case witness(bad, issue) {
+        Ok(Value(a, x, f, loan, safe, _, bad, l)) -> case v { Value(b, y, g, other, ok, _, issue, r) -> case witness(bad, issue) {
           "" -> {
-            let joined = Value(join(a, b), merge(x, y, True), common(f, g), witness(loan, other), combine(safe, ok), [], "")
+            let joined = Value(join(a, b), merge(x, y, True), common(f, g), witness(loan, other), combine(safe, ok), [], "", both(l, r))
             branches(env, at, subject, tail, expected, next, Ok(joined))
           }
           reason -> Error(diagnostic(env, at, nested_error(reason)))
@@ -850,21 +906,21 @@ fn constructor_args(env: Env, name: String, args: List(syntax.Expr), state: Stat
 // Local destructuring recovers exact fields. A join or a call loses that
 // precision, so remember one incompatible nested callback until erasure.
 fn construct(env: Env, args: List(syntax.Expr), names: List(String), state: State, box: Value, base: Value, i: Int) -> Result(Eval, String) {
-  case box { Value(run, _, _, loan, safe, vs, bad) -> case args {
-    [] -> Ok(Eval(Value(run, syntax.Inferred, Indirect, loan, safe, list.reverse(vs), bad), state))
+  case box { Value(run, _, _, loan, safe, vs, bad, _) -> case args {
+    [] -> Ok(Eval(Value(run, syntax.Inferred, Indirect, loan, safe, list.reverse(vs), bad, False), state))
     [arg, ..tail] -> case case arg {
       syntax.Name(_, id) -> case id == labels.slot(i) {
-        True -> case base { Value(_, _, _, _, _, fields, _) -> Ok(Eval(field_at(fields, i, base), state)) }
+        True -> case base { Value(_, _, _, _, _, fields, _, _) -> Ok(Eval(field_at(fields, i, base), state)) }
         False -> expr(env, arg, syntax.Inferred, state)
       }
       _ -> expr(env, arg, syntax.Inferred, state)
     } {
       Error(msg) -> Error(msg)
-      Ok(Eval(v, next)) -> case v { Value(e, t, _, other, ok, _, issue) -> {
+      Ok(Eval(v, next)) -> case v { Value(e, t, _, other, ok, _, issue, _) -> {
         let lost = witness(bad, witness(issue, nested(t, syntax.Inferred)))
         let label = case names { [] -> "" [n, ..] -> n }
         let remaining = case names { [] -> [] [_, ..rest] -> rest }
-        let value = Value(join(run, e), syntax.Inferred, Indirect, witness(loan, other), combine(safe, ok), [Field(label, v), ..vs], lost)
+        let value = Value(join(run, e), syntax.Inferred, Indirect, witness(loan, other), combine(safe, ok), [Field(label, v), ..vs], lost, False)
         construct(env, tail, remaining, next, value, base, i + 1)
       } }
     }
@@ -924,24 +980,16 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
     }
     [arg, ..tail] -> {
       let scope = case target { Target("flint/task", "scope", _, _, _) -> True _ -> False }
-      let lends = case ps { [syntax.Param(_, _, b, n, _, _), .._] -> either(b, n) _ -> False }
+      let lends = case target, ps { Target(m, _, _, _, _), [p, .._] -> lent(m, p) _, _ -> False }
       let forwards = case target {
         Target(_, _, _, _, True) -> case ps { [syntax.Param(_, _, _, n, _, _), .._] -> n _ -> False }
         _ -> False
       }
       let slot = case forwards { True -> syntax.Inferred False -> task_slot(target, first(ts)) }
       let worker = both(restricted(target), callback(slot))
-      // A provider closes its handle as soon as the callback returns.
-      // Track aliases and captures just like an explicit @borrow parameter.
-      let actual = case target, arg {
-        Target("sqlite", "with_connection", _, _, _), syntax.Lambda(loc, [syntax.Param(at, id, _, n, hint, label)], ret_type, body) |
-        Target("sqlite", "with_statement", _, _, _), syntax.Lambda(loc, [syntax.Param(at, id, _, n, hint, label)], ret_type, body) ->
-          syntax.Lambda(loc, [syntax.Param(at, id, True, n, hint, label)], ret_type, body)
-        _, _ -> arg
-      }
-      case expr(env, actual, slot, state) {
+      case expr(env, arg, slot, state) {
         Error(msg) -> Error(msg)
-        Ok(Eval(v, next)) -> case v { Value(e, _, _, loan, safe, _, _) -> {
+        Ok(Eval(v, next)) -> case v { Value(e, _, _, loan, safe, _, _, _) -> {
           let transfer = case worker {
             True -> case safe {
               Shareable -> ""

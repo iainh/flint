@@ -206,8 +206,10 @@ pub fn main() -> Nil { let rows = ''' + expr + ' Nil }', reject='shareable')
         self.compare('''import flint/task
 import sqlite
 type Box(a) { Box(a) }
-fn run(xs: List(Box(Array(sqlite.Statement)))) {
-  task.map(xs, fn(_) { 1 })
+// A handle parameter is a loan. A call result reaches specialization.
+fn items() -> List(Box(Array(sqlite.Statement))) { [] }
+fn run() {
+  task.map(items(), fn(_) { 1 })
 }
 pub fn main() -> Nil { Nil }
 ''', reject='shareable')
