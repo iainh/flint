@@ -245,15 +245,26 @@ fi"
 }
 
 fn archive(base: String, dir: String, runtime: String, ir: String, api: exports.Api, files: List(String), links: List(String)) -> Result(String, String) {
-  let exports.Api(h, c, aliases) = api
+  let exports.Api(h, c, aliases, globals) = api
   let input = path.join(dir, "program.ll")
   let adapters = path.join(dir, "adapters.c")
+  let internal = path.join(dir, "internal.o")
   let combined = path.join(dir, "library.o")
   use _ <- result.try(fs.write(input, bytes.from_string(ir <> aliases)))
   use _ <- result.try(fs.write(adapters, bytes.from_string(c)))
   use _ <- result.try(fs.write(path.join(dir, "library.h"), bytes.from_string(h)))
-  use _ <- result.try(capture("clang", ["-Wno-override-module", "-O2", "-fPIC", "-nostdlib", "-r", "-I", path.join(base, "src"), input, adapters, runtime, "-o", combined, ..files]))
-  use _ <- result.try(capture("objcopy", ["-w", "-L", "fl_*", combined]))
+  // As in src/exports.zig: ld -r would bind any remaining import of an
+  // export's name, such as an imported C function, to the adapter.
+  use _ <- result.try(capture("clang", ["-Wno-override-module", "-O2", "-fPIC", "-nostdlib", "-r", "-I", path.join(base, "src"), input, runtime, "-o", internal, ..files]))
+  use undefined <- result.try(capture("nm", ["-ju", internal]))
+  let imported = set.from_list(string.split(undefined, "\n"))
+  use _ <- result.try(list.try_each(globals, fn(global) {
+    let #(name, clash) = global
+    case set.contains(imported, name) { True -> Error(clash) False -> Ok(Nil) }
+  }))
+  use _ <- result.try(capture("clang", ["-O2", "-fPIC", "-nostdlib", "-r", "-I", path.join(base, "src"), adapters, internal, "-o", combined]))
+  // Keep only the C API global, so two libraries never share a symbol.
+  use _ <- result.try(capture("objcopy", list.append(list.map(globals, fn(global) { let #(name, _) = global "--keep-global-symbol=" <> name }), [combined])))
   use _ <- result.try(capture("ar", ["rcs", path.join(dir, "library.a"), combined]))
   use _ <- result.try(capture("cc", ["-shared", "-Wl,-z,defs", combined, "-pthread", "-o", path.join(dir, "library.so"), ..links]))
   Ok("")
@@ -297,7 +308,7 @@ fn archive(base: String, dir: String, runtime: String, ir: String, api: exports.
   case dir {
     "" -> Nil
     _ -> {
-      list.each(["runtime.o", "program.ll", "adapters.c", "library.h", "library.o", "library.a", "library.so", "a.old", "so.old", "link.d"], fn(file) { fs.remove(path.join(dir, file)) })
+      list.each(["runtime.o", "program.ll", "adapters.c", "library.h", "internal.o", "library.o", "library.a", "library.so", "a.old", "so.old", "link.d"], fn(file) { fs.remove(path.join(dir, file)) })
       fs.remove(dir)
       Nil
     }

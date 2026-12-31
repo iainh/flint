@@ -814,15 +814,12 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // rt.h and the C shims own these spellings. LLVM LangRef §Identifiers:
     // paths are arbitrary bytes, but we emit unquoted names and C identifiers.
     if (eq(mod, "flint/task") and std.mem.startsWith(u8, name, "invoke_")) return std.fmt.allocPrint(a, "fl_{s}", .{name});
-    inline for (m.runtime_modules ++ .{ "args", "float", "list", "writer" }) |reserved| {
-        if (eq(mod, reserved)) return std.fmt.allocPrint(a, "fl_0{x}_{s}", .{ mod, name });
+    // Every fl_<word>_ prefix that a runtime object or generated adapter
+    // defines. The test below checks this list against the C sources.
+    var runtime = false;
+    inline for (m.runtime_modules ++ .{ "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "concat", "exit", "field", "float", "frame", "group", "host", "int", "invoke", "list", "lookup", "loop", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "take", "task", "to", "valid", "writer" }) |reserved| {
+        if (eq(mod, reserved)) runtime = true;
     }
-    const runtime = eq(mod, "task") or eq(mod, "invoke") or eq(mod, "group") or eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
-        eq(mod, "host") or eq(mod, "lookup") or eq(mod, "owner") or eq(mod, "loop") or eq(mod, "frame") or eq(mod, "champ") or
-        (eq(mod, "bit") and std.mem.startsWith(u8, name, "array_")) or
-        (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or
-        (eq(mod, "str") and (eq(name, "eq") or eq(name, "eq_borrow"))) or (eq(mod, "field") and eq(name, "borrow")) or
-        (eq(mod, "take") and eq(name, "field")) or (eq(mod, "concat") and eq(name, "many"));
     // Reserve the leading 0 for hex paths and the first underscore for the
     // module boundary, so neither 0<hex>.f nor a_b.c can alias another path.
     if (!runtime and mod.len != 0 and mod[0] != '0') {
@@ -1341,4 +1338,30 @@ test "semantic errors in unused code, signatures, scope and coverage" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "user modules never take a runtime symbol" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // src/int.fl defining random must not become rt.h's fl_int_random.
+    inline for (.{ "rt.h", "host.h", "owner.h", "pool.h", "reactor.h", "loopback.h", "sqlite_rt.h", "runtime.c", "bytes.c", "bit_array.c", "string.c", "fs.c", "path.c", "process.c", "batch.c", "pool.c", "task_map.c", "task_scope.c", "host.c", "lookup.c", "loopback.c", "owner.c", "raylib.c", "reactor.c", "sqlite.c" }) |file| {
+        const text: Str = @embedFile(file);
+        var i: usize = 0;
+        while (std.mem.findPos(u8, text, i, "fl_")) |start| {
+            var end = start;
+            while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_')) end += 1;
+            i = end;
+            if (start > 0 and (std.ascii.isAlphanumeric(text[start - 1]) or text[start - 1] == '_')) continue;
+            const word = text[start + 3 .. end];
+            const split = std.mem.findScalar(u8, word, '_') orelse continue;
+            if (split == 0 or split + 1 == word.len) continue;
+            const generated = try symbol(a, word[0..split], word[split + 1 ..]);
+            if (std.mem.eql(u8, generated, text[start..end])) {
+                std.debug.print("{s}: {s}\n", .{ file, generated });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    try testing.expectEqualStrings("fl_pricing_calculate_tax", try symbol(a, "pricing", "calculate_tax"));
 }

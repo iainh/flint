@@ -13,7 +13,9 @@ import verify
 
 // Keep C spelling out of the internal ABI. Each external alias points at
 // the checked function in the same LLVM module, even for non-ASCII paths.
-pub type Api { Api(String, String, String) }
+// The last field pairs each C name the adapters define with the error
+// to report if the rest of the library imports that name.
+pub type Api { Api(String, String, String, List(#(String, String))) }
 type Context { Plain Managed(core.Ty, Bool, Bool) }
 type State { State(Set(String), Context, List(Api)) }
 
@@ -103,7 +105,11 @@ unsigned $_runtime_active($_runtime *r) { return fl_host_active((FlHost *)r); }
 int $_runtime_free($_runtime *r) { return fl_host_free((FlHost *)r); }
 int $_context_drop($_runtime *r, $_context *v) { return fl_host_drop((FlHost *)r, (FlContext *)v); }
 ", "$", project)
-  Api(declarations, "#include \"host.h\"\n" <> declarations <> wrappers, "")
+  let globals = list.map(["runtime_new", "runtime_close", "runtime_active", "runtime_free", "context_drop"], fn(suffix) {
+    let name = project <> "_" <> suffix
+    #(name, "flint.toml:1:1: " <> clash(name))
+  })
+  Api(declarations, "#include \"host.h\"\n" <> declarations <> wrappers, "", globals)
 }
 
 // The executable's C entry points share the word ABI with fl_main.
@@ -128,17 +134,22 @@ pub fn entry_points(modules: List(syntax.Module), functions: List(core.Fun)) -> 
   } }))
 }
 
-fn adapter(id: String, symbol: String, args: List(core.Param), prototype: String, body: String) -> Api {
+fn clash(name: String) -> String {
+  "reserved C export name '" <> name <> "' used by the library's runtime or C code"
+}
+
+fn adapter(id: String, symbol: String, args: List(core.Param), prototype: String, body: String, global: #(String, String)) -> Api {
   let words = case args { [] -> "void" _ -> string.join(list.map(args, fn(_) { "int64_t" }), ", ") }
   let types = string.join(list.map(args, fn(_) { "i64" }), ", ")
   let alias = "\n@" <> symbol <> " = alias i64 (" <> types <> "), ptr " <> llvm.symbol(id) <> "\n"
-  Api(prototype <> ";\n", "extern int64_t " <> symbol <> "(" <> words <> ");\n" <> prototype <> " { " <> body <> " }\n", alias)
+  Api(prototype <> ";\n", "extern int64_t " <> symbol <> "(" <> words <> ");\n" <> prototype <> " { " <> body <> " }\n", alias, [global])
 }
 
-fn generate_one(state: State, project: String, name: String, f: core.Fun, native: Bool, params: List(syntax.Param), modules: List(syntax.Module), index: headers.Index, imports: Set(String)) -> Result(State, String) {
+fn generate_one(state: State, project: String, name: String, f: core.Fun, native: Bool, params: List(syntax.Param), modules: List(syntax.Module), index: headers.Index, imports: Set(String), located: String) -> Result(State, String) {
   let State(names, context, rev) = state
   let core.Fun(id, args, ret, _) = f
   let symbol = "fl_export_" <> name
+  let global = #(name, located)
   use _ <- result.try(case identifier(name, imports), set.contains(names, name) {
     False, _ -> Error("invalid or reserved C export name '" <> name <> "'")
     _, True -> Error("duplicate C export '" <> name <> "'")
@@ -170,9 +181,9 @@ fn generate_one(state: State, project: String, name: String, f: core.Fun, native
       let start = "int " <> name <> "(" <> project <> "_runtime *r, "
       let api = case creates {
         True -> adapter(id, symbol, args, start <> "int64_t value, " <> project <> "_context **out)",
-          "FlContext *v; int rc = fl_host_create((FlHost *)r, value, out ? &v : 0, " <> symbol <> "); if (!rc) *out = (" <> project <> "_context *)v; return rc;")
+          "FlContext *v; int rc = fl_host_create((FlHost *)r, value, out ? &v : 0, " <> symbol <> "); if (!rc) *out = (" <> project <> "_context *)v; return rc;", global)
         False -> adapter(id, symbol, args, start <> project <> "_context *v, int64_t *out)",
-          "return fl_host_call((FlHost *)r, (FlContext *)v, out, " <> symbol <> ");")
+          "return fl_host_call((FlHost *)r, (FlContext *)v, out, " <> symbol <> ");", global)
       }
       let previous = case context { Plain -> [host(project), ..rev] _ -> rev }
       Ok(State(added, updated, [api, ..previous]))
@@ -191,7 +202,7 @@ fn generate_one(state: State, project: String, name: String, f: core.Fun, native
       let prototype = output <> " " <> name <> "(" <> signature <> ")"
       let prefix = case output { "void" -> "" _ -> "return " }
       let body = prefix <> symbol <> "(" <> string.join(vars, ", ") <> ");"
-      Ok(State(added, context, [adapter(id, symbol, args, prototype, body), ..rev]))
+      Ok(State(added, context, [adapter(id, symbol, args, prototype, body, global), ..rev]))
     }
   }
 }
@@ -202,11 +213,12 @@ pub fn generate(project: String, modules: List(syntax.Module), index: headers.In
     let syntax.Module(owner, _, _, items, _) = m
     list.try_fold(items, acc, fn(current, item) { case item {
       syntax.Function(at, n, _, syntax.Attributes(native, _, syntax.Exported(name), _), ps, _, _) -> {
+        let scope = headers.Scope(owner, dict.new())
         let generated = case dict.get(fs, headers.qualify(owner, n)) {
           Error(_) -> Error("missing C export body")
-          Ok(f) -> generate_one(current, project, name, f, native, ps, modules, index, imports)
+          Ok(f) -> generate_one(current, project, name, f, native, ps, modules, index, imports, headers.issue(scope, at, clash(name)))
         }
-        result.map_error(generated, fn(reason) { headers.issue(headers.Scope(owner, dict.new()), at, reason) })
+        result.map_error(generated, fn(reason) { headers.issue(scope, at, reason) })
       }
       _ -> Ok(current)
     } })
@@ -227,8 +239,9 @@ pub fn generate(project: String, modules: List(syntax.Module), index: headers.In
     _ -> Error("flint.toml:1:1: managed C exports need both a context factory and a reader")
   })
   let pieces = list.reverse(rev)
-  let header = string.concat(list.map(pieces, fn(p) { let Api(h, _, _) = p h }))
-  let adapters = string.concat(list.map(pieces, fn(p) { let Api(_, c, _) = p c }))
-  let aliases = string.concat(list.map(pieces, fn(p) { let Api(_, _, ir) = p ir }))
-  Ok(Api("#pragma once\n#include <stdint.h>\n\n" <> header, "#include <stdint.h>\n" <> adapters, aliases))
+  let header = string.concat(list.map(pieces, fn(p) { let Api(h, _, _, _) = p h }))
+  let adapters = string.concat(list.map(pieces, fn(p) { let Api(_, c, _, _) = p c }))
+  let aliases = string.concat(list.map(pieces, fn(p) { let Api(_, _, ir, _) = p ir }))
+  let globals = list.flat_map(pieces, fn(p) { let Api(_, _, _, g) = p g })
+  Ok(Api("#pragma once\n#include <stdint.h>\n\n" <> header, "#include <stdint.h>\n" <> adapters, aliases, globals))
 }

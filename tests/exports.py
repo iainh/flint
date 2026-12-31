@@ -21,11 +21,11 @@ class LibraryProject(unittest.TestCase):
         (self.project / 'src').mkdir()
         self.api = self.project / 'src/api.fl'
 
-    def invoke(self, *args, status=0):
+    def invoke(self, *args, status=0, cwd=None):
         if args[0] == FLINT:
             args = (*args[:2], *self.flags, *args[2:])
-        result = subprocess.run(args, cwd=self.project, stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=30)
+        result = subprocess.run(args, cwd=cwd or self.project, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, status, f'{args}: {result.stderr}')
         return result
 
@@ -78,6 +78,58 @@ int main(void) { return first() != 42 || second() != 42; }
 ''')
         self.invoke('cc', '-Ibuild', 'host.c', 'first.a', 'second.a', '-o', 'host')
         self.invoke('./host')
+
+    def test_two_libraries(self):
+        # Both libraries define the same module, helpers, constructors and
+        # literal positions. Each must expose only its C export. In release
+        # builds the padding crosses the 4 MiB ThinLTO threshold, which
+        # promotes shared data such as .lit0 to hidden globals.
+        padding = 'x' * 1_400_000 if '--release' in self.flags else ''
+        for name in ('first', 'second'):
+            project = self.project / name
+            (project / 'src').mkdir(parents=True)
+            (project / 'flint.toml').write_text(f'name = "{name}"\n')
+            (project / 'src/api.fl').write_text(f'''import flint/string
+type Shape {{ Empty Square(Int) }}
+fn area(s: Shape) -> Int {{ case s {{ Empty -> 0 Square(n) -> n * n }} }}
+fn helper(n: Int) -> Int {{ area(Square(n)) + area(Empty) + string.byte_length("{name}{padding}") }}
+@export(c, "{name}_value") pub fn value(n: Int) -> Int {{ helper(n) }}
+''')
+            self.invoke(FLINT, 'build', '--lib', cwd=project)
+            for lib in (f'build/lib{name}.a', f'build/lib{name}.so'):
+                with self.subTest(lib=lib):
+                    symbols = self.invoke('nm', '-g', '--defined-only', '--format=just-symbols', lib, cwd=project).stdout
+                    self.assertEqual(set(symbols.split()), {f'{name}_value'})
+        (self.project / 'host.c').write_text('''#include <stdint.h>
+#include <stdio.h>
+int64_t first_value(int64_t), second_value(int64_t);
+int main(void) { printf("%lld %lld\\n", (long long)first_value(2), (long long)second_value(3)); }
+''')
+        self.invoke('cc', 'host.c', 'first/build/libfirst.a', 'second/build/libsecond.a', '-o', 'host')
+        self.assertEqual(self.invoke('./host').stdout, f'{4 + 5 + len(padding)} {9 + 6 + len(padding)}\n')
+
+    def test_imported_c_names(self):
+        # ld -r would bind the C import adapter's call to the export itself.
+        (self.project / 'flint.toml').write_text('name = "probe"\n[c.libc]\nheaders = ["unistd.h"]\n')
+        source = '''import c/libc
+@export(c, "NAME") @native_only @no_suspend pub fn value() -> Int { unsafe { libc.getpid() } + 1 }
+'''
+        self.api.write_text(source.replace('NAME', 'getpid'))
+        error = self.invoke(FLINT, 'build', '--lib', status=1).stderr
+        self.assertIn('api.fl:2:', error)
+        self.assertIn("C export name 'getpid'", error)
+        self.assertFalse((self.project / 'build/libprobe.a').exists())
+        self.api.write_text(source.replace('NAME', 'next_pid'))
+        self.invoke(FLINT, 'build', '--lib')
+        (self.project / 'host.c').write_text('#include <stdint.h>\n#include <unistd.h>\nint64_t next_pid(void);\nint main(void) { return next_pid() != getpid() + 1; }\n')
+        for lib in ('build/libprobe.a', 'build/libprobe.so'):
+            with self.subTest(lib=lib):
+                self.invoke('cc', 'host.c', lib, '-o', 'host')
+                self.invoke('./host')
+        # Only the SQLite shim calls mkostemp, not the runtime.
+        (self.project / 'flint.toml').write_text('name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\nlink = ["sqlite3"]\n')
+        self.api.write_text('import sqlite\n@export(c, "mkostemp") pub fn value(n: Int) -> Int { n }\n')
+        self.assertIn("C export name 'mkostemp'", self.invoke(FLINT, 'build', '--lib', status=1).stderr)
 
     def test_failed_header_publication(self):
         header = self.project / 'build/probe.h'

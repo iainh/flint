@@ -235,7 +235,7 @@ pub const Session = struct {
                 pin.close(io);
                 return;
             };
-            report.bytes_written = try exports.publish(a, io, snapshot, &outputs, object, generated, self.header, bindings, link, &report.link_ns);
+            report.bytes_written = try exports.publish(a, io, d, snapshot, &outputs, object, generated, self.header, bindings, link, &report.link_ns);
             return;
         }
         const outputs = [_]m.Str{ try std.fs.path.join(a, &.{ "build", name }), "build/program.o" };

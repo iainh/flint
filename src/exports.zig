@@ -5,7 +5,9 @@ const m = @import("model.zig");
 const Target = @import("target.zig").Target;
 const Snapshot = @import("project.zig").Snapshot;
 const Str = m.Str;
-const Sources = struct { header: Str, adapters: Str, managed: bool };
+// The adapters define these C names. Every other symbol stays private.
+const Global = struct { name: Str, loc: m.Loc };
+const Sources = struct { header: Str, adapters: Str, managed: bool, globals: []const Global };
 pub const header_start = "#pragma once\n#include <stdint.h>\n\n";
 
 fn identifier(name: Str) bool {
@@ -24,7 +26,10 @@ fn identifier(name: Str) bool {
 fn imports(object: Str, name: Str) bool {
     const elf = std.elf;
     const hdr = std.mem.bytesAsValue(elf.Elf64_Ehdr, object[0..@sizeOf(elf.Elf64_Ehdr)]);
-    const sections = std.mem.bytesAsSlice(elf.Elf64_Shdr, object[hdr.e_shoff..][0 .. hdr.e_shnum * @sizeOf(elf.Elf64_Shdr)]);
+    const first = std.mem.bytesAsValue(elf.Elf64_Shdr, object[hdr.e_shoff..][0..@sizeOf(elf.Elf64_Shdr)]);
+    // gABI: a count of 0 means the first section header holds the real one.
+    const count: usize = if (hdr.e_shnum == 0) @intCast(first.sh_size) else hdr.e_shnum;
+    const sections = std.mem.bytesAsSlice(elf.Elf64_Shdr, object[hdr.e_shoff..][0 .. count * @sizeOf(elf.Elf64_Shdr)]);
     for (sections) |section| {
         if (section.sh_type != elf.SHT_SYMTAB) continue;
         const strings = object[sections[section.sh_link].sh_offset..];
@@ -51,6 +56,7 @@ fn contextRecord(t: m.Type) bool {
 pub fn generate(d: *m.Diagnostic, project: Str, modules: []const m.Module, core: m.Program) !Sources {
     const a = d.allocator;
     var names: std.StringHashMapUnmanaged(void) = .empty;
+    var globals: std.ArrayList(Global) = .empty;
     var header = std.Io.Writer.Allocating.init(a);
     var adapters = std.Io.Writer.Allocating.init(a);
     const h = &header.writer;
@@ -73,6 +79,7 @@ pub fn generate(d: *m.Diagnostic, project: Str, modules: []const m.Module, core:
             }
         }
         if ((try names.getOrPut(a, name)).found_existing) return d.fail(decl.loc, "duplicate C export '{s}'", .{name});
+        try globals.append(a, .{ .name = name, .loc = decl.loc });
         const f = core.functions[i];
         // The internal spelling can include a module path from the filesystem.
         for (f.symbol) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return d.fail(decl.loc, "invalid module name for C export", .{});
@@ -86,14 +93,15 @@ pub fn generate(d: *m.Diagnostic, project: Str, modules: []const m.Module, core:
             if (decl.native_only) return d.fail(decl.loc, "managed C exports must be worker-safe", .{});
             if (decl.params[0].borrowed != reads or decl.params[0].noescape) return d.fail(decl.loc, "C context readers require @borrow and factories require an owned Int", .{});
             if (context == null) {
-                // objcopy localizes fl_* after the partial link. A project
-                // named fl would silently lose every runtime entry point.
+                // A project named fl would put the generated entry points
+                // in the runtime's fl_ namespace.
                 if (!identifier(project) or std.mem.eql(u8, project, "fl")) return d.fail(decl.loc, "managed C exports require a non-reserved C project name", .{});
                 // The generated names share C's ordinary identifier namespace
                 // with user exports, including those seen earlier in the file.
                 for ([_]Str{ "runtime", "context", "runtime_new", "runtime_close", "runtime_active", "runtime_free", "context_drop", "ok", "busy", "closing", "wrong_runtime", "wrong_thread", "failed" }) |suffix| {
                     const reserved = try std.fmt.allocPrint(a, "{s}_{s}", .{ project, suffix });
                     if ((try names.getOrPut(a, reserved)).found_existing) return d.fail(decl.loc, "reserved managed C name '{s}'", .{reserved});
+                    try globals.append(a, .{ .name = reserved, .loc = decl.loc });
                 }
                 context = record;
                 const start = header.written().len;
@@ -180,7 +188,7 @@ pub fn generate(d: *m.Diagnostic, project: Str, modules: []const m.Module, core:
                 return d.fail(loc, "reserved host runtime symbol '{s}'", .{name.*});
         }
     }
-    return .{ .header = header.written(), .adapters = adapters.written(), .managed = context != null };
+    return .{ .header = header.written(), .adapters = adapters.written(), .managed = context != null, .globals = globals.items };
 }
 
 // Account for each external tool even on failure. Staging, waiting for
@@ -193,7 +201,7 @@ pub fn runLinkTool(io: std.Io, argv: []const Str, link_ns: *i96) !void {
     if (!(try child.wait(io)).success()) return error.LinkFailed;
 }
 
-pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, outputs: *const [3]Str, object: Str, api: Sources, header: bool, bindings: @import("foreign.zig").Bindings, link: ?@import("link_cache.zig").Link, link_ns: *i96) !u64 {
+pub fn publish(a: std.mem.Allocator, io: std.Io, d: *m.Diagnostic, snapshot: Snapshot, outputs: *const [3]Str, object: Str, api: Sources, header: bool, bindings: @import("foreign.zig").Bindings, link: ?@import("link_cache.zig").Link, link_ns: *i96) !u64 {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, "build");
     var nonce: [16]u8 = undefined;
@@ -212,20 +220,35 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, snapshot: Snapshot, outputs: *c
     try cwd.writeFile(io, .{ .sub_path = obj, .data = object });
     try cwd.writeFile(io, .{ .sub_path = runtime, .data = @embedFile("library-runtime.o") });
     try cwd.writeFile(io, .{ .sub_path = adapters, .data = api.adapters });
-    // GNU ld -r resolves references before objcopy -L makes Flint's runtime
-    // and functions local, even when two static archives share module names.
+    // Link everything except the adapters first. An export may not share a
+    // name with any symbol that object still imports, such as mkstemp in
+    // sqlite.c or an imported C function: ld -r would bind it to the export.
+    const internal = try std.fs.path.join(a, &.{ stage, "internal.o" });
     var argv: std.ArrayList(Str) = .empty;
-    try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-std=c17", "-fPIC", "-r", adapters, obj, runtime, "-o", combined });
+    try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-std=c17", "-fPIC", "-r", obj, runtime, "-o", internal });
     if (api.managed) {
         const host = try std.fs.path.join(a, &.{ stage, "host.o" });
         try cwd.writeFile(io, .{ .sub_path = host, .data = @embedFile("host.o") });
         try argv.append(a, host);
     }
     const modules_size = try bindings.sources(a, io, stage, &argv, Target.host);
+    try runLinkTool(io, argv.items, link_ns);
+    const object_bytes = try cwd.readFileAlloc(io, internal, a, .unlimited);
+    for (api.globals) |global| {
+        if (imports(object_bytes, global.name)) return d.fail(global.loc, "reserved C export name '{s}' used by the library's runtime or C code", .{global.name});
+    }
     const headers = try std.fs.path.join(a, &.{ stage, "headers.d" });
+    argv.clearRetainingCapacity();
+    try argv.appendSlice(a, &.{ "cc", "-std=c17", "-fPIC", "-r", adapters, internal, "-o", combined });
     if (link != null) try argv.appendSlice(a, &.{ "-MD", "-MF", headers });
     try runLinkTool(io, argv.items, link_ns);
-    try runLinkTool(io, &.{ "objcopy", "-w", "-L", "fl_*", combined }, link_ns);
+    // Keep only the C API global. ThinLTO promotes partition-shared data
+    // such as .lit0 to hidden globals, which another library also defines.
+    argv.clearRetainingCapacity();
+    try argv.append(a, "objcopy");
+    for (api.globals) |global| try argv.append(a, try std.fmt.allocPrint(a, "--keep-global-symbol={s}", .{global.name}));
+    try argv.append(a, combined);
+    try runLinkTool(io, argv.items, link_ns);
     try runLinkTool(io, &.{ "ar", "rcs", archive, combined }, link_ns);
     argv.clearRetainingCapacity();
     try argv.appendSlice(a, &.{ "cc", "-shared", "-Wl,-z,defs", combined, "-o", shared });
