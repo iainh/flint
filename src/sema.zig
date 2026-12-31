@@ -706,6 +706,21 @@ const Body = struct {
         _ = b.coverage.reset(.retain_capacity);
         return covers(b.coverage.allocator(), rows, &.{shape});
     }
+    fn missingPatterns(b: *Body, rows: []const Row, subject: Ty) Error!Str {
+        _ = b.coverage.reset(.retain_capacity);
+        const ca = b.coverage.allocator();
+        var found: List(Row) = .empty;
+        try findWitnesses(ca, rows, 1, 4, &found);
+        if (found.items.len == 0) return "_";
+        const shown = @min(found.items.len, 3);
+        var parts: List(Str) = .empty;
+        for (found.items[0..shown]) |row| {
+            try parts.append(b.a, try formatWitness(b.c, b.a, subject, row[0]));
+        }
+        const joined = try std.mem.join(b.a, ", ", parts.items);
+        if (found.items.len > 3) return std.fmt.allocPrint(b.a, "{s}, ...", .{joined});
+        return joined;
+    }
     fn match(b: *Body, loc: Loc, v: V, arms: []const m.Arm, initial: Tests) Error!V {
         const result = try b.c.node(.{ .unknown = loc });
         const jumps = try b.a.alloc(u32, arms.len);
@@ -737,7 +752,7 @@ const Body = struct {
             for (miss.items) |block| b.blocks.items[block].term.branch.no.block = id(b.blocks.items.len);
         }
         const subject = if (tests.array) |a| a.result else b.ty(v);
-        if (!try b.coveredBy(rows[0..covered], .{})) return b.c.d.fail(loc, "non-exhaustive case: missing pattern for {s}", .{b.c.describe(subject)});
+        if (!try b.coveredBy(rows[0..covered], .{})) return b.c.d.fail(loc, "non-exhaustive case: missing {s}", .{try b.missingPatterns(rows[0..covered], subject)});
         if (miss.items.len != 0) try b.finish(loc, .unreachable_case);
         for (jumps) |block| b.blocks.items[block].term.jump.block = id(b.blocks.items.len);
         const param = try b.value(result);
@@ -750,7 +765,7 @@ const Body = struct {
 // matrix of rows, not individual fields: (True, True) and (False, False)
 // cover both tags in each column but miss two combinations. A literal has
 // an open domain (count 0), so only default rows can cover the remainder.
-const Pat = struct {
+pub const Pat = struct {
     count: ?usize = null,
     tag: u32 = 0,
     args: Row = &.{},
@@ -769,7 +784,7 @@ const Pat = struct {
         return false; // Dynamic bit-array reads are not comparable.
     }
 };
-const Row = []const Pat;
+pub const Row = []const Pat;
 fn specializeRow(a: A, row: Row, arity: usize) Error!Row {
     if (arity == 0) return row[1..];
     const next = try a.alloc(Pat, arity + row.len - 1);
@@ -807,6 +822,184 @@ fn covers(a: A, rows: []const Row, target: Row) Error!bool {
         if (!try covers(a, sub[0..n], try specializeRow(a, target, arity))) return false;
     }
     return true;
+}
+
+pub fn findWitnesses(a: A, rows: []const Row, cols: usize, limit: usize, out: *List(Row)) Error!void {
+    if (out.items.len >= limit) return;
+    if (rows.len == 0) {
+        const wild = try a.alloc(Pat, cols);
+        @memset(wild, .{});
+        try out.append(a, wild);
+        return;
+    }
+    if (cols == 0) return;
+    for (rows) |row| {
+        for (row) |p| {
+            if (p.count != null) break;
+        } else return;
+    }
+    var count: usize = 0;
+    for (rows) |row| if (row[0].count) |n| {
+        if (n > 0) {
+            count = n;
+            break;
+        }
+    };
+    if (count > 0) {
+        const sub = try a.alloc(Row, rows.len);
+        for (0..count) |tag| {
+            if (out.items.len >= limit) break;
+            var seen = false;
+            var arity: usize = 0;
+            for (rows) |row| if (row[0].count != null and row[0].count.? > 0 and row[0].tag == tag) {
+                seen = true;
+                arity = row[0].args.len;
+                break;
+            };
+            if (!seen) {
+                var n: usize = 0;
+                for (rows) |row| {
+                    if (row[0].count == null) {
+                        sub[n] = row[1..];
+                        n += 1;
+                    }
+                }
+                var tails: List(Row) = .empty;
+                try findWitnesses(a, sub[0..n], cols - 1, limit - out.items.len, &tails);
+                for (tails.items) |tail| {
+                    const full = try a.alloc(Pat, cols);
+                    full[0] = .{ .count = count, .tag = id(tag), .args = &.{} };
+                    @memcpy(full[1..], tail);
+                    try out.append(a, full);
+                    if (out.items.len >= limit) break;
+                }
+            } else {
+                var n: usize = 0;
+                for (rows) |row| {
+                    if (row[0].count == null or (row[0].count.? > 0 and row[0].tag == tag)) {
+                        sub[n] = try specializeRow(a, row, arity);
+                        n += 1;
+                    }
+                }
+                var nested: List(Row) = .empty;
+                try findWitnesses(a, sub[0..n], arity + cols - 1, limit - out.items.len, &nested);
+                for (nested.items) |w| {
+                    const full = try a.alloc(Pat, cols);
+                    full[0] = .{ .count = count, .tag = id(tag), .args = w[0..arity] };
+                    @memcpy(full[1..], w[arity..]);
+                    try out.append(a, full);
+                    if (out.items.len >= limit) break;
+                }
+            }
+        }
+        return;
+    }
+    const def_rows = try a.alloc(Row, rows.len);
+    var n: usize = 0;
+    for (rows) |row| {
+        if (row[0].count == null) {
+            def_rows[n] = row[1..];
+            n += 1;
+        }
+    }
+    var tails: List(Row) = .empty;
+    try findWitnesses(a, def_rows[0..n], cols - 1, limit - out.items.len, &tails);
+    for (tails.items) |tail| {
+        const full = try a.alloc(Pat, cols);
+        full[0] = .{};
+        @memcpy(full[1..], tail);
+        try out.append(a, full);
+        if (out.items.len >= limit) break;
+    }
+}
+
+fn findVariantName(c: *Check, type_idx: Ty, tag: u32) Str {
+    const full = c.types.items[type_idx].name;
+    if (std.mem.findScalar(u8, full, '.')) |dot| {
+        if (c.scopes.getPtr(full[0..dot])) |scope| {
+            var it = scope.values.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.kind == .ctor) {
+                    const k = entry.value_ptr.kind.ctor;
+                    if (k.tag == tag and c.nodes.items[c.root(k.ty)] == .named and c.nodes.items[c.root(k.ty)].named == type_idx) {
+                        const raw = entry.key_ptr.*;
+                        return if (std.mem.findScalar(u8, raw, '$')) |dollar| raw[0..dollar] else raw;
+                    }
+                }
+            }
+        }
+    }
+    var scopes = c.scopes.valueIterator();
+    while (scopes.next()) |scope| {
+        var it = scope.values.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.kind == .ctor) {
+                const k = entry.value_ptr.kind.ctor;
+                if (k.tag == tag and c.nodes.items[c.root(k.ty)] == .named and c.nodes.items[c.root(k.ty)].named == type_idx) {
+                    const raw = entry.key_ptr.*;
+                    return if (std.mem.findScalar(u8, raw, '$')) |dollar| raw[0..dollar] else raw;
+                }
+            }
+        }
+    }
+    return "_";
+}
+
+fn formatListWitness(c: *Check, a: A, type_idx: Ty, pat: Pat) Error!Str {
+    if (pat.count == null) return "_";
+    if (pat.tag == 0) return "[]";
+    const variants = c.types.items[type_idx].variants;
+    const elem_ty: ?Ty = if (variants.len > 1 and variants[1].len >= 1) variants[1][0] else null;
+    var elems: List(Str) = .empty;
+    var cur = pat;
+    while (cur.count != null and cur.tag == 1) {
+        const head_pat = if (cur.args.len > 0) cur.args[0] else Pat{};
+        const head_str = if (elem_ty) |et| try formatWitness(c, a, et, head_pat) else "_";
+        try elems.append(a, head_str);
+        cur = if (cur.args.len > 1) cur.args[1] else Pat{};
+    }
+    const items = try std.mem.join(a, ", ", elems.items);
+    if (cur.count != null and cur.tag == 0) return std.fmt.allocPrint(a, "[{s}]", .{items});
+    return std.fmt.allocPrint(a, "[{s}, .._]", .{items});
+}
+
+fn formatWitness(c: *Check, a: A, ty: Ty, pat: Pat) Error!Str {
+    if (pat.count == null) return "_";
+    const r = c.root(ty);
+    switch (c.nodes.items[r]) {
+        .result => |pair| {
+            const arg_pat = if (pat.args.len > 0) pat.args[0] else Pat{};
+            if (pat.tag == 0) return std.fmt.allocPrint(a, "Ok({s})", .{try formatWitness(c, a, pair[0], arg_pat)});
+            return std.fmt.allocPrint(a, "Error({s})", .{try formatWitness(c, a, pair[1], arg_pat)});
+        },
+        .named => |idx| {
+            if (idx == m.boolean) return if (pat.tag == 0) "False" else "True";
+            if (idx == m.nil) return "Nil";
+            const info = c.types.items[idx];
+            if (std.mem.startsWith(u8, info.name, "0closures.List") or eq(info.name, "List")) {
+                return formatListWitness(c, a, idx, pat);
+            }
+            if (std.mem.startsWith(u8, info.name, "0closures.Tuple$") or std.mem.startsWith(u8, info.name, "Tuple$")) {
+                const fields = if (info.variants.len > 0) info.variants[0] else &[_]Ty{};
+                var parts = try a.alloc(Str, fields.len);
+                for (fields, 0..) |ft, i| {
+                    const fp = if (i < pat.args.len) pat.args[i] else Pat{};
+                    parts[i] = try formatWitness(c, a, ft, fp);
+                }
+                return std.fmt.allocPrint(a, "#({s})", .{try std.mem.join(a, ", ", parts)});
+            }
+            const name = findVariantName(c, idx, pat.tag);
+            const fields = if (pat.tag < info.variants.len) info.variants[pat.tag] else &[_]Ty{};
+            if (fields.len == 0) return name;
+            var parts = try a.alloc(Str, fields.len);
+            for (fields, 0..) |ft, i| {
+                const fp = if (i < pat.args.len) pat.args[i] else Pat{};
+                parts[i] = try formatWitness(c, a, ft, fp);
+            }
+            return std.fmt.allocPrint(a, "{s}({s})", .{ name, try std.mem.join(a, ", ", parts) });
+        },
+        else => return "_",
+    }
 }
 
 fn symbol(a: A, mod: Str, name: Str) !Str {

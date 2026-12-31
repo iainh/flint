@@ -1,6 +1,7 @@
 import flint/bytes
 import flint/int
 import flint/list
+import flint/order
 import flint/process
 import flint/result
 import flint/string
@@ -182,7 +183,7 @@ fn classify_error_other(reason: String) -> Info {
 
 fn classify_error_names(reason: String) -> Info {
   case has(reason, "non-exhaustive case") {
-    True -> Info("non_exhaustive_case", "MISSING PATTERNS", "")
+    True -> Info("non_exhaustive_case", "MISSING PATTERNS", "Add arms for the missing patterns, or a catch-all '_' arm.")
     False -> case has(reason, "unreachable case arm") {
       True -> Info("unreachable_arm", "UNREACHABLE ARM", "")
       False -> case has(reason, "case guard") {
@@ -221,7 +222,7 @@ fn classify_error_tail(reason: String) -> Info {
             True -> Info("argument_mismatch", "ARGUMENT MISMATCH", argument_hint(reason))
             False -> case has(reason, "private ") {
               True -> Info("private_access", "PRIVATE ACCESS", "")
-              False -> case any_of(reason, ["unknown name", "unknown variable", "unknown function", "is not callable", "expected a constructor", "expected a function"]) {
+              False -> case any_of(reason, ["unknown name", "unknown variable", "unknown function", "unknown declaration", "is not callable", "expected a constructor", "expected a function"]) {
                 True -> Info("unknown_name", "UNKNOWN NAME", "")
                 False -> case any_of(reason, ["cyclic constant", "constant"]) {
                   True -> Info("constant_error", "CONSTANT ERROR", "")
@@ -634,6 +635,306 @@ fn write_type_diff(out: writer.Writer, reason: String, use_color: Bool) -> write
       }
     }
   }
+}
+
+pub fn with_hint(message: String, hint: String) -> String {
+  case hint {
+    "" -> message
+    _ -> message <> "\nHint: " <> hint
+  }
+}
+
+pub fn split_hint(body: String) -> #(String, String) {
+  case string.find(body, "\nHint: ") {
+    Error(_) -> #(body, "")
+    Ok(idx) -> {
+      let msg = result.unwrap(string.byte_slice(body, 0, idx), body)
+      let hint = result.unwrap(string.byte_slice(body, idx + 7, string.byte_length(body) - (idx + 7)), "")
+      #(msg, hint)
+    }
+  }
+}
+
+pub fn std_modules() -> List(String) {
+  [
+    "flint/args",
+    "flint/array",
+    "flint/bit_array",
+    "flint/bool",
+    "flint/bytes",
+    "flint/bytes_tree",
+    "flint/dict",
+    "flint/dynamic",
+    "flint/dynamic/decode",
+    "flint/float",
+    "flint/fs",
+    "flint/function",
+    "flint/int",
+    "flint/io",
+    "flint/list",
+    "flint/lookup",
+    "flint/option",
+    "flint/order",
+    "flint/pair",
+    "flint/path",
+    "flint/process",
+    "flint/result",
+    "flint/set",
+    "flint/string",
+    "flint/string_tree",
+    "flint/task",
+    "flint/uri",
+    "flint/writer",
+  ]
+}
+
+fn last_slash(data: bytes.Bytes, i: Int, end: Int, found: Int) -> Int {
+  case i >= end {
+    True -> found
+    False -> case bytes.get_or(data, i, -1) == 47 {
+      True -> last_slash(data, i + 1, end, i)
+      False -> last_slash(data, i + 1, end, found)
+    }
+  }
+}
+
+pub fn module_basename(path: String) -> String {
+  let data = bytes.from_string(path)
+  let end = bytes.length(data)
+  let slash = last_slash(data, 0, end, -1)
+  case slash < 0 {
+    True -> path
+    False -> result.unwrap(string.byte_slice(path, slash + 1, end - (slash + 1)), path)
+  }
+}
+
+pub fn std_module_for_alias(alias: String) -> Result(String, Nil) {
+  list.find(std_modules(), fn(mod) { module_basename(mod) == alias })
+}
+
+pub fn std_module_for_type(name: String) -> Result(String, Nil) {
+  case name {
+    "Option" -> Ok("flint/option")
+    "Order" -> Ok("flint/order")
+    "Dict" -> Ok("flint/dict")
+    "Set" -> Ok("flint/set")
+    "Bytes" -> Ok("flint/bytes")
+    "BytesTree" -> Ok("flint/bytes_tree")
+    "StringTree" -> Ok("flint/string_tree")
+    "Writer" -> Ok("flint/writer")
+    "Uri" -> Ok("flint/uri")
+    "Dynamic" -> Ok("flint/dynamic")
+    "Decoder" | "DecodeError" -> Ok("flint/dynamic/decode")
+    "Array" -> Ok("flint/array")
+    _ -> Error(Nil)
+  }
+}
+
+pub fn std_module_for_value(name: String) -> Result(String, Nil) {
+  case name {
+    "Some" | "None" -> Ok("flint/option")
+    "Lt" | "Eq" | "Gt" -> Ok("flint/order")
+    _ -> Error(Nil)
+  }
+}
+
+pub fn is_internal_name(name: String) -> Bool {
+  case name == "" {
+    True -> True
+    False -> {
+      let b0 = bytes.get_or(bytes.from_string(name), 0, -1)
+      b0 == 48 || b0 == 36 || b0 == 63 || b0 == 95 || has(name, "$") || string.starts_with(name, "0:")
+    }
+  }
+}
+
+pub fn max_edit_distance(len: Int) -> Int {
+  case len <= 1 {
+    True -> 0
+    False -> case len <= 4 {
+      True -> 1
+      False -> case len <= 8 {
+        True -> 2
+        False -> 3
+      }
+    }
+  }
+}
+
+fn ascii_lower(b: Int) -> Int {
+  case b >= 65 && b <= 90 {
+    True -> b + 32
+    False -> b
+  }
+}
+
+fn ascii_eql_ignore_case_at(da: bytes.Bytes, db: bytes.Bytes, i: Int, end: Int) -> Bool {
+  case i >= end {
+    True -> True
+    False -> case ascii_lower(bytes.get_or(da, i, -1)) == ascii_lower(bytes.get_or(db, i, -1)) {
+      True -> ascii_eql_ignore_case_at(da, db, i + 1, end)
+      False -> False
+    }
+  }
+}
+
+fn ascii_eql_ignore_case(a: String, b: String) -> Bool {
+  let da = bytes.from_string(a)
+  let db = bytes.from_string(b)
+  let na = bytes.length(da)
+  case na == bytes.length(db) {
+    False -> False
+    True -> ascii_eql_ignore_case_at(da, db, 0, na)
+  }
+}
+
+fn iota(i: Int, limit: Int, acc: List(Int)) -> List(Int) {
+  case i > limit {
+    True -> list.reverse(acc)
+    False -> iota(i + 1, limit, [i, ..acc])
+  }
+}
+
+fn last_int(xs: List(Int), fallback: Int) -> Int {
+  case xs {
+    [] -> fallback
+    [x] -> x
+    [_, ..rest] -> last_int(rest, fallback)
+  }
+}
+
+fn edit_cells(
+  db: bytes.Bytes,
+  m: Int,
+  i: Int,
+  j: Int,
+  ai: Int,
+  ai_prev: Int,
+  bj_prev: Int,
+  prev1: List(Int),
+  prev2: List(Int),
+  left: Int,
+  row_min: Int,
+  acc: List(Int),
+) -> #(List(Int), Int) {
+  case j >= m {
+    True -> #(list.reverse(acc), row_min)
+    False -> {
+      let bj = bytes.get_or(db, j, -1)
+      let #(p1_j, p1_j1, next_p1) = case prev1 {
+        [x, y, ..rest] -> #(x, y, [y, ..rest])
+        [x] -> #(x, x, [])
+        [] -> #(999, 999, [])
+      }
+      let #(p2_jm1, next_p2) = case i > 0 && j > 0 {
+        True -> case prev2 {
+          [x, ..rest] -> #(x, rest)
+          [] -> #(999, [])
+        }
+        False -> #(999, prev2)
+      }
+      let cost = case ai == bj { True -> 0 False -> 1 }
+      let b1 = int.min(p1_j1 + 1, left + 1)
+      let b2 = int.min(b1, p1_j + cost)
+      let best = case i > 0 && j > 0 && ai == bj_prev && ai_prev == bj {
+        True -> int.min(b2, p2_jm1 + 1)
+        False -> b2
+      }
+      edit_cells(db, m, i, j + 1, ai, ai_prev, bj, next_p1, next_p2, best, int.min(row_min, best), [best, ..acc])
+    }
+  }
+}
+
+fn edit_rows(
+  da: bytes.Bytes,
+  db: bytes.Bytes,
+  n: Int,
+  m: Int,
+  i: Int,
+  max_dist: Int,
+  prev2: List(Int),
+  prev1: List(Int),
+) -> Int {
+  case i >= n {
+    True -> last_int(prev1, max_dist + 1)
+    False -> {
+      let ai = bytes.get_or(da, i, -1)
+      let ai_prev = case i > 0 { True -> bytes.get_or(da, i - 1, -1) False -> -1 }
+      let start = i + 1
+      let #(curr, row_min) = edit_cells(db, m, i, 0, ai, ai_prev, -1, prev1, prev2, start, start, [start])
+      case row_min > max_dist {
+        True -> max_dist + 1
+        False -> edit_rows(da, db, n, m, i + 1, max_dist, prev1, curr)
+      }
+    }
+  }
+}
+
+pub fn edit_distance(a: String, b: String, max_dist: Int) -> Int {
+  case a == b {
+    True -> 0
+    False -> case max_dist == 0 {
+      True -> 1
+      False -> {
+        let da = bytes.from_string(a)
+        let db = bytes.from_string(b)
+        let n = bytes.length(da)
+        let m = bytes.length(db)
+        let diff = case n > m { True -> n - m False -> m - n }
+        case diff > max_dist || n > 128 || m > 128 {
+          True -> max_dist + 1
+          False -> edit_rows(da, db, n, m, 0, max_dist, [], iota(0, m, []))
+        }
+      }
+    }
+  }
+}
+
+pub type BestMatch {
+  BestMatch(target: String, limit: Int, name: String, score: Int)
+}
+
+pub fn best_match_new(target: String) -> BestMatch {
+  BestMatch(target, max_edit_distance(string.byte_length(target)), "", 1000000)
+}
+
+pub fn best_match_consider(state: BestMatch, candidate: String) -> BestMatch {
+  let BestMatch(target, limit, best_name, best_score) = state
+  case is_internal_name(candidate) || target == candidate {
+    True -> state
+    False -> {
+      let score = case ascii_eql_ignore_case(target, candidate) {
+        True -> 1
+        False -> case limit == 0 {
+          True -> 1000000
+          False -> {
+            let d = edit_distance(target, candidate, limit)
+            case d > limit {
+              True -> 1000000
+              False -> d * 2
+            }
+          }
+        }
+      }
+      case score < best_score || (score == best_score && score < 1000000 && string.compare(candidate, best_name) == order.Lt) {
+        True -> BestMatch(target, limit, candidate, score)
+        False -> state
+      }
+    }
+  }
+}
+
+pub fn best_match_result(state: BestMatch) -> Result(String, Nil) {
+  let BestMatch(_, _, name, _) = state
+  case name {
+    "" -> Error(Nil)
+    _ -> Ok(name)
+  }
+}
+
+pub fn best_match(target: String, candidates: List(String)) -> Result(String, Nil) {
+  let final = list.fold(candidates, best_match_new(target), best_match_consider)
+  best_match_result(final)
 }
 
 pub fn resolve_entry(entry: Entry) -> Entry {

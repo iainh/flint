@@ -1,5 +1,6 @@
 const std = @import("std");
 const m = @import("model.zig");
+const diag = @import("diagnostics.zig");
 const parser = @import("parser.zig");
 const Allocator = std.mem.Allocator;
 const Str = m.Str;
@@ -211,13 +212,33 @@ pub const Snapshot = struct {
 };
 
 const State = enum { new, visiting, done };
+fn suggestModule(a: Allocator, ids: *const std.StringHashMap(usize), name: Str) !Str {
+    const std_candidate = try std.fmt.allocPrint(a, "flint/{s}", .{name});
+    if (ids.contains(std_candidate)) {
+        return std.fmt.allocPrint(a, "Did you mean '{s}'?", .{std_candidate});
+    }
+    var best = diag.BestMatch.init(name);
+    var it = ids.keyIterator();
+    while (it.next()) |key| {
+        if (eql(u8, key.*, "flint/builtin")) continue;
+        best.consider(key.*);
+    }
+    if (best.result()) |suggestion| {
+        return std.fmt.allocPrint(a, "Did you mean '{s}'?", .{suggestion});
+    }
+    return "";
+}
+
 fn visit(d: *m.Diagnostic, modules: []const m.Module, ids: *const std.StringHashMap(usize), states: []State, path: *std.ArrayList(Str), i: usize) !void {
     if (states[i] == .done) return;
     states[i] = .visiting;
     try path.append(d.allocator, modules[i].name);
     defer _ = path.pop();
     for (modules[i].imports) |imp| {
-        const id = ids.get(imp.name) orelse return d.fail(imp.loc, "unknown module '{s}'", .{imp.name});
+        const id = ids.get(imp.name) orelse {
+            const hint = try suggestModule(d.allocator, ids, imp.name);
+            return d.failWith(imp.loc, "", hint, "unknown module '{s}'", .{imp.name});
+        };
         if (id == modules.len) continue;
         if (states[id] == .visiting) return d.fail(imp.loc, "import cycle: {s} -> {s}", .{ try std.mem.join(d.allocator, " -> ", path.items), imp.name });
         try visit(d, modules, ids, states, path, id);

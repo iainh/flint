@@ -1,10 +1,12 @@
 import actions
+import coverage
 import editor
 import flint/bytes
 import flint/dict
 import flint/int
 import flint/list
 import flint/path
+import flint/result
 import flint/set
 import flint/string
 import headers
@@ -194,8 +196,117 @@ fn stub(ctx: Context, ts: lexer.Cursor, name: String, n: Int, is_type: Bool, res
   } }
 }
 
-fn tag(p: syntax.Pattern) -> String {
-  case p { syntax.PName(_, n) -> n syntax.Constructor(_, n, _) -> n _ -> "" }
+type QuickVariant { QuickVariant(String, List(QuickType)) }
+
+type QuickType {
+  QUnknown
+  QBool
+  QNil
+  QResult(QuickType, QuickType)
+  QList(QuickType)
+  QTuple(List(QuickType))
+  QCustom(List(QuickVariant))
+}
+
+fn merge_quick_list(xs: List(QuickType), ys: List(QuickType), acc: List(QuickType)) -> List(QuickType) {
+  case xs, ys {
+    [a, ..ar], [b, ..br] -> merge_quick_list(ar, br, [merge_quick(a, b), ..acc])
+    _, _ -> list.reverse(acc)
+  }
+}
+
+fn merge_quick_variants(xs: List(QuickVariant), ys: List(QuickVariant), acc: List(QuickVariant)) -> List(QuickVariant) {
+  case xs, ys {
+    [QuickVariant(n, fa), ..ar], [QuickVariant(_, fb), ..br] ->
+      merge_quick_variants(ar, br, [QuickVariant(n, merge_quick_list(fa, fb, [])), ..acc])
+    _, _ -> list.reverse(acc)
+  }
+}
+
+fn merge_quick(x: QuickType, y: QuickType) -> QuickType {
+  case x, y {
+    QUnknown, _ -> y
+    _, QUnknown -> x
+    QResult(a, b), QResult(c, d) -> QResult(merge_quick(a, c), merge_quick(b, d))
+    QList(a), QList(b) -> QList(merge_quick(a, b))
+    QTuple(xs), QTuple(ys) -> case headers.length(xs) == headers.length(ys) {
+      True -> QTuple(merge_quick_list(xs, ys, []))
+      False -> x
+    }
+    QCustom(xs), QCustom(ys) -> case headers.length(xs) == headers.length(ys) {
+      True -> QCustom(merge_quick_variants(xs, ys, []))
+      False -> x
+    }
+    _, _ -> x
+  }
+}
+
+fn format_quick_fields(ts: List(QuickType), ps: List(coverage.Shape), acc: List(String)) -> String {
+  case ts {
+    [] -> lsp_query.separated(list.reverse(acc), ", ")
+    [t, ..tr] -> {
+      let #(p, pr) = case ps {
+        [head, ..rest] -> #(head, rest)
+        [] -> #(coverage.Any, [])
+      }
+      format_quick_fields(tr, pr, [format_quick_witness(t, p), ..acc])
+    }
+  }
+}
+
+fn format_quick_list(elem: QuickType, shape: coverage.Shape, acc: List(String)) -> String {
+  case shape {
+    coverage.Tag(1, _, args) -> {
+      let #(h, t) = case args {
+        [x, y, .._] -> #(x, y)
+        [x] -> #(x, coverage.Any)
+        [] -> #(coverage.Any, coverage.Any)
+      }
+      format_quick_list(elem, t, [format_quick_witness(elem, h), ..acc])
+    }
+    coverage.Tag(0, _, _) -> actions.join(["[", lsp_query.separated(list.reverse(acc), ", "), "]"])
+    _ -> actions.join(["[", lsp_query.separated(list.reverse(acc), ", "), ", .._]"])
+  }
+}
+
+fn nth_variant(vs: List(QuickVariant), i: Int) -> Result(QuickVariant, Nil) {
+  case vs, i {
+    [], _ -> Error(Nil)
+    [v, .._], 0 -> Ok(v)
+    [_, ..rest], _ -> nth_variant(rest, i - 1)
+  }
+}
+
+fn format_quick_witness(ty: QuickType, shape: coverage.Shape) -> String {
+  case shape {
+    coverage.Any -> "_"
+    coverage.Number(n) -> int.to_string(n)
+    coverage.Text(s, _) -> actions.join(["\"", s, "\""])
+    coverage.Tag(idx, _, args) -> case ty {
+      QBool -> case idx { 0 -> "False" _ -> "True" }
+      QNil -> "Nil"
+      QResult(ok_t, err_t) -> {
+        let arg = case args { [p, .._] -> p [] -> coverage.Any }
+        case idx {
+          0 -> actions.join(["Ok(", format_quick_witness(ok_t, arg), ")"])
+          _ -> actions.join(["Error(", format_quick_witness(err_t, arg), ")"])
+        }
+      }
+      QList(elem_t) -> case idx {
+        0 -> "[]"
+        _ -> format_quick_list(elem_t, shape, [])
+      }
+      QTuple(ts) -> actions.join(["#(", format_quick_fields(ts, args, []), ")"])
+      QCustom(vs) -> case nth_variant(vs, idx) {
+        Error(_) -> "_"
+        Ok(QuickVariant(name, fields)) -> case fields {
+          [] -> name
+          _ -> actions.join([name, "(", format_quick_fields(fields, args, []), ")"])
+        }
+      }
+      QUnknown -> "_"
+    }
+  }
 }
 
 fn binding(p: syntax.Pattern) -> Bool {
@@ -205,59 +316,136 @@ fn binding(p: syntax.Pattern) -> Bool {
   }
 }
 
-fn simple(p: syntax.Pattern) -> Bool {
-  case p {
-    syntax.Constructor(_, _, args) -> list.fold(args, True, fn(ok, arg) { case ok { True -> binding(arg) False -> False } })
-    _ -> case binding(p) { True -> False False -> True }
+fn quick_args(ctx: Context, xs: List(syntax.Pattern), pats: List(coverage.Shape), tys: List(QuickType)) -> Result(#(List(coverage.Shape), List(QuickType)), Nil) {
+  case xs {
+    [] -> Ok(#(list.reverse(pats), list.reverse(tys)))
+    [x, ..rest] -> {
+      use #(p, t) <- result.try(pattern_shape(ctx, x))
+      quick_args(ctx, rest, [p, ..pats], [t, ..tys])
+    }
   }
 }
 
-fn variants(ctx: Context, first: String, seen: List(String)) -> List(String) {
+fn has_special_pattern(xs: List(syntax.Pattern)) -> Bool {
+  list.any(xs, fn(p) {
+    case p {
+      syntax.Constructor(_, "Rest$", _) | syntax.Constructor(_, "Label$", _) -> True
+      _ -> False
+    }
+  })
+}
+
+fn lookup_quick_ctor(ctx: Context, name: String, sub_pats: List(coverage.Shape), sub_tys: List(QuickType)) -> Result(#(coverage.Shape, QuickType), Nil) {
   case ctx { Context(_, _, syntax.Module(owner, imports, _, _, _), modules, _) -> {
-    let parts = string.split(first, ".")
+    let parts = string.split(name, ".")
     let target = case parts { [alias, _] -> imported(imports, alias) _ -> owner }
     let prefix = case parts { [alias, _] -> string.append(alias, ".") _ -> "" }
-    list.fold(modules, [], fn(out, m) { case m { syntax.Module(id, _, data, _, _) -> case target == id {
-      False -> out
-      True -> list.fold(data, out, fn(items, d) { case d { syntax.Data(_, _, syntax.TypeInfo(public, hidden, _), _, vs, _) -> {
-        let names = list.map(vs, fn(v) { case v { syntax.Variant(_, n, _, _, _) -> string.append(prefix, n) } })
-        let visible = target == owner || public && !hidden
-        case case visible { True -> has(names, first) False -> False } {
-          False -> items
-          True -> list.fold_right(vs, items, fn(xs, v) { case v { syntax.Variant(_, n, fields, _, _) -> {
-            let name = string.append(prefix, n)
-            case has(seen, name) {
-              True -> xs
-              False -> case fields {
-                [] -> [name, ..xs]
-                _ -> [actions.join([name, "(", lsp_query.separated(list.map(fields, fn(_) { "_" }), ", "), ")"]), ..xs]
+    let count_args = headers.length(sub_tys)
+    list.fold(modules, Error(Nil), fn(found, m) {
+      case found {
+        Ok(_) -> found
+        Error(_) -> case m {
+          syntax.Module(id, _, data, _, _) if id == target ->
+            list.fold(data, Error(Nil), fn(acc, d) {
+              case acc {
+                Ok(_) -> acc
+                Error(_) -> case d {
+                  syntax.Data(_, _, syntax.TypeInfo(public, hidden, _), _, vs, _) if target == owner || public && !hidden -> {
+                    let #(matched, variants, total) = list.fold(vs, #(-1, [], 0), fn(st, v) {
+                      let #(hit, qvs, idx) = st
+                      let syntax.Variant(_, vn, fields, _, _) = v
+                      let vname = string.append(prefix, vn)
+                      case vname == name && headers.length(fields) == count_args {
+                        True -> #(idx, [QuickVariant(vname, sub_tys), ..qvs], idx + 1)
+                        False -> #(hit, [QuickVariant(vname, list.map(fields, fn(_) { QUnknown })), ..qvs], idx + 1)
+                      }
+                    })
+                    case matched >= 0 {
+                      True -> Ok(#(coverage.Tag(matched, total, sub_pats), QCustom(list.reverse(variants))))
+                      False -> Error(Nil)
+                    }
+                  }
+                  _ -> Error(Nil)
+                }
               }
-            }
-          } } })
+            })
+          _ -> Error(Nil)
         }
-      } } })
-    } } })
+      }
+    })
   } }
 }
 
-fn patterns(ctx: Context, arms: List(syntax.Arm)) -> List(String) {
-  let ok = list.fold(arms, True, fn(valid, arm) { case valid { False -> False True -> case arm { syntax.Arm(p, _, _) -> simple(p) } } })
-  let seen = list.map(arms, fn(arm) { case arm { syntax.Arm(p, _, _) -> tag(p) } })
-  case ok {
-    False -> []
-    True -> case seen {
-      [] -> []
-      [first, .._] -> case first {
-        "True" -> case has(seen, "False") { True -> [] False -> ["False"] }
-        "False" -> case has(seen, "True") { True -> [] False -> ["True"] }
-        "Ok" -> case has(seen, "Error") { True -> [] False -> ["Error(_)"] }
-        "Error" -> case has(seen, "Ok") { True -> [] False -> ["Ok(_)"] }
-        "List$Nil" -> case has(seen, "List$Cons") { True -> [] False -> ["[_, .._]"] }
-        "List$Cons" -> case has(seen, "List$Nil") { True -> [] False -> ["[]"] }
-        "" -> ["_"]
-        _ -> variants(ctx, first, seen)
+fn ctor_shape(ctx: Context, name: String, args: List(syntax.Pattern)) -> Result(#(coverage.Shape, QuickType), Nil) {
+  case has_special_pattern(args) {
+    True -> Error(Nil)
+    False -> {
+      use #(sub_pats, sub_tys) <- result.try(quick_args(ctx, args, [], []))
+      case name, sub_tys {
+        "Ok", [ok_t] -> Ok(#(coverage.Tag(0, 2, sub_pats), QResult(ok_t, QUnknown)))
+        "Error", [err_t] -> Ok(#(coverage.Tag(1, 2, sub_pats), QResult(QUnknown, err_t)))
+        "List$Nil", [] -> Ok(#(coverage.Tag(0, 2, []), QList(QUnknown)))
+        "List$Cons", [elem_t, tail_t] -> {
+          let list_ty = case tail_t {
+            QList(_) -> merge_quick(QList(elem_t), tail_t)
+            _ -> QList(elem_t)
+          }
+          Ok(#(coverage.Tag(1, 2, sub_pats), list_ty))
+        }
+        _, _ -> case string.starts_with(name, "Tuple$") {
+          True -> Ok(#(coverage.Tag(0, 1, sub_pats), QTuple(sub_tys)))
+          False -> lookup_quick_ctor(ctx, name, sub_pats, sub_tys)
+        }
       }
     }
+  }
+}
+
+fn pattern_shape(ctx: Context, p: syntax.Pattern) -> Result(#(coverage.Shape, QuickType), Nil) {
+  case p {
+    syntax.PInt(_, n) -> Ok(#(coverage.Number(n), QUnknown))
+    syntax.PFloat(_, bits) -> Ok(#(coverage.Number(bits), QUnknown))
+    syntax.PString(_, s) -> Ok(#(coverage.Text(s, False), QUnknown))
+    syntax.Segment(_, _, _, _, _) -> Error(Nil)
+    syntax.PName(_, n) -> case binding(p) {
+      True -> Ok(#(coverage.Any, QUnknown))
+      False -> case n {
+        "False" -> Ok(#(coverage.Tag(0, 2, []), QBool))
+        "True" -> Ok(#(coverage.Tag(1, 2, []), QBool))
+        "Nil" -> Ok(#(coverage.Any, QNil))
+        _ -> ctor_shape(ctx, n, [])
+      }
+    }
+    syntax.Constructor(_, "Bits$", _) -> Error(Nil)
+    syntax.Constructor(_, "Alias$", [inner, .._]) -> pattern_shape(ctx, inner)
+    syntax.Constructor(_, "Prefix$", [syntax.PString(_, s), .._]) -> Ok(#(coverage.Text(s, True), QUnknown))
+    syntax.Constructor(_, name, args) -> ctor_shape(ctx, name, args)
+  }
+}
+
+fn collect_quick_arms(ctx: Context, arms: List(syntax.Arm), rows: List(List(coverage.Shape)), ty: QuickType) -> Result(#(List(List(coverage.Shape)), QuickType), Nil) {
+  case arms {
+    [] -> Ok(#(list.reverse(rows), ty))
+    [syntax.Arm(p, body, _), ..rest] -> {
+      use #(shape, arm_ty) <- result.try(pattern_shape(ctx, p))
+      let merged = merge_quick(ty, arm_ty)
+      let guarded = case body {
+        syntax.Block(_, syntax.Bind(_, "guard$", _, _, _)) -> True
+        _ -> False
+      }
+      let next_rows = case guarded {
+        True -> rows
+        False -> [[shape], ..rows]
+      }
+      collect_quick_arms(ctx, rest, next_rows, merged)
+    }
+  }
+}
+
+fn patterns(ctx: Context, arms: List(syntax.Arm)) -> List(String) {
+  case collect_quick_arms(ctx, arms, [], QUnknown) {
+    Error(_) -> []
+    Ok(#(rows, ty)) -> list.map(coverage.missing(rows, 16), fn(shape) { format_quick_witness(ty, shape) })
   }
 }
 

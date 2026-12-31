@@ -177,7 +177,7 @@ pub fn classify(reason: Str, severity: Severity, deprecated: bool) Info {
         contains(reason, "equality is not defined") or contains(reason, "equality schema"))
         return .{ .code = "type_mismatch", .title = "TYPE MISMATCH", .hint = typeHint(reason) };
     if (contains(reason, "non-exhaustive case"))
-        return .{ .code = "non_exhaustive_case", .title = "MISSING PATTERNS" };
+        return .{ .code = "non_exhaustive_case", .title = "MISSING PATTERNS", .hint = "Add arms for the missing patterns, or a catch-all '_' arm." };
     if (contains(reason, "unreachable case arm"))
         return .{ .code = "unreachable_arm", .title = "UNREACHABLE ARM" };
     if (contains(reason, "case guard"))
@@ -211,8 +211,9 @@ pub fn classify(reason: Str, severity: Severity, deprecated: bool) Info {
     if (contains(reason, "private "))
         return .{ .code = "private_access", .title = "PRIVATE ACCESS" };
     if (contains(reason, "unknown name") or contains(reason, "unknown variable") or
-        contains(reason, "unknown function") or contains(reason, "is not callable") or
-        contains(reason, "expected a constructor") or contains(reason, "expected a function"))
+        contains(reason, "unknown function") or contains(reason, "unknown declaration") or
+        contains(reason, "is not callable") or contains(reason, "expected a constructor") or
+        contains(reason, "expected a function"))
         return .{ .code = "unknown_name", .title = "UNKNOWN NAME" };
     if (contains(reason, "cyclic constant") or contains(reason, "constant"))
         return .{ .code = "constant_error", .title = "CONSTANT ERROR" };
@@ -519,6 +520,156 @@ fn writeTypeDiff(a: Allocator, w: *std.Io.Writer, reason: Str, use_color: bool) 
     try writeDiffLine(w, "Expected:", tm.expected, exp_mask, "\x1b[36m", use_color);
     try writeDiffLine(w, "Found:   ", tm.actual, act_mask, "\x1b[1;31m", use_color);
 }
+
+pub const std_modules = [_]Str{
+    "flint/args",
+    "flint/array",
+    "flint/bit_array",
+    "flint/bool",
+    "flint/bytes",
+    "flint/bytes_tree",
+    "flint/dict",
+    "flint/dynamic",
+    "flint/dynamic/decode",
+    "flint/float",
+    "flint/fs",
+    "flint/function",
+    "flint/int",
+    "flint/io",
+    "flint/list",
+    "flint/lookup",
+    "flint/option",
+    "flint/order",
+    "flint/pair",
+    "flint/path",
+    "flint/process",
+    "flint/result",
+    "flint/set",
+    "flint/string",
+    "flint/string_tree",
+    "flint/task",
+    "flint/uri",
+    "flint/writer",
+};
+
+pub fn moduleBasename(path: Str) Str {
+    return if (std.mem.findScalarLast(u8, path, '/')) |slash| path[slash + 1 ..] else path;
+}
+
+pub fn stdModuleForAlias(alias: Str) ?Str {
+    for (std_modules) |mod| {
+        if (eql(u8, moduleBasename(mod), alias)) return mod;
+    }
+    return null;
+}
+
+pub fn stdModuleForType(name: Str) ?Str {
+    if (eql(u8, name, "Option")) return "flint/option";
+    if (eql(u8, name, "Order")) return "flint/order";
+    if (eql(u8, name, "Dict")) return "flint/dict";
+    if (eql(u8, name, "Set")) return "flint/set";
+    if (eql(u8, name, "Bytes")) return "flint/bytes";
+    if (eql(u8, name, "BytesTree")) return "flint/bytes_tree";
+    if (eql(u8, name, "StringTree")) return "flint/string_tree";
+    if (eql(u8, name, "Writer")) return "flint/writer";
+    if (eql(u8, name, "Uri")) return "flint/uri";
+    if (eql(u8, name, "Dynamic")) return "flint/dynamic";
+    if (eql(u8, name, "Decoder") or eql(u8, name, "DecodeError")) return "flint/dynamic/decode";
+    if (eql(u8, name, "Array")) return "flint/array";
+    return null;
+}
+
+pub fn stdModuleForValue(name: Str) ?Str {
+    if (eql(u8, name, "Some") or eql(u8, name, "None")) return "flint/option";
+    if (eql(u8, name, "Lt") or eql(u8, name, "Eq") or eql(u8, name, "Gt")) return "flint/order";
+    return null;
+}
+
+pub fn isInternalName(name: Str) bool {
+    if (name.len == 0) return true;
+    if (name[0] == '0' or name[0] == '$' or name[0] == '?' or name[0] == '_') return true;
+    if (std.mem.findScalar(u8, name, '$') != null) return true;
+    if (startsWith(u8, name, "0:")) return true;
+    return false;
+}
+
+pub fn maxEditDistance(len: usize) usize {
+    if (len <= 1) return 0;
+    if (len <= 4) return 1;
+    if (len <= 8) return 2;
+    return 3;
+}
+
+fn asciiEqlIgnoreCase(a: Str, b: Str) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
+    }
+    return true;
+}
+
+/// Bounded Damerau-Levenshtein (optimal string alignment) distance.
+/// Returns `max_dist + 1` when the distance exceeds `max_dist`.
+pub fn editDistance(a: Str, b: Str, max_dist: usize) usize {
+    if (eql(u8, a, b)) return 0;
+    if (max_dist == 0) return 1;
+    const diff = if (a.len > b.len) a.len - b.len else b.len - a.len;
+    if (diff > max_dist) return max_dist + 1;
+    if (a.len > 128 or b.len > 128) return max_dist + 1;
+    var prev2: [129]usize = undefined;
+    var prev1: [129]usize = undefined;
+    var curr: [129]usize = undefined;
+    for (0..b.len + 1) |j| prev1[j] = j;
+    for (0..a.len) |i| {
+        curr[0] = i + 1;
+        var row_min = curr[0];
+        for (0..b.len) |j| {
+            const cost: usize = if (a[i] == b[j]) 0 else 1;
+            var best = @min(prev1[j + 1] + 1, curr[j] + 1);
+            best = @min(best, prev1[j] + cost);
+            if (i > 0 and j > 0 and a[i] == b[j - 1] and a[i - 1] == b[j]) {
+                best = @min(best, prev2[j - 1] + 1);
+            }
+            curr[j + 1] = best;
+            if (best < row_min) row_min = best;
+        }
+        if (row_min > max_dist) return max_dist + 1;
+        @memcpy(prev2[0 .. b.len + 1], prev1[0 .. b.len + 1]);
+        @memcpy(prev1[0 .. b.len + 1], curr[0 .. b.len + 1]);
+    }
+    return prev1[b.len];
+}
+
+pub const BestMatch = struct {
+    target: Str,
+    limit: usize,
+    name: Str = "",
+    score: usize = std.math.maxInt(usize),
+
+    pub fn init(target: Str) BestMatch {
+        return .{ .target = target, .limit = maxEditDistance(target.len) };
+    }
+
+    pub fn consider(self: *BestMatch, candidate: Str) void {
+        if (isInternalName(candidate) or eql(u8, self.target, candidate)) return;
+        const score: usize = if (asciiEqlIgnoreCase(self.target, candidate))
+            1
+        else blk: {
+            if (self.limit == 0) return;
+            const d = editDistance(self.target, candidate, self.limit);
+            if (d > self.limit) return;
+            break :blk d * 2;
+        };
+        if (score < self.score or (score == self.score and std.mem.order(u8, candidate, self.name) == .lt)) {
+            self.score = score;
+            self.name = candidate;
+        }
+    }
+
+    pub fn result(self: BestMatch) ?Str {
+        return if (self.name.len > 0) self.name else null;
+    }
+};
 
 pub fn stripPrefix(message: Str, loc: ?m.Loc) Str {
     const at = loc orelse return message;
@@ -957,4 +1108,24 @@ test "render highlights innermost differing type and emits targeted hints" {
 
     const zero_fn = classify("type mismatch in return value of 'main': expected Int, got fn() -> Int", .@"error", false);
     try std.testing.expect(contains(zero_fn.hint, "Add '()'"));
+}
+
+test "editDistance and BestMatch handle transpositions, casing, thresholds, and tie-breaking" {
+    try std.testing.expectEqual(@as(usize, 1), editDistance("totla", "total", 2));
+    try std.testing.expectEqual(@as(usize, 1), editDistance("flint/stirng", "flint/string", 3));
+    try std.testing.expectEqual(@as(usize, 3), editDistance("abc", "xyz", 2));
+
+    var match = BestMatch.init("true");
+    match.consider("tree");
+    match.consider("True");
+    try std.testing.expectEqualStrings("True", match.result().?);
+
+    var tied = BestMatch.init("bar");
+    tied.consider("car");
+    tied.consider("bat");
+    try std.testing.expectEqualStrings("bat", tied.result().?);
+
+    var skipped = BestMatch.init("x");
+    skipped.consider("y");
+    try std.testing.expect(skipped.result() == null);
 }

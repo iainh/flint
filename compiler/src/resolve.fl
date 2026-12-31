@@ -1,3 +1,4 @@
+import diagnostics
 import flint/bytes
 import flint/dict
 import flint/list
@@ -48,6 +49,25 @@ fn externals(libs: List(Library), index: Dict(String, State)) -> Result(Dict(Str
   }
 }
 
+fn suggest_module(index: Dict(String, State), name: String) -> String {
+  let std_candidate = "flint/" <> name
+  case dict.get(index, std_candidate) {
+    Ok(_) -> "Did you mean '" <> std_candidate <> "'?"
+    Error(_) -> {
+      let best = dict.fold(index, diagnostics.best_match_new(name), fn(acc, key, _) {
+        case key {
+          "flint/builtin" -> acc
+          _ -> diagnostics.best_match_consider(acc, key)
+        }
+      })
+      case diagnostics.best_match_result(best) {
+        Ok(suggestion) -> "Did you mean '" <> suggestion <> "'?"
+        Error(_) -> ""
+      }
+    }
+  }
+}
+
 // Each frame saves the unvisited imports. Keep the whole stack for a back
 // edge, even above the cycle itself.
 fn visit(roots: List(syntax.Module), stack: List(Frame), index: Dict(String, State)) -> Result(Nil, String) {
@@ -63,7 +83,7 @@ fn visit(roots: List(syntax.Module), stack: List(Frame), index: Dict(String, Sta
     [Frame(owner, [syntax.Import(at, name, _, _), ..tail]), ..parents] -> {
       let resume = [Frame(owner, tail), ..parents]
       case dict.get(index, name) {
-        Error(_) -> Error(source_error(owner, syntax.line(at), syntax.column(at), "unknown module '" |> string.append(name) |> string.append("'")))
+        Error(_) -> Error(source_error(owner, syntax.line(at), syntax.column(at), diagnostics.with_hint("unknown module '" <> name <> "'", suggest_module(index, name))))
         Ok(Visiting) -> {
           let path = list.fold(stack, name, fn(suffix, frame) {
             case frame { Frame(part, _) -> part |> string.append(" -> ") |> string.append(suffix) }

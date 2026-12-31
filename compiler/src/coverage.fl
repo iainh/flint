@@ -70,3 +70,130 @@ pub fn covers(rows: List(List(Shape)), target: List(Shape)) -> Bool {
     }
   }
 }
+
+fn repeat_any(n: Int, acc: List(Shape)) -> List(Shape) {
+  case n <= 0 {
+    True -> acc
+    False -> repeat_any(n - 1, [Any, ..acc])
+  }
+}
+
+fn count_positive(rows: List(List(Shape))) -> Int {
+  case rows {
+    [] -> 0
+    [[Tag(_, n, _), .._], .._] if n > 0 -> n
+    [_, ..rest] -> count_positive(rest)
+  }
+}
+
+fn shape_len(xs: List(Shape), acc: Int) -> Int {
+  case xs {
+    [] -> acc
+    [_, ..rest] -> shape_len(rest, acc + 1)
+  }
+}
+
+fn row_len(xs: List(List(Shape)), acc: Int) -> Int {
+  case xs {
+    [] -> acc
+    [_, ..rest] -> row_len(rest, acc + 1)
+  }
+}
+
+fn find_tag_arity(rows: List(List(Shape)), tag: Int) -> Result(Int, Nil) {
+  case rows {
+    [] -> Error(Nil)
+    [[Tag(i, n, args), .._], ..rest] -> case n > 0 && i == tag {
+      True -> Ok(shape_len(args, 0))
+      False -> find_tag_arity(rest, tag)
+    }
+    [_, ..rest] -> find_tag_arity(rest, tag)
+  }
+}
+
+fn default_tails(rows: List(List(Shape))) -> List(List(Shape)) {
+  list.reverse(list.fold(rows, [], fn(acc, row) {
+    case row {
+      [Any, ..rest] -> [rest, ..acc]
+      _ -> acc
+    }
+  }))
+}
+
+fn specialize_rows(rows: List(List(Shape)), tag: Int, arity: Int) -> List(List(Shape)) {
+  let wild = repeat_any(arity, [])
+  list.reverse(list.fold(rows, [], fn(acc, row) {
+    case row {
+      [Any, ..rest] -> [prepend(wild, rest), ..acc]
+      [Tag(i, n, xs), ..rest] if n > 0 && i == tag -> [prepend(xs, rest), ..acc]
+      _ -> acc
+    }
+  }))
+}
+
+fn split_at(xs: List(Shape), n: Int, acc: List(Shape)) -> #(List(Shape), List(Shape)) {
+  case n <= 0, xs {
+    True, _ | _, [] -> #(list.reverse(acc), xs)
+    False, [x, ..rest] -> split_at(rest, n - 1, [x, ..acc])
+  }
+}
+
+fn take_rows(xs: List(List(Shape)), limit: Int, acc: List(List(Shape))) -> List(List(Shape)) {
+  case limit <= 0, xs {
+    True, _ | _, [] -> list.reverse(acc)
+    False, [x, ..rest] -> take_rows(rest, limit - 1, [x, ..acc])
+  }
+}
+
+fn witness_tags(rows: List(List(Shape)), tag: Int, total: Int, cols: Int, limit: Int, acc: List(List(Shape))) -> List(List(Shape)) {
+  let have = row_len(acc, 0)
+  case tag >= total || have >= limit {
+    True -> take_rows(list.reverse(acc), limit, [])
+    False -> {
+      let rem = limit - have
+      let more = case find_tag_arity(rows, tag) {
+        Error(_) -> {
+          let tails = witnesses(default_tails(rows), cols - 1, rem)
+          list.map(tails, fn(tail) { [Tag(tag, total, []), ..tail] })
+        }
+        Ok(arity) -> {
+          let nested = witnesses(specialize_rows(rows, tag, arity), arity + cols - 1, rem)
+          list.map(nested, fn(w) {
+            let #(args, tail) = split_at(w, arity, [])
+            [Tag(tag, total, args), ..tail]
+          })
+        }
+      }
+      let next_acc = list.fold(more, acc, fn(out, item) { [item, ..out] })
+      witness_tags(rows, tag + 1, total, cols, limit, next_acc)
+    }
+  }
+}
+
+fn witnesses(rows: List(List(Shape)), cols: Int, limit: Int) -> List(List(Shape)) {
+  case limit <= 0 {
+    True -> []
+    False -> case rows {
+      [] -> [repeat_any(cols, [])]
+      _ -> case cols <= 0 || list.any(rows, defaults) {
+        True -> []
+        False -> {
+          let total = count_positive(rows)
+          case total > 0 {
+            True -> witness_tags(rows, 0, total, cols, limit, [])
+            False -> list.map(witnesses(default_tails(rows), cols - 1, limit), fn(tail) { [Any, ..tail] })
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn missing(rows: List(List(Shape)), limit: Int) -> List(Shape) {
+  list.filter_map(witnesses(rows, 1, limit), fn(row) {
+    case row {
+      [head, .._] -> Ok(head)
+      [] -> Error(Nil)
+    }
+  })
+}

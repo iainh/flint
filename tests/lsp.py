@@ -207,6 +207,9 @@ class LanguageServer(unittest.TestCase):
             ('pub fn main() -> Int { price.tax() }', 'tax', 'Import price', 'import price'),
             ('import flint/list\npub fn main() -> Int { 0 }', 'list', 'Remove unused import flint/list', ''),
             ('pub fn main() -> Int { case True { True -> 3 } }', 'case', 'Add missing case arms', 'False ->'),
+            ('fn f(x: Result(Bool, Int)) -> Int { case x { Ok(True) -> 0 Error(_) -> 1 } }\npub fn main() -> Int { f(Ok(True)) }', 'case', 'Add missing case arms', 'Ok(False) ->'),
+            ('type Pair { Pair(Bool, Bool) }\nfn f(p: Pair) -> Int { case p { Pair(True, True) -> 1 Pair(False, False) -> 2 } }\npub fn main() -> Int { f(Pair(True, True)) }', 'case', 'Add missing case arms', 'Pair(False, True) -> 0  Pair(True, False) -> 0'),
+            ('fn f(xs: List(Int)) -> Int { case xs { [x] -> x } }\npub fn main() -> Int { f([]) }', 'case', 'Add missing case arms', '[] -> 0  [_, _, .._] -> 0'),
             ('pub fn main() -> Int { missing(2) }', 'missing', 'Create function missing', 'fn missing('),
             ('fn read(t: Thing) -> Int { 1 }\npub fn main() -> Int { 0 }', 'Thing', 'Create type Thing', 'type Thing'),
         ]

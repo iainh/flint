@@ -225,8 +225,8 @@ fn finish(project: Project, changed: String, report: editor.Report, enabled: Boo
               join([",\"relatedInformation\":[{\"location\":", lsp_query.location(uri, s), ",\"message\":\"First declared here\"}]"])
             }
           }
-          let clean = diagnostics.strip_prefix(reason)
-          let entry = diagnostics.resolve_entry(diagnostics.Entry("", "", diagnostics.ErrorSeverity, file, line, col, 0, clean, "", [], False))
+          let #(clean, hint) = diagnostics.split_hint(diagnostics.strip_prefix(reason))
+          let entry = diagnostics.resolve_entry(diagnostics.Entry("", "", diagnostics.ErrorSeverity, file, line, col, 0, clean, hint, [], False))
           let diagnostics.Entry(code, _, _, _, _, _, _, _, _, _, _) = entry
           let range = diagnostics.lsp_range(text, line, col, 0)
           publish(root, docs, file, join(["{\"source\":\"flint\",\"severity\":1,\"code\":", json.quote(code), ",\"range\":", range,

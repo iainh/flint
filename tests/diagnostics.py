@@ -169,6 +169,68 @@ class Diagnostics(unittest.TestCase):
         self.assertIn('ARGUMENT MISMATCH [argument_mismatch]', label_err)
         self.assertIn('Put all positional arguments before any labelled arguments', label_err)
 
+    def test_scope_suggestions_imports_and_visibility(self):
+        (self.src / 'helper.fl').write_text(
+            'type Secret { Secret(Int) }\n'
+            'pub opaque type Token { Token(raw: String) }\n'
+            'pub type Box { Box(val: Int) }\n'
+            'fn hidden() -> Int { 1 }\n'
+            'pub fn compute(x: Int) -> Int { x + 1 }\n'
+        )
+        cases = [
+            ('pub fn main() -> Int { let total = 1 totla }\n', 'unknown_name', "Did you mean 'total'?"),
+            ('fn calculate(x: Int) -> Int { x }\npub fn main() -> Int { caluclate(1) }\n', 'unknown_name', "Did you mean 'calculate'?"),
+            ('pub fn main() -> Bool { true }\n', 'unknown_name', "Did you mean 'True'?"),
+            ('import helper\npub fn main() -> Int { helper.comput(1) }\n', 'unknown_name', "Did you mean 'helper.compute'?"),
+            ('import flint/io\npub fn main() -> Nil { io.printl("hi") }\n', 'unknown_name', "Did you mean 'io.print'?"),
+            ('pub fn main() -> Int { string.length("hi") }\n', 'unknown_module', "Add 'import flint/string' to use 'string'."),
+            ('pub fn main() -> Int { helper.compute(1) }\n', 'unknown_module', "Add 'import helper' to use 'helper'."),
+            ('import flint/string\npub fn main() -> Int { stirng.length("hi") }\n', 'unknown_module', "Did you mean 'string'?"),
+            ('import helper\npub fn main() -> Int { compute(1) }\n', 'unknown_name', "Use 'helper.compute', or import it with 'import helper.{compute}'."),
+            ('pub fn main() -> Int { compute(1) }\n', 'unknown_name', "'compute' is defined in 'helper'. Add 'import helper.{compute}' to use it."),
+            ('pub fn main() -> Int { let _ = Some(1) 0 }\n', 'unknown_name', "'Some' is defined in 'flint/option'. Add 'import flint/option.{Some}' to use it."),
+            ('fn f(x: Stirng) -> Int { 0 }\npub fn main() -> Int { 0 }\n', 'unknown_type', "Did you mean 'String'?"),
+            ('import helper\nfn f(x: helper.Tokne) -> Int { 0 }\npub fn main() -> Int { 0 }\n', 'unknown_type', "Did you mean 'helper.Token'?"),
+            ('import helper\nfn f(x: Box) -> Int { 0 }\npub fn main() -> Int { 0 }\n', 'unknown_type', "Use 'helper.Box', or import it with 'import helper.{type Box}'."),
+            ('fn f(x: Box) -> Int { 0 }\npub fn main() -> Int { 0 }\n', 'unknown_type', "'Box' is defined in 'helper'. Add 'import helper.{type Box}' to use it."),
+            ('fn f(x: Option(Int)) -> Int { 0 }\npub fn main() -> Int { 0 }\n', 'unknown_type', "'Option' is defined in 'flint/option'. Add 'import flint/option.{type Option}' to use it."),
+            ('import string\npub fn main() -> Int { 0 }\n', 'unknown_module', "Did you mean 'flint/string'?"),
+            ('import flint/stirng\npub fn main() -> Int { 0 }\n', 'unknown_module', "Did you mean 'flint/string'?"),
+            ('import helpre\npub fn main() -> Int { 0 }\n', 'unknown_module', "Did you mean 'helper'?"),
+            ('import helper\npub fn main() -> Int { helper.hidden() }\n', 'private_access', "'hidden' is private to module 'helper'. Mark it 'pub' in 'helper' to export it."),
+            ('import helper\nfn f(x: helper.Secret) -> Int { 0 }\npub fn main() -> Int { 0 }\n', 'private_access', "'Secret' is private to module 'helper'. Mark it 'pub type' in 'helper' to export it."),
+            ('import helper\npub fn main() -> Int { let _ = helper.Token("x") 0 }\n', 'private_access', "'Token' is declared 'pub opaque type' in 'helper', so its constructors and fields cannot be used outside 'helper'."),
+            ('import helper\nfn f(t: helper.Token) -> String { t.raw }\npub fn main() -> Int { 0 }\n', 'private_access', "'Token' is declared 'pub opaque type' in 'helper', so its constructors and fields cannot be used outside 'helper'."),
+            ('type User { User(name: String, age: Int) }\npub fn main() -> String { let u = User("Ada", 36) u.naem }\n', 'field_error', "Did you mean '.name'?"),
+            ('fn greet(name name: String, times times: Int) -> String { name }\npub fn main() -> String { greet(naem: "hi", times: 1) }\n', 'argument_mismatch', "Did you mean 'name:'?"),
+            ('import helper.{comput}\npub fn main() -> Int { 0 }\n', 'unknown_name', "Did you mean 'compute'?"),
+            ('import helper.{Token}\npub fn main() -> Int { 0 }\n', 'private_access', "'Token' is declared 'pub opaque type' in 'helper', so its constructors and fields cannot be used outside 'helper'."),
+        ]
+        for code, expected_code, expected_hint in cases:
+            with self.subTest(code=expected_code, hint=expected_hint):
+                self.main.write_text(code)
+                payload = json.loads(self.run_cli('check', '--format=json').stderr)
+                self.assertEqual(payload['code'], expected_code)
+                self.assertEqual(payload['hint'], expected_hint)
+
+    def test_non_exhaustive_pattern_witnesses(self):
+        cases = [
+            ('pub fn main() -> Int { case True { True -> 1 } }\n', 'non-exhaustive case: missing False'),
+            ('fn f(x: Result(Bool, Int)) -> Int { case x { Ok(True) -> 0 Error(_) -> 1 } }\npub fn main() -> Int { f(Ok(True)) }\n', 'non-exhaustive case: missing Ok(False)'),
+            ('type Pair { Pair(Bool, Bool) }\nfn f(x: Pair) -> Int { case x { Pair(True, True) -> 1 Pair(False, False) -> 2 } }\npub fn main() -> Int { f(Pair(True, True)) }\n', 'non-exhaustive case: missing Pair(False, True), Pair(True, False)'),
+            ('fn f(xs: List(Int)) -> Int { case xs { [x] -> x } }\npub fn main() -> Int { f([]) }\n', 'non-exhaustive case: missing [], [_, _, .._]'),
+            ('fn f(a: Bool, b: Bool) -> Int { case a, b { True, True -> 1 False, False -> 2 } }\npub fn main() -> Int { f(True, True) }\n', 'non-exhaustive case: missing #(False, True), #(True, False)'),
+            ('type Color { Red Green Blue Yellow Orange }\nfn f(c: Color) -> Int { case c { Red -> 1 } }\npub fn main() -> Int { f(Red) }\n', 'non-exhaustive case: missing Green, Blue, Yellow, ...'),
+            ('pub fn main() -> Int { case 1 { 0 -> 0 } }\n', 'non-exhaustive case: missing _'),
+        ]
+        for code, expected_msg in cases:
+            with self.subTest(msg=expected_msg):
+                self.main.write_text(code)
+                err = self.run_cli('check').stderr
+                self.assertIn('-- MISSING PATTERNS [non_exhaustive_case]', err)
+                self.assertIn(expected_msg, err)
+                self.assertIn("Hint: Add arms for the missing patterns, or a catch-all '_' arm.\n", err)
+
     def test_utf8_and_tab_caret_alignment(self):
         self.main.write_text('pub fn main() -> Int {\n\tlet label = "é🪨" missing + 1\n}\n')
         err = self.run_cli('check').stderr

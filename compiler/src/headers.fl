@@ -1,9 +1,12 @@
 import core
+import diagnostics
 import flint/bytes
 import flint/dict
 import flint/int
 import flint/list
+import flint/order
 import flint/result
+import flint/set
 import flint/string
 import growth
 import syntax
@@ -22,6 +25,277 @@ pub fn length(xs: List(a)) -> Int { list.fold(xs, 0, fn(n, _) { n + 1 }) }
 
 pub fn qualify(owner: String, name: String) -> String {
   case owner { "flint/builtin" -> name _ -> owner |> string.append(".") |> string.append(name) }
+}
+
+fn issue_hint(scope: Scope, at: syntax.Loc, message: String, hint: String) -> String {
+  issue(scope, at, diagnostics.with_hint(message, hint))
+}
+
+fn split_id(id: String) -> Result(#(String, String), Nil) {
+  case string.find(id, ".") {
+    Error(_) -> Error(Nil)
+    Ok(dot) -> {
+      let mod = result.unwrap(string.byte_slice(id, 0, dot), "")
+      let name = result.unwrap(string.byte_slice(id, dot + 1, string.byte_length(id) - (dot + 1)), "")
+      Ok(#(mod, name))
+    }
+  }
+}
+
+fn collect_modules(data: Dict(String, Data), values: Dict(String, Value), owner: String) -> Set(String) {
+  let s1 = dict.fold(data, set.new(), fn(acc, key, _) {
+    case split_id(key) {
+      Ok(#(mod, _)) if mod != owner && mod != "flint/builtin" -> set.insert(acc, mod)
+      _ -> acc
+    }
+  })
+  dict.fold(values, s1, fn(acc, key, _) {
+    case split_id(key) {
+      Ok(#(mod, _)) if mod != owner && mod != "flint/builtin" -> set.insert(acc, mod)
+      _ -> acc
+    }
+  })
+}
+
+fn find_module_for_alias(mods: Set(String), alias: String) -> Result(String, Nil) {
+  let hit = set.fold(mods, "", fn(acc, mod) {
+    case diagnostics.module_basename(mod) == alias {
+      True -> case acc == "" || string.compare(mod, acc) == order.Lt { True -> mod False -> acc }
+      False -> acc
+    }
+  })
+  case hit {
+    "" -> diagnostics.std_module_for_alias(alias)
+    _ -> Ok(hit)
+  }
+}
+
+fn suggest_alias(scope: Scope, data: Dict(String, Data), values: Dict(String, Value), alias: String) -> String {
+  let Scope(owner, names) = scope
+  let mods = collect_modules(data, values, owner)
+  case find_module_for_alias(mods, alias) {
+    Ok(mod) -> "Add 'import " <> mod <> "' to use '" <> alias <> "'."
+    Error(_) -> {
+      let b1 = dict.fold(names, diagnostics.best_match_new(alias), fn(acc, key, _) {
+        case string.starts_with(key, ":") || string.starts_with(key, ".") {
+          True -> acc
+          False -> diagnostics.best_match_consider(acc, key)
+        }
+      })
+      let b2 = set.fold(mods, b1, fn(acc, mod) {
+        diagnostics.best_match_consider(acc, diagnostics.module_basename(mod))
+      })
+      let b3 = list.fold(diagnostics.std_modules(), b2, fn(acc, mod) {
+        diagnostics.best_match_consider(acc, diagnostics.module_basename(mod))
+      })
+      case diagnostics.best_match_result(b3) {
+        Error(_) -> ""
+        Ok(suggestion) -> case dict.get(names, suggestion) {
+          Ok(_) -> "Did you mean '" <> suggestion <> "'?"
+          Error(_) -> case find_module_for_alias(mods, suggestion) {
+            Ok(mod) -> "Did you mean '" <> suggestion <> "' (from 'import " <> mod <> "')?"
+            Error(_) -> "Did you mean '" <> suggestion <> "'?"
+          }
+        }
+      }
+    }
+  }
+}
+
+fn private_type_hint(id: String) -> String {
+  case split_id(id) {
+    Ok(#(mod, name)) -> "'" <> name <> "' is private to module '" <> mod <> "'. Mark it 'pub type' in '" <> mod <> "' to export it."
+    Error(_) -> ""
+  }
+}
+
+fn private_value_hint(data: Dict(String, Data), id: String, val: Value) -> String {
+  case split_id(id) {
+    Error(_) -> ""
+    Ok(#(mod, name)) -> case val {
+      Value(_, Constructor(_, _), core.Fn(_, core.Con(type_id, _)), _) -> {
+        let type_name = case split_id(type_id) { Ok(#(_, tn)) -> tn Error(_) -> type_id }
+        case dict.get(data, type_id) {
+          Ok(Data(True, _, _)) -> "'" <> type_name <> "' is declared 'pub opaque type' in '" <> mod <> "', so its constructors and fields cannot be used outside '" <> mod <> "'."
+          _ -> "'" <> type_name <> "' is private to module '" <> mod <> "'. Mark it 'pub type' in '" <> mod <> "' to export it."
+        }
+      }
+      _ -> "'" <> name <> "' is private to module '" <> mod <> "'. Mark it 'pub' in '" <> mod <> "' to export it."
+    }
+  }
+}
+
+fn suggest_exported_type(data: Dict(String, Data), target_mod: String, owner: String, name: String) -> Result(String, Nil) {
+  let prefix = target_mod <> "."
+  let best = dict.fold(data, diagnostics.best_match_new(name), fn(acc, key, entry) {
+    let Data(public, _, _) = entry
+    case string.starts_with(key, prefix) && (target_mod == owner || public) {
+      True -> diagnostics.best_match_consider(acc, string.drop_start(key, string.length(prefix)))
+      False -> acc
+    }
+  })
+  diagnostics.best_match_result(best)
+}
+
+fn suggest_exported_value(values: Dict(String, Value), target_mod: String, owner: String, name: String) -> Result(String, Nil) {
+  let prefix = target_mod <> "."
+  let best = dict.fold(values, diagnostics.best_match_new(name), fn(acc, key, entry) {
+    let Value(public, _, _, _) = entry
+    case string.starts_with(key, prefix) && (target_mod == owner || public) {
+      True -> diagnostics.best_match_consider(acc, string.drop_start(key, string.length(prefix)))
+      False -> acc
+    }
+  })
+  diagnostics.best_match_result(best)
+}
+
+fn suggest_type(scope: Scope, data: Dict(String, Data), raw_name: String) -> String {
+  let Scope(owner, names) = scope
+  case string.split(raw_name, ".") {
+    [alias, member] -> case dict.get(names, alias) {
+      Error(_) -> ""
+      Ok(target_mod) -> case suggest_exported_type(data, target_mod, owner, member) {
+        Ok(suggestion) -> "Did you mean '" <> alias <> "." <> suggestion <> "'?"
+        Error(_) -> ""
+      }
+    }
+    [_] -> {
+      let #(imp_alias, imp_mod) = dict.fold(names, #("", ""), fn(acc, alias, target_mod) {
+        case string.starts_with(alias, ":") || string.starts_with(alias, ".") {
+          True -> acc
+          False -> case dict.get(data, member_id(target_mod, raw_name, True)) {
+            Ok(Data(True, _, _)) -> {
+              let #(best_a, _) = acc
+              case best_a == "" || string.compare(alias, best_a) == order.Lt {
+                True -> #(alias, target_mod)
+                False -> acc
+              }
+            }
+            _ -> acc
+          }
+        }
+      })
+      case imp_alias != "" {
+        True -> "Use '" <> imp_alias <> "." <> raw_name <> "', or import it with 'import " <> imp_mod <> ".{type " <> raw_name <> "}'."
+        False -> {
+          let b0 = list.fold(["Int", "Float", "String", "Bool", "Nil", "List", "Result", "BitArray", "UtfCodepoint"], diagnostics.best_match_new(raw_name), diagnostics.best_match_consider)
+          let owner_prefix = owner <> "."
+          let b1 = dict.fold(data, b0, fn(acc, key, _) {
+            case string.starts_with(key, owner_prefix) {
+              True -> diagnostics.best_match_consider(acc, string.drop_start(key, string.length(owner_prefix)))
+              False -> acc
+            }
+          })
+          let b2 = dict.fold(names, b1, fn(acc, key, _) {
+            case string.starts_with(key, ":") {
+              True -> diagnostics.best_match_consider(acc, string.drop_start(key, 1))
+              False -> acc
+            }
+          })
+          case diagnostics.best_match_result(b2) {
+            Ok(suggestion) -> "Did you mean '" <> suggestion <> "'?"
+            Error(_) -> {
+              let #(found_mod, count) = dict.fold(data, #("", 0), fn(acc, key, entry) {
+                let Data(public, _, _) = entry
+                case public, split_id(key) {
+                  True, Ok(#(mod, tn)) if tn == raw_name && mod != owner && mod != "flint/builtin" -> {
+                    let #(prev, n) = acc
+                    let next_mod = case prev == "" || string.compare(mod, prev) == order.Lt { True -> mod False -> prev }
+                    #(next_mod, n + 1)
+                  }
+                  _, _ -> acc
+                }
+              })
+              case count {
+                1 -> "'" <> raw_name <> "' is defined in '" <> found_mod <> "'. Add 'import " <> found_mod <> ".{type " <> raw_name <> "}' to use it."
+                0 -> case diagnostics.std_module_for_type(raw_name) {
+                  Ok(std_mod) -> "'" <> raw_name <> "' is defined in '" <> std_mod <> "'. Add 'import " <> std_mod <> ".{type " <> raw_name <> "}' to use it."
+                  Error(_) -> ""
+                }
+                _ -> ""
+              }
+            }
+          }
+        }
+      }
+    }
+    _ -> ""
+  }
+}
+
+fn suggest_value(values: Dict(String, Value), scope: Scope, raw_name: String, locals: List(String)) -> String {
+  let Scope(owner, names) = scope
+  case string.split(raw_name, ".") {
+    [alias, member] -> case dict.get(names, alias) {
+      Error(_) -> ""
+      Ok(target_mod) -> case suggest_exported_value(values, target_mod, owner, member) {
+        Ok(suggestion) -> "Did you mean '" <> alias <> "." <> suggestion <> "'?"
+        Error(_) -> ""
+      }
+    }
+    [_] -> {
+      let #(imp_alias, imp_mod) = dict.fold(names, #("", ""), fn(acc, alias, target_mod) {
+        case string.starts_with(alias, ":") || string.starts_with(alias, ".") {
+          True -> acc
+          False -> case dict.get(values, qualify(target_mod, raw_name)) {
+            Ok(Value(True, _, _, _)) -> {
+              let #(best_a, _) = acc
+              case best_a == "" || string.compare(alias, best_a) == order.Lt {
+                True -> #(alias, target_mod)
+                False -> acc
+              }
+            }
+            _ -> acc
+          }
+        }
+      })
+      case imp_alias != "" {
+        True -> "Use '" <> imp_alias <> "." <> raw_name <> "', or import it with 'import " <> imp_mod <> ".{" <> raw_name <> "}'."
+        False -> {
+          let b0 = list.fold(["True", "False", "Nil", "Ok", "Error"], diagnostics.best_match_new(raw_name), diagnostics.best_match_consider)
+          let b1 = list.fold(locals, b0, diagnostics.best_match_consider)
+          let owner_prefix = owner <> "."
+          let b2 = dict.fold(values, b1, fn(acc, key, _) {
+            case string.starts_with(key, owner_prefix) {
+              True -> diagnostics.best_match_consider(acc, string.drop_start(key, string.length(owner_prefix)))
+              False -> acc
+            }
+          })
+          let b3 = dict.fold(names, b2, fn(acc, key, _) {
+            case string.starts_with(key, ".") {
+              True -> diagnostics.best_match_consider(acc, string.drop_start(key, 1))
+              False -> acc
+            }
+          })
+          case diagnostics.best_match_result(b3) {
+            Ok(suggestion) -> "Did you mean '" <> suggestion <> "'?"
+            Error(_) -> {
+              let #(found_mod, count) = dict.fold(values, #("", 0), fn(acc, key, entry) {
+                let Value(public, _, _, _) = entry
+                case public, split_id(key) {
+                  True, Ok(#(mod, vn)) if vn == raw_name && mod != owner && mod != "flint/builtin" -> {
+                    let #(prev, n) = acc
+                    let next_mod = case prev == "" || string.compare(mod, prev) == order.Lt { True -> mod False -> prev }
+                    #(next_mod, n + 1)
+                  }
+                  _, _ -> acc
+                }
+              })
+              case count {
+                1 -> "'" <> raw_name <> "' is defined in '" <> found_mod <> "'. Add 'import " <> found_mod <> ".{" <> raw_name <> "}' to use it."
+                0 -> case diagnostics.std_module_for_value(raw_name) {
+                  Ok(std_mod) -> "'" <> raw_name <> "' is defined in '" <> std_mod <> "'. Add 'import " <> std_mod <> ".{" <> raw_name <> "}' to use it."
+                  Error(_) -> ""
+                }
+                _ -> ""
+              }
+            }
+          }
+        }
+      }
+    }
+    _ -> ""
+  }
 }
 
 pub fn issue(scope: Scope, at: syntax.Loc, message: String) -> String {
@@ -176,7 +450,13 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
       }
       False -> {
         use id <- result.try(case string.find(name, ".") {
-          Ok(_) -> resolve_member(scope, at, name, True)
+          Ok(_) -> case resolve_member(scope, at, name, True) {
+            Ok(found) -> Ok(found)
+            Error(e) -> case string.split(name, ".") {
+              [alias, _] -> Error(issue_hint(scope, at, string.append("unknown module: ", alias), suggest_alias(scope, data, dict.new(), alias)))
+              _ -> Error(e)
+            }
+          }
           Error(_) -> case dict.get(data, name) {
             Ok(_) -> case name { "Trie" -> case trusted(scope) {
               True -> Ok(name) False -> Error(issue(scope, at, "private type 'Trie'"))
@@ -203,9 +483,9 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
             _ -> Error(issue(scope, at, "RuntimeFailure takes no type arguments"))
           }
           _ -> case dict.get(data, id) {
-            Error(_) -> Error(issue(scope, at, string.append("unknown type: ", name)))
+            Error(_) -> Error(issue_hint(scope, at, string.append("unknown type: ", name), suggest_type(scope, data, name)))
             Ok(Data(public, arity, definition)) -> case visible(scope, id, public) {
-              False -> Error(issue(scope, at, string.append("private type: ", name)))
+              False -> Error(issue_hint(scope, at, string.append("private type: ", name), private_type_hint(id)))
               True -> case length(args) == arity {
                 False -> Error(issue(scope, at, string.append("wrong number of type arguments for ", name)))
                 True -> {
@@ -458,10 +738,17 @@ fn selected(index: Index, env: Scope, owner: String, path: String, item: syntax.
           })
           case dict.get(data, id) {
             Ok(Data(True, _, _)) -> Ok(Nil)
-            Ok(_) -> Error(issue(env, at, string.append("private type: ", name)))
+            Ok(_) -> Error(issue_hint(env, at, string.append("private type: ", name), private_type_hint(id)))
             Error(_) -> case path == "flint/task" && name == "RuntimeFailure" {
               True -> Ok(Nil)
-              False -> Error(issue(env, at, string.append("unknown type: ", name)))
+              False -> {
+                let Scope(owner, _) = env
+                let hint = case suggest_exported_type(data, path, owner, name) {
+                  Ok(suggestion) -> "Did you mean '" <> suggestion <> "'?"
+                  Error(_) -> ""
+                }
+                Error(issue_hint(env, at, string.append("unknown type: ", name), hint))
+              }
             }
           }
         }
@@ -469,8 +756,28 @@ fn selected(index: Index, env: Scope, owner: String, path: String, item: syntax.
       False -> case reserved(alias) || case dict.get(values, local) { Ok(_) -> True Error(_) -> False } {
         True -> Error(issue(env, at, string.append("duplicate declaration: ", alias)))
         False -> {
-          use _ <- result.try(lookup(index, env, at, alias))
-          Ok(Nil)
+          let id = qualify(path, name)
+          case dict.get(values, id) {
+            Ok(Value(public, _, _, _) as val) -> {
+              let allowed = case id {
+                "flint/bytes.RawBytes" | "flint/writer.RawWriter" | "flint/bit_array.RawBits"
+                | "flint/task.RawScope" | "flint/task.RawHandle" -> False
+                _ -> visible(env, id, public)
+              }
+              case allowed {
+                True -> Ok(Nil)
+                False -> Error(issue_hint(env, at, string.append("private declaration: ", name), private_value_hint(data, id, val)))
+              }
+            }
+            Error(_) -> {
+              let Scope(owner, _) = env
+              let hint = case suggest_exported_value(values, path, owner, name) {
+                Ok(suggestion) -> "Did you mean '" <> suggestion <> "'?"
+                Error(_) -> ""
+              }
+              Error(issue_hint(env, at, string.append("unknown name: ", name), hint))
+            }
+          }
         }
       }
     }
@@ -490,18 +797,28 @@ fn builtin(scope: Scope, name: String) -> Bool {
 }
 
 pub fn lookup(index: Index, scope: Scope, at: syntax.Loc, name: String) -> Result(Value, String) {
+  lookup_with_locals(index, scope, at, name, [])
+}
+
+pub fn lookup_with_locals(index: Index, scope: Scope, at: syntax.Loc, name: String, locals: List(String)) -> Result(Value, String) {
   case name {
     "True" -> Ok(Value(True, Scalar(1), core.Fn([], core.Con("Bool", [])), []))
     "False" -> Ok(Value(True, Scalar(0), core.Fn([], core.Con("Bool", [])), []))
     "Nil" -> Ok(Value(True, Scalar(0), core.Fn([], core.Con("Nil", [])), []))
-    _ -> case index { Index(_, values) -> {
+    _ -> case index { Index(data, values) -> {
       use id <- result.try(case builtin(scope, name) {
         True -> case dict.get(values, name) { Ok(_) -> Ok(name) Error(_) -> resolve(scope, at, name) }
-        False -> resolve(scope, at, name)
+        False -> case resolve(scope, at, name) {
+          Ok(found) -> Ok(found)
+          Error(e) -> case string.split(name, ".") {
+            [alias, _] -> Error(issue_hint(scope, at, string.append("unknown module: ", alias), suggest_alias(scope, data, values, alias)))
+            _ -> Error(e)
+          }
+        }
       })
       case dict.get(values, id) {
-        Error(_) -> Error(issue(scope, at, string.append("unknown name: ", name)))
-        Ok(Value(public, target, t, labels)) -> {
+        Error(_) -> Error(issue_hint(scope, at, string.append("unknown name: ", name), suggest_value(values, scope, name, locals)))
+        Ok(Value(public, target, t, labels) as val) -> {
           let allowed = case id {
             "flint/bytes.RawBytes" -> False "flint/writer.RawWriter" -> False
             "flint/bit_array.RawBits" -> False
@@ -510,7 +827,7 @@ pub fn lookup(index: Index, scope: Scope, at: syntax.Loc, name: String) -> Resul
           }
           case allowed {
             True -> Ok(Value(public, target, t, labels))
-            False -> Error(issue(scope, at, string.append("private declaration: ", name)))
+            False -> Error(issue_hint(scope, at, string.append("private declaration: ", name), private_value_hint(data, id, val)))
           }
         }
       }

@@ -5,6 +5,7 @@
 //! The parsed trees may belong to a persistent snapshot; never mutate them.
 const std = @import("std");
 const m = @import("model.zig");
+const diag = @import("diagnostics.zig");
 const A = std.mem.Allocator;
 const List = std.ArrayList;
 const Str = m.Str;
@@ -482,8 +483,160 @@ const Check = struct {
         return c.ty(r.name, args);
     }
     const Resolved = struct { mod: ?usize, name: Str, path: Str };
+    fn suggestAlias(c: *Check, mod: usize, alias: Str) !Str {
+        for (c.mods, 0..) |other, i| {
+            if (i == mod or eq(other.name, "flint/builtin")) continue;
+            if (eq(diag.moduleBasename(other.name), alias)) {
+                return fmt(c.a, "Add 'import {s}' to use '{s}'.", .{ other.name, alias });
+            }
+        }
+        if (diag.stdModuleForAlias(alias)) |std_mod| {
+            return fmt(c.a, "Add 'import {s}' to use '{s}'.", .{ std_mod, alias });
+        }
+        var best = diag.BestMatch.init(alias);
+        for (c.mods[mod].imports) |imp| if (imp.qualifier()) |q| best.consider(q);
+        for (c.mods, 0..) |other, i| {
+            if (i == mod or eq(other.name, "flint/builtin")) continue;
+            best.consider(diag.moduleBasename(other.name));
+        }
+        for (diag.std_modules) |std_mod| best.consider(diag.moduleBasename(std_mod));
+        const suggestion = best.result() orelse return "";
+        for (c.mods[mod].imports) |imp| if (imp.qualifier()) |q| if (eq(q, suggestion)) {
+            return fmt(c.a, "Did you mean '{s}'?", .{suggestion});
+        };
+        for (c.mods, 0..) |other, i| {
+            if (i == mod or eq(other.name, "flint/builtin")) continue;
+            if (eq(diag.moduleBasename(other.name), suggestion)) {
+                return fmt(c.a, "Did you mean '{s}' (from 'import {s}')?", .{ suggestion, other.name });
+            }
+        }
+        if (diag.stdModuleForAlias(suggestion)) |std_mod| {
+            return fmt(c.a, "Did you mean '{s}' (from 'import {s}')?", .{ suggestion, std_mod });
+        }
+        return fmt(c.a, "Did you mean '{s}'?", .{suggestion});
+    }
+    fn privateTypeHint(c: *Check, data: Data) !Str {
+        const mod_name = c.mods[data.mod].name;
+        if (data.decl.public and (data.decl.is_opaque or m.nativeHandle(c.mods[data.mod].path, data.decl.name))) {
+            return fmt(c.a, "'{s}' is declared 'pub opaque type' in '{s}', so its constructors and fields cannot be used outside '{s}'.", .{ data.decl.name, mod_name, mod_name });
+        }
+        return fmt(c.a, "'{s}' is private to module '{s}'. Mark it 'pub type' in '{s}' to export it.", .{ data.decl.name, mod_name, mod_name });
+    }
+    fn privateValueHint(c: *Check, target_mod: usize, member_name: Str) !Str {
+        const mod_name = c.mods[target_mod].name;
+        for (c.mods[target_mod].types) |t| {
+            for (t.variants) |v| if (eq(v.name, member_name)) {
+                if (t.public and (t.is_opaque or m.nativeHandle(c.mods[target_mod].path, t.name))) {
+                    return fmt(c.a, "'{s}' is declared 'pub opaque type' in '{s}', so its constructors and fields cannot be used outside '{s}'.", .{ t.name, mod_name, mod_name });
+                }
+                return fmt(c.a, "'{s}' is private to module '{s}'. Mark it 'pub type' in '{s}' to export it.", .{ t.name, mod_name, mod_name });
+            };
+        }
+        return fmt(c.a, "'{s}' is private to module '{s}'. Mark it 'pub' in '{s}' to export it.", .{ member_name, mod_name, mod_name });
+    }
+    fn suggestType(c: *Check, mod: usize, raw_name: Str, q: Resolved) !Str {
+        if (std.mem.findScalar(u8, raw_name, '.')) |dot| {
+            const target_mod = q.mod orelse return "";
+            const prefix = if (std.mem.startsWith(u8, raw_name, "0:")) raw_name[2 .. dot + 1] else raw_name[0 .. dot + 1];
+            var best = diag.BestMatch.init(q.name);
+            for (c.mods[target_mod].types) |t| if (target_mod == mod or t.public) best.consider(t.name);
+            if (best.result()) |suggestion| return fmt(c.a, "Did you mean '{s}{s}'?", .{ prefix, suggestion });
+            return "";
+        }
+        var imported_alias: Str = "";
+        var imported_mod: Str = "";
+        for (c.mods[mod].imports) |imp| {
+            const alias = imp.qualifier() orelse continue;
+            for (c.mods) |other| if (eq(other.name, imp.name)) {
+                for (other.types) |t| if (t.public and eq(t.name, raw_name)) {
+                    if (imported_alias.len == 0 or std.mem.order(u8, alias, imported_alias) == .lt) {
+                        imported_alias = alias;
+                        imported_mod = imp.name;
+                    }
+                };
+            };
+        }
+        if (imported_alias.len != 0) {
+            return fmt(c.a, "Use '{s}.{s}', or import it with 'import {s}.{{type {s}}}'.", .{ imported_alias, raw_name, imported_mod, raw_name });
+        }
+        var best = diag.BestMatch.init(raw_name);
+        for ([_]Str{ "Int", "Float", "String", "Bool", "Nil", "List", "Result", "BitArray", "UtfCodepoint" }) |b| best.consider(b);
+        for (c.mods[mod].types) |t| best.consider(t.name);
+        for (c.mods[mod].imports) |imp| for (imp.members) |item| if (item.is_type) best.consider(item.alias);
+        if (best.result()) |suggestion| return fmt(c.a, "Did you mean '{s}'?", .{suggestion});
+        var unimported_mod: Str = "";
+        var unimported_count: usize = 0;
+        for (c.mods, 0..) |other, i| {
+            if (i == mod or eq(other.name, "flint/builtin")) continue;
+            for (other.types) |t| if (t.public and eq(t.name, raw_name)) {
+                unimported_count += 1;
+                if (unimported_mod.len == 0 or std.mem.order(u8, other.name, unimported_mod) == .lt) unimported_mod = other.name;
+            };
+        }
+        if (unimported_count == 1) {
+            return fmt(c.a, "'{s}' is defined in '{s}'. Add 'import {s}.{{type {s}}}' to use it.", .{ raw_name, unimported_mod, unimported_mod, raw_name });
+        }
+        if (unimported_count == 0) if (diag.stdModuleForType(raw_name)) |std_mod| {
+            return fmt(c.a, "'{s}' is defined in '{s}'. Add 'import {s}.{{type {s}}}' to use it.", .{ raw_name, std_mod, std_mod, raw_name });
+        };
+        return "";
+    }
+    fn suggestValue(c: *Check, mod: usize, raw_name: Str, q: Resolved, locals: []const Binding) !Str {
+        if (std.mem.findScalar(u8, raw_name, '.')) |dot| {
+            const target_mod = q.mod orelse return "";
+            const prefix = if (std.mem.startsWith(u8, raw_name, "0:")) raw_name[2 .. dot + 1] else raw_name[0 .. dot + 1];
+            var best = diag.BestMatch.init(q.name);
+            var it = c.scopes[target_mod].values.iterator();
+            while (it.next()) |entry| {
+                if (target_mod == mod or entry.value_ptr.public) best.consider(entry.key_ptr.*);
+            }
+            if (best.result()) |suggestion| return fmt(c.a, "Did you mean '{s}{s}'?", .{ prefix, suggestion });
+            return "";
+        }
+        var imported_alias: Str = "";
+        var imported_mod: Str = "";
+        for (c.mods[mod].imports) |imp| {
+            const alias = imp.qualifier() orelse continue;
+            for (c.mods, 0..) |other, i| if (eq(other.name, imp.name)) {
+                if (c.scopes[i].values.get(raw_name)) |decl| if (decl.public) {
+                    if (imported_alias.len == 0 or std.mem.order(u8, alias, imported_alias) == .lt) {
+                        imported_alias = alias;
+                        imported_mod = imp.name;
+                    }
+                };
+            };
+        }
+        if (imported_alias.len != 0) {
+            return fmt(c.a, "Use '{s}.{s}', or import it with 'import {s}.{{{s}}}'.", .{ imported_alias, raw_name, imported_mod, raw_name });
+        }
+        var best = diag.BestMatch.init(raw_name);
+        for ([_]Str{ "True", "False", "Nil", "Ok", "Error" }) |b| best.consider(b);
+        for (locals) |local| best.consider(local.name);
+        var it = c.scopes[mod].values.keyIterator();
+        while (it.next()) |k| best.consider(k.*);
+        for (c.mods[mod].imports) |imp| for (imp.members) |item| if (!item.is_type) best.consider(item.alias);
+        if (best.result()) |suggestion| return fmt(c.a, "Did you mean '{s}'?", .{suggestion});
+        var unimported_mod: Str = "";
+        var unimported_count: usize = 0;
+        for (c.mods, 0..) |other, i| {
+            if (i == mod or eq(other.name, "flint/builtin")) continue;
+            if (c.scopes[i].values.get(raw_name)) |decl| if (decl.public) {
+                unimported_count += 1;
+                if (unimported_mod.len == 0 or std.mem.order(u8, other.name, unimported_mod) == .lt) unimported_mod = other.name;
+            };
+        }
+        if (unimported_count == 1) {
+            return fmt(c.a, "'{s}' is defined in '{s}'. Add 'import {s}.{{{s}}}' to use it.", .{ raw_name, unimported_mod, unimported_mod, raw_name });
+        }
+        if (unimported_count == 0) if (diag.stdModuleForValue(raw_name)) |std_mod| {
+            return fmt(c.a, "'{s}' is defined in '{s}'. Add 'import {s}.{{{s}}}' to use it.", .{ raw_name, std_mod, std_mod, raw_name });
+        };
+        return "";
+    }
     fn resolve(c: *Check, mod: usize, loc: Loc, name: Str) !Resolved {
-        return c.resolved(mod, name) orelse c.d.fail(loc, "unknown module '{s}'", .{name[0..std.mem.findScalar(u8, name, '.').?]});
+        if (c.resolved(mod, name)) |res| return res;
+        const alias = name[0..std.mem.findScalar(u8, name, '.').?];
+        return c.d.failWith(loc, "", try c.suggestAlias(mod, alias), "unknown module '{s}'", .{alias});
     }
     fn resolved(c: *Check, mod: usize, name: Str) ?Resolved {
         const dot = std.mem.findScalar(u8, name, '.') orelse return .{ .mod = mod, .name = name, .path = c.mods[mod].name };
@@ -536,8 +689,8 @@ const Check = struct {
                 return c.ty("0:flint/task.Failure", args);
             }
             name = try fmt(c.a, "0:{s}.{s}", .{ q.path, q.name });
-            const data = c.data.get(name) orelse return c.d.fail(r.loc, "unknown type '{s}'", .{r.name});
-            if (data.mod != mod and !data.decl.public and !std.mem.startsWith(u8, r.name, "0:")) return c.d.fail(r.loc, "private type '{s}'", .{r.name});
+            const data = c.data.get(name) orelse return c.d.failWith(r.loc, "", try c.suggestType(mod, r.name, q), "unknown type '{s}'", .{r.name});
+            if (data.mod != mod and !data.decl.public and !std.mem.startsWith(u8, r.name, "0:")) return c.d.failWith(r.loc, "", try c.privateTypeHint(data), "private type '{s}'", .{r.name});
             if (data.scheme.args.len != r.args.len) return c.d.fail(r.loc, "wrong number of type arguments for {s}: expected {d}, got {d}", .{ r.name, data.scheme.args.len, r.args.len });
         }
         const args = try c.a.alloc(Ty, r.args.len);
@@ -565,6 +718,10 @@ const Check = struct {
             if (eq(n, "read_line")) return c.ty("fn", &.{try c.ty("Result", &.{ str, str })});
             if (eq(n, "println_int")) return c.ty("fn", &.{ int, nil });
             if (eq(n, "println") or eq(n, "print") or eq(n, "print_error") or eq(n, "println_error")) return c.ty("fn", &.{ str, nil });
+            var best = diag.BestMatch.init(n);
+            for ([_]Str{ "print", "println", "println_int", "print_error", "println_error", "read_line" }) |b| best.consider(b);
+            const hint = if (best.result()) |suggestion| try fmt(c.a, "Did you mean 'io.{s}'?", .{suggestion}) else "";
+            return c.d.failWith(loc, "", hint, "unknown function '{s}.{s}'", .{ path, n });
         }
         return c.d.fail(loc, "unknown function '{s}.{s}'", .{ path, n });
     }
@@ -583,7 +740,7 @@ const Check = struct {
         if (eq(name, "SetRoot")) return c.ty("fn", &.{ try c.ty("Dict", &.{ k, try c.atom("Bool") }), t });
         return c.ty("fn", &.{t}); // Nil, Empty or the opaque array box.
     }
-    fn lookup(c: *Check, f: *Function, loc: Loc, name: Str) Error!Use {
+    fn lookup(c: *Check, f: *Function, loc: Loc, name: Str, locals: []const Binding) Error!Use {
         if (eq(name, "concat$")) {
             const string = try c.atom("String");
             return .{ .sig = try c.ty("fn", &.{ string, string, string }) };
@@ -605,8 +762,8 @@ const Check = struct {
         if (eq(name, "True") or eq(name, "False") or eq(name, "Nil")) return .{ .sig = try c.ty("fn", &.{try c.atom(if (eq(name, "Nil")) "Nil" else "Bool")}) };
         const q = try c.resolve(f.mod, loc, name);
         const i = q.mod orelse return .{ .sig = try c.builtin(loc, q.path, q.name) };
-        const decl = c.scopes[i].values.get(q.name) orelse return c.d.fail(loc, "unknown name '{s}'", .{name});
-        if (i != f.mod and !decl.public and !std.mem.startsWith(u8, name, m.bit_prefix)) return c.d.fail(loc, "private declaration '{s}'", .{name});
+        const decl = c.scopes[i].values.get(q.name) orelse return c.d.failWith(loc, "", try c.suggestValue(f.mod, name, q, locals), "unknown name '{s}'", .{name});
+        if (i != f.mod and !decl.public and !std.mem.startsWith(u8, name, m.bit_prefix)) return c.d.failWith(loc, "", try c.privateValueHint(i, q.name), "private declaration '{s}'", .{name});
         const g = decl.target orelse {
             if (decl.sig.result().args.len == 0) return .{ .sig = decl.sig };
             // Freshen the entire scheme together, including phantom arguments
@@ -1285,7 +1442,9 @@ const Body = struct {
             return t.args[i];
         }
         const data = c.data.get(t.name) orelse return c.d.fail(e.loc, "unknown field '{s}' on {s}", .{ key, t.displayName() });
-        if ((data.mod != b.f.mod and !data.decl.constructorsPublic()) or m.nativeHandle(c.mods[data.mod].path, data.decl.name)) return c.d.fail(e.loc, "private type '{s}'", .{data.decl.name});
+        if ((data.mod != b.f.mod and !data.decl.constructorsPublic()) or m.nativeHandle(c.mods[data.mod].path, data.decl.name)) {
+            return c.d.failWith(e.loc, "", try c.privateTypeHint(data), "private type '{s}'", .{data.decl.name});
+        }
         const tag = b.known(receiver);
         var projection: ?Projection = null;
         var field: ?Ty = null;
@@ -1293,7 +1452,12 @@ const Body = struct {
             if (tag != null and !eq(tag.?, v.name)) continue;
             const i = for (v.fields, 0..) |r, i| {
                 if (eq(r.label, key)) break i;
-            } else return c.d.fail(e.loc, "unknown field '{s}' on variant '{s}'", .{ key, v.name });
+            } else {
+                var best = diag.BestMatch.init(key);
+                for (v.fields) |r| if (r.label.len != 0) best.consider(r.label);
+                const hint = if (best.result()) |suggestion| try fmt(c.a, "Did you mean '.{s}'?", .{suggestion}) else "";
+                return c.d.failWith(e.loc, "", hint, "unknown field '{s}' on variant '{s}'", .{ key, v.name });
+            };
             const ty = c.scopes[data.mod].values.get(v.name).?.sig.args[i];
             if (projection) |prev| {
                 if (prev.index != i or !field.?.same(ty)) return c.d.fail(e.loc, "field '{s}' is not common to all variants", .{key});
@@ -1366,7 +1530,7 @@ const Body = struct {
                 const k = segment.data.constructor;
                 const size = k.bit_size.?;
                 try c.unifyWith(size.loc, try c.atom("Int"), try b.expr(size), .bit_size);
-                const read = try c.lookup(b.f, segment.loc, k.name);
+                const read = try c.lookup(b.f, segment.loc, k.name, &.{});
                 // read_string consumes a literal; other reads return
                 // Result(#(value, rest), Nil). Bind only after the size.
                 const field = if (eq(k.name, m.bit_prefix ++ "read_string")) read.sig.args[1] else read.sig.result().args[0].args[0];
@@ -1382,7 +1546,7 @@ const Body = struct {
             if (!eq(alias, "_")) b.locals.items[b.locals.items.len - 1].variant = patternTag(args[0]);
             return;
         }
-        const use = try c.lookup(b.f, p.loc, name);
+        const use = try c.lookup(b.f, p.loc, name, &.{});
         if (use.sig.args.len != args.len + 1) return c.d.fail(p.loc, "pattern '{s}' expects {d} fields", .{ name, use.sig.args.len - 1 });
         try c.unifyWith(p.loc, t, use.sig.result(), .pattern);
         if (use.generic_ctor) try b.f.generic_patterns.put(c.a, p, use.sig.result());
@@ -1432,7 +1596,7 @@ const Body = struct {
             .string => return c.atom("String"),
             .name => |n| {
                 if (try b.find(n)) |t| return t;
-                const use = try c.lookup(b.f, loc, n);
+                const use = try c.lookup(b.f, loc, n, b.locals.items);
                 if (constructor(n) and use.sig.args.len == 1) {
                     if (use.generic_ctor) try b.f.uses.put(c.a, e, use);
                     return use.sig.result();
@@ -1451,7 +1615,7 @@ const Body = struct {
                     try b.f.uses.put(c.a, e, .{ .sig = value });
                     return value;
                 }
-                const use: Use = if (try b.find(x.name)) |t| .{ .sig = t, .local = true } else try c.lookup(b.f, loc, x.name);
+                const use: Use = if (try b.find(x.name)) |t| .{ .sig = t, .local = true } else try c.lookup(b.f, loc, x.name, b.locals.items);
                 if (x.labels.len != 0) return b.update(e, use);
                 // A constant's nullary accessor returns the callable value.
                 const callable = if (use.target != null and use.target.?.decl.constant) use.sig.result() else use.sig;

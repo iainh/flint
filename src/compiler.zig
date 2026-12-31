@@ -16,6 +16,11 @@ const Allocator = std.mem.Allocator;
 const Cache = @import("cache.zig").Cache;
 pub const Target = @import("target.zig").Target;
 pub const diagnostics = @import("diagnostics.zig");
+pub const coverage = struct {
+    pub const Pat = sema.Pat;
+    pub const Row = sema.Row;
+    pub const findWitnesses = sema.findWitnesses;
+};
 pub const navigation = @import("navigation.zig");
 pub const format = @import("format.zig").format;
 pub const parseSource = project.parseSource;

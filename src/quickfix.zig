@@ -1,7 +1,9 @@
 //! Quick fixes are derived from the current tree, never from names in a
 //! diagnostic (which can be stale by the time a client requests actions).
 const std = @import("std");
-const nav = @import("flint").navigation;
+const flint = @import("flint");
+const nav = flint.navigation;
+const cov = flint.coverage;
 const actions = @import("actions.zig");
 const Str = []const u8;
 const A = std.mem.Allocator;
@@ -29,16 +31,112 @@ fn placeholder(name: Str) Str {
     return "0";
 }
 
-fn tag(p: anytype) Str {
-    return switch (p.data) {
-        .name => |name| name,
-        .constructor => |ctor| ctor.name,
-        else => "",
-    };
-}
-
 fn binding(p: anytype) bool {
     return p.data == .name and !std.ascii.isUpper(p.data.name[0]) and std.mem.findScalar(u8, p.data.name, '.') == null;
+}
+
+const QuickVariant = struct {
+    name: Str,
+    fields: []const QuickType,
+};
+
+const QuickType = union(enum) {
+    unknown,
+    boolean,
+    nil,
+    result: [2]*const QuickType,
+    list: *const QuickType,
+    tuple: []const QuickType,
+    custom: []const QuickVariant,
+};
+
+const PatternInfo = struct { pat: cov.Pat, ty: QuickType };
+
+const unknown_ty: QuickType = .unknown;
+
+fn mergeQuickType(a: A, x: QuickType, y: QuickType) A.Error!QuickType {
+    if (x == .unknown) return y;
+    if (y == .unknown) return x;
+    switch (x) {
+        .result => |xp| if (y == .result) {
+            const yp = y.result;
+            const ok = try a.create(QuickType);
+            ok.* = try mergeQuickType(a, xp[0].*, yp[0].*);
+            const err = try a.create(QuickType);
+            err.* = try mergeQuickType(a, xp[1].*, yp[1].*);
+            return .{ .result = .{ ok, err } };
+        },
+        .list => |xe| if (y == .list) {
+            const elem = try a.create(QuickType);
+            elem.* = try mergeQuickType(a, xe.*, y.list.*);
+            return .{ .list = elem };
+        },
+        .tuple => |xs| if (y == .tuple and xs.len == y.tuple.len) {
+            const out = try a.alloc(QuickType, xs.len);
+            for (xs, y.tuple, out) |xi, yi, *dst| dst.* = try mergeQuickType(a, xi, yi);
+            return .{ .tuple = out };
+        },
+        .custom => |xv| if (y == .custom and xv.len == y.custom.len) {
+            const out = try a.alloc(QuickVariant, xv.len);
+            for (xv, y.custom, out) |va, vb, *dst| {
+                const fields = try a.alloc(QuickType, va.fields.len);
+                for (va.fields, vb.fields, fields) |fa, fb, *fd| fd.* = try mergeQuickType(a, fa, fb);
+                dst.* = .{ .name = va.name, .fields = fields };
+            }
+            return .{ .custom = out };
+        },
+        else => {},
+    }
+    return x;
+}
+
+fn formatQuickList(a: A, elem: QuickType, pat: cov.Pat) A.Error!Str {
+    if (pat.count == null) return "_";
+    if (pat.tag == 0) return "[]";
+    var elems: std.ArrayList(Str) = .empty;
+    var cur = pat;
+    while (cur.count != null and cur.tag == 1) {
+        const head = if (cur.args.len > 0) cur.args[0] else cov.Pat{};
+        try elems.append(a, try formatQuickWitness(a, elem, head));
+        cur = if (cur.args.len > 1) cur.args[1] else cov.Pat{};
+    }
+    const joined = try std.mem.join(a, ", ", elems.items);
+    if (cur.count != null and cur.tag == 0) return fmt(a, "[{s}]", .{joined});
+    return fmt(a, "[{s}, .._]", .{joined});
+}
+
+fn formatQuickWitness(a: A, ty: QuickType, pat: cov.Pat) A.Error!Str {
+    if (pat.count == null) return "_";
+    switch (ty) {
+        .boolean => return if (pat.tag == 0) "False" else "True",
+        .nil => return "Nil",
+        .result => |pair| {
+            const arg = if (pat.args.len > 0) pat.args[0] else cov.Pat{};
+            if (pat.tag == 0) return fmt(a, "Ok({s})", .{try formatQuickWitness(a, pair[0].*, arg)});
+            return fmt(a, "Error({s})", .{try formatQuickWitness(a, pair[1].*, arg)});
+        },
+        .list => |elem| return formatQuickList(a, elem.*, pat),
+        .tuple => |elems| {
+            const parts = try a.alloc(Str, elems.len);
+            for (elems, 0..) |et, i| {
+                const ep = if (i < pat.args.len) pat.args[i] else cov.Pat{};
+                parts[i] = try formatQuickWitness(a, et, ep);
+            }
+            return fmt(a, "#({s})", .{try std.mem.join(a, ", ", parts)});
+        },
+        .custom => |variants| {
+            if (pat.tag >= variants.len) return "_";
+            const v = variants[pat.tag];
+            if (v.fields.len == 0) return v.name;
+            const parts = try a.alloc(Str, v.fields.len);
+            for (v.fields, 0..) |ft, i| {
+                const fp = if (i < pat.args.len) pat.args[i] else cov.Pat{};
+                parts[i] = try formatQuickWitness(a, ft, fp);
+            }
+            return fmt(a, "{s}({s})", .{ v.name, try std.mem.join(a, ", ", parts) });
+        },
+        .unknown => return "_",
+    }
 }
 
 const Fixes = struct {
@@ -139,50 +237,109 @@ const Fixes = struct {
         for (ty.args) |arg| try q.ref(arg);
     }
 
+    fn patternShape(q: *Fixes, p: anytype) A.Error!?PatternInfo {
+        switch (p.data) {
+            .int => |n| return .{ .pat = .{ .count = 0, .number = n }, .ty = .unknown },
+            .float => |bits| return .{ .pat = .{ .count = 0, .number = @bitCast(bits) }, .ty = .unknown },
+            .string => |s| return .{ .pat = .{ .count = 0, .text = s }, .ty = .unknown },
+            .name => |n| {
+                if (binding(p)) return .{ .pat = .{}, .ty = .unknown };
+                if (eq(n, "False")) return .{ .pat = .{ .count = 2, .tag = 0 }, .ty = .boolean };
+                if (eq(n, "True")) return .{ .pat = .{ .count = 2, .tag = 1 }, .ty = .boolean };
+                if (eq(n, "Nil")) return .{ .pat = .{}, .ty = .nil };
+                return q.ctorShape(n, &.{});
+            },
+            .constructor => |k| {
+                if (k.rest or k.labels.len != 0 or eq(k.name, "Bits$")) return null;
+                if (eq(k.name, "Alias$") and k.args.len >= 1) return q.patternShape(k.args[0]);
+                if (eq(k.name, "Prefix$") and k.args.len >= 1 and k.args[0].data == .string) {
+                    return .{ .pat = .{ .count = 0, .text = k.args[0].data.string, .prefix = true }, .ty = .unknown };
+                }
+                return q.ctorShape(k.name, k.args);
+            },
+        }
+    }
+
+    fn ctorShape(q: *Fixes, name: Str, args: anytype) A.Error!?PatternInfo {
+        const sub_pats = try q.a.alloc(cov.Pat, args.len);
+        const sub_tys = try q.a.alloc(QuickType, args.len);
+        for (args, 0..) |arg, i| {
+            const inner = (try q.patternShape(arg)) orelse return null;
+            sub_pats[i] = inner.pat;
+            sub_tys[i] = inner.ty;
+        }
+        if (eq(name, "Ok") and args.len == 1) {
+            const ok = try q.a.create(QuickType);
+            ok.* = sub_tys[0];
+            return .{ .pat = .{ .count = 2, .tag = 0, .args = sub_pats }, .ty = .{ .result = .{ ok, &unknown_ty } } };
+        }
+        if (eq(name, "Error") and args.len == 1) {
+            const err = try q.a.create(QuickType);
+            err.* = sub_tys[0];
+            return .{ .pat = .{ .count = 2, .tag = 1, .args = sub_pats }, .ty = .{ .result = .{ &unknown_ty, err } } };
+        }
+        if (eq(name, "List$Nil") and args.len == 0) {
+            return .{ .pat = .{ .count = 2, .tag = 0 }, .ty = .{ .list = &unknown_ty } };
+        }
+        if (eq(name, "List$Cons") and args.len == 2) {
+            const elem = try q.a.create(QuickType);
+            elem.* = sub_tys[0];
+            var list_ty: QuickType = .{ .list = elem };
+            if (sub_tys[1] == .list) list_ty = try mergeQuickType(q.a, list_ty, sub_tys[1]);
+            return .{ .pat = .{ .count = 2, .tag = 1, .args = sub_pats }, .ty = list_ty };
+        }
+        if (std.mem.startsWith(u8, name, "Tuple$")) {
+            return .{ .pat = .{ .count = 1, .tag = 0, .args = sub_pats }, .ty = .{ .tuple = sub_tys } };
+        }
+        const prefix = name[0..if (std.mem.findScalar(u8, name, '.')) |dot| dot + 1 else 0];
+        const owner = if (prefix.len == 0) q.file else q.file.imports.get(prefix[0 .. prefix.len - 1]) orelse return null;
+        const symbol = owner.values.get(name[prefix.len..]) orelse return null;
+        if (symbol.kind != .constructor or (owner != q.file and !symbol.public)) return null;
+        const type_name = symbol.ty orelse return null;
+        for (owner.mod.types) |ty| {
+            if (!eq(ty.name, type_name)) continue;
+            const variants = try q.a.alloc(QuickVariant, ty.variants.len);
+            var matched_tag: ?u32 = null;
+            for (ty.variants, 0..) |variant, idx| {
+                const vname = try std.mem.concat(q.a, u8, &.{ prefix, variant.name });
+                const fields = try q.a.alloc(QuickType, variant.fields.len);
+                @memset(fields, .unknown);
+                if (eq(vname, name)) {
+                    if (variant.fields.len != args.len) return null;
+                    matched_tag = @intCast(idx);
+                    @memcpy(fields, sub_tys);
+                }
+                variants[idx] = .{ .name = vname, .fields = fields };
+            }
+            const tag_idx = matched_tag orelse return null;
+            return .{ .pat = .{ .count = ty.variants.len, .tag = tag_idx, .args = sub_pats }, .ty = .{ .custom = variants } };
+        }
+        return null;
+    }
+
     fn missing(q: *Fixes, m: anytype, result: Str) !void {
         if (m.arms.len == 0) return;
         const ts = q.file.tokens.items;
         const i = q.token(m.arms[0].pattern.loc) orelse return;
         if (i == 0) return;
         const close = ts[i - 1].close orelse return;
-        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var rows: std.ArrayList(cov.Row) = .empty;
+        var subject_ty: QuickType = .unknown;
         for (m.arms) |arm| {
-            if (binding(arm.pattern)) return;
-            if (arm.pattern.data == .constructor) {
-                for (arm.pattern.data.constructor.args) |arg| if (!binding(arg)) return;
+            const parsed = (try q.patternShape(arm.pattern)) orelse return;
+            subject_ty = try mergeQuickType(q.a, subject_ty, parsed.ty);
+            const guarded = arm.body.data == .block and arm.body.data.block.len == 2 and eq(arm.body.data.block[0].binding orelse "", "guard$");
+            if (!guarded) {
+                try rows.append(q.a, try q.a.dupe(cov.Pat, &.{parsed.pat}));
             }
-            try seen.put(q.a, tag(arm.pattern), {});
         }
-        const first = tag(m.arms[0].pattern);
+        var found: std.ArrayList(cov.Row) = .empty;
+        cov.findWitnesses(q.a, rows.items, 1, 16, &found) catch return;
+        if (found.items.len == 0) return;
         var patterns: std.ArrayList(Str) = .empty;
-        if (eq(first, "True") or eq(first, "False")) {
-            if (!seen.contains("True")) try patterns.append(q.a, "True");
-            if (!seen.contains("False")) try patterns.append(q.a, "False");
-        } else if (eq(first, "Ok") or eq(first, "Error")) {
-            if (!seen.contains("Ok")) try patterns.append(q.a, "Ok(_)");
-            if (!seen.contains("Error")) try patterns.append(q.a, "Error(_)");
-        } else if (eq(first, "List$Cons") or eq(first, "List$Nil")) {
-            if (!seen.contains("List$Nil")) try patterns.append(q.a, "[]");
-            if (!seen.contains("List$Cons")) try patterns.append(q.a, "[_, .._]");
-        } else if (first.len == 0) {
-            try patterns.append(q.a, "_");
-        } else {
-            const prefix = first[0..if (std.mem.findScalar(u8, first, '.')) |dot| dot + 1 else 0];
-            const owner = if (prefix.len == 0) q.file else q.file.imports.get(prefix[0 .. prefix.len - 1]) orelse return;
-            const symbol = owner.values.get(first[prefix.len..]) orelse return;
-            if (symbol.kind != .constructor or (owner != q.file and !symbol.public)) return;
-            for (owner.mod.types) |ty| {
-                if (!eq(ty.name, symbol.ty orelse return)) continue;
-                for (ty.variants) |variant| {
-                    const name = try std.mem.concat(q.a, u8, &.{ prefix, variant.name });
-                    if (seen.contains(name)) continue;
-                    const fields = try q.a.alloc(Str, variant.fields.len);
-                    @memset(fields, "_");
-                    try patterns.append(q.a, if (fields.len == 0) name else try fmt(q.a, "{s}({s})", .{ name, try std.mem.join(q.a, ", ", fields) }));
-                }
-            }
+        for (found.items) |row| {
+            try patterns.append(q.a, try formatQuickWitness(q.a, subject_ty, row[0]));
         }
-        if (patterns.items.len == 0) return;
         const value = switch (m.arms[0].body.data) {
             .string => "\"\"",
             .int => "0",

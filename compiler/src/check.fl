@@ -194,7 +194,13 @@ fn lookup(env: Env, state: State, at: syntax.Loc, name: String) -> Result(Use, S
   case env { Env(index, scope, locals, Group(owner, _), _) -> case proof.lookup(locals, name) {
     Ok(proof.Binding(_, t, _)) -> Ok(Use(Local(name), t, state, []))
     Error(_) -> case headers.lookup(index, scope, at, name) {
-      Error(e) -> Error(e)
+      Error(_) -> {
+        let local_names = list.map(locals, fn(b) { case b { proof.Binding(id, _, _) -> id } })
+        case headers.lookup_with_locals(index, scope, at, name, local_names) {
+          Error(e) -> Error(e)
+          Ok(_) -> Error(problem(env, at, string.append("unknown name: ", name)))
+        }
+      }
       Ok(headers.Value(_, target, t, names)) -> case state { State(n, s) -> {
         let recursive = case target { headers.Function(_) -> set.contains(owner, name) _ -> False }
         let sig = case recursive { True -> t False -> unify.instance(prefix(n), t) }
@@ -769,10 +775,125 @@ fn branches(at: syntax.Loc, subject: core.Expr, out: core.Ty, rev: List(Branch))
   core.Expr(at, out, core.Match(subject, arms))
 }
 
+fn subst_witness_ty(t: core.Ty, vars: List(String), args: List(core.Ty)) -> core.Ty {
+  case t {
+    core.Var(v) -> case syntax.type_argument(vars, args, v) { Ok(x) -> x _ -> t }
+    core.Con(_, []) -> t
+    core.Con(id, ts) -> core.Con(id, list.map(ts, fn(x) { subst_witness_ty(x, vars, args) }))
+    core.Fn(ts, out) -> core.Fn(list.map(ts, fn(x) { subst_witness_ty(x, vars, args) }), subst_witness_ty(out, vars, args))
+  }
+}
+
+fn bare_variant_name(full: String) -> String {
+  case string.split(full, ".") {
+    [_, name] -> name
+    _ -> full
+  }
+}
+
+fn nth_tag(tags: List(String), i: Int) -> Result(String, Nil) {
+  case tags, i {
+    [], _ -> Error(Nil)
+    [first, .._], 0 -> Ok(first)
+    [_, ..rest], _ -> nth_tag(rest, i - 1)
+  }
+}
+
+fn format_witness_fields(index: headers.Index, ts: List(core.Ty), ps: List(coverage.Shape), acc: List(String)) -> String {
+  case ts {
+    [] -> string.join(list.reverse(acc), ", ")
+    [t, ..tr] -> {
+      let #(p, pr) = case ps {
+        [head, ..rest] -> #(head, rest)
+        [] -> #(coverage.Any, [])
+      }
+      format_witness_fields(index, tr, pr, [format_witness(index, t, p), ..acc])
+    }
+  }
+}
+
+fn format_list_witness(index: headers.Index, elem_ty: core.Ty, shape: coverage.Shape, acc: List(String)) -> String {
+  case shape {
+    coverage.Tag(1, _, args) -> {
+      let #(head_p, tail_p) = case args {
+        [h, t, .._] -> #(h, t)
+        [h] -> #(h, coverage.Any)
+        [] -> #(coverage.Any, coverage.Any)
+      }
+      format_list_witness(index, elem_ty, tail_p, [format_witness(index, elem_ty, head_p), ..acc])
+    }
+    coverage.Tag(0, _, _) -> "[" <> string.join(list.reverse(acc), ", ") <> "]"
+    _ -> "[" <> string.join(list.reverse(acc), ", ") <> ", .._]"
+  }
+}
+
+fn format_witness(index: headers.Index, ty: core.Ty, shape: coverage.Shape) -> String {
+  case shape {
+    coverage.Any -> "_"
+    coverage.Number(n) -> int.to_string(n)
+    coverage.Text(s, _) -> "\"" <> s <> "\""
+    coverage.Tag(tag, _, args) -> case ty {
+      core.Con("Bool", []) -> case tag { 0 -> "False" _ -> "True" }
+      core.Con("Nil", []) -> "Nil"
+      core.Con("Result", [ok_t, err_t]) -> {
+        let arg = case args { [p, .._] -> p [] -> coverage.Any }
+        case tag {
+          0 -> "Ok(" <> format_witness(index, ok_t, arg) <> ")"
+          _ -> "Error(" <> format_witness(index, err_t, arg) <> ")"
+        }
+      }
+      core.Con("List", [elem_t]) -> case tag {
+        0 -> "[]"
+        _ -> format_list_witness(index, elem_t, shape, [])
+      }
+      core.Con(name, elem_ts) -> case string.starts_with(name, "Tuple$") {
+        True -> "#(" <> format_witness_fields(index, elem_ts, args, []) <> ")"
+        False -> case index {
+          headers.Index(data, values) -> case dict.get(data, name) {
+            Ok(headers.Data(_, _, headers.Nominal(tags))) -> case nth_tag(tags, tag) {
+              Ok(ctor_id) -> {
+                let display = bare_variant_name(ctor_id)
+                case dict.get(values, ctor_id) {
+                  Ok(headers.Value(_, _, core.Fn(ts, core.Con(_, params)), _)) -> case ts {
+                    [] -> display
+                    _ -> {
+                      let vars = list.map(params, unify.describe)
+                      let resolved = list.map(ts, fn(ft) { subst_witness_ty(ft, vars, elem_ts) })
+                      display <> "(" <> format_witness_fields(index, resolved, args, []) <> ")"
+                    }
+                  }
+                  _ -> display
+                }
+              }
+              Error(_) -> "_"
+            }
+            _ -> "_"
+          }
+        }
+      }
+      _ -> "_"
+    }
+  }
+}
+
+fn missing_summary(env: Env, state: State, subject: core.Expr, rows: List(List(coverage.Shape))) -> String {
+  let Env(index, _, _, _, _) = env
+  let State(_, s) = state
+  let subject_ty = unify.solve(s, core.ty(subject))
+  let found = coverage.missing(rows, 4)
+  case found {
+    [] -> "_"
+    [a] -> format_witness(index, subject_ty, a)
+    [a, b] -> format_witness(index, subject_ty, a) <> ", " <> format_witness(index, subject_ty, b)
+    [a, b, c] -> format_witness(index, subject_ty, a) <> ", " <> format_witness(index, subject_ty, b) <> ", " <> format_witness(index, subject_ty, c)
+    [a, b, c, .._] -> format_witness(index, subject_ty, a) <> ", " <> format_witness(index, subject_ty, b) <> ", " <> format_witness(index, subject_ty, c) <> ", ..."
+  }
+}
+
 fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty, items: List(syntax.Arm), acc: List(Branch), rows: List(List(coverage.Shape)), previous: List(core.Param)) -> Result(Checked(core.Expr), String) {
   case items {
     [] -> case coverage.covers(rows, [coverage.Any]) {
-      False -> Error(problem(env, at, "non-exhaustive case"))
+      False -> Error(problem(env, at, "non-exhaustive case: missing " <> missing_summary(env, state, subject, rows)))
       True -> Ok(Checked(branches(at, subject, out, acc), state))
     }
     [syntax.Arm(p, body, alternative), ..rest] -> {

@@ -1,4 +1,5 @@
 import core
+import diagnostics
 import flint/dict
 import flint/int
 import flint/list
@@ -49,11 +50,21 @@ fn bindings(ts: List(core.Ty), i: Int, slot: Int) -> List(core.Pat) {
 // Project via a match so live.fl handles retaining the result and dropping
 // the receiver exactly as for a hand-written destructuring pattern.
 type Projection { Projection(Field, List(core.Arm)) }
+fn opaque_field_error(id: String) -> String {
+  case string.split(id, ".") {
+    [mod, name] -> diagnostics.with_hint(
+      "private type '" <> name <> "'",
+      "'" <> name <> "' is declared 'pub opaque type' in '" <> mod <> "', so its constructors and fields cannot be used outside '" <> mod <> "'.",
+    )
+    _ -> "private type '" <> id <> "'"
+  }
+}
+
 pub fn access(index: headers.Index, scope: headers.Scope, at: syntax.Loc, x: core.Expr, t: core.Ty, known: Int, label: String) -> Result(core.Expr, String) {
   let missing = string.append("unknown field or tuple index: ", label)
   case t {
     core.Con(id, args) -> case index { headers.Index(data, values) -> case dict.get(data, id) {
-      Ok(headers.Data(_, _, headers.Nominal(tags))) -> {
+      Ok(headers.Data(type_pub, _, headers.Nominal(tags))) -> {
         let slot = case string.starts_with(id, "Tuple$") { True -> case int.parse(label) { Ok(i) -> i _ -> -1 } False -> -1 }
         use done <- result.try(list.fold(tags, Ok(Projection(Unknown, [])), fn(acc, name) {
           use previous <- result.try(acc)
@@ -61,7 +72,13 @@ pub fn access(index: headers.Index, scope: headers.Scope, at: syntax.Loc, x: cor
             Ok(headers.Value(public, headers.Constructor(tag, _), core.Fn(ts, core.Con(_, params)), names)) -> case !headers.visible(scope, name, public) || known >= 0 && known != tag {
               True -> acc
               False -> case find(names, ts, label, 0, slot) {
-                Unknown -> Error(missing)
+                Unknown -> {
+                  let hint = case diagnostics.best_match(label, names) {
+                    Ok(suggestion) -> "Did you mean '." <> suggestion <> "'?"
+                    Error(_) -> ""
+                  }
+                  Error(diagnostics.with_hint(missing, hint))
+                }
                 Field(i, scheme) -> case previous { Projection(old, arms) -> case compatible(old, i, scheme) {
                   False -> Error(missing)
                   True -> {
@@ -79,7 +96,10 @@ pub fn access(index: headers.Index, scope: headers.Scope, at: syntax.Loc, x: cor
         }))
         case done {
           Projection(_, [core.Arm(_, body), ..] as arms) -> Ok(core.Expr(at, core.ty(body), core.Match(x, list.reverse(arms))))
-          _ -> Error(missing)
+          _ -> case type_pub && !string.starts_with(id, "Tuple$") && tags != [] {
+            True -> Error(opaque_field_error(id))
+            False -> Error(missing)
+          }
         }
       }
       _ -> Error(missing)

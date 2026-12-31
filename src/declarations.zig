@@ -2,6 +2,7 @@
 //! contracts. Keep the parser's trees (and identifier slices) for the editor.
 const std = @import("std");
 const m = @import("model.zig");
+const diag = @import("diagnostics.zig");
 const Str = m.Str;
 const A = std.mem.Allocator;
 const Error = error{ InvalidProgram, OutOfMemory };
@@ -11,6 +12,37 @@ const fmt = std.fmt.allocPrint;
 
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
+}
+
+fn privateMemberHint(a: A, mod: *const m.Module, name: Str, is_type: bool) !Str {
+    if (is_type) {
+        return fmt(a, "'{s}' is private to module '{s}'. Mark it 'pub type' in '{s}' to export it.", .{ name, mod.name, mod.name });
+    }
+    for (mod.types) |t| {
+        for (t.variants) |v| if (eq(v.name, name)) {
+            if (t.public and (t.is_opaque or m.nativeHandle(mod.path, t.name))) {
+                return fmt(a, "'{s}' is declared 'pub opaque type' in '{s}', so its constructors and fields cannot be used outside '{s}'.", .{ t.name, mod.name, mod.name });
+            }
+            return fmt(a, "'{s}' is private to module '{s}'. Mark it 'pub type' in '{s}' to export it.", .{ t.name, mod.name, mod.name });
+        };
+    }
+    return fmt(a, "'{s}' is private to module '{s}'. Mark it 'pub' in '{s}' to export it.", .{ name, mod.name, mod.name });
+}
+
+fn suggestExportedMember(a: A, mod: *const m.Module, name: Str, is_type: bool) !Str {
+    var best = diag.BestMatch.init(name);
+    if (is_type) {
+        for (mod.types) |t| if (t.public) best.consider(t.name);
+    } else {
+        for (mod.functions) |f| if (f.public) best.consider(f.name);
+        for (mod.types) |t| if (t.constructorsPublic() and !m.nativeHandle(mod.path, t.name)) {
+            for (t.variants) |v| best.consider(v.name);
+        };
+    }
+    if (best.result()) |suggestion| {
+        return fmt(a, "Did you mean '{s}'?", .{suggestion});
+    }
+    return "";
 }
 
 fn member(mod: *const m.Module, name: Str, is_type: bool) ?bool {
@@ -89,8 +121,14 @@ pub fn resolve(a: A, d: *m.Diagnostic, modules: []const m.Module) Error![]const 
                 const target = r.index.get(imp.name);
                 const visible = builtin(imp.name, item.name, item.is_type) orelse if (target) |t| member(t.mod, item.name, item.is_type) else null;
                 const kind: Str = if (item.is_type) "type" else "declaration";
-                if (visible == null) return d.fail(item.loc, "unknown {s} '{s}.{s}'", .{ kind, imp.name, item.name });
-                if (!visible.?) return d.fail(item.loc, "private {s} '{s}.{s}'", .{ kind, imp.name, item.name });
+                if (visible == null) {
+                    const hint = if (target) |t| try suggestExportedMember(a, t.mod, item.name, item.is_type) else "";
+                    return d.failWith(item.loc, "", hint, "unknown {s} '{s}.{s}'", .{ kind, imp.name, item.name });
+                }
+                if (!visible.?) {
+                    const hint = if (target) |t| try privateMemberHint(a, t.mod, item.name, item.is_type) else "";
+                    return d.failWith(item.loc, "", hint, "private {s} '{s}.{s}'", .{ kind, imp.name, item.name });
+                }
                 const names = if (item.is_type) &s.types else &s.values;
                 const reserved: []const Str = if (item.is_type) &.{ "Int", "Float", "Bool", "Nil", "String", "Result", "List", "Array", "Dict", "Set", "Trie" } else &.{ "True", "False", "Nil", "Ok", "Error" };
                 for (reserved) |n| {
@@ -197,7 +235,10 @@ const Resolver = struct {
         const target = r.index.get(q.path) orelse return out;
         for (target.mod.types) |*decl| {
             if (!eq(decl.name, q.name)) continue;
-            if (s != target and !decl.public) return r.d.fail(ref.loc, "private type '{s}'", .{ref.name});
+            if (s != target and !decl.public) {
+                const hint = try privateMemberHint(r.a, target.mod, q.name, true);
+                return r.d.failWith(ref.loc, "", hint, "private type '{s}'", .{ref.name});
+            }
             // The alias RHS is checked once at its declaration, not for each expansion.
             if (sub == null) if (decl.deprecated) |msg| try r.warn(ref.loc, ref.name, msg);
             if (decl.alias) |rhs| {
@@ -258,13 +299,20 @@ const Resolver = struct {
         var scope = r.scope;
         var local = name;
         if (std.mem.findScalar(u8, name, '.')) |dot| {
-            const path = if (std.mem.startsWith(u8, name, "0:")) name[2..dot] else if (scope.qualified(name)) |q| q.path else return r.d.fail(loc, "unknown module '{s}'", .{name[0..dot]});
+            const path = if (std.mem.startsWith(u8, name, "0:")) name[2..dot] else if (scope.qualified(name)) |q| q.path else {
+                const alias = name[0..dot];
+                const hint = try r.suggestAlias(alias);
+                return r.d.failWith(loc, "", hint, "unknown module '{s}'", .{alias});
+            };
             scope = r.index.get(path) orelse return r.d.fail(loc, "'{s}' has no labelled arguments", .{name});
             local = name[dot + 1 ..];
         } else for (r.locals.items) |n| if (eq(n, name)) return r.d.fail(loc, "local '{s}' has no labelled arguments", .{name});
         for (scope.mod.types) |t| for (t.variants) |v| {
             if (!eq(v.name, local)) continue;
-            if (scope != r.scope and !t.constructorsPublic()) return r.d.fail(loc, "private declaration '{s}'", .{name});
+            if (scope != r.scope and !t.constructorsPublic()) {
+                const hint = try privateMemberHint(r.a, scope.mod, local, false);
+                return r.d.failWith(loc, "", hint, "private declaration '{s}'", .{name});
+            }
             const labels = try r.a.alloc(Str, v.fields.len);
             for (v.fields, labels) |field, *label| label.* = field.label;
             if (update and (labels.len == 0 or labels[labels.len - 1].len == 0)) break;
@@ -278,7 +326,65 @@ const Resolver = struct {
             for (f.params, labels) |param, *label| label.* = param.label;
             return labels;
         };
-        return r.d.fail(loc, "unknown name '{s}'", .{name});
+        return r.d.failWith(loc, "", try r.suggestCallable(scope, name, local), "unknown name '{s}'", .{name});
+    }
+
+    fn suggestAlias(r: *Resolver, alias: Str) !Str {
+        var proj_it = r.index.keyIterator();
+        while (proj_it.next()) |mod_name| {
+            if (eq(mod_name.*, r.scope.mod.name) or eq(mod_name.*, "flint/builtin")) continue;
+            if (eq(diag.moduleBasename(mod_name.*), alias)) {
+                return fmt(r.a, "Add 'import {s}' to use '{s}'.", .{ mod_name.*, alias });
+            }
+        }
+        if (diag.stdModuleForAlias(alias)) |mod_name| {
+            return fmt(r.a, "Add 'import {s}' to use '{s}'.", .{ mod_name, alias });
+        }
+        var best = diag.BestMatch.init(alias);
+        for (r.scope.mod.imports) |imp| if (imp.qualifier()) |q| best.consider(q);
+        var p_it = r.index.keyIterator();
+        while (p_it.next()) |mod_name| {
+            if (eq(mod_name.*, r.scope.mod.name) or eq(mod_name.*, "flint/builtin")) continue;
+            best.consider(diag.moduleBasename(mod_name.*));
+        }
+        for (diag.std_modules) |mod_name| best.consider(diag.moduleBasename(mod_name));
+        const suggestion = best.result() orelse return "";
+        for (r.scope.mod.imports) |imp| if (imp.qualifier()) |q| if (eq(q, suggestion)) {
+            return fmt(r.a, "Did you mean '{s}'?", .{suggestion});
+        };
+        var p2 = r.index.keyIterator();
+        while (p2.next()) |mod_name| {
+            if (eq(mod_name.*, r.scope.mod.name) or eq(mod_name.*, "flint/builtin")) continue;
+            if (eq(diag.moduleBasename(mod_name.*), suggestion)) {
+                return fmt(r.a, "Did you mean '{s}' (from 'import {s}')?", .{ suggestion, mod_name.* });
+            }
+        }
+        if (diag.stdModuleForAlias(suggestion)) |mod_name| {
+            return fmt(r.a, "Did you mean '{s}' (from 'import {s}')?", .{ suggestion, mod_name });
+        }
+        return fmt(r.a, "Did you mean '{s}'?", .{suggestion});
+    }
+
+    fn suggestCallable(r: *Resolver, scope: *Scope, raw_name: Str, local: Str) !Str {
+        const dot = std.mem.findScalar(u8, raw_name, '.');
+        if (dot) |d| {
+            const prefix = if (std.mem.startsWith(u8, raw_name, "0:")) raw_name[2 .. d + 1] else raw_name[0 .. d + 1];
+            var best = diag.BestMatch.init(local);
+            for (scope.mod.functions) |f| if (scope == r.scope or f.public) best.consider(f.name);
+            for (scope.mod.types) |t| if (scope == r.scope or (t.constructorsPublic() and !m.nativeHandle(scope.mod.path, t.name))) {
+                for (t.variants) |v| best.consider(v.name);
+            };
+            if (best.result()) |suggestion| return fmt(r.a, "Did you mean '{s}{s}'?", .{ prefix, suggestion });
+            return "";
+        }
+        var best = diag.BestMatch.init(local);
+        for (r.locals.items) |n| best.consider(n);
+        for (r.scope.mod.functions) |f| best.consider(f.name);
+        for (r.scope.mod.types) |t| for (t.variants) |v| best.consider(v.name);
+        var vit = r.scope.values.keyIterator();
+        while (vit.next()) |k| best.consider(k.*);
+        if (best.result()) |suggestion| return fmt(r.a, "Did you mean '{s}'?", .{suggestion});
+        return "";
     }
 
     fn order(r: *Resolver, comptime T: type, loc: m.Loc, k: anytype) Error![]T {
@@ -300,7 +406,12 @@ const Resolver = struct {
             if (label.len == 0 or eq(label, "|>")) continue;
             const slot = for (labels, 0..) |n, j| {
                 if (eq(n, label)) break j;
-            } else return r.d.fail(k.args[i].loc, "unknown label '{s}' for '{s}'", .{ label, k.name });
+            } else {
+                var best = diag.BestMatch.init(label);
+                for (labels) |n| if (n.len != 0) best.consider(n);
+                const hint = if (best.result()) |suggestion| try fmt(r.a, "Did you mean '{s}:'?", .{suggestion}) else "";
+                return r.d.failWith(k.args[i].loc, "", hint, "unknown label '{s}' for '{s}'", .{ label, k.name });
+            };
             if (used[slot]) return r.d.fail(k.args[i].loc, "duplicate label '{s}'", .{label});
             used[slot] = true;
             result[slot + skip] = k.args[i];

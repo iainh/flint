@@ -1,3 +1,4 @@
+import diagnostics
 import flint/int
 import flint/list
 import flint/string
@@ -21,7 +22,13 @@ fn arrange(xs: List(a), labels: List(String), read: fn(a) -> Item(a), fill: Fill
       } }) {
         True -> Error(string.append("duplicate label: ", label))
         False -> case list.fold(labels, False, fn(found, n) { found || n == label }) {
-          False -> Error(string.append("unknown label: ", label))
+          False -> {
+            let hint = case diagnostics.best_match(label, labels) {
+              Ok(suggestion) -> "Did you mean '" <> suggestion <> ":'?"
+              Error(_) -> ""
+            }
+            Error(diagnostics.with_hint(string.append("unknown label: ", label), hint))
+          }
           True -> arrange(tail, labels, read, fill, [Named(label, value), ..named], rev)
         }
       }
