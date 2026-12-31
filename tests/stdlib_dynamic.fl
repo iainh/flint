@@ -3,6 +3,35 @@ import flint/dynamic
 import flint/dynamic/decode
 import flint/option
 
+type Node { Node(value: Int, next: option.Option(Node)) }
+type Chain { Chain(name: String, child: Chain) }
+type Tree { Leaf(Int) Branch(String, Tree) }
+
+fn node_decoder() -> decode.Decoder(Node) {
+  use <- decode.recursive
+  use value <- decode.field("value", decode.int)
+  use next <- decode.field("next", decode.optional(node_decoder()))
+  decode.success(Node(value, next))
+}
+
+// No finite data decodes, but failures must still terminate.
+fn chain_decoder() -> decode.Decoder(Chain) {
+  use <- decode.recursive
+  use name <- decode.field("name", decode.string)
+  use child <- decode.field("child", chain_decoder())
+  decode.success(Chain(name, child))
+}
+
+fn tree_decoder() -> decode.Decoder(Tree) {
+  use <- decode.recursive
+  let branch = {
+    use label <- decode.field("label", decode.string)
+    use child <- decode.field("child", tree_decoder())
+    decode.success(Branch(label, child))
+  }
+  decode.one_of(decode.map(decode.int, Leaf), or: [branch])
+}
+
 pub fn main() -> Nil {
   let number = dynamic.int(1)
   let text = dynamic.string("Ada")
@@ -87,4 +116,39 @@ pub fn main() -> Nil {
     decode.DecodeError("Extra", "Nil", []),
     decode.DecodeError("Flag", "Nil", []),
   ])
+
+  // Placeholders for missing or invalid recursive fields must not re-enter
+  // the decoder on the parent data, and sibling errors still accumulate.
+  let key = dynamic.string
+  let last = dynamic.properties([#(key("value"), number), #(key("next"), nil)])
+  assert decode.run(last, node_decoder()) == Ok(Node(1, option.None))
+  let open = dynamic.properties([#(key("value"), number)])
+  assert decode.run(open, node_decoder()) == Error([decode.DecodeError("Field", "Nothing", ["next"])])
+  let deep = dynamic.properties([#(key("next"), dynamic.properties([#(key("value"), text)]))])
+  assert decode.run(deep, node_decoder()) == Error([
+    decode.DecodeError("Field", "Nothing", ["value"]),
+    decode.DecodeError("Int", "String", ["next", "value"]),
+    decode.DecodeError("Field", "Nothing", ["next", "next"]),
+  ])
+  let scalar = dynamic.properties([#(key("value"), number), #(key("next"), number)])
+  assert decode.run(scalar, node_decoder()) == Error([
+    decode.DecodeError("Dict", "Int", ["next"]),
+    decode.DecodeError("Dict", "Int", ["next"]),
+  ])
+  let orphan = dynamic.properties([#(key("name"), text)])
+  assert decode.run(orphan, chain_decoder()) == Error([decode.DecodeError("Field", "Nothing", ["child"])])
+  assert decode.run(nil, chain_decoder()) == Error([
+    decode.DecodeError("Dict", "Nil", []),
+    decode.DecodeError("Dict", "Nil", []),
+  ])
+  let nested = dynamic.properties([#(key("name"), text), #(key("child"), dynamic.properties([]))])
+  assert decode.run(nested, chain_decoder()) == Error([
+    decode.DecodeError("Field", "Nothing", ["child", "name"]),
+    decode.DecodeError("Field", "Nothing", ["child", "child"]),
+  ])
+  let branch = dynamic.properties([#(key("label"), text), #(key("child"), number)])
+  assert decode.run(branch, tree_decoder()) == Ok(Branch("Ada", Leaf(1)))
+  assert decode.run(orphan, tree_decoder()) == Error([decode.DecodeError("Int", "Dict", [])])
+  let stray = dynamic.properties([#(key("label"), text), #(key("child"), text)])
+  assert decode.run(stray, tree_decoder()) == Error([decode.DecodeError("Int", "Dict", [])])
 }
