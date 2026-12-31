@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export DEBIAN_FRONTEND=noninteractive
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+
+run_step() {
+  local label="$1"
+  shift
+  local start end
+  start="$(date +%s)"
+  echo "[setup] ${label}..."
+  "$@"
+  end="$(date +%s)"
+  echo "[setup] ${label} done ($((end - start))s)"
+}
+
+install_apt_packages() {
+  local packages=(
+    binutils
+    clang
+    imagemagick
+    libsqlite3-dev
+    lld
+    llvm
+    llvm-dev
+    pkgconf
+    qemu-user
+    time
+    xauth
+    xdotool
+    xvfb
+    xz-utils
+  )
+  local missing=()
+  local pkg
+  for pkg in "${packages[@]}"; do
+    if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+      missing+=("$pkg")
+    fi
+  done
+
+  if (( ${#missing[@]} == 0 )); then
+    echo "[setup] All apt packages already installed"
+    return 0
+  fi
+
+  echo "[setup] Installing missing apt packages: ${missing[*]}"
+  sudo apt-get update -qq
+  sudo apt-get install -y --no-install-recommends "${missing[@]}"
+  sudo apt-get clean
+}
+
+install_zig() {
+  local zig_version zig_arch zig_key meta tarball_url expected_sha archive install_dir
+  zig_version="$(tr -d ' \t\r\n' < "$repo_root/.zigversion")"
+
+  if command -v zig >/dev/null 2>&1 && [ "$(zig version)" = "$zig_version" ]; then
+    echo "[setup] Zig ${zig_version} already installed"
+    return 0
+  fi
+
+  case "$(uname -m)" in
+    x86_64) zig_arch="x86_64" ;;
+    aarch64|arm64) zig_arch="aarch64" ;;
+    *)
+      echo "[setup] Unsupported architecture for Zig: $(uname -m)" >&2
+      return 1
+      ;;
+  esac
+  zig_key="${zig_arch}-linux"
+
+  meta="$(
+    curl -fsSL --compressed https://ziglang.org/download/index.json |
+      python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+ver, key = sys.argv[1], sys.argv[2]
+entry = data.get(ver, {}).get(key)
+if not entry:
+    sys.exit(f"Zig {ver} ({key}) not found in download index")
+print(entry["tarball"])
+print(entry["shasum"])
+' "$zig_version" "$zig_key"
+  )"
+  tarball_url="$(printf '%s\n' "$meta" | sed -n '1p')"
+  expected_sha="$(printf '%s\n' "$meta" | sed -n '2p')"
+
+  archive="$tmpdir/zig.tar.xz"
+  curl -fsSL --compressed -o "$archive" "$tarball_url"
+  printf '%s  %s\n' "$expected_sha" "$archive" | sha256sum -c -
+
+  mkdir -p "$tmpdir/zig"
+  tar -xJf "$archive" -C "$tmpdir/zig" --strip-components=1
+
+  install_dir="/opt/zig-${zig_version}"
+  sudo rm -rf "$install_dir"
+  sudo mv "$tmpdir/zig" "$install_dir"
+  sudo ln -sfn "$install_dir/zig" /usr/local/bin/zig
+  echo "[setup] Installed Zig $(zig version)"
+}
+
+install_raylib() {
+  local raylib_version="5.5"
+  if [ -f /usr/local/include/raylib.h ] && [ -f "/usr/local/lib/libraylib.so.${raylib_version}.0" ]; then
+    echo "[setup] Raylib ${raylib_version} already installed"
+    return 0
+  fi
+
+  if [ "$(uname -m)" != "x86_64" ]; then
+    echo "[setup] Skipping prebuilt Raylib on $(uname -m)"
+    return 0
+  fi
+
+  local archive="$tmpdir/raylib.tar.gz"
+  curl -fsSL --compressed -o "$archive" \
+    "https://github.com/raysan5/raylib/releases/download/${raylib_version}/raylib-${raylib_version}_linux_amd64.tar.gz"
+
+  mkdir -p "$tmpdir/raylib"
+  tar -xzf "$archive" -C "$tmpdir/raylib" --strip-components=1
+
+  sudo mkdir -p /usr/local/include /usr/local/lib
+  sudo cp -a "$tmpdir/raylib/include/." /usr/local/include/
+  sudo cp -a "$tmpdir/raylib/lib/." /usr/local/lib/
+  sudo ldconfig
+  echo "[setup] Installed Raylib ${raylib_version}"
+}
+
+warm_zig_build() {
+  (cd "$repo_root" && zig build)
+}
+
+run_step "Install system packages" install_apt_packages
+run_step "Install Zig" install_zig
+run_step "Install Raylib" install_raylib
+run_step "Warm Zig build and caches" warm_zig_build
