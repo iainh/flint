@@ -17,7 +17,9 @@ type Scope { Scope(Set(String), String, String, Dict(String, Local)) }
 type Job { Job(String, String, List(Local), List(core.Param), core.Expr) }
 // Instructions accumulate in reverse order. Keep globals separate so a
 // literal or a lifted lambda can be discovered in the middle of a block.
-type Gen { Gen(Int, List(String), List(String), List(Job), Dict(String, String), String) }
+// Separate local and global IDs. An extra SSA instruction must not rename
+// every later literal and lifted function in unrelated ThinLTO partitions.
+type Gen { Gen(Int, Int, List(String), List(String), List(Job), Dict(String, String), String) }
 type Value { Value(Gen, String) }
 type Args { Args(Gen, List(String)) }
 type Projection { Borrowed(Local) Suffix(String, String, Int) }
@@ -49,23 +51,23 @@ fn define(env: Dict(String, Local), local: Local) -> Dict(String, Local) {
 }
 
 fn line(g: Gen, text: String) -> Gen {
-  case g { Gen(i, code, data, jobs, decls, err) -> Gen(i, [text, ..code], data, jobs, decls, err) }
+  case g { Gen(i, n, code, data, jobs, decls, err) -> Gen(i, n, [text, ..code], data, jobs, decls, err) }
 }
 
 fn global(g: Gen, text: String) -> Gen {
-  case g { Gen(i, code, data, jobs, decls, err) -> Gen(i, code, [text, ..data], jobs, decls, err) }
+  case g { Gen(i, n, code, data, jobs, decls, err) -> Gen(i, n, code, [text, ..data], jobs, decls, err) }
 }
 
 fn fail(g: Gen, message: String) -> Gen {
   case g {
-    Gen(i, code, data, jobs, decls, "") -> Gen(i, code, data, jobs, decls, message)
+    Gen(i, n, code, data, jobs, decls, "") -> Gen(i, n, code, data, jobs, decls, message)
     _ -> g
   }
 }
 
 fn fresh(g: Gen, prefix: String) -> Value {
   case g {
-    Gen(i, code, data, jobs, decls, err) -> Value(Gen(i + 1, code, data, jobs, decls, err), string.append(prefix, num(i)))
+    Gen(i, n, code, data, jobs, decls, err) -> Value(Gen(i + 1, n, code, data, jobs, decls, err), string.append(prefix, num(i)))
   }
 }
 
@@ -95,10 +97,10 @@ fn operand(g: Gen, s: Scope, name: String) -> Value {
 
 // Emit a declaration or shared constant the first time a body needs it.
 fn once(g: Gen, name: String, text: String) -> Gen {
-  case g { Gen(i, code, data, jobs, decls, err) -> {
+  case g { Gen(i, n, code, data, jobs, decls, err) -> {
     case dict.get(decls, name) {
       Ok(_) -> g
-      Error(_) -> Gen(i, code, [text, ..data], jobs, dict.insert(decls, name, name), err)
+      Error(_) -> Gen(i, n, code, [text, ..data], jobs, dict.insert(decls, name, name), err)
     }
   } }
 }
@@ -140,11 +142,11 @@ fn escape(b: bytes.Bytes, i: Int, w: writer.Writer) -> String {
 fn constant(g: Gen, text: String, boxed: Bool) -> Value {
   // Keep raw trap paths and boxed strings distinct from each other and symbols.
   let name = string.append(case boxed { True -> "str:" False -> "path:" }, text)
-  case g { Gen(i, code, globals, jobs, decls, err) -> {
+  case g { Gen(i, next, code, globals, jobs, decls, err) -> {
     case dict.get(decls, name) {
       Ok(v) -> Value(g, v)
       Error(_) -> {
-        let id = string.append("@s", num(i))
+        let id = string.append("@s", num(next))
         let n = string.byte_length(text)
         let layout = join(["[", num(n + 1), " x i8]"])
         let data = join([layout, " c\"", escape(bytes.from_string(text), 0, writer.new()), "\\00\""])
@@ -156,7 +158,7 @@ fn constant(g: Gen, text: String, boxed: Bool) -> Value {
             "} {i64 -1,i64 0,i64 0,i64 ", num(n), ",", data, "}, align 8"])
         }
         let v = case boxed { False -> id True -> join(["ptrtoint (ptr ", id, " to i64)"]) }
-        Value(Gen(i + 1, code, [definition, ..globals], jobs, dict.insert(decls, name, v), err), v)
+        Value(Gen(i, next + 1, code, [definition, ..globals], jobs, dict.insert(decls, name, v), err), v)
       }
     }
   } }
@@ -523,10 +525,11 @@ fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, seen: Dict(Strin
 
 fn lift(g: Gen, s: Scope, params: List(core.Param), body: core.Expr, captures: List(Local)) -> Value {
   case s {
-    Scope(_, _, path, _) -> case fresh(g, "@lambda") {
-      Value(Gen(i, code, data, jobs, decls, err), id) -> {
+    Scope(_, _, path, _) -> case g {
+      Gen(i, n, code, data, jobs, decls, err) -> {
+        let id = string.append("@lambda", num(n))
         let job = Job(id, path, captures, params, body)
-        let out = Gen(i, code, data, [job, ..jobs], decls, err)
+        let out = Gen(i, n + 1, code, data, [job, ..jobs], decls, err)
         let pointer = join(["ptrtoint (ptr ", id, " to i64)"])
         case captures {
           // As for empty variants, the immortal header in src/rt.h makes
@@ -761,7 +764,7 @@ fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
 
 fn lifted(g: Gen, names: Set(String)) -> Gen {
   case g {
-    Gen(i, code, data, [job, ..rest], decls, err) -> lifted(function(Gen(i, code, data, rest, decls, err), names, "", job), names)
+    Gen(i, n, code, data, [job, ..rest], decls, err) -> lifted(function(Gen(i, n, code, data, rest, decls, err), names, "", job), names)
     _ -> g
   }
 }
@@ -805,7 +808,7 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     "declare void @fl_trap(ptr, i64, i64, ptr) cold noreturn",
     "@.overflow = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\"",
     ..list.map(["add", "sub", "mul"], fn(op) { join(["declare {i64,i1} @llvm.s", op, ".with.overflow.i64(i64, i64)"]) })]
-  let start = Gen(0, [], runtime, [], dict.insert(dict.new(), "fl_str_eq", "fl_str_eq"), "")
+  let start = Gen(0, 0, [], runtime, [], dict.insert(dict.new(), "fl_str_eq", "fl_str_eq"), "")
   let generated = list.fold(functions, start, fn(g, f) {
     case live.function(f) {
       core.Fun(name, params, result_type, body) -> {
@@ -827,10 +830,11 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     }
   })
   case generated {
-    Gen(_, code, data, _, _, "") -> {
-      let prefix = list.fold(data, writer.new(), write)
+    Gen(_, _, code, data, _, _, "") -> {
+      // Otherwise Clang embeds the random staging path in every module hash.
+      let prefix = list.fold(data, write(writer.new(), "source_filename = \"flint\""), write)
       Ok(writer.finish(list.fold(list.reverse(code), prefix, write)))
     }
-    Gen(_, _, _, _, _, e) -> Error(e)
+    Gen(_, _, _, _, _, _, e) -> Error(e)
   }
 }

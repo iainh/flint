@@ -146,6 +146,40 @@ class Incremental(unittest.TestCase):
         self.pricing.write_text(self.rate13)
         self.assertEqual(self.invoke(FLINT, 'run', '--release'), (ORIGINAL, ''))
 
+    def test_release_partitions(self):
+        # Each literal byte takes three IR bytes. Cross the 4 MiB threshold
+        # without compiling thousands of functions. Exercise the fallback too
+        # on hosts without the optional LLVM tools.
+        padding = 'x' * 1_400_000
+        cache = self.build / '.flint-cache'
+        for label, rate, expected in [('old', 13, 26), ('new', 13, 26), ('new', 15, 30)]:
+            self.main.write_text(f'''import flint/io
+import flint/string
+import pricing
+pub fn main() {{
+  io.println("{label}")
+  io.println_int(pricing.calculate_tax(string.byte_length("{padding}") / 7000))
+}}
+''')
+            self.pricing.write_text(self.rate13.replace('13', str(rate)))
+            self.invoke(FLINT, 'build', '--release')
+            self.assertEqual(self.invoke(self.exe), (f'{label}\n{expected}\n', ''))
+            if label == 'old':
+                initial = set(cache.glob('llvmcache-*'))
+            elif rate == 13:
+                self.assertEqual(set(cache.glob('llvmcache-*')), initial)
+            elif initial:
+                self.assertEqual(len(set(cache.glob('llvmcache-*')) - initial), 1)
+
+        if shutil.which('flint-thinlto') and initial:
+            # Disable the split-tool fallback and require new cache entries:
+            # whole-module Clang would also produce the correct output.
+            self.invoke(FLINT, 'clean')
+            with self.tool('llvm-extract', 'exit 1'):
+                self.invoke(FLINT, 'build', '--release')
+            self.assertTrue(any(cache.glob('llvmcache-*')))
+            self.assertEqual(self.invoke(self.exe), ('new\n30\n', ''))
+
     def test_locations(self):
         self.invoke(FLINT, 'build')
         for prefix in ('', '\n\n', ''):

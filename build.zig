@@ -66,6 +66,14 @@ pub fn build(b: *std.Build) void {
     cli.addImport("flint", compiler);
     const exe = b.addExecutable(.{ .name = "flint", .root_module = cli });
     b.installArtifact(exe);
+    // Only the optional host tool needs LLVM development headers and C++.
+    const compile_helper =
+        \\exec "${CXX:-c++}" $(llvm-config --cxxflags) -O2 "$1" -o "$2" $(llvm-config --ldflags --libs --system-libs)
+    ;
+    const helper = b.addSystemCommand(&.{ "sh", "-ec", compile_helper, "flint-thinlto" });
+    helper.addFileArg(b.path("compiler/thinlto.cpp"));
+    const install_helper = b.addInstallBinFile(helper.addOutputFileArg("flint-thinlto"), "flint-thinlto");
+    b.step("thinlto", "Install the optional native LLVM partition helper").dependOn(&install_helper.step);
     b.installDirectory(.{
         .source_dir = b.path("src"),
         .install_dir = .lib,

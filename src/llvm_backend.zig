@@ -40,31 +40,41 @@ fn tool(a: Allocator, io: std.Io, argv: []const Str) !void {
 }
 
 // Johnson, Amini and Li, ThinLTO (CGO 2017), doi:10.1109/CGO.2017.7863733.
-// Split before optimization. Summaries let LLVM import callees across the
-// four partitions while bounding concurrent code generation to two jobs.
+// LLD keys each object on its module and any imports (llvm/lib/LTO/LTO.cpp,
+// computeLTOCacheKey). Importing a single literal from each other partition
+// made every edit invalidate all four. Link data separately, expand required
+// helpers before splitting by symbol name and leave optional inlining local.
 fn partitioned(a: Allocator, io: std.Io, path: Str) !Str {
     const cwd = std.Io.Dir.cwd();
     const dir = try std.mem.concat(a, u8, &.{ path, ".parts" });
     try cwd.createDir(io, dir, .default_dir);
     defer cwd.deleteTree(io, dir) catch {};
     const prefix = try std.fs.path.join(a, &.{ dir, "part" });
-    try tool(a, io, &.{ "llvm-split", "-j=4", path, "-o", prefix });
+    const data = try std.fs.path.join(a, &.{ dir, "data.bc" });
+    const globals = try std.fs.path.join(a, &.{ dir, "data.o" });
     var units: [4]Str = undefined;
-    for (&units, 0..) |*unit, i| {
-        const input = try std.fmt.allocPrint(a, "{s}{d}", .{ prefix, i });
-        unit.* = try std.mem.concat(a, u8, &.{ input, ".o" });
-        try tool(a, io, &.{ "opt", "-module-summary", input, "-o", unit.* });
-    }
-    // LLD -r forces static relocations. Request PIC code with a shared
-    // link, then combine the saved native objects, not the temporary DSO.
-    const obj = try std.fs.path.join(a, &.{ dir, "native" });
-    const flags = try std.mem.concat(a, u8, &.{ "-Wl,--thinlto-jobs=2,--lto-obj-path=", obj });
-    try tool(a, io, &.{ "clang", "-fuse-ld=lld", "-nostdlib", "-shared", flags, units[0], units[1], units[2], units[3], "-o", "/dev/null" });
+    for (&units, 0..) |*unit, i| unit.* = try std.fmt.allocPrint(a, "{s}{d}.o", .{ prefix, i });
+    // The optional helper keeps the same passes in memory. On failure the
+    // command-line tools rewrite every output in this private directory.
+    tool(a, io, &.{ "flint-thinlto", path, data, prefix }) catch {
+        const code = try std.fs.path.join(a, &.{ dir, "code.bc" });
+        const ready = try std.fs.path.join(a, &.{ dir, "ready.bc" });
+        try tool(a, io, &.{ "llvm-extract", "--rglob=.*", path, "-o", data });
+        try tool(a, io, &.{ "llvm-extract", "--delete", "--rglob=.*", path, "-o", code });
+        try tool(a, io, &.{ "opt", "-passes=always-inline", "-discard-value-names", code, "-o", ready });
+        try tool(a, io, &.{ "llvm-split", "-j=4", ready, "-o", prefix });
+        for (units, 0..) |unit, i| {
+            const input = try std.fmt.allocPrint(a, "{s}{d}", .{ prefix, i });
+            try tool(a, io, &.{ "opt", "-passes=strip-dead-prototypes", "-module-summary", "-module-hash", input, "-o", unit });
+        }
+    };
+    try tool(a, io, &.{ "clang", "-fPIC", "-c", data, "-o", globals });
+    // LLD's --lto-obj-path omits cached objects. Use the relocatable link
+    // itself and request PIC explicitly for downstream PIE and shared links.
     const output = try std.fs.path.join(a, &.{ dir, "program.o" });
-    var args: std.ArrayList(Str) = .empty;
-    try args.appendSlice(a, &.{ "ld", "-r", "-o", output, obj });
-    for (1..5) |i| try args.append(a, try std.fmt.allocPrint(a, "{s}{d}", .{ obj, i }));
-    try tool(a, io, args.items);
+    const pic = "-Wl,-mllvm=-relocation-model=pic,-mllvm=-import-instr-limit=0";
+    const cache = "-Wl,--thinlto-jobs=2,--thinlto-cache-dir=build/.flint-cache,--thinlto-cache-policy=cache_size_bytes=256m";
+    try tool(a, io, &.{ "clang", "-fuse-ld=lld", "-nostdlib", "-r", pic, cache, units[0], units[1], units[2], units[3], globals, "-o", output });
     return cwd.readFileAlloc(io, output, a, .unlimited);
 }
 

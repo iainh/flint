@@ -211,9 +211,8 @@ pub const Session = struct {
             try out.interface.flush();
             return;
         }
-        // DESIGN §13: LLVM can inline across function boundaries. Rebuild
-        // the entire module rather than reusing development fragments whose
-        // cache keys deliberately ignore the bodies of their callees.
+        // DESIGN §13: submit every function to LLVM. Only ThinLTO knows
+        // which optimized objects can be reused after importing callees.
         const object = if (self.release) blk: {
             const bytes = try llvm.emit(a, io, d, owned, target);
             for (owned.functions) |f| self.cache.generated(f.symbol, "LLVM release optimization");

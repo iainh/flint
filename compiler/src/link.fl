@@ -27,17 +27,32 @@ fn succeeds(tool: String, args: List(String)) -> Bool {
 }
 
 // Johnson, Amini and Li, ThinLTO (CGO 2017), doi:10.1109/CGO.2017.7863733.
-// Give the target-independent IR a host data layout before splitting.
-// Only build summaries here: the linker optimizes after importing callees.
+// LLD includes each imported module's hash in computeLTOCacheKey. Keep
+// shared literals out of that graph. Inline mandatory helpers up front,
+// then optimize ordinary calls within each name-based partition. As in
+// src/llvm_backend.zig, the final link always sees fresh data and runtime.
 fn partitioned(input: String, output: String, inputs: List(String)) -> Bool {
   let bc = input <> ".bc"
+  let data = input <> ".data.bc"
+  let globals = input <> ".data.o"
+  let code = input <> ".code.bc"
+  let ready = input <> ".ready.bc"
   let parts = list.map(["0", "1", "2", "3"], fn(n) { bc <> n })
   let objects = list.map(parts, fn(p) { p <> ".o" })
-  let ok = succeeds("clang", ["-Wno-override-module", "-emit-llvm", "-c", "-Xclang", "-disable-llvm-passes", "-O2", input, "-o", bc])
-    && succeeds("llvm-split", ["-j=4", bc, "-o", bc])
-    && list.all(parts, fn(p) { succeeds("opt", ["-module-summary", p, "-o", p <> ".o"]) })
-    && succeeds("clang", ["-fuse-ld=lld", "-Wl,--thinlto-jobs=2,--gc-sections", "-O2", "-pthread", "-o", output, ..list.append(objects, inputs)])
-  list.each([bc, ..list.append(parts, objects)], fs.remove)
+  let prepared = succeeds("flint-thinlto", [input, data, bc]) || {
+    succeeds("clang", ["-Wno-override-module", "-emit-llvm", "-c", "-Xclang", "-disable-llvm-passes", "-O2", input, "-o", bc])
+      && succeeds("llvm-extract", ["--rglob=.*", bc, "-o", data])
+      && succeeds("llvm-extract", ["--delete", "--rglob=.*", bc, "-o", code])
+      && succeeds("opt", ["-passes=always-inline", "-discard-value-names", code, "-o", ready])
+      && succeeds("llvm-split", ["-j=4", ready, "-o", bc])
+      && list.all(parts, fn(p) { succeeds("opt", ["-passes=strip-dead-prototypes", "-module-summary", "-module-hash", p, "-o", p <> ".o"]) })
+  }
+  let ok = prepared
+    && succeeds("clang", ["-fPIC", "-c", data, "-o", globals])
+    && succeeds("clang", ["-fuse-ld=lld", "-Wl,-mllvm=-import-instr-limit=0,--gc-sections",
+      "-Wl,--thinlto-jobs=2,--thinlto-cache-dir=build/.flint-cache,--thinlto-cache-policy=cache_size_bytes=256m",
+      "-O2", "-pthread", "-o", output, globals, ..list.append(objects, inputs)])
+  list.each([bc, data, globals, code, ready, ..list.append(parts, objects)], fs.remove)
   ok
 }
 

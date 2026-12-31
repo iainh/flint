@@ -19,7 +19,7 @@ fn remove(dir: Dir, io: Io, name: Str, comptime prefix: Str) !void {
         error.FileNotFound => return,
         else => return err,
     };
-    if (stat.kind != .file) return;
+    if (stat.kind != .file or (prefix.len == 0 and stat.size != 0)) return;
     // init can adopt a directory that already contains a build tree. Check
     // the expected file format before unlinking even a reserved output name.
     const file = dir.openFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -48,12 +48,19 @@ pub fn clean(a: std.mem.Allocator, io: Io, name: []const u8) !void {
     defer if (lock) |file| file.close(io);
     if (try child(build, io, ".flint-cache", true)) |cache| {
         defer cache.close(io);
-        // cache.zig stores each 32-byte Id in lowercase hex. Ignore other
-        // entries, including temporary files still being written.
+        // Flint writes lowercase IDs. LLD writes llvmcache- plus 40 uppercase
+        // hex digits and an empty pruning timestamp. Leave staging files alone.
         var it = cache.iterate();
         while (try it.next(io)) |entry| {
-            if (entry.name.len == 64 and std.mem.findNone(u8, entry.name, "0123456789abcdef") == null)
+            if (entry.name.len == 64 and std.mem.findNone(u8, entry.name, "0123456789abcdef") == null) {
                 try remove(cache, io, entry.name, flint.cacheMagic);
+            } else if (std.mem.startsWith(u8, entry.name, "llvmcache-") and entry.name.len == 50 and
+                std.mem.findNone(u8, entry.name[10..], "0123456789ABCDEF") == null)
+            {
+                try remove(cache, io, entry.name, std.elf.MAGIC);
+            } else if (std.mem.eql(u8, entry.name, "llvmcache.timestamp")) {
+                try remove(cache, io, entry.name, "");
+            }
         }
         build.deleteDir(io, ".flint-cache") catch |err| switch (err) {
             error.DirNotEmpty, error.FileNotFound => {},

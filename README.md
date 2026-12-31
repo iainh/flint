@@ -166,9 +166,13 @@ Use `[first, ..rest]` to prepend an item or match a non-empty list. The new list
 
 If you only need a total, calculate each value inside the fold. The [sales report](examples/sales/src/main.fl) uses `list.fold(rows, 0, fn(total, amount) { total + amount * 13 / 100 })` to avoid a temporary list of taxes. Keep `map` and `fold` separate when every transformation must finish before the first fold step runs.
 
-`flint build --release`, `flint run --release` and the self-hosted compiler’s `--build` use LLVM. For native builds with at least 4 MiB of LLVM IR, Flint can optimize four partitions with two concurrent ThinLTO jobs. Put `llvm-split` and `opt` on `PATH` and install LLD for Clang. Use matching LLVM versions. Smaller builds, cross-compilation and systems without compatible tools use whole-module Clang `-O2`.
+## Speed up large release builds
 
-Release builds can reuse checked Core, but always regenerate machine code and run a full link. They leave development code in the cache for the next ordinary build.
+`flint build --release`, `flint run --release` and the self-hosted compiler’s `--build` use LLVM. For native builds with at least 4 MiB of LLVM IR, Flint can optimize four partitions with two concurrent ThinLTO jobs. Install LLD for Clang and use matching LLVM versions.
+
+For [faster partition preparation](bench/bootstrap.md), run `zig build thinlto` from the source root and put `zig-out/bin` on `PATH`. Building the optional `flint-thinlto` helper requires a C++ compiler (`CXX` or `c++`), `llvm-config` and LLVM development headers and libraries. We tested LLVM 19. Both compilers look for the helper on `PATH`. If it’s absent or fails, they try `llvm-extract`, `llvm-split` and `opt` instead. Smaller builds, cross-compilation and systems without compatible tools use whole-module Clang `-O2`.
+
+ThinLTO reuses optimized partitions in `build/.flint-cache` when their code and dependencies still match. LLD periodically prunes its entries to a 256 MiB target. Both compilers rebuild constant data and run a full link even on a cache hit. `flint clean` clears both development and release caches.
 
 Flint drops an arithmetic check only when it can prove the operation safe. For example, in a countdown from a nonnegative `i`, `(i % 10000) * 13` fits in `Int`, but adding it to an unknown total still needs an overflow check. Eligible countdowns test the sign once and keep the signed path for negative inputs. See the [countdown measurements](bench/ranges.md).
 
@@ -228,7 +232,7 @@ Use `flint watch --lib --header` to rebuild the library after a save or `flint w
 
 In `examples/receipt`, run `flint build --timings`, change `13` to `15` in `src/pricing.fl` and run the command again. On the first such edit, `checked` and `generated` should each list only `fl_pricing_calculate_tax`. Input `200` now gives `tax=30 total=230`. Restore `13` to reuse the earlier result.
 
-`checked` counts functions that needed fresh Core checks and lowering. `generated` counts functions that needed machine code. Each build still checks capture contracts, infers and specializes types, verifies IR, inserts ownership operations and assembles an object. Delete `build/.flint-cache` between processes to force a cold build. Treat that directory like other executable build products: only reuse it from trusted sources.
+`checked` lists functions that needed fresh Core checks and lowering. In development, `generated` lists functions that needed machine code. In release builds, it lists all functions submitted to LLVM, including those in cached partitions. Each build still checks capture contracts, infers and specializes types, verifies IR, inserts ownership operations and assembles an object. Delete `build/.flint-cache` between processes to force a cold build. Treat that directory like other executable build products: only reuse it from trusted sources.
 
 An unchanged development build can skip linking with the [supported system GCC and GNU ld layout](src/link_cache.zig). Flint checks the source, object, tools, system dependencies and published files. A hit leaves output timestamps alone, so Make can reuse a C host too. Look for `link_ns=0` and `bytes_written=0`. Source edits, C imports, custom compiler wrappers, other toolchains and release builds still use a full link. See the [link measurements](bench/linking.md) for timings and limits.
 

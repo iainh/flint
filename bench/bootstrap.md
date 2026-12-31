@@ -1,5 +1,63 @@
 # Flint compiler comparison
 
+## One LLVM process cut clean build time by 16% in Flint and 20% in Zig
+
+The optional [flint-thinlto helper](../compiler/thinlto.cpp) saved about 1.1 seconds on a clean self-hosted build and 1.7 seconds with Zig. Both compilers produced byte-identical executables with and without the helper for each input. The self-hosted build used 7.4 MiB more peak memory. Zig’s peak changed by less than 0.1 MiB.
+
+| Median, separate tools → helper | Self-built `front --build` | Zig `flint build --release` |
+|---|---:|---:|
+| Clean, s | 7.133 → 6.007 (−16%) | 8.338 → 6.669 (−20%) |
+| Unchanged, s | 3.412 → 2.285 (−33%) | 3.204 → 1.555 (−51%) |
+| String edit, s | 3.438 → 2.339 (−32%) | 3.190 → 1.594 (−50%) |
+| Function edit, s | 5.221 → 4.287 (−18%) | 5.310 → 3.804 (−28%) |
+| Clean peak RSS, KiB | 134,576 → 142,114 | 188,218 → 188,244 |
+| Unchanged peak RSS, KiB | 134,576 → 142,120 | 162,574 → 162,662 |
+
+We ran the [four-build sequence below](#thinlto-reused-three-of-four-partitions-after-a-function-edit) four times per compiler and mode on the same 46 source files, alternating the order. We used the same compiler binaries for both modes. For the control, we left `flint-thinlto` off `PATH`. For the helper run, we put it on `PATH` and made `llvm-extract`, `llvm-split` and `opt` fail. All 64 builds passed the output checks and added 4, 0, 0 and 1 native cache entries per sequence. That rules out a silent fallback to whole-module Clang. The measurements exclude building the helper itself.
+
+The helper reads textual IR once, supplies the native data layout and separates constant data from code. It runs LLVM’s mandatory inliner, splits the code by symbol name and writes four bitcode objects with summaries and hashes. Only the data module and the four objects cross the process boundary. Clang still compiles the data and LLD still manages [ThinLTO caching](https://clang.llvm.org/docs/ThinLTO.html#incremental). See the [setup instructions](../README.md#speed-up-large-release-builds).
+
+## ThinLTO reused three of four partitions after a function edit
+
+Unchanged release builds took 48% less time with self-built `front` and 65% less with Zig `flint`. A same-length string edit reused all four code partitions. Changing an integer in a function rebuilt one. A clean `front` build took 11% longer, so this strategy pays off on the first rebuild in this workload.
+
+| Median elapsed time, before → after | Self-built `front --build` | Zig `flint build --release` | New native cache entries per build |
+|---|---:|---:|---:|
+| Clean | 6.65 → 7.38 s | 8.80 → 7.74 s | 4 |
+| Unchanged | 6.70 → 3.47 s | 8.58 → 2.99 s | 0 |
+| String edit | 6.90 → 3.50 s | 8.29 → 2.88 s | 0 |
+| Function edit | 6.63 → 5.32 s | 8.18 → 4.94 s | 1 |
+
+| Cost, before → after | Self-built `front` | Zig `flint` |
+|---|---:|---:|
+| Peak RSS, clean build, KiB | 147,816 → 134,286 | 187,712 → 188,160 |
+| Peak RSS, unchanged build, KiB | 146,992 → 134,254 | 183,350 → 162,686 |
+| Executable, bytes | 1,320,424 → 1,319,304 | 1,928,488 → 2,062,984 |
+| Generated compiler `--check`, ms | 894 → 971 | 887 → 836 |
+
+We compared against `c71328a` on two x86-64 Linux CPUs with LLVM 19.1.7 and `FLINT_WORKERS=2`. Both versions compiled the same 46 files from that commit. Run four pairs per compiler, alternating which version goes first. Start each sequence without `build/`, rebuild unchanged, change `"ok="` to `"OK="` in `compiler/src/main.fl`, then change the module counter from `n + 1` to `n + 3`. Count new `llvmcache-*` files after each build. All eight cached sequences produced the counts above. Each generated compiler had to print `ok=46`, `ok=46`, `OK=46` and `OK=138` respectively with `--serial`. The `--check` row pools all 16 runs per version. Peak RSS measures the largest process, not concurrent memory use.
+
+[Johnson, Amini and Li](https://doi.org/10.1109/CGO.2017.7863733) describe incremental ThinLTO. LLVM’s [cache key](https://github.com/llvm/llvm-project/blob/llvmorg-19.1.7/llvm/lib/LTO/LTO.cpp#L193-L221) includes the hashes of modules that supplied imports. In an earlier experiment with unrestricted imports, even a one-character edit invalidated all four entries.
+
+[Flint](../compiler/src/link.fl) and [Zig](../src/llvm_backend.zig) instead link a fresh data object, inline mandatory helpers before splitting by symbol name and restrict optional inlining to each partition. LLVM hashes the remaining code and tracks dependencies. New declarations, different literal lengths or changed specialization can still affect several partitions. The [LLD cache](https://clang.llvm.org/docs/ThinLTO.html#incremental) lives alongside development entries in `build/.flint-cache`. A hit still requires parsing, IR generation, partitioning and linking.
+
+### Preparing partitions accounts for the clean-build slowdown
+
+Four more alternating pairs of `front --build --timings` measured 7.137 → 7.329 s end to end (+2.7%). The original 11% increase didn’t repeat at that size. Before publication, the median fell from 1.355 to 1.339 s. Publication, which includes the LLVM tools and final link, rose from 5.733 to 5.987 s.
+
+To isolate the backend, we replayed one 5,498,294-byte `front --llvm` output through each pipeline four times, reversing the order every round. Each run started with an empty native cache and linked the same runtime object. The columns report independent medians.
+
+| Backend only | Prepare bitcode | Optimize and link | Total |
+|---|---:|---:|---:|
+| Before partition caching | 1.374 s | 4.337 s | 5.708 s |
+| Separate tools | 2.063 s | 3.940 s | 5.975 s |
+| Separate tools without LLD cache reads or writes | 2.120 s | 3.801 s | 5.910 s |
+| Experimental single-process preparation with caching | 1.103 s | 3.831 s | 4.929 s |
+
+The new extraction and mandatory inlining steps took 351 and 492 ms respectively. Splitting and summary generation recovered some of that time. Disabling cache I/O alone left most of the slowdown in place.
+
+The prototype used LLVM 19’s C++ API to remove data definitions, inline mandatory helpers, split the module, strip unused declarations and write four summaries without intermediate bitcode files. It kept the separate data object and final LLD command. All four executable pairs matched byte for byte. Repeating the edit sequence produced 4, 0, 0 and 1 new cache entries and the expected outputs. The integrated helper above also handles data extraction and target layout.
+
 ## Partitioned builds, ASCII scanning and compact syntax
 
 Clean compiler builds took 28% less time with self-built `front` and 19% less with Zig `flint`. Both used less peak memory. The generated compilers took about the same time to check their sources across runs. The main cost was disk space, especially the relocatable object that Zig keeps for reuse.
@@ -14,7 +72,7 @@ Clean compiler builds took 28% less time with self-built `front` and 19% less wi
 
 We ran four alternating pairs with [bootstrap.py’s `sample`](bootstrap.py) on two x86-64 Linux CPUs, LLVM 19.1.7 and `FLINT_WORKERS=2`. Both toolchains built the same 46 compiler files from `5a0a750` (598,137 bytes). Each build started without `build/`. GNU time reports the largest process RSS, not the sum of concurrent processes.
 
-Both [Zig](../src/llvm_backend.zig) and [Flint](../compiler/src/link.fl) use [ThinLTO](https://doi.org/10.1109/CGO.2017.7863733) for native modules of at least 4 MiB when compatible tools are available. Four partitions share summaries and run up to two backend jobs. These are local tuning choices. The final link discards unreachable sections without removing exports from `program.o`. Smaller modules, cross builds and failed partition attempts use whole-module Clang. Neither path caches optimized partitions.
+Both [Zig](../src/llvm_backend.zig) and [Flint](../compiler/src/link.fl) use [ThinLTO](https://doi.org/10.1109/CGO.2017.7863733) for native modules of at least 4 MiB when compatible tools are available. Four partitions share summaries and run up to two backend jobs. These are local tuning choices. The final link discards unreachable sections without removing exports from `program.o`. Smaller modules, cross builds and failed partition attempts use whole-module Clang. These measurements predate the partition cache.
 
 ### Serial parsing used 20% less peak memory on compiler sources
 

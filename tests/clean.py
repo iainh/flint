@@ -44,6 +44,21 @@ pub fn main() -> Nil { io.println_int(42) }
         self.assertIn('fl_main', self.invoke('build', '--timings').stderr)
         self.assertEqual(subprocess.check_output([self.build / 'probe']), b'42\n')
 
+    def test_thinlto_cache(self):
+        cache = self.build / '.flint-cache'
+        cache.mkdir(parents=True)
+        obj = cache / ('llvmcache-' + 'A' * 40)
+        stamp = cache / 'llvmcache.timestamp'
+        for file in (obj, stamp):
+            file.write_bytes(b'keep')
+        self.invoke('clean')
+        for file in (obj, stamp):
+            self.assertEqual(file.read_bytes(), b'keep')
+        obj.write_bytes(b'\x7fELF')
+        stamp.write_bytes(b'')
+        self.invoke('clean')
+        self.assertFalse(cache.exists())
+
     def test_library(self):
         (self.root / 'src').mkdir()
         (self.root / 'src/api.fl').write_text('@export(c, "ping") pub fn ping() -> Nil { Nil }\n')
