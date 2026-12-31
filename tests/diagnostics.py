@@ -34,11 +34,140 @@ class Diagnostics(unittest.TestCase):
             err,
             '-- TYPE MISMATCH [type_mismatch] --------------------------- src/main.fl:2:3\n'
             '\n'
-            'type mismatch: expected Int, got Bool\n'
+            "type mismatch in return value of 'main': expected Int, got Bool\n"
             '\n'
             '2 |   True\n'
             '  |   ^^^^\n',
         )
+
+    def test_compound_type_formatting_and_inner_diff(self):
+        self.main.write_text(
+            'fn load() -> Result(Int, String) {\n'
+            '  Error(True)\n'
+            '}\n'
+            'pub fn main() -> Int { 0 }\n'
+        )
+        err = self.run_cli('check').stderr
+        self.assertIn("type mismatch in return value of 'load': expected Result(Int, String), got Result(Int, Bool)", err)
+        self.assertIn('  Expected: Result(Int, String)\n                        ^^^^^^\n', err)
+        self.assertIn('  Found:    Result(Int, Bool)\n                        ^^^^\n', err)
+
+        self.main.write_text(
+            'fn pair() -> #(Int, List(String)) {\n'
+            '  #(1, [2])\n'
+            '}\n'
+            'pub fn main() -> Int { 0 }\n'
+        )
+        tuple_err = self.run_cli('check').stderr
+        self.assertNotIn('Tuple$', tuple_err)
+        self.assertNotIn('0:', tuple_err)
+        self.assertIn('expected #(Int, List(String)), got #(Int, List(Int))', tuple_err)
+        self.assertIn('  Expected: #(Int, List(String))\n                        ^^^^^^\n', tuple_err)
+        self.assertIn('  Found:    #(Int, List(Int))\n                        ^^^\n', tuple_err)
+
+        self.main.write_text(
+            'fn raw() -> BitArray {\n'
+            '  1\n'
+            '}\n'
+            'pub fn main() -> Int { 0 }\n'
+        )
+        bits_err = self.run_cli('check').stderr
+        self.assertIn("expected BitArray, got Int", bits_err)
+        self.assertNotIn('flint/bit_array.BitArray', bits_err)
+
+    def test_function_arity_and_rigid_type_variable(self):
+        self.main.write_text(
+            'fn apply(f: fn(Int) -> Int) -> Int { f(1) }\n'
+            'pub fn main() -> Int {\n'
+            '  apply(fn() { 1 })\n'
+            '}\n'
+        )
+        arity_err = self.run_cli('check').stderr
+        self.assertIn("in 1st argument to 'apply': expected fn(Int) -> Int (arity 1), got fn() -> a (arity 0)", arity_err)
+        self.assertIn("Hint: Change the function's parameter list to match the expected number of arguments.\n", arity_err)
+
+        self.main.write_text(
+            'fn apply(f: fn(Int) -> Int) -> Int { f(1) }\n'
+            'pub fn main() -> Int {\n'
+            '  apply(fn() -> Int { 1 })\n'
+            '}\n'
+        )
+        typed_arity_err = self.run_cli('check').stderr
+        self.assertIn("in 1st argument to 'apply': expected fn(Int) -> Int (arity 1), got fn() -> Int (arity 0)", typed_arity_err)
+
+        self.main.write_text(
+            'fn id(x: a) -> a {\n'
+            '  1\n'
+            '}\n'
+            'pub fn main() -> Int { id(1) }\n'
+        )
+        rigid_err = self.run_cli('check').stderr
+        self.assertIn("type mismatch in return value of 'id': expected a, got Int (rigid type variable)", rigid_err)
+        self.assertIn('Hint: A type parameter annotated in a function signature is rigid', rigid_err)
+
+    def test_canonical_unbound_type_vars_avoid_rigid_collision(self):
+        self.main.write_text(
+            'fn wrap(x: a) -> Result(a, b) {\n'
+            '  Ok(1)\n'
+            '}\n'
+            'pub fn main() -> Int { 0 }\n'
+        )
+        err = self.run_cli('check').stderr
+        self.assertNotIn('?', err)
+        self.assertIn('expected Result(a, b), got Result(Int, c) (rigid type variable)', err)
+
+    def test_operator_and_domain_hints(self):
+        cases = [
+            ('pub fn main() -> Int { 1 + 2.0 }\n', "in '+' expression", "Use '+.' for Float addition"),
+            ('pub fn main() -> Float { 1.0 +. 2 }\n', "in '+.' expression", "Use '+' for Int addition"),
+            ('pub fn main() -> Int { 1 + "a" }\n', "in '+' expression", "Use '<>' to concatenate String values"),
+            ('fn f() -> Int { 1 }\npub fn main() -> Int { f }\n', "in return value of 'main'", "Add '()' to call it"),
+            ('pub fn main() -> Int { Ok(1) }\n', "in return value of 'main'", "result.try"),
+            ('pub fn main() -> Result(Int, String) { 1 }\n', "in return value of 'main'", "Wrap this value in Ok(...)"),
+            ('import flint/option.{type Option, Some}\npub fn main() -> Int { Some(1) }\n', "in return value of 'main'", "option.unwrap"),
+            ('import flint/option.{type Option}\npub fn main() -> Option(Int) { 1 }\n', "in return value of 'main'", "Wrap this value in Some(...)"),
+            ('pub fn main() -> String { 42 }\n', "in return value of 'main'", "int.to_string"),
+            ('pub fn main() -> Int { "42" }\n', "in return value of 'main'", "int.parse"),
+            ('pub fn main() -> Int { case True { True -> 1 False -> "no" } }\n', "in case branch", "int.parse"),
+            ('pub fn main() -> Int { case True { True -> "a" False -> True } }\n', "in case branch", "bool.to_string"),
+            ('pub fn main() -> Int { case True { True -> #(1, 2) False -> #(1, "a") } }\n', "in case branch", "Every branch of a 'case' expression"),
+            ('pub fn main() -> Int { case 1 { x if x -> 1 _ -> 2 } }\n', "in case guard", "A case guard after 'if' must evaluate to a Bool"),
+            ('pub fn main() -> List(Int) { [1, True] }\n', "in list element", "Every element of a list must have the same type"),
+            ('pub fn main() -> Int { let count: Int = True count }\n', "in 'let count' annotation", "expected Int, got Bool"),
+        ]
+        for code, expected_ctx, expected_hint in cases:
+            with self.subTest(ctx=expected_ctx, hint=expected_hint):
+                self.main.write_text(code)
+                err = self.run_cli('check').stderr
+                self.assertIn(expected_ctx, err)
+                self.assertIn(expected_hint, err)
+
+    def test_record_update_and_argument_provenance(self):
+        self.main.write_text(
+            'type User { User(name: String, age: Int) }\n'
+            'pub fn main() -> User {\n'
+            '  let u = User("Ada", 36)\n'
+            '  User(..u, age: "old")\n'
+            '}\n'
+        )
+        err = self.run_cli('check').stderr
+        self.assertIn("in 'User' record update", err)
+        self.assertIn('expected Int, got String', err)
+
+        self.main.write_text(
+            'fn add(a: Int, b: Int) -> Int { a + b }\n'
+            'pub fn main() -> Int { add(1, "two") }\n'
+        )
+        arg_err = self.run_cli('check').stderr
+        self.assertIn("in 2nd argument to 'add': expected Int, got String", arg_err)
+
+        self.main.write_text(
+            'fn greet(name name: String, times times: Int) -> String { name }\n'
+            'pub fn main() -> String { greet(name: "hi", 1) }\n'
+        )
+        label_err = self.run_cli('check').stderr
+        self.assertIn('ARGUMENT MISMATCH [argument_mismatch]', label_err)
+        self.assertIn('Put all positional arguments before any labelled arguments', label_err)
 
     def test_utf8_and_tab_caret_alignment(self):
         self.main.write_text('pub fn main() -> Int {\n\tlet label = "é🪨" missing + 1\n}\n')

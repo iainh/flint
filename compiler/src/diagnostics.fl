@@ -172,7 +172,7 @@ fn classify_error_other(reason: String) -> Info {
       False -> case any_of(reason, ["raw C imports", "C header", "C dependency", "C module", "external libraries"]) {
         True -> Info("c_import_error", "C IMPORT", "")
         False -> case any_of(reason, ["type mismatch", "infinite type", "cannot infer", "unresolved closure type", "type inference too deep", "expanding recursive type", "cyclic type alias", "type alias expansion too deep", "wrong number of type arguments", "takes no type arguments", "unbound type variable", "Result requires two type arguments", "equality is not defined", "equality schema"]) {
-          True -> Info("type_mismatch", "TYPE MISMATCH", "")
+          True -> Info("type_mismatch", "TYPE MISMATCH", type_hint(reason))
           False -> classify_error_names(reason)
         }
       }
@@ -217,8 +217,8 @@ fn classify_error_tail(reason: String) -> Info {
         True -> Info("unknown_type", "UNKNOWN TYPE", "")
         False -> case any_of(reason, ["unknown field", "not common to all variants", "record update", "tuple index", "expected a tuple"]) {
           True -> Info("field_error", "RECORD ERROR", "")
-          False -> case any_of(reason, ["unknown label", "missing argument", "too many arguments", "unexpected argument", "expects ", "wrong number of fields", "labelled arguments", "positional field after labelled", "rest pattern"]) {
-            True -> Info("argument_mismatch", "ARGUMENT MISMATCH", "")
+          False -> case any_of(reason, ["unknown label", "missing argument", "too many arguments", "unexpected argument", "expects ", "wrong number of fields", "labelled arguments", "positional field after labelled", "positional argument after labelled", "rest pattern"]) {
+            True -> Info("argument_mismatch", "ARGUMENT MISMATCH", argument_hint(reason))
             False -> case has(reason, "private ") {
               True -> Info("private_access", "PRIVATE ACCESS", "")
               False -> case any_of(reason, ["unknown name", "unknown variable", "unknown function", "is not callable", "expected a constructor", "expected a function"]) {
@@ -237,6 +237,400 @@ fn classify_error_tail(reason: String) -> Info {
             }
           }
         }
+      }
+    }
+  }
+}
+
+type TypeMismatch {
+  TypeMismatch(context: String, expected: String, actual: String, rigid: Bool, arity: Bool)
+}
+
+fn slice_before(text: String, needle: String) -> String {
+  case string.find(text, needle) {
+    Ok(idx) -> result.unwrap(string.byte_slice(text, 0, idx), text)
+    Error(_) -> text
+  }
+}
+
+fn trim_type_suffix(raw: String) -> String {
+  let s1 = slice_before(raw, "; local '")
+  let s2 = case string.ends_with(s1, " (rigid type variable)") {
+    True -> result.unwrap(string.byte_slice(s1, 0, string.byte_length(s1) - 22), s1)
+    False -> s1
+  }
+  let s3 = case string.ends_with(s2, " (different arity)") {
+    True -> result.unwrap(string.byte_slice(s2, 0, string.byte_length(s2) - 18), s2)
+    False -> s2
+  }
+  case string.ends_with(s3, ")") {
+    True -> slice_before(s3, " (arity ")
+    False -> s3
+  }
+}
+
+fn parse_type_mismatch(reason: String) -> Result(TypeMismatch, Nil) {
+  case string.starts_with(reason, "type mismatch") {
+    False -> Error(Nil)
+    True -> {
+      let rest = result.unwrap(string.byte_slice(reason, 13, string.byte_length(reason) - 13), "")
+      use #(context, body) <- result.try(case string.starts_with(rest, " in ") {
+        True -> case string.find(rest, ": expected ") {
+          Error(_) -> Error(Nil)
+          Ok(marker) -> {
+            let ctx = result.unwrap(string.byte_slice(rest, 4, marker - 4), "")
+            let after = result.unwrap(string.byte_slice(rest, marker + 11, string.byte_length(rest) - (marker + 11)), "")
+            Ok(#(ctx, after))
+          }
+        }
+        False -> case string.starts_with(rest, ": expected ") {
+          True -> Ok(#("", result.unwrap(string.byte_slice(rest, 11, string.byte_length(rest) - 11), "")))
+          False -> Error(Nil)
+        }
+      })
+      case string.find(body, ", got ") {
+        Error(_) -> Error(Nil)
+        Ok(split) -> {
+          let raw_exp = result.unwrap(string.byte_slice(body, 0, split), "")
+          let raw_act = result.unwrap(string.byte_slice(body, split + 6, string.byte_length(body) - (split + 6)), "")
+          let rigid = has(reason, "(rigid type variable)")
+          let arity = has(reason, "(arity ") || has(reason, "(different arity)")
+          Ok(TypeMismatch(context, trim_type_suffix(raw_exp), trim_type_suffix(raw_act), rigid, arity))
+        }
+      }
+    }
+  }
+}
+
+fn scan_result_comma(data: bytes.Bytes, i: Int, end: Int, depth: Int) -> Result(Int, Nil) {
+  case i >= end {
+    True -> Error(Nil)
+    False -> case bytes.get_or(data, i, -1) {
+      40 -> scan_result_comma(data, i + 1, end, depth + 1)
+      41 -> case depth == 0 {
+        True -> Error(Nil)
+        False -> scan_result_comma(data, i + 1, end, depth - 1)
+      }
+      44 -> case depth == 0 {
+        True -> Ok(i)
+        False -> scan_result_comma(data, i + 1, end, depth)
+      }
+      _ -> scan_result_comma(data, i + 1, end, depth)
+    }
+  }
+}
+
+fn unwrap_result_ok(t: String) -> Result(String, Nil) {
+  case string.starts_with(t, "Result(") && string.ends_with(t, ")") {
+    False -> Error(Nil)
+    True -> {
+      let inner = result.unwrap(string.byte_slice(t, 7, string.byte_length(t) - 8), "")
+      let data = bytes.from_string(inner)
+      use comma <- result.try(scan_result_comma(data, 0, bytes.length(data), 0))
+      Ok(string.trim(result.unwrap(string.byte_slice(inner, 0, comma), "")))
+    }
+  }
+}
+
+fn unwrap_option_inner(t: String) -> Result(String, Nil) {
+  case string.ends_with(t, ")") {
+    False -> Error(Nil)
+    True -> case string.starts_with(t, "Option(") {
+      True -> Ok(string.trim(result.unwrap(string.byte_slice(t, 7, string.byte_length(t) - 8), "")))
+      False -> case string.starts_with(t, "flint/option.Option(") {
+        True -> Ok(string.trim(result.unwrap(string.byte_slice(t, 20, string.byte_length(t) - 21), "")))
+        False -> Error(Nil)
+      }
+    }
+  }
+}
+
+fn unwrap_zero_arg_fn(t: String) -> Result(String, Nil) {
+  case string.starts_with(t, "fn() -> ") {
+    True -> Ok(result.unwrap(string.byte_slice(t, 8, string.byte_length(t) - 8), ""))
+    False -> Error(Nil)
+  }
+}
+
+fn argument_hint(reason: String) -> String {
+  case has(reason, "positional field after labelled") || has(reason, "positional argument after labelled") {
+    True -> "Put all positional arguments before any labelled arguments (label: value)."
+    False -> case has(reason, "unknown label") {
+      True -> "Check the parameter labels in the function or constructor definition."
+      False -> case has(reason, "has no labelled arguments") {
+        True -> "Pass arguments positionally without 'label:' prefixes."
+        False -> ""
+      }
+    }
+  }
+}
+
+fn type_hint(reason: String) -> String {
+  case parse_type_mismatch(reason) {
+    Error(_) -> ""
+    Ok(TypeMismatch(context, expected, actual, rigid, arity)) -> case rigid, arity {
+      True, _ -> "A type parameter annotated in a function signature is rigid and cannot be specialized to a concrete type inside its body."
+      False, True -> "Change the function's parameter list to match the expected number of arguments."
+      False, False -> case expected, actual {
+        "Int", "Float" -> case context {
+          "'+' expression" -> "Use '+.' for Float addition, or convert with float.truncate or float.round."
+          "'-' expression" -> "Use '-.' for Float subtraction, or convert with float.truncate or float.round."
+          "'*' expression" -> "Use '*.' for Float multiplication, or convert with float.truncate or float.round."
+          "'/' expression" -> "Use '/.' for Float division, or convert with float.truncate or float.round."
+          "'<' expression" -> "Use '<.' for Float comparisons, or convert with float.truncate or float.round."
+          "'<=' expression" -> "Use '<=.' for Float comparisons, or convert with float.truncate or float.round."
+          "'>' expression" -> "Use '>.' for Float comparisons, or convert with float.truncate or float.round."
+          "'>=' expression" -> "Use '>=.' for Float comparisons, or convert with float.truncate or float.round."
+          _ -> "Flint does not implicitly convert between Int and Float. Use float.truncate or float.round to convert to Int."
+        }
+        "Float", "Int" -> case context {
+          "'+.' expression" -> "Use '+' for Int addition, or convert with int.to_float."
+          "'-.' expression" -> "Use '-' for Int subtraction, or convert with int.to_float."
+          "'*.' expression" -> "Use '*' for Int multiplication, or convert with int.to_float."
+          "'/.' expression" -> "Use '/' for Int division, or convert with int.to_float."
+          "'<.' expression" -> "Use '<' for Int comparisons, or convert with int.to_float."
+          "'<=.' expression" -> "Use '<=' for Int comparisons, or convert with int.to_float."
+          "'>.' expression" -> "Use '>' for Int comparisons, or convert with int.to_float."
+          "'>=.' expression" -> "Use '>=' for Int comparisons, or convert with int.to_float."
+          _ -> "Flint does not implicitly convert between Int and Float. Use int.to_float to convert to Float."
+        }
+        "Int", "String" if context == "'+' expression" -> "Use '<>' to concatenate String values instead of '+'."
+        _, _ -> type_hint_more(context, expected, actual)
+      }
+    }
+  }
+}
+
+fn type_hint_more(context: String, expected: String, actual: String) -> String {
+  case unwrap_zero_arg_fn(actual) {
+    Ok(ret) if ret == expected -> "This is a function value, not its result. Add '()' to call it."
+    _ -> case string.starts_with(expected, "fn(") && !string.starts_with(actual, "fn(") {
+      True -> "Wrap this expression in an anonymous function, such as fn(...) { ... }."
+      False -> case unwrap_result_ok(actual) {
+        Ok(ok_t) if ok_t == expected -> "This expression produces a Result. Handle it with 'case' or unwrap with 'result.try' or 'result.unwrap'."
+        _ -> case unwrap_result_ok(expected) {
+          Ok(ok_t) if ok_t == actual -> "Wrap this value in Ok(...) to produce a Result."
+          _ -> case unwrap_option_inner(actual) {
+            Ok(inner) if inner == expected -> "This expression produces an Option. Handle it with 'case' or 'option.unwrap'."
+            _ -> case unwrap_option_inner(expected) {
+              Ok(inner) if inner == actual -> "Wrap this value in Some(...) to produce an Option."
+              _ -> case expected, actual {
+                "String", "Int" -> "Convert an Int to a String with int.to_string."
+                "String", "Float" -> "Convert a Float to a String with float.to_string."
+                "String", "Bool" -> "Convert a Bool to a String with bool.to_string."
+                "Int", "String" -> "Parse a String into an Int with int.parse (which returns a Result)."
+                "Float", "String" -> "Parse a String into a Float with float.parse (which returns a Result)."
+                _, _ -> case context {
+                  "case branch" -> "Every branch of a 'case' expression must evaluate to the same type."
+                  "case guard" -> "A case guard after 'if' must evaluate to a Bool."
+                  "list element" -> "Every element of a list must have the same type."
+                  _ -> ""
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+type TypeKind {
+  TApp
+  TTuple
+  TArrow
+}
+
+type TypeNode {
+  TypeNode(kind: TypeKind, name: String, start: Int, end: Int, children: List(TypeNode))
+}
+
+fn skip_type_space(data: bytes.Bytes, pos: Int, end: Int) -> Int {
+  case pos < end && bytes.get_or(data, pos, -1) == 32 {
+    True -> skip_type_space(data, pos + 1, end)
+    False -> pos
+  }
+}
+
+fn is_type_name_char(b: Int) -> Bool {
+  is_alpha(b) || is_digit(b) || b == 95 || b == 46 || b == 47
+}
+
+fn scan_type_name(data: bytes.Bytes, pos: Int, end: Int) -> Int {
+  case pos < end && is_type_name_char(bytes.get_or(data, pos, -1)) {
+    True -> scan_type_name(data, pos + 1, end)
+    False -> pos
+  }
+}
+
+fn parse_type_list(text: String, data: bytes.Bytes, pos: Int, end: Int, close: Int, acc: List(TypeNode)) -> Result(#(List(TypeNode), Int), Nil) {
+  let p0 = skip_type_space(data, pos, end)
+  case acc, bytes.get_or(data, p0, -1) == close {
+    [], True -> Ok(#([], p0 + 1))
+    _, _ -> {
+      use #(item, p1) <- result.try(parse_type_node(text, data, p0, end))
+      let p2 = skip_type_space(data, p1, end)
+      let next_acc = [item, ..acc]
+      case bytes.get_or(data, p2, -1) {
+        b if b == close -> Ok(#(list.reverse(next_acc), p2 + 1))
+        44 -> parse_type_list(text, data, p2 + 1, end, close, next_acc)
+        _ -> Error(Nil)
+      }
+    }
+  }
+}
+
+fn parse_type_node(text: String, data: bytes.Bytes, pos: Int, end: Int) -> Result(#(TypeNode, Int), Nil) {
+  let start = skip_type_space(data, pos, end)
+  case start >= end {
+    True -> Error(Nil)
+    False -> {
+      let b0 = bytes.get_or(data, start, -1)
+      let b1 = bytes.get_or(data, start + 1, -1)
+      let b2 = bytes.get_or(data, start + 2, -1)
+      case b0 == 35 && b1 == 40 {
+        True -> {
+          use #(elems, stop) <- result.try(parse_type_list(text, data, start + 2, end, 41, []))
+          Ok(#(TypeNode(TTuple, "", start, stop, elems), stop))
+        }
+        False -> case b0 == 102 && b1 == 110 && b2 == 40 {
+          True -> {
+            use #(params, p1) <- result.try(parse_type_list(text, data, start + 3, end, 41, []))
+            let p2 = skip_type_space(data, p1, end)
+            case bytes.get_or(data, p2, -1) == 45 && bytes.get_or(data, p2 + 1, -1) == 62 {
+              False -> Error(Nil)
+              True -> {
+                use #(ret, stop) <- result.try(parse_type_node(text, data, p2 + 2, end))
+                Ok(#(TypeNode(TArrow, "", start, stop, list.append(params, [ret])), stop))
+              }
+            }
+          }
+          False -> {
+            let name_end = scan_type_name(data, start, end)
+            case name_end == start {
+              True -> Error(Nil)
+              False -> {
+                let name = result.unwrap(string.byte_slice(text, start, name_end - start), "")
+                let p1 = skip_type_space(data, name_end, end)
+                case bytes.get_or(data, p1, -1) == 40 {
+                  True -> {
+                    use #(args, stop) <- result.try(parse_type_list(text, data, p1 + 1, end, 41, []))
+                    Ok(#(TypeNode(TApp, name, start, stop, args), stop))
+                  }
+                  False -> Ok(#(TypeNode(TApp, name, start, name_end, []), name_end))
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn parse_full_type(text: String) -> Result(TypeNode, Nil) {
+  let data = bytes.from_string(text)
+  let end = bytes.length(data)
+  use #(node, stop) <- result.try(parse_type_node(text, data, 0, end))
+  case skip_type_space(data, stop, end) == end {
+    True -> Ok(node)
+    False -> Error(Nil)
+  }
+}
+
+fn same_nodes_len(xs: List(TypeNode), ys: List(TypeNode)) -> Bool {
+  case xs, ys {
+    [], [] -> True
+    [_, ..xr], [_, ..yr] -> same_nodes_len(xr, yr)
+    _, _ -> False
+  }
+}
+
+fn collect_diff_children(
+  es: List(TypeNode),
+  acts: List(TypeNode),
+  exp_acc: List(#(Int, Int)),
+  act_acc: List(#(Int, Int)),
+) -> #(List(#(Int, Int)), List(#(Int, Int))) {
+  case es, acts {
+    [e, ..er], [a, ..ar] -> {
+      let #(next_exp, next_act) = collect_diff_spans(e, a, exp_acc, act_acc)
+      collect_diff_children(er, ar, next_exp, next_act)
+    }
+    _, _ -> #(exp_acc, act_acc)
+  }
+}
+
+fn collect_diff_spans(
+  e: TypeNode,
+  act: TypeNode,
+  exp_acc: List(#(Int, Int)),
+  act_acc: List(#(Int, Int)),
+) -> #(List(#(Int, Int)), List(#(Int, Int))) {
+  let TypeNode(ek, en, es, ee, ec) = e
+  let TypeNode(ak, an, as0, ae, ac) = act
+  case ek == ak && en == an && same_nodes_len(ec, ac) {
+    True -> case ec {
+      [] -> #(exp_acc, act_acc)
+      _ -> collect_diff_children(ec, ac, exp_acc, act_acc)
+    }
+    False -> #([#(es, ee), ..exp_acc], [#(as0, ae), ..act_acc])
+  }
+}
+
+fn write_carets(out: writer.Writer, spans: List(#(Int, Int)), cursor: Int, caret_color: String, use_color: Bool) -> writer.Writer {
+  case spans {
+    [] -> out
+    [#(start, end), ..rest] -> {
+      let a = repeat(" ", start - cursor, out)
+      let b = case use_color { True -> writer.write(a, caret_color) False -> a }
+      let c = repeat("^", end - start, b)
+      let d = case use_color { True -> writer.write(c, "\u{1b}[0m") False -> c }
+      write_carets(d, rest, end, caret_color, use_color)
+    }
+  }
+}
+
+fn write_diff_line(
+  out: writer.Writer,
+  label: String,
+  text: String,
+  spans: List(#(Int, Int)),
+  caret_color: String,
+  use_color: Bool,
+) -> writer.Writer {
+  let a = case use_color { True -> writer.write(out, "\u{1b}[2m") False -> out }
+  let b = a |> writer.write("  ") |> writer.write(label) |> writer.write(" ")
+  let c = case use_color { True -> writer.write(b, "\u{1b}[0m") False -> b }
+  let d = c |> writer.write(text) |> writer.write("\n")
+  case spans {
+    [] -> d
+    _ -> {
+      let e = repeat(" ", 2 + string.byte_length(label) + 1, d)
+      write_carets(e, spans, 0, caret_color, use_color) |> writer.write("\n")
+    }
+  }
+}
+
+fn write_type_diff(out: writer.Writer, reason: String, use_color: Bool) -> writer.Writer {
+  case parse_type_mismatch(reason) {
+    Error(_) -> out
+    Ok(TypeMismatch(_, expected, actual, _, _)) -> case has(expected, "(") || has(actual, "(") {
+      False -> out
+      True -> case parse_full_type(expected), parse_full_type(actual) {
+        Ok(e_node), Ok(a_node) -> {
+          let #(exp_rev, act_rev) = collect_diff_spans(e_node, a_node, [], [])
+          let exp_spans = list.reverse(exp_rev)
+          let act_spans = list.reverse(act_rev)
+          case exp_spans, act_spans {
+            [], [] -> out
+            _, _ ->
+              writer.write(out, "\n")
+                |> write_diff_line("Expected:", expected, exp_spans, "\u{1b}[36m", use_color)
+                |> write_diff_line("Found:   ", actual, act_spans, "\u{1b}[1;31m", use_color)
+          }
+        }
+        _, _ -> out
       }
     }
   }
@@ -667,11 +1061,15 @@ pub fn render(entry: Entry, files: List(source.Source), manifest: String, format
       let w2 = case loc == "" { True -> w1 False -> w1 |> writer.write(" ") |> writer.write(loc) }
       let w3 = case use_color { True -> writer.write(w2, "\u{1b}[0m") False -> w2 }
       let w4 = w3 |> writer.write("\n\n") |> writer.write(message) |> writer.write("\n")
+      let w4b = case severity {
+        ErrorSeverity -> write_type_diff(w4, message, use_color)
+        WarningSeverity -> w4
+      }
       let w5 = case line > 0 {
-        False -> w4
+        False -> w4b
         True -> case find_source(path, files, manifest) {
-          Error(_) -> w4
-          Ok(src) -> write_snippet(writer.write(w4, "\n"), src, line, col, length, "^", caret_color, use_color)
+          Error(_) -> w4b
+          Ok(src) -> write_snippet(writer.write(w4b, "\n"), src, line, col, length, "^", caret_color, use_color)
         }
       }
       let w6 = list.fold(labels, w5, fn(acc, lbl) {

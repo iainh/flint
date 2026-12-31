@@ -1,7 +1,9 @@
 import core
 import flint/dict
+import flint/int
 import flint/list
 import flint/result
+import flint/set
 import flint/string
 
 // DESIGN §15: only inference variables (prefixed with ?) can acquire a
@@ -50,9 +52,20 @@ fn contains(s: Solution, name: String, args: List(core.Ty)) -> Bool {
   }
 }
 
-fn link(s: Solution, name: String, t: core.Ty) -> Result(Solution, String) {
+pub type FailureKind {
+  Mismatch
+  Arity
+  Rigid
+  Infinite
+}
+
+pub type Failure {
+  Failure(Solution, FailureKind)
+}
+
+fn link(s: Solution, name: String, t: core.Ty) -> Result(Solution, Failure) {
   case occurs(s, name, t) {
-    True -> Error("infinite type (polymorphic recursion is unsupported)")
+    True -> Error(Failure(s, Infinite))
     False -> case s { Solution(links) -> Ok(Solution(dict.insert(links, name, t))) }
   }
 }
@@ -61,7 +74,22 @@ pub fn describe(t: core.Ty) -> String {
   case t { core.Var(n) -> n core.Con(n, _) -> n core.Fn(_, _) -> "fn" }
 }
 
-pub fn same(s: Solution, expected: core.Ty, actual: core.Ty) -> Result(Solution, String) {
+fn same_length(xs: List(core.Ty), ys: List(core.Ty)) -> Bool {
+  case xs, ys {
+    [], [] -> True
+    [_, ..xr], [_, ..yr] -> same_length(xr, yr)
+    _, _ -> False
+  }
+}
+
+fn list_len(xs: List(core.Ty), acc: Int) -> Int {
+  case xs {
+    [] -> acc
+    [_, ..rest] -> list_len(rest, acc + 1)
+  }
+}
+
+pub fn try_same(s: Solution, expected: core.Ty, actual: core.Ty) -> Result(Solution, Failure) {
   let x = root(s, expected)
   let y = root(s, actual)
   case x {
@@ -70,20 +98,35 @@ pub fn same(s: Solution, expected: core.Ty, actual: core.Ty) -> Result(Solution,
       _ -> variables(s, x, y)
     }
     core.Con(n, args) -> case y {
-      core.Con(m, fields) -> case n == m { True -> pairs(s, args, fields) False -> mismatch(x, y) }
+      core.Con(m, fields) -> case n == m && same_length(args, fields) {
+        True -> pairs(s, args, fields)
+        False -> Error(Failure(s, Mismatch))
+      }
       _ -> variables(s, x, y)
     }
     core.Fn(args, ret) -> case y {
-      core.Fn(fields, out) -> pairs(s, [ret, ..args], [out, ..fields])
+      core.Fn(fields, out) -> case same_length(args, fields) {
+        False -> Error(Failure(s, Arity))
+        True -> {
+          use next <- result.try(pairs(s, args, fields))
+          try_same(next, ret, out)
+        }
+      }
       _ -> variables(s, x, y)
     }
   }
 }
 
-fn variables(s: Solution, x: core.Ty, y: core.Ty) -> Result(Solution, String) {
+fn variables(s: Solution, x: core.Ty, y: core.Ty) -> Result(Solution, Failure) {
   case flexible(x) {
     True -> link(s, describe(x), y)
-    False -> case flexible(y) { True -> link(s, describe(y), x) False -> mismatch(x, y) }
+    False -> case flexible(y) {
+      True -> link(s, describe(y), x)
+      False -> case x, y {
+        core.Var(_), _ | _, core.Var(_) -> Error(Failure(s, Rigid))
+        _, _ -> Error(Failure(s, Mismatch))
+      }
+    }
   }
 }
 
@@ -91,20 +134,137 @@ fn flexible(t: core.Ty) -> Bool {
   case t { core.Var(n) -> string.starts_with(n, "?") _ -> False }
 }
 
-fn mismatch(x: core.Ty, y: core.Ty) -> Result(Solution, String) {
-  Error("type mismatch: expected " |> string.append(describe(x)) |> string.append(", got ") |> string.append(describe(y)))
+fn pairs(s: Solution, xs: List(core.Ty), ys: List(core.Ty)) -> Result(Solution, Failure) {
+  case xs, ys {
+    [], [] -> Ok(s)
+    [x, ..rest], [y, ..tail] -> {
+      use next <- result.try(try_same(s, x, y))
+      pairs(next, rest, tail)
+    }
+    _, _ -> Error(Failure(s, Mismatch))
+  }
 }
 
-fn pairs(s: Solution, xs: List(core.Ty), ys: List(core.Ty)) -> Result(Solution, String) {
-  case xs {
-    [] -> case ys { [] -> Ok(s) _ -> Error("type mismatch: different arity") }
-    [x, ..rest] -> case ys {
-      [] -> Error("type mismatch: different arity")
-      [y, ..tail] -> {
-        use next <- result.try(same(s, x, y))
-        pairs(next, rest, tail)
+type FormatState {
+  FormatState(used: Set(String), vars: Dict(String, String), next_var: Int)
+}
+
+fn collect_rigid_list(s: Solution, ts: List(core.Ty), used: Set(String)) -> Set(String) {
+  list.fold(ts, used, fn(acc, t) { collect_rigid(s, t, acc) })
+}
+
+fn collect_rigid(s: Solution, t: core.Ty, used: Set(String)) -> Set(String) {
+  case root(s, t) {
+    core.Var(name) -> case string.starts_with(name, "?") {
+      True -> used
+      False -> set.insert(used, name)
+    }
+    core.Con(_, args) -> collect_rigid_list(s, args, used)
+    core.Fn(args, ret) -> collect_rigid(s, ret, collect_rigid_list(s, args, used))
+  }
+}
+
+fn fresh_name(st: FormatState) -> #(String, FormatState) {
+  let FormatState(used, vars, idx) = st
+  let letter = result.unwrap(string.byte_slice("abcdefghijklmnopqrstuvwxyz", idx % 26, 1), "a")
+  let round = idx / 26
+  let candidate = case round {
+    0 -> letter
+    _ -> letter <> int.to_string(round)
+  }
+  case set.contains(used, candidate) {
+    True -> fresh_name(FormatState(used, vars, idx + 1))
+    False -> #(candidate, FormatState(set.insert(used, candidate), vars, idx + 1))
+  }
+}
+
+fn format_list(s: Solution, ts: List(core.Ty), st: FormatState, acc: List(String)) -> #(String, FormatState) {
+  case ts {
+    [] -> #(string.join(list.reverse(acc), ", "), st)
+    [t, ..rest] -> {
+      let #(part, next) = format_type(s, t, st)
+      format_list(s, rest, next, [part, ..acc])
+    }
+  }
+}
+
+fn clean_type_name(raw: String) -> String {
+  let name = case string.starts_with(raw, "0:") {
+    True -> string.drop_start(raw, 2)
+    False -> raw
+  }
+  case name {
+    "flint/bit_array.BitArray" -> "BitArray"
+    "flint/bit_array.UtfCodepoint" -> "UtfCodepoint"
+    _ -> name
+  }
+}
+
+fn format_type(s: Solution, t: core.Ty, st: FormatState) -> #(String, FormatState) {
+  case root(s, t) {
+    core.Var(name) -> case string.starts_with(name, "?") {
+      False -> #(name, st)
+      True -> {
+        let FormatState(_, vars, _) = st
+        case dict.get(vars, name) {
+          Ok(alias) -> #(alias, st)
+          Error(_) -> {
+            let #(alias, FormatState(used2, vars2, next2)) = fresh_name(st)
+            #(alias, FormatState(used2, dict.insert(vars2, name, alias), next2))
+          }
+        }
       }
     }
+    core.Fn(args, ret) -> {
+      let #(params_str, st1) = format_list(s, args, st, [])
+      let #(ret_str, st2) = format_type(s, ret, st1)
+      #("fn(" <> params_str <> ") -> " <> ret_str, st2)
+    }
+    core.Con(name, args) -> case string.starts_with(name, "Tuple$") {
+      True -> {
+        let #(elems_str, st1) = format_list(s, args, st, [])
+        #("#(" <> elems_str <> ")", st1)
+      }
+      False -> {
+        let display = clean_type_name(name)
+        case args {
+          [] -> #(display, st)
+          _ -> {
+            let #(args_str, st1) = format_list(s, args, st, [])
+            #(display <> "(" <> args_str <> ")", st1)
+          }
+        }
+      }
+    }
+  }
+}
+
+pub fn format_failure(failure: Failure, expected: core.Ty, actual: core.Ty, phrase: String) -> String {
+  let Failure(s, kind) = failure
+  case kind {
+    Infinite -> "infinite type (polymorphic recursion is unsupported)"
+    _ -> {
+      let used = collect_rigid(s, actual, collect_rigid(s, expected, set.new()))
+      let #(exp, st1) = format_type(s, expected, FormatState(used, dict.new(), 0))
+      let #(act, _) = format_type(s, actual, st1)
+      case kind {
+        Rigid -> "type mismatch" <> phrase <> ": expected " <> exp <> ", got " <> act <> " (rigid type variable)"
+        Arity -> case root(s, expected), root(s, actual) {
+          core.Fn(ps1, _), core.Fn(ps2, _) ->
+            "type mismatch" <> phrase <> ": expected " <> exp <> " (arity " <> int.to_string(list_len(ps1, 0))
+              <> "), got " <> act <> " (arity " <> int.to_string(list_len(ps2, 0)) <> ")"
+          _, _ -> "type mismatch" <> phrase <> ": expected " <> exp <> ", got " <> act <> " (different arity)"
+        }
+        _ -> "type mismatch" <> phrase <> ": expected " <> exp <> ", got " <> act
+      }
+    }
+  }
+}
+
+pub fn same(s: Solution, expected: core.Ty, actual: core.Ty) -> Result(Solution, String) {
+  case try_same(s, expected, actual) {
+    Ok(next) -> Ok(next)
+    Error(failure) -> Error(format_failure(failure, expected, actual, ""))
   }
 }
 

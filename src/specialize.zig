@@ -236,6 +236,160 @@ const Scope = struct {
 const Data = struct { mod: usize, decl: m.TypeDecl, scheme: Ty };
 const DataInstance = struct { ty: Ty, suffix: Str };
 const Edge = struct { from: Ty, to: Ty, grows: bool, loc: Loc };
+const UnifyOutcome = enum { ok, mismatch, arity, rigid, infinite };
+
+const Expectation = union(enum) {
+    plain,
+    return_type: Str,
+    argument: struct { callee: Str, index: usize },
+    case_branch,
+    case_guard,
+    let_annotation: Str,
+    binary_op: Str,
+    unary_neg,
+    pattern,
+    record_update: Str,
+    list_element,
+    bit_size,
+    bit_segment,
+    message: Str,
+    alternative_binding: Str,
+};
+
+fn ordinal(a: A, n: usize) !Str {
+    const mod100 = n % 100;
+    const suffix: Str = if (mod100 >= 11 and mod100 <= 13) "th" else switch (n % 10) {
+        1 => "st",
+        2 => "nd",
+        3 => "rd",
+        else => "th",
+    };
+    return fmt(a, "{d}{s}", .{ n, suffix });
+}
+
+fn cleanCallee(a: A, raw: Str) !Str {
+    if (eq(raw, "0callee")) return "pipe target";
+    if (std.mem.startsWith(u8, raw, "0:")) return raw[2..];
+    if (std.mem.find(u8, raw, ".0")) |dot| return fmt(a, "{s}{s}", .{ raw[0 .. dot + 1], raw[dot + 2 ..] });
+    return raw;
+}
+
+fn expectationForCall(name: Str, index: usize) Expectation {
+    if (eq(name, "concat$")) return .{ .binary_op = "<>" };
+    if (eq(name, "List$Cons") or eq(name, "Cons$")) return .list_element;
+    if (std.mem.startsWith(u8, name, m.bit_prefix)) return .bit_segment;
+    if (tupleArity(name) != null) return .plain;
+    return .{ .argument = .{ .callee = name, .index = index } };
+}
+
+fn expectationPhrase(a: A, why: Expectation) !Str {
+    return switch (why) {
+        .plain => "",
+        .return_type => |name| if (name.len == 0) " in anonymous function return value" else try fmt(a, " in return value of '{s}'", .{name}),
+        .argument => |arg| try fmt(a, " in {s} argument to '{s}'", .{ try ordinal(a, arg.index), try cleanCallee(a, arg.callee) }),
+        .case_branch => " in case branch",
+        .case_guard => " in case guard",
+        .let_annotation => |name| if (name.len == 0 or eq(name, "_")) " in 'let' annotation" else try fmt(a, " in 'let {s}' annotation", .{name}),
+        .binary_op => |op| try fmt(a, " in '{s}' expression", .{op}),
+        .unary_neg => " in unary '-' expression",
+        .pattern => " in pattern",
+        .record_update => |ctor| try fmt(a, " in '{s}' record update", .{try cleanCallee(a, ctor)}),
+        .list_element => " in list element",
+        .bit_size => " in bit array size",
+        .bit_segment => " in bit array segment",
+        .message => |kind| try fmt(a, " in '{s}' message", .{kind}),
+        .alternative_binding => |name| try fmt(a, " in alternative pattern binding '{s}'", .{name}),
+    };
+}
+
+const TypeFormatter = struct {
+    a: A,
+    used: std.StringHashMapUnmanaged(void) = .empty,
+    vars: std.AutoHashMapUnmanaged(Ty, Str) = .empty,
+    next_var: usize = 0,
+
+    fn collectRigid(self: *TypeFormatter, t: Ty) !void {
+        const r = t.root();
+        if (r.rigid) {
+            try self.used.put(self.a, r.displayName(), {});
+            return;
+        }
+        for (r.args) |arg| try self.collectRigid(arg);
+    }
+
+    fn freshName(self: *TypeFormatter) !Str {
+        while (true) {
+            const idx = self.next_var;
+            self.next_var += 1;
+            const letter: u8 = @intCast('a' + (idx % 26));
+            const round = idx / 26;
+            const candidate = if (round == 0)
+                try self.a.dupe(u8, &[_]u8{letter})
+            else
+                try fmt(self.a, "{c}{d}", .{ letter, round });
+            if (!self.used.contains(candidate)) {
+                try self.used.put(self.a, candidate, {});
+                return candidate;
+            }
+        }
+    }
+
+    fn write(self: *TypeFormatter, out: *List(u8), t: Ty) !void {
+        const r = t.root();
+        if (r.rigid) {
+            try out.appendSlice(self.a, r.displayName());
+            return;
+        }
+        if (r.name.len == 0) {
+            const gop = try self.vars.getOrPut(self.a, r);
+            if (!gop.found_existing) gop.value_ptr.* = try self.freshName();
+            try out.appendSlice(self.a, gop.value_ptr.*);
+            return;
+        }
+        if (eq(r.name, "fn") and r.args.len >= 1) {
+            try out.appendSlice(self.a, "fn(");
+            for (r.args[0 .. r.args.len - 1], 0..) |arg, i| {
+                if (i != 0) try out.appendSlice(self.a, ", ");
+                try self.write(out, arg);
+            }
+            try out.appendSlice(self.a, ") -> ");
+            try self.write(out, r.args[r.args.len - 1]);
+            return;
+        }
+        if (tupleArity(r.name) != null) {
+            try out.appendSlice(self.a, "#(");
+            for (r.args, 0..) |arg, i| {
+                if (i != 0) try out.appendSlice(self.a, ", ");
+                try self.write(out, arg);
+            }
+            try out.append(self.a, ')');
+            return;
+        }
+        const raw = r.displayName();
+        const name = if (eq(raw, "flint/bit_array.BitArray"))
+            "BitArray"
+        else if (eq(raw, "flint/bit_array.UtfCodepoint"))
+            "UtfCodepoint"
+        else
+            raw;
+        try out.appendSlice(self.a, name);
+        if (r.args.len != 0) {
+            try out.append(self.a, '(');
+            for (r.args, 0..) |arg, i| {
+                if (i != 0) try out.appendSlice(self.a, ", ");
+                try self.write(out, arg);
+            }
+            try out.append(self.a, ')');
+        }
+    }
+
+    fn format(self: *TypeFormatter, t: Ty) !Str {
+        var out: List(u8) = .empty;
+        try self.write(&out, t);
+        return out.items;
+    }
+};
+
 const Check = struct {
     a: A,
     d: *m.Diagnostic,
@@ -266,21 +420,52 @@ const Check = struct {
     fn atom(c: *Check, name: Str) !Ty {
         return c.ty(name, &.{});
     }
-    fn unify(c: *Check, loc: Loc, x: Ty, y: Ty) Error!void {
+    fn unifyInner(loc: Loc, x: Ty, y: Ty) UnifyOutcome {
         const u = x.root();
         const v = y.root();
-        if (u == v) return;
+        if (u == v) return .ok;
         if (u.name.len == 0) {
-            if (v.contains(u)) return c.d.fail(loc, "infinite type (polymorphic recursion is unsupported)", .{});
+            if (v.contains(u)) return .infinite;
             u.link = v;
             u.fixed_at = loc;
-            return;
+            return .ok;
         }
-        if (v.name.len == 0) return c.unify(loc, v, u);
-        if (u.rigid or v.rigid) return c.d.fail(loc, "type mismatch: rigid type variable cannot unify '{s}' with '{s}'", .{ u.displayName(), v.displayName() });
-        if (eq(u.name, "fn") and eq(v.name, "fn") and u.args.len != v.args.len) return c.d.fail(loc, "type mismatch: expected function of arity {d}, got {d}", .{ u.args.len - 1, v.args.len - 1 });
-        if (!eq(u.name, v.name) or u.args.len != v.args.len) return c.d.fail(loc, "type mismatch: expected {s}, got {s}", .{ u.displayName(), v.displayName() });
-        for (u.args, v.args) |l, r| try c.unify(loc, l, r);
+        if (v.name.len == 0) return unifyInner(loc, v, u);
+        if (u.rigid or v.rigid) return .rigid;
+        if (eq(u.name, "fn") and eq(v.name, "fn") and u.args.len != v.args.len) return .arity;
+        if (!eq(u.name, v.name) or u.args.len != v.args.len) return .mismatch;
+        for (u.args, v.args) |l, r| {
+            const outcome = unifyInner(loc, l, r);
+            if (outcome != .ok) return outcome;
+        }
+        return .ok;
+    }
+    fn unify(c: *Check, loc: Loc, x: Ty, y: Ty) Error!void {
+        return c.unifyWith(loc, x, y, .plain);
+    }
+    fn unifyWith(c: *Check, loc: Loc, x: Ty, y: Ty, why: Expectation) Error!void {
+        const outcome = unifyInner(loc, x, y);
+        if (outcome == .ok) return;
+        if (outcome == .infinite) return c.d.fail(loc, "infinite type (polymorphic recursion is unsupported)", .{});
+        var formatter = TypeFormatter{ .a = c.a };
+        try formatter.collectRigid(x);
+        try formatter.collectRigid(y);
+        const exp = try formatter.format(x);
+        const act = try formatter.format(y);
+        const phrase = try expectationPhrase(c.a, why);
+        return switch (outcome) {
+            .ok, .infinite => unreachable,
+            .rigid => c.d.fail(loc, "type mismatch{s}: expected {s}, got {s} (rigid type variable)", .{ phrase, exp, act }),
+            .arity => blk: {
+                const u = x.root();
+                const v = y.root();
+                if (eq(u.name, "fn") and eq(v.name, "fn")) {
+                    break :blk c.d.fail(loc, "type mismatch{s}: expected {s} (arity {d}), got {s} (arity {d})", .{ phrase, exp, u.args.len - 1, act, v.args.len - 1 });
+                }
+                break :blk c.d.fail(loc, "type mismatch{s}: expected {s}, got {s} (different arity)", .{ phrase, exp, act });
+            },
+            .mismatch => c.d.fail(loc, "type mismatch{s}: expected {s}, got {s}", .{ phrase, exp, act }),
+        };
     }
     // During inference, copy only the quantified variables. During emission
     // the signature fixes them; an unobserved variable can use Nil as witness.
@@ -490,10 +675,10 @@ const Check = struct {
         const actual = try b.expr(f.decl.body);
         var last = f.decl.body;
         while (last.data == .block and last.data.block.len > 0) last = last.data.block[last.data.block.len - 1].value;
-        try c.unify(last.loc, f.sig.result(), actual);
+        try c.unifyWith(last.loc, f.sig.result(), actual, .{ .return_type = f.decl.name });
         // A diverging entry point still needs a concrete, unmangled main.
         if (f.sig.result().root().name.len == 0 and eq(f.decl.name, "main") and eq(c.mods[f.mod].name, "main"))
-            try c.unify(last.loc, f.sig.result(), try c.atom("Nil"));
+            try c.unifyWith(last.loc, f.sig.result(), try c.atom("Nil"), .{ .return_type = f.decl.name });
         if (f.index == f.low) while (true) {
             const g = c.stack.pop().?;
             g.done = true;
@@ -1138,11 +1323,11 @@ const Body = struct {
         // of the fields copied from the old value constrain it.
         var sub: Sub = .empty;
         const input = try c.substitute(c.scopes[data.mod].values.get(tag).?.sig, &sub, false);
-        try c.unify(x.args[0].loc, input.result(), try b.expr(x.args[0]));
+        try c.unifyWith(x.args[0].loc, input.result(), try b.expr(x.args[0]), .{ .record_update = x.name });
         if (data.decl.variants.len > 1 and !eq(b.known(x.args[0]) orelse "", tag)) return c.d.fail(e.loc, "record update requires a known '{s}' variant", .{x.name});
         for (x.args[1..], 0..) |arg, i| {
             const actual = if (arg.data == .name and eq(arg.data.name, "inherit$")) input.args[i] else try b.expr(arg);
-            try c.unify(arg.loc, use.sig.args[i], actual);
+            try c.unifyWith(arg.loc, use.sig.args[i], actual, .{ .record_update = x.name });
         }
         var resolved = use;
         resolved.update_base = input.result();
@@ -1169,18 +1354,18 @@ const Body = struct {
     fn pattern(b: *Body, p: *const m.Pattern, t: Ty) Error!void {
         const c = b.c;
         const name = switch (p.data) {
-            .float => return c.unify(p.loc, t, try c.atom("Float")),
-            .int, .string => return c.unify(p.loc, t, try c.atom(if (p.data == .int) "Int" else "String")),
+            .float => return c.unifyWith(p.loc, t, try c.atom("Float"), .pattern),
+            .int, .string => return c.unifyWith(p.loc, t, try c.atom(if (p.data == .int) "Int" else "String"), .pattern),
             .name => |n| if (constructor(n)) n else return b.bind(n, t),
             .constructor => |k| k.name,
         };
         const args: []const m.Pattern = if (p.data == .constructor) p.data.constructor.args else &.{};
         if (eq(name, "Bits$")) {
-            try c.unify(p.loc, t, try c.atom("0:flint/bit_array.BitArray"));
+            try c.unifyWith(p.loc, t, try c.atom("0:flint/bit_array.BitArray"), .pattern);
             for (args) |*segment| {
                 const k = segment.data.constructor;
                 const size = k.bit_size.?;
-                try c.unify(size.loc, try c.atom("Int"), try b.expr(size));
+                try c.unifyWith(size.loc, try c.atom("Int"), try b.expr(size), .bit_size);
                 const read = try c.lookup(b.f, segment.loc, k.name);
                 // read_string consumes a literal; other reads return
                 // Result(#(value, rest), Nil). Bind only after the size.
@@ -1199,7 +1384,7 @@ const Body = struct {
         }
         const use = try c.lookup(b.f, p.loc, name);
         if (use.sig.args.len != args.len + 1) return c.d.fail(p.loc, "pattern '{s}' expects {d} fields", .{ name, use.sig.args.len - 1 });
-        try c.unify(p.loc, t, use.sig.result());
+        try c.unifyWith(p.loc, t, use.sig.result(), .pattern);
         if (use.generic_ctor) try b.f.generic_patterns.put(c.a, p, use.sig.result());
         for (args, 0..) |*arg, i| try b.pattern(arg, use.sig.args[i]);
     }
@@ -1222,9 +1407,9 @@ const Body = struct {
     }
 
     fn expr(b: *Body, e: Expr) Error!Ty {
-        return b.exprAs(e, null);
+        return b.exprAs(e, null, .plain);
     }
-    fn exprAs(b: *Body, e: Expr, context: ?Ty) Error!Ty {
+    fn exprAs(b: *Body, e: Expr, context: ?Ty, expected_why: Expectation) Error!Ty {
         const c = b.c;
         const loc = e.loc;
         // Like parser.enter, bound active frames. A lookup can enter a new
@@ -1261,7 +1446,8 @@ const Body = struct {
                 if (eq(x.name, "echo$") or eq(x.name, "assert$") or eq(x.name, "panic$")) {
                     // Failure never returns, so its type comes from the surrounding expression.
                     const value = if (eq(x.name, "echo$")) try b.expr(x.args[0]) else try c.atom("");
-                    if (x.args.len == 2) try c.unify(x.args[1].loc, try c.atom("String"), try b.expr(x.args[1]));
+                    const kind: Str = if (eq(x.name, "echo$")) "echo" else if (eq(x.name, "assert$")) "assert" else "panic";
+                    if (x.args.len == 2) try c.unifyWith(x.args[1].loc, try c.atom("String"), try b.expr(x.args[1]), .{ .message = kind });
                     try b.f.uses.put(c.a, e, .{ .sig = value });
                     return value;
                 }
@@ -1295,11 +1481,15 @@ const Body = struct {
                 }
                 for (x.args, 0..) |arg, i| {
                     const expected = sig.args[i];
-                    const actual = try b.exprAs(arg, expected);
+                    const call_why = expectationForCall(x.name, i + 1);
+                    const actual = try b.exprAs(arg, expected, call_why);
                     const first = expected.fixed_at;
-                    c.unify(arg.loc, expected, actual) catch |err| {
+                    c.unifyWith(arg.loc, expected, actual, call_why) catch |err| {
                         if (use.local and err == error.InvalidProgram and first != null) {
-                            c.d.message = try fmt(c.a, "{s}; local '{s}' is monomorphic (constrained at {s}:{d}:{d}); use the module function directly for different types", .{ c.d.message, x.name, first.?.path, first.?.line, first.?.column });
+                            const suffix = try fmt(c.a, "; local '{s}' is monomorphic (constrained at {s}:{d}:{d}); use the module function directly for different types", .{ x.name, first.?.path, first.?.line, first.?.column });
+                            c.d.message = try fmt(c.a, "{s}{s}", .{ c.d.message, suffix });
+                            c.d.reason = try fmt(c.a, "{s}{s}", .{ c.d.reason, suffix });
+                            c.d.original = first;
                         }
                         return err;
                     };
@@ -1311,31 +1501,32 @@ const Body = struct {
                 const sig = try c.signature(b.f, l.params, l.result);
                 // Earlier arguments can establish a callback's receiver
                 // type before its body selects a record or tuple field.
-                if (context) |t| if (eq(t.root().name, "fn")) try c.unify(loc, t, sig);
+                if (context) |t| if (eq(t.root().name, "fn")) try c.unifyWith(loc, t, sig, expected_why);
                 try b.lambdas.append(c.a, .{ .base = base });
                 try b.params(l.params, sig);
-                try c.unify(l.body.loc, sig.result(), try b.expr(l.body));
+                try c.unifyWith(l.body.loc, sig.result(), try b.expr(l.body), .{ .return_type = "" });
                 try b.f.uses.put(c.a, e, .{ .sig = sig, .captures = b.lambdas.pop().?.captures.items });
                 return sig;
             },
             .neg => |x| {
                 if (x.data == .float) return c.atom("Float");
                 const t = try c.atom("Int");
-                try c.unify(x.loc, t, try b.expr(x));
+                try c.unifyWith(x.loc, t, try b.expr(x), .unary_neg);
                 return t;
             },
             .binary => |x| {
                 const left = try b.expr(x.lhs);
                 const right = try b.expr(x.rhs);
+                const op_sym = x.op.symbol();
                 if (x.op == .eq or x.op == .ne) {
-                    try c.unify(loc, left, right);
+                    try c.unifyWith(loc, left, right, .{ .binary_op = op_sym });
                     // Choose a schema only after the caller fixes type variables.
                     try b.f.uses.put(c.a, e, .{ .sig = left });
                     return c.atom("Bool");
                 }
                 const number = try c.atom(if (x.op.floatSymbol() != null) "Float" else "Int");
-                try c.unify(x.lhs.loc, number, left);
-                try c.unify(x.rhs.loc, number, right);
+                try c.unifyWith(x.lhs.loc, number, left, .{ .binary_op = op_sym });
+                try c.unifyWith(x.rhs.loc, number, right, .{ .binary_op = op_sym });
                 return switch (x.op) {
                     .lt, .gt, .le, .ge, .flt, .fgt, .fle, .fge => c.atom("Bool"),
                     else => number,
@@ -1351,12 +1542,12 @@ const Body = struct {
                             eq(x.arms[1].pattern.data.name, "False") and !try b.assume(x.value))
                             return c.d.fail(s.loc, "assertion is always false", .{});
                     }
-                    if (s.ty) |r| try c.unify(s.value.loc, try c.annotation(b.f.mod, b.f, &.{}, r), last.?);
+                    if (s.ty) |r| try c.unifyWith(s.value.loc, try c.annotation(b.f.mod, b.f, &.{}, r), last.?, .{ .let_annotation = s.binding orelse "" });
                     if (s.binding) |n| {
                         const value: Fact = if (eq(n, "subject$")) .{ .saved_subject = s.value } else if (eq(n, "_")) .unknown else b.fact(s.value);
                         if (eq(n, "guard$")) {
                             if (!validGuard(s.value, false)) return c.d.fail(s.loc, "invalid case guard", .{});
-                            try c.unify(s.loc, try c.atom("Bool"), last.?);
+                            try c.unifyWith(s.loc, try c.atom("Bool"), last.?, .case_guard);
                             if (!try b.assume(s.value)) return c.d.fail(s.loc, "case guard is always false", .{});
                         }
                         const variant = b.known(s.value);
@@ -1385,7 +1576,7 @@ const Body = struct {
                         for (previous) |*old| {
                             for (bindings) |*new| {
                                 if (!eq(old.name, new.name)) continue;
-                                try c.unify(at, old.ty, new.ty);
+                                try c.unifyWith(at, old.ty, new.ty, .{ .alternative_binding = old.name });
                                 if (!eq(old.variant orelse "", new.variant orelse "")) old.variant = null;
                                 new.variant = old.variant;
                                 break;
@@ -1402,7 +1593,7 @@ const Body = struct {
                                 if (!eq(tag, patternTag(alt.pattern) orelse "")) break;
                             } else if (tupleArity(tag) == null) try b.narrow(x.value, arm.pattern, base);
                         }
-                        try c.unify(arm.body.loc, result, try b.expr(arm.body));
+                        try c.unifyWith(arm.body.loc, result, try b.expr(arm.body), .case_branch);
                         first = i + 1;
                     }
                     b.locals.shrinkRetainingCapacity(base);

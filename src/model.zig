@@ -168,6 +168,30 @@ pub const Operator = enum {
             else => null,
         };
     }
+
+    pub fn symbol(op: Operator) Str {
+        return switch (op) {
+            .add => "+",
+            .sub => "-",
+            .mul => "*",
+            .div => "/",
+            .rem => "%",
+            .eq => "==",
+            .ne => "!=",
+            .lt => "<",
+            .le => "<=",
+            .gt => ">",
+            .ge => ">=",
+            .fadd => "+.",
+            .fsub => "-.",
+            .fmul => "*.",
+            .fdiv => "/.",
+            .flt => "<.",
+            .fle => "<=.",
+            .fgt => ">.",
+            .fge => ">=.",
+        };
+    }
 };
 // Qualified names use dots; constructors without fields are names. Blocks
 // evaluate left to right. A null binding discards an intermediate result.

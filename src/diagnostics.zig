@@ -175,7 +175,7 @@ pub fn classify(reason: Str, severity: Severity, deprecated: bool) Info {
         contains(reason, "wrong number of type arguments") or contains(reason, "takes no type arguments") or
         contains(reason, "unbound type variable") or contains(reason, "Result requires two type arguments") or
         contains(reason, "equality is not defined") or contains(reason, "equality schema"))
-        return .{ .code = "type_mismatch", .title = "TYPE MISMATCH" };
+        return .{ .code = "type_mismatch", .title = "TYPE MISMATCH", .hint = typeHint(reason) };
     if (contains(reason, "non-exhaustive case"))
         return .{ .code = "non_exhaustive_case", .title = "MISSING PATTERNS" };
     if (contains(reason, "unreachable case arm"))
@@ -206,8 +206,8 @@ pub fn classify(reason: Str, severity: Severity, deprecated: bool) Info {
         contains(reason, "too many arguments") or contains(reason, "unexpected argument") or
         contains(reason, "expects ") or contains(reason, "wrong number of fields") or
         contains(reason, "labelled arguments") or contains(reason, "positional field after labelled") or
-        contains(reason, "rest pattern"))
-        return .{ .code = "argument_mismatch", .title = "ARGUMENT MISMATCH" };
+        contains(reason, "positional argument after labelled") or contains(reason, "rest pattern"))
+        return .{ .code = "argument_mismatch", .title = "ARGUMENT MISMATCH", .hint = argumentHint(reason) };
     if (contains(reason, "private "))
         return .{ .code = "private_access", .title = "PRIVATE ACCESS" };
     if (contains(reason, "unknown name") or contains(reason, "unknown variable") or
@@ -230,6 +230,294 @@ pub fn classify(reason: Str, severity: Severity, deprecated: bool) Info {
         contains(reason, "unused type parameter") or contains(reason, "missing "))
         return .{ .code = "syntax_error", .title = "SYNTAX ERROR" };
     return .{ .code = "compiler_error", .title = "ERROR" };
+}
+
+const TypeMismatch = struct {
+    context: Str,
+    expected: Str,
+    actual: Str,
+    rigid: bool = false,
+    arity: bool = false,
+};
+
+fn trimTypeSuffix(raw: Str) Str {
+    var s = raw;
+    if (find(u8, s, "; local '")) |i| s = s[0..i];
+    if (std.mem.endsWith(u8, s, " (rigid type variable)")) s = s[0 .. s.len - " (rigid type variable)".len];
+    if (std.mem.endsWith(u8, s, " (different arity)")) s = s[0 .. s.len - " (different arity)".len];
+    if (find(u8, s, " (arity ")) |i| {
+        if (std.mem.endsWith(u8, s, ")")) s = s[0..i];
+    }
+    return s;
+}
+
+fn parseTypeMismatch(reason: Str) ?TypeMismatch {
+    if (!startsWith(u8, reason, "type mismatch")) return null;
+    var rest = reason["type mismatch".len..];
+    var context: Str = "";
+    if (startsWith(u8, rest, " in ")) {
+        const marker = find(u8, rest, ": expected ") orelse return null;
+        context = rest[" in ".len..marker];
+        rest = rest[marker + ": expected ".len ..];
+    } else if (startsWith(u8, rest, ": expected ")) {
+        rest = rest[": expected ".len..];
+    } else {
+        return null;
+    }
+    const split = find(u8, rest, ", got ") orelse return null;
+    const raw_exp = rest[0..split];
+    const raw_act = rest[split + ", got ".len ..];
+    return .{
+        .context = context,
+        .expected = trimTypeSuffix(raw_exp),
+        .actual = trimTypeSuffix(raw_act),
+        .rigid = contains(reason, "(rigid type variable)"),
+        .arity = contains(reason, "(arity ") or contains(reason, "(different arity)"),
+    };
+}
+
+fn unwrapResultOk(t: Str) ?Str {
+    if (!startsWith(u8, t, "Result(") or !std.mem.endsWith(u8, t, ")")) return null;
+    const inner = t["Result(".len .. t.len - 1];
+    var depth: usize = 0;
+    for (inner, 0..) |ch, i| {
+        if (ch == '(') depth += 1 else if (ch == ')') {
+            if (depth == 0) return null;
+            depth -= 1;
+        } else if (ch == ',' and depth == 0) {
+            return std.mem.trim(u8, inner[0..i], " ");
+        }
+    }
+    return null;
+}
+
+fn unwrapOptionInner(t: Str) ?Str {
+    const prefix: Str = if (startsWith(u8, t, "Option("))
+        "Option("
+    else if (startsWith(u8, t, "flint/option.Option("))
+        "flint/option.Option("
+    else
+        return null;
+    if (!std.mem.endsWith(u8, t, ")")) return null;
+    return std.mem.trim(u8, t[prefix.len .. t.len - 1], " ");
+}
+
+fn unwrapZeroArgFn(t: Str) ?Str {
+    if (!startsWith(u8, t, "fn() -> ")) return null;
+    return t["fn() -> ".len..];
+}
+
+fn argumentHint(reason: Str) Str {
+    if (contains(reason, "positional field after labelled") or contains(reason, "positional argument after labelled"))
+        return "Put all positional arguments before any labelled arguments (label: value).";
+    if (contains(reason, "unknown label"))
+        return "Check the parameter labels in the function or constructor definition.";
+    if (contains(reason, "has no labelled arguments"))
+        return "Pass arguments positionally without 'label:' prefixes.";
+    return "";
+}
+
+fn typeHint(reason: Str) Str {
+    const tm = parseTypeMismatch(reason) orelse return "";
+    if (tm.rigid)
+        return "A type parameter annotated in a function signature is rigid and cannot be specialized to a concrete type inside its body.";
+    if (tm.arity)
+        return "Change the function's parameter list to match the expected number of arguments.";
+    if (eql(u8, tm.expected, "Int") and eql(u8, tm.actual, "Float")) {
+        if (eql(u8, tm.context, "'+' expression")) return "Use '+.' for Float addition, or convert with float.truncate or float.round.";
+        if (eql(u8, tm.context, "'-' expression")) return "Use '-.' for Float subtraction, or convert with float.truncate or float.round.";
+        if (eql(u8, tm.context, "'*' expression")) return "Use '*.' for Float multiplication, or convert with float.truncate or float.round.";
+        if (eql(u8, tm.context, "'/' expression")) return "Use '/.' for Float division, or convert with float.truncate or float.round.";
+        if (eql(u8, tm.context, "'<' expression")) return "Use '<.' for Float comparisons, or convert with float.truncate or float.round.";
+        if (eql(u8, tm.context, "'<=' expression")) return "Use '<=.' for Float comparisons, or convert with float.truncate or float.round.";
+        if (eql(u8, tm.context, "'>' expression")) return "Use '>.' for Float comparisons, or convert with float.truncate or float.round.";
+        if (eql(u8, tm.context, "'>=' expression")) return "Use '>=.' for Float comparisons, or convert with float.truncate or float.round.";
+        return "Flint does not implicitly convert between Int and Float. Use float.truncate or float.round to convert to Int.";
+    }
+    if (eql(u8, tm.expected, "Float") and eql(u8, tm.actual, "Int")) {
+        if (eql(u8, tm.context, "'+.' expression")) return "Use '+' for Int addition, or convert with int.to_float.";
+        if (eql(u8, tm.context, "'-.' expression")) return "Use '-' for Int subtraction, or convert with int.to_float.";
+        if (eql(u8, tm.context, "'*.' expression")) return "Use '*' for Int multiplication, or convert with int.to_float.";
+        if (eql(u8, tm.context, "'/.' expression")) return "Use '/' for Int division, or convert with int.to_float.";
+        if (eql(u8, tm.context, "'<.' expression")) return "Use '<' for Int comparisons, or convert with int.to_float.";
+        if (eql(u8, tm.context, "'<=.' expression")) return "Use '<=' for Int comparisons, or convert with int.to_float.";
+        if (eql(u8, tm.context, "'>.' expression")) return "Use '>' for Int comparisons, or convert with int.to_float.";
+        if (eql(u8, tm.context, "'>=.' expression")) return "Use '>=' for Int comparisons, or convert with int.to_float.";
+        return "Flint does not implicitly convert between Int and Float. Use int.to_float to convert to Float.";
+    }
+    if (eql(u8, tm.context, "'+' expression") and eql(u8, tm.expected, "Int") and eql(u8, tm.actual, "String"))
+        return "Use '<>' to concatenate String values instead of '+'.";
+    if (unwrapZeroArgFn(tm.actual)) |ret| {
+        if (eql(u8, ret, tm.expected)) return "This is a function value, not its result. Add '()' to call it.";
+    }
+    if (startsWith(u8, tm.expected, "fn(") and !startsWith(u8, tm.actual, "fn("))
+        return "Wrap this expression in an anonymous function, such as fn(...) { ... }.";
+    if (unwrapResultOk(tm.actual)) |ok_t| {
+        if (eql(u8, ok_t, tm.expected)) return "This expression produces a Result. Handle it with 'case' or unwrap with 'result.try' or 'result.unwrap'.";
+    }
+    if (unwrapResultOk(tm.expected)) |ok_t| {
+        if (eql(u8, ok_t, tm.actual)) return "Wrap this value in Ok(...) to produce a Result.";
+    }
+    if (unwrapOptionInner(tm.actual)) |inner| {
+        if (eql(u8, inner, tm.expected)) return "This expression produces an Option. Handle it with 'case' or 'option.unwrap'.";
+    }
+    if (unwrapOptionInner(tm.expected)) |inner| {
+        if (eql(u8, inner, tm.actual)) return "Wrap this value in Some(...) to produce an Option.";
+    }
+    if (eql(u8, tm.expected, "String") and eql(u8, tm.actual, "Int"))
+        return "Convert an Int to a String with int.to_string.";
+    if (eql(u8, tm.expected, "String") and eql(u8, tm.actual, "Float"))
+        return "Convert a Float to a String with float.to_string.";
+    if (eql(u8, tm.expected, "String") and eql(u8, tm.actual, "Bool"))
+        return "Convert a Bool to a String with bool.to_string.";
+    if (eql(u8, tm.expected, "Int") and eql(u8, tm.actual, "String"))
+        return "Parse a String into an Int with int.parse (which returns a Result).";
+    if (eql(u8, tm.expected, "Float") and eql(u8, tm.actual, "String"))
+        return "Parse a String into a Float with float.parse (which returns a Result).";
+    if (eql(u8, tm.context, "case branch"))
+        return "Every branch of a 'case' expression must evaluate to the same type.";
+    if (eql(u8, tm.context, "case guard"))
+        return "A case guard after 'if' must evaluate to a Bool.";
+    if (eql(u8, tm.context, "list element"))
+        return "Every element of a list must have the same type.";
+    return "";
+}
+
+const TypeNode = struct {
+    kind: enum { app, tuple, arrow },
+    name: Str = "",
+    start: usize,
+    end: usize,
+    children: []const TypeNode = &.{},
+};
+
+const TypeParser = struct {
+    a: Allocator,
+    text: Str,
+    pos: usize = 0,
+
+    fn skipSpace(p: *TypeParser) void {
+        while (p.pos < p.text.len and p.text[p.pos] == ' ') p.pos += 1;
+    }
+
+    fn parseList(p: *TypeParser, close: u8) !?[]const TypeNode {
+        var items: std.ArrayList(TypeNode) = .empty;
+        p.skipSpace();
+        if (p.pos < p.text.len and p.text[p.pos] == close) {
+            p.pos += 1;
+            return items.items;
+        }
+        while (true) {
+            const item = (try p.parse()) orelse return null;
+            try items.append(p.a, item);
+            p.skipSpace();
+            if (p.pos >= p.text.len) return null;
+            if (p.text[p.pos] == close) {
+                p.pos += 1;
+                return items.items;
+            }
+            if (p.text[p.pos] != ',') return null;
+            p.pos += 1;
+        }
+    }
+
+    fn parse(p: *TypeParser) Allocator.Error!?TypeNode {
+        p.skipSpace();
+        if (p.pos >= p.text.len) return null;
+        const start = p.pos;
+        if (startsWith(u8, p.text[p.pos..], "#(")) {
+            p.pos += 2;
+            const elems = (try p.parseList(')')) orelse return null;
+            return .{ .kind = .tuple, .start = start, .end = p.pos, .children = elems };
+        }
+        if (startsWith(u8, p.text[p.pos..], "fn(")) {
+            p.pos += 3;
+            const params = (try p.parseList(')')) orelse return null;
+            p.skipSpace();
+            if (!startsWith(u8, p.text[p.pos..], "->")) return null;
+            p.pos += 2;
+            const ret = (try p.parse()) orelse return null;
+            var all = try p.a.alloc(TypeNode, params.len + 1);
+            @memcpy(all[0..params.len], params);
+            all[params.len] = ret;
+            return .{ .kind = .arrow, .start = start, .end = p.pos, .children = all };
+        }
+        const name_start = p.pos;
+        while (p.pos < p.text.len) {
+            const ch = p.text[p.pos];
+            if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '.' or ch == '/') {
+                p.pos += 1;
+            } else break;
+        }
+        if (p.pos == name_start) return null;
+        const name = p.text[name_start..p.pos];
+        p.skipSpace();
+        if (p.pos < p.text.len and p.text[p.pos] == '(') {
+            p.pos += 1;
+            const args = (try p.parseList(')')) orelse return null;
+            return .{ .kind = .app, .name = name, .start = start, .end = p.pos, .children = args };
+        }
+        return .{ .kind = .app, .name = name, .start = start, .end = p.pos };
+    }
+};
+
+fn parseFullType(a: Allocator, text: Str) !?TypeNode {
+    var parser = TypeParser{ .a = a, .text = text };
+    const node = (try parser.parse()) orelse return null;
+    parser.skipSpace();
+    if (parser.pos != text.len) return null;
+    return node;
+}
+
+fn markTypeDiff(e: TypeNode, act: TypeNode, exp_mask: []u8, act_mask: []u8) void {
+    if (e.kind == act.kind and eql(u8, e.name, act.name) and e.children.len == act.children.len and e.children.len > 0) {
+        for (e.children, act.children) |ec, ac| markTypeDiff(ec, ac, exp_mask, act_mask);
+        return;
+    }
+    if (e.kind == act.kind and eql(u8, e.name, act.name) and e.children.len == 0 and act.children.len == 0) return;
+    @memset(exp_mask[e.start..e.end], '^');
+    @memset(act_mask[act.start..act.end], '^');
+}
+
+fn writeDiffLine(w: *std.Io.Writer, label: Str, text: Str, mask: Str, caret_color: Str, use_color: bool) !void {
+    if (use_color) try w.writeAll("\x1b[2m");
+    try w.print("  {s} ", .{label});
+    if (use_color) try w.writeAll("\x1b[0m");
+    try w.writeAll(text);
+    try w.writeByte('\n');
+    const trimmed = std.mem.trimEnd(u8, mask, " ");
+    if (trimmed.len == 0) return;
+    try writeRepeat(w, ' ', 2 + label.len + 1);
+    var i: usize = 0;
+    while (i < trimmed.len) {
+        if (trimmed[i] == '^') {
+            const start = i;
+            while (i < trimmed.len and trimmed[i] == '^') : (i += 1) {}
+            if (use_color) try w.writeAll(caret_color);
+            try w.writeAll(trimmed[start..i]);
+            if (use_color) try w.writeAll("\x1b[0m");
+        } else {
+            try w.writeByte(trimmed[i]);
+            i += 1;
+        }
+    }
+    try w.writeByte('\n');
+}
+
+fn writeTypeDiff(a: Allocator, w: *std.Io.Writer, reason: Str, use_color: bool) !void {
+    const tm = parseTypeMismatch(reason) orelse return;
+    if (!contains(tm.expected, "(") and !contains(tm.actual, "(")) return;
+    const e_node = (try parseFullType(a, tm.expected)) orelse return;
+    const a_node = (try parseFullType(a, tm.actual)) orelse return;
+    const exp_mask = try a.alloc(u8, tm.expected.len);
+    const act_mask = try a.alloc(u8, tm.actual.len);
+    @memset(exp_mask, ' ');
+    @memset(act_mask, ' ');
+    markTypeDiff(e_node, a_node, exp_mask, act_mask);
+    if (find(u8, exp_mask, "^") == null and find(u8, act_mask, "^") == null) return;
+    try w.writeByte('\n');
+    try writeDiffLine(w, "Expected:", tm.expected, exp_mask, "\x1b[36m", use_color);
+    try writeDiffLine(w, "Found:   ", tm.actual, act_mask, "\x1b[1;31m", use_color);
 }
 
 pub fn stripPrefix(message: Str, loc: ?m.Loc) Str {
@@ -535,6 +823,7 @@ pub fn render(
             try w.writeAll("\n\n");
             try w.writeAll(entry.message);
             try w.writeByte('\n');
+            if (entry.severity == .@"error") try writeTypeDiff(a, w, entry.message, use_color);
             if (entry.line > 0) if (findSource(entry.path, sources, manifest)) |src| {
                 try w.writeByte('\n');
                 try writeSnippet(w, src, entry.line, entry.column, entry.length, '^', caret_color, use_color);
@@ -641,4 +930,31 @@ test "render produces deterministic human, compact, and json formats" {
     try std.testing.expectEqualStrings("error", obj.get("severity").?.string);
     try std.testing.expectEqual(@as(i64, 4), obj.get("length").?.integer);
     try std.testing.expectEqual(@as(usize, 1), obj.get("labels").?.array.items.len);
+}
+
+test "render highlights innermost differing type and emits targeted hints" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = [_]SourceFile{.{
+        .path = "src/main.fl",
+        .text = "pub fn load() -> Result(Int, String) { Ok(1) }\n",
+    }};
+    const nested = try render(a, .{
+        .path = "src/main.fl",
+        .line = 1,
+        .column = 40,
+        .message = "type mismatch in return value of 'load': expected Result(Int, String), got Result(Int, Bool)",
+    }, &files, "", .human, false);
+    try std.testing.expect(contains(nested, "  Expected: Result(Int, String)\n                        ^^^^^^\n"));
+    try std.testing.expect(contains(nested, "  Found:    Result(Int, Bool)\n                        ^^^^\n"));
+
+    const float_op = classify("type mismatch in '+' expression: expected Int, got Float", .@"error", false);
+    try std.testing.expect(contains(float_op.hint, "+."));
+
+    const result_unwrap = classify("type mismatch in return value of 'main': expected Int, got Result(Int, String)", .@"error", false);
+    try std.testing.expect(contains(result_unwrap.hint, "result.try"));
+
+    const zero_fn = classify("type mismatch in return value of 'main': expected Int, got fn() -> Int", .@"error", false);
+    try std.testing.expect(contains(zero_fn.hint, "Add '()'"));
 }

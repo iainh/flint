@@ -133,6 +133,30 @@ pub fn result_type(op: Op) -> String {
   case op { Add | Sub | Mul | Div | Rem | FAdd | FSub | FMul | FDiv -> operand_type(op) _ -> "Bool" }
 }
 
+pub fn op_symbol(op: Op) -> String {
+  case op {
+    Add -> "+"
+    Sub -> "-"
+    Mul -> "*"
+    Div -> "/"
+    Rem -> "%"
+    Eq -> "=="
+    Ne -> "!="
+    Lt -> "<"
+    Le -> "<="
+    Gt -> ">"
+    Ge -> ">="
+    FAdd -> "+."
+    FSub -> "-."
+    FMul -> "*."
+    FDiv -> "/."
+    FLt -> "<."
+    FLe -> "<=."
+    FGt -> ">."
+    FGe -> ">=."
+  }
+}
+
 pub type Expr {
   Integer(Loc, Int)
   Floating(Loc, Int)

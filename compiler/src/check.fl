@@ -30,11 +30,95 @@ fn problem(env: Env, at: syntax.Loc, message: String) -> String {
 
 fn prefix(n: Int) -> String { "?" |> string.append(int.to_string(n)) |> string.append(":") }
 
-fn constrain(env: Env, state: State, at: syntax.Loc, x: core.Ty, y: core.Ty) -> Result(State, String) {
-  case state { State(n, s) -> case unify.same(s, x, y) {
-    Error(e) -> Error(problem(env, at, e))
+type Why {
+  Plain
+  ReturnType
+  Argument
+  CaseBranch
+  CaseGuard
+  LetAnnotation
+  BinaryOp
+  UnaryNeg
+  PatternMatch
+  RecordUpdate
+  ListElement
+  BitSize
+  BitSegment
+  BitRead
+  Message
+  AlternativeBinding
+}
+
+fn ordinal(n: Int) -> String {
+  let mod100 = n % 100
+  let suffix = case mod100 >= 11 && mod100 <= 13 {
+    True -> "th"
+    False -> case n % 10 {
+      1 -> "st"
+      2 -> "nd"
+      3 -> "rd"
+      _ -> "th"
+    }
+  }
+  int.to_string(n) <> suffix
+}
+
+fn clean_callee(raw: String) -> String {
+  case raw {
+    "0callee" | "0field" -> "pipe target"
+    _ -> case string.starts_with(raw, "0:") {
+      True -> string.drop_start(raw, 2)
+      False -> case string.find(raw, ".0") {
+        Ok(dot) -> {
+          let left = result.unwrap(string.byte_slice(raw, 0, dot + 1), "")
+          let right = result.unwrap(string.byte_slice(raw, dot + 2, string.byte_length(raw) - (dot + 2)), "")
+          left <> right
+        }
+        Error(_) -> raw
+      }
+    }
+  }
+}
+
+fn expectation_phrase(why: Why, label: String, index: Int) -> String {
+  case why {
+    Plain -> ""
+    ReturnType -> case label {
+      "" -> " in anonymous function return value"
+      _ -> " in return value of '" <> label <> "'"
+    }
+    Argument -> " in " <> ordinal(index) <> " argument to '" <> clean_callee(label) <> "'"
+    CaseBranch -> " in case branch"
+    CaseGuard -> " in case guard"
+    LetAnnotation -> case label {
+      "" | "_" -> " in 'let' annotation"
+      _ -> " in 'let " <> label <> "' annotation"
+    }
+    BinaryOp -> " in '" <> label <> "' expression"
+    UnaryNeg -> " in unary '-' expression"
+    PatternMatch -> " in pattern"
+    RecordUpdate -> " in '" <> clean_callee(label) <> "' record update"
+    ListElement -> " in list element"
+    BitSize -> " in bit array size"
+    BitSegment -> " in bit array segment"
+    BitRead -> case index {
+      2 -> " in bit array size"
+      _ -> " in bit array segment"
+    }
+    Message -> " in '" <> label <> "' message"
+    AlternativeBinding -> " in alternative pattern binding '" <> label <> "'"
+  }
+}
+
+fn constrain_why(env: Env, state: State, at: syntax.Loc, x: core.Ty, y: core.Ty, why: Why, label: String, index: Int) -> Result(State, String) {
+  case state { State(n, s) -> case unify.try_same(s, x, y) {
+    Error(failure) -> Error(problem(env, at, unify.format_failure(failure, x, y, expectation_phrase(why, label, index))))
     Ok(next) -> Ok(State(n, next))
   } }
+}
+
+fn constrain(env: Env, state: State, at: syntax.Loc, x: core.Ty, y: core.Ty) -> Result(State, String) {
+  constrain_why(env, state, at, x, y, Plain, "", 0)
 }
 
 fn local(ps: List(core.Param), name: String) -> Result(core.Ty, Nil) {
@@ -155,19 +239,36 @@ fn value(env: Env, state: State, at: syntax.Loc, name: String) -> Result(Checked
   }
 }
 
-fn arguments(env: Env, state: State, xs: List(syntax.Expr), ts: List(core.Ty), acc: List(core.Expr)) -> Result(Checked(List(core.Expr)), String) {
+fn call_expectation(name: String) -> #(Why, String) {
+  case name {
+    "concat$" | "<>" -> #(BinaryOp, "<>")
+    "List$Cons" | "Cons$" -> #(ListElement, "")
+    _ -> case string.starts_with(name, "bits$.read_") {
+      True -> #(BitRead, "")
+      False -> case string.starts_with(name, "bits$.") {
+        True -> #(BitSegment, "")
+        False -> case string.starts_with(name, "Tuple$") {
+          True -> #(Plain, "")
+          False -> #(Argument, name)
+        }
+      }
+    }
+  }
+}
+
+fn arguments(env: Env, state: State, xs: List(syntax.Expr), ts: List(core.Ty), acc: List(core.Expr), why: Why, label: String, index: Int) -> Result(Checked(List(core.Expr)), String) {
   case xs {
     [] -> Ok(Checked(list.reverse(acc), state))
     [x, ..rest] -> case ts {
       [] -> Error(problem(env, syntax.expr_loc(x), "unexpected argument"))
       [t, ..tail] -> case case x {
-        syntax.Lambda(at, ps, ret, body) -> lambda(env, state, at, ps, ret, body, [t])
+        syntax.Lambda(at, ps, ret, body) -> lambda(env, state, at, ps, ret, body, [t], why, label, index)
         _ -> expr(env, state, x)
       } {
         Error(e) -> Error(e)
         Ok(Checked(y, next)) -> {
-          use solved <- result.try(constrain(env, next, syntax.expr_loc(x), t, core.ty(y)))
-          arguments(env, solved, rest, tail, [y, ..acc])
+          use solved <- result.try(constrain_why(env, next, syntax.expr_loc(x), t, core.ty(y), why, label, index))
+          arguments(env, solved, rest, tail, [y, ..acc], why, label, index + 1)
         }
       }
     }
@@ -209,12 +310,17 @@ fn invocation(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), r
 }
 
 fn call(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target: Callee, sig: core.Ty, state: State) -> Result(Checked(core.Expr), String) {
+  let #(why, label) = call_expectation(name)
+  call_with(env, at, name, args, target, sig, state, why, label)
+}
+
+fn call_with(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target: Callee, sig: core.Ty, state: State, why: Why, label: String) -> Result(Checked(core.Expr), String) {
   let display = case name { "0callee" -> "pipe target" _ -> name }
   case state { State(n, s) -> case unify.root(s, sig) {
     core.Var(_) -> {
       let arrow = core.Fn(unknowns(n, headers.length(args), []), core.Var(prefix(n)))
       use next <- result.try(constrain(env, State(n + 1, s), at, sig, arrow))
-      call(env, at, name, args, target, arrow, next)
+      call_with(env, at, name, args, target, arrow, next, why, label)
     }
     core.Con(_, _) -> Error(problem(env, at, string.append(display, " is not callable")))
     core.Fn(ts, ret) -> case headers.length(args) == headers.length(ts) {
@@ -228,7 +334,7 @@ fn call(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target:
           Global(headers.Function(id)) -> result.map_error(task_rights.direct(id, args), fn(reason) { problem(env, at, reason) })
           _ -> Ok(Nil)
         })
-        use checked <- result.try(arguments(env, state, args, ts, []))
+        use checked <- result.try(arguments(env, state, args, ts, [], why, label, 1))
         let Checked(xs, next) = checked
         let node = case target {
           Local(id) -> core.Apply(core.Expr(at, sig, core.Local(id)), xs)
@@ -243,20 +349,20 @@ fn call(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target:
   } }
 }
 
-fn lambda(env: Env, state: State, at: syntax.Loc, ps: List(syntax.Param), ret: syntax.Annotation, body: syntax.Expr, context: List(core.Ty)) -> Result(Checked(core.Expr), String) {
+fn lambda(env: Env, state: State, at: syntax.Loc, ps: List(syntax.Param), ret: syntax.Annotation, body: syntax.Expr, context: List(core.Ty), expected_why: Why, expected_label: String, expected_index: Int) -> Result(Checked(core.Expr), String) {
   case env { Env(index, scope, _, _, _) -> case state { State(n, s) -> case headers.signature(index, scope, at, prefix(n), False, task_rights.parameters(scope, context, ps), ret) {
     Error(e) -> Error(e)
     Ok(core.Fn(args, out)) -> {
       // A use callback may select fields whose types come from the provider.
       use start <- result.try(case context {
-        [expected] -> constrain(env, State(n + 1, s), at, expected, core.Fn(args, out))
+        [expected] -> constrain_why(env, State(n + 1, s), at, expected, core.Fn(args, out), expected_why, expected_label, expected_index)
         _ -> Ok(State(n + 1, s))
       })
       use bindings <- result.try(params(env, ps, args, []))
       case expr(extend(env, bindings), start, body) {
         Error(e) -> Error(e)
         Ok(Checked(x, next)) -> {
-          use solved <- result.try(constrain(env, next, syntax.expr_loc(body), out, core.ty(x)))
+          use solved <- result.try(constrain_why(env, next, syntax.expr_loc(body), out, core.ty(x), ReturnType, "", 0))
           Ok(Checked(core.Expr(at, core.Fn(args, out), core.Lambda(bindings, x)), solved))
         }
       }
@@ -267,12 +373,13 @@ fn lambda(env: Env, state: State, at: syntax.Loc, ps: List(syntax.Param), ret: s
 
 fn binary(env: Env, state: State, at: syntax.Loc, op: syntax.Op, x: core.Expr, y: core.Expr) -> Result(Checked(core.Expr), String) {
   let number = core.Con(syntax.operand_type(op), [])
+  let op_sym = syntax.op_symbol(op)
   let equality = case op { syntax.Eq -> True syntax.Ne -> True _ -> False }
   use next <- result.try(case equality {
-    True -> constrain(env, state, at, core.ty(x), core.ty(y))
+    True -> constrain_why(env, state, at, core.ty(x), core.ty(y), BinaryOp, op_sym, 0)
     False -> case x { core.Expr(left, t, _) -> case y { core.Expr(right, u, _) -> {
-      use first <- result.try(constrain(env, state, left, number, t))
-      constrain(env, first, right, number, u)
+      use first <- result.try(constrain_why(env, state, left, number, t, BinaryOp, op_sym, 0))
+      constrain_why(env, first, right, number, u, BinaryOp, op_sym, 0)
     } } }
   })
   let t = core.Con(syntax.result_type(op), [])
@@ -298,11 +405,11 @@ fn block(env: Env, state: State, at: syntax.Loc, items: syntax.Stmts, steps: Lis
         }
         let checked = case wrapped, name, hint {
           True, _, _ -> Error(problem(env, loc, "bind task.start directly with let"))
-          False, "guard$", _ -> constrain(env, next, loc, core.Con("Bool", []), core.ty(value))
+          False, "guard$", _ -> constrain_why(env, next, loc, core.Con("Bool", []), core.ty(value), CaseGuard, "", 0)
           False, _, syntax.Inferred -> Ok(next)
           False, _, syntax.Explicit(t) -> case env { Env(index, scope, _, _, _) -> {
             use expected <- result.try(headers.local_type(index, scope, t))
-            constrain(env, next, loc, expected, core.ty(value))
+            constrain_why(env, next, syntax.expr_loc(x), expected, core.ty(value), LetAnnotation, name, 0)
           } }
         }
         case checked {
@@ -407,22 +514,22 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
   case p {
     syntax.Segment(at, _, _, _, _) -> Error(problem(env, at, "unexpected bit array segment"))
     syntax.Constructor(at, "Bits$", segments) -> {
-      use solved <- result.try(constrain(env, state, at, t, core.Con("flint/bit_array.BitArray", [])))
+      use solved <- result.try(constrain_why(env, state, at, t, core.Con("flint/bit_array.BitArray", []), PatternMatch, "", 0))
       case solved { State(i, s) -> {
         let root = string.append("bits$", int.to_string(i))
         bit_pattern(env, State(i + 1, s), at, segments, ps, root, root, reads)
       } }
     }
     syntax.PInt(at, i) -> {
-      use next <- result.try(constrain(env, state, at, t, core.Con("Int", [])))
+      use next <- result.try(constrain_why(env, state, at, t, core.Con("Int", []), PatternMatch, "", 0))
       Ok(Pattern(core.Exact(i), coverage.Number(i), ps, next, reads))
     }
     syntax.PFloat(at, bits) -> {
-      use next <- result.try(constrain(env, state, at, t, core.Con("Float", [])))
+      use next <- result.try(constrain_why(env, state, at, t, core.Con("Float", []), PatternMatch, "", 0))
       Ok(Pattern(core.Floating(bits), coverage.Number(bits), ps, next, reads))
     }
     syntax.PString(at, text) -> {
-      use next <- result.try(constrain(env, state, at, t, core.Con("String", [])))
+      use next <- result.try(constrain_why(env, state, at, t, core.Con("String", []), PatternMatch, "", 0))
       Ok(Pattern(core.Literal(text), coverage.Text(text, False), ps, next, reads))
     }
     syntax.PName(at, name) -> {
@@ -430,7 +537,7 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
       case ctor {
         True -> case lookup(env, state, at, name) {
           Ok(Use(Global(headers.Scalar(i)), core.Fn([], out), next, _)) -> {
-            use solved <- result.try(constrain(env, next, at, t, out))
+            use solved <- result.try(constrain_why(env, next, at, t, out, PatternMatch, "", 0))
             // Nil has one value, so its pattern covers as much as a wildcard.
             let shape = case name { "Nil" -> coverage.Any _ -> coverage.Tag(i, 2, []) }
             Ok(Pattern(core.Exact(i), shape, ps, solved, reads))
@@ -454,7 +561,7 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
     }
     syntax.Constructor(at, "Prefix$", [syntax.PString(_, text), syntax.PName(loc, name), ..left]) -> {
       let str = core.Con("String", [])
-      use next <- result.try(constrain(env, state, at, t, str))
+      use next <- result.try(constrain_why(env, state, at, t, str, PatternMatch, "", 0))
       use bindings <- result.try(bind(env, loc, name, str, ps))
       let #(id, pending) = stage(loc, name, str, reads)
       let node = core.Prefix(text, id)
@@ -483,7 +590,7 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
         case headers.length(ts) == headers.length(ordered) {
           False -> Error(problem(env, at, string.append("wrong number of fields in pattern: ", name)))
           True -> {
-            use solved <- result.try(constrain(env, next, at, t, out))
+            use solved <- result.try(constrain_why(env, next, at, t, out, PatternMatch, "", 0))
             fields(env, solved, tag, count, ordered, ts, ps, [], [], reads)
           }
         }
@@ -550,7 +657,7 @@ fn compatible(env: Env, state: State, at: syntax.Loc, previous: List(core.Param)
     [core.Param(name, t), ..rest] -> case local(previous, name) {
       Error(_) -> Error(problem(env, at, "inconsistent alternative bindings"))
       Ok(old) -> {
-        use next <- result.try(constrain(env, state, at, old, t))
+        use next <- result.try(constrain_why(env, state, at, old, t, AlternativeBinding, name, 0))
         compatible(env, next, at, previous, rest, count - 1)
       }
     }
@@ -718,7 +825,7 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
             False -> Ok(Nil)
           })
           case value { Checked(x, after) -> {
-            use solved <- result.try(constrain(env, after, syntax.expr_loc(body), out, core.ty(x)))
+            use solved <- result.try(constrain_why(env, after, syntax.expr_loc(body), out, core.ty(x), CaseBranch, "", 0))
             // A guard can fail even on an otherwise exhaustive pattern.
             let more = [Branch(core.Arm(pat, x), reads, bindings), ..acc]
             case x {
@@ -758,8 +865,11 @@ fn update(env: Env, state: State, at: syntax.Loc, name: String, base: syntax.Exp
       case checked { Checked(x, after) -> case count == 1 || known(env, x) == tag {
         False -> Error(problem(env, at, "record update requires a known matching variant"))
         True -> {
-          use solved <- result.try(constrain(env, after, at, out, core.ty(x)))
-          use made <- result.try(expr(extend(env, slots(ts, 0)), solved, syntax.Call(at, name, ordered)))
+          use solved <- result.try(constrain_why(env, after, at, out, core.ty(x), RecordUpdate, name, 0))
+          let field_env = extend(env, slots(ts, 0))
+          use ctor_use <- result.try(lookup(field_env, solved, at, name))
+          let Use(target, sig, after_lookup, _) = ctor_use
+          use made <- result.try(call_with(field_env, at, name, ordered, target, sig, after_lookup, RecordUpdate, name))
           case made { Checked(y, done) -> Ok(Checked(records.rebuild(at, tag, ts, x, y), done)) }
         }
       } }
@@ -782,7 +892,8 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     syntax.Call(at, name, [syntax.Call(_, "spread$", [base]), ..args]) -> update(env, state, at, name, base, args)
     syntax.Call(at, "assert$" as name, args) | syntax.Call(at, "panic$" as name, args) -> {
       let text = core.Con("String", [])
-      use checked <- result.try(arguments(env, state, args, [text, text], []))
+      let kind = case name { "assert$" -> "assert" _ -> "panic" }
+      use checked <- result.try(arguments(env, state, args, [text, text], [], Message, kind, 1))
       case checked { Checked(xs, State(n, s)) ->
         Ok(Checked(core.Expr(at, core.Var(prefix(n)), core.Direct(name, xs)), State(n + 1, s)))
       }
@@ -791,7 +902,7 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
       use checked <- result.try(expr(env, state, x))
       case checked { Checked(y, next) -> {
         let args = case messages { [] -> [syntax.Text(at, "")] _ -> messages }
-        use rest <- result.try(arguments(env, next, args, [core.Con("String", [])], [y]))
+        use rest <- result.try(arguments(env, next, args, [core.Con("String", [])], [y], Message, "echo", 1))
         case rest { Checked(xs, solved) -> Ok(Checked(core.Expr(at, core.ty(y), core.Direct("echo$", xs)), solved)) }
       } }
     }
@@ -812,7 +923,7 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
       Error(error) -> Error(error)
       Ok(Checked(y, next)) -> {
         let number = case x { syntax.Floating(_, _) -> core.Con("Float", []) _ -> core.Con("Int", []) }
-        use solved <- result.try(constrain(env, next, syntax.expr_loc(x), number, core.ty(y)))
+        use solved <- result.try(constrain_why(env, next, syntax.expr_loc(x), number, core.ty(y), UnaryNeg, "", 0))
         Ok(Checked(core.Expr(at, number, core.Neg(y)), solved))
       }
     }
@@ -824,7 +935,7 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
       }
     }
     syntax.Block(at, items) -> block(env, state, at, items, [])
-    syntax.Lambda(at, ps, ret, body) -> lambda(env, state, at, ps, ret, body, [])
+    syntax.Lambda(at, ps, ret, body) -> lambda(env, state, at, ps, ret, body, [], Plain, "", 0)
     syntax.Match(at, x, items) -> case expr(env, state, x) {
       Error(error) -> Error(error)
       Ok(Checked(subject, State(n, s))) -> {
@@ -928,10 +1039,10 @@ fn functions(index: headers.Index, scope: headers.Scope, group: Group, items: Li
             Error(e) -> Error(e)
             Ok(Checked(x, after)) -> case x { core.Expr(loc, actual, _) -> {
               use _ <- result.try(task_rights.check(scope, x))
-              use checked <- result.try(constrain(env, after, loc, ret, actual))
+              use checked <- result.try(constrain_why(env, after, loc, ret, actual, ReturnType, name, 0))
               // A diverging entry point has no caller to constrain its result.
               use solved <- result.try(case checked { State(_, s) -> case id, unify.root(s, ret) {
-                "main.main", core.Var(_) -> constrain(env, checked, loc, ret, core.Con("Nil", []))
+                "main.main", core.Var(_) -> constrain_why(env, checked, loc, ret, core.Con("Nil", []), ReturnType, name, 0)
                 _, _ -> Ok(checked)
               } })
               functions(index, scope, group, rest, solved, [core.Fun(id, bindings, ret, x), ..acc])

@@ -22,6 +22,9 @@ pub const Parsed = struct {
     module: anyerror!m.Module = error.Unparsed,
     navigation: ?*@import("navigation.zig").Declarations = null,
     message: Str = "",
+    code: Str = "",
+    reason: Str = "",
+    hint: Str = "",
     location: ?m.Loc = null,
 
     fn parse(self: *Parsed, input: Source) void {
@@ -31,6 +34,9 @@ pub const Parsed = struct {
         var d = m.Diagnostic{ .allocator = a };
         self.module = self.parseOwned(a, &d, input);
         self.message = d.message;
+        self.code = d.code;
+        self.reason = d.reason;
+        self.hint = d.hint;
         self.location = d.location;
     }
 
@@ -176,6 +182,9 @@ pub const Snapshot = struct {
         for (syntax.files, 0..) |slot, i| {
             modules[i] = slot.module catch |err| {
                 d.message = try a.dupe(u8, slot.message);
+                d.code = if (slot.code.len != 0) try a.dupe(u8, slot.code) else "";
+                d.reason = if (slot.reason.len != 0) try a.dupe(u8, slot.reason) else "";
+                d.hint = if (slot.hint.len != 0) try a.dupe(u8, slot.hint) else "";
                 d.location = slot.location;
                 if (d.location) |*loc| loc.path = d.message[0..loc.path.len];
                 return err;
