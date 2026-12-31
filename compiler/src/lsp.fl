@@ -102,7 +102,10 @@ fn frame(input: Input, wait: Bool) -> Input {
       }
     }
     Header(count, left, prefix) -> case bytes.read_stdin_part(prefix, left, True, wait) {
-      Error(_) -> case left { 8192 -> Failed("end of input") _ -> Failed("truncated LSP header") }
+      Error(_) -> case left == 8192 && bytes.length(prefix) == 0 {
+        True -> Failed("end of input")
+        False -> Failed("truncated LSP header")
+      }
       Ok(raw) -> {
         let n = bytes.length(raw)
         let remaining = left - n

@@ -118,6 +118,11 @@ fn swap(from pair: Pair(Int, Int)) {
   Both(..pair, right: pair.left, left: #(0, right).1)
 }
 fn i() { 2\n-1 } fn j() { 2\n- 1 }''',
+                     # src/parser.zig: only a qualified name starts a task group.
+                     '''import flint/task.{all, try_all as x}
+fn f(x) { case x { 1 -> 2 _ -> 3 } }
+fn g() { let x = 1 case x { 1 -> 2 _ -> 3 } }
+fn h() { all { 1 } }''',
                      'fn f() { "🙂\x00" }\r\nfn g() { use a <- f() use <- g() unsafe { a } }',
                      'fn f() { 1' + ' + 1' * 255 + ' }']:
             with self.subTest(source=text[:35]):
@@ -195,7 +200,11 @@ fn run(path) {
         deep = 'fn f(){ 1' + ' + 1' * 256 + ' }'
         for text, message in [('fn f(){ 1 - 9223372036854775808 & }', b"expected '&&'"),
                               ('fn f(){ 1 + 9223372036854775808 & }', b'Int literal out of range'),
-                              (deep, b'nesting too deep'), (deep + ' &', b"expected '&&'")]:
+                              (deep, b'nesting too deep'), (deep + ' &', b"expected '&&'"),
+                              # A float's '.' and 'e' must not fold into digits.
+                              ('fn f(){ <<1:0_0.5>> }', b'expected an integer'),
+                              ('fn f(){ <<1:size(1)-unit(0_0.5e1)>> }', b'expected an integer'),
+                              ('fn f(){ <<1:1.5>> }', b'expected an integer')]:
             (self.src / 'main.fl').write_text(text)
             expected = run([REFERENCE], self.project, '--tree')
             self.assertEqual(expected[0], 1)

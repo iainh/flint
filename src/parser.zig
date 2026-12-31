@@ -762,7 +762,7 @@ const Parser = struct {
 
     fn integer(p: *Parser, negative: bool) Error!i64 {
         const t = p.tok;
-        if (t.kind != .number) return p.lexer.d.fail(t.loc, "expected an integer", .{});
+        if (t.kind != .number or t.isFloat()) return p.lexer.d.fail(t.loc, "expected an integer", .{});
         const base = radix(t.text);
         const digits = if (base == 10) t.text else std.mem.trimStart(u8, t.text[2..], "_");
         const magnitude = std.fmt.parseUnsigned(u64, digits, base) catch return p.lexer.d.fail(t.loc, "Int literal out of range", .{});

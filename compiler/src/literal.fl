@@ -10,16 +10,17 @@ import syntax
 import unicode
 
 // Accumulate below zero so minInt need never fit as a positive Int.
-// The lexer already validated digits and separator placement.
+// The lexer already validated separator placement. Reject any byte that
+// is not a digit in this base, such as the '.' or 'e' of a float.
 fn accumulate(s: bytes.Bytes, i: Int, base: Int, n: Int, limit: Int) -> Result(Int, Nil) {
   case bytes.get_or(s, i, -1) {
     -1 -> Ok(n)
     95 -> accumulate(s, i + 1, base, n, limit)
     b -> {
       let d = lexer.digit(b)
-      case n < (limit + d) / base {
-        True -> Error(Nil)
-        False -> accumulate(s, i + 1, base, n * base - d, limit)
+      case d >= 0 && d < base && n >= (limit + d) / base {
+        False -> Error(Nil)
+        True -> accumulate(s, i + 1, base, n * base - d, limit)
       }
     }
   }
@@ -50,14 +51,14 @@ pub fn float_bits(ts: lexer.Cursor, negative: Bool) -> Result(Int, syntax.Proble
 }
 
 pub fn integer(ts: lexer.Cursor, negative: Bool) -> Result(syntax.Parsed(Int), syntax.Problem) {
-  case syntax.kind(ts) {
-    "number" -> {
+  case syntax.kind(ts) == "number" && !floating(ts) {
+    True -> {
       case parse_int(syntax.text(ts), negative) {
         Ok(n) -> Ok(syntax.Parsed(n, syntax.rest(ts)))
         Error(_) -> Error(syntax.problem(ts, "Int literal out of range"))
       }
     }
-    _ -> Error(syntax.problem(ts, "expected an integer"))
+    False -> Error(syntax.problem(ts, "expected an integer"))
   }
 }
 

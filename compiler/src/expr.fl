@@ -592,13 +592,15 @@ fn named(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), prefix: List(
         }
         _ -> case prefix {
           [] -> {
-            let target = case syntax.text(rest) {
-              "{" -> case task_member(tasks, name) {
+            // src/parser.zig: only a qualified name such as task.all starts a group.
+            let qualified = case string.find(name, ".") { Ok(_) -> True Error(_) -> False }
+            let target = case syntax.text(rest) == "{" && qualified {
+              True -> case task_member(tasks, name) {
                 "all" -> string.append(syntax.text(ts), ".map")
                 "try_all" -> string.append(syntax.text(ts), ".try_map")
                 _ -> ""
               }
-              _ -> ""
+              False -> ""
             }
             case target {
               "" -> Ok(syntax.Parsed(syntax.Name(syntax.loc(ts), name), rest))

@@ -78,6 +78,8 @@ class LanguageServer(unittest.TestCase):
         self.send('initialized', {})
 
     def tearDown(self):
+        if self.server.stdin.closed:
+            return
         self.send('shutdown', None, 2)
         self.assertIsNone(self.response(2))
         self.send('exit', None)
@@ -808,6 +810,23 @@ class LanguageServer(unittest.TestCase):
             finally:
                 burst(following[cut:])
             report(main, v + 1)
+
+    def test_truncated_header_at_end(self):
+        # The check after an edit polls without blocking and keeps the partial
+        # header line. End of input then truncates that header.
+        main = self.src / 'main.fl'
+        good = 'pub fn main() -> Int { 0 }\n'
+        self.open(main, 1, good)
+        self.diagnostics(main, 1)
+        data = self.frame('textDocument/didChange', {
+            'textDocument': {'uri': main.as_uri(), 'version': 2},
+            'contentChanges': [{'text': good}]}) + b'Content-Le'
+        fd = self.server.stdin.fileno()
+        self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+        self.assertEqual(os.write(fd, data), len(data))
+        self.diagnostics(main, 2)
+        self.server.stdin.close()
+        self.assertEqual(self.server.wait(timeout=10), 1)
 
     def test_unsaved_rename(self):
         main = self.src / 'main.fl'
