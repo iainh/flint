@@ -134,7 +134,8 @@ fn spelling(s: bytes.Bytes, i: Int, stop: Int) -> String {
 // Compare Alexandru Bolfa, Beyond Traditional Lexing: Exploiting SIMD
 // Instructions for Tokenizing C (2024), §§5.2, 5.4, 5.7:
 // https://repository.tudelft.nl/file/File_0dd21f86-ee80-49e2-b4d1-bdb56f84f265
-// Instead of SIMD masks, scan scalar ASCII runs in the current lexer state.
+// Only comments use SIMD in src/bytes.c. Spaces and identifiers are usually
+// too short to recover the cost of setting up a vector scan.
 // Each byte advances one column. Stop before LF and decode non-ASCII below.
 fn start(s: bytes.Bytes, offset: Int, l: Int, col: Int, comment: Bool, newline: Bool, projection: Bool) -> Cursor {
   let i = case comment {

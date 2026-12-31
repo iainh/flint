@@ -56,6 +56,19 @@ class FrontEnd(unittest.TestCase):
         self.manifest = self.project / 'flint.toml'
         self.manifest.write_text('name="probe"\n')
 
+    def test_comment_boundaries(self):
+        # Both LF and non-ASCII must stop a scan in any lane. The emoji
+        # takes four bytes but advances the diagnostic column only once.
+        path = self.src / 'main.fl'
+        path.write_text(''.join('a//' + 'x' * n + '🙂' + 'y' * n + '\n'
+                                for n in range(14, 49)) + 'last')
+        _, tokens, _ = self.compare(self.project, '--tokens')
+        self.assertEqual(tokens.count(b' 1:a\n'), 35)
+        self.assertIn(b'name 36 1 4:last\n', tokens)
+        path.write_bytes(b'//' + b'x' * 31 + '🙂'.encode() + b'y' * 16 + b'\xff' + b'z' * 16)
+        _, _, error = self.compare(self.project, '--tokens', False)
+        self.assertIn(b'main.fl:1:51:', error)
+
     def test_symbol_spelling(self):
         # Exercise both widths of each operator and distinguish the newline
         # inside a string from the gap after a comment (src/parser.zig).

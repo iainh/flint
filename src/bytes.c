@@ -5,6 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 static Word invalid(Word owner) {
     fl_drop(owner);
@@ -105,6 +110,25 @@ Word fl_bytes_skip_ascii_word(Word bytes, Word start) {
 Word fl_bytes_skip_ascii_line(Word bytes, Word start) {
     const unsigned char *p = (const unsigned char *)fl_bytes(bytes);
     Word len = fl_length(bytes);
+    // Comment mask (Bolfa, 2024, cited in compiler/src/lexer.fl). A high
+    // bit already marks non-ASCII; set it for LF too. Never load past EOF.
+#if defined(__SSE2__) || (defined(__aarch64__) && defined(__ARM_NEON))
+    while (start >= 0 && len - start >= 16) {
+#if defined(__SSE2__)
+        __m128i x = _mm_loadu_si128((const __m128i *)(p + start));
+        __m128i lf = _mm_cmpeq_epi8(x, _mm_set1_epi8('\n'));
+        unsigned stop = _mm_movemask_epi8(_mm_or_si128(x, lf));
+        if (stop) {
+            start += __builtin_ctz(stop);
+            break;
+        }
+#else
+        uint8x16_t x = vld1q_u8(p + start);
+        if (vmaxvq_u8(vorrq_u8(x, vceqq_u8(x, vdupq_n_u8('\n')))) >= 128) break;
+#endif
+        start += 16;
+    }
+#endif
     while (start >= 0 && start < len && p[start] < 128 && p[start] != '\n') start++;
     fl_drop(bytes);
     return start;

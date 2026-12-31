@@ -1,5 +1,20 @@
 # Flint compiler comparison
 
+## SIMD helps most on long comments
+
+Scanning 16 bytes at a time cut parse time on a comment-heavy file by 27% in Zig and 6% in Flint. On the compiler itself, both medians were within 1% of scalar scanning. Peak RSS changed by at most 122 KiB across these comparisons.
+
+| Median parse time, scalar → SIMD | Flint `--serial` | Zig reference `--parallel` |
+|---|---:|---:|
+| Compiler | 99.28 → 100.20 ms | 21.59 → 21.61 ms |
+| Generated, 257 files | 131.95 → 129.94 ms | 37.04 → 36.75 ms |
+| Long identifiers and comments | 16.64 → 16.70 ms | 7.26 → 7.03 ms |
+| Long comments, 8.27 MiB | 16.23 → 15.30 ms | 16.29 → 11.84 ms |
+
+Compare within columns. We ran 20 alternating pairs after two warm-up pairs on two x86-64 Linux CPUs, including process startup and file reads. We compared release builds against `aa056f5` on identical inputs and checked that each pair produced identical token dumps. The generated project uses [frontend.py](frontend.py). The third row uses the 4,000-function workload below. The last file contains 4,096 lines of 64 spaces, `// `, 2,048 `a` characters, `π` and LF, followed by `fn main() { 1 }` and LF.
+
+Following [Bolfa (2024), §§5.2, 5.4 and 5.7](https://repository.tudelft.nl/file/File_0dd21f86-ee80-49e2-b4d1-bdb56f84f265), the lexer chooses the stopping condition for its current state. In comments, LF and bytes with the high bit set return control to the scalar lexer. Vectorizing spaces and identifiers as well made the generated workload 1.9% slower in Flint and 1.2% slower in Zig in a separate trial, so both remain scalar.
+
 ## One LLVM process cut clean build time by 16% in Flint and 20% in Zig
 
 The optional [flint-thinlto helper](../compiler/thinlto.cpp) saved about 1.1 seconds on a clean self-hosted build and 1.7 seconds with Zig. Both compilers produced byte-identical executables with and without the helper for each input. The self-hosted build used 7.4 MiB more peak memory. Zig’s peak changed by less than 0.1 MiB.
@@ -87,7 +102,7 @@ These [frontend](frontend.py) measurements compare the two self-built tools dire
 | 100,000 statements in one block, `--serial` | 127.81 → 111.65 | 25,718 → 13,524 |
 | Long comments and identifiers, `--serial` | 44.72 → 20.63 | 5,924 → 5,164 |
 
-The [lexers](../compiler/src/lexer.fl) scan runs of ASCII identifiers, spaces and comments. Following [Bolfa, §§5.2, 5.4 and 5.7](https://repository.tudelft.nl/file/File_0dd21f86-ee80-49e2-b4d1-bdb56f84f265), the lexer state determines which bytes can be skipped together. Flint uses scalar loops and resumes UTF-8 decoding at non-ASCII comment bytes. The last row stresses this path: 4,000 functions, each with 40 leading spaces before a comment of 120 `x` characters and `π`, then a function name containing 60 `z` characters and its index.
+The [lexers](../compiler/src/lexer.fl) scan runs of ASCII identifiers, spaces and comments. Following [Bolfa, §§5.2, 5.4 and 5.7](https://repository.tudelft.nl/file/File_0dd21f86-ee80-49e2-b4d1-bdb56f84f265), the lexer state determines which bytes can be skipped together. This benchmark predates SIMD and used scalar loops that resumed UTF-8 decoding at non-ASCII comment bytes. The last row stresses this path: 4,000 functions, each with 40 leading spaces before a comment of 120 `x` characters and `π`, then a function name containing 60 `z` characters and its index.
 
 [Marmoset](https://arxiv.org/abs/2405.17590) chooses layouts from traversal patterns. Flint applies this idea manually in [its syntax tree](../compiler/src/syntax.fl): one word holds the line and column, and each statement holds its successor. Subtrees can still be shared. In a separate [allocation profile](frontend_alloc.py) on the updated 601,166-byte compiler sources, requests fell from 1,361,243 to 1,265,127 (7.1%) and cumulative requested bytes from 65,711,082 to 61,943,434 (5.7%). The dense block needed 1,400,481 requests instead of 1,700,483.
 

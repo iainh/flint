@@ -96,6 +96,19 @@ pub const Lexer = struct {
                 // byte offset and scalar column by the same amount.
                 while (l.rest.len != 0 and l.rest[0] != '\n') {
                     var n: usize = 0;
+                    // Bolfa (2024), cited in compiler/src/lexer.fl. Skip only
+                    // whole ASCII blocks. The first mixed block may contain
+                    // malformed UTF-8, so keep the scalar decoder in charge.
+                    const Block = @Vector(16, u8);
+                    while (l.rest.len - n >= 16) : (n += 16) {
+                        const x: Block = l.rest[n..][0..16].*;
+                        const lf: u16 = @bitCast(x == @as(Block, @splat('\n')));
+                        const high: u16 = @bitCast(x >= @as(Block, @splat(128)));
+                        if (lf | high != 0) {
+                            n += @ctz(lf | high);
+                            break;
+                        }
+                    }
                     while (n < l.rest.len and l.rest[n] < 128 and l.rest[n] != '\n') n += 1;
                     if (n == 0) try l.skip() else l.asciiRun(n);
                 }
