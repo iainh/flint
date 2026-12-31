@@ -34,6 +34,7 @@ const overview =
     \\  init       Initialize a project using existing sources
     \\  fmt        Format project sources or check their formatting
     \\  check      Check the project without building it
+    \\  lint       Report likely mistakes in a checked project
     \\  build      Build an executable or C library
     \\  run        Build and run the program
     \\  clean      Remove generated project files
@@ -59,6 +60,7 @@ fn help(command: Str) Str {
     if (eql(u8, command, "run")) return "usage: flint run [--release]" ++ c ++ diag_opts ++ " [-- args...]\n";
     if (eql(u8, command, "watch")) return "usage: flint watch [--stdio] [--lib [--header]]" ++ c ++ diag_opts ++ "\n";
     if (eql(u8, command, "check")) return "usage: flint check [--lib]" ++ c ++ diag_opts ++ "\n";
+    if (eql(u8, command, "lint")) return "usage: flint lint [--lib] [--fix] [--allow|--warn|--deny <rule or group>]..." ++ c ++ diag_opts ++ "\n";
     if (eql(u8, command, "editor")) return "usage: flint editor [--lib]\n";
     inline for (.{ "clean", "interpret", "core", "owned" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ diag_opts ++ "\n";
     if (eql(u8, command, "lsp")) return "usage: flint lsp\n";
@@ -289,11 +291,43 @@ fn dispatch(init: std.process.Init) !u8 {
     }
     const editor = eql(u8, command, "editor");
     const check = eql(u8, command, "check");
-    var session = flint.Session.init(init.io, editor or check);
+    const lint = eql(u8, command, "lint");
+    var session = flint.Session.init(init.io, editor or check or lint);
     defer session.deinit();
     var providers: std.ArrayList(flint.c_recipe.Override) = .empty;
     // Unlike the editor, a one-shot check has no next request to reuse typed bodies.
-    session.cache_checks = !check;
+    session.cache_checks = !check and !lint;
+    if (lint) {
+        var fix = false;
+        var overrides: std.ArrayList(LintOverride) = .empty;
+        var format_opt: ?diag.Format = null;
+        var color_opt: ?diag.Color = null;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (cOption(a, &session, &providers, args, &i) catch return usage(command)) continue;
+            if (eql(u8, arg, "--lib") and !session.library) {
+                session.library = true;
+            } else if (eql(u8, arg, "--fix") and !fix) {
+                fix = true;
+            } else if (eql(u8, arg, "--allow") or eql(u8, arg, "--warn") or eql(u8, arg, "--deny")) {
+                i += 1;
+                if (i == args.len) return usage(command);
+                var probe: flint.lint.Policy = .{};
+                if (!probe.set(args[i], .allow)) {
+                    std.debug.print("unknown lint rule or group '{s}'\n{s}\n", .{ args[i], try flint.lint.Policy.known(a) });
+                    return 2;
+                }
+                try overrides.append(a, .{ .name = args[i], .level = flint.lint.parseLevel(arg[2..]).? });
+            } else switch (parseDiagFlag(args, &i, &format_opt, &color_opt)) {
+                .ok => {},
+                .invalid => return usage(command),
+                .none => return unexpected(command, arg),
+            }
+        }
+        const out = Output{ .format = format_opt orelse .human, .use_color = diag.shouldColor(color_opt orelse .auto) };
+        return lintProject(a, &session, out, overrides.items, fix);
+    }
     if (editor or eql(u8, command, "watch")) {
         // Session.execute (compiler.zig) validates exports even for .check,
         // but only a watch build can publish a header via exports.publish.
@@ -501,4 +535,112 @@ fn watch(session: *flint.Session, out: *Output) !void {
         std.mem.swap(std.heap.ArenaAllocator, &saved, &revision);
         previous = disk;
     }
+}
+
+const LintOverride = struct { name: Str, level: flint.lint.Level };
+
+fn renderFinding(out: Output, a: std.mem.Allocator, f: flint.lint.Finding, snapshot: flint.Snapshot) void {
+    const id = @tagName(f.id);
+    const message = if (out.format == .compact) std.fmt.allocPrint(a, "{s} [{s}]", .{ f.message, id }) catch f.message else f.message;
+    out.renderEntry(a, .{
+        .code = id,
+        .title = flint.lint.rule(f.id).title,
+        .severity = if (f.level == .deny) .@"error" else .warning,
+        .path = f.path,
+        .line = f.line,
+        .column = f.column,
+        .length = if (f.end_line == f.line and f.end_column > f.column) f.end_column - f.column else 0,
+        .message = message,
+        .hint = f.hint,
+    }, snapshot);
+}
+
+// Lint runs a check-only compile. Warnings alone succeed; a denied finding,
+// invalid [lint] settings or a compiler error fail.
+fn lintProject(a: std.mem.Allocator, session: *flint.Session, out: Output, overrides: []const LintOverride, fix: bool) !u8 {
+    const io = session.io;
+    var snapshot = try flint.Snapshot.read(a, io);
+    var d = flint.Diagnostic{ .allocator = a };
+    const manifest = flint.parseManifest(&d, snapshot.manifest) catch |err| {
+        out.renderDiagnostic(a, &d, diagnostic(err), snapshot);
+        return 1;
+    };
+    var policy = flint.lint.Policy.fromManifest(&d, manifest.lint) catch |err| {
+        out.renderDiagnostic(a, &d, diagnostic(err), snapshot);
+        return 1;
+    };
+    for (overrides) |o| _ = policy.set(o.name, o.level);
+    var collector = flint.lint.Collector{ .policy = policy };
+    session.lint = &collector;
+    defer session.lint = null;
+    var result = try session.compile(a, snapshot, .check, .{});
+    var findings = try collector.finish(a);
+    if (fix) fix: {
+        if (!result.ok) {
+            out.renderReport(a, result, snapshot);
+            std.debug.print("flint lint --fix: fix the compiler error first; no files were changed\n", .{});
+            return 1;
+        }
+        const original = snapshot.files;
+        const files = try a.dupe(@TypeOf(original[0]), original);
+        var changed: std.ArrayList(usize) = .empty;
+        for (files, 0..) |*file, index| {
+            var edits: std.ArrayList(flint.lint.Edit) = .empty;
+            for (findings) |f| if (f.fix) |e| if (eql(u8, f.path, file.path)) try edits.append(a, e);
+            if (edits.items.len == 0) continue;
+            const applied = try flint.lint.apply(a, file.text, edits.items);
+            if (eql(u8, applied.text, file.text)) continue;
+            file.text = applied.text;
+            try changed.append(a, index);
+        }
+        if (changed.items.len == 0) break :fix;
+        // Recheck the proposed sources before touching the disk.
+        const proposed = flint.Snapshot{ .manifest = snapshot.manifest, .files = files };
+        var second = flint.lint.Collector{ .policy = policy };
+        session.lint = &second;
+        const recheck = try session.compile(a, proposed, .check, .{});
+        if (!recheck.ok) {
+            out.renderReport(a, recheck, proposed);
+            std.debug.print("flint lint --fix: the fixed sources would not check; no files were changed\n", .{});
+            return 1;
+        }
+        const after = try second.finish(a);
+        for (after) |f| if (f.fix != null) {
+            std.debug.print("flint lint --fix: a second pass would change {s} again; no files were changed\n", .{f.path});
+            return 1;
+        };
+        const disk = try flint.Snapshot.read(a, io);
+        for (changed.items) |index| {
+            const path = original[index].path;
+            const current = for (disk.files) |f| {
+                if (eql(u8, f.path, path)) break f.text;
+            } else null;
+            if (current == null or !eql(u8, current.?, original[index].text)) {
+                std.debug.print("flint lint --fix: {s} changed during lint; no files were changed\n", .{path});
+                return 1;
+            }
+        }
+        const cwd = std.Io.Dir.cwd();
+        for (changed.items) |index| {
+            const file = files[index];
+            const stat = try cwd.statFile(io, file.path, .{ .follow_symlinks = false });
+            if (stat.kind != .file) return error.InvalidSource;
+            var tmp = try cwd.createFileAtomic(io, file.path, .{ .replace = true, .permissions = .fromMode(0o600) });
+            defer tmp.deinit(io);
+            try tmp.file.writeStreamingAll(io, file.text);
+            try tmp.file.setPermissions(io, .fromMode(stat.permissions.toMode() & 0o777));
+            try tmp.replace(io);
+            try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.allocPrint(a, "{s}\n", .{file.path}));
+        }
+        snapshot = proposed;
+        result = recheck;
+        findings = after;
+    }
+    var denied = false;
+    for (findings) |f| {
+        renderFinding(out, a, f, snapshot);
+        denied = denied or f.level == .deny;
+    }
+    if (!result.ok) out.renderReport(a, result, snapshot);
+    return if (!result.ok or denied) 1 else 0;
 }

@@ -1149,10 +1149,59 @@ class LanguageServer(unittest.TestCase):
 
         # Removing the call must also retire its worker-transfer check.
         changed = good.replace('Box(Int)', 'Box(fn(Int) -> Int)')
-        self.change(main, 6, changed.replace('workers.run(Box(1))', 'Nil'))
+        self.change(main, 6, changed.replace('workers.run(Box(1))', 'Nil').replace('import workers\n', ''))
         self.diagnostics(main, 6)
         self.change(main, 7, changed.replace('Box(1)', 'Box(id)'))
         self.diagnostics(dep, None, 'shareable')
+
+    def lint_report(self, path, version):
+        for message in self.messages(f'{path.name} v{version} lint'):
+            if message.get('method') != 'textDocument/publishDiagnostics':
+                continue
+            report = message['params']
+            if report['uri'] == path.as_uri() and report.get('version') == version:
+                return report['diagnostics']
+
+    def test_lint_diagnostics(self):
+        main = self.src / 'main.fl'
+        dep = self.src / 'helper.fl'
+        manifest = self.project / 'flint.toml'
+        dep.write_text('pub fn value() -> Int { 1 }\n')
+        source = ('import flint/string\nimport helper\n'
+                  'fn parse(s: String) -> Result(Int, Nil) { Ok(1) }\n'
+                  'pub fn main() -> Int { let s = "🙂é" parse(s) helper.value() }\n')
+        self.open(main, 1, source)
+        items = self.lint_report(main, 1)
+        self.assertEqual([(d['code'], d['severity'], d['source']) for d in items],
+                         [('unused_import', 2, 'flint lint'), ('discarded_result', 2, 'flint lint')])
+        self.assertEqual(items[0]['range'], {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 19}})
+        # Columns count UTF-16 code units: the emoji takes two.
+        start = len('pub fn main() -> Int { let s = "') + 2 + 1 + len('" ')
+        self.assertEqual(items[1]['range'], {'start': {'line': 3, 'character': start},
+                                             'end': {'line': 3, 'character': start + len('parse(s)')}})
+        self.assertIn('Ok(value)', items[1]['message'])
+        # Unsaved edits clear the warning; an older revision never republishes.
+        fixed = source.replace('import flint/string\n', '').replace('parse(s) ', 'let _ = parse(s) ')
+        self.change(main, 2, source.replace('parse(s) ', ''))
+        self.change(main, 3, fixed)
+        self.assertEqual(self.lint_report(main, 3), [])
+        self.assertFalse(main.exists())
+        # A dependency's unsaved signature change affects its callers.
+        self.open(dep, 1, 'pub fn value() -> Result(Int, Nil) { Ok(1) }\n')
+        caller = fixed.replace('helper.value() }', 'helper.value()\n  0 }')
+        self.change(main, 4, caller)
+        self.assertEqual([d['code'] for d in self.lint_report(main, 4)], ['discarded_result'])
+        # Manifest changes take effect without saving, including denial.
+        self.open(manifest, 1, 'name = "probe"\n[lint]\ncorrectness = "deny"\n')
+        self.change(main, 5, caller)
+        self.assertEqual([(d['code'], d['severity']) for d in self.lint_report(main, 5)], [('discarded_result', 1)])
+        self.change(manifest, 2, 'name = "probe"\n[lint]\ncorrectness = "loud"\n')
+        self.assertEqual([d['message'] for d in self.lint_report(manifest, 2)][0].split('\n')[0],
+                         "invalid lint level 'loud' for 'correctness'")
+        self.send('textDocument/didClose', {'textDocument': {'uri': manifest.as_uri()}})
+        self.change(main, 6, caller.replace('helper.value()\n', 'let _ = helper.value()\n'))
+        self.assertEqual(self.lint_report(main, 6), [])
+        self.assertEqual(manifest.read_text(), 'name = "probe"\n')
 
     def test_resident_result_types(self):
         main = self.src / 'main.fl'

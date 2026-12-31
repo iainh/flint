@@ -161,11 +161,46 @@ const Project = struct {
                     if (eql(u8, file.path, "src/main.fl")) main = true;
                 }
                 p.session.library = api and !main;
+                // Lint settings come from the (possibly unsaved) manifest.
+                // Invalid settings fall back to the defaults and report there.
+                var lint_d = flint.Diagnostic{ .allocator = a };
+                var config_error: ?Diagnostic = null;
+                const policy = if (flint.parseManifest(&lint_d, current.manifest)) |manifest|
+                    flint.lint.Policy.fromManifest(&lint_d, manifest.lint) catch blk: {
+                        const loc = lint_d.location.?;
+                        config_error = try diagnostic(a, current.manifest, loc.line, loc.column, 0, .{ .code = lint_d.code, .message = lint_d.reason, .hint = lint_d.hint });
+                        break :blk flint.lint.Policy{};
+                    }
+                else |_|
+                    flint.lint.Policy{};
+                var collector = flint.lint.Collector{ .policy = policy };
+                p.session.lint = &collector;
+                defer p.session.lint = null;
                 const result = p.session.compile(a, current, .check, .{}) catch |err| switch (err) {
                     error.Superseded => return,
                     else => return err,
                 };
                 stats.ok = result.ok;
+                if (config_error) |item| {
+                    const group = try groups.getOrPutValue(a, "flint.toml", .empty);
+                    try group.value_ptr.append(a, item);
+                }
+                for (try collector.finish(a)) |finding| {
+                    for (current.files) |file| {
+                        if (!eql(u8, file.path, finding.path)) continue;
+                        var note = try diagnostic(a, file.text, finding.line, finding.column, 0, .{
+                            .code = @tagName(finding.id),
+                            .severity = if (finding.level == .deny) .@"error" else .warning,
+                            .message = finding.message,
+                            .hint = finding.hint,
+                        });
+                        note.range.end = tokenRange(file.text, finding.end_line, finding.end_column, 0).start;
+                        note.source = "flint lint";
+                        const group = try groups.getOrPutValue(a, file.path, .empty);
+                        try group.value_ptr.append(a, note);
+                        break;
+                    }
+                }
                 for (result.warnings) |warning| {
                     const loc = warning.loc;
                     for (current.files) |file| {
