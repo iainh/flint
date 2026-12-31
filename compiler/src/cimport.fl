@@ -10,7 +10,6 @@ import flint/result
 import flint/string
 import headers
 import json
-import parser
 import resolve
 import syntax
 
@@ -33,7 +32,7 @@ fn children(v: json.Value) -> List(json.Value) {
 fn scalar(aliases: Dict(String, String), name: String) -> String {
   case string.trim(name) {
     "const " <> rest | "volatile " <> rest -> scalar(aliases, rest)
-    "void" -> "void" "_Bool" -> "boolean"
+    "void" -> "void" "_Bool" | "bool" -> "boolean"
     "signed char" -> "i8" "unsigned char" -> "u8"
     "short" -> "i16" "unsigned short" -> "u16"
     "int" -> "i32" "unsigned int" -> "u32"
@@ -622,41 +621,8 @@ fn require(lib: String, fs: Dict(String, Prototype), used: Used, call: Call) -> 
   }
 }
 
-// Only toolchain sources can mark a stub with line zero. A project file
-// named sqlite.fl must never be able to declare arbitrary runtime calls.
-fn wrapper(base: String, name: String) -> Result(syntax.Module, String) {
-  use data <- result.try(fs.read(path.join(base, "src/" <> name <> ".fl")))
-  use tree <- result.try(parser.library(name, data))
-  let syntax.Module(_, imports, types, functions, docs) = tree
-  let opaque_types = list.map(types, fn(t) { case t {
-    syntax.Data(loc, "Connection" as id, info, ps, vs, a) | syntax.Data(loc, "Statement" as id, info, ps, vs, a) ->
-      syntax.Data(loc, id, syntax.TypeInfo(..info, hidden: True), ps, vs, a)
-    _ -> t
-  } })
-  let stubs = list.map(functions, fn(f) { case f {
-    syntax.Function(loc, id, pub_fn, attrs, ps, ret, syntax.Block(_, syntax.End)) ->
-      syntax.Function(loc, id, pub_fn, attrs, ps, ret, syntax.Block(syntax.position(0, 0), syntax.End))
-    _ -> f
-  } })
-  Ok(syntax.Module(name, imports, opaque_types, stubs, docs))
-}
-
-@native_only pub fn load(root: String, base: String, units: List(Unit), modules: List(syntax.Module), tools: Toolchain, cross: Bool) -> Result(Bindings, String) {
-  let needed = list.flat_map(modules, fn(m) { let syntax.Module(_, imports, _, _, _) = m list.map(imports, fn(i) { i.path }) })
-  let lookup = list.contains(needed, "flint/lookup")
-  let sqlite = list.find(units, fn(u) { u.name == "sqlite" })
-  use _ <- result.try(case lookup, sqlite {
-    True, Error(_) -> Error("flint/lookup requires [c.sqlite]")
-    _, _ -> Ok(Nil)
-  })
-  // The lookup owner includes sqlite3.h. Compile it with the selected
-  // SQLite recipe unless that recipe still uses the legacy final link.
-  let shims = case lookup { True -> list.map(["lookup", "owner", "loopback", "reactor"], fn(n) { path.join(base, "src/" <> n <> ".c") }) False -> [] }
-  let owner = path.join(base, "src/owner.c")
-  let empty = case sqlite {
-    Ok(u) if lookup && !u.legacy -> Bindings([], [Native("", owner, unit_flags(u, tools, cross))], list.filter(shims, fn(f) { f != owner }), [])
-    _ -> Bindings([], [], shims, [])
-  }
+@native_only pub fn load(root: String, units: List(Unit), modules: List(syntax.Module), tools: Toolchain, cross: Bool) -> Result(Bindings, String) {
+  let empty = Bindings([], [], [], [])
   case units {
     [] -> Ok(empty)
     _ -> {
@@ -672,19 +638,6 @@ fn wrapper(base: String, name: String) -> Result(syntax.Module, String) {
         use previous <- result.try(acc)
         let Bindings(ms, natives, links, locations) = previous
         use fs <- result.try(declarations(root, u, tools, cross))
-        let wrapped = list.contains(needed, u.name) && { u.name == "sqlite" || u.name == "raylib" }
-        let sql = dict.has_key(fs, "sqlite3_open")
-        // Any selected implementation satisfies lookup: project or bundled
-        // sources, explicit libraries or pkg-config link arguments.
-        let implemented = u.sources != [] || u.link != []
-        let window = dict.has_key(fs, "InitWindow")
-        use _ <- result.try(case u.name {
-          "sqlite" if { wrapped || lookup } && !sql -> Error("[c.sqlite] must import sqlite3.h")
-          "sqlite" if lookup && !implemented -> Error("flint/lookup requires an SQLite implementation in [c.sqlite]: sources, link or pkg_config")
-          "raylib" if wrapped && !window -> Error("[c.raylib] must import raylib.h")
-          _ -> Ok(Nil)
-        })
-        use extra <- result.try(case wrapped { True -> result.map(wrapper(base, u.name), fn(w) { [w, ..ms] }) False -> Ok(ms) })
         use used <- result.try(list.fold(list.flatten(refs), Ok(Used(dict.new(), [], locations)), fn(prev, call) {
           use state <- result.try(prev)
           require(u.name, fs, state, call)
@@ -694,15 +647,8 @@ fn wrapper(base: String, name: String) -> Result(syntax.Module, String) {
         let includes = list.map(u.includes, fn(h) { case string.starts_with(h, "/") { True -> "#include \"" <> h <> "\"\n" False -> "#include <" <> h <> ">\n" } })
         let flags = unit_flags(u, tools, cross)
         let adapter = case code { [] -> [] _ -> [Native(string.join(list.append(includes, code), ""), "", flags)] }
-        let wrapper_file = path.join(base, "src/" <> u.name <> ".c")
-        // Legacy sections keep the wrapper in the final link command.
-        let #(staged, inputs) = case wrapped, u.legacy {
-          True, True -> #([], [wrapper_file, ..links])
-          True, False -> #([Native("", wrapper_file, flags)], links)
-          False, _ -> #([], links)
-        }
-        let objects = list.flatten([natives, adapter, staged, list.map(u.sources, fn(file) { Native("", file, flags) })])
-        Ok(Bindings([m, ..extra], objects, list.append(inputs, u.link), sites))
+        let objects = list.flatten([natives, adapter, list.map(u.sources, fn(file) { Native("", file, flags) })])
+        Ok(Bindings([m, ..ms], objects, list.append(links, u.link), sites))
       })
     }
   }

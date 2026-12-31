@@ -24,7 +24,21 @@ fn apply(f: @native_only @no_suspend fn(@native_only @no_suspend fn(a) -> b) -> 
 fn open(cb: @native_only @no_suspend fn(sqlite.Connection) -> Result(a, sqlite.Error)) -> Result(a, sqlite.Error) { sqlite.with_connection("x.db", cb) }
 @native_only @no_suspend
 '''
-SQLITE_TOML = 'name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\nlink = ["sqlite3"]\n'
+SQLITE_MODULE = '''@scoped
+pub opaque type Connection { RawConnection(Int) }
+pub type Error { NoRow }
+@native_only @no_suspend
+pub fn with_connection(path: String, @noescape body: @native_only @no_suspend fn(Connection) -> Result(a, Error)) -> Result(a, Error) {
+  let db = RawConnection(0)
+  let out = body(db)
+  let _ = close(db)
+  out
+}
+@native_only @no_suspend
+pub fn exec(@borrow db: Connection, sql: String) -> Result(Nil, Error) { Ok(Nil) }
+@native_only @no_suspend
+fn close(db: Connection) -> Connection { db }
+'''
 
 
 class Bootstrap(unittest.TestCase):
@@ -363,14 +377,13 @@ pub fn main() -> Nil {
 
     def test_project_header_named_like_libc(self):
         # Only C import adapters search the project for headers. A local
-        # string.h must not replace libc's in sqlite.c or the C runtime,
+        # string.h must not replace libc's in the C runtime,
         # which front compiles from source without build/front-runtime.o.
         project = self.project()
         (project / 'flint.toml').write_text('name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\nlink = ["sqlite3"]\n')
         (project / 'string.h').write_text('#error "project string.h replaced libc"\n')
         (project / 'src/main.fl').write_text('''import c/sqlite as c
 import flint/io
-import sqlite
 @native_only @no_suspend
 pub fn main() -> Nil { io.println_int(unsafe { c.sqlite3_libversion_number() } / 1000000) }
 ''')
@@ -1442,7 +1455,7 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
             project = self.project()
             (project / 'src/main.fl').write_text(source + '\n')
             if source.startswith(SQLITE):
-                (project / 'flint.toml').write_text(SQLITE_TOML)
+                (project / 'src/sqlite.fl').write_text(SQLITE_MODULE)
             for compiler, mode in [(FLINT, 'check'), (FRONT, '--check')]:
                 with self.subTest(compiler=compiler, source=source):
                     err = self.invoke(project, compiler, mode, status=1).stderr
@@ -1463,7 +1476,7 @@ fn run(path: String) -> Result(Nil, sqlite.Error) {
 pub fn main() -> Int { 0 }
 '''
         project = self.project()
-        (project / 'flint.toml').write_text(SQLITE_TOML)
+        (project / 'src/sqlite.fl').write_text(SQLITE_MODULE)
         (project / 'src/main.fl').write_text(source.replace('import sqlite', 'import sqlite\nimport flint/result'))
         for compiler, mode in [(FLINT, 'check'), (FRONT, '--check')]:
             with self.subTest(compiler=compiler):

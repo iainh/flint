@@ -1,5 +1,5 @@
-#ifndef FLINT_LOOPBACK_H
-#define FLINT_LOOPBACK_H
+#ifndef LOOKUP_C_LOOPBACK_H
+#define LOOKUP_C_LOOPBACK_H
 
 #include <stddef.h>
 #include <stdint.h>

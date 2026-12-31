@@ -1,14 +1,18 @@
 import flint/args
 import flint/int
 import flint/io
-import flint/lookup
 import flint/process
 import flint/string
+import flint/task
+import lookup
 
 // The client numbers requests from zero. The server's CPU callback
 // translates those keys to the one-based IDs in each SQLite fixture.
 @no_suspend
 fn user_id(index: Int) -> Int { index + 1 }
+
+@no_suspend
+fn convert_key(index: Int) -> Int { user_id(index) }
 
 fn check(replies: List(lookup.Reply), ok: Int, cancelled: Int, live: Int) -> Int {
   case replies {
@@ -39,7 +43,7 @@ fn check(replies: List(lookup.Reply), ok: Int, cancelled: Int, live: Int) -> Int
 pub fn main() -> Nil {
   let status = case args.matches("--self-test") {
     False -> { io.println_error("usage: lookup --self-test") 2 }
-    True -> case lookup.exchange([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 0, user_id) {
+    True -> case lookup.exchange([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 0, fn(keys) { task.map(keys, convert_key) }) {
       Ok(lookup.Report(replies, live, retries, _)) -> case retries > 0 {
         True -> check(replies, 0, 0, live)
         False -> { io.println_error("queue never filled") 1 }

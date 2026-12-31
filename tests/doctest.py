@@ -166,15 +166,6 @@ def module_id(block, index):
     return f'd_{index:03d}_{stem}_{block["line"]}'
 
 
-def needs_group(block):
-    code = block['code']
-    if re.search(r'(?m)^import\s+raylib\b', code):
-        return 'raylib'
-    if re.search(r'(?m)^import\s+(?:sqlite|flint/lookup)\b', code):
-        return 'sqlite'
-    return 'core'
-
-
 class StdlibDocs(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -183,7 +174,7 @@ class StdlibDocs(unittest.TestCase):
         cls.blocks = [b for p in cls.files for b in cls.parsed[p]['blocks']]
 
     def test_coverage(self):
-        self.assertGreaterEqual(len(self.files), 30)
+        self.assertGreaterEqual(len(self.files), 27)
         missing_mod = [str(p.relative_to(ROOT)) for p, info in self.parsed.items() if not info['has_module_doc']]
         missing_docs = [item for info in self.parsed.values() for item in info['missing_docs']]
         missing_ex = [item for info in self.parsed.values() for item in info['missing_examples']]
@@ -256,33 +247,8 @@ class StdlibDocs(unittest.TestCase):
                     self.fail(f'{name} doctest execution failed (exit {ran.returncode}):\n{diag}')
 
     def test_core_examples(self):
-        blocks = [b for b in self.blocks if needs_group(b) == 'core']
-        self.assertGreater(len(blocks), 400)
-        self.run_group('core', blocks)
-
-    def test_sqlite_examples(self):
-        blocks = [b for b in self.blocks if needs_group(b) == 'sqlite']
-        self.assertGreater(len(blocks), 0)
-        self.run_group(
-            'sqlite',
-            blocks,
-            extra_toml='\n[c.sqlite]\nheaders = ["sqlite3.h"]\nlink = ["sqlite3"]\n',
-        )
-
-    def test_raylib_examples(self):
-        blocks = [b for b in self.blocks if needs_group(b) == 'raylib']
-        self.assertGreater(len(blocks), 0)
-        with tempfile.TemporaryDirectory(prefix='flint-raylib-hdr-') as hdr:
-            (Path(hdr) / 'raylib.h').write_text('void InitWindow(int, int, const char *);\n')
-            cpath = os.environ.get('CPATH', '')
-            env_extra = {'CPATH': f'{hdr}:{cpath}' if cpath else hdr}
-            self.run_group(
-                'raylib',
-                blocks,
-                extra_toml='\n[c.raylib]\nheaders = ["raylib.h"]\nlink = ["raylib"]\n',
-                check_only=True,
-                env_extra=env_extra,
-            )
+        self.assertGreater(len(self.blocks), 400)
+        self.run_group('core', self.blocks)
 
 
 if __name__ == '__main__':

@@ -219,7 +219,7 @@ fn scalar(aliases: *const std.StringHashMap(Scalar), spelling: Str) Scalar {
     while (std.mem.startsWith(u8, s, "const ") or std.mem.startsWith(u8, s, "volatile ")) s = s[std.mem.findScalar(u8, s, ' ').? + 1 ..];
     if (std.mem.endsWith(u8, s, "*")) return .pointer;
     const scalars = std.StaticStringMap(Scalar).initComptime(.{
-        .{ "void", .void }, .{ "_Bool", .boolean },      .{ "signed char", .i8 }, .{ "unsigned char", .u8 },
+        .{ "void", .void }, .{ "_Bool", .boolean },      .{ "bool", .boolean },  .{ "signed char", .i8 }, .{ "unsigned char", .u8 },
         .{ "short", .i16 }, .{ "unsigned short", .u16 }, .{ "int", .i32 },        .{ "unsigned int", .u32 },
         .{ "long", .i64 },  .{ "unsigned long", .u64 },  .{ "long long", .i64 },  .{ "unsigned long long", .u64 },
         .{ "float", .f32 }, .{ "double", .f64 },

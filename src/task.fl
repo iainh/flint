@@ -190,6 +190,3 @@ pub fn await(child: Handle(a)) -> Result(a, Failure(Int)) {}
 /// ```
 @no_suspend
 pub fn discard(child: Handle(a)) -> Nil {}
-
-// The SQLite lookup driver still calls this fixed integer entry point.
-fn invoke_map(work: fn(Int) -> Int, item: Int) -> Int { work(item) }

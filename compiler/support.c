@@ -11,9 +11,6 @@ static Word invoke(Word closure, Word item) {
     return code(closure, item);
 }
 
-// The lookup driver calls a unary closure with the same ownership as map.
-Word fl_invoke_map(Word closure, Word item) { return invoke(closure, item); }
-
 Word fl_task_map_run(Word items, Word callback, Word limit, Word (*apply)(Word, Word),
                      Word fallible, Word input_managed, Word output_managed, Word error_managed);
 

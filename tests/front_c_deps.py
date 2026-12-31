@@ -225,14 +225,6 @@ class CDependencies(unittest.TestCase):
         self.write('flint.toml', 'name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\npkg_config = "nosuch"\nmin_version = "1"\n')
         self.assertIn("flint.toml:4:1: pkg-config module 'nosuch' for [c.sqlite] not found", self.front('check', status=1).stderr)
 
-    def test_lookup_needs_an_implementation(self):
-        example = Path(__file__).resolve().parents[1] / 'examples/lookup'
-        shutil.copytree(example / 'src', self.project / 'src', dirs_exist_ok=True)
-        self.write('flint.toml', 'name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\npkg_config = "sqlite3"\n')
-        self.front('check')
-        self.write('flint.toml', 'name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\n')
-        self.assertIn('flint/lookup requires an SQLite implementation', self.front('check', status=1).stderr)
-
     def test_custom_pc_and_environment(self):
         pc = self.installed()
         self.write('flint.toml', 'name = "probe"\n[c.answer]\nheaders = ["answer.h"]\npkg_config = "answer"\nlink = ["m", "m"]\n')

@@ -1,5 +1,5 @@
-// cc -std=c11 -pthread tests/owner.c src/owner.c -lsqlite3 -o test-owner
-#include "../src/owner.h"
+// cc -std=c11 -pthread tests/owner.c examples/lookup/c/owner.c -lsqlite3 -o test-owner
+#include "../examples/lookup/c/owner.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif

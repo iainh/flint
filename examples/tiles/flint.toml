@@ -1,6 +1,7 @@
 name = "tiles"
 version = "0.5.0"
 
-[c.raylib]
-headers = ["raylib.h"]
+[c.tiles]
+headers = ["c/tiles.h"]
+sources = ["c/tiles.c"]
 link = ["raylib"]

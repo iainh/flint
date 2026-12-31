@@ -153,20 +153,11 @@ pub fn runtimeObject(comptime name: Str, target: @import("target.zig").Target) S
 pub const Bindings = struct {
     modules: []const m.Module,
     imports: []Import,
-    sqlite: bool,
-    raylib: bool,
     tasks: bool,
-    lookup: bool,
-
-    fn recipe(self: Bindings, name: Str) ?*const c.Library {
-        for (self.imports) |*imp| if (eq(u8, imp.lib.name, name)) return &imp.lib;
-        return null;
-    }
 
     // cc compiles each legacy adapter, the only C that may read project
     // headers. In the final command, -I. would also let ./string.h replace
-    // libc's for sqlite.c, raylib.c and owner.c. A C recipe compiles its
-    // adapter and built-in consumers with its own arguments instead.
+    // libc's. A C recipe compiles its adapter with its own arguments instead.
     pub fn sources(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str), target: @import("target.zig").Target, cc: []const Str, link_ns: *i96) !u64 {
         const cwd = std.Io.Dir.cwd();
         var runtime_bytes: u64 = 0;
@@ -182,25 +173,6 @@ pub const Bindings = struct {
             }
         }
         const run = @import("exports.zig").runLinkTool;
-        const builtins = .{ .{ "sqlite.c", self.sqlite, "sqlite" }, .{ "sqlite_rt.h", self.sqlite, "" }, .{ "raylib.c", self.raylib, "raylib" }, .{ "rt.h", self.sqlite or self.raylib, "" }, .{ "owner.c", self.lookup, "sqlite" }, .{ "owner.h", self.lookup, "" }, .{ "lookup.o", self.lookup, "" } };
-        // Stage every header before compiling a consumer that includes it.
-        inline for (builtins) |source| if (source[1]) {
-            try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ stage, source[0] }), .data = @embedFile(source[0]) });
-        };
-        inline for (builtins) |source| {
-            const file = source[0];
-            if (source[1] and comptime !std.mem.endsWith(u8, file, ".h")) {
-                const path = try std.fs.path.join(a, &.{ stage, file });
-                const owner = if (comptime std.mem.endsWith(u8, file, ".c")) self.recipe(source[2]) else null;
-                if (owner != null and !owner.?.recipe.legacy) {
-                    const object = try std.fmt.allocPrint(a, "{s}.o", .{path});
-                    const compile = try std.mem.concat(a, Str, &.{ try owner.?.toolchain.compile(a, target, &owner.?.recipe), &.{ "-c", path, "-o", object } });
-                    owner.?.toolchain.log(compile);
-                    try run(io, compile, link_ns);
-                    try argv.append(a, object);
-                } else try argv.append(a, path);
-            }
-        }
         for (self.imports, 0..) |*imp, i| {
             if (imp.decls.items.len == 0) continue;
             const path = try std.fmt.allocPrint(a, "{s}/c{d}.c", .{ stage, i });
@@ -261,37 +233,11 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         } else try imp.adapters.writer.writeAll(lib.recipe.preamble);
     }
     var modules: std.ArrayList(m.Module) = .empty;
-    var sqlite = false;
-    var raylib = false;
     var needed: std.StringHashMapUnmanaged(void) = .empty;
     for (sources) |source| {
         var b = Boundary{ .a = a, .d = d };
         for (source.imports) |imp| {
             try needed.put(a, imp.name, {});
-            if (eq(u8, imp.name, "raylib")) {
-                for (libs) |lib| {
-                    if (!eq(u8, lib.name, "raylib")) continue;
-                    for (lib.functions) |f| {
-                        if (eq(u8, f.name, "InitWindow")) break;
-                    } else return d.fail(imp.loc, "[c.raylib] must import raylib.h", .{});
-                    raylib = true;
-                }
-            }
-            const lookup = eq(u8, imp.name, "flint/lookup");
-            if (eq(u8, imp.name, "sqlite") or lookup) {
-                for (libs) |lib| {
-                    if (!eq(u8, lib.name, "sqlite")) continue;
-                    for (lib.functions) |f| {
-                        if (eq(u8, f.name, "sqlite3_open")) break;
-                    } else return d.fail(imp.loc, "[c.sqlite] must import sqlite3.h", .{});
-                    if (lookup) {
-                        // The owner opens real connections. Require definitions from
-                        // sources or link inputs; the final link resolves the symbols.
-                        if (!lib.recipe.implemented()) return d.fail(imp.loc, "flint/lookup requires an SQLite implementation in [c.sqlite]: sources, pkg_config or link", .{});
-                    } else sqlite = true;
-                    break;
-                } else if (lookup) return d.fail(imp.loc, "flint/lookup requires [c.sqlite]", .{});
-            }
             if (std.mem.startsWith(u8, imp.name, "c/")) for (imports) |*item| {
                 if (eq(u8, item.lib.name, imp.name[2..])) try b.imports.put(a, imp.qualifier() orelse continue, item);
             };
@@ -325,11 +271,9 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
             }
         }
     }
-    if (raylib) try modules.append(a, try embedded.get(d, "raylib", @embedFile("raylib.fl")));
-    if (sqlite) try modules.append(a, try embedded.get(d, "sqlite", @embedFile("sqlite.fl")));
     for (imports) |imp| {
         const name = try std.fmt.allocPrint(a, "c/{s}", .{imp.lib.name});
         try modules.append(a, .{ .name = name, .path = "<clang>", .imports = &.{}, .types = &.{}, .functions = imp.decls.items });
     }
-    return .{ .modules = modules.items, .imports = imports, .sqlite = sqlite, .raylib = raylib, .tasks = needed.contains("flint/task"), .lookup = needed.contains("flint/lookup") };
+    return .{ .modules = modules.items, .imports = imports, .tasks = needed.contains("flint/task") };
 }

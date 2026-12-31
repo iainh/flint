@@ -38,16 +38,6 @@ pub fn build(b: *std.Build) void {
         tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c" } });
         compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
-    // Keep the Linux socket driver out of ordinary task programs. The owner
-    // itself compiles against the project's SQLite headers at link time.
-    const lookup = b.addObject(.{ .name = "lookup", .root_module = b.createModule(.{
-        .target = target,
-        .optimize = .ReleaseFast,
-        .pic = true,
-        .link_libc = true,
-    }) });
-    lookup.root_module.addCSourceFiles(.{ .files = &.{ "src/lookup.c", "src/loopback.c", "src/reactor.c" } });
-    compiler.addAnonymousImport("lookup.o", .{ .root_source_file = lookup.getEmittedBin() });
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
         .target = target,
         .optimize = .ReleaseFast,
@@ -147,19 +137,30 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         }) });
-        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "src/" ++ name ++ ".c" } });
+        suite.root_module.addIncludePath(b.path("examples/lookup/c"));
+        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "examples/lookup/c/" ++ name ++ ".c" } });
         if (comptime std.mem.eql(u8, name, "owner")) suite.root_module.linkSystemLibrary("sqlite3", .{});
         tests.dependOn(&b.addRunArtifact(suite).step);
     }
-    const sqlite_tests = b.addExecutable(.{ .name = "sqlite-tests", .root_module = b.createModule(.{
+    const sqlite_shim_tests = b.addExecutable(.{ .name = "sqlite-shim-tests", .root_module = b.createModule(.{
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     }) });
-    sqlite_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/sqlite.c", "src/runtime.c", "src/sqlite.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
-    sqlite_tests.root_module.linkSystemLibrary("sqlite3", .{});
-    sqlite_tests.root_module.linkSystemLibrary("dl", .{});
-    tests.dependOn(&b.addRunArtifact(sqlite_tests).step);
+    sqlite_shim_tests.root_module.addIncludePath(b.path("examples/directory/c"));
+    sqlite_shim_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/sqlite_shim_test.c", "examples/directory/c/sqlite_shim.c" } });
+    sqlite_shim_tests.root_module.linkSystemLibrary("sqlite3", .{});
+    sqlite_shim_tests.root_module.linkSystemLibrary("dl", .{});
+    tests.dependOn(&b.addRunArtifact(sqlite_shim_tests).step);
+    const lookup_shim_tests = b.addExecutable(.{ .name = "lookup-shim-tests", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    lookup_shim_tests.root_module.addIncludePath(b.path("examples/lookup/c"));
+    lookup_shim_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/lookup_shim_test.c", "examples/lookup/c/lookup_shim.c", "examples/lookup/c/owner.c", "examples/lookup/c/loopback.c", "examples/lookup/c/reactor.c" } });
+    lookup_shim_tests.root_module.linkSystemLibrary("sqlite3", .{});
+    tests.dependOn(&b.addRunArtifact(lookup_shim_tests).step);
     for ([_][]const u8{
         "tests/integration.py",   "tests/incremental.py",   "tests/exports.py",
         "tests/directory.py",     "tests/sales.py",         "tests/persistent.py",

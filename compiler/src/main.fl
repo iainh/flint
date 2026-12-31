@@ -177,7 +177,7 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
       let timed = options.timed
       let parsed = stamp(timed)
       use root <- result.try(link.root())
-      use bindings <- result.try(cimport.load("", root, units, modules, tools, options.cross))
+      use bindings <- result.try(cimport.load("", units, modules, tools, options.cross))
       let cimport.Bindings(imports, _, _, _) = bindings
       use all <- result.try(library.load(root, list.append(modules, imports), files))
       let loaded = stamp(timed)

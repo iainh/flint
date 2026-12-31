@@ -98,7 +98,6 @@ const Function = struct {
     }
 
     fn launches(f: Function) bool {
-        if (eq(f.module.path, "<flint/lookup>") and eq(f.decl.name, "exchange")) return true;
         if (!f.task()) return false;
         for ([_]Str{ "map", "map_limit", "try_map", "try_map_limit", "start" }) |name|
             if (eq(f.decl.name, name)) return true;
@@ -219,7 +218,6 @@ const Value = struct {
     function: ?*const Function = null,
     signature: ?m.TypeRef = null,
     accepts_loan: bool = false,
-    acquired: bool = false,
     fields: []const Value = &.{},
     field_types: []const m.TypeRef = &.{},
     // Local patterns recover exact fields. Before dropping those fields at
@@ -565,7 +563,6 @@ const Frame = struct {
                         joined.shareable = joined.shareable and branch.shareable;
                         joined.capture = try Signal.join(self.a, joined.capture, branch.capture);
                         joined.accepts_loan = joined.accepts_loan and branch.accepts_loan;
-                        joined.acquired = joined.acquired and branch.acquired;
                         if (joined.field_conflict orelse branch.field_conflict) |bad| return bad.report(self.d, e.loc, "nested callback");
                         joined.fields = &.{};
                         if (joined.function != branch.function) joined.function = null;
@@ -693,10 +690,6 @@ const Frame = struct {
                     if (!lends and !worker and !scope) try v.independent(self.d, arg.loc, call.name);
                 }
                 if (f) |target| {
-                    // Only the successful arm of the two trusted acquisitions
-                    // carries a handle. Their error text is an owned copy.
-                    if (eq(target.module.name, "sqlite") and (eq(target.decl.name, "sql_open") or eq(target.decl.name, "sql_prepare")))
-                        return .{ .loan = target.decl.name, .acquired = true };
                     // These generic results contain only the checked inputs.
                     // Don't propagate this proof through arbitrary callbacks:
                     // list.map, for example, can introduce a new environment.
@@ -725,9 +718,7 @@ const Frame = struct {
                     return self.pattern(c.args[1], v);
                 }
                 for (c.args, 0..) |arg, i| {
-                    const field: Value = if (v.acquired)
-                        (if (eq(c.name, "Ok")) .{ .loan = v.loan } else .{})
-                    else if (i < v.fields.len) v.fields[i] else v;
+                    const field: Value = if (i < v.fields.len) v.fields[i] else v;
                     try self.pattern(arg, field);
                 }
             },
@@ -750,6 +741,42 @@ const handle_source =
     \\fn close(h: Handle) -> Handle { h }
 ;
 
+// A user-defined @scoped database provider exercising nested handles and @no_suspend.
+const db_source =
+    \\@scoped
+    \\pub opaque type Connection { RawConnection(Int) }
+    \\@scoped
+    \\pub opaque type Statement { RawStatement(Int) }
+    \\pub type Error { BindFailed(String) NoRow }
+    \\@native_only @no_suspend
+    \\fn finish(first: Result(a, Error), cleanup: Result(Nil, Error)) -> Result(a, Error) {
+    \\  case first {
+    \\    Error(err) -> Error(err)
+    \\    Ok(x) -> case cleanup { Ok(_) -> Ok(x) Error(err) -> Error(err) }
+    \\  }
+    \\}
+    \\@native_only @no_suspend
+    \\pub fn with_connection(path: String, @noescape body: @native_only @no_suspend fn(Connection) -> Result(a, Error)) -> Result(a, Error) {
+    \\  let db = RawConnection(0)
+    \\  finish(body(db), close(db))
+    \\}
+    \\@native_only @no_suspend
+    \\pub fn with_statement(@borrow db: Connection, sql: String, @noescape body: @native_only @no_suspend fn(Statement) -> Result(a, Error)) -> Result(a, Error) {
+    \\  let stmt = RawStatement(0)
+    \\  finish(body(stmt), finalize(stmt))
+    \\}
+    \\@native_only @no_suspend
+    \\pub fn bind_int(@borrow stmt: Statement, index: Int, id: Int) -> Result(Nil, String) { Ok(Nil) }
+    \\@native_only @no_suspend
+    \\pub fn query_string(@borrow stmt: Statement) -> Result(String, Error) { Ok("") }
+    \\@native_only @no_suspend
+    \\pub fn exec(@borrow db: Connection, sql: String) -> Result(Nil, Error) { Ok(Nil) }
+    \\@native_only @no_suspend
+    \\fn close(@borrow db: Connection) -> Result(Nil, Error) { Ok(Nil) }
+    \\@native_only @no_suspend
+    \\fn finalize(@borrow stmt: Statement) -> Result(Nil, Error) { Ok(Nil) }
+;
+
 fn expectContract(source: Str, diagnostic: ?Str) !void {
     const parse = @import("parser.zig").parse;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -759,7 +786,7 @@ fn expectContract(source: Str, diagnostic: ?Str) !void {
     errdefer std.debug.print("{s}\n{s}\n", .{ source, d.message });
     const modules = [_]m.Module{
         try parse(a, &d, "main", "main.fl", source),
-        try parse(a, &d, "sqlite", "sqlite.fl", @embedFile("sqlite.fl")),
+        try parse(a, &d, "db", "db.fl", db_source),
         try parse(a, &d, "flint/list", "<flint/list>", @embedFile("list.fl")),
         try parse(a, &d, "flint/result", "result.fl", @embedFile("result.fl")),
         try parse(a, &d, "flint/task", "<flint/task>", @embedFile("task.fl")),
@@ -808,64 +835,64 @@ test "private references into reused modules preserve the first contract diagnos
     try std.testing.expectEqualStrings(expected, d.message);
 }
 
-test "SQLite statement cleanup cannot suspend through a local alias" {
-    // DESIGN §§17–19: sqlite.fl evaluates both arguments to finish. Add a
+test "scoped statement cleanup cannot suspend through a local alias" {
+    // DESIGN §§17–19: db_source evaluates both arguments to finish. Add a
     // wait only on the cleanup path, leaving the provider's promise intact.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var d: m.Diagnostic = .{ .allocator = a };
-    const cleanup = "{ let cleanup = fn() { let park = wait park() sql_finalize(stmt) } cleanup() }";
-    const source = try std.mem.replaceOwned(u8, a, @embedFile("sqlite.fl") ++
-        "\n@native_only pub fn wait() -> Nil { Nil }", "sql_finalize(stmt)", cleanup);
-    const sqlite = try @import("parser.zig").parse(a, &d, "sqlite", "<sqlite>", source);
-    try std.testing.expectError(error.InvalidProgram, check(a, &d, &.{sqlite}, null));
+    const cleanup = "{ let cleanup = fn() { let park = wait park() finalize(stmt) } cleanup() }";
+    const source = try std.mem.replaceOwned(u8, a, db_source ++
+        "\n@native_only pub fn wait() -> Nil { Nil }", "finalize(stmt)", cleanup);
+    const db = try @import("parser.zig").parse(a, &d, "db", "db.fl", source);
+    try std.testing.expectError(error.InvalidProgram, check(a, &d, &.{db}, null));
     try std.testing.expect(std.mem.find(u8, d.message, "'with_statement' may suspend") != null);
 }
 
-test "SQLite continuations can keep a copy but not a loan or a closure over it" {
+test "scoped continuations can keep a copy but not a loan or a closure over it" {
     const query =
-        \\import sqlite
+        \\import db
         \\import flint/result
         \\fn identity(x: a) -> a { x }
         \\@native_only @no_suspend fn run(path: String) {
-        \\  use db <- sqlite.with_connection(path)
-        \\  use stmt <- sqlite.with_statement(db, "SELECT ?")
-        \\  use _ <- result.try(sqlite.bind_int(stmt, 1, 7) |> result.map_error(sqlite.BindFailed))
+        \\  use conn <- db.with_connection(path)
+        \\  use stmt <- db.with_statement(conn, "SELECT ?")
+        \\  use _ <- result.try(db.bind_int(stmt, 1, 7) |> result.map_error(db.BindFailed))
         \\
     ;
-    try expectContract(query ++ "sqlite.query_string(stmt) }", null);
-    try expectContract(query ++ "let copy = sqlite.query_string(stmt) Ok(fn() { copy }) }", null);
-    try expectContract(query ++ "let alias = stmt Ok(fn() { sqlite.query_string(alias) }) }", "'stmt' escapes");
-    try expectContract(query ++ "Ok(identity(db)) }", "'db' escapes through identity");
-    try expectContract(query ++ "case True { True -> Error(sqlite.NoRow) False -> Ok(stmt) } }", "'stmt' escapes");
+    try expectContract(query ++ "db.query_string(stmt) }", null);
+    try expectContract(query ++ "let copy = db.query_string(stmt) Ok(fn() { copy }) }", null);
+    try expectContract(query ++ "let alias = stmt Ok(fn() { db.query_string(alias) }) }", "'stmt' escapes");
+    try expectContract(query ++ "Ok(identity(conn)) }", "'conn' escapes through identity");
+    try expectContract(query ++ "case True { True -> Error(db.NoRow) False -> Ok(stmt) } }", "'stmt' escapes");
 }
 
-test "SQLite handles cannot escape through unannotated parameters or erased callbacks" {
+test "scoped handles cannot escape through unannotated parameters or erased callbacks" {
     const source =
-        \\import sqlite
+        \\import db
         \\@native_only @no_suspend
         \\fn apply(f: @native_only @no_suspend fn(@native_only @no_suspend fn(a) -> b) -> c, x: @native_only @no_suspend fn(a) -> b) -> c { f(x) }
         \\@native_only @no_suspend
-        \\fn open(cb: @native_only @no_suspend fn(sqlite.Connection) -> Result(a, sqlite.Error)) -> Result(a, sqlite.Error) { sqlite.with_connection("x.db", cb) }
+        \\fn open(cb: @native_only @no_suspend fn(db.Connection) -> Result(a, db.Error)) -> Result(a, db.Error) { db.with_connection("x.db", cb) }
         \\@native_only @no_suspend
-        \\fn count(db: sqlite.Connection) -> Result(Nil, sqlite.Error) { sqlite.exec(db, "SELECT 1") }
+        \\fn count(conn: db.Connection) -> Result(Nil, db.Error) { db.exec(conn, "SELECT 1") }
         \\
     ;
-    const steal = "@native_only @no_suspend fn steal(db: sqlite.Connection) -> Result(sqlite.Connection, sqlite.Error) { Ok(db) }";
-    try expectContract(source ++ steal, "'db' escapes through return");
-    try expectContract(source ++ "@native_only @no_suspend fn run() { apply(open, fn(db) { Ok(db) }) }", "'nested callback' must @borrow");
-    try expectContract(source ++ "@native_only @no_suspend fn run() { let g = open apply(g, fn(db) { Ok(db) }) }", "'nested callback' must @borrow");
-    const pick = "@native_only @no_suspend fn pass(cb: @native_only @no_suspend fn(a) -> b) -> Result(a, sqlite.Error) { Error(sqlite.NoRow) } @native_only @no_suspend fn run() { ";
-    try expectContract(source ++ pick ++ "let g = case True { True -> pass False -> open } apply(g, fn(db) { Ok(db) }) }", "'nested callback' must @borrow");
-    try expectContract(source ++ pick ++ "let g = case True { True -> open False -> pass } apply(g, fn(db) { Ok(db) }) }", "'nested callback' must @borrow");
-    try expectContract(source ++ pick ++ "apply(pass, fn(db) { Ok(db) }) }", null);
-    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { let f = fn(db) { Ok(db) } sqlite.with_connection(path, f) }", "must @borrow");
-    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { sqlite.with_connection(path, { fn(db) { Ok(db) } }) }", "'db' escapes");
-    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { sqlite.with_connection(path, count) }", null);
+    const steal = "@native_only @no_suspend fn steal(conn: db.Connection) -> Result(db.Connection, db.Error) { Ok(conn) }";
+    try expectContract(source ++ steal, "'conn' escapes through return");
+    try expectContract(source ++ "@native_only @no_suspend fn run() { apply(open, fn(conn) { Ok(conn) }) }", "'nested callback' must @borrow");
+    try expectContract(source ++ "@native_only @no_suspend fn run() { let g = open apply(g, fn(conn) { Ok(conn) }) }", "'nested callback' must @borrow");
+    const pick = "@native_only @no_suspend fn pass(cb: @native_only @no_suspend fn(a) -> b) -> Result(a, db.Error) { Error(db.NoRow) } @native_only @no_suspend fn run() { ";
+    try expectContract(source ++ pick ++ "let g = case True { True -> pass False -> open } apply(g, fn(conn) { Ok(conn) }) }", "'nested callback' must @borrow");
+    try expectContract(source ++ pick ++ "let g = case True { True -> open False -> pass } apply(g, fn(conn) { Ok(conn) }) }", "'nested callback' must @borrow");
+    try expectContract(source ++ pick ++ "apply(pass, fn(conn) { Ok(conn) }) }", null);
+    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { let f = fn(conn) { Ok(conn) } db.with_connection(path, f) }", "must @borrow");
+    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { db.with_connection(path, { fn(conn) { Ok(conn) } }) }", "'conn' escapes");
+    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { db.with_connection(path, count) }", null);
     try expectContract(source ++ "@native_only @no_suspend fn run() { open(count) }", null);
-    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { use db <- sqlite.with_connection(path) count(db) }", null);
-    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { let f = fn(db: sqlite.Connection) { count(db) } sqlite.with_connection(path, f) }", null);
+    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { use conn <- db.with_connection(path) count(conn) }", null);
+    try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { let f = fn(conn: db.Connection) { count(conn) } db.with_connection(path, f) }", null);
 }
 
 test "user @scoped handles get the SQLite loan rules outside their module" {
@@ -920,13 +947,13 @@ test "check @noescape and @borrow where declared even without a caller" {
 }
 
 test "worker captures follow nested closures, data and aliases through the join" {
-    const source = "import flint/task import sqlite ";
+    const source = "import flint/task import db ";
     const tree = source ++ "type Tree(a) { Leaf(List(a)) Branch(Tree(a), Tree(a)) } ";
     try expectContract(tree ++ "fn run(t: Tree(String)) { task.map([1], fn(x) { let ignored = t x }) }", null);
-    try expectContract(tree ++ "fn run(t: Tree(sqlite.Statement)) { task.map([1], fn(x) { let ignored = t x }) }", "shareable");
+    try expectContract(tree ++ "fn run(t: Tree(db.Statement)) { task.map([1], fn(x) { let ignored = t x }) }", "shareable");
     try expectContract(source ++ "type Tree { Leaf(List(String)) Branch(Tree, Tree) } fn run(@borrow tree: Tree) { let data = Ok(tree) let f = fn(x) { let ignored = data x } task.map_limit([1], fn(x) { f(x) }, concurrency: 1) }", null);
-    try expectContract(source ++ "type Tree { Leaf(List(sqlite.Statement)) Branch(Tree, Tree) } fn run(tree: Tree) { let data = Ok(tree) let f = fn(x) { let ignored = data x } task.map_limit([1], fn(x) { f(x) }, concurrency: 1) }", "shareable");
-    try expectContract(source ++ "fn run(@borrow s: sqlite.Statement) { task.try_map([1], fn(x) { let inner = fn() { let ignored = s x } Ok(inner()) }) }", "shareable");
+    try expectContract(source ++ "type Tree { Leaf(List(db.Statement)) Branch(Tree, Tree) } fn run(tree: Tree) { let data = Ok(tree) let f = fn(x) { let ignored = data x } task.map_limit([1], fn(x) { f(x) }, concurrency: 1) }", "shareable");
+    try expectContract(source ++ "fn run(@borrow s: db.Statement) { task.try_map([1], fn(x) { let inner = fn() { let ignored = s x } Ok(inner()) }) }", "shareable");
     try expectContract(source ++ "fn run(f: fn(Int) -> Int) { task.map([1], f) }", "shareable");
     try expectContract(source ++ "fn run(f: fn() -> Int) { task.scope(fn(s) { let h = task.start(s, fn() { f() }) 0 }) }", "shareable");
     try expectContract(source ++ "fn run() { let launch = task.try_map_limit Nil }", "called directly");

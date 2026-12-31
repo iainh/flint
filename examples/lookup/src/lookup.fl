@@ -1,0 +1,177 @@
+import c/lookup as shim
+import flint/bytes
+import flint/task
+
+// DESIGN §§17–18: only owned text crosses back from a connection owner.
+// The last two fields count full-queue deferrals and nanoseconds from the
+// cancellation request through observation of the finalized statement.
+pub type Reply { Found(String) Cancelled }
+pub type Report { Report(List(Reply), Int, Int, Int) }
+
+// The driver waits on native sockets. The caller supplies the worker batch
+// mapper (typically `task.map`) so Flint can verify closure captures directly.
+@native_only
+pub fn exchange(
+  requests: List(Int),
+  cancel_index: Int,
+  convert: fn(List(Int)) -> Result(List(Int), task.Failure(Int)),
+) -> Result(Report, Nil) {
+  let h = unsafe { shim.lookup_begin(cancel_index) }
+  case h <= 0 {
+    True -> Error(Nil)
+    False -> finish_with(h, run(h, requests, cancel_index, convert))
+  }
+}
+
+@native_only
+fn finish_with(h: Int, outcome: Result(Report, Nil)) -> Result(Report, Nil) {
+  unsafe { shim.lookup_free(h) }
+  outcome
+}
+
+@native_only
+fn run(
+  h: Int,
+  requests: List(Int),
+  cancel_index: Int,
+  convert: fn(List(Int)) -> Result(List(Int), task.Failure(Int)),
+) -> Result(Report, Nil) {
+  case push_keys(h, requests, 0) {
+    Error(_) -> Error(Nil)
+    Ok(count) -> case unsafe { shim.lookup_receive_all(h) } {
+      False -> Error(Nil)
+      True -> {
+        let held_key = unsafe { shim.lookup_key(h, cancel_index) }
+        case convert([held_key]) {
+          Ok([held_id]) -> case unsafe { shim.lookup_submit_held_and_cancel(h, held_id) } {
+            False -> Error(Nil)
+            True -> {
+              let #(remaining_indices, remaining_keys) = collect_remaining(h, count - 1, cancel_index, [], [])
+              case convert(remaining_keys) {
+                Ok(converted_ids) -> case set_ids(h, remaining_indices, converted_ids) {
+                  False -> Error(Nil)
+                  True -> case unsafe { shim.lookup_finish(h) } {
+                    False -> Error(Nil)
+                    True -> read_report(h)
+                  }
+                }
+                Error(_) -> Error(Nil)
+              }
+            }
+          }
+          _ -> Error(Nil)
+        }
+      }
+    }
+  }
+}
+
+@native_only @no_suspend
+fn push_keys(h: Int, items: List(Int), count: Int) -> Result(Int, Nil) {
+  case items {
+    [] -> Ok(count)
+    [k, ..rest] -> case unsafe { shim.lookup_push_key(h, k) } {
+      True -> push_keys(h, rest, count + 1)
+      False -> Error(Nil)
+    }
+  }
+}
+
+@native_only @no_suspend
+fn collect_remaining(
+  h: Int,
+  index: Int,
+  cancel_index: Int,
+  indices: List(Int),
+  keys: List(Int),
+) -> #(List(Int), List(Int)) {
+  case index < 0 {
+    True -> #(indices, keys)
+    False -> case index == cancel_index {
+      True -> collect_remaining(h, index - 1, cancel_index, indices, keys)
+      False -> collect_remaining(
+        h,
+        index - 1,
+        cancel_index,
+        [index, ..indices],
+        [unsafe { shim.lookup_key(h, index) }, ..keys],
+      )
+    }
+  }
+}
+
+@native_only @no_suspend
+fn set_ids(h: Int, indices: List(Int), ids: List(Int)) -> Bool {
+  case indices, ids {
+    [], [] -> True
+    [index, ..rest_i], [id, ..rest_id] -> case unsafe { shim.lookup_set_converted_id(h, index, id) } {
+      True -> set_ids(h, rest_i, rest_id)
+      False -> False
+    }
+    _, _ -> False
+  }
+}
+
+@native_only @no_suspend
+fn read_report(h: Int) -> Result(Report, Nil) {
+  let total = unsafe { shim.lookup_reply_count(h) }
+  let live = unsafe { shim.lookup_live(h) }
+  let deferred = unsafe { shim.lookup_deferred(h) }
+  let elapsed = unsafe { shim.lookup_elapsed(h) }
+  case total < 0 || live < 0 || deferred < 0 || elapsed < 0 {
+    True -> Error(Nil)
+    False -> case read_replies(h, total - 1, []) {
+      Ok(replies) -> Ok(Report(replies, live, deferred, elapsed))
+      Error(_) -> Error(Nil)
+    }
+  }
+}
+
+@native_only @no_suspend
+fn read_replies(h: Int, index: Int, acc: List(Reply)) -> Result(List(Reply), Nil) {
+  case index < 0 {
+    True -> Ok(acc)
+    False -> case read_reply(h, index) {
+      Error(_) -> Error(Nil)
+      Ok(item) -> read_replies(h, index - 1, [item, ..acc])
+    }
+  }
+}
+
+@native_only @no_suspend
+fn read_reply(h: Int, index: Int) -> Result(Reply, Nil) {
+  case unsafe { shim.lookup_reply_is_cancelled(h, index) } {
+    1 -> Ok(Cancelled)
+    0 -> {
+      let len = unsafe { shim.lookup_reply_len(h, index) }
+      case len < 0 {
+        True -> Error(Nil)
+        False -> case read_bytes(h, index, len - 1, []) {
+          Error(_) -> Error(Nil)
+          Ok(raw) -> case bytes.from_list(raw) {
+            Error(_) -> Error(Nil)
+            Ok(data) -> case bytes.to_string(data) {
+              Error(_) -> Error(Nil)
+              Ok(text) -> Ok(Found(text))
+            }
+          }
+        }
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+@native_only @no_suspend
+fn read_bytes(h: Int, index: Int, offset: Int, acc: List(Int)) -> Result(List(Int), Nil) {
+  case offset < 0 {
+    True -> Ok(acc)
+    False -> {
+      let b = unsafe { shim.lookup_reply_byte(h, index, offset) }
+      case b < 0 {
+        True -> Error(Nil)
+        False -> read_bytes(h, index, offset - 1, [b, ..acc])
+      }
+    }
+  }
+}

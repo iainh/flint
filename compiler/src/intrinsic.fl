@@ -28,9 +28,6 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
       [lib, member] -> Ok(cimport.symbol(lib, member))
       _ -> Error("invalid C function: " <> id)
     }
-    "flint/lookup.exchange" -> Ok("fl_lookup_exchange")
-    "sqlite.sql_" <> op -> Ok("fl_sql_" <> op)
-    "raylib.ray_" <> op -> Ok("fl_ray_" <> op)
     "echo$" -> Ok("fl_echo")
     "assert$" -> Ok("fl_assert_fail")
     "panic$" -> Ok("fl_panic")

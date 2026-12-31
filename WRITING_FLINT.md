@@ -1287,17 +1287,18 @@ So far we’ve written Mina’s seat number directly into a `case` expression. L
 
 You’ll need Clang and the SQLite development files. On Debian, the packages are `clang` and `libsqlite3-dev`. Use `flint run` for these examples. The interpreter can’t call SQLite.
 
-Replace `tickets/flint.toml` with this file:
+Copy `c/sqlite_shim.h`, `c/sqlite_shim.c` and `src/sqlite.fl` from `examples/directory` into `tickets/`, then replace `tickets/flint.toml` with this file:
 
 ```toml
 name = "tickets"
 
-[c.sqlite]
-headers = ["sqlite3.h"]
-link = ["sqlite3"]
+[c.sqlite_shim]
+headers = ["c/sqlite_shim.h"]
+sources = ["c/sqlite_shim.c"]
+pkg_config = "sqlite3"
 ```
 
-The header tells Flint which C functions SQLite provides. The `link` line tells it which library to use. We’ll call those functions through Flint’s `sqlite` module.
+The header and C source wrap SQLite in scalar C calls, and `pkg_config` discovers the installed `sqlite3` library. We’ll call those functions through `src/sqlite.fl`.
 
 Replace `src/main.fl` with this program. We’ll start with a seat number we already know so we can concentrate on the query.
 
@@ -1368,7 +1369,7 @@ Read `booking` again, starting at the first `use`. The connection callback inclu
 2. The connection callback returns that result. `sqlite.with_connection` closes the database.
 3. `main` receives the result and decides what to print.
 
-`use` supplies the callbacks. The [SQLite module](src/sqlite.fl) does the cleanup. It also runs cleanup when a callback returns `Error`. If the operation succeeds but cleanup fails, the caller gets a cleanup error. If both fail, the caller gets the original error.
+`use` supplies the callbacks. The [SQLite module](examples/directory/src/sqlite.fl) marks `Connection` and `Statement` as `@scoped pub opaque type` and does the cleanup. It also runs cleanup when a callback returns `Error`. If the operation succeeds but cleanup fails, the caller gets a cleanup error. If both fail, the caller gets the original error.
 
 ### Make a binding fail
 
@@ -2167,9 +2168,9 @@ Click the top left tile, then the bottom right tile. Both should turn blue. Pres
 
 ### Follow one frame
 
-Open `src/main.fl` and find `loop`. The program draws the current board, then calls `raylib.ray_poll()` to decide what to do next. Flint’s `raylib` module is a small adapter for this example. It gives us an eight-column grid with six rows.
+Open `src/main.fl` and find `loop`. The program draws the current board, then calls `unsafe { tiles.tiles_poll() }` to decide what to do next. The local C shim in `c/tiles.c` is a small raylib adapter for this example. It gives us an eight-column grid with six rows.
 
-| Result from `ray_poll` | What `loop` does |
+| Result from `tiles_poll` | What `loop` does |
 | --- | --- |
 | `-3` | Returns `Nil` so `main` can close the window. |
 | `-2` | Restores the most recent board if there is one. |
@@ -2188,7 +2189,7 @@ The next frame gets the edited board. The first item in `history` is the board *
 
 Run `flint run` again. Paint the top left tile and a tile in the middle. Press **U**, then paint the bottom right tile. Which two tiles are blue? What should the undo depth be?
 
-The first and last tiles should be blue and the depth should be `2`. The middle tile belonged to the version you undid. Press **Escape**. Back in `main`, find the call to `raylib.ray_close()` that runs after `loop` returns.
+The first and last tiles should be blue and the depth should be `2`. The middle tile belonged to the version you undid. Press **Escape**. Back in `main`, find the call to `unsafe { tiles.tiles_close() }` that runs after `loop` returns.
 
 ## Hosting Flint in C
 

@@ -21,6 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
     project = Path(tmp)
     shutil.copy(example / 'flint.toml', project)
     shutil.copytree(example / 'src', project / 'src')
+    shutil.copytree(example / 'c', project / 'c')
     main = project / 'src/main.fl'
     original = main.read_text()
     for flags in ([], ['--release']):
@@ -30,11 +31,12 @@ with tempfile.TemporaryDirectory() as tmp:
         assert 'usage:' in run('run', *flags, status=2)
         # Change the cancellation position and capture the offset on a worker.
         # A missing row on either connection must unwind without a timer stall.
-        main.write_text('''import flint/lookup
+        main.write_text('''import flint/task
+import lookup
 @native_only pub fn main() {
   let offset = 1
   let key = fn(x) { x + offset }
-  let result = lookup.exchange([6, 0, 2], 1, key)
+  let result = lookup.exchange([6, 0, 2], 1, fn(keys) { task.map(keys, key) })
   assert case result {
     Ok(lookup.Report([lookup.Found(a), lookup.Cancelled, lookup.Found(b)], 0, _, ns)) -> {
       case a == "user-7" {
@@ -47,9 +49,10 @@ with tempfile.TemporaryDirectory() as tmp:
 }''')
         run('run', *flags)
         for items in ('[6, 99, 2]', '[6, 0, 99]', '[6]'):
-            main.write_text('''import flint/lookup
+            main.write_text('''import flint/task
+import lookup
 @native_only pub fn main() {
-  assert case lookup.exchange(''' + items + ''', 1, fn(x) { x + 1 }) {
+  assert case lookup.exchange(''' + items + ''', 1, fn(keys) { task.map(keys, fn(x) { x + 1 }) }) {
     Error(_) -> True
     _ -> False
   }

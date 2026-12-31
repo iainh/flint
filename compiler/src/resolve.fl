@@ -17,37 +17,20 @@ pub fn check(modules: List(syntax.Module), manifest: Manifest) -> Result(Nil, St
     case module { syntax.Module(name, imports, _, _, _) -> dict.insert(index, name, Pending(imports)) }
   })
   // src/model.zig embedded_modules, plus io.
-  let builtins = ["args", "bit_array", "bool", "bytes_tree", "lookup", "option", "string_tree", "task", "result", "set", "dict", "list", "array",
+  let builtins = ["args", "bit_array", "bool", "bytes_tree", "option", "string_tree", "task", "result", "set", "dict", "list", "array",
     "dynamic", "dynamic/decode", "function", "order", "pair", "uri", "fs", "process", "path", "bytes", "string", "writer", "io", "int", "float"]
   let index = list.fold(builtins, sources, fn(acc, name) {
     dict.insert(acc, string.append("flint/", name), Done)
   })
   let libs = case manifest { Manifest(_, libraries) -> libraries }
-  use all <- result.try(externals(libs, index))
+  let all = list.fold(libs, index, fn(acc, lib) {
+    dict.insert(acc, string.append("c/", lib.name), Done)
+  })
   visit(modules, [], all)
 }
 
 fn source_error(name: String, line: Int, column: Int, message: String) -> String {
   syntax.diagnostic(string.append("src/", name) |> string.append(".fl"), syntax.Problem(line, column, message))
-}
-
-fn externals(libs: List(Library), index: Dict(String, State)) -> Result(Dict(String, State), String) {
-  case libs {
-    [] -> Ok(index)
-    [lib, ..rest] -> {
-      let name = lib.name
-      let next = dict.insert(index, string.append("c/", name), Done)
-      let wrapper = case name { "sqlite" -> True "raylib" -> True _ -> False }
-      case wrapper {
-        False -> externals(rest, next)
-        True -> case dict.get(index, name) {
-          Ok(_) -> Error(source_error(name, 1, 1, "module '" |> string.append(name)
-            |> string.append("' conflicts with [c.") |> string.append(name) |> string.append("]")))
-          Error(_) -> externals(rest, dict.insert(next, name, Done))
-        }
-      }
-    }
-  }
 }
 
 fn suggest_module(index: Dict(String, State), name: String) -> String {
@@ -68,7 +51,6 @@ fn suggest_module(index: Dict(String, State), name: String) -> String {
     }
   }
 }
-
 // Each frame saves the unvisited imports. Keep the whole stack for a back
 // edge, even above the cycle itself.
 fn visit(roots: List(syntax.Module), stack: List(Frame), index: Dict(String, State)) -> Result(Nil, String) {

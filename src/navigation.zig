@@ -451,7 +451,6 @@ pub fn localsAt(a: A, text: Str, offset: usize) ![]const *Symbol {
 pub fn source(name: Str) ?Str {
     if (eq(name, "flint/io")) return @embedFile("io.fl");
     inline for (m.embedded_modules) |part| if (eq(name, "flint/" ++ part)) return @embedFile(part ++ ".fl");
-    inline for (.{ "sqlite", "raylib" }) |part| if (eq(name, part)) return @embedFile(part ++ ".fl");
     return null;
 }
 
@@ -656,7 +655,7 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
     }
     const needs_c = scope == .workspace or all_decls or for (sources.items) |mod| {
         for (mod.imports) |imp| {
-            if (std.mem.startsWith(u8, imp.name, "c/") or eq(imp.name, "sqlite") or eq(imp.name, "raylib") or eq(imp.name, "flint/lookup")) break;
+            if (std.mem.startsWith(u8, imp.name, "c/")) break;
         } else continue;
         break true;
     } else false;

@@ -14,10 +14,12 @@ class GenericTasks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp)
             manifest = 'name = "probe"\nversion = "0.1.0"\n'
-            if 'import sqlite' in source:
-                manifest += '[c.sqlite]\nheaders = ["sqlite3.h"]\nlink = ["sqlite3"]\n'
             (project / 'flint.toml').write_text(manifest)
             (project / 'src').mkdir()
+            if 'import handle' in source:
+                (project / 'src/handle.fl').write_text(
+                    '@scoped\npub opaque type Statement { RawStatement(Int) }\n'
+                )
             (project / 'src/main.fl').write_text(source)
             builds = ([], ['--release'])
             command = [project / 'build/probe']
@@ -202,13 +204,12 @@ type Box(a) { Box(a) }
 fn identity(n: Int) -> Int { n }
 pub fn main() -> Nil { let rows = ''' + expr + ' Nil }', reject='shareable')
 
-    @unittest.skipIf('--arm64' in sys.argv, 'SQLite bindings require the host target')
     def test_nested_statement(self):
         self.compare('''import flint/task
-import sqlite
+import handle
 type Box(a) { Box(a) }
 // A handle parameter is a loan. A call result reaches specialization.
-fn items() -> List(Box(Array(sqlite.Statement))) { [] }
+fn items() -> List(Box(Array(handle.Statement))) { [] }
 fn run() {
   task.map(items(), fn(_) { 1 })
 }

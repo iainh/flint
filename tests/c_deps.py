@@ -502,22 +502,15 @@ class Discovery(Fixture):
 
 @unittest.skipUnless(HAVE_SQLITE, 'requires the sqlite3 pkg-config module')
 class InstalledSqlite(Project):
-    def test_wrappers_and_lookup(self):
-        example = Path(__file__).resolve().parents[1] / 'examples/directory'
-        shutil.copytree(example / 'src', self.root / 'src', dirs_exist_ok=True)
-        self.write('flint.toml', 'name = "directory"\n[c.sqlite]\nheaders = ["sqlite3.h"]\npkg_config = "sqlite3"\nmin_version = "3.35.0"\n')
+    def test_pkg_config_sqlite(self):
+        self.write('src/main.fl', 'import c/sqlite\nimport flint/io\n@native_only @no_suspend pub fn main() -> Nil { io.println_int(unsafe { sqlite.sqlite3_libversion_number() } / 1000000) }\n')
+        self.write('flint.toml', 'name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\npkg_config = "sqlite3"\nmin_version = "3.35.0"\n')
         self.write('sqlite3.h', '#error project root header\n')
         for flags in ([], ['--release']):
-            self.assertEqual(self.flint('run', *flags, input='7\n').stdout, 'Ada\n')
-        self.assertTrue(any(lib.startswith('libsqlite3.so') for lib in self.needed('directory')))
-        self.write('flint.toml', 'name = "directory"\n[c.sqlite]\nheaders = ["sqlite3.h"]\nmin_version = "3.35.0"\n')
+            self.assertEqual(self.flint('run', *flags).stdout, '3\n')
+        self.assertTrue(any(lib.startswith('libsqlite3.so') for lib in self.needed('probe')))
+        self.write('flint.toml', 'name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\nmin_version = "3.35.0"\n')
         self.fails('check', message='min_version requires pkg_config')
-        # flint/lookup needs definitions, not a particular link name.
-        self.write('src/main.fl', 'import flint/lookup\n@native_only pub fn main() { assert True }\n')
-        self.write('flint.toml', 'name = "directory"\n[c.sqlite]\nheaders = ["sqlite3.h"]\ndefines = ["UNUSED_MACRO"]\n')
-        self.fails('check', message='flint/lookup requires an SQLite implementation in [c.sqlite]')
-        self.write('flint.toml', 'name = "directory"\n[c.sqlite]\nheaders = ["sqlite3.h"]\npkg_config = "sqlite3"\n')
-        self.flint('check')
 
 
 class Bundles(Fixture):
@@ -609,15 +602,14 @@ AMALGAMATION = os.environ.get('FLINT_SQLITE_AMALGAMATION')
 
 @unittest.skipUnless(HAVE_SQLITE and AMALGAMATION, 'set FLINT_SQLITE_AMALGAMATION to a directory with sqlite3.c and sqlite3.h')
 class BundledSqlite(Project):
-    def test_wrapper_with_either_provider(self):
-        example = Path(__file__).resolve().parents[1] / 'examples/directory'
-        shutil.copytree(example / 'src', self.root / 'src', dirs_exist_ok=True)
+    def test_sqlite_with_either_provider(self):
+        self.write('src/main.fl', 'import c/sqlite\nimport flint/io\n@native_only @no_suspend pub fn main() -> Nil { io.println_int(unsafe { sqlite.sqlite3_libversion_number() } / 1000000) }\n')
         vendor = self.root / 'vendor/sqlite'
         vendor.mkdir(parents=True)
         for name in ('sqlite3.c', 'sqlite3.h'):
             shutil.copy(Path(AMALGAMATION) / name, vendor)
         self.write('flint.toml', '''
-            name = "directory"
+            name = "probe"
             [c.sqlite]
             headers = ["sqlite3.h"]
             pkg_config = "sqlite3"
@@ -630,11 +622,11 @@ class BundledSqlite(Project):
             link = ["m", "pthread", "dl"]
         ''')
         failing = {'PKG_CONFIG': '/bin/false'}
-        self.assertEqual(self.flint('run', input='7\n', env=failing).stdout, 'Ada\n')
-        self.assertFalse(any(lib.startswith('libsqlite3') for lib in self.needed('directory')))
+        self.assertEqual(self.flint('run', env=failing).stdout, '3\n')
+        self.assertFalse(any(lib.startswith('libsqlite3') for lib in self.needed('probe')))
         shutil.rmtree(self.root / 'vendor')
-        self.assertEqual(self.flint('run', '--system-libs', input='7\n').stdout, 'Ada\n')
-        self.assertTrue(any(lib.startswith('libsqlite3') for lib in self.needed('directory')))
+        self.assertEqual(self.flint('run', '--system-libs').stdout, '3\n')
+        self.assertTrue(any(lib.startswith('libsqlite3') for lib in self.needed('probe')))
 
 
 class Legacy(Project):

@@ -1,0 +1,192 @@
+// User-level SQLite provider backed by c/sqlite_shim.
+// Connection and Statement are @scoped opaque handles, so a closure cannot
+// retain either past with_connection or with_statement.
+import c/sqlite_shim
+import flint/bytes
+
+@scoped
+pub opaque type Connection { RawConnection(Int) }
+@scoped
+pub opaque type Statement { RawStatement(Int) }
+pub type Error {
+  OpenFailed(String)
+  PrepareFailed(String)
+  BindFailed(String)
+  StepFailed(String)
+  NoRow
+  NullColumn
+  InvalidUtf8
+  CleanupFailed(String)
+}
+
+// Left-to-right argument evaluation runs cleanup even on Error. SQLite
+// finalize can repeat the last step error (sqlite.org/c3ref/finalize.html).
+@native_only @no_suspend
+fn finish(first: Result(a, Error), cleanup: Result(Nil, Error)) -> Result(a, Error) {
+  case first {
+    Error(err) -> Error(err)
+    Ok(x) -> case cleanup {
+      Ok(_) -> Ok(x)
+      Error(err) -> Error(err)
+    }
+  }
+}
+
+@native_only @no_suspend
+pub fn with_connection(path: String, @noescape body: @native_only @no_suspend fn(Connection) -> Result(a, Error)) -> Result(a, Error) {
+  case open(path) {
+    Error(err) -> Error(err)
+    Ok(db) -> finish(body(db), close(db))
+  }
+}
+
+@native_only @no_suspend
+pub fn with_statement(@borrow db: Connection, sql: String, @noescape body: @native_only @no_suspend fn(Statement) -> Result(a, Error)) -> Result(a, Error) {
+  case prepare(db, sql) {
+    Error(err) -> Error(err)
+    Ok(stmt) -> finish(body(stmt), finalize(stmt))
+  }
+}
+
+@native_only @no_suspend
+pub fn with_temp_file(@noescape body: @native_only @no_suspend fn(String) -> Result(a, Error)) -> Result(a, Error) {
+  case temp() {
+    Error(err) -> Error(err)
+    Ok(path) -> finish(body(path), remove(path))
+  }
+}
+
+@native_only @no_suspend
+pub fn bind_int(@borrow stmt: Statement, index: Int, id: Int) -> Result(Nil, String) {
+  case unsafe { sqlite_shim.sql_bind_int(statement_id(stmt), index, id) } {
+    0 -> Ok(Nil)
+    _ -> Error(output())
+  }
+}
+
+@native_only @no_suspend
+pub fn query_string(@borrow stmt: Statement) -> Result(String, Error) {
+  result(unsafe { sqlite_shim.sql_query_string(statement_id(stmt)) }, output)
+}
+
+// Copy column zero in row order. No rows yield an empty list.
+@native_only @no_suspend
+pub fn query_ints(@borrow stmt: Statement) -> Result(List(Int), Error) {
+  result(unsafe { sqlite_shim.sql_query_ints(statement_id(stmt)) }, fn() {
+    rows(unsafe { sqlite_shim.sql_ints_len() } - 1, [])
+  })
+}
+
+@native_only @no_suspend
+pub fn exec(@borrow db: Connection, sql: String) -> Result(Nil, Error) {
+  input(sql)
+  result(unsafe { sqlite_shim.sql_exec(connection_id(db)) }, fn() { Nil })
+}
+
+@native_only @no_suspend
+fn open(path: String) -> Result(Connection, Error) {
+  input(path)
+  result(unsafe { sqlite_shim.sql_open() }, fn() { RawConnection(unsafe { sqlite_shim.sql_last_handle() }) })
+}
+
+@native_only @no_suspend
+fn prepare(@borrow db: Connection, sql: String) -> Result(Statement, Error) {
+  input(sql)
+  result(unsafe { sqlite_shim.sql_prepare(connection_id(db)) }, fn() { RawStatement(unsafe { sqlite_shim.sql_last_handle() }) })
+}
+
+@native_only @no_suspend
+fn close(@borrow db: Connection) -> Result(Nil, Error) {
+  result(unsafe { sqlite_shim.sql_close(connection_id(db)) }, fn() { Nil })
+}
+
+@native_only @no_suspend
+fn finalize(@borrow stmt: Statement) -> Result(Nil, Error) {
+  result(unsafe { sqlite_shim.sql_finalize(statement_id(stmt)) }, fn() { Nil })
+}
+
+@native_only @no_suspend
+fn temp() -> Result(String, Error) {
+  result(unsafe { sqlite_shim.sql_temp() }, output)
+}
+
+@native_only @no_suspend
+fn remove(path: String) -> Result(Nil, Error) {
+  input(path)
+  result(unsafe { sqlite_shim.sql_remove() }, fn() { Nil })
+}
+
+@native_only @no_suspend
+fn connection_id(@borrow db: Connection) -> Int {
+  case db { RawConnection(d) -> d }
+}
+
+@native_only @no_suspend
+fn statement_id(@borrow stmt: Statement) -> Int {
+  case stmt { RawStatement(s) -> s }
+}
+
+// Map a shim status (sqlite_shim.h) to a Result, reading the payload or
+// message before the next shim call replaces it.
+@native_only @no_suspend
+fn result(status: Int, @noescape payload: @native_only @no_suspend fn() -> a) -> Result(a, Error) {
+  case status {
+    0 -> Ok(payload())
+    1 -> Error(OpenFailed(output()))
+    2 -> Error(PrepareFailed(output()))
+    3 -> Error(BindFailed(output()))
+    4 -> Error(StepFailed(output()))
+    5 -> Error(NoRow)
+    6 -> Error(NullColumn)
+    7 -> Error(InvalidUtf8)
+    _ -> Error(CleanupFailed(output()))
+  }
+}
+
+// Strings cross as bytes, including any NUL, which the shim rejects.
+@native_only @no_suspend
+fn input(text: String) -> Nil {
+  unsafe { sqlite_shim.sql_in_reset() }
+  push(bytes.from_string(text), 0)
+}
+
+@native_only @no_suspend
+fn push(data: bytes.Bytes, index: Int) -> Nil {
+  case index < bytes.length(data) {
+    False -> Nil
+    // An allocation failure poisons the buffer; the operation reports it.
+    True -> case unsafe { sqlite_shim.sql_in_push(bytes.get_or(data, index, 0)) } {
+      True -> push(data, index + 1)
+      False -> Nil
+    }
+  }
+}
+
+// The shim validates UTF-8 for text and messages, so to_string succeeds.
+@native_only @no_suspend
+fn output() -> String {
+  let data = case bytes.from_list(collect(unsafe { sqlite_shim.sql_out_len() } - 1, [])) {
+    Ok(data) -> data
+    Error(_) -> bytes.from_string("")
+  }
+  case bytes.to_string(data) {
+    Ok(text) -> text
+    Error(_) -> "invalid UTF-8 in error message"
+  }
+}
+
+@native_only @no_suspend
+fn collect(index: Int, acc: List(Int)) -> List(Int) {
+  case index < 0 {
+    True -> acc
+    False -> collect(index - 1, [unsafe { sqlite_shim.sql_out_byte(index) }, ..acc])
+  }
+}
+
+@native_only @no_suspend
+fn rows(index: Int, acc: List(Int)) -> List(Int) {
+  case index < 0 {
+    True -> acc
+    False -> rows(index - 1, [unsafe { sqlite_shim.sql_ints_get(index) }, ..acc])
+  }
+}

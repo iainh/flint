@@ -12,7 +12,7 @@ const Str = m.Str;
 const Live = std.AutoArrayHashMapUnmanaged(usize, void);
 
 fn runtimeRoot(symbol: Str) bool {
-    return std.mem.eql(u8, symbol, "fl_entry") or std.mem.eql(u8, symbol, "fl_invoke_map");
+    return std.mem.eql(u8, symbol, "fl_entry");
 }
 
 // DESIGN §13: discard unreachable bodies before LLVM optimization, not just

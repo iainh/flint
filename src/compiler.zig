@@ -348,7 +348,7 @@ pub const Session = struct {
         };
         const Link = @import("link_cache.zig").Link;
         // The link cache models only the system driver's own inputs.
-        const eligible = !self.release and bindings.imports.len == 0 and !bindings.sqlite and !bindings.raylib and !tools.customized();
+        const eligible = !self.release and bindings.imports.len == 0 and !tools.customized();
         if (api) |generated| {
             // Without --header, publication depends on whether another build
             // installed a generated header. Keep that decision under the lock.

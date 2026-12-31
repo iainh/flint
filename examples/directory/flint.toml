@@ -1,6 +1,7 @@
 name = "directory"
 version = "0.3.0"
 
-[c.sqlite]
-headers = ["sqlite3.h"]
-link = ["sqlite3"]
+[c.sqlite_shim]
+headers = ["c/sqlite_shim.h"]
+sources = ["c/sqlite_shim.c"]
+pkg_config = "sqlite3"

@@ -1,5 +1,5 @@
-// cc -std=c11 tests/loopback.c src/loopback.c -o test-loopback
-#include "../src/loopback.h"
+// cc -std=c11 tests/loopback.c examples/lookup/c/loopback.c -o test-loopback
+#include "../examples/lookup/c/loopback.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif

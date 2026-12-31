@@ -227,8 +227,8 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, d: *m.Diagnostic, snapshot: Sna
     try cwd.writeFile(io, .{ .sub_path = runtime, .data = @embedFile("library-runtime.o") });
     try cwd.writeFile(io, .{ .sub_path = adapters, .data = api.adapters });
     // Link everything except the adapters first. An export may not share a
-    // name with any symbol that object still imports, such as mkstemp in
-    // sqlite.c or an imported C function: ld -r would bind it to the export.
+    // name with any symbol that object still imports, such as a runtime helper
+    // or an imported C function: ld -r would bind it to the export.
     const internal = try std.fs.path.join(a, &.{ stage, "internal.o" });
     var argv: std.ArrayList(Str) = .empty;
     try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-std=c17", "-fPIC", "-r", obj, runtime, "-o", internal });

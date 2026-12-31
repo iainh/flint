@@ -15,7 +15,6 @@ import flint/set
 import flint/string
 import headers
 import lexer
-import link
 import parser
 import resolve
 import source
@@ -496,8 +495,7 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
                 Ok(ms) -> {
                   use _ <- result.try(includes)
                   use us <- result.try(units)
-                  use base_dir <- result.try(link.root())
-                  cimport.load(root, base_dir, us, ms, tools, False)
+                  cimport.load(root, us, ms, tools, False)
                 }
               }
               let locations = case bindings { Ok(cimport.Bindings(_, _, _, sites)) -> sites _ -> [] }

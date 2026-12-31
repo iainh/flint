@@ -1,6 +1,6 @@
-// cc -std=c11 -pthread tests/reactor.c src/reactor.c -o test-reactor
+// cc -std=c11 -pthread tests/reactor.c examples/lookup/c/reactor.c -o test-reactor
 #define _POSIX_C_SOURCE 200809L
-#include "../src/reactor.h"
+#include "../examples/lookup/c/reactor.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif

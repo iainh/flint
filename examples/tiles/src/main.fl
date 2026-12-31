@@ -1,8 +1,8 @@
+import c/tiles
 import flint/array
 import flint/dict
 import flint/process
 import flint/set
-import raylib
 
 // DESIGN §24: each snapshot owns its roots. Popping the list drops the
 // discarded branch without changing any tiles reachable from the old root.
@@ -29,9 +29,23 @@ fn edit(board: Board, index: Int) -> Board {
   }
 }
 
+fn pack(pixels: Array(Int), index: Int, bit: Int, acc: Int) -> Int {
+  case index < 48 {
+    False -> acc
+    True -> {
+      let next = case array.get(pixels, index) {
+        Ok(value) -> case value == 0 { True -> acc False -> acc + bit }
+        Error(_) -> acc
+      }
+      pack(pixels, index + 1, bit * 2, next)
+    }
+  }
+}
+
+@native_only
 fn loop(current: Board, history: List(Board), depth: Int) -> Nil {
-  case current { Board(_, _, pixels) -> raylib.ray_draw(pixels, depth) }
-  case raylib.ray_poll() {
+  case current { Board(_, _, pixels) -> unsafe { tiles.tiles_draw(pack(pixels, 0, 1, 0), depth) } }
+  case unsafe { tiles.tiles_poll() } {
     -3 -> Nil
     -2 -> case history {
       [] -> loop(current, history, depth)
@@ -44,12 +58,12 @@ fn loop(current: Board, history: List(Board), depth: Int) -> Nil {
 
 @native_only
 pub fn main() -> Nil {
-  case raylib.ray_open() {
+  case unsafe { tiles.tiles_open() } {
     False -> process.set_exit_status(1)
     True -> {
       let board = Board(dict.new(), set.new(), array.new(48, 0))
       loop(board, [], 0)
-      raylib.ray_close()
+      unsafe { tiles.tiles_close() }
     }
   }
 }

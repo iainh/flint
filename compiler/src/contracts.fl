@@ -955,7 +955,6 @@ fn construct(env: Env, args: List(syntax.Expr), names: List(String), state: Stat
 }
 fn restricted(target: Target) -> Bool {
   case target {
-    Target("flint/lookup", "exchange", _, _, _) -> True
     Target("flint/task", name, _, _, _) -> case name {
       "map" -> True "map_limit" -> True "try_map" -> True "try_map_limit" -> True "start" -> True _ -> False
     }

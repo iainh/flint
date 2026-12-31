@@ -1308,13 +1308,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     try std.fmt.allocPrint(a, "fl_{s}", .{f.name[std.mem.find(u8, f.name, "champ_").?..]})
                 else if (eq(mod.path, "<flint/task>"))
                     try std.fmt.allocPrint(a, "fl_task_{s}", .{f.name})
-                else if (eq(mod.path, "<flint/lookup>") and eq(f.name, "exchange"))
-                    "fl_lookup_exchange"
                 else if (m.runtimeModule(mod.path)) |prefix|
                     try std.fmt.allocPrint(a, "fl_{s}_{s}", .{ prefix, f.name })
-                else if ((eq(mod.path, "<sqlite>") and std.mem.startsWith(u8, f.name, "sql_")) or
-                    (eq(mod.path, "<raylib>") and std.mem.startsWith(u8, f.name, "ray_")))
-                    try std.fmt.allocPrint(a, "fl_{s}", .{f.name})
                 else if (eq(mod.path, "<clang>"))
                     try std.fmt.allocPrint(a, "fl_c_{x}_{s}", .{ mod.name[2..], f.name })
                 else
@@ -1557,7 +1552,7 @@ test "user modules never take a runtime symbol" {
     defer arena.deinit();
     const a = arena.allocator();
     // src/int.fl defining random must not become rt.h's fl_int_random.
-    inline for (.{ "rt.h", "host.h", "owner.h", "pool.h", "reactor.h", "loopback.h", "sqlite_rt.h", "runtime.c", "bytes.c", "bit_array.c", "string.c", "fs.c", "path.c", "process.c", "batch.c", "pool.c", "task_map.c", "task_scope.c", "host.c", "lookup.c", "loopback.c", "owner.c", "raylib.c", "reactor.c", "sqlite.c" }) |file| {
+    inline for (.{ "rt.h", "host.h", "pool.h", "runtime.c", "bytes.c", "bit_array.c", "string.c", "fs.c", "path.c", "process.c", "batch.c", "pool.c", "task_map.c", "task_scope.c", "host.c" }) |file| {
         const text: Str = @embedFile(file);
         var i: usize = 0;
         while (std.mem.findPos(u8, text, i, "fl_")) |start| {

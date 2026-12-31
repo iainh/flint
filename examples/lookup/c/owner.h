@@ -1,5 +1,5 @@
-#ifndef FLINT_OWNER_H
-#define FLINT_OWNER_H
+#ifndef LOOKUP_C_OWNER_H
+#define LOOKUP_C_OWNER_H
 
 #include <stdint.h>
 

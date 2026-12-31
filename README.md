@@ -115,11 +115,11 @@ FLINT_WORKERS=1 flint run --release -- --self-test
 
 Both commands print `ok=9 cancelled=1 live_statements=0`. The first `--` ends Flint's options. The [driver](examples/lookup/src/main.fl) uses `args.matches` to check for exactly one program argument.
 
-The [lookup prototype](src/lookup.fl) opens a temporary TCP listener on loopback. Each of two owner threads creates its own in-memory SQLite fixture with IDs 1–10. A timer requests cancellation while one query waits inside SQLite. The other nine clients must receive the right names before the driver releases that query. The owner finalizes its statement before reporting cancellation.
+The [lookup prototype](examples/lookup/src/lookup.fl) drives a local C shim ([examples/lookup/c/lookup_shim.c](examples/lookup/c/lookup_shim.c)) that opens a temporary TCP listener on loopback. Each of two owner threads creates its own in-memory SQLite fixture with IDs 1–10. A timer requests cancellation while one query waits inside SQLite. The other nine clients must receive the right names before the driver releases that query. The owner finalizes its statement before reporting cancellation.
 
-`lookup.exchange` accepts 1–64 integer keys and a zero-based cancellation index. It returns replies in input order, the live statement count, the number of full-queue retries and the time from cancellation to observed finalization in nanoseconds. Invalid indices, missing rows and runtime failures return `Error(Nil)`. This is a test fixture, not a general database server.
+`lookup.exchange` accepts 1–64 integer keys, a zero-based cancellation index and a batch converter that maps keys on `flint/task`. It returns replies in input order, the live statement count, the number of full-queue retries and the time from cancellation to observed finalization in nanoseconds. Invalid indices, missing rows and runtime failures return `Error(Nil)`. This is a test fixture, not a general database server.
 
-The public `main` needs `@native_only` because it waits for socket events. The key conversion runs on a CPU worker, so it must be safe to share and cannot suspend. Importing `flint/lookup` also brings in `flint/task`, including its standard I/O restrictions. See the [measurements](bench/lookup.md) for thread counts and cancellation times.
+The public `main` needs `@native_only` because it waits for socket events. The key conversion runs on a CPU worker via `flint/task`, so its captures must be safe to share and cannot be `@native_only`. See the [measurements](bench/lookup.md) for thread counts and cancellation times.
 
 ## Cross-compile the calculator for ARM64 Linux
 
@@ -146,7 +146,7 @@ printf '7\n' | flint run
 printf '8\n' | flint run
 ```
 
-Expect `Ada`, then `not found`. Each run seeds a temporary file, reopens it for a parameterized query and removes it before printing. The [query](examples/directory/src/main.fl) uses `use` to pass the rest of the block as a callback. `x |> f(y)` calls `f(x, y)`. The [providers](src/sqlite.fl) finalize the statement and close the connection on success and error. A closure can keep copied text but cannot keep the statement.
+Expect `Ada`, then `not found`. Each run seeds a temporary file, reopens it for a parameterized query and removes it before printing. The [query](examples/directory/src/main.fl) uses `use` to pass the rest of the block as a callback. `x |> f(y)` calls `f(x, y)`. The [providers](examples/directory/src/sqlite.fl) declare `@scoped pub opaque type` handles and finalize the statement and close the connection on success and error. A closure can keep copied text but cannot keep the statement.
 
 `@borrow` parameters and `@noescape` callbacks cannot escape through the result or a retaining call. `@native_only` restricts where a function can run. `@no_suspend` rules out suspending calls. The two checks also apply to callbacks passed through `result.try` and `result.map_error`.
 
@@ -189,7 +189,7 @@ flint run
 
 Click two blank tiles to paint them blue. Press **U** to undo the second click. Paint a third tile. The first and third tiles should now be blue, and the second should stay blank. Click a blue tile to clear it. Press **Escape** to close the window.
 
-The [editor](examples/tiles/src/main.fl) stores tile colours in `Dict(Int, Int)`, selected positions in `Set(Int)` and the frame in `Array(Int)`. Each edit saves all three roots. Undo restores the previous roots. The [raylib adapter](src/raylib.c) borrows the contiguous frame while drawing and polls input on the native main thread.
+The [editor](examples/tiles/src/main.fl) stores tile colours in `Dict(Int, Int)`, selected positions in `Set(Int)` and the frame in `Array(Int)`. Each edit saves all three roots. Undo restores the previous roots. The [raylib adapter](examples/tiles/c/tiles.c) draws the 48-tile bitmask and polls input on the native main thread.
 
 Import `flint/array` for `array.new(length, initial)`, `length`, `get` and `set`. Non-positive lengths give an empty array. Indices start at zero. Reads return `Ok(value)` and edits return `Ok(updated_array)`. Both return `Error(Nil)` outside the array. An edit copies a shared buffer so older versions keep their values.
 
@@ -201,15 +201,15 @@ Import `flint/dict` or `flint/set` and start with `dict.new()` or `set.new()`. E
 
 ## Call C or export a library
 
-Declare headers and libraries in `[c.name]` sections as in the [directory manifest](examples/directory/flint.toml). Import `sqlite` for scoped access or `c/sqlite` for raw calls such as `unsafe { sqlite.sqlite3_libversion_number() }`. Raw calls make their caller native-only. Flint infers this for private helpers. Public callers must declare `@native_only`.
+Declare headers and libraries in `[c.name]` sections as in the [directory manifest](examples/directory/flint.toml). Import `c/name` for raw C calls such as `unsafe { sqlite.sqlite3_libversion_number() }`, or wrap a C shim in a project module with `@scoped pub opaque type` handles as in [examples/directory/src/sqlite.fl](examples/directory/src/sqlite.fl). Raw calls make their caller native-only. Flint infers this for private helpers. Public callers must declare `@native_only`.
 
 A section can also compile C files and discover installed libraries ([C dependencies](proposals/c-dependencies.md)). Paths are relative to `flint.toml` and must stay inside the project. Arrays may span lines and end with a comma:
 
 ```toml
 [c.transport]
-headers = ["native/transport.h"]
-sources = ["native/transport.c"]
-include_dirs = ["native/include"]
+headers = ["c/transport.h"]
+sources = ["c/transport.c"]
+include_dirs = ["c/include"]
 defines = ["WIRE_V2", "BUFFER=4096"]
 
 [c.sqlite]

@@ -1,5 +1,5 @@
-#ifndef FLINT_REACTOR_H
-#define FLINT_REACTOR_H
+#ifndef LOOKUP_C_REACTOR_H
+#define LOOKUP_C_REACTOR_H
 
 #include <stdint.h>
 #include <sys/epoll.h>

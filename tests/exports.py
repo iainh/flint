@@ -128,10 +128,10 @@ int main(void) { printf("%lld %lld\\n", (long long)first_value(2), (long long)se
             with self.subTest(lib=lib):
                 self.invoke('cc', 'host.c', lib, '-o', 'host')
                 self.invoke('./host')
-        # Only the SQLite shim calls mkostemp, not the runtime.
+        # An imported C library function also collides with a C export name.
         (self.project / 'flint.toml').write_text('name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\nlink = ["sqlite3"]\n')
-        self.api.write_text('import sqlite\n@export(c, "mkostemp") pub fn value(n: Int) -> Int { n }\n')
-        self.assertIn("C export name 'mkostemp'", self.invoke(FLINT, 'build', '--lib', status=1).stderr)
+        self.api.write_text('import c/sqlite\n@export(c, "sqlite3_libversion_number") @native_only @no_suspend pub fn value() -> Int { unsafe { sqlite.sqlite3_libversion_number() } }\n')
+        self.assertIn("C export name 'sqlite3_libversion_number'", self.invoke(FLINT, 'build', '--lib', status=1).stderr)
 
     def test_failed_header_publication(self):
         header = self.project / 'build/probe.h'

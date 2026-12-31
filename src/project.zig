@@ -204,10 +204,6 @@ pub const Snapshot = struct {
         inline for (m.embedded_modules ++ .{"io"}) |name| try ids.put("flint/" ++ name, modules.len);
         for (libraries) |lib| {
             try ids.put(try std.mem.concat(a, u8, &.{ "c/", lib.name }), modules.len);
-            if (eql(u8, lib.name, "sqlite") or eql(u8, lib.name, "raylib")) {
-                if (ids.get(lib.name)) |id| return d.fail(.{ .path = modules[id].path, .line = 1, .column = 1 }, "module '{s}' conflicts with [c.{s}]", .{ lib.name, lib.name });
-                try ids.put(lib.name, modules.len);
-            }
         }
         // The active DFS path distinguishes cycles from shared dependencies.
         const states = try a.alloc(State, modules.len);
@@ -536,7 +532,7 @@ test "only configured C modules and their wrappers resolve" {
     var d = m.Diagnostic{ .allocator = a };
     var syntax: Syntax = .{};
     defer syntax.deinit();
-    var s = Snapshot{ .manifest = "name='demo'\n[c.sqlite] # database\nheaders=['sqlite3.h']\nlink=['sqlite3']\n[c.math]\nheaders=['math.h', 'stdint.h',]\nlink=[]", .files = &.{.{ .path = "src/main.fl", .text = "import flint/result\nimport c/math\nimport sqlite\nimport c/sqlite\npub fn main() -> Int { 0 }" }} };
+    var s = Snapshot{ .manifest = "name='demo'\n[c.sqlite] # database\nheaders=['sqlite3.h']\nlink=['sqlite3']\n[c.math]\nheaders=['math.h', 'stdint.h',]\nlink=[]", .files = &.{.{ .path = "src/main.fl", .text = "import flint/result\nimport c/math\nimport c/sqlite\npub fn main() -> Int { 0 }" }} };
     try std.testing.expectEqual(1, (try s.resolve(a, std.testing.io, &d, &syntax, (try parseManifest(&d, s.manifest)).libraries)).len);
     s.manifest = "name='demo'";
     try std.testing.expectError(error.InvalidProgram, s.resolve(a, std.testing.io, &d, &syntax, &.{}));

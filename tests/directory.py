@@ -94,6 +94,8 @@ pub fn main() -> Int { 0 }'''
         self.assertIn('private', self.invoke(FLINT, 'build', status=1)[1])
 
     def test_raw_import(self):
+        (self.project / 'flint.toml').write_text('name = "directory"\n[c.sqlite]\nheaders = ["sqlite3.h"]\nlink = ["sqlite3"]\n')
+        (self.project / 'src/sqlite.fl').unlink()
         source = '''import c/sqlite
 import flint/io
 @native_only @no_suspend
@@ -118,6 +120,7 @@ pub fn main() -> Nil { io.println_int(array.get() + ray.draw()) }''')
 
     def test_uppercase_import(self):
         (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
+        (self.project / 'src/sqlite.fl').unlink()
         (self.project / 'api.h').write_text('int Convert(int) __asm__("tolower");\n'
                                             'int convert(int) __asm__("toupper");\n')
         self.main.write_text('''import c/lib
@@ -132,6 +135,7 @@ pub fn main() -> Nil { io.println_int(unsafe { lib.Convert(65) + lib.convert(98)
 
     def test_transitive_prototype_edit(self):
         (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
+        (self.project / 'src/sqlite.fl').unlink()
         (self.project / 'api.h').write_text('#include "nested.h"\n')
         nested = self.project / 'nested.h'
         nested.write_text('int abs(int);\n')
