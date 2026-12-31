@@ -12,6 +12,17 @@ fn packet(data: BitArray) {
 }
 
 pub fn main() {
+  // Byte-aligned views need not start on a machine-word boundary. Check
+  // against literal bytes so symmetric encoder/decoder bugs cannot cancel.
+  let wire = <<7, 128, 1, 120, 86, 52, 18, 1, 2, 3, 4, 5, 6, 7, 8>>
+  assert wire == <<7, -32767:16, 0x12345678:32-little, 0x0102030405060708:64>>
+  let assert <<7, short:16-signed, mid:32-little, wide:64>> = wire
+  assert short == -32767 && mid == 0x12345678 && wide == 0x0102030405060708
+  let assert <<_:8, reversed:64-little, _:bits>> = wire
+  assert reversed == 0x0201123456780180
+  assert case <<7, 0:63>> { <<7, _:64>> -> False _ -> True }
+  let assert <<_:1, shifted:32-little, _:1>> = <<1:1, 120, 86, 52, 18, 0:1>>
+  assert shifted == 0x12345678
   assert header == <<188, 167>>
   assert <<0x123, 7:2>> == <<35, 3:2>>
   assert <<1:size(-2)>> == <<>>

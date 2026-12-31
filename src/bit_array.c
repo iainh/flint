@@ -153,9 +153,32 @@ Word fl_bit_array_read_bits(Word input, Word size, Word flags) {
     return matched(input, n, view(input, 0, n), 1);
 }
 
+// Gustafsson & Sagonas, Native code compilation of Erlang's bit syntax
+// (2002), §6.2. A byte boundary need not be a machine-word boundary:
+// fixed-size memcpy permits either and never touches a neighbouring byte.
+// Both Flint targets are little endian. Callers check the full bit range
+// before entering these helpers, including for views with nonzero starts.
+static uint64_t byte_order(uint64_t value, Word n, Word flags) {
+    if (flags & LITTLE) return value;
+    return __builtin_bswap64(value) >> (64 - n);
+}
+
 // Little endian reverses the order of octets, not the bits within them.
 // A partial most-significant octet therefore comes last in little endian.
 static void write_number(unsigned char *out, Word pos, Word value, Word n, Word flags) {
+    if (!(pos % 8)) {
+        unsigned char *dst = out + pos / 8;
+        switch (n) {
+        case 8: *dst = (unsigned char)value; return;
+        case 16: case 32: case 64: {
+            uint64_t bits = byte_order(value, n, flags);
+            if (n == 16) memcpy(dst, &bits, 2);
+            else if (n == 32) memcpy(dst, &bits, 4);
+            else memcpy(dst, &bits, 8);
+            return;
+        }
+        }
+    }
     for (Word i = 0; i < n;) {
         unsigned count = n - i < 8 ? (unsigned)(n - i) : 8;
         Word shift = flags & LITTLE ? i : n - i - count;
@@ -167,7 +190,16 @@ static void write_number(unsigned char *out, Word pos, Word value, Word n, Word 
 
 static Word number(FlBits b, Word n, Word flags) {
     uint64_t value = 0;
-    for (Word i = 0; i < n;) {
+    if (!(b.start % 8) && (n == 8 || n == 16 || n == 32 || n == 64)) {
+        const unsigned char *src = b.data + b.start / 8;
+        if (n == 8) value = *src;
+        else {
+            if (n == 16) memcpy(&value, src, 2);
+            else if (n == 32) memcpy(&value, src, 4);
+            else memcpy(&value, src, 8);
+            value = byte_order(value, n, flags);
+        }
+    } else for (Word i = 0; i < n;) {
         unsigned count = n - i < 8 ? (unsigned)(n - i) : 8;
         Word shift = flags & LITTLE ? i : n - i - count;
         if (shift < 64) value |= (uint64_t)fl_chunk(b, i, count) << shift;

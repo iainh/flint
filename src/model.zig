@@ -277,3 +277,8 @@ pub const Inst = struct { loc: Loc, out: ?Value, op: union(enum) {
     copy: Value,
     drop: Value,
 } };
+
+// Two strings use the register ABI. Longer chains pass an array of owners.
+pub fn concatMany(inst: Inst) bool {
+    return inst.op == .call and inst.op.call.target == .builtin and inst.op.call.target.builtin == .concat and inst.op.call.args.len > 2;
+}

@@ -1,5 +1,32 @@
 # Flint compiler comparison
 
+## String chains and aligned bit segments
+
+Both compilers cut a seven-part join from six allocations to one. The 64-bit round trip also got faster, but it still allocates the input, match result and tail. Peak RSS barely changed in either loop.
+
+| Before → after, medians unless noted | `flint` | Self-built `front` |
+|---|---:|---:|
+| Seven-part join, ms | 43.78 → 28.27 | 42.53 → 28.06 |
+| Aligned 64-bit write and match, ms | 53.63 → 47.48 | 78.87 → 67.66 |
+| Join / bit runtime p95, ms | 52.61 / 66.60 → 35.41 / 51.76 | 49.46 / 81.20 → 29.23 / 76.41 |
+| Join allocations at 100,000 iterations | 600,010 → 100,010 | 600,010 → 100,010 |
+| Bit allocations at 100,000 iterations | 800,010 → 800,010 | 1,000,010 → 1,000,010 |
+| Join / bit peak RSS, KiB | 1,750 / 1,802 → 1,760 / 1,804 | 1,772 / 1,774 → 1,746 / 1,756 |
+| Executable bytes | 389,712 → 392,128 | 148,464 → 148,600 |
+| Clean build, ms | 806.84 → 755.96 | 195.67 → 184.32 |
+| Editor error / repair, ms | 3.03 / 5.38 → 2.99 / 5.24 | 0.76 / 1.42 → 0.78 / 1.42 |
+
+Compare with the match and aggregate milestone below. Build both tail-recursive loops in one program. Read `300000` and a second line `s` from stdin. Count `n` down to 1 and print the accumulated sum:
+
+- For `abcdefgh`, add `string.byte_length("[" <> s <> ":" <> s <> "/" <> s <> "]")` each time. Expect 8,400,000.
+- For `bits`, run `let assert <<x:64-little>> = <<n:64-little>>` and add `x`. Expect 45,000,150,000.
+
+Use two workers, shuffle the four toolchains, then build in reverse order. Discard warm-ups and measure eight clean builds, 20 runs per input and 20 editor pairs replacing `acc + x` with `acc + False` and back. Valgrind measured 30,908,648 → 6,108,648 allocated bytes for the join on both compilers. The timings include process startup and apply only to these loops.
+
+[Vazou et al., §2.4, `assocP`](https://arxiv.org/pdf/1806.03541) prove append associativity for pure lists. That law applies to the **bytes** of evaluated strings. It does not allow moving effects. [Zig](../src/sema.zig) and [Flint](../compiler/src/llvm.fl) flatten only direct `<>` and standard `string.append` trees. They evaluate leaves once in source order and retain shared bindings. The [runtime](../src/runtime.c) follows [P1228R1, §I.B](https://open-std.org/JTC1/SC22/WG21/docs/papers/2019/p1228r1.html): check the total length, allocate once and copy each part to its final offset. [Tests](../tests/bootstrap.py) cover embedded zeros, aliases, output order and a panic before the last operand.
+
+[Gustafsson and Sagonas, §6.2](https://erlang.org/workshop/2002/Gustafsson.pdf) measured the effect of byte alignment in Erlang. Flint's [shared runtime](../src/bit_array.c) checks the actual view offset after validating the width and available bits. For 8, 16, 32 and 64 bits it uses exact-width byte accesses or `memcpy`, so a byte-aligned view need not satisfy machine-word alignment. Other widths and bit offsets retain the chunk loop. [Wire fixtures](../tests/bit_arrays.fl) check both byte orders against fixed bytes and reject a one-bit truncation.
+
 ## Match tests and temporary aggregates
 
 Both compilers removed two allocations per iteration from the field loop and reduced four identical prefix tests to one in the match loop. The old boxes lived for only one iteration, so the drop in allocation traffic made little difference to peak memory. These are focused loops, not whole-compiler speedups.

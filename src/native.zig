@@ -61,7 +61,7 @@ fn allocate(a: Allocator, p: m.Program, f: m.Function, homes: []Home) !usize {
                 },
                 .make, .call => {
                     const vs = if (inst.op == .make) inst.op.make.args else inst.op.call.args;
-                    const n = if (inst.op == .make) vs.len else if (tasks.dispatch(p, f, inst.op.call)) |d| d.arity(vs.len) -| args.len else vs.len -| args.len;
+                    const n = if (inst.op == .make or m.concatMany(inst)) vs.len else if (tasks.dispatch(p, f, inst.op.call)) |d| d.arity(vs.len) -| args.len else vs.len -| args.len;
                     outgoing = @max(outgoing, n);
                     for (vs) |v| live[v].use(region, i);
                 },
@@ -280,7 +280,12 @@ const Encoder = struct {
                 }
             },
             .literal => |s| try e.address(result, .literal, s),
-            .call => |c| {
+            .call => |c| if (m.concatMany(inst)) {
+                try e.stackArgs(c.args);
+                try e.imm(args[0], c.args.len);
+                if (arm64) try e.arm().word(0x910003e1) else try e.bytes(&.{ 0x48, 0x89, 0xe6 }); // arg 2 = sp
+                try e.obj.call("fl_concat_many");
+            } else {
                 try e.callArgs(c.args);
                 if (tasks.dispatch(e.p, e.f, c)) |d| {
                     if (d.unlimited) try e.imm(args[2], std.math.maxInt(i64));

@@ -364,6 +364,27 @@ Word fl_concat(Word a, Word b) {
     return (Word)s;
 }
 
+// P1228R1 §I.B: size the result once and copy each operand directly into
+// its final position. The caller lends the array but transfers one owner
+// per entry, including repeated references to the same immutable string.
+Word fl_concat_many(Word count, const Word *parts) {
+    size_t len = 0;
+    for (Word i = 0; i < count; ++i) {
+        String *part = (String *)parts[i];
+        if (part->len > SIZE_MAX - len) fl_trap("runtime", 0, 0, "string too large");
+        len += part->len;
+    }
+    String *s = new_string(len);
+    size_t pos = 0;
+    for (Word i = 0; i < count; ++i) {
+        String *part = (String *)parts[i];
+        memcpy(s->bytes + pos, part->bytes, part->len);
+        pos += part->len;
+        fl_drop(parts[i]);
+    }
+    return (Word)s;
+}
+
 // Prefix patterns do not require a flint/string import. As with equality,
 // the matcher can borrow a subject that later arms still need.
 Word fl_prefix_borrow(Word text, Word prefix) {

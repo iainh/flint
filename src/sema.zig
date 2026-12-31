@@ -258,10 +258,25 @@ const Body = struct {
         const vs = try b.arguments(loc, name, args, try b.c.fields(k));
         return b.emit(loc, k.ty, .{ .make = .{ .tag = k.tag, .args = vs } });
     }
+    // P1228R1 §I.B: expose the whole concatenation to the sized copy.
+    // Evaluate leaves once, left to right. A let, branch or arbitrary call
+    // is a leaf: never duplicate a shared intermediate or move its effects.
+    fn concatParts(b: *Body, args: []const *const m.Expr, parts: *List(V)) Error!void {
+        for (args) |arg| {
+            if (arg.data == .call and eq(arg.data.call.name, "concat$")) {
+                try b.concatParts(arg.data.call.args, parts);
+            } else {
+                const v = try b.expr(arg);
+                try b.c.unify(arg.loc, m.string, b.ty(v));
+                try parts.append(b.a, v);
+            }
+        }
+    }
     fn call(b: *Body, loc: Loc, name: Str, args: []const *const m.Expr) !V {
         if (eq(name, "concat$")) {
-            const vs = try b.arguments(loc, name, args, &.{ m.string, m.string });
-            return b.emit(loc, m.string, .{ .call = .{ .target = .{ .builtin = .concat }, .args = vs } });
+            var parts: List(V) = .empty;
+            try b.concatParts(args, &parts);
+            return b.emit(loc, m.string, .{ .call = .{ .target = .{ .builtin = .concat }, .args = parts.items } });
         }
         if (eq(name, "hash$") or eq(name, "inspect$")) {
             const vs = try b.arguments(loc, name, args, &.{ try b.c.node(.{ .unknown = loc }), m.string });
@@ -723,7 +738,7 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
         (eq(mod, "bit") and std.mem.startsWith(u8, name, "array_")) or
         (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or
         (eq(mod, "str") and (eq(name, "eq") or eq(name, "eq_borrow"))) or (eq(mod, "field") and eq(name, "borrow")) or
-        (eq(mod, "take") and eq(name, "field"));
+        (eq(mod, "take") and eq(name, "field")) or (eq(mod, "concat") and eq(name, "many"));
     // Reserve the leading 0 for hex paths and the first underscore for the
     // module boundary, so neither 0<hex>.f nor a_b.c can alias another path.
     if (!runtime and mod.len != 0 and mod[0] != '0') {
@@ -880,7 +895,7 @@ const Query = struct {
         }
         for (queries, 0..) |*q, i| {
             const group = &queries[root(queries, i)];
-            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v5\x00");
+            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v6\x00");
             try group.members.append(a, i);
             var hash: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(q.inputs.bytes.items, &hash, .{});

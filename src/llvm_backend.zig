@@ -85,6 +85,7 @@ const Emitter = struct {
             \\declare {i64,i1} @llvm.smul.with.overflow.i64(i64,i64)
             \\declare void @fl_trap(ptr,i64,i64,ptr) cold noreturn
             \\declare i64 @fl_make(i64,i64,i64,ptr nocapture readonly)
+            \\declare i64 @fl_concat_many(i64,ptr nocapture readonly)
             \\declare i64 @fl_make1(i64,i64,i64)
             \\declare i64 @fl_make2(i64,i64,i64,i64)
             \\declare i64 @fl_make3(i64,i64,i64,i64,i64)
@@ -255,6 +256,13 @@ const Emitter = struct {
         for (args, 0..) |x, i| try e.w.print("{s}i64 %v{d}", .{ if (i == 0) "" else ",", e.names[x] });
     }
 
+    fn storeFields(e: *Emitter, v: m.Value, args: []const m.Value) !void {
+        for (args, 0..) |x, i| {
+            try e.w.print("%field{d}_{d} = getelementptr i64, ptr %fields, i64 {d}\n", .{ v, i, i });
+            try e.w.print("store i64 %v{d}, ptr %field{d}_{d}\n", .{ e.names[x], v, i });
+        }
+    }
+
     fn instruction(e: *Emitter, f: m.Function, inst: m.Inst, tail: ?Str) !void {
         const w = e.w;
         if (inst.op == .drop) return w.print("call void @fl_drop(i64 %v{d})\n", .{e.names[inst.op.drop]});
@@ -294,13 +302,14 @@ const Emitter = struct {
                     try e.arguments(box.args);
                     return w.writeAll(")\n");
                 }
-                for (box.args, 0..) |x, i| {
-                    try w.print("%field{d}_{d} = getelementptr i64, ptr %fields, i64 {d}\n", .{ v, i, i });
-                    try w.print("store i64 %v{d}, ptr %field{d}_{d}\n", .{ e.names[x], v, i });
-                }
+                try e.storeFields(v, box.args);
                 try w.print("%v{d} = call i64 @fl_make(i64 {d}, i64 {d}, i64 {d}, ptr %fields)\n", .{ v, box.tag, box.args.len, mask });
             },
             .call => |c| {
+                if (m.concatMany(inst)) {
+                    try e.storeFields(v, c.args);
+                    return w.print("%v{d} = call i64 @fl_concat_many(i64 {d}, ptr %fields)\n", .{ v, c.args.len });
+                }
                 if (@import("task_abi.zig").dispatch(e.p, f, c)) |d| {
                     try e.imports.put(e.a, d.name, d.arity(c.args.len));
                     try w.print("%v{d} = call i64 @{s}(", .{ v, d.name });
@@ -343,13 +352,14 @@ const Emitter = struct {
         var fields: usize = 0;
         for (f.blocks) |b| for (b.insts) |inst| {
             if (inst.op == .tag) tags += 1;
-            if (inst.op == .make) fields = @max(fields, inst.op.make.args.len);
+            if (inst.op == .make and inst.op.make.args.len > 4) fields = @max(fields, inst.op.make.args.len);
+            if (m.concatMany(inst)) fields = @max(fields, inst.op.call.args.len);
         };
         // Avoid duplicating match trees and their ownership operations in
         // callers. Leave scalar branches and simple projections to LLVM.
         try w.writeAll(if (tags > 1) ") noinline {\nb0:\n" else ") {\nb0:\n");
-        // Only larger boxes need a temporary array. fl_make copies it.
-        if (fields > 4) try w.print("%fields = alloca i64, i64 {d}\n", .{fields});
+        // Box and string constructors consume the entries before returning.
+        if (fields != 0) try w.print("%fields = alloca i64, i64 {d}\n", .{fields});
         // Owned CFGs are acyclic. Record only emitted edges, so a musttail
         // return contributes neither a phi input nor an orphaned join.
         const incoming = try a.alloc(std.ArrayList(Incoming), f.blocks.len);

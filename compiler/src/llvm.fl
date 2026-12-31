@@ -563,6 +563,16 @@ fn captured(names: List(core.Expr), vs: List(String)) -> List(Local) {
   }
 }
 
+// P1228R1 §I.B: one sized allocation for a tree of direct appends. Build
+// the operand list backwards, then let arguments evaluate it left to right.
+// Keep live.fl's moves and copies, and never look through a binding or drop.
+fn parts(e: core.Expr, rest: List(core.Expr)) -> List(core.Expr) {
+  case e {
+    core.Expr(_, _, core.Direct("flint/string.append", [a, b])) -> parts(a, parts(b, rest))
+    _ -> [e, ..rest]
+  }
+}
+
 fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
   case e {
     core.Expr(loc, t, node) -> case node {
@@ -578,6 +588,14 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         core.Expr(_, _, core.Borrow(name)) -> operand(g, s, name)
         _ -> expr(g, s, f, False)
       } |> invoke(s, f, args)
+      core.Direct("flint/string.append", [a, b]) -> case arguments(g, s, parts(a, parts(b, []))) {
+        Args(out, [x, y]) -> call(once(out, "fl_concat", "declare i64 @fl_concat(i64, i64)"), "@fl_concat", [x, y])
+        Args(out, vs) -> case assign(out, string.append("alloca i64, i64 ", num(list.length(vs)))) {
+          Value(next, base) -> case store(next, base, vs, 0) {
+            Value(end, n) -> assign(end, join(["call i64 @fl_concat_many(i64 ", n, ", ptr ", base, ")"]))
+          }
+        }
+      }
       core.Direct(name, args) -> case arguments(g, s, args) {
         Args(out, vs) -> case target(out, s, name, list.map(args, core.ty), t) {
           Value(end, id) -> case s {
@@ -743,6 +761,7 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
   })
   let runtime = ["declare i64 @fl_copy(i64)", "declare void @fl_drop(i64)",
     "declare i64 @fl_make(i64, i64, i64, ptr)", "declare i64 @fl_take_field(i64, i64)",
+    "declare i64 @fl_concat_many(i64, ptr nocapture readonly)",
     "declare i64 @fl_make1(i64, i64, i64)", "declare i64 @fl_make2(i64, i64, i64, i64)",
     "declare i64 @fl_make3(i64, i64, i64, i64, i64)", "declare i64 @fl_make4(i64, i64, i64, i64, i64, i64)",
     // src/runtime.c asserts the tag offset and three-word box header.

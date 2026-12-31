@@ -1825,6 +1825,11 @@ const Instance = struct {
                 const sig = try c.substitute(use.sig, &inst.sub, true);
                 if (use.target) |target| {
                     const path = c.mods[target.mod].path;
+                    if (eq(path, "<flint/string>") and eq(target.decl.name, "append")) {
+                        const args = try c.a.alloc(Expr, x.args.len);
+                        for (x.args, args) |arg, *out| out.* = try inst.expr(c, arg);
+                        return c.node(loc, .{ .call = .{ .name = "concat$", .args = args } });
+                    }
                     if ((eq(path, "<flint/result>") or eq(path, "<flint/option>")) and !std.mem.startsWith(u8, c.mods[inst.f.mod].name, "flint/")) {
                         if (try inst.chain(c, e, sig, target, eq(path, "<flint/option>"))) |fused| return fused;
                     }

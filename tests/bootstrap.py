@@ -483,6 +483,32 @@ pub fn main() -> Int {
             self.build(compiler, project, 'probe', [(b'', 70, b'',
                 b'src/main.fl:1: todo: `todo` expression evaluated. This code has not yet been implemented.\n')])
 
+    def test_concat_chain(self):
+        project = self.project()
+        (project / 'src/main.fl').write_text(r'''import flint/io
+import flint/string as s
+fn mark(x: String) { io.println(x) x }
+fn stop() -> String { panic as "stop" }
+pub fn main() {
+  let assert Ok(x) = io.read_line()
+  let shared = mark(x) <> "!"
+  let y = s.append(mark("a"), shared) <> (mark("π") <> "\u{0}" <> shared) <> "" <> x
+  io.println(y)
+  io.println(shared)
+  case x {
+    "fail" -> io.println(mark("first") <> stop() <> mark("last"))
+    _ -> Nil
+  }
+}
+''')
+        cases = [(b'xy\n', 0, 'xy\na\nπ\naxy!π\0xy!xy\nxy!\n'.encode(), b''),
+                 (b'fail\n', 70, 'fail\na\nπ\nafail!π\0fail!fail\nfail!\nfirst\n'.encode(),
+                  b'src/main.fl:4: panic: stop\n')]
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.build(compiler, project, 'probe', cases)
+        self.assertEqual(self.invoke(project, FLINT, 'interpret', stdin=cases[0][0]).stdout, cases[0][2])
+
     def test_bit_arrays(self):
         project = self.project()
         shutil.copy(ROOT / 'tests/bit_arrays.fl', project / 'src/main.fl')

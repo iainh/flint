@@ -135,7 +135,12 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                             .print_error => rt.fl_print_error(words[0]),
                             .println_error => rt.fl_println_error(words[0]),
                             .to_string => rt.fl_to_string(words[0]),
-                            .concat => rt.fl_concat(words[0], words[1]),
+                            // Keep the reference path independent of the sized copy.
+                            .concat => joined: {
+                                var value = words[0];
+                                for (words[1..]) |part| value = rt.fl_concat(value, part);
+                                break :joined value;
+                            },
                             .str_eq => rt.fl_str_eq(words[0], words[1]),
                         },
                     };
