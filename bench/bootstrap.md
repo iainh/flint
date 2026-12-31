@@ -1,5 +1,32 @@
 # Flint compiler comparison
 
+## 0.20.0 pipeline and nested-call parity
+
+Every 0.20.0 pipeline optimization (immediate captures, known list callbacks and total scalar fusion, `Result`/`Option` chains, and single-allocation string chains) matches its handwritten nested-call equivalent in allocation count, allocated bytes, and executable size on both compilers, while preserving evaluation order and first-trap behaviour on effectful and failing controls. Individual matched before/after tables for each pass appear below.
+
+| Workload | Compiler | Run median / p95 (ms) | Peak RSS (KiB) | Valgrind allocs / bytes | Executable (bytes) | Clean build (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| Immediate capture, pipe | `flint` | 1.99 / 2.35 | 1,480 | 5 / 8,383 | 151,832 | 69.90 |
+| Immediate capture, nested | `flint` | 2.69 / 3.14 | 1,478 | 5 / 8,383 | 151,832 | 65.22 |
+| Immediate capture, pipe | `front` | 2.09 / 2.35 | 1,486 | 6 / 8,415 | 17,872 | 64.78 |
+| Immediate capture, nested | `front` | 1.93 / 2.06 | 1,490 | 6 / 8,415 | 17,872 | 63.76 |
+| List map/filter/fold, pipe | `flint` | 35.06 / 48.99 | 31,946 | 100,005 / 4,008,385 | 151,904 | 94.39 |
+| List map/filter/fold, nested | `flint` | 40.70 / 46.96 | 31,966 | 100,005 / 4,008,385 | 151,904 | 90.73 |
+| List map/filter/fold, pipe | `front` | 34.42 / 39.46 | 31,946 | 100,006 / 4,008,417 | 17,984 | 102.23 |
+| List map/filter/fold, nested | `front` | 33.21 / 38.18 | 31,954 | 100,006 / 4,008,417 | 17,984 | 103.71 |
+| Result/Option chain, pipe | `flint` | 33.85 / 36.77 | 1,484 | 8 / 8,484 | 151,968 | 94.66 |
+| Result/Option chain, nested | `flint` | 33.41 / 34.51 | 1,496 | 8 / 8,484 | 151,968 | 95.16 |
+| Result/Option chain, pipe | `front` | 29.07 / 30.08 | 1,482 | 9 / 8,516 | 17,936 | 103.02 |
+| Result/Option chain, nested | `front` | 28.19 / 29.67 | 1,496 | 9 / 8,516 | 17,936 | 104.38 |
+| Seven-part string join, pipe | `flint` | 18.52 / 19.16 | 1,502 | 100,005 / 6,108,384 | 224,392 | 92.38 |
+| Seven-part string join, nested | `flint` | 18.75 / 22.20 | 1,484 | 100,005 / 6,108,384 | 224,392 | 89.87 |
+| Seven-part string join, pipe | `front` | 18.63 / 20.60 | 1,496 | 100,006 / 6,108,416 | 18,024 | 118.11 |
+| Seven-part string join, nested | `front` | 18.18 / 18.90 | 1,526 | 100,006 / 6,108,416 | 18,024 | 114.47 |
+
+Measured on x86-64 Linux 6.1.190+, Zig 0.17.1 ReleaseFast, Clang 19.1.7, Valgrind 3.24.0, and stage-2 self-built `front` with prebuilt host runtime. Runtime columns are medians and p95 across 20 runs after warm-up (2,000,000 capture iterations, 650,000 list items, 500,000 Result/Option pairs, 300,000 seven-part string joins). Valgrind ran 100,000 iterations or items with zero leaked allocations. Clean builds are medians of five builds after warm-up.
+
+Both compilers printed the same stage-ordered output across `map`, `filter` and `fold` and exited with status 0. In the failing controls, the second element overflowed before the first reducer invocation could panic. Both compilers exited with status 70. Pipes and nested calls gave the same results.
+
 ## SIMD helps most on long comments
 
 Scanning 16 bytes at a time cut parse time on a comment-heavy file by 27% in Zig and 6% in Flint. On the compiler itself, both medians were within 1% of scalar scanning. Peak RSS changed by at most 122 KiB across these comparisons.

@@ -421,9 +421,9 @@ if __name__ == '__main__':
             else:
                 shutil.copy(ROOT / case / 'flint.toml', project)
                 shutil.copytree(ROOT / case / 'src', project / 'src')
+                if (ROOT / case / 'c').is_dir():
+                    shutil.copytree(ROOT / case / 'c', project / 'c')
             for compiler, command in servers:
-                if case == 'examples/directory' and command == '--lsp':
-                    continue  # front rejects C imports before type checking.
                 print(compiler.name, command)
                 measure(compiler, project, command, target)
                 measure_after_edits(compiler, project, command, target)

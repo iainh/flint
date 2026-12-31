@@ -8,7 +8,24 @@ import re
 import subprocess
 import tempfile
 
+from arm64 import RUNNER, TARGET
+
 TOUR = Path(__file__).with_name('tour')
+
+
+def build_flags(args):
+    flags = []
+    if args.release:
+        flags.append('--release')
+    if args.arm64:
+        flags.extend(['--target', TARGET])
+    return flags
+
+
+def binary_command(args, root):
+    if args.arm64:
+        return [*RUNNER, root / 'build' / TARGET / 'release' / 'probe']
+    return [root / 'build/probe']
 
 
 # Keep each example independent. A parser error must not hide later cases.
@@ -103,12 +120,13 @@ def check(args, name, source, value):
         (src / 'main.fl').write_text(entry)
         (src / 'lesson.fl').write_text(adapt(source, returns))
         command = 'check' if args.tour else 'build'
-        result = subprocess.run([args.flint, '--' + command if args.front else command, '--format', 'compact'], cwd=root, text=True,
-                                capture_output=True, timeout=30)
+        extra = [] if command == 'check' else build_flags(args)
+        result = subprocess.run([args.flint, '--' + command if args.front else command, *extra, '--format', 'compact'], cwd=root, text=True,
+                                capture_output=True, timeout=90 if args.arm64 else 30)
         if result.returncode == 0:
             if not args.tour:
-                run = subprocess.run([root / 'build/probe'], cwd=root, text=True,
-                                     capture_output=True, timeout=10)
+                run = subprocess.run(binary_command(args, root), cwd=root, text=True,
+                                     capture_output=True, timeout=20 if args.arm64 else 10)
                 expected = f'{value}\n'
                 if run.returncode or run.stdout != expected or run.stderr:
                     return 'FAIL', f'expected {expected!r}, got {run.stdout!r}, exit {run.returncode}: {run.stderr}'
@@ -140,8 +158,9 @@ def run_lesson(args, name, expected):
 
         def compile_lesson(command, entry):
             (src / 'main.fl').write_text('import lesson\n' + entry)
-            return subprocess.run([args.flint, '--' + command if args.front else command, '--format', 'compact'],
-                                  cwd=root, text=True, capture_output=True, timeout=30)
+            extra = [] if command == 'check' else build_flags(args)
+            return subprocess.run([args.flint, '--' + command if args.front else command, *extra, '--format', 'compact'],
+                                  cwd=root, text=True, capture_output=True, timeout=90 if args.arm64 else 30)
 
         if 'reject' in expected:
             result = compile_lesson('check', 'pub fn main() { Nil }\n')
@@ -175,7 +194,7 @@ def run_lesson(args, name, expected):
         normalize = dictionary_order if name == '53_dict_module' else str
         allowed = {normalize(text) for text in outputs}
         for _ in range(10 if len(outputs) > 1 else 1):
-            run = subprocess.run([root / 'build/probe'], cwd=root, capture_output=True, text=True, timeout=10)
+            run = subprocess.run(binary_command(args, root), cwd=root, capture_output=True, text=True, timeout=20 if args.arm64 else 10)
             if (run.returncode != expected.get('status', 0) or run.stdout != expected['stdout']
                     or normalize(run.stderr) not in allowed):
                 return 'FAIL', f'exit {run.returncode}, stdout {run.stdout!r}, stderr {run.stderr!r}'
@@ -229,11 +248,15 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('flint', type=Path)
     parser.add_argument('--front', action='store_true', help='the supplied compiler is self-hosted front')
+    parser.add_argument('--release', action='store_true', help='build native programs in release mode')
+    parser.add_argument('--arm64', action='store_true', help='cross-compile and run for aarch64-linux-musl')
     parser.add_argument('--gleam', type=Path, help='also check every fixture with this Gleam binary')
     parser.add_argument('--annotate', action='store_true', help='supply Gleam return types to compare older compilers')
     parser.add_argument('--tour', type=Path, help='audit a language-tour checkout instead of the small fixtures')
     parser.add_argument('--strict', action='store_true', help='report known gaps as failures')
     args = parser.parse_args()
+    if args.arm64:
+        args.release = True
     if args.annotate and not args.gleam:
         parser.error('--annotate requires --gleam')
     args.flint = args.flint.resolve()

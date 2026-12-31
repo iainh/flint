@@ -530,7 +530,7 @@ python3 bench/incremental.py zig-out/bin/flint
 
 The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds.
 
-`zig build test` runs the [Gleam behaviour suite](tests/gleam.py) offline. Both Zig and the self-hosted stage 3 compiler must run all 19 focused examples and cover [61 portable tour behaviours](GLEAM_COMPATIBILITY.md). The suite runs 60 and checks one proven assertion failure at compile time. It reports the two foreign-only lessons separately.
+`zig build test` runs the [Gleam behaviour suite](tests/gleam.py) offline. Both Zig and the self-hosted stage 3 compiler must run all 19 focused examples and cover [61 portable tour behaviours](GLEAM_COMPATIBILITY.md). The suite runs 60 and checks one proven assertion failure at compile time. It reports the two foreign-only lessons separately. `zig build test-arm64` also runs the suite on static ARM64 release binaries. See the [0.20.0 compatibility matrix](GLEAM_COMPATIBILITY.md#0200-release-verification-matrix) for development and release results on both architectures.
 
 Pass `--gleam` to check the 19 original focused examples with Gleam 1.20.0. Use `--tour` with a separate tour checkout for a source-only audit. Only the test runner translates imports, and only `--annotate` supplies missing return types for comparisons with older compilers. Flint reads `.fl` files only.
 

@@ -192,10 +192,10 @@ pub fn build(b: *std.Build) void {
     parity.addArtifactArg(reference);
     tests.dependOn(&parity.step);
     const cross = b.step("test-arm64", "Check static ARM64 programs and switch back to the host ABI");
-    for ([_][]const u8{ "tests/arm64.py", "tests/target_switch.py", "tests/generic_tasks.py", "tests/stdlib.py" }) |script| {
+    for ([_][]const u8{ "tests/arm64.py", "tests/target_switch.py", "tests/generic_tasks.py", "tests/stdlib.py", "tests/gleam.py" }) |script| {
         const check = b.addSystemCommand(&.{ "python3", script });
         check.addArtifactArg(exe);
-        if (std.mem.eql(u8, script, "tests/generic_tasks.py") or std.mem.eql(u8, script, "tests/stdlib.py")) check.addArg("--arm64");
+        if (std.mem.eql(u8, script, "tests/generic_tasks.py") or std.mem.eql(u8, script, "tests/stdlib.py") or std.mem.eql(u8, script, "tests/gleam.py")) check.addArg("--arm64");
         cross.dependOn(&check.step);
     }
     // Keep display dependencies out of the compiler-only suite. The release
