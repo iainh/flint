@@ -1469,6 +1469,92 @@ pub fn main() -> Int { 0 }
             with self.subTest(compiler=compiler):
                 self.invoke(project, compiler, mode)
 
+    def test_scoped_handles(self):
+        # DESIGN §15: a user @scoped type gets the rules of sqlite.Connection.
+        # Only its module can construct, unpack or retain it.
+        provider = '''@scoped
+pub opaque type Handle { RawHandle(Int) }
+pub fn with_handle(n: Int, @noescape body: fn(Handle) -> Result(a, String)) -> Result(a, String) {
+  let h = RawHandle(n)
+  let out = body(h)
+  let _ = close(h)
+  out
+}
+pub fn read(@borrow h: Handle) -> Int { case h { RawHandle(n) -> n } }
+pub fn name(@borrow h: Handle) -> String { "handle" }
+fn close(h: Handle) -> Handle { h }
+'''
+        head = '''import handle
+fn identity(x: a) -> a { x }
+fn apply(f: fn(fn(a) -> b) -> c, x: fn(a) -> b) -> c { f(x) }
+fn open(cb: fn(handle.Handle) -> Result(a, String)) -> Result(a, String) { handle.with_handle(1, cb) }
+fn count(h: handle.Handle) -> Result(Int, String) { Ok(handle.read(h)) }
+fn pass(cb: fn(a) -> b) -> Result(a, String) { Error("none") }
+'''
+        main = '\npub fn main() -> Int { 0 }\n'
+        bad = [
+            ('fn run() { handle.RawHandle(1) }', b'private declaration'),
+            ('fn run(h: handle.Handle) -> Int { case h { handle.RawHandle(n) -> n } }', b'private declaration'),
+            ('fn steal(h: handle.Handle) -> Result(handle.Handle, String) { Ok(h) }', b"'h' escapes through return"),
+            ('fn run() { use h <- handle.with_handle(1) Ok(fn() { handle.read(h) }) }', b"'h' escapes through return"),
+            ('fn run() { use h <- handle.with_handle(1) Ok(identity(h)) }', b"'h' escapes through identity"),
+            ('fn grab(h: handle.Handle) { Ok(h) } fn run() { handle.with_handle(1, grab) }', b"'h' escapes"),
+            ('fn run() { let f = fn(h) { Ok(h) } handle.with_handle(1, f) }', b'scoped callback must @borrow its scoped handle'),
+            ('fn run() { handle.with_handle(1, { fn(h) { Ok(h) } }) }', b"'h' escapes"),
+            ('fn run() { apply(open, fn(h) { Ok(h) }) }', b"'nested callback' must @borrow its scoped handle"),
+            ('fn run() { let g = case True { True -> pass False -> open } apply(g, fn(h) { Ok(h) }) }', b"'nested callback' must @borrow"),
+            ('fn run(@borrow a: handle.Handle) -> Bool { [a] == [a] }', b'equality is not defined'),
+        ]
+        good = '''fn run() -> Result(String, String) {
+  use _ <- result.try(handle.with_handle(1, count))
+  use _ <- result.try(open(count))
+  use _ <- result.try(apply(pass, fn(h) { Ok(h) }))
+  use h <- handle.with_handle(1)
+  let n = handle.read(h)
+  let s = handle.name(h)
+  let later = fn() { n }
+  Ok(s <> int.to_string(later()))
+}'''
+        # Even the provider can't hand its handle to a CPU worker.
+        workers = [
+            'pub fn run() { task.map([RawHandle(1)], fn(h) { 1 }) }',
+            'pub fn run() { task.map([[RawHandle(1)]], fn(h) { 1 }) }',
+            'pub fn run() { task.map([array.new(1, RawHandle(1))], fn(h) { 1 }) }',
+            'type Box { Box(Handle) } pub fn run() { task.map([Box(RawHandle(1))], fn(h) { 1 }) }',
+            'pub fn run() { task.map([1], fn(n) { RawHandle(n) }) }',
+            'pub fn run() { let h = RawHandle(1) task.scope(fn(s) { let t = task.start(s, fn() { let k = h 1 }) task.await(t) }) }',
+        ]
+        project = self.project()
+        (project / 'src/handle.fl').write_text(provider)
+        checks = [(FLINT, 'check'), (FRONT, '--check')]
+        for source, diagnostic in bad:
+            (project / 'src/main.fl').write_text(head + source + main)
+            for compiler, mode in checks:
+                with self.subTest(compiler=compiler, source=source):
+                    err = self.invoke(project, compiler, mode, status=1).stderr
+                    self.assertIn(b'main.fl:', err)
+                    self.assertIn(diagnostic, err)
+        (project / 'src/main.fl').write_text('import flint/int\nimport flint/result\n' + head + good + main)
+        for compiler, mode in checks:
+            with self.subTest(compiler=compiler, source=good):
+                self.invoke(project, compiler, mode)
+        (project / 'src/main.fl').write_text('import handle\n@native_only pub fn main() -> Int { let _ = handle.run() 0 }\n')
+        for source in workers:
+            (project / 'src/handle.fl').write_text('import flint/array\nimport flint/task\n' + provider + source + '\n')
+            for compiler, mode in checks:
+                with self.subTest(compiler=compiler, source=source):
+                    err = self.invoke(project, compiler, mode, status=1).stderr
+                    self.assertIn(b'handle.fl:', err)
+                    self.assertIn(b'shareable', err)
+        # Inspection prints a placeholder, as for any native handle.
+        (project / 'src/handle.fl').write_text('import flint/string\n' + provider +
+                                               'pub fn show() -> String { string.inspect(#(RawHandle(1), 2)) }\n')
+        (project / 'src/main.fl').write_text('import handle\nimport flint/io\npub fn main() { io.println(handle.show()) }\n')
+        cases = ((b'', 0, b'#(<opaque>, 2)\n', b''),)
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.build(compiler, project, 'probe', cases)
+
     def test_build_timings(self):
         project = self.project('examples/receipt')
         result = self.invoke(project, FRONT, '--build', '--timings')

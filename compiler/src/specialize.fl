@@ -148,6 +148,12 @@ fn schema_fields(fields: List(core.Ty), names: List(String), s: Schema, emit: fn
 fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), stack: List(core.Ty), depth: Int, s: Schema) -> Schema {
   case ds {
     [] -> unsupported_schema(s, "equality is not defined for this type")
+    // DESIGN §15: like a native handle, a @scoped type has no inspectable
+    // fields, even inside the module that defines it.
+    [syntax.Data(_, id, syntax.TypeInfo(_, _, _, True), _, _, _), ..rest] -> case id == name {
+      False -> variants(layout, owner, name, rest, stack, depth, s)
+      True -> unsupported_schema(s, "equality is not defined for native handles")
+    }
     [syntax.Data(_, id, _, vars, tags, _), ..rest] -> case id == name {
       False -> variants(layout, owner, name, rest, stack, depth, s)
       True -> case stack {
@@ -191,7 +197,6 @@ fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schem
         core.Con("Nil", []) -> append(s, "N")
         core.Con("flint/bit_array.BitArray", []) -> append(s, "Q")
         core.Con("flint/bytes.Bytes", _) -> append(s, case comparing { True -> "Y" False -> "X" })
-        core.Con("sqlite.Connection", _) | core.Con("sqlite.Statement", _) |
         core.Con("flint/writer.Writer", _) | core.Con("flint/task.Scope", _) | core.Con("flint/task.Handle", _) ->
           unsupported_schema(s, "equality is not defined for native handles")
         core.Fn(args, _) -> case comparing {

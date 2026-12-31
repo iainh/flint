@@ -93,6 +93,24 @@ class Formatter(unittest.TestCase):
                          'fn get() { let result: opt.Option(_) = value }\n')
         self.assertEqual(self.invoke(), [])
 
+    def test_scoped_attribute(self):
+        self.main.write_text('/// A  handle.\n@deprecated("use v2")\n@scoped\npub opaque type Handle{RawHandle(Int)}\n'
+                             '@scoped pub opaque type Other{RawOther(Int)}')
+        self.assertEqual(self.invoke(), ['src/main.fl'])
+        self.assertEqual(self.main.read_text(),
+                         '/// A  handle.\n@deprecated("use v2")\n@scoped\npub opaque type Handle { RawHandle(Int) }\n'
+                         '@scoped pub opaque type Other { RawOther(Int) }\n')
+        self.assertEqual(self.invoke(), [])
+        # The strict parse rejects @scoped anywhere but an opaque type.
+        for source in ['@scoped pub type Handle { RawHandle(Int) }', '@scoped pub fn f() { 1 }',
+                       '@scoped pub const n = 1', '@scoped pub type Handle = Int']:
+            with self.subTest(source=source):
+                self.main.write_text(source)
+                p = subprocess.run([FLINT, COMMAND], cwd=self.root, capture_output=True, text=True, timeout=30)
+                self.assertEqual(p.returncode, 1)
+                self.assertIn('@scoped requires an opaque type declaration', p.stderr)
+                self.assertEqual(self.main.read_text(), source)
+
     def test_labels_and_projections(self):
         self.main.write_text('fn pick(from pair){let Pair(x : ,..)=pair\n'
                              'Pair(..pair,x: #(x,1) . 0).x}')

@@ -27,13 +27,15 @@
 ///
 /// DESIGN §15: only this module can construct or inspect a handle. The
 /// runtime stores one pointer in its box; dropping the box never closes it.
-pub type Connection { RawConnection(Int) }
+@scoped
+pub opaque type Connection { RawConnection(Int) }
 
 /// A prepared SQLite statement handle lent by `with_statement`.
 ///
 /// DESIGN §15: only this module can construct or inspect a handle. Valid
 /// only inside the callback passed to `with_statement`.
-pub type Statement { RawStatement(Int) }
+@scoped
+pub opaque type Statement { RawStatement(Int) }
 
 /// Failure returned by SQLite operations and scoped resource cleanup.
 pub type Error {

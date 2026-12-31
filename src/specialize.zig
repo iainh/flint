@@ -846,11 +846,13 @@ const Check = struct {
     // element type. Visit each declaration once, but check the arguments
     // of every use, so Pair(Box(Int), Box(Statement)) cannot hide a handle.
     fn transferable(c: *Check, loc: Loc, t: Ty, seen: *std.StringHashMapUnmanaged(void)) Error!void {
-        for ([_]Str{ "fn", "0:sqlite.Connection", "0:sqlite.Statement", "0:flint/task.Scope", "0:flint/task.Handle" }) |unsafe| {
+        for ([_]Str{ "fn", "0:flint/task.Scope", "0:flint/task.Handle" }) |unsafe| {
             if (eq(t.name, unsafe)) return c.d.fail(loc, "worker data must be shareable; found {s}", .{t.displayName()});
         }
         for (t.args) |arg| try c.transferable(loc, arg, seen);
         const data = c.data.get(t.name) orelse return;
+        // DESIGN §15: a scoped handle is valid only on its provider's stack.
+        if (data.decl.scoped) return c.d.fail(loc, "worker data must be shareable; found {s}", .{t.displayName()});
         if ((try seen.getOrPut(c.a, t.name)).found_existing) return;
         for (data.decl.variants) |v| {
             const fields = c.scopes[data.mod].values.get(v.name).?.sig.args;
@@ -1021,7 +1023,7 @@ fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, dep
     }
     const data = c.data.get(t.name) orelse return if (equality) |loc| c.d.fail(loc, "equality is not defined for {s}", .{t.displayName()}) else w.writeByte('X');
     const path = c.mods[data.mod].path;
-    if (m.nativeHandle(path, data.decl.name)) {
+    if (m.nativeHandle(path, data.decl.name) or data.decl.scoped) {
         if (eq(path, "<flint/bit_array>")) return w.writeByte('Q');
         if (equality) |loc| {
             if (eq(path, "<flint/bytes>")) return w.writeByte('Y');

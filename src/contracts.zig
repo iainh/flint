@@ -132,7 +132,6 @@ pub fn checkChanged(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []c
     const a = arena.allocator();
     var functions: std.ArrayList(Function) = .empty;
     var globals: Globals = .{};
-    var sqlite_path: ?Str = null;
     for (modules, 0..) |*module, i| for (module.functions) |*source| {
         var f = source;
         // Each export has exactly one concrete instance. Its result tells us
@@ -159,7 +158,6 @@ pub fn checkChanged(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []c
         } });
     };
     for (functions.items) |*f| {
-        if (eq(f.module.name, "sqlite")) sqlite_path = f.module.path;
         if (f.task()) globals.uses_permits = true;
         const module = try globals.functions.getOrPut(a, f.module.name);
         if (!module.found_existing) module.value_ptr.* = .empty;
@@ -170,7 +168,7 @@ pub fn checkChanged(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []c
     for (functions.items) |*f| for (if (f.forwards()) &rows else rows[0..1]) |row| {
         if (f.reused) continue;
         if (f.task() and f.decl.body.data == .block and f.decl.body.data.block.len == 0) continue;
-        var frame: Frame = .{ .a = a, .d = d, .globals = &globals, .modules = modules, .sqlite_path = sqlite_path, .module = f.module };
+        var frame: Frame = .{ .a = a, .d = d, .globals = &globals, .modules = modules, .module = f.module };
         defer frame.locals.deinit(a);
         const decl = f.decl;
         for (decl.params) |p| {
@@ -228,8 +226,8 @@ const Value = struct {
     // a join or call boundary, check one witness of an unsafe erasure.
     field_conflict: ?Conflict = null,
 
-    fn erase(v: Value, d: *m.Diagnostic, loc: m.Loc, sqlite_path: ?Str) Error!void {
-        if (v.field_conflict orelse nested(sqlite_path, v.signature, null)) |bad| return bad.report(d, loc, "nested callback");
+    fn erase(v: Value, d: *m.Diagnostic, loc: m.Loc, modules: []const m.Module) Error!void {
+        if (v.field_conflict orelse nested(modules, v.signature, null)) |bad| return bad.report(d, loc, "nested callback");
     }
 
     fn independent(v: Value, d: *m.Diagnostic, loc: m.Loc, destination: Str) Error!void {
@@ -259,27 +257,54 @@ fn signature(a: std.mem.Allocator, loc: m.Loc, params: []const m.Param, result: 
     return .{ .loc = loc, .name = "fn", .args = args };
 }
 
-// The expected type of a use continuation comes from the provider's
-// declaration, so resolve unqualified handles in that file, not the caller.
-fn isHandle(sqlite_path: ?Str, t: m.TypeRef) bool {
-    if (eq(t.name, "sqlite.Connection") or eq(t.name, "sqlite.Statement") or eq(t.name, "0:sqlite.Connection") or eq(t.name, "0:sqlite.Statement")) return true;
-    if (!eq(t.name, "Connection") and !eq(t.name, "Statement")) return false;
-    return sqlite_path != null and eq(sqlite_path.?, t.loc.path);
+// DESIGN §15: return the module that defines a @scoped type, following
+// aliases. The expected type of a use continuation comes from the
+// provider's declaration, so resolve a name in the file that spells it.
+fn scopedOwner(modules: []const m.Module, t: m.TypeRef) ?Str {
+    var ref = t;
+    // Aliases cannot recur; the bound only keeps a malformed program finite.
+    for (0..64) |_| {
+        if (ref.name.len == 0 or eq(ref.name, "fn")) return null;
+        const module: Str, const member: Str = if (std.mem.startsWith(u8, ref.name, "0:")) names: {
+            const dot = std.mem.findScalar(u8, ref.name, '.') orelse return null;
+            break :names .{ ref.name[2..dot], ref.name[dot + 1 ..] };
+        } else names: {
+            const owner = for (modules) |*mod| {
+                if (eq(mod.path, ref.loc.path)) break mod;
+            } else return null;
+            if (std.mem.findScalar(u8, ref.name, '.') == null) for (owner.imports) |imp| for (imp.members) |item|
+                if (item.is_type and eq(item.alias, ref.name)) break :names .{ imp.name, item.name };
+            break :names qualified(owner, ref.name);
+        };
+        const decl = find: for (modules) |*mod| {
+            if (!eq(mod.name, module)) continue;
+            for (mod.types) |*decl| if (eq(decl.name, member)) break :find decl;
+            return null;
+        } else return null;
+        if (decl.scoped) return module;
+        ref = decl.alias orelse return null;
+    }
+    return null;
+}
+
+fn isHandle(modules: []const m.Module, t: m.TypeRef) bool {
+    return scopedOwner(modules, t) != null;
 }
 
 // Data can hold a handle at any depth. A callback that receives one is a
-// different contract, checked by its first input.
-fn holdsHandle(sqlite_path: ?Str, t: m.TypeRef) bool {
+// different contract, checked by its first input. The defining module is
+// the trusted provider of its own handles, so skip those.
+fn holdsHandle(modules: []const m.Module, t: m.TypeRef, provider: ?Str) bool {
     if (eq(t.name, "fn")) return false;
-    if (isHandle(sqlite_path, t)) return true;
-    for (t.args) |arg| if (holdsHandle(sqlite_path, arg)) return true;
+    if (scopedOwner(modules, t)) |owner| if (provider == null or !eq(owner, provider.?)) return true;
+    for (t.args) |arg| if (holdsHandle(modules, arg, provider)) return true;
     return false;
 }
 
 // A value of type fn(Handle) -> r has been checked to borrow its handle:
 // at its definition, its parameter carries a loan (DESIGN §15).
-fn borrows(sqlite_path: ?Str, ty: ?m.TypeRef) bool {
-    return if (input(ty, 0)) |arg| isHandle(sqlite_path, arg) else false;
+fn borrows(modules: []const m.Module, ty: ?m.TypeRef) bool {
+    return if (input(ty, 0)) |arg| isHandle(modules, arg) else false;
 }
 
 const Conflict = enum {
@@ -291,7 +316,7 @@ const Conflict = enum {
         return switch (self) {
             .placement => d.fail(loc, "'{s}' requires @native_only placement in a worker-safe context", .{name}),
             .suspension => d.fail(loc, "'{s}' may suspend in a @no_suspend context", .{name}),
-            .borrow => d.fail(loc, "'{s}' must @borrow its SQLite handle", .{name}),
+            .borrow => d.fail(loc, "'{s}' must @borrow its scoped handle", .{name}),
         };
     }
 };
@@ -301,7 +326,7 @@ const Conflict = enum {
 // it promises. Reverse the comparison at EACH input, never at a result.
 // Erasing fn(Handle) -> r to fn(a) -> r would let a caller supply a
 // callback that keeps the handle after its provider closes it.
-fn nested(sqlite_path: ?Str, actual: ?m.TypeRef, expected: ?m.TypeRef) ?Conflict {
+fn nested(modules: []const m.Module, actual: ?m.TypeRef, expected: ?m.TypeRef) ?Conflict {
     const left = if (actual) |t| t.args else &.{};
     const right = if (expected) |t| t.args else &.{};
     if (left.len != 0 and right.len != 0 and left.len != right.len) return null; // Arity belongs to specialization.
@@ -312,15 +337,15 @@ fn nested(sqlite_path: ?Str, actual: ?m.TypeRef, expected: ?m.TypeRef) ?Conflict
         if (x.signature == null and y.signature == null) continue;
         const from, const to = if (i + 1 == n) .{ x, y } else .{ y, x };
         if (from.effects.conflict(to.effects)) |bad| return bad;
-        if (borrows(sqlite_path, to.signature) and !borrows(sqlite_path, from.signature)) return .borrow;
-        if (nested(sqlite_path, from.signature, to.signature)) |bad| return bad;
+        if (borrows(modules, to.signature) and !borrows(modules, from.signature)) return .borrow;
+        if (nested(modules, from.signature, to.signature)) |bad| return bad;
     }
     return null;
 }
 
 // A case can select either function: intersect accepted inputs and union
 // possible results. Keep the same variance rule at every nested function.
-fn merge(a: std.mem.Allocator, sqlite_path: ?Str, x: ?m.TypeRef, y: ?m.TypeRef, union_effects: bool) Error!?m.TypeRef {
+fn merge(a: std.mem.Allocator, modules: []const m.Module, x: ?m.TypeRef, y: ?m.TypeRef, union_effects: bool) Error!?m.TypeRef {
     var t = x orelse y orelse return null;
     const left = if (x) |s| s.args else &.{};
     const right = if (y) |s| s.args else &.{};
@@ -333,13 +358,13 @@ fn merge(a: std.mem.Allocator, sqlite_path: ?Str, x: ?m.TypeRef, y: ?m.TypeRef, 
     for (args, 0..) |*arg, i| {
         const lhs = if (i < left.len) typed(left[i]).signature else null;
         const rhs = if (i < right.len) typed(right[i]).signature else null;
-        if (try merge(a, sqlite_path, lhs, rhs, if (i + 1 == args.len) union_effects else !union_effects)) |child| arg.* = child;
+        if (try merge(a, modules, lhs, rhs, if (i + 1 == args.len) union_effects else !union_effects)) |child| arg.* = child;
     }
     // A possible result borrows only if both do; a demand holds if either does.
-    const hx = borrows(sqlite_path, x);
-    const hy = borrows(sqlite_path, y);
+    const hx = borrows(modules, x);
+    const hy = borrows(modules, y);
     const want = if (union_effects) hx and hy else hx or hy;
-    if (args.len > 1 and want != isHandle(sqlite_path, args[0]))
+    if (args.len > 1 and want != isHandle(modules, args[0]))
         args[0] = if (!want) .{ .loc = args[0].loc, .name = "" } else if (hx) left[0] else right[0];
     t.args = args;
     return t;
@@ -350,7 +375,6 @@ const Frame = struct {
     d: *m.Diagnostic,
     globals: *const Globals,
     modules: []const m.Module,
-    sqlite_path: ?Str,
     module: *const m.Module,
     parent: ?*Frame = null,
     captured_loan: ?Str = null,
@@ -364,14 +388,14 @@ const Frame = struct {
     }
 
     fn handle(self: *Frame, t: m.TypeRef) bool {
-        return isHandle(self.sqlite_path, t);
+        return isHandle(self.modules, t);
     }
 
     // Outside the trusted provider, a parameter that holds a handle lends
     // it whether or not it says @borrow, so its body cannot retain it.
     fn lent(self: *Frame, f: *const Function, p: m.Param) bool {
         if (p.borrowed or p.noescape) return true;
-        return !eq(f.module.name, "sqlite") and p.ty != null and holdsHandle(self.sqlite_path, p.ty.?);
+        return p.ty != null and holdsHandle(self.modules, p.ty.?, f.module.name);
     }
 
     // DESIGN §§16–18: a signature proves the shape of immutable data, but
@@ -379,7 +403,7 @@ const Frame = struct {
     // declaration, checking every variant, including imported records.
     fn declaredValue(self: *Frame, ty: ?m.TypeRef) Error!Value {
         var v = typed(ty);
-        v.accepts_loan = borrows(self.sqlite_path, v.signature);
+        v.accepts_loan = borrows(self.modules, v.signature);
         if (ty == null or v.signature != null) return v;
         const Item = struct { ty: m.TypeRef, params: []const Str = &.{} };
         var work: std.ArrayList(Item) = .empty;
@@ -482,7 +506,7 @@ const Frame = struct {
         if (typed(result).signature == null) {
             if (value.effects.native) return self.d.fail(e.loc, "returning a native-only callback requires an explicit @native_only function type", .{});
             if (value.effects.placement) |s| s.restrict(e.loc, "returned callback", .placement);
-            try value.erase(self.d, e.loc, self.sqlite_path);
+            try value.erase(self.d, e.loc, self.modules);
         }
     }
 
@@ -490,9 +514,9 @@ const Frame = struct {
         const v = try self.eval(e, expected);
         if (expected) |t| if (eq(t.name, "fn")) {
             try v.effects.fits(self.d, e.loc, "callback", typed(t).effects);
-            if (nested(self.sqlite_path, v.signature, t)) |bad| return bad.report(self.d, e.loc, "nested callback");
+            if (nested(self.modules, v.signature, t)) |bad| return bad.report(self.d, e.loc, "nested callback");
             if (input(t, 0)) |arg| if (self.handle(arg) and !v.accepts_loan)
-                return self.d.fail(e.loc, "scoped callback must @borrow its SQLite handle", .{});
+                return self.d.fail(e.loc, "scoped callback must @borrow its scoped handle", .{});
         };
         return v;
     }
@@ -537,7 +561,7 @@ const Frame = struct {
                     } else {
                         if (branch.loan) |loan| joined.loan = loan;
                         try joined.effects.include(self.a, branch.effects);
-                        joined.signature = try merge(self.a, self.sqlite_path, joined.signature, branch.signature, true);
+                        joined.signature = try merge(self.a, self.modules, joined.signature, branch.signature, true);
                         joined.shareable = joined.shareable and branch.shareable;
                         joined.capture = try Signal.join(self.a, joined.capture, branch.capture);
                         joined.accepts_loan = joined.accepts_loan and branch.accepts_loan;
@@ -550,7 +574,7 @@ const Frame = struct {
                 return joined;
             },
             .lambda => |lambda| {
-                var child: Frame = .{ .a = self.a, .d = self.d, .globals = self.globals, .modules = self.modules, .sqlite_path = self.sqlite_path, .module = self.module, .parent = self };
+                var child: Frame = .{ .a = self.a, .d = self.d, .globals = self.globals, .modules = self.modules, .module = self.module, .parent = self };
                 defer child.locals.deinit(self.a);
                 var accepts = false;
                 const result = lambda.result orelse if (typed(expected).signature) |t| t.args[t.args.len - 1] else null;
@@ -561,7 +585,7 @@ const Frame = struct {
                     // A nested worker may capture the outer map item. Its
                     // concrete type is checked by specialize.transferable.
                     if (eq(ty.loc.path, "<flint/task>") and eq(ty.name, "a")) value.shareable = true;
-                    const borrowed = p.borrowed or holdsHandle(self.sqlite_path, ty);
+                    const borrowed = p.borrowed or holdsHandle(self.modules, ty, null);
                     if (borrowed or p.noescape) value.loan = p.name;
                     if (i == 0) accepts = borrowed;
                     try child.bind(p.name, value);
@@ -614,7 +638,10 @@ const Frame = struct {
                     for (self.modules) |mod| {
                         if (!eq(mod.name, module)) continue;
                         for (mod.types) |t| for (t.variants) |v| {
-                            if (eq(member, v.name)) box.field_types = v.fields;
+                            if (!eq(member, v.name)) continue;
+                            box.field_types = v.fields;
+                            // Even its provider can't hand a handle to a worker.
+                            if (t.scoped) box.shareable = false;
                         };
                         break;
                     }
@@ -626,7 +653,7 @@ const Frame = struct {
                         box.shareable = box.shareable and field.shareable;
                         box.capture = try Signal.join(self.a, box.capture, field.capture);
                         if (field.loan) |loan| box.loan = loan;
-                        box.field_conflict = box.field_conflict orelse field.field_conflict orelse nested(self.sqlite_path, field.signature, null);
+                        box.field_conflict = box.field_conflict orelse field.field_conflict orelse nested(self.modules, field.signature, null);
                         try box.effects.include(self.a, field.effects);
                     }
                     return box;
@@ -661,7 +688,7 @@ const Frame = struct {
                         if (v.effects.native) return self.d.fail(arg.loc, "cannot erase @native_only placement through '{s}'", .{call.name});
                         if (v.effects.placement) |s| s.restrict(arg.loc, call.name, .placement);
                     }
-                    if (conditional or typed(slot).signature == null) try v.erase(self.d, arg.loc, self.sqlite_path);
+                    if (conditional or typed(slot).signature == null) try v.erase(self.d, arg.loc, self.modules);
                     const lends = if (p) |param| self.lent(f.?, param) else i == 0 and slot != null and self.handle(slot.?);
                     if (!lends and !worker and !scope) try v.independent(self.d, arg.loc, call.name);
                 }
@@ -709,6 +736,20 @@ const Frame = struct {
     }
 };
 
+// A user-defined provider: only its own module is trusted with Handle.
+const handle_source =
+    \\@scoped
+    \\pub opaque type Handle { RawHandle(Int) }
+    \\pub fn with_handle(n: Int, @noescape body: fn(Handle) -> Result(a, String)) -> Result(a, String) {
+    \\  let h = RawHandle(n)
+    \\  let out = body(h)
+    \\  let closed = close(h)
+    \\  out
+    \\}
+    \\pub fn read(@borrow h: Handle) -> Int { case h { RawHandle(n) -> n } }
+    \\fn close(h: Handle) -> Handle { h }
+;
+
 fn expectContract(source: Str, diagnostic: ?Str) !void {
     const parse = @import("parser.zig").parse;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -722,6 +763,7 @@ fn expectContract(source: Str, diagnostic: ?Str) !void {
         try parse(a, &d, "flint/list", "<flint/list>", @embedFile("list.fl")),
         try parse(a, &d, "flint/result", "result.fl", @embedFile("result.fl")),
         try parse(a, &d, "flint/task", "<flint/task>", @embedFile("task.fl")),
+        try parse(a, &d, "handle", "handle.fl", handle_source),
     };
     if (diagnostic) |message| {
         try std.testing.expectError(error.InvalidProgram, check(a, &d, &modules, null));
@@ -824,6 +866,49 @@ test "SQLite handles cannot escape through unannotated parameters or erased call
     try expectContract(source ++ "@native_only @no_suspend fn run() { open(count) }", null);
     try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { use db <- sqlite.with_connection(path) count(db) }", null);
     try expectContract(source ++ "@native_only @no_suspend fn run(path: String) { let f = fn(db: sqlite.Connection) { count(db) } sqlite.with_connection(path, f) }", null);
+}
+
+test "user @scoped handles get the SQLite loan rules outside their module" {
+    const source =
+        \\import handle
+        \\import flint/task
+        \\fn identity(x: a) -> a { x }
+        \\fn apply(f: fn(fn(a) -> b) -> c, x: fn(a) -> b) -> c { f(x) }
+        \\fn open(cb: fn(handle.Handle) -> Result(a, String)) -> Result(a, String) { handle.with_handle(1, cb) }
+        \\fn count(h: handle.Handle) -> Result(Int, String) { Ok(handle.read(h)) }
+        \\fn pass(cb: fn(a) -> b) -> Result(a, String) { Error("none") }
+        \\
+    ;
+    try expectContract(source ++ "fn run() { use h <- handle.with_handle(1) Ok(handle.read(h)) }", null);
+    try expectContract(source ++ "fn run() { use h <- handle.with_handle(1) let copy = handle.read(h) Ok(fn() { copy }) }", null);
+    try expectContract(source ++ "fn run() { handle.with_handle(1, count) }", null);
+    try expectContract(source ++ "fn run() { open(count) }", null);
+    try expectContract(source ++ "fn run() { apply(pass, fn(h) { Ok(h) }) }", null);
+    try expectContract(source ++ "fn steal(h: handle.Handle) -> Result(handle.Handle, String) { Ok(h) }", "'h' escapes through return");
+    try expectContract(source ++ "fn run() { use h <- handle.with_handle(1) Ok(h) }", "'h' escapes through return");
+    try expectContract(source ++ "fn run() { use h <- handle.with_handle(1) Ok(fn() { handle.read(h) }) }", "'h' escapes");
+    try expectContract(source ++ "fn run() { use h <- handle.with_handle(1) Ok(identity(h)) }", "'h' escapes through identity");
+    try expectContract(source ++ "fn run() { let f = fn(h) { Ok(h) } handle.with_handle(1, f) }", "scoped callback must @borrow its scoped handle");
+    try expectContract(source ++ "fn run() { handle.with_handle(1, { fn(h) { Ok(h) } }) }", "'h' escapes");
+    try expectContract(source ++ "fn run() { apply(open, fn(h) { Ok(h) }) }", "'nested callback' must @borrow its scoped handle");
+    try expectContract(source ++ "fn run() { let g = case True { True -> pass False -> open } apply(g, fn(h) { Ok(h) }) }", "'nested callback' must @borrow");
+    try expectContract(source ++ "fn run() { let g = case True { True -> open False -> pass } apply(g, fn(h) { Ok(h) }) }", "'nested callback' must @borrow");
+    try expectContract(source ++ "fn run(@borrow h: handle.Handle) { task.map([1], fn(x) { let ignored = h x }) }", "shareable");
+    try expectContract(source ++ "fn run(hs: List(handle.Handle)) { task.map([1], fn(x) { let ignored = hs x }) }", "shareable");
+}
+
+test "@scoped applies only to opaque type declarations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = @import("parser.zig").parse;
+    for ([_]Str{ "@scoped pub type H { H(Int) }", "@scoped pub fn f() { 1 }", "@scoped pub const n = 1", "@scoped pub opaque type H = Int", "pub opaque type H { @scoped H(Int) }" }) |source| {
+        var d: m.Diagnostic = .{ .allocator = a };
+        try std.testing.expectError(error.InvalidProgram, parse(a, &d, "main", "main.fl", source));
+    }
+    var d: m.Diagnostic = .{ .allocator = a };
+    const ok = try parse(a, &d, "main", "main.fl", "/// A handle.\n@deprecated(\"old\")\n@scoped\npub opaque type H { H(Int) }");
+    try std.testing.expect(ok.types[0].scoped and ok.types[0].is_opaque and ok.types[0].deprecated != null);
 }
 
 test "check @noescape and @borrow where declared even without a caller" {

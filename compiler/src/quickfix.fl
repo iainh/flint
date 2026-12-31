@@ -37,7 +37,7 @@ fn member(m: syntax.Module, name: String, local: Bool) -> Bool {
     let fun = list.fold(functions, False, fn(found, f) { case f { syntax.Function(_, n, public, _, _, _, _) ->
       case n == name { True -> case local { True -> True False -> public } False -> found }
     } })
-    list.fold(data, fun, fn(found, d) { case d { syntax.Data(_, n, syntax.TypeInfo(public, hidden, _), _, variants, _) ->
+    list.fold(data, fun, fn(found, d) { case d { syntax.Data(_, n, syntax.TypeInfo(public, hidden, _, _), _, variants, _) ->
       case case local { True -> True False -> public } {
         False -> found
         True -> case n == name {
@@ -350,7 +350,7 @@ fn lookup_quick_ctor(ctx: Context, name: String, sub_pats: List(coverage.Shape),
               case acc {
                 Ok(_) -> acc
                 Error(_) -> case d {
-                  syntax.Data(_, _, syntax.TypeInfo(public, hidden, _), _, vs, _) if target == owner || public && !hidden -> {
+                  syntax.Data(_, _, syntax.TypeInfo(public, hidden, _, _), _, vs, _) if target == owner || public && !hidden -> {
                     let #(matched, variants, total) = list.fold(vs, #(-1, [], 0), fn(st, v) {
                       let #(hit, qvs, idx) = st
                       let syntax.Variant(_, vn, fields, _, _) = v

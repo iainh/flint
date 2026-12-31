@@ -591,8 +591,8 @@ fn variants(index: Index, ctx: Context, ret: core.Ty, public: Bool, items: List(
 
 fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions: List(syntax.Function), first: Bool) -> Result(Index, String) {
   case index { Index(data, values) -> case scope { Scope(owner, _) -> case types {
-    [syntax.Data(at, _, syntax.TypeInfo(False, True, _), _, _, _), ..] -> Error(issue(scope, at, "opaque types must be public"))
-    [syntax.Data(at, name, syntax.TypeInfo(public, hidden, status), vars, tags, alias), ..rest] -> {
+    [syntax.Data(at, _, syntax.TypeInfo(False, True, _, _), _, _, _), ..] -> Error(issue(scope, at, "opaque types must be public"))
+    [syntax.Data(at, name, syntax.TypeInfo(public, hidden, status, _), vars, tags, alias), ..rest] -> {
       let id = qualify(owner, name)
       let count = length(tags)
       use next <- result.try(case first {

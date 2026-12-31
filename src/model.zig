@@ -112,6 +112,8 @@ pub const TypeDecl = struct {
     internal: bool = false,
     docs: Str = "",
     is_opaque: bool = false,
+    // DESIGN §15: outside its module every value is a loan from a provider.
+    scoped: bool = false,
     deprecated: ?Str = null,
     // DESIGN §15: binding position determines which argument replaces each
     // variable, even when no constructor field mentions it.

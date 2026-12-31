@@ -181,6 +181,9 @@ int main(void) {{ return {name}() != {expected}; }}
             ('@export(c, "f") fn f() -> Int { 1 }', 'public'),
             ('@export(c, "f") pub fn f(x: String) -> Int { 1 }', 'parameters'),
             ('@export(c, "f") pub fn f() -> String { "x" }', 'return'),
+            # A C owner would outlive the provider of a scoped handle.
+            ('@scoped pub opaque type Context { Context(Int) }\n'
+             '@export(c, "make") pub fn make(x: Int) -> Context { Context(x) }', 'return'),
             ('@export(c, "f") pub fn f() -> Int { 1 }\n@export(c, "f") pub fn g() -> Int { 2 }', 'duplicate C export'),
         ]:
             with self.subTest(source=source):

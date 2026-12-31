@@ -222,7 +222,8 @@ pub type Deprecation { Current Deprecated(String) }
 // Public includes package-visible declarations. Internal excludes them
 // from the external API, not from imports within this single package.
 pub type Metadata { Metadata(docs: String, internal: Bool, deprecation: Deprecation) }
-pub type TypeInfo { TypeInfo(public: Bool, hidden: Bool, metadata: Metadata) }
+// DESIGN §15: outside its module, a scoped type is always a loan.
+pub type TypeInfo { TypeInfo(public: Bool, hidden: Bool, metadata: Metadata, scoped: Bool) }
 pub type Data { Data(Loc, String, TypeInfo, List(String), List(Variant), alias: Annotation) }
 pub type Variant { Variant(Loc, String, List(Ref), labels: List(String), metadata: Metadata) }
 pub type Function { Function(Loc, String, Bool, Attributes, List(Param), Annotation, Expr) }

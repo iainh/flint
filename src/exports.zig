@@ -44,11 +44,17 @@ fn imports(object: Str, name: Str) bool {
 // DESIGN §18: the C owner can retain a record, never a Flint stack loan.
 // Restrict this first ABI to a single nominal record of scalar fields. In
 // particular, a specialized closure or a SQLite handle can also look like
-// a one-variant box. Neither is a user-defined record we can hand to C.
-fn contextRecord(t: m.Type) bool {
+// a one-variant box. Neither is a user-defined record we can hand to C,
+// and a C owner would outlive the provider of a @scoped handle.
+fn contextRecord(modules: []const m.Module, t: m.Type) bool {
     if (t.variants.len != 1 or t.variants[0].len == 0) return false;
     if (std.mem.startsWith(u8, t.name, "0closures.") or std.mem.startsWith(u8, t.name, "flint/")) return false;
-    if (std.mem.eql(u8, t.name, "sqlite.Connection") or std.mem.eql(u8, t.name, "sqlite.Statement")) return false;
+    for (modules) |mod| for (mod.types) |decl| {
+        if (!decl.scoped or !std.mem.startsWith(u8, t.name, mod.name) or !std.mem.startsWith(u8, t.name[mod.name.len..], ".")) continue;
+        const rest = t.name[mod.name.len + 1 ..];
+        // Generic instances append a suffix that cannot occur in a name.
+        if (std.mem.startsWith(u8, rest, decl.name) and (rest.len == decl.name.len or !std.ascii.isAlphanumeric(rest[decl.name.len]) and rest[decl.name.len] != '_')) return false;
+    };
     for (t.variants[0]) |field| if (field != m.int and field != m.boolean) return false;
     return true;
 }
@@ -85,8 +91,8 @@ pub fn generate(d: *m.Diagnostic, project: Str, modules: []const m.Module, core:
         for (f.symbol) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return d.fail(decl.loc, "invalid module name for C export", .{});
         const args = f.blocks[0].params;
         const input = if (args.len == 1) f.values[args[0]] else m.nil;
-        const creates = input == m.int and contextRecord(core.types[f.result]);
-        const reads = f.result == m.int and contextRecord(core.types[input]);
+        const creates = input == m.int and contextRecord(modules, core.types[f.result]);
+        const reads = f.result == m.int and contextRecord(modules, core.types[input]);
         if (creates or reads) {
             const record = if (creates) f.result else input;
             if (context != null and context.? != record) return d.fail(decl.loc, "managed C exports must use the same context type", .{});

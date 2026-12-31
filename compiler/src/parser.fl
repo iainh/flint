@@ -171,13 +171,20 @@ fn declaration(ts: lexer.Cursor, name: String, tasks: List(syntax.Import), docs:
     }
     _ -> case types.attributes(ts, docs) {
       Error(e) -> Error(e)
-      Ok(syntax.Parsed(attrs, after)) -> {
+      Ok(syntax.Parsed(types.Declared(attrs, scoped), after)) -> {
         let public = syntax.text(after) == "pub"
         use _ <- result.try(case attrs.metadata.internal && !public {
           True -> Error(syntax.problem(ts, "@internal requires a public declaration"))
           False -> Ok(Nil)
         })
         let start = case public { True -> syntax.rest(after) False -> after }
+        // DESIGN §15: only the defining module can open, close or unpack a
+        // scoped handle, so its representation must already be hidden.
+        let plain = case attrs { syntax.Attributes(False, False, syntax.PrivateSymbol, _) -> True _ -> False }
+        use _ <- result.try(case scoped == 0 || plain && syntax.text(start) == "opaque" {
+          True -> Ok(Nil)
+          False -> Error(syntax.problem_at(scoped, "@scoped requires an opaque type declaration"))
+        })
         case syntax.text(start) {
           "const" | "type" | "opaque" -> case attrs {
             syntax.Attributes(False, False, syntax.PrivateSymbol, status) -> case syntax.text(start) {
@@ -185,7 +192,7 @@ fn declaration(ts: lexer.Cursor, name: String, tasks: List(syntax.Import), docs:
               keyword -> {
                 let hidden = keyword == "opaque"
                 use next <- result.try(syntax.expect(case hidden { True -> syntax.rest(start) False -> start }, "type"))
-                use parsed <- result.try(types.declaration(next, syntax.TypeInfo(public, hidden, status), docs))
+                use parsed <- result.try(types.declaration(next, syntax.TypeInfo(public, hidden, status, scoped != 0), docs))
                 case parsed { syntax.Parsed(item, tail) -> Ok(syntax.Parsed(Data(item), tail)) }
               }
             }

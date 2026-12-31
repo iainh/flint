@@ -12,11 +12,14 @@ fn invalid(ts: lexer.Cursor, target: String) -> syntax.Problem {
 }
 
 // src/parser.zig: attributes. Only a declaration can export a C symbol.
-pub fn attributes(ts: lexer.Cursor, docs: lexer.Docs) -> Result(syntax.Parsed(syntax.Attributes), syntax.Problem) {
-  annotations(ts, Ok(docs), False, False, syntax.PrivateSymbol, syntax.Metadata("", False, syntax.Current))
+// A declaration's @scoped keeps its location for the opaque type check;
+// position 0 means absent, since every token starts on line one or later.
+pub type Declared { Declared(attributes: syntax.Attributes, scoped: syntax.Loc) }
+pub fn attributes(ts: lexer.Cursor, docs: lexer.Docs) -> Result(syntax.Parsed(Declared), syntax.Problem) {
+  annotations(ts, Ok(docs), False, False, syntax.PrivateSymbol, syntax.Metadata("", False, syntax.Current), 0)
 }
 
-fn annotations(ts: lexer.Cursor, docs: Result(lexer.Docs, Nil), native: Bool, nosuspend: Bool, exports: syntax.Export, previous: syntax.Metadata) -> Result(syntax.Parsed(syntax.Attributes), syntax.Problem) {
+fn annotations(ts: lexer.Cursor, docs: Result(lexer.Docs, Nil), native: Bool, nosuspend: Bool, exports: syntax.Export, previous: syntax.Metadata, scoped: syntax.Loc) -> Result(syntax.Parsed(Declared), syntax.Problem) {
   let decl = case docs { Ok(_) -> True _ -> False }
   let status = case docs {
     Ok(d) -> syntax.Metadata(lexer.attached(d, ts, previous.docs), previous.internal, previous.deprecation)
@@ -29,15 +32,19 @@ fn annotations(ts: lexer.Cursor, docs: Result(lexer.Docs, Nil), native: Bool, no
       case syntax.peek(attr) {
         lexer.Token("name", "native_only", _, _, _) -> case native {
           True -> Error(invalid(attr, "function"))
-          False -> annotations(tail, docs, True, nosuspend, exports, status)
+          False -> annotations(tail, docs, True, nosuspend, exports, status, scoped)
         }
         lexer.Token("name", "no_suspend", _, _, _) -> case nosuspend {
           True -> Error(invalid(attr, "function"))
-          False -> annotations(tail, docs, native, True, exports, status)
+          False -> annotations(tail, docs, native, True, exports, status, scoped)
         }
         lexer.Token("name", "internal", _, _, _) -> case decl && !status.internal {
           False -> Error(invalid(attr, "function"))
-          True -> annotations(tail, docs, native, nosuspend, exports, syntax.Metadata(status.docs, True, status.deprecation))
+          True -> annotations(tail, docs, native, nosuspend, exports, syntax.Metadata(status.docs, True, status.deprecation), scoped)
+        }
+        lexer.Token("name", "scoped", _, _, _) -> case decl && scoped == 0 {
+          False -> Error(invalid(attr, "function"))
+          True -> annotations(tail, docs, native, nosuspend, exports, status, syntax.loc(ts))
         }
         lexer.Token("name", "deprecated", _, _, _) -> case decl && status.deprecation == syntax.Current {
           False -> Error(invalid(attr, "function"))
@@ -49,7 +56,7 @@ fn annotations(ts: lexer.Cursor, docs: Result(lexer.Docs, Nil), native: Bool, no
                 use parsed <- result.try(literal.string_value(message))
                 case parsed { syntax.Parsed(value, after) -> {
                   use rest <- result.try(syntax.expect_close(after, ")", "(", open, "annotation", "", syntax.NoStarter))
-                  annotations(rest, docs, native, nosuspend, exports, syntax.Metadata(status.docs, status.internal, syntax.Deprecated(value)))
+                  annotations(rest, docs, native, nosuspend, exports, syntax.Metadata(status.docs, status.internal, syntax.Deprecated(value)), scoped)
                 } }
               }
               _ -> Error(syntax.problem(message, "expected a deprecation message"))
@@ -70,7 +77,7 @@ fn annotations(ts: lexer.Cursor, docs: Result(lexer.Docs, Nil), native: Bool, no
                   Ok(syntax.Parsed(value, after)) -> {
                     let close = case syntax.text(after) { "," -> syntax.rest(after) _ -> after }
                     use rest <- result.try(syntax.expect_close(close, ")", "(", open, "annotation", "", syntax.NoStarter))
-                    annotations(rest, docs, native, nosuspend, syntax.Exported(value), status)
+                    annotations(rest, docs, native, nosuspend, syntax.Exported(value), status, scoped)
                   }
                 }
                 _ -> Error(syntax.problem(name, "expected an export name string"))
@@ -83,7 +90,7 @@ fn annotations(ts: lexer.Cursor, docs: Result(lexer.Docs, Nil), native: Bool, no
         _ -> Error(syntax.problem(attr, "expected a name"))
       }
     }
-    _ -> Ok(syntax.Parsed(syntax.Attributes(native, nosuspend, exports, status), ts))
+    _ -> Ok(syntax.Parsed(Declared(syntax.Attributes(native, nosuspend, exports, status), scoped), ts))
   }
 }
 
@@ -229,9 +236,9 @@ fn arguments(ts: lexer.Cursor, depth: Int, ctx: String, plural: String, item: fn
 // Parser.typeRef in src/parser.zig takes the location before attributes.
 // Keep the result separate from the arguments instead of appending it.
 fn callback(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Ref), syntax.Problem) {
-  case annotations(ts, Error(Nil), False, False, syntax.PrivateSymbol, syntax.Metadata("", False, syntax.Current)) {
+  case annotations(ts, Error(Nil), False, False, syntax.PrivateSymbol, syntax.Metadata("", False, syntax.Current), 0) {
     Error(e) -> Error(e)
-    Ok(syntax.Parsed(syntax.Attributes(native, nosuspend, _, _), keyword)) -> {
+    Ok(syntax.Parsed(Declared(syntax.Attributes(native, nosuspend, _, _), _), keyword)) -> {
       use open <- result.try(syntax.expect(keyword, "fn"))
       let lparen = syntax.loc(open)
       use start <- result.try(syntax.expect_in(open, "(", "function type"))
@@ -352,7 +359,7 @@ fn variants(ts: lexer.Cursor, open: syntax.Loc, acc: List(syntax.Variant), docs:
     lexer.Token(_, "@", _, _, _) -> {
       use parsed <- result.try(attributes(ts, docs))
       case parsed {
-        syntax.Parsed(syntax.Attributes(False, False, syntax.PrivateSymbol, status), tail) -> case status.internal {
+        syntax.Parsed(Declared(syntax.Attributes(False, False, syntax.PrivateSymbol, status), 0), tail) -> case status.internal {
           True -> Error(syntax.problem(tail, "invalid variant annotation"))
           False -> variant(tail, open, acc, status, docs)
         }

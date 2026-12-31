@@ -67,7 +67,8 @@ fn record(t: core.Ty, modules: List(syntax.Module), index: headers.Index) -> Boo
     core.Con(id, args), headers.Index(_, values) -> list.any(modules, fn(m) {
       let syntax.Module(owner, _, types, _, _) = m
       list.any(types, fn(d) { case d {
-        syntax.Data(_, name, _, vars, [syntax.Variant(_, tag, [_, ..], _, _)], _) ->
+        // A C owner would outlive the provider of a @scoped handle.
+        syntax.Data(_, name, syntax.TypeInfo(_, _, _, False), vars, [syntax.Variant(_, tag, [_, ..], _, _)], _) ->
           case headers.qualify(owner, name) == id {
             False -> False
             True -> case dict.get(values, headers.qualify(owner, tag)) {

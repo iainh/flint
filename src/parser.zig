@@ -287,12 +287,16 @@ const Declarations = struct {
         const public = try p.take("pub");
         // Internal declarations are public within this package, not private.
         if (attrs.internal) |loc| if (!public) return p.lexer.d.fail(loc, "@internal requires a public declaration", .{});
+        // DESIGN §15: only the defining module can open, close or unpack a
+        // scoped handle, so its representation must already be hidden.
+        if (attrs.scoped) |loc| if (fn_only or !p.at("opaque")) return p.lexer.d.fail(loc, "@scoped requires an opaque type declaration", .{});
         if (!fn_only and (p.at("opaque") or p.at("type"))) {
             const is_opaque = try p.take("opaque");
             try p.expect("type");
             var t = try p.typeDecl(public);
             if (is_opaque and t.alias != null) return p.lexer.d.fail(t.loc, "type aliases cannot be opaque", .{});
             t.is_opaque = is_opaque;
+            t.scoped = attrs.scoped != null;
             t.deprecated = attrs.deprecated;
             t.internal = attrs.internal != null;
             t.docs = attrs.docs;
@@ -630,7 +634,7 @@ const Parser = struct {
         return items.items;
     }
 
-    const Attributes = struct { native_only: bool = false, no_suspend: bool = false, export_name: ?Str = null, deprecated: ?Str = null, internal: ?Loc = null, docs: Str = "" };
+    const Attributes = struct { native_only: bool = false, no_suspend: bool = false, export_name: ?Str = null, deprecated: ?Str = null, internal: ?Loc = null, scoped: ?Loc = null, docs: Str = "" };
 
     // DESIGN §15 and the suspension and placement contracts apply to both
     // functions and callback slots. Only declarations can name a C export.
@@ -648,6 +652,8 @@ const Parser = struct {
                 attrs.no_suspend = true;
             } else if (declaration and eql(u8, attr.text, "internal") and attrs.internal == null) {
                 attrs.internal = start;
+            } else if (declaration and eql(u8, attr.text, "scoped") and attrs.scoped == null) {
+                attrs.scoped = start;
             } else if (declaration and eql(u8, attr.text, "deprecated") and attrs.deprecated == null) {
                 const open = p.tok.loc;
                 try p.expectIn("(", "annotation");
@@ -759,7 +765,7 @@ const Parser = struct {
         while (!p.at("}")) {
             if (p.tok.kind == .eof) return p.failClose(.none);
             const attrs = try p.attributes(true);
-            if (attrs.native_only or attrs.no_suspend or attrs.export_name != null or attrs.internal != null)
+            if (attrs.native_only or attrs.no_suspend or attrs.export_name != null or attrs.internal != null or attrs.scoped != null)
                 return p.lexer.d.fail(p.tok.loc, "invalid variant annotation", .{});
             const tag = try p.identifier();
             if (!std.ascii.isUpper(tag.text[0])) {

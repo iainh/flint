@@ -264,7 +264,7 @@ fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
 pub fn deprecations(modules: List(syntax.Module)) -> Dict(String, String) {
   list.fold(modules, dict.new(), fn(index, m) { case m { syntax.Module(owner, _, data, functions, _) -> {
     let types = list.fold(data, index, fn(acc, d) { case d {
-      syntax.Data(_, name, syntax.TypeInfo(_, _, status), _, tags, _) -> {
+      syntax.Data(_, name, syntax.TypeInfo(_, _, status, _), _, tags, _) -> {
         let next = case status.deprecation {
           syntax.Current -> acc
           syntax.Deprecated(message) -> dict.insert(acc, string.append(":", headers.qualify(owner, name)), message)

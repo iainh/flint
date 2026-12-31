@@ -244,8 +244,8 @@ fn check_rows(rows: List(Effects), env: Env, at: syntax.Loc, name: String, ps: L
   case rows {
     [] -> Ok(State(pure(), [], []))
     [row, ..tail] -> {
-      let trusted = case env { Env(_, owner, _, _, _) -> owner == "sqlite" }
-      let frame = parameters(env, ps, [], forwards, row, trusted == False)
+      let owner = case env { Env(_, owner, _, _, _) -> owner }
+      let frame = parameters(env, ps, [], forwards, row, owner)
       case check_body(frame, body, ret, []) {
         Error(e) -> Error(e)
         Ok(State(actual, _, refs)) -> case conflict(actual, row) {
@@ -292,7 +292,7 @@ fn compare(x: syntax.Annotation, y: syntax.Annotation) -> String {
     False -> ""
     True -> case conflict(effects(x), effects(y)) {
       "" -> case both(borrows(y), borrows(x) == False) {
-        True -> " must @borrow its SQLite handle"
+        True -> " must @borrow its scoped handle"
         False -> nested(x, y)
       }
       reason -> reason
@@ -475,15 +475,28 @@ fn definition(ds: List(syntax.Data), name: String) -> Result(syntax.Data, Nil) {
   }
 }
 
-// src/contracts.zig: isHandle, holdsHandle and borrows. contract() gives
-// each handle one canonical name, however its module was imported.
-fn handle(t: syntax.Ref) -> Bool {
-  case t { syntax.Named(_, "sqlite.Connection", _) | syntax.Named(_, "sqlite.Statement", _) -> True _ -> False }
+// src/contracts.zig: scopedOwner, holdsHandle and borrows. contract()
+// gives each @scoped type one canonical name, however its module was
+// imported: the marker, then the defining module and the type.
+fn scoped_name(m: String, id: String) -> String { string.append("scoped$", qualified(m, id)) }
+fn provider(t: syntax.Ref) -> Result(String, Nil) {
+  case t {
+    syntax.Named(_, name, _) -> case string.starts_with(name, "scoped$") {
+      True -> case string.split(string.drop_start(name, 7), ".") { [m, _] -> Ok(m) _ -> Error(Nil) }
+      False -> Error(Nil)
+    }
+    _ -> Error(Nil)
+  }
 }
+fn handle(t: syntax.Ref) -> Bool { result.is_ok(provider(t)) }
 // Data can hold a handle at any depth. A callback that receives one is a
-// different contract, checked by its first input.
-fn holds(t: syntax.Ref) -> Bool {
-  case t { syntax.Named(_, _, args) -> either(handle(t), list.any(args, holds)) _ -> False }
+// different contract, checked by its first input. The defining module is
+// the trusted provider of its own handles; "" trusts no module.
+fn holds(t: syntax.Ref, trusted: String) -> Bool {
+  case t {
+    syntax.Named(_, _, args) -> either(case provider(t) { Ok(m) -> m != trusted Error(_) -> False }, list.any(args, fn(a) { holds(a, trusted) }))
+    _ -> False
+  }
 }
 // A value of type fn(Handle) -> r has been checked to borrow its handle:
 // at its definition, its parameter carries a loan (DESIGN §15).
@@ -491,7 +504,7 @@ fn borrows(t: syntax.Annotation) -> Bool { case inputs(t) { [h, .._] -> handle(h
 // Outside the trusted provider, a parameter that holds a handle lends it
 // whether or not it says @borrow, so its body cannot retain it.
 fn lent(owner: String, p: syntax.Param) -> Bool {
-  case p { syntax.Param(_, _, b, n, hint, _) -> either(either(b, n), both(owner != "sqlite", holds(ref(hint)))) }
+  case p { syntax.Param(_, _, b, n, hint, _) -> either(either(b, n), holds(ref(hint), owner)) }
 }
 fn accepts(owner: String, ps: List(syntax.Param)) -> Bool {
   case ps { [p] -> lent(owner, p) _ -> False }
@@ -526,17 +539,16 @@ fn expand(scope: Home, t: syntax.Ref, vars: List(String), args: List(syntax.Ref)
       case syntax.type_argument(vars, args, name) {
         Ok(actual) -> actual
         Error(_) -> case member(owner, imports, name, True) {
-          Member("sqlite", "Connection") -> syntax.Named(at, "sqlite.Connection", [])
-          Member("sqlite", "Statement") -> syntax.Named(at, "sqlite.Statement", [])
           Member(m, id) -> case dict.get(modules, m) {
           Ok(syntax.Module(_, uses, ds, _, _)) -> case definition(ds, id) {
+            Ok(syntax.Data(_, _, syntax.TypeInfo(_, _, _, True), _, _, _)) -> syntax.Named(at, scoped_name(m, id), list.map(fields, child))
             Ok(syntax.Data(_, _, _, params, _, syntax.Explicit(rhs))) -> {
               let resolved = expand(Home(modules, m, uses), rhs, params, list.map(fields, child))
               case resolved {
                 syntax.Named(_, "Int", _) -> resolved
                 syntax.Named(_, "Float", _) -> resolved
                 syntax.Named(_, "Bool", _) -> resolved
-                syntax.Named(_, _, _) -> t
+                syntax.Named(_, _, _) -> case handle(resolved) { True -> resolved False -> t }
                 arrow -> arrow
               }
             }
@@ -558,7 +570,7 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
     [Item(_, _, _, syntax.Callback(_, _, _, _, _)), .._] -> Error(Nil)
     [Item(owner, imports, vars, syntax.Named(_, name, args)), ..tail] -> {
       let next = fields(owner, imports, vars, args, tail)
-      let known = case name {
+      let known = case string.starts_with(name, "scoped$") { True -> Error(Nil) False -> Ok(case name {
         "Int" -> True
         "Float" -> True
         "Bool" -> True
@@ -570,14 +582,13 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
         "Set" -> True
         "Array" -> True
         _ -> list.fold(vars, False, fn(found, id) { either(found, name == id) })
-      }
+      }) }
       case known {
-        True -> prove(modules, next, seen)
-        False -> case member(owner, imports, name, True) {
+        Error(_) -> Error(Nil)
+        Ok(True) -> prove(modules, next, seen)
+        Ok(False) -> case member(owner, imports, name, True) {
           Member("flint/dict", "Dict") | Member("flint/set", "Set") -> prove(modules, next, seen)
           Member("flint/task", id) -> case id { "Failure" -> prove(modules, next, seen) _ -> Error(Nil) }
-          Member("sqlite", "Connection") -> Error(Nil)
-          Member("sqlite", "Statement") -> Error(Nil)
           Member(m, id) -> {
             let k = qualified(m, id)
             case set.contains(seen, k) {
@@ -589,6 +600,8 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
                     "BitArray" | "UtfCodepoint" -> prove(modules, next, seen)
                     _ -> Error(Nil)
                   }
+                  // DESIGN §15: a scoped handle lives on its provider's stack.
+                  Ok(syntax.Data(_, _, syntax.TypeInfo(_, _, _, True), _, _, _)) -> Error(Nil)
                   Ok(syntax.Data(_, _, _, params, variants, alias)) -> {
                     let start = case alias { syntax.Inferred -> next syntax.Explicit(t) -> [Item(m, uses, params, t), ..next] }
                     let more = list.fold(variants, start, fn(acc, v) { case v { syntax.Variant(_, _, ts, _, _) -> fields(m, uses, params, ts, acc) } })
@@ -629,16 +642,16 @@ fn declared(env: Env, t: syntax.Annotation, e: Effects, loan: String) -> Value {
     Value(e, t, Indirect, loan, case safe { True -> Shareable False -> Unknown }, [], "", borrows(t))
   } }
 }
-// Outside sqlite, a parameter holding a handle carries a loan even
+// Outside its provider, a parameter holding a handle carries a loan even
 // without @borrow. Callers rely on that through lent and accepts.
-fn parameters(env: Env, ps: List(syntax.Param), ts: List(syntax.Ref), forwards: Bool, row: Effects, implicit: Bool) -> Env {
+fn parameters(env: Env, ps: List(syntax.Param), ts: List(syntax.Ref), forwards: Bool, row: Effects, trusted: String) -> Env {
   case ps {
     [] -> env
     [syntax.Param(_, name, borrowed, noescape, hint, _), ..tail] -> {
       let t = prefer(hint, first(ts))
       let e = case both(forwards, noescape) { True -> row False -> effects(t) }
-      let loan = case either(either(borrowed, noescape), both(implicit, holds(ref(t)))) { True -> name False -> "" }
-      parameters(bind(env, name, declared(env, t, e, loan)), tail, rest(ts), forwards, row, implicit)
+      let loan = case either(either(borrowed, noescape), holds(ref(t), trusted)) { True -> name False -> "" }
+      parameters(bind(env, name, declared(env, t, e, loan)), tail, rest(ts), forwards, row, trusted)
     }
   }
 }
@@ -685,7 +698,7 @@ fn expr(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
       Ok(Eval(Value(actual, t, _, _, _, _, _, borrowing), _)) -> case conflict(actual, effects(expected)) {
         "" -> case nested(t, expected) {
           "" -> case both(borrows(expected), borrowing == False) {
-            True -> Error(diagnostic(env, syntax.expr_loc(e), "scoped callback must @borrow its SQLite handle"))
+            True -> Error(diagnostic(env, syntax.expr_loc(e), "scoped callback must @borrow its scoped handle"))
             False -> value
           }
           bad -> Error(diagnostic(env, syntax.expr_loc(e), nested_error(bad)))
@@ -728,12 +741,12 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
       let ts = inputs(expected)
       let ps = parameters_in(home(env), params)
       let result_type = prefer(contract(home(env), ret), output(expected))
-      let child = parameters(Env(w, m, imports, depth + 1, locals), ps, ts, False, pure(), True)
+      let child = parameters(Env(w, m, imports, depth + 1, locals), ps, ts, False, pure(), "")
       case state { State(outer, captures, refs) -> case check_body(child, body, result_type, refs) {
         Error(msg) -> Error(msg)
         Ok(State(run, cs, all_refs)) -> {
           let sig = signature(ps, ts, result_type)
-          let borrowing = case ps { [syntax.Param(_, _, b, _, hint, _), .._] -> either(b, holds(ref(prefer(hint, first(ts))))) [] -> False }
+          let borrowing = case ps { [syntax.Param(_, _, b, _, hint, _), .._] -> either(b, holds(ref(prefer(hint, first(ts))), "")) [] -> False }
           Ok(close(cs, depth, Value(run, sig, Indirect, "", Shareable, [], "", borrowing), State(outer, captures, all_refs)))
         }
       } }
@@ -888,17 +901,31 @@ fn field_names(env: Env, name: String) -> List(String) {
   } }
 }
 
+// Even its provider can't hand a @scoped handle to a worker.
+fn scoped_constructor(env: Env, name: String) -> Bool {
+  case env { Env(World(_, modules, _, _), owner, imports, _, _) -> case member(owner, imports, name, False) {
+    Member(m, id) -> case dict.get(modules, m) {
+      Error(_) -> False
+      Ok(syntax.Module(_, _, data, _, _)) -> list.any(data, fn(d) { case d {
+        syntax.Data(_, _, syntax.TypeInfo(_, _, _, True), _, tags, _) -> list.any(tags, fn(v) { case v { syntax.Variant(_, n, _, _, _) -> n == id } })
+        _ -> False
+      } })
+    }
+  } }
+}
+
 fn constructor_args(env: Env, name: String, args: List(syntax.Expr), state: State) -> Result(Eval, String) {
   let names = case string.find(name, "$") { Ok(_) -> [] _ -> field_names(env, name) }
+  let box = case scoped_constructor(env, name) { True -> plain(pure(), Unknown) False -> scalar() }
   case args {
     [syntax.Call(at, "spread$", [base]), ..changes] -> {
       use ordered <- result.try(labels.update(at, changes, names))
       use checked <- result.try(expr(env, base, syntax.Inferred, state))
-      case checked { Eval(v, next) -> construct(env, ordered, names, next, scalar(), v, 0) }
+      case checked { Eval(v, next) -> construct(env, ordered, names, next, box, v, 0) }
     }
     _ -> {
       use ordered <- result.try(case labels.labelled(args) { True -> labels.arguments(args, names) False -> Ok(args) })
-      construct(env, ordered, names, state, scalar(), scalar(), 0)
+      construct(env, ordered, names, state, box, scalar(), 0)
     }
   }
 }

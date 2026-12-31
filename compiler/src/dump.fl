@@ -161,7 +161,7 @@ fn variant(w: writer.Writer, v: syntax.Variant) -> writer.Writer {
 
 fn data(w: writer.Writer, t: syntax.Data) -> writer.Writer {
   case t {
-    syntax.Data(loc, name, syntax.TypeInfo(public, _, _), params, variants, alias) -> {
+    syntax.Data(loc, name, syntax.TypeInfo(public, _, _, _), params, variants, alias) -> {
       let head = start(w, "type", loc, name) |> flag("pub", public)
       let out = list.fold(params, head, fn(acc, p) { close(record(acc, "type_param", 0, 0, p)) })
       close(list.fold(variants, annotation(out, alias), variant))

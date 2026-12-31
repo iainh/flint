@@ -125,7 +125,7 @@ fn members(m: syntax.Module, local: Bool) -> List(Member) {
       let visible = case local { True -> True False -> public }
       case visible { True -> [Member(name, Function(ps, ret), attrs.metadata.docs), ..acc] False -> acc }
     } } })
-    list.fold(data, values, fn(acc, d) { case d { syntax.Data(_, ty, syntax.TypeInfo(public, hidden, meta), vars, all, _) -> {
+    list.fold(data, values, fn(acc, d) { case d { syntax.Data(_, ty, syntax.TypeInfo(public, hidden, meta, _), vars, all, _) -> {
       let variants = case local || !hidden { True -> all False -> [] }
       let visible = case local { True -> True False -> public }
       case visible {
