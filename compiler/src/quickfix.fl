@@ -119,7 +119,7 @@ fn unused(ctx: Context, used: Set(String), a: Int, b: Int, acc: List(String)) ->
       // Require an exact import prefix: never delete comments, another
       // declaration on the same line, or a multi-line module path.
       let prefix = string.append("import ", target)
-      let start = actions.offset(text, syntax.line(at) - 1, 0)
+      let start = spans.offset(text, syntax.line(at) - 1, 0)
       let size = string.byte_length(prefix)
       let remove = case set.contains(used, alias) { True -> False False -> overlaps(a, b, start, start + size) }
       case remove {
@@ -549,13 +549,13 @@ fn visit(q: Query, acc: List(String), e: syntax.Expr, result: String) -> List(St
 
 pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, file: String, text: String, selection: spans.Span, stdlib: List(syntax.Module)) -> List(String) {
   let docs = editor.documents(cache)
-  let sites = list.fold(files, [], fn(acc, f) { case f { navigation.File(id, _, xs, _) -> case id == uri { True -> xs False -> acc } } })
+  let sites = list.fold(files, [], fn(acc, f) { case f { navigation.File(id, _, xs, _, _) -> case id == uri { True -> xs False -> acc } } })
   list.fold(docs, [], fn(acc, doc) { case doc { editor.Document(path_name, _, m) -> case path_name == file {
     False -> acc
     True -> case selection { spans.Span(a, b, c, d) -> {
       let modules = list.fold(docs, stdlib, fn(xs, item) { case item { editor.Document(_, _, tree) -> [tree, ..xs] } })
       let ctx = Context(uri, text, m, modules, sites)
-      let range = Selection(actions.offset(text, a, b), actions.offset(text, c, d), dict.new())
+      let range = Selection(spans.offset(text, a, b), spans.offset(text, c, d), dict.new())
       let state = scan(ctx, lexer.scan(bytes.from_string(text)), Scan(range, set.new(), []))
       case state { Scan(Selection(start, end, selected), used, items) -> case m { syntax.Module(_, _, data, functions, _) -> {
         let q = Query(ctx, selected)

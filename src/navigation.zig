@@ -43,8 +43,14 @@ pub const Symbol = struct {
     public: bool = false,
     parent: ?*Symbol = null,
 };
-pub const Occurrence = struct { symbol: *Symbol, location: Location, caller: ?*Symbol = null, declaration: bool = false, aliased: bool = false, ownership: ?enum { borrow, retain, transfer } = null, scope: ?*Symbol = null };
+pub const Occurrence = struct { symbol: *Symbol, location: Location, caller: ?*Symbol = null, declaration: bool = false, aliased: bool = false, shorthand_end: ?Position = null, ownership: ?enum { borrow, retain, transfer } = null, scope: ?*Symbol = null };
 const Token = struct { text: Str, start: usize, range: Range, close: ?usize = null };
+
+fn shorthandEnd(tokens: []const Token, i: usize) ?Position {
+    if (i + 2 < tokens.len and eq(tokens[i + 1].text, ":") and (eq(tokens[i + 2].text, ",") or eq(tokens[i + 2].text, ")")))
+        return tokens[i + 1].range.end;
+    return null;
+}
 
 fn span(line: usize, col: usize, len: usize) Range {
     return .{ .start = .{ .line = line, .character = col }, .end = .{ .line = line, .character = col + len } };
@@ -259,6 +265,7 @@ pub const File = struct {
             if (kind == .function and ty == null) detail = try fmt(idx.a, "{s} -> {s}", .{ detail, t });
         }
         const s = try idx.add(.{ .name = name, .module = file.mod.name, .kind = kind, .detail = detail, .ty = inferred, .extent = extent, .location = .{ .uri = file.uri, .range = r }, .external = file.external });
+        if (kind == .variable) idx.occurrences.items[idx.occurrences.items.len - 1].shorthand_end = shorthandEnd(tokens, at_name);
         if (kind == .type) try file.types.put(idx.a, name, s) else if (kind != .variable) try file.values.put(idx.a, name, s);
         return s;
     }
@@ -298,6 +305,7 @@ const Walk = struct {
                 const local = w.locals.items[j];
                 if (!eq(local.name, name)) continue;
                 try w.record(local, tokens[i].range, false);
+                w.idx.occurrences.items[w.idx.occurrences.items.len - 1].shorthand_end = shorthandEnd(tokens, i);
                 const ty = local.ty orelse return;
                 if (!specialize.managed(w.idx.inferred, local.name)) return;
                 const uses = w.idx.occurrences.items;
@@ -346,13 +354,29 @@ const Walk = struct {
         }
     }
 
-    fn pattern(w: *Walk, p: m.Pattern) !void {
+    fn pattern(w: *Walk, p: m.Pattern, base: ?usize) !void {
         switch (p.data) {
-            .name => |n| if (std.ascii.isUpper(n[0]) or std.mem.findScalar(u8, n, '.') != null) try w.use(p.loc, n, .value) else try w.bind(p.loc, n, null),
+            .name => |n| {
+                if (std.ascii.isUpper(n[0]) or std.mem.findScalar(u8, n, '.') != null) {
+                    try w.use(p.loc, n, .value);
+                    return;
+                }
+                if (eq(n, "_")) return;
+                for (w.locals.items[base orelse w.locals.items.len ..]) |existing| {
+                    if (!eq(existing.name, n)) continue;
+                    const i = w.file.at(p.loc) orelse return;
+                    const tokens = w.file.tokens.items;
+                    if (i >= tokens.len or !eq(tokens[i].text, n)) return;
+                    try w.record(existing, tokens[i].range, false);
+                    w.idx.occurrences.items[w.idx.occurrences.items.len - 1].shorthand_end = shorthandEnd(tokens, i);
+                    return;
+                }
+                try w.bind(p.loc, n, null);
+            },
             .constructor => |k| {
                 if (k.bit_size) |size| try w.expr(size);
                 try w.use(p.loc, k.name, .value);
-                for (k.args) |arg| try w.pattern(arg);
+                for (k.args) |arg| try w.pattern(arg, base);
             },
             else => {},
         }
@@ -400,8 +424,13 @@ const Walk = struct {
                 const outer = w.region;
                 w.region = base;
                 defer w.region = outer;
-                for (x.arms) |arm| {
-                    try w.pattern(arm.pattern);
+                var idx_arm: usize = 0;
+                while (idx_arm < x.arms.len) {
+                    const arm = x.arms[idx_arm];
+                    try w.pattern(arm.pattern, null);
+                    idx_arm += 1;
+                    while (idx_arm < x.arms.len and x.arms[idx_arm].body == arm.body) : (idx_arm += 1)
+                        try w.pattern(x.arms[idx_arm].pattern, base);
                     try w.expr(arm.body);
                     w.locals.shrinkRetainingCapacity(base);
                 }

@@ -1254,6 +1254,86 @@ class LanguageServer(unittest.TestCase):
         self.assertFalse(main.exists())
         self.assertEqual(manifest.read_text(), 'name = "probe"\n')
 
+    def test_aliases_labels_and_patterns(self):
+        dep = self.src / 'dep.fl'
+        dep_src = (
+            'pub type Cents = Int\n'
+            'pub type Box { Box(value: Cents, tag: String) Empty }\n'
+            'pub fn add_fee(amount base: Cents, fee extra: Cents) -> Cents { base + extra }\n'
+        )
+        dep.write_text(dep_src)
+        main = self.src / 'main.fl'
+        main_src = (
+            'import dep.{type Cents as Money, type Box as Crate, Box as MakeBox, add_fee as with_fee} as d\n'
+            'pub fn work(item: Crate, limit: Money) -> Int {\n'
+            '  let amount = 10\n'
+            '  let fee = 2\n'
+            '  let total = with_fee(amount: // keep this comment\n'
+            '    , fee: fee)\n'
+            '  let updated = case item {\n'
+            '    MakeBox(value: v, tag:) as whole if v > limit -> {\n'
+            '      let copy = d.Box(..whole, value: v + total)\n'
+            '      copy.value\n'
+            '    }\n'
+            '    MakeBox(value: v, ..) -> v\n'
+            '    d.Empty -> 0\n'
+            '  }\n'
+            '  let #(left, right) = #(updated, total)\n'
+            '  let bits = case <<4:8, 1, 2, 3, 4>> {\n'
+            '    <<len:8, _body:bytes-size(len)>> -> len\n'
+            '    _ -> 0\n'
+            '  }\n'
+            '  left + right + bits\n'
+            '}\n'
+            'pub fn alt(x: Result(Int, Int)) -> Int {\n'
+            '  case x {\n'
+            '    Ok(item) | Error(item) -> item + 1\n'
+            '  }\n'
+            '}\n'
+            'pub fn main() -> Int { alt(Ok(1)) }\n'
+        )
+        self.open(main, 1, main_src)
+        self.diagnostics(main, 1)
+        self.open(dep, 1, dep_src)
+        self.diagnostics(dep, 1)
+
+        # Navigation and completion across module and selective aliases.
+        self.assertEqual(self.definition(main, token(main_src, 'Money', 1)), (dep.as_uri(), token(dep_src, 'Cents')))
+        self.assertEqual(self.definition(main, token(main_src, 'with_fee', 1)), (dep.as_uri(), token(dep_src, 'add_fee')))
+        self.assertEqual(self.definition(main, token(main_src, 'MakeBox', 1)), (dep.as_uri(), token(dep_src, 'Box', 1)))
+        items = {item['label'] for item in self.request(
+            'textDocument/completion', textDocument={'uri': main.as_uri()}, position=token(main_src, 'with_fee', 1)['start'])}
+        self.assertTrue({'Money', 'Crate', 'MakeBox', 'with_fee', 'd'}.issubset(items), items)
+
+        # Renaming a selectively aliased function updates the import list only.
+        self.assertIsNone(self.at('prepareRename', main, token(main_src, 'with_fee', 1)))
+        renamed_fn = self.at('rename', dep, token(dep_src, 'add_fee'), newName='plus_fee')['changes']
+        self.assertEqual(renamed_fn[dep.as_uri()], [{'range': token(dep_src, 'add_fee'), 'newText': 'plus_fee'}])
+        self.assertEqual(renamed_fn[main.as_uri()], [{'range': token(main_src, 'add_fee'), 'newText': 'plus_fee'}])
+
+        # Renaming locals used in shorthand calls or patterns expands the label.
+        amt_edits = self.at('rename', main, token(main_src, 'amount', 0), newName='base_amt')['changes'][main.as_uri()]
+        amt_end = token(main_src, 'amount:')['end']
+        self.assertIn({'range': {'start': amt_end, 'end': amt_end}, 'newText': ' base_amt'}, amt_edits)
+        tag_edits = self.at('rename', main, token(main_src, 'tag', 0), newName='label_val')['changes'][main.as_uri()]
+        tag_end = token(main_src, 'tag:')['end']
+        self.assertEqual(tag_edits, [{'range': {'start': tag_end, 'end': tag_end}, 'newText': ' label_val'}])
+
+        # Alternative patterns share one binding across branches and body.
+        alt_sites = [token(main_src, 'item', i) for i in (2, 3, 4)]
+        alt_edits = self.at('rename', main, alt_sites[0], newName='num')['changes'][main.as_uri()]
+        self.assertCountEqual(alt_edits, [{'range': span, 'newText': 'num'} for span in alt_sites])
+        alt_refs = self.at('references', main, alt_sites[2], context={'includeDeclaration': True})
+        self.assertCountEqual([r['range'] for r in alt_refs], alt_sites)
+
+        # Bit-array length binding and record-update constructor hover.
+        len_sites = [token(main_src, 'len', i) for i in (0, 1, 2)]
+        len_edits = self.at('rename', main, len_sites[0], newName='size_n')['changes'][main.as_uri()]
+        self.assertCountEqual(len_edits, [{'range': span, 'newText': 'size_n'} for span in len_sites])
+        box_hover = self.at('hover', main, token(main_src, 'Box', 4))
+        self.assertIn('Box', box_hover['contents']['value'])
+        self.assertNotIn('String', box_hover['contents']['value'].split('(')[0])
+
     def test_library(self):
         api = self.src / 'api.fl'
         good = '@export(c, "negative") pub fn below(n: Int) -> Bool { n < 0 }\n'

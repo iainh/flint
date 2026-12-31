@@ -17,29 +17,6 @@ pub fn make(title: String, kind: String, uri: String, edits: List(Edit)) -> Stri
     json.quote(uri), ":", lsp_query.array(changes), "}}}"])
 }
 
-pub fn offset(text: String, line: Int, col: Int) -> Int {
-  case line < 0 { True -> -1 False -> case col < 0 { True -> -1 False -> seek(bytes.from_string(text), 0, line, col) } }
-}
-
-fn seek(data: bytes.Bytes, i: Int, lines: Int, units: Int) -> Int {
-  case lines {
-    0 -> case units {
-      0 -> i
-      _ -> case bytes.decode(data, i) {
-        Ok(bytes.Rune(10, _)) -> -1
-        Ok(bytes.Rune(13, _)) -> -1
-        Ok(bytes.Rune(r, next)) -> seek(data, next, 0, units - case r > 65535 { True -> 2 False -> 1 })
-        _ -> -1
-      }
-    }
-    _ -> case bytes.get_or(data, i, -1) {
-      -1 -> -1
-      10 -> seek(data, i + 1, lines - 1, units)
-      _ -> seek(data, i + 1, lines, units)
-    }
-  }
-}
-
 fn point(data: bytes.Bytes, i: Int, end: Int, line: Int, col: Int) -> spans.Span {
   case i >= end {
     True -> spans.Span(line, col, line, col)

@@ -35,8 +35,8 @@ pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, f
   let b = lsp_query.number(json.get(from, "character"))
   let c = lsp_query.number(json.get(to, "line"))
   let d = lsp_query.number(json.get(to, "character"))
-  let start = actions.offset(text, a, b)
-  let end = actions.offset(text, c, d)
+  let start = spans.offset(text, a, b)
+  let end = spans.offset(text, c, d)
   let valid = case start >= 0 { True -> end >= start False -> False }
   case valid {
     False -> "[]"
@@ -83,7 +83,7 @@ fn concrete(t: core.Ty) -> String {
 }
 
 fn annotation(files: List(navigation.File), uri: String, text: String, line: Int, col: Int, edits: List(String)) -> List(String) {
-  list.fold(files, edits, fn(acc, f) { case f { navigation.File(path, _, sites, _) -> case path == uri {
+  list.fold(files, edits, fn(acc, f) { case f { navigation.File(path, _, sites, _, _) -> case path == uri {
     False -> acc
     True -> list.fold(sites, acc, fn(xs, site) { case site {
       navigation.Site(_, spans.Span(l, a, _, b), navigation.Definition(_, kind, _, _, inferred), t, _) -> {
@@ -91,7 +91,7 @@ fn annotation(files: List(navigation.File), uri: String, text: String, line: Int
         case hit {
           False -> xs
           True -> {
-            let end = actions.offset(text, l, b)
+            let end = spans.offset(text, l, b)
             let info = case kind {
               12 -> case t { core.Fn(_, ret) -> concrete(ret) _ -> "" }
               13 -> case inferred { True -> concrete(t) False -> "" }

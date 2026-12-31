@@ -10,8 +10,8 @@
       "end": "\"",
       "patterns": [{ "name": "constant.character.escape.flint", "match": "\\\\(?:[nrt\"\\\\]|u\\{[0-9a-fA-F]{1,6}\\})" }]
     },
-    { "name": "storage.modifier.flint", "match": "@(?:borrow|noescape|no_suspend|native_only|export|deprecated|internal)\\b" },
-    { "name": "keyword.control.flint", "match": "\\b(?:import|as|pub|opaque|type|const|fn|let|assert|panic|todo|case|use|unsafe)\\b" },
+    { "name": "storage.modifier.flint", "match": "@(?:borrow|noescape|no_suspend|native_only|export|deprecated|internal|scoped)\\b" },
+    { "name": "keyword.control.flint", "match": "\\b(?:import|as|pub|opaque|type|const|fn|let|assert|panic|todo|case|if|echo|use|unsafe)\\b" },
     { "name": "keyword.control.flint", "match": "\\btask\\.(?:all|try_all)(?=\\s*\\{)" },
     { "name": "constant.numeric.float.flint", "match": "\\b[0-9](?:_?[0-9])*\\.(?:_?[0-9])*(?:e-?(?:_?[0-9])+)?" },
     { "name": "constant.numeric.integer.flint", "match": "\\b(?:0[bB](?:_?[01])+|0[oO](?:_?[0-7])+|0[xX](?:_?[0-9a-fA-F])+|[0-9](?:_?[0-9])*)\\b" },
@@ -35,7 +35,7 @@
         { "include": "$self" }
       ]
     },
-    { "name": "keyword.operator.flint", "match": "->|<-|\\|>|\\.\\.|[<>]=?\\.|[-+*/]\\.|[!=<>]=|[-+*/%=<>]" }
+    { "name": "keyword.operator.flint", "match": "->|<-|\\|>|\\.\\.|<>|&&|\\|\\||[<>]=?\\.|[-+*/]\\.|[!=<>]=|[-+*/%=<>!]" }
   ],
   "repository": {
     "parentheses": {

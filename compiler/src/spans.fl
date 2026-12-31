@@ -8,10 +8,37 @@ import syntax
 // Source locations are one-based scalar positions. Convert once when a
 // site enters the index. Identifiers and punctuation are ASCII.
 pub type Span { Span(Int, Int, Int, Int) }
-pub type Layout { Layout(Dict(Int, String), Dict(Int, syntax.Loc), Dict(Int, Span), List(Span)) }
+pub type Layout { Layout(Dict(Int, String), Dict(Int, syntax.Loc), Dict(Int, Span), List(Span), Dict(Int, Span)) }
+
+pub fn span_key(s: Span) -> Int {
+  case s { Span(l, c, _, _) -> syntax.position(l, c) }
+}
 
 pub fn key_at(at: syntax.Loc) -> Int {
   at
+}
+
+pub fn offset(text: String, line: Int, col: Int) -> Int {
+  case line < 0 { True -> -1 False -> case col < 0 { True -> -1 False -> seek(bytes.from_string(text), 0, line, col) } }
+}
+
+fn seek(data: bytes.Bytes, i: Int, lines: Int, units: Int) -> Int {
+  case lines {
+    0 -> case units {
+      0 -> i
+      _ -> case bytes.decode(data, i) {
+        Ok(bytes.Rune(10, _)) -> -1
+        Ok(bytes.Rune(13, _)) -> -1
+        Ok(bytes.Rune(r, next)) -> seek(data, next, 0, units - case r > 65535 { True -> 2 False -> 1 })
+        _ -> -1
+      }
+    }
+    _ -> case bytes.get_or(data, i, -1) {
+      -1 -> -1
+      10 -> seek(data, i + 1, lines - 1, units)
+      _ -> seek(data, i + 1, lines, units)
+    }
+  }
 }
 
 fn units(data: bytes.Bytes, i: Int, left: Int, count: Int) -> Int {
@@ -35,7 +62,7 @@ fn point(rows: Dict(Int, String), at: syntax.Loc, width: Int) -> Span {
 }
 
 pub fn name(layout: Layout, at: syntax.Loc, text: String) -> Span {
-  case layout { Layout(rows, names, _, _) -> {
+  case layout { Layout(rows, names, _, _, _) -> {
     let loc = case dict.get(names, key_at(at)) { Ok(actual) -> actual _ -> at }
     let member = list.fold(string.split(text, "."), text, fn(_, part) { part })
     point(rows, loc, string.byte_length(member))
@@ -43,11 +70,11 @@ pub fn name(layout: Layout, at: syntax.Loc, text: String) -> Span {
 }
 
 pub fn extent(layout: Layout, at: syntax.Loc, selection: Span) -> Span {
-  case layout { Layout(_, _, ends, _) -> case dict.get(ends, key_at(at)) { Ok(s) -> s _ -> selection } }
+  case layout { Layout(_, _, ends, _, _) -> case dict.get(ends, key_at(at)) { Ok(s) -> s _ -> selection } }
 }
 
 pub fn qualifier(layout: Layout, at: syntax.Loc, text: String) -> Span {
-  case layout { Layout(rows, _, _, _) -> point(rows, at, string.byte_length(text)) }
+  case layout { Layout(rows, _, _, _, _) -> point(rows, at, string.byte_length(text)) }
 }
 
 type Open { Open(syntax.Loc, Int, syntax.Loc) }
@@ -56,7 +83,7 @@ type Open { Open(syntax.Loc, Int, syntax.Loc) }
 fn scan(ts: lexer.Cursor, layout: Layout, stack: List(Open), pending: Int, start: syntax.Loc) -> Layout {
   case ts {
     lexer.Stopped(_) -> layout
-    _ -> case layout { Layout(rows, names, ends, folds) -> {
+    _ -> case layout { Layout(rows, names, ends, folds, shorthand) -> {
       let at = syntax.loc(ts)
       let next = syntax.rest(ts)
       case syntax.text(ts) {
@@ -71,16 +98,24 @@ fn scan(ts: lexer.Cursor, layout: Layout, stack: List(Open), pending: Int, start
               0 -> ends
               _ -> case point(rows, begin, 1) { Span(a, b, _, _) -> dict.insert(ends, id, Span(a, b, l, end)) }
             }
-            scan(next, Layout(rows, names, closed, ranges), rest, 0, at)
+            scan(next, Layout(rows, names, closed, ranges, shorthand), rest, 0, at)
           } }
         }
-        "let" -> scan(next, Layout(rows, dict.insert(names, key_at(at), syntax.loc(next)), ends, folds), stack, pending, start)
+        "let" -> scan(next, Layout(rows, dict.insert(names, key_at(at), syntax.loc(next)), ends, folds, shorthand), stack, pending, start)
         word -> {
           let decl = case word { "type" -> True "fn" -> syntax.kind(next) == "name" _ -> False }
           case decl {
             True -> scan(next, layout, stack, key_at(syntax.loc(next)), at)
             False -> case syntax.text(next) {
-              "." -> scan(next, Layout(rows, dict.insert(names, key_at(at), syntax.loc(syntax.rest(next))), ends, folds), stack, pending, start)
+              "." -> scan(next, Layout(rows, dict.insert(names, key_at(at), syntax.loc(syntax.rest(next))), ends, folds, shorthand), stack, pending, start)
+              ":" -> case syntax.text(syntax.rest(next)) {
+                "," | ")" -> case point(rows, syntax.loc(next), 1) { Span(l, _, _, c) -> {
+                  let key = span_key(point(rows, at, 0))
+                  let edits = dict.insert(shorthand, key, Span(l, c, l, c))
+                  scan(next, Layout(rows, names, ends, folds, edits), stack, pending, start)
+                } }
+                _ -> scan(next, layout, stack, pending, start)
+              }
               _ -> scan(next, layout, stack, pending, start)
             }
           }
@@ -96,5 +131,5 @@ fn lines(xs: List(String), n: Int, rows: Dict(Int, String)) -> Dict(Int, String)
 
 pub fn read(text: String) -> Layout {
   let rows = lines(string.split(text, "\n"), 1, dict.new())
-  scan(lexer.scan(bytes.from_string(text)), Layout(rows, dict.new(), dict.new(), []), [], 0, syntax.position(1, 1))
+  scan(lexer.scan(bytes.from_string(text)), Layout(rows, dict.new(), dict.new(), [], dict.new()), [], 0, syntax.position(1, 1))
 }

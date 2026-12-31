@@ -92,7 +92,7 @@ fn definition(files: List(navigation.File), id: String) -> Found {
 fn in_module(files: List(navigation.File), owner: String, id: String) -> Found {
   case files {
     [] -> Missing
-    [navigation.File(uri, name, sites, _), ..rest] -> case name == owner {
+    [navigation.File(uri, name, sites, _, _), ..rest] -> case name == owner {
       False -> in_module(rest, owner, id)
       True -> list.fold(sites, Missing, fn(acc, site) { case site {
         navigation.Site(n, _, navigation.Definition(_, _, _, _, _), _, _) -> case n == id { True -> Found(uri, site) False -> acc }
@@ -144,7 +144,7 @@ fn item(target: Found) -> String {
 }
 
 fn symbols(files: List(navigation.File), workspace: Bool, query: String) -> String {
-  array(list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, owner, sites, _) -> {
+  array(list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, owner, sites, _, _) -> {
     list.fold_right(sites, acc, fn(out, site) { case site {
       navigation.Site(_, s, navigation.Definition(name, kind, full, _, _), _, _) -> case kind {
         2 -> out
@@ -164,7 +164,7 @@ fn symbols(files: List(navigation.File), workspace: Bool, query: String) -> Stri
 }
 
 fn references(files: List(navigation.File), id: String, include: Bool, highlight: Bool) -> String {
-  array(list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, _, sites, _) -> {
+  array(list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, _, sites, _, _) -> {
     list.fold_right(sites, acc, fn(out, site) { case site { navigation.Site(n, s, role, _, _) -> case id == n {
       False -> out
       True -> {
@@ -234,33 +234,52 @@ fn safe(sites: List(navigation.Site), id: String, old: String, kind: Int, name: 
   }
 }
 
-fn changes(files: List(navigation.File), id: String, name: String) -> String {
-  let text = json.quote(name)
-  let groups = list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, _, sites, _) -> {
-    let edits = list.fold_right(sites, [], fn(out, site) { case site { navigation.Site(n, s, _, _, _) -> case n == id {
-      True -> [join(["{\"range\":", range(s), ",\"newText\":", text, "}"]), ..out]
+// Aliases resolve to the original declaration but keep their own spelling.
+fn site_matches(index: navigation.RenameIndex, s: spans.Span, old: String) -> Bool {
+  case index, s { navigation.RenameIndex(rows, _), spans.Span(l, a, _, b) -> case dict.get(rows, l + 1) {
+    Error(_) -> False
+    Ok(row) -> case string.byte_slice(row, spans.offset(row, 0, a), b - a) {
+      Ok(part) -> part == old
+      _ -> False
+    }
+  } }
+}
+
+fn changes(files: List(navigation.File), id: String, old: String, kind: Int, name: String) -> String {
+  let plain = json.quote(name)
+  let expanded = json.quote(join([" ", name]))
+  let groups = list.fold_right(files, [], fn(acc, f) { case f { navigation.File(uri, _, sites, _, source) -> {
+    let navigation.RenameIndex(_, shorthand) = source
+    let edits = list.fold_right(sites, [], fn(out, site) { case site { navigation.Site(n, s, _, _, _) -> case n == id && site_matches(source, s, old) {
       False -> out
+      True -> case kind == 13 && name != old, dict.get(shorthand, spans.span_key(s)) {
+        True, Ok(at) -> [join(["{\"range\":", range(at), ",\"newText\":", expanded, "}"]), ..out]
+        _, _ -> [join(["{\"range\":", range(s), ",\"newText\":", plain, "}"]), ..out]
+      }
     } } })
     case edits { [] -> acc _ -> [join([json.quote(uri), ":", array(edits)]), ..acc] }
   } } })
   join(["{\"changes\":{", separated(groups, ","), "}}"])
 }
 
-fn rename(files: List(navigation.File), id: String, s: spans.Span, preparing: Bool, params: json.Value) -> String {
+fn rename(files: List(navigation.File), source: navigation.RenameIndex, id: String, s: spans.Span, preparing: Bool, params: json.Value) -> String {
   let owner = owner_of(id)
   case string.starts_with(owner, "flint/") || string.ends_with(id, ".") {
     True -> "null"
     False -> case definition(files, id) {
-      Found(uri, navigation.Site(_, _, navigation.Definition(old, kind, _, _, _), _, _)) -> {
-        let name = case preparing { True -> old False -> case json.get(params, "newName") { json.Text(x) -> x _ -> "" } }
-        let sites = list.fold(files, [], fn(acc, f) { case f { navigation.File(u, _, xs, _) -> case u == uri { True -> xs False -> acc } } })
-        case valid_name(name, kind) {
-          False -> "null"
-          True -> case safe(sites, id, old, kind, name) {
+      Found(uri, navigation.Site(_, _, navigation.Definition(old, kind, _, _, _), _, _)) -> case site_matches(source, s, old) {
+        False -> "null"
+        True -> {
+          let name = case preparing { True -> old False -> case json.get(params, "newName") { json.Text(x) -> x _ -> "" } }
+          let sites = list.fold(files, [], fn(acc, f) { case f { navigation.File(u, _, xs, _, _) -> case u == uri { True -> xs False -> acc } } })
+          case valid_name(name, kind) {
             False -> "null"
-            True -> case preparing {
-              True -> join(["{\"range\":", range(s), ",\"placeholder\":", json.quote(old), "}"])
-              False -> changes(files, id, name)
+            True -> case safe(sites, id, old, kind, name) {
+              False -> "null"
+              True -> case preparing {
+                True -> join(["{\"range\":", range(s), ",\"placeholder\":", json.quote(old), "}"])
+                False -> changes(files, id, old, kind, name)
+              }
             }
           }
         }
@@ -274,7 +293,7 @@ fn rename(files: List(navigation.File), id: String, s: spans.Span, preparing: Bo
 // ranges always belong to the caller, even on an outgoing request.
 type Edges { Edges(List(String), Dict(String, List(String))) }
 fn calls(files: List(navigation.File), id: String, incoming: Bool) -> String {
-  let edges = list.fold(files, Edges([], dict.new()), fn(acc, f) { case f { navigation.File(_, _, sites, _) -> {
+  let edges = list.fold(files, Edges([], dict.new()), fn(acc, f) { case f { navigation.File(_, _, sites, _, _) -> {
     list.fold(sites, acc, fn(out, site) { case site {
       navigation.Site(callee, s, navigation.Call(caller), _, _) -> {
         let match = case incoming { True -> callee False -> caller }
@@ -417,7 +436,7 @@ pub fn prepare(snapshot: navigation.Snapshot, owner: String, method: String, par
       case json.get(params, "position") {
         json.Null -> local
         pos -> case local { navigation.Snapshot(_, _, _, _, files) -> {
-          let hit = list.fold(files, Missing, fn(acc, f) { case f { navigation.File(_, name, sites, _) ->
+          let hit = list.fold(files, Missing, fn(acc, f) { case f { navigation.File(_, name, sites, _, _) ->
             case name == owner { True -> at(sites, pos) False -> acc }
           } })
           case hit {
@@ -450,7 +469,7 @@ fn actual(files: List(navigation.File), id: String, t: core.Ty) -> core.Ty {
 }
 
 fn query(method: String, params: json.Value, files: List(navigation.File), file: navigation.File, position: json.Value) -> String {
-  case file { navigation.File(_, _, sites, folds) -> case method {
+  case file { navigation.File(_, _, sites, folds, source) -> case method {
     "textDocument/semanticTokens/full" -> tokens(ordered(sites, [], []))
     "textDocument/inlayHint" -> hints(ordered(sites, [], []), json.get(params, "range"))
     "textDocument/documentSymbol" -> symbols([file], False, "")
@@ -460,8 +479,8 @@ fn query(method: String, params: json.Value, files: List(navigation.File), file:
     _ -> case at(sites, position) {
         Missing -> "null"
         Found(_, navigation.Site(id, s, _, t, _)) -> case method {
-          "textDocument/prepareRename" -> rename(files, id, s, True, params)
-          "textDocument/rename" -> rename(files, id, s, False, params)
+          "textDocument/prepareRename" -> rename(files, source, id, s, True, params)
+          "textDocument/rename" -> rename(files, source, id, s, False, params)
           "textDocument/definition" -> locate(definition(files, id))
           "textDocument/typeDefinition" -> locate(definition(files, type_id(actual(files, id, t))))
           "textDocument/hover" -> hover(definition(files, id), s, t)
@@ -485,7 +504,7 @@ pub fn answer(files: List(navigation.File), method: String, params: json.Value, 
       let doc = json.get(params, case hierarchy { True -> "item" False -> "textDocument" })
       let position = case hierarchy { True -> json.get(json.get(doc, "selectionRange"), "start") False -> json.get(params, "position") }
       let uri = editor_path.encode(absolute)
-      list.fold(files, "null", fn(acc, f) { case f { navigation.File(u, _, _, _) -> case u == uri {
+      list.fold(files, "null", fn(acc, f) { case f { navigation.File(u, _, _, _, _) -> case u == uri {
         True -> query(method, params, files, f, position) False -> acc
       } } })
     }
