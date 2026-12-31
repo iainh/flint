@@ -98,6 +98,37 @@ static Word total(Word a, Word b) {
     return a + b;
 }
 
+// Make room for n more bits after acc's and consume acc. Like Erlang's
+// writable binaries, a literal appends in place while it owns its bytes
+// alone, keeping power-of-two spare room, so building it copies each byte
+// O(1) times. A shared accumulator keeps its bytes: copy them instead.
+static FlBuffer extend(Word acc, Word n, Word *len) {
+    FlBits a = fl_bits(acc);
+    *len = total(a.len, n);
+    uint64_t used = a.len / 8 + (a.len % 8 != 0), size = *len / 8 + (*len % 8 != 0), cap = 8;
+    while (cap < size) cap *= 2;
+    FlBuffer buf = {0};
+    if (!a.start && (uint64_t)fl_length(fl_field_borrow(acc, 0)) == used) {
+        if (!fl_buffer_reuse(&buf, fl_take_field(acc, 0), cap)) fl_trap("bit_array", 0, 0, "out of memory");
+        // A view can end inside its last byte. Clear the bits after it.
+        if (a.len % 8) buf.data[used - 1] &= (char)(0xff00 >> (a.len % 8));
+    } else {
+        if (!fl_buffer_grow(&buf, cap)) fl_trap("bit_array", 0, 0, "out of memory");
+        memset(buf.data, 0, used);
+        copy_bits((unsigned char *)buf.data, 0, a);
+        fl_drop(acc);
+    }
+    memset(buf.data + used, 0, size - used);
+    buf.len = size;
+    return buf;
+}
+
+// Unlike finish, keep the spare room for the next push.
+static Word appended(FlBuffer *buf, Word len) {
+    buf->cap = buf->len;
+    return finish(buf, len);
+}
+
 Word fl_bit_array_concat(Word list) {
     Word len = 0, pos = 0;
     for (Word xs = list; fl_tag(xs); xs = fl_field_borrow(xs, 1))
@@ -135,13 +166,11 @@ Word fl_bit_array_push_bits(Word acc, Word value, Word size, Word flags) {
     if (!n) { fl_drop(value); return acc; }
     if (!a.len && n == b.len) { fl_drop(acc); return value; }
     b.len = n;
-    Word len = total(a.len, n);
-    FlBuffer buf = allocate_bits(len);
-    copy_bits((unsigned char *)buf.data, 0, a);
+    Word len;
+    FlBuffer buf = extend(acc, n, &len);
     copy_bits((unsigned char *)buf.data, a.len, b);
-    fl_drop(acc);
     fl_drop(value);
-    return finish(&buf, len);
+    return appended(&buf, len);
 }
 
 Word fl_bit_array_read_bits(Word input, Word size, Word flags) {
@@ -209,13 +238,11 @@ static Word number(FlBits b, Word n, Word flags) {
 
 Word fl_bit_array_push_int(Word acc, Word value, Word size, Word flags) {
     if (size <= 0) return acc;
-    FlBits a = fl_bits(acc);
-    Word n = width(size, flags), len = total(a.len, n);
-    FlBuffer buf = allocate_bits(len);
-    copy_bits((unsigned char *)buf.data, 0, a);
-    write_number((unsigned char *)buf.data, a.len, value, n, flags);
-    fl_drop(acc);
-    return finish(&buf, len);
+    Word pos = fl_bits(acc).len, len;
+    Word n = width(size, flags);
+    FlBuffer buf = extend(acc, n, &len);
+    write_number((unsigned char *)buf.data, pos, value, n, flags);
+    return appended(&buf, len);
 }
 
 // Gustafsson, Programming Efficiently with Binaries and Bit Strings (2007),
@@ -360,10 +387,12 @@ Word fl_bit_array_push_string(Word acc, Word text, Word size, Word flags) {
 
 Word fl_bit_array_push_codepoint(Word acc, Word value, Word size, Word flags) {
     (void)size;
-    unsigned char bytes[4] = {0};
+    unsigned char bytes[4];
     int n = encode(bytes, fl_take_field(value, 0), flags);
-    Word part = fl_bit_array_from_string(fl_literal((const char *)bytes, n));
-    return fl_bit_array_push_bits(acc, part, -1, 1);
+    Word pos = fl_bits(acc).len, len;
+    FlBuffer buf = extend(acc, 8 * n, &len);
+    copy_bits((unsigned char *)buf.data, pos, (FlBits){bytes, 0, 8 * n});
+    return appended(&buf, len);
 }
 
 Word fl_bit_array_read_codepoint(Word input, Word size, Word flags) {

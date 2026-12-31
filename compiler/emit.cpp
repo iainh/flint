@@ -6,8 +6,18 @@
 #include <llvm-c/IRReader.h>
 #include <llvm-c/TargetMachine.h>
 #include <llvm-c/Transforms/PassBuilder.h>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <sys/stat.h>
+
+// Report an LLVM failure and release its message, which may be null.
+static int fail(const char *what, char *&message) {
+    std::fprintf(stderr, "flint-llvm: %s: %s\n", what, message ? message : "unknown error");
+    LLVMDisposeMessage(message);
+    message = nullptr;
+    return 1;
+}
 
 int main(int argc, char **argv) {
     if (argc != 3) {
@@ -15,39 +25,72 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (LLVMInitializeNativeTarget() || LLVMInitializeNativeAsmPrinter() ||
-        LLVMInitializeNativeAsmParser()) return 1;
+        LLVMInitializeNativeAsmParser()) {
+        std::fprintf(stderr, "flint-llvm: no native LLVM target\n");
+        return 1;
+    }
 
     LLVMMemoryBufferRef input, object;
     LLVMModuleRef module;
     LLVMTargetRef target;
     char *message = nullptr;
-    const char *triple = LLVMGetDefaultTargetTriple();
-    if (LLVMCreateMemoryBufferWithContentsOfFile(argv[1], &input, &message) ||
-        LLVMParseIRInContext(LLVMGetGlobalContext(), input, &module, &message) ||
-        LLVMVerifyModule(module, LLVMReturnStatusAction, &message) ||
-        LLVMGetTargetFromTriple(triple, &target, &message)) {
-        std::fprintf(stderr, "%s\n", message);
-        return 1;
-    }
+    char *triple = LLVMGetDefaultTargetTriple();
+    if (LLVMCreateMemoryBufferWithContentsOfFile(argv[1], &input, &message)) return fail(argv[1], message);
+    // The parser takes ownership of input, even when it fails.
+    if (LLVMParseIRInContext(LLVMGetGlobalContext(), input, &module, &message)) return fail(argv[1], message);
+    if (LLVMGetTargetFromTriple(triple, &target, &message)) return fail(triple, message);
     // Match Clang's baseline CPU, never the build machine's extensions.
     const char *cpu = std::strncmp(triple, "x86_64", 6) == 0 ? "x86-64" : "generic";
     auto machine = LLVMCreateTargetMachine(target, triple, cpu, "", LLVMCodeGenLevelDefault,
                                            LLVMRelocPIC, LLVMCodeModelDefault);
-    if (!machine) return 1;
+    if (!machine) {
+        std::fprintf(stderr, "flint-llvm: cannot create a target machine for %s\n", triple);
+        return 1;
+    }
+    // Verify the module that codegen will see: the layout decides type
+    // sizes and alignment, and the verifier checks attributes against it.
     LLVMSetTarget(module, triple);
-    LLVMSetModuleDataLayout(module, LLVMCreateTargetDataLayout(machine));
-    if (auto error = LLVMRunPasses(module, "default<O2>", machine, LLVMCreatePassBuilderOptions())) {
-        std::fprintf(stderr, "%s\n", LLVMGetErrorMessage(error));
+    LLVMTargetDataRef layout = LLVMCreateTargetDataLayout(machine);
+    LLVMSetModuleDataLayout(module, layout);
+    LLVMDisposeTargetData(layout);
+    // The verifier returns a message even on success.
+    if (LLVMVerifyModule(module, LLVMReturnStatusAction, &message)) return fail("invalid module", message);
+    LLVMDisposeMessage(message);
+    message = nullptr;
+    auto options = LLVMCreatePassBuilderOptions();
+    if (auto error = LLVMRunPasses(module, "default<O2>", machine, options)) {
+        message = LLVMGetErrorMessage(error);
+        std::fprintf(stderr, "flint-llvm: optimization failed: %s\n", message ? message : "unknown error");
+        LLVMDisposeErrorMessage(message);
         return 1;
     }
+    LLVMDisposePassBuilderOptions(options);
     // ELF emission needs a seekable buffer even when the caller uses a pipe.
-    if (LLVMTargetMachineEmitToMemoryBuffer(machine, module, LLVMObjectFile, &message, &object)) {
-        std::fprintf(stderr, "%s\n", message);
+    if (LLVMTargetMachineEmitToMemoryBuffer(machine, module, LLVMObjectFile, &message, &object))
+        return fail("code generation failed", message);
+
+    const bool piped = std::strcmp(argv[2], "-") == 0;
+    FILE *out = piped ? stdout : std::fopen(argv[2], "wb");
+    if (!out) {
+        std::fprintf(stderr, "flint-llvm: %s: %s\n", argv[2], std::strerror(errno));
         return 1;
     }
-    FILE *out = std::strcmp(argv[2], "-") == 0 ? stdout : std::fopen(argv[2], "wb");
-    if (!out) return 1;
+    // Remove only a file we wrote, never a device such as /dev/full.
+    struct stat st;
+    const bool regular = !piped && fstat(fileno(out), &st) == 0 && S_ISREG(st.st_mode);
     const auto size = LLVMGetBufferSize(object);
+    errno = 0;
     const auto written = std::fwrite(LLVMGetBufferStart(object), 1, size, out);
-    return std::fclose(out) != 0 || written != size || size == 0;
+    int error = written == size ? 0 : errno ? errno : EIO;
+    // Leave stdout open: the C runtime still flushes and closes it at exit.
+    if ((piped ? std::fflush(out) : std::fclose(out)) != 0 && !error) error = errno ? errno : EIO;
+    if (error || size == 0) {
+        std::fprintf(stderr, "flint-llvm: %s: %s\n", argv[2], error ? std::strerror(error) : "empty object file");
+        // Never leave a truncated object for a later link to pick up.
+        if (regular) std::remove(argv[2]);
+        return 1;
+    }
+    LLVMDisposeMemoryBuffer(object);
+    LLVMDisposeMessage(triple);
+    return 0;
 }

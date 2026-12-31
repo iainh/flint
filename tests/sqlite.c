@@ -10,6 +10,7 @@
 #endif
 #include <assert.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -145,6 +146,18 @@ int sqlite3_errcode(sqlite3 *db) {
     return SQLITE_NOMEM;
 }
 
+// fl_sql_temp closes its descriptor at once. Until then, a process.run
+// child forked on another thread must not inherit it.
+static int temp_closes, checking_temp;
+int close(int fd) {
+    if (checking_temp) {
+        int flags = fcntl(fd, F_GETFD);
+        assert(flags >= 0 && (flags & FD_CLOEXEC));
+        temp_closes++;
+    }
+    return REAL(close)(fd);
+}
+
 static Word take(Word result, Word tag) {
     assert(fl_tag(result) == tag);
     Word payload = fl_field(result, 0);
@@ -245,8 +258,36 @@ static void check_ints(void) {
     assert(fl_str_eq(take(take(failed, 1), 3), TEXT("integer overflow")));
 }
 
+// prepare compiles one statement. Anything after it other than empty
+// statements and comments would otherwise be dropped without a word.
+static void check_statements(void) {
+    Word db = take(fl_sql_open(TEXT(":memory:")), 0);
+    const char *rejected[] = {"SELECT 1; SELECT 2", "SELECT 1;;\n DROP TABLE t", "SELECT 1; SELEC",
+                              "SELECT 1 /* x */ ; -- y\n x", "SELECT 1; /* x */ x"};
+    const char *accepted[] = {"SELECT 1", "SELECT 1;", " SELECT 1 ; ;\n\t", "SELECT 1; -- done",
+                              "SELECT 1; /* a */ -- b\n;", "SELECT 1; /* unterminated"};
+    events("open ");
+    for (size_t i = 0; i < sizeof rejected / sizeof rejected[0]; i++) {
+        Word e = take(fl_sql_prepare(fl_copy(db), fl_literal(rejected[i], strlen(rejected[i]))), 1);
+        assert(fl_tag(e) == 1 && fl_str_eq(fl_field(e, 0), TEXT("SQL after the first statement")));
+        fl_drop(e);
+        events("prepare finalize ");
+    }
+    for (size_t i = 0; i < sizeof accepted / sizeof accepted[0]; i++) {
+        Word s = take(fl_sql_prepare(fl_copy(db), fl_literal(accepted[i], strlen(accepted[i]))), 0);
+        Word ints = take(fl_sql_query_ints(fl_copy(s)), 0);
+        assert(fl_tag(ints) == 1 && fl_field(ints, 0) == 1);
+        fl_drop(ints);
+        assert(!take(fl_sql_finalize(s), 0));
+        events("prepare step step finalize ");
+    }
+    assert(!take(fl_sql_close(db), 0));
+    events("close ");
+}
+
 int main(void) {
     check_faults();
+    check_statements();
     check_ints();
     faults = "text";
     error(query(TEXT("SELECT 42")), 3);
@@ -263,7 +304,10 @@ int main(void) {
     error(fl_sql_open(TEXT(":memory:\0.db")), 0);
     events("");
 
+    checking_temp = 1;
     Word path = take(fl_sql_temp(), 0);
+    checking_temp = 0;
+    assert(temp_closes == 1);
     Word db = take(fl_sql_open(fl_copy(path)), 0);
     error(fl_sql_exec(fl_copy(db), TEXT("SELECT 1\0;")), 3);
     error(fl_sql_prepare(fl_copy(db), TEXT("SELECT 1\0;")), 1);

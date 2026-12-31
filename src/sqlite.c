@@ -1,6 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
+// mkostemp is a GNU and BSD extension (POSIX.1-2024).
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
 #include "sqlite_rt.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <sqlite3.h>
 #include <stdlib.h>
@@ -45,7 +49,8 @@ static int has_zero(Word string) {
 
 Word fl_sql_temp(void) {
     char path[] = "/tmp/flint-XXXXXX";
-    int fd = mkstemp(path);
+    // A concurrent process.run child must not inherit the descriptor.
+    int fd = mkostemp(path, O_CLOEXEC);
     if (fd < 0) return failure(OpenFailed, strerror(errno));
     if (close(fd) != 0) {
         Word error = failure(OpenFailed, strerror(errno));
@@ -97,17 +102,37 @@ Word fl_sql_exec(Word db, Word sql) {
     return result;
 }
 
+// Skip what SQLite's tokenizer ignores between statements: whitespace,
+// empty statements and comments, including one left open at the end.
+static const char *skip_ignored(const char *p) {
+    for (;;) {
+        if (*p && strchr(" \t\n\f\r;", *p)) p++;
+        else if (p[0] == '-' && p[1] == '-') {
+            while (*p && *p != '\n') p++;
+        } else if (p[0] == '/' && p[1] == '*') {
+            const char *end = strstr(p + 2, "*/");
+            p = end ? end + 2 : p + strlen(p);
+        } else return p;
+    }
+}
+
 Word fl_sql_prepare(Word db, Word sql) {
     sqlite3 *conn = (sqlite3 *)fl_field(db, 0);
     sqlite3_stmt *stmt = NULL;
+    const char *tail = NULL;
     Word result;
     // sqlite.org/c3ref/prepare.html: v2 saves its own SQL copy. Empty or
     // comment-only input succeeds without issuing a statement to finalize.
+    // It compiles only the first statement. Reject the rest, whether a
+    // statement or a syntax error, rather than silently dropping it.
     if (has_zero(sql)) result = failure(PrepareFailed, "NUL in SQL");
-    else if (sqlite3_prepare_v2(conn, fl_bytes(sql), -1, &stmt, NULL) != SQLITE_OK)
+    else if (sqlite3_prepare_v2(conn, fl_bytes(sql), -1, &stmt, &tail) != SQLITE_OK)
         result = failure(PrepareFailed, sqlite3_errmsg(conn));
     else if (!stmt) result = failure(PrepareFailed, "empty statement");
-    else result = handle(stmt);
+    else if (tail && *skip_ignored(tail)) {
+        result = failure(PrepareFailed, "SQL after the first statement");
+        sqlite3_finalize(stmt);
+    } else result = handle(stmt);
     fl_drop(sql);
     fl_drop(db);
     return result;

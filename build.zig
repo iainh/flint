@@ -83,8 +83,12 @@ pub fn build(b: *std.Build) void {
     ;
     const emit = b.addSystemCommand(&.{ "sh", "-ec", compile_emit, "flint-llvm" });
     emit.addFileArg(b.path("compiler/emit.cpp"));
-    const install_emit = b.addInstallBinFile(emit.addOutputFileArg("flint-llvm"), "flint-llvm");
+    const emitted = emit.addOutputFileArg("flint-llvm");
+    const install_emit = b.addInstallBinFile(emitted, "flint-llvm");
     b.step("llvm", "Install the optional static native LLVM object emitter").dependOn(&install_emit.step);
+    const emit_tests = b.addSystemCommand(&.{ "python3", "tests/llvm_emit.py" });
+    emit_tests.addFileArg(emitted);
+    b.step("test-llvm", "Test the optional native LLVM object emitter").dependOn(&emit_tests.step);
     b.installDirectory(.{
         .source_dir = b.path("src"),
         .install_dir = .lib,
@@ -105,7 +109,7 @@ pub fn build(b: *std.Build) void {
     }) });
     runtime_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/runtime.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     tests.dependOn(&b.addRunArtifact(runtime_tests).step);
-    inline for (.{ "bytes", "string", "fs", "process" }) |name| {
+    inline for (.{ "bytes", "bit_array", "string", "fs", "process" }) |name| {
         const suite = b.addExecutable(.{ .name = name ++ "-tests", .root_module = b.createModule(.{
             .target = target,
             .optimize = optimize,

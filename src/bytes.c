@@ -24,41 +24,80 @@ Word fl_bytes_read_stdin(Word count) {
     return fl_bytes_read_stdin_part(fl_literal("", 0), count, 0, 1);
 }
 
+enum { MORE, BLOCKED, FAILED };
+
+// Classify a short read. The caller zeroed errno first, so a stale value
+// cannot pass for EAGAIN. Clear the error indicator: left set, it would
+// fail every later read_stdin* and io.read_line call. Keep end of input.
+static int short_read(Word wait) {
+    if (!ferror(stdin)) return FAILED;
+    int error = errno;
+    clearerr(stdin);
+    if (error == EINTR) return wait ? MORE : BLOCKED;
+    return !wait && (error == EAGAIN || error == EWOULDBLOCK) ? BLOCKED : FAILED;
+}
+
+// A power of two, as in fl_writer_write. Polls that add a few bytes each
+// then keep one allocation instead of copying the whole prefix every time.
+static uint64_t room(uint64_t len, Word limit) {
+    uint64_t cap = 4096;
+    while (cap < len) cap *= 2;
+    return cap < (uint64_t)limit ? cap : (uint64_t)limit;
+}
+
 Word fl_bytes_read_stdin_part(Word prefix, Word limit, Word line, Word wait) {
-    FlBuffer buffer = {0};
     if (limit < fl_length(prefix) || limit > 16 * 1024 * 1024) return invalid(prefix);
     if (limit == fl_length(prefix)) return ok_owned(prefix);
-    if (!fl_buffer_grow(&buffer, limit))
-        return invalid(prefix);
-    buffer.len = fl_length(prefix);
-    memcpy(buffer.data, fl_bytes(prefix), buffer.len);
-    fl_drop(prefix);
-
     // poll alone misses bytes already buffered by stdio. Drain those too,
     // restoring blocking mode before returning to the caller.
     int flags = 0;
     if (!wait) {
         flags = fcntl(STDIN_FILENO, F_GETFL);
-        if (flags < 0 || fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) goto failed;
+        if (flags < 0 || fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) return invalid(prefix);
     }
-    if (line) {
-        while (buffer.len < buffer.cap) {
-            int c = getc(stdin);
-            if (c == EOF) break;
-            buffer.data[buffer.len++] = (char)c;
-            if (c == '\n') break;
+    // Take the first byte before touching prefix, so a poll that finds
+    // nothing returns it unchanged without allocating.
+    int status = MORE, c;
+    do {
+        errno = 0;
+        c = getc(stdin);
+    } while (c == EOF && (status = short_read(wait)) == MORE);
+    FlBuffer buffer = {0};
+    if (c != EOF) {
+        // A blocking read either fills limit or fails, so reserve it at once.
+        uint64_t want = wait && !line ? (uint64_t)limit : room(fl_length(prefix) + 1, limit);
+        Word text = prefix;
+        prefix = 0;
+        if (!fl_buffer_reuse(&buffer, text, want)) status = FAILED;
+        else buffer.data[buffer.len++] = (char)c;
+    }
+    while (status == MORE && buffer.len < (uint64_t)limit && !(line && c == '\n')) {
+        if (buffer.len == buffer.cap && !fl_buffer_grow(&buffer, room(buffer.len + 1, limit))) {
+            status = FAILED;
+            break;
         }
-    } else {
-        buffer.len += fread(buffer.data + buffer.len, 1, buffer.cap - buffer.len, stdin);
+        errno = 0;
+        if (line) {
+            c = getc(stdin);
+            if (c != EOF) buffer.data[buffer.len++] = (char)c;
+            else status = short_read(wait);
+        } else {
+            size_t want = buffer.cap - buffer.len;
+            size_t n = fread(buffer.data + buffer.len, 1, want, stdin);
+            buffer.len += n;
+            if (n < want) status = short_read(wait);
+        }
     }
-    int blocked = ferror(stdin) && (errno == EAGAIN || errno == EWOULDBLOCK);
-    if (!wait && fcntl(STDIN_FILENO, F_SETFL, flags) < 0) goto failed;
-    if (!wait && blocked) clearerr(stdin);
-    if (ferror(stdin) || feof(stdin)) goto failed;
+    if (!wait && fcntl(STDIN_FILENO, F_SETFL, flags) < 0) status = FAILED;
+    if (status == FAILED) {
+        free(buffer.storage);
+        if (prefix) fl_drop(prefix);
+        return fl_make(1, 1, 0, (Word[]){0}); // Error(Nil)
+    }
+    if (prefix) return ok_owned(prefix);
+    // Keep the spare room for the next poll. A blocking read is complete.
+    if (!wait) buffer.cap = buffer.len;
     return ok_owned(fl_buffer_finish(&buffer));
-failed:
-    free(buffer.storage);
-    return fl_make(1, 1, 0, (Word[]){0}); // Error(Nil)
 }
 
 // Both types own the same immutable, length-delimited allocation (rt.h).

@@ -19,7 +19,9 @@ static int hovered(void) {
 Word fl_ray_open(void) {
 #ifdef __linux__
     // raylib 5.5 src/rcore.c: InitWindow starts GL even if InitPlatform fails.
-    if (!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) return 0;
+    // An empty variable names no display, just like an unset one.
+    const char *x11 = getenv("DISPLAY"), *wayland = getenv("WAYLAND_DISPLAY");
+    if ((!x11 || !*x11) && (!wayland || !*wayland)) return 0;
 #endif
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_MSAA_4X_HINT);
@@ -72,6 +74,7 @@ Word fl_ray_draw(Word pixels, Word depth) {
 }
 
 Word fl_ray_close(void) {
-    CloseWindow();
+    // fl_ray_open can fail before or inside InitWindow. Close only a window.
+    if (IsWindowReady()) CloseWindow();
     return 0;
 }

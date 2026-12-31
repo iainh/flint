@@ -455,10 +455,31 @@ int fl_buffer_grow(FlBuffer *buffer, uint64_t capacity) {
     return 1;
 }
 
+// As in fl_writer_write, an exclusive string can grow in place. realloc
+// keeps an allocation that already has the requested size, so callers that
+// request capacity as a function of length move each byte O(1) times.
+int fl_buffer_reuse(FlBuffer *buffer, Word text, uint64_t capacity) {
+    String *s = (String *)text;
+    uint64_t len = s->len;
+    if (capacity < len) capacity = len;
+    if (atomic_load_explicit(&s->header.refs, memory_order_acquire) == 1) {
+        buffer->storage = s;
+        buffer->len = len;
+        return fl_buffer_grow(buffer, capacity);
+    }
+    int grown = fl_buffer_grow(buffer, capacity);
+    if (grown) {
+        memcpy(buffer->data, s->bytes, len);
+        buffer->len = len;
+    }
+    fl_drop(text);
+    return grown;
+}
+
 Word fl_buffer_finish(FlBuffer *buffer) {
     if (!buffer->storage) return (Word)new_string(0);
-    // Bit constructors reserve the exact size. Even a same-size realloc
-    // may move the buffer, and it never gives us any space back.
+    // Skip a full reservation. Even a same-size realloc may move the
+    // buffer, and it never gives us any space back.
     String *s = buffer->storage;
     if (buffer->len < buffer->cap) {
         String *trimmed = realloc(s, sizeof(String) + buffer->len + 1);
@@ -682,6 +703,9 @@ Word fl_read_line_raw(void) {
     if (len < 0 || ferror(stdin)) {
         const char *message = feof(stdin) ? "end of input" : "read failed";
         result = fl_literal(message, strlen(message)) | 1;
+        // Report a failure once. A sticky error indicator would fail every
+        // later read, including the fast path above and bytes.read_stdin.
+        if (ferror(stdin)) clearerr(stdin);
     } else result = line_text(line, len);
     funlockfile(stdin);
     free(line);

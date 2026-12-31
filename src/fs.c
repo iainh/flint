@@ -1,4 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
+// mkostemp is a GNU and BSD extension (POSIX.1-2024).
+#define _GNU_SOURCE
+#define _DARWIN_C_SOURCE
 #include "rt.h"
 #include <dirent.h>
 #include <errno.h>
@@ -126,7 +129,8 @@ static Word write_file(Word path, Word data, int replace) {
             error = ENAMETOOLONG;
     }
     if (!error) {
-        int fd = replace ? mkstemp(tmp) : open(fl_bytes(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+        // A concurrent process.run child must not inherit the temporary file.
+        int fd = replace ? mkostemp(tmp, O_CLOEXEC) : open(fl_bytes(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
         error = fd < 0 ? errno : write_all(fd, data);
         if (!error && replace && fchmod(fd, st.st_mode & 0777)) error = errno;
         // Linux close(2): report delayed write errors, but never retry a
@@ -429,9 +433,11 @@ Word fl_fs_remove_matching(Word parent, Word name, Word prefix) {
     return result(error, 0);
 }
 
+// POSIX rmdir(2) allows EEXIST for a nonempty directory; NFS and FUSE use it.
 Word fl_fs_remove_empty_at(Word parent, Word name) {
     int error = child_name(name);
-    if (!error && unlinkat(descriptor(parent), fl_bytes(name), AT_REMOVEDIR) && errno != ENOTEMPTY && errno != ENOENT)
+    if (!error && unlinkat(descriptor(parent), fl_bytes(name), AT_REMOVEDIR) &&
+        errno != ENOTEMPTY && errno != EEXIST && errno != ENOENT)
         error = errno;
     fl_drop(name);
     return result(error, 0);

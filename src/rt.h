@@ -32,6 +32,10 @@ typedef struct {
     uint64_t len, cap;
 } FlBuffer;
 int fl_buffer_grow(FlBuffer *buffer, uint64_t capacity);
+// Start a buffer from text, consumed, with room for at least capacity
+// bytes. Exclusive text keeps its allocation. On failure free storage.
+int fl_buffer_reuse(FlBuffer *buffer, Word text, uint64_t capacity);
+// Trims spare capacity unless the caller first sets cap to len.
 Word fl_buffer_finish(FlBuffer *buffer);
 // Borrowed for the string's lifetime. The trailing zero is outside the length.
 const char *fl_bytes(Word string);

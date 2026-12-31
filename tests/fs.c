@@ -1,10 +1,13 @@
 // cc -DFLINT_NO_MAIN tests/fs.c src/{runtime,fs,path}.c -o test-fs
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "../src/rt.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +15,27 @@
 #include <unistd.h>
 
 #define LIT(s) fl_literal(s, sizeof(s) - 1)
+#define REAL(fn) ((__typeof__(&fn))dlsym(RTLD_NEXT, #fn))
+
+// fs.replace sets the mode while its temporary file is still open. A
+// process.run child forked on another thread then must not inherit it.
+static int replaced;
+int fchmod(int fd, mode_t mode) {
+    int flags = fcntl(fd, F_GETFD);
+    assert(flags >= 0 && (flags & FD_CLOEXEC));
+    replaced++;
+    return REAL(fchmod)(fd, mode);
+}
+
+// POSIX rmdir(2) lets NFS and FUSE report a nonempty directory as EEXIST.
+static int nonempty_error;
+int unlinkat(int dir, const char *path, int flags) {
+    if (nonempty_error && (flags & AT_REMOVEDIR)) {
+        errno = nonempty_error;
+        return -1;
+    }
+    return REAL(unlinkat)(dir, path, flags);
+}
 
 static Word unwrap(Word result) {
     assert(fl_tag(result) == 0);
@@ -100,6 +124,22 @@ int main(void) {
     contents(fl_fs_read_limit(LIT("dir/z"), 1), LIT(""));
     failure(fl_fs_read_limit(LIT("dir/z"), 0));
     failure(fl_fs_read_limit(LIT("dir/z"), -1));
+    assert(chmod("dir/z", 0640) == 0);
+    unit(fl_fs_replace(LIT("dir/z"), LIT("new")));
+    assert(replaced == 1);
+    contents(fl_fs_read(LIT("dir/z")), LIT("new"));
+    struct stat st;
+    assert(stat("dir/z", &st) == 0 && (st.st_mode & 0777) == 0640);
+    int errors[] = {ENOTEMPTY, EEXIST, ENOENT};
+    for (size_t i = 0; i < sizeof errors / sizeof errors[0]; i++) {
+        nonempty_error = errors[i];
+        unit(fl_fs_remove_empty_at(AT_FDCWD, LIT("dir")));
+    }
+    nonempty_error = EACCES;
+    failure(fl_fs_remove_empty_at(AT_FDCWD, LIT("dir")));
+    nonempty_error = 0;
+    unit(fl_fs_remove_empty_at(AT_FDCWD, LIT("dir")));
+    assert(stat("dir", &st) == 0);
     unit(fl_fs_rename(LIT("dir/z"), LIT("dir/é")));
     failure(fl_fs_read(LIT("dir/z")));
     unit(fl_fs_write(LIT("dir/A"), LIT("x")));
