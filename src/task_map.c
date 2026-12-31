@@ -1,10 +1,9 @@
 #include "rt.h"
 #include "pool.h"
+#include "task_failure.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-
-enum { InvalidConcurrency, LaunchFailed, ChildFailed };
 
 typedef struct {
     FlGroup *group;
@@ -62,9 +61,9 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
                      Word fallible, Word input_managed, Word output_managed, Word error_managed) {
     Map map = {.callback = callback, .invoke = invoke, .fallible = fallible,
                .output_managed = output_managed};
-    Word failure = LaunchFailed, detail = limit;
+    Word cause = FL_TASK_LAUNCH_FAILED, child_failed = 0;
     if (limit <= 0) {
-        failure = InvalidConcurrency;
+        cause = FL_TASK_INVALID_CONCURRENCY;
         goto fail;
     }
 
@@ -99,10 +98,7 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
             if (!fl_group_start(map.group, run, &map)) break;
         }
         if (!fl_group_join(map.group)) {
-            if (atomic_load(&map.failed)) {
-                failure = ChildFailed;
-                detail = map.error;
-            }
+            child_failed = atomic_load(&map.failed);
             goto fail;
         }
     }
@@ -122,6 +118,9 @@ fail:
     free(map.items);
     fl_drop(items);
     fl_drop(callback);
-    Word error = fl_make(failure, failure != LaunchFailed, failure == ChildFailed && error_managed, &detail);
-    return fl_make(1, 1, 1, &error);
+    // DESIGN §§17–18: a child Error(e) is an application failure. Every
+    // other cause is a runtime failure, wrapped for the try_ variants.
+    if (child_failed) return fl_task_error(fl_task_try_child(map.error, error_managed));
+    Word failure = fl_task_failure(cause, limit);
+    return fl_task_error(fallible ? fl_task_try_runtime(failure) : failure);
 }

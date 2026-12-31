@@ -681,13 +681,6 @@ const Check = struct {
                 return c.atom(r.name);
             }
             const q = try c.resolve(mod, r.loc, r.name);
-            // Before typed failures, ChildFailed always held an Int.
-            if (eq(q.path, "flint/task") and eq(q.name, "RuntimeFailure")) {
-                if (r.args.len != 0) return c.d.fail(r.loc, "RuntimeFailure takes no type arguments", .{});
-                const args = try c.a.alloc(Ty, 1);
-                args[0] = try c.atom("Int");
-                return c.ty("0:flint/task.Failure", args);
-            }
             name = try fmt(c.a, "0:{s}.{s}", .{ q.path, q.name });
             const data = c.data.get(name) orelse return c.d.failWith(r.loc, "", try c.suggestType(mod, r.name, q), "unknown type '{s}'", .{r.name});
             if (data.mod != mod and !data.decl.public and !std.mem.startsWith(u8, r.name, "0:")) return c.d.failWith(r.loc, "", try c.privateTypeHint(data), "private type '{s}'", .{r.name});

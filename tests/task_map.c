@@ -1,6 +1,7 @@
 // cc -DFLINT_NO_MAIN -Isrc -pthread tests/task_map.c src/{runtime,pool,task_map}.c
 #include "rt.h"
 #include "pool.h"
+#include "task_failure.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -56,12 +57,40 @@ static Word list(const Word *values, int n) {
     return items;
 }
 
-static void check_error(Word result, Word tag, Word detail) {
+// src/task.fl: TaskFailure(Some(cause), []) with an optional Int detail.
+static void check_failure(Word failure, Word cause, Word detail) {
+    assert(fl_tag(failure) == 0 && fl_tag(fl_field_borrow(failure, 1)) == 0);
+    Word primary = fl_field_borrow(failure, 0);
+    assert(fl_tag(primary) == 0);
+    Word reason = fl_field_borrow(primary, 0);
+    assert(fl_tag(reason) == cause);
+    if (cause != FL_TASK_LAUNCH_FAILED) assert(fl_field_borrow(reason, 0) == detail);
+    fl_drop(failure);
+}
+
+// Unwrap Error(..) and, for the try_ variants, TryRuntimeFailed(..).
+static void check_runtime(Word result, int fallible, Word cause, Word detail) {
     assert(fl_tag(result) == 1);
     Word error = fl_field(result, 0);
     fl_drop(result);
-    assert(fl_tag(error) == tag && fl_field(error, 0) == detail);
+    if (fallible) {
+        assert(fl_tag(error) == 1);
+        Word failure = fl_field(error, 0);
+        fl_drop(error);
+        error = failure;
+    }
+    check_failure(error, cause, detail);
+}
+
+// Error(TryChildFailed(detail, [])) and return the owned detail.
+static Word child_error(Word result) {
+    assert(fl_tag(result) == 1);
+    Word error = fl_field(result, 0);
+    fl_drop(result);
+    assert(fl_tag(error) == 0 && fl_tag(fl_field_borrow(error, 1)) == 0);
+    Word detail = fl_field(error, 0);
     fl_drop(error);
+    return detail;
 }
 
 static Word box(Word callback, Word item) {
@@ -117,8 +146,7 @@ static void interrupted(void *ctx) {
     Word callback = fl_make1(0, 0, (Word)ctx);
     Word boxes = boxed_list(callback, (Word[]){17, 18, 19, 20}, 4);
     Word result = fl_task_map_run(boxes, callback, 1, cancel_first, 0, 1, 1, 0);
-    assert(fl_tag(result) == 1 && fl_tag(fl_field_borrow(result, 0)) == 1);
-    fl_drop(result);
+    check_runtime(result, 0, FL_TASK_LAUNCH_FAILED, 0);
 }
 
 static void refused(void *ctx) {
@@ -126,12 +154,7 @@ static void refused(void *ctx) {
     Word callback = fl_make(0, 0, 0, NULL);
     Word boxes = boxed_list(callback, (Word[]){-1, -2}, 2);
     fl_group_cancel(ctx);
-    Word result = fl_task_map_run(boxes, callback, 2, try_unbox, 1, 1, 0, 1);
-    assert(fl_tag(result) == 1);
-    Word error = fl_field(result, 0);
-    assert(fl_tag(error) == 1);
-    fl_drop(error);
-    fl_drop(result);
+    check_runtime(fl_task_map_run(boxes, callback, 2, try_unbox, 1, 1, 0, 1), 1, FL_TASK_LAUNCH_FAILED, 0);
 }
 
 int main(void) {
@@ -144,8 +167,8 @@ int main(void) {
         gated = fl_workers() >= 2;
         // DESIGN §17: validate before inspecting even an empty list.
         for (Word limit = -1; limit <= 0; limit++) {
-            check_error(map(list(NULL, 0), callback, limit, fallible), 0, limit);
-            check_error(map(fl_copy(items), callback, limit, fallible), 0, limit);
+            check_runtime(map(list(NULL, 0), callback, limit, fallible), fallible, FL_TASK_INVALID_CONCURRENCY, limit);
+            check_runtime(map(fl_copy(items), callback, limit, fallible), fallible, FL_TASK_INVALID_CONCURRENCY, limit);
         }
         Word empty = map(list(NULL, 0), callback, INT64_MAX, fallible);
         assert(!calls && fl_tag(empty) == 0);
@@ -173,13 +196,13 @@ int main(void) {
     // DESIGN §18: even the rest of an already reserved range must stop.
     gated = calls = peak = 0;
     Word batch[64] = {100, -1, 200};
-    check_error(map(list(batch, 64), callback, 1, 1), 2, -73);
+    assert(child_error(map(list(batch, 64), callback, 1, 1)) == -73);
     assert(calls == 2 && peak == 1 && !active);
     // Discard the completed managed output without dropping untouched Ints.
-    check_error(fl_task_map_run(list(batch, 64), fl_copy(callback), 1, try_box, 1, 0, 1, 0), 2, -1);
+    assert(child_error(fl_task_map_run(list(batch, 64), fl_copy(callback), 1, try_box, 1, 0, 1, 0)) == -1);
 
     Word boxes = boxed_list(callback, (Word[]){37, 8}, 2);
-    check_error(fl_task_map_run(fl_copy(boxes), fl_copy(callback), -3, try_unbox, 1, 1, 0, 1), 0, -3);
+    check_runtime(fl_task_map_run(fl_copy(boxes), fl_copy(callback), -3, try_unbox, 1, 1, 0, 1), 1, FL_TASK_INVALID_CONCURRENCY, -3);
     Word result = fl_task_map_run(boxes, fl_copy(callback), INT64_MAX, try_unbox, 1, 1, 0, 1);
     assert(fl_tag(result) == 0);
     Word values = fl_field(result, 0);
@@ -194,12 +217,8 @@ int main(void) {
         calls = 0;
         boxes = boxed_list(callback, (Word[]){7, -1, -2, 9}, 4);
         result = fl_task_map_run(boxes, fl_copy(callback), limit, try_unbox, 1, 1, 0, 1);
-        assert(calls == limit && fl_tag(result) == 1);
-        Word error = fl_field(result, 0);
-        fl_drop(result);
-        assert(fl_tag(error) == 2);
-        Word detail = fl_field(error, 0);
-        fl_drop(error);
+        assert(calls == limit);
+        Word detail = child_error(result);
         Word code = fl_field(detail, 0);
         assert(code == -1 || (gated && code == -2));
         fl_drop(detail);

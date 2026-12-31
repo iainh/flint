@@ -14,7 +14,7 @@ pub type Report { Report(List(Reply), Int, Int, Int) }
 pub fn exchange(
   requests: List(Int),
   cancel_index: Int,
-  convert: fn(List(Int)) -> Result(List(Int), task.Failure(Int)),
+  convert: fn(List(Int)) -> Result(List(Int), task.RuntimeFailure),
 ) -> Result(Report, Nil) {
   let h = unsafe { shim.lookup_begin(cancel_index) }
   case h <= 0 {
@@ -34,7 +34,7 @@ fn run(
   h: Int,
   requests: List(Int),
   cancel_index: Int,
-  convert: fn(List(Int)) -> Result(List(Int), task.Failure(Int)),
+  convert: fn(List(Int)) -> Result(List(Int), task.RuntimeFailure),
 ) -> Result(Report, Nil) {
   case push_keys(h, requests, 0) {
     Error(_) -> Error(Nil)

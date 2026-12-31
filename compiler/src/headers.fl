@@ -478,10 +478,6 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
           False -> Ok(Nil)
         })
         case id {
-          "flint/task.RuntimeFailure" -> case args {
-            [] -> Ok(core.Con("flint/task.Failure", [core.Con("Int", [])]))
-            _ -> Error(issue(scope, at, "RuntimeFailure takes no type arguments"))
-          }
           _ -> case dict.get(data, id) {
             Error(_) -> Error(issue_hint(scope, at, string.append("unknown type: ", name), suggest_type(scope, data, name)))
             Ok(Data(public, arity, definition)) -> case visible(scope, id, public) {

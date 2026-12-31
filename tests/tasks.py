@@ -68,26 +68,38 @@ pub fn main() -> Nil {
         # child fails so the expected error does not depend on scheduling.
         self.main.write_text('''import flint/io
 import flint/list
+import flint/option.{Some}
 import flint/task
 
 @no_suspend pub fn twice(x: Int) -> Int { x * 2 }
 @no_suspend pub fn checked(x: Int) -> Result(Int, Int) {
   case x < 0 { True -> Error(100 - x) False -> Ok(twice(x)) }
 }
+@native_only fn ok(xs: List(Int)) -> Nil {
+  io.println("ok")
+  list.fold(xs, Nil, fn(_, x) { io.println_int(x) })
+}
+@native_only fn failure(f: task.TaskFailure) -> Nil {
+  case f {
+    task.TaskFailure(Some(task.TaskInvalidConcurrency(n)), []) -> { io.println("limit") io.println_int(n) }
+    task.TaskFailure(Some(task.TaskLaunchFailed), []) -> io.println("launch")
+    _ -> io.println("other")
+  }
+}
 @native_only fn show(r: Result(List(Int), task.RuntimeFailure)) -> Nil {
+  case r { Ok(xs) -> ok(xs) Error(f) -> failure(f) }
+}
+@native_only fn show_try(r: Result(List(Int), task.TryTaskFailure(Int))) -> Nil {
   case r {
-    Ok(xs) -> {
-      io.println("ok")
-      list.fold(xs, Nil, fn(_, x) { io.println_int(x) })
-    }
-    Error(task.InvalidConcurrency(n)) -> { io.println("limit") io.println_int(n) }
-    Error(task.ChildFailed(n)) -> { io.println("child") io.println_int(n) }
-    Error(task.LaunchFailed) -> io.println("launch")
+    Ok(xs) -> ok(xs)
+    Error(task.TryChildFailed(n, [])) -> { io.println("child") io.println_int(n) }
+    Error(task.TryChildFailed(_, _)) -> io.println("teardown")
+    Error(task.TryRuntimeFailed(f)) -> failure(f)
   }
 }
 @native_only fn probe(xs: List(Int), n: Int) -> Nil {
   show(task.map_limit(xs, twice, concurrency: n))
-  show(task.try_map_limit(xs, checked, concurrency: n))
+  show_try(task.try_map_limit(xs, checked, concurrency: n))
 }
 @native_only pub fn main() -> Nil {
   probe([], 0)
@@ -96,11 +108,11 @@ import flint/task
   probe([-7], -3)
   probe([], 1)
   probe([4, 1], 1)
-  show(task.try_map([9, -7, 4], checked))
-  show(task.try_map_limit([3, -2, 1], checked, concurrency: 2))
-  show(task.try_map([5, 2, 8], checked))
+  show_try(task.try_map([9, -7, 4], checked))
+  show_try(task.try_map_limit([3, -2, 1], checked, concurrency: 2))
+  show_try(task.try_map([5, 2, 8], checked))
   show(task.all { twice(8), 3, 1, 4, 6, 8, 9, 0, 2, twice(7) })
-  show(task.try_all { checked(7), checked(-5) })
+  show_try(task.try_all { checked(7), checked(-5) })
   show([3, 4] |> task.map_limit(twice, concurrency: 1))
 }
 ''')

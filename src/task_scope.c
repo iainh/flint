@@ -1,5 +1,6 @@
 #include "rt.h"
 #include "pool.h"
+#include "task_failure.h"
 #include <stdlib.h>
 
 // DESIGN §17, after Eio switches: the scope owns the join, while a handle
@@ -20,8 +21,7 @@ typedef struct {
 } Scope;
 
 static Word refused(void) {
-    Word failure = fl_make(1, 0, 0, NULL); // LaunchFailed in task.fl
-    return fl_make(1, 1, 1, &failure);
+    return fl_task_error(fl_task_failure(FL_TASK_LAUNCH_FAILED, 0));
 }
 
 static void run_child(void *ctx) {

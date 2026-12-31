@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "rt.h"
 #include "pool.h"
+#include "task_failure.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -18,7 +19,11 @@ static void refused(Word result) {
     assert(fl_tag(result) == 1);
     Word failure = fl_field(result, 0);
     fl_drop(result);
-    assert(fl_tag(failure) == 1); // task.fl: LaunchFailed
+    // src/task.fl: TaskFailure(Some(TaskLaunchFailed), [])
+    Word primary = fl_field_borrow(failure, 0);
+    assert(fl_tag(failure) == 0 && fl_tag(primary) == 0);
+    assert(fl_tag(fl_field_borrow(primary, 0)) == FL_TASK_LAUNCH_FAILED);
+    assert(fl_tag(fl_field_borrow(failure, 1)) == 0);
     fl_drop(failure);
 }
 

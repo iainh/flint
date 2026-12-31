@@ -1529,6 +1529,7 @@ Replace `src/main.fl` with this file:
 import flint/int
 import flint/io
 import flint/list
+import flint/option.{Some}
 import flint/process
 import flint/task
 
@@ -1541,13 +1542,11 @@ fn report(sales: Result(List(Int), task.RuntimeFailure)) -> Int {
       list.fold(amounts, Nil, fn(_, cents) { io.println_int(cents) })
       0
     }
-    Error(task.InvalidConcurrency(_)) -> { io.println_error("Choose a positive limit") 1 }
-    Error(task.LaunchFailed) -> { io.println_error("Could not start the work") 1 }
-    Error(task.ChildFailed(n)) -> {
-      io.println_error("Invalid ticket count")
-      io.println_error(int.to_string(n))
+    Error(task.TaskFailure(Some(task.TaskInvalidConcurrency(_)), _)) -> {
+      io.println_error("Choose a positive limit")
       1
     }
+    Error(_) -> { io.println_error("Could not start the work") 1 }
   }
 }
 
@@ -1567,6 +1566,8 @@ $ flint run
 ```
 
 Like `list.map`, `task.map` applies a function to each item and keeps the results in input order. Unlike `list.map`, it can run several calls at once and returns a `Result`. We’ve put the printing and error messages in `report` so we can try different ways of running the same batch.
+
+A `task.RuntimeFailure` is a `task.TaskFailure`. Its first field holds the cause the group saw first, such as `TaskInvalidConcurrency(0)`. Its second field lists cleanup failures, which this program never has.
 
 The input and output types can differ. For example, if `format_sales` takes an `Int` and returns a `String`, `task.map(counts, format_sales)` gives us a `Result(List(String), task.RuntimeFailure)`. We’d change `report` to print those strings instead of integers.
 
@@ -1604,13 +1605,30 @@ fn checked_tickets(count: Int) -> Result(Int, Int) {
 }
 ```
 
-Both sides of this `Result` carry an integer. `Ok` holds sales in cents. `Error` holds the invalid ticket count. Replace `main`, including its annotation, with this version:
+Both sides of this `Result` carry an integer. `Ok` holds sales in cents. `Error` holds the invalid ticket count. A batch of these calls can fail in a new way, so add a second report just below `report`:
+
+```flint
+@native_only
+fn report_checked(sales: Result(List(Int), task.TryTaskFailure(Int))) -> Int {
+  case sales {
+    Ok(amounts) -> report(Ok(amounts))
+    Error(task.TryChildFailed(n, _)) -> {
+      io.println_error("Invalid ticket count")
+      io.println_error(int.to_string(n))
+      1
+    }
+    Error(task.TryRuntimeFailed(failure)) -> report(Error(failure))
+  }
+}
+```
+
+`TryChildFailed` carries the `Error` that a worker returned. `TryRuntimeFailed` wraps the same `TaskFailure` that `report` already handles. Replace `main`, including its annotation, with this version:
 
 ```flint
 @native_only
 pub fn main() -> Nil {
   let counts = [3, -1, 4, 2]
-  process.set_exit_status(report(task.try_map_limit(counts, checked_tickets, concurrency: 2)))
+  process.set_exit_status(report_checked(task.try_map_limit(counts, checked_tickets, concurrency: 2)))
 }
 ```
 
@@ -1620,7 +1638,7 @@ Invalid ticket count
 -1
 ```
 
-`task.try_map_limit` accepts a function that can fail. When a worker reports `Error(-1)`, the group stops taking on new work. Calls already under way can finish. The group waits for them before returning `Error(task.ChildFailed(-1))` to `report`.
+`task.try_map_limit` accepts a function that can fail. When a worker reports `Error(-1)`, the group stops taking on new work. Calls already under way can finish. The group waits for them before returning `Error(task.TryChildFailed(-1, []))` to `report_checked`.
 
 ### What happened to the first screening?
 
