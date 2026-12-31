@@ -89,6 +89,8 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/bit_array.push_bits" -> Ok("fl_bit_array_push_bits")
     "flint/bit_array.push_string" -> Ok("fl_bit_array_push_string")
     "flint/bit_array.push_codepoint" -> Ok("fl_bit_array_push_codepoint")
+    "flint/bit_array.int_at" -> Ok("fl_bit_array_int_at")
+    "flint/bit_array.tail_at" -> Ok("fl_bit_array_tail_at")
     "flint/bit_array.read_int" -> Ok("fl_bit_array_read_int")
     "flint/bit_array.read_float" -> Ok("fl_bit_array_read_float")
     "flint/bit_array.read_bits" -> Ok("fl_bit_array_read_bits")

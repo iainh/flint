@@ -221,6 +221,9 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 @no_suspend fn push_bits(acc: BitArray, value: BitArray, size: Int, flags: Int) -> BitArray {}
 @no_suspend fn push_string(acc: BitArray, value: String, size: Int, flags: Int) -> BitArray {}
 @no_suspend fn push_codepoint(acc: BitArray, value: UtfCodepoint, size: Int, flags: Int) -> BitArray {}
+// Only generated after a length guard. Offsets and widths are in bits.
+@no_suspend fn int_at(input: BitArray, offset: Int, width: Int, flags: Int) -> Int {}
+@no_suspend fn tail_at(input: BitArray, offset: Int) -> BitArray {}
 @no_suspend fn read_int(input: BitArray, size: Int, flags: Int) -> Result(#(Int, BitArray), Nil) {}
 @no_suspend fn read_float(input: BitArray, size: Int, flags: Int) -> Result(#(Float, BitArray), Nil) {}
 @no_suspend fn read_bits(input: BitArray, size: Int, flags: Int) -> Result(#(BitArray, BitArray), Nil) {}

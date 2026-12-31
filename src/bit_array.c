@@ -32,8 +32,6 @@ Word fl_bit_array_from_string(Word text) {
     return fl_make3(0, 1, text, 0, len * 8);
 }
 
-Word fl_bit_array_empty(void) { return fl_bit_array_from_string(fl_literal("", 0)); }
-
 Word fl_bit_array_bit_size(Word bits) {
     Word len = fl_field_borrow(bits, 2);
     fl_drop(bits);
@@ -218,6 +216,29 @@ Word fl_bit_array_push_int(Word acc, Word value, Word size, Word flags) {
     write_number((unsigned char *)buf.data, a.len, value, n, flags);
     fl_drop(acc);
     return finish(&buf, len);
+}
+
+// Gustafsson, Programming Efficiently with Binaries and Bit Strings (2007),
+// §5.2: keep the match position instead of constructing intermediate views.
+// The compiler guards the complete fixed prefix first. Defend the memory
+// boundary here too: a bad internal call must never read beyond a slice.
+Word fl_bit_array_int_at(Word input, Word offset, Word n, Word flags) {
+    FlBits b = fl_bits(input);
+    if (offset < 0 || n <= 0 || n > 64 || offset > b.len - n)
+        fl_trap("bit_array", 0, 0, "invalid fixed read");
+    b.start += offset;
+    b.len -= offset;
+    Word value = number(b, n, flags);
+    fl_drop(input);
+    return value;
+}
+
+Word fl_bit_array_tail_at(Word input, Word offset) {
+    Word len = fl_field_borrow(input, 2);
+    if (offset < 0 || offset > len) fl_trap("bit_array", 0, 0, "invalid fixed tail");
+    Word tail = offset == len ? fl_bit_array_empty() : view(input, offset, len - offset);
+    fl_drop(input);
+    return tail;
 }
 
 Word fl_bit_array_read_int(Word input, Word size, Word flags) {

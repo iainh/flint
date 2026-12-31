@@ -75,6 +75,8 @@ Word fl_bit_array_push_float(Word acc, Word value, Word size, Word flags);
 Word fl_bit_array_push_bits(Word acc, Word value, Word size, Word flags);
 Word fl_bit_array_push_string(Word acc, Word value, Word size, Word flags);
 Word fl_bit_array_push_codepoint(Word acc, Word value, Word size, Word flags);
+Word fl_bit_array_int_at(Word bits, Word offset, Word width, Word flags);
+Word fl_bit_array_tail_at(Word bits, Word offset);
 Word fl_bit_array_read_int(Word bits, Word size, Word flags);
 Word fl_bit_array_read_float(Word bits, Word size, Word flags);
 Word fl_bit_array_read_bits(Word bits, Word size, Word flags);

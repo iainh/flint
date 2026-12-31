@@ -1,8 +1,27 @@
 # Flint compiler comparison
 
+## Fixed-width bit matches
+
+Matching the same input 100,000 times now allocates nothing inside the loop. Constructing a fresh 64-bit input each time still allocates its bytes and view. The round trip took 51% less time with `flint` and 55% less with `front`. Peak RSS barely changed.
+
+| Before → after, medians unless noted | `flint` | Self-built `front` |
+|---|---:|---:|
+| 300,000 round trips, ms | 44.65 → 21.71 | 61.82 → 27.55 |
+| Runtime p95, ms | 56.63 → 24.68 | 67.29 → 29.82 |
+| Allocations at 100,000 round trips | 800,010 → 200,010 | 1,000,010 → 200,010 |
+| Bytes allocated | 33,108,647 → 8,908,647 | 39,508,647 → 8,908,647 |
+| Peak RSS, KiB | 1,794 → 1,780 | 1,736 → 1,740 |
+| Executable bytes | 392,128 → 394,344 | 148,600 → 148,880 |
+| Clean build, ms | 658.56 → 654.07 | 164.99 → 163.52 |
+| Editor error / repair, ms | 2.86 / 4.94 → 2.83 / 4.91 | 0.66 / 1.31 → 0.69 / 1.28 |
+
+These are fresh paired runs of the [round trip below](#string-chains-and-aligned-bit-segments) against the aligned-segment compiler. To isolate matching, pass `<<191, 52, 18, 9>>` unchanged through a tail-recursive loop. Match `<<a:3, b:5-signed, c:16-little, _:bits>>` and add `a + b + c` each time. At 100,000 iterations the sum was 466,400,000. Valgrind counted 900,021 allocations with the previous `flint` and 1,100,021 with the previous `front`. Both now make 15, the same as at two iterations. With `<<7, 8>>`, both still print the custom assertion message and exit with status 70.
+
+[Gustafsson, §5.2](https://erlang.org/euc/07/papers/1700Gustafsson.pdf) keeps the match position across recursive Erlang calls. Flint applies the idea **within one pattern**. [Zig](../src/sema.zig) and [Flint](../compiler/src/check.fl) check the length before reading fixed-width integers at immutable offsets. A named non-empty tail gets a [view that owns the backing bytes](../src/bit_array.c). An ignored tail needs none. Dynamic widths, UTF, floats and byte-alignment checks retain the general reader. `front` also retains it for literal fields and guards that depend on bindings. [Regression cases](../tests/bit_arrays.fl) cover short and excess input, signed fields, unaligned views and guard failure.
+
 ## String chains and aligned bit segments
 
-Both compilers cut a seven-part join from six allocations to one. The 64-bit round trip also got faster, but it still allocates the input, match result and tail. Peak RSS barely changed in either loop.
+Both compilers cut a seven-part join from six allocations to one. At this stage the faster 64-bit round trip still allocated the input, match result and tail. Peak RSS barely changed in either loop.
 
 | Before → after, medians unless noted | `flint` | Self-built `front` |
 |---|---:|---:|

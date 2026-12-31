@@ -291,12 +291,26 @@ int fl_buffer_grow(FlBuffer *buffer, uint64_t capacity) {
 
 Word fl_buffer_finish(FlBuffer *buffer) {
     if (!buffer->storage) return (Word)new_string(0);
-    String *s = realloc(buffer->storage, sizeof(String) + buffer->len + 1);
-    if (!s) s = buffer->storage;
+    // Bit constructors reserve the exact size. Even a same-size realloc
+    // may move the buffer, and it never gives us any space back.
+    String *s = buffer->storage;
+    if (buffer->len < buffer->cap) {
+        String *trimmed = realloc(s, sizeof(String) + buffer->len + 1);
+        if (trimmed) s = trimmed;
+    }
     init_header(&s->header, 0);
     s->len = buffer->len;
     s->bytes[s->len] = 0;
     return (Word)s;
+}
+
+// The initial accumulator of every bit literal is immutable. Use the same
+// immortal headers as generated literals, including for the backing bytes:
+// to_string can return them independently of the empty view.
+Word fl_bit_array_empty(void) {
+    static String bytes = { .header.refs = UINT64_MAX, .bytes = "" };
+    static Box empty = { .header = { .refs = UINT64_MAX, .mask = 1 }, .fields = { (Word)&bytes, 0, 0 } };
+    return (Word)&empty;
 }
 
 // Source literals are already UTF-8. Keep explicit lengths throughout: U+0000

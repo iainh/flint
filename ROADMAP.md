@@ -420,7 +420,8 @@ Both [Zig](src/parser.zig) and [Flint](compiler/src/expr.fl) already lower simpl
 - [x] Lower known `Result` and `Option` map chains to branches and SSA joins. Keep escaping results boxed. Compare with [handwritten `case`](bench/bootstrap.md#result-and-option-chains) and [test](tests/bootstrap.py) early errors, skipped callbacks and cleanup. Don’t assume arbitrary `use` callbacks run once.
 - [x] Share outer tag reads and identical literal or prefix comparisons (including their length checks) across arms without moving guards. Eliminate [temporary tuples and records](bench/bootstrap.md#match-tests-and-temporary-aggregates) used only for projections. Preserve field effects, failures and escaping boxes.
 - [x] Lower direct `<>` and `string.append` chains to one sized allocation. Use bounds-checked, byte-aligned loads and stores for 8-, 16-, 32- and 64-bit numbers. [Measure both loops](bench/bootstrap.md#string-chains-and-aligned-bit-segments) and check shared strings, effect order, truncation and unaligned views.
-- [ ] Measure sharing length checks across distinct strings. Profile the remaining allocations for bit-array match results and tails before changing how views escape.
+- [x] Eliminate intermediate results and tails in [fixed-width integer matches](bench/bootstrap.md#fixed-width-bit-matches). Check the prefix length once and keep the backing bytes alive when a tail escapes.
+- [ ] Measure sharing length checks across distinct strings.
 - [ ] Require matched before/after runs on both compilers. Record allocation counts, peak memory, runtime, code size, clean builds and edit latency. Include effectful and failing controls. Keep only measured wins that preserve behaviour, regardless of whether the source uses pipes or nested calls.
 
 ### 7. Ship both compilers and tools together

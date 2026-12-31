@@ -468,6 +468,53 @@ const Body = struct {
         const c = b.c;
         const length = c.signatures.items[(try c.lookup(loc, m.bit_prefix ++ "bit_size")).kind.function];
         try c.unify(loc, length.params[0], b.ty(input));
+        // Gustafsson, Programming Efficiently with Binaries and Bit Strings
+        // (2007), §5.2. Keep an immutable bit offset instead of a tail box.
+        // Decide before emitting anything: dynamic widths can depend on
+        // previous bindings, and bytes tails can fail on alignment.
+        fixed: {
+            var total: i64 = 0;
+            var tail = false;
+            for (segments, 0..) |seg, i| {
+                const k = seg.data.constructor;
+                const size = k.bit_size.?.data;
+                if (size != .int) break :fixed;
+                const flags = k.args[1].data.int;
+                if (i + 1 == segments.len and eq(k.name, m.bit_prefix ++ "read_bits") and size.int == -1 and flags == 1) {
+                    tail = true;
+                    break;
+                }
+                const unit = flags & 511;
+                if (!eq(k.name, m.bit_prefix ++ "read_int") or unit == 0 or size.int <= 0 or size.int > @divTrunc(64, unit)) break :fixed;
+                total += size.int * unit;
+            }
+            if (total == 0) break :fixed;
+            const n = try b.emit(loc, m.int, .{ .call = .{ .target = length.target, .args = try one(b.a, input) } });
+            const required = try b.emit(loc, m.int, .{ .constant = total });
+            try b.guard(loc, try b.emit(loc, m.boolean, .{ .binary = .{ .op = if (tail) .ge else .eq, .lhs = n, .rhs = required } }), miss);
+            var offset: i64 = 0;
+            for (segments) |seg| {
+                const k = seg.data.constructor;
+                const pat = k.args[0];
+                const flags = k.args[1].data.int;
+                const width = if (offset == total) 0 else k.bit_size.?.data.int * (flags & 511);
+                if (pat.data != .name or !eq(pat.data.name, "_")) {
+                    const reader = if (width == 0) m.bit_prefix ++ "tail_at" else m.bit_prefix ++ "int_at";
+                    const sig = c.signatures.items[(try c.lookup(seg.loc, reader)).kind.function];
+                    const args = try b.a.alloc(V, sig.params.len);
+                    args[0] = input;
+                    args[1] = try b.emit(seg.loc, m.int, .{ .constant = offset });
+                    if (width != 0) {
+                        args[2] = try b.emit(seg.loc, m.int, .{ .constant = width });
+                        args[3] = try b.emit(seg.loc, m.int, .{ .constant = flags });
+                    }
+                    const field = try b.emit(seg.loc, sig.result, .{ .call = .{ .target = sig.target, .args = args } });
+                    _ = try b.pattern(pat, field, base, miss, null);
+                }
+                offset += width;
+            }
+            return .{ .count = 0 };
+        }
         var rest = input;
         for (segments) |seg| {
             const k = seg.data.constructor;
@@ -895,7 +942,7 @@ const Query = struct {
         }
         for (queries, 0..) |*q, i| {
             const group = &queries[root(queries, i)];
-            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v6\x00");
+            if (group.members.items.len == 0) try group.key.appendSlice(a, "sema-core-v7\x00");
             try group.members.append(a, i);
             var hash: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(q.inputs.bytes.items, &hash, .{});

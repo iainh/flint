@@ -11,7 +11,22 @@ fn packet(data: BitArray) {
   }
 }
 
+fn split(data: BitArray) {
+  case data {
+    <<_:3, x:size(3)-unit(4)-signed-little, tail:bits>> -> Ok(#(x, tail))
+    _ -> Error(Nil)
+  }
+}
+
 pub fn main() {
+  // The prefix ends one bit before a byte boundary. The returned view
+  // must keep its bytes alive after split drops its input.
+  assert split(<<0:14>>) == Error(Nil)
+  assert split(<<0:3, 0xef, 15:4>>) == Ok(#(-17, <<>>))
+  let assert Ok(#(value, leftover)) = split(<<0:3, 0xef, 15:4, 5:3>>)
+  assert value == -17 && leftover == <<5:3>>
+  assert case leftover { <<_:2>> -> False <<x:3>> if x == 4 -> False <<y:3>> -> y == 5 _ -> False }
+  assert b.to_string(<<>>) == Ok("")
   // Byte-aligned views need not start on a machine-word boundary. Check
   // against literal bytes so symmetric encoder/decoder bugs cannot cancel.
   let wire = <<7, 128, 1, 120, 86, 52, 18, 1, 2, 3, 4, 5, 6, 7, 8>>

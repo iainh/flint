@@ -562,30 +562,91 @@ fn pack(at: syntax.Loc, ps: List(core.Param), n: Int, values: List(core.Expr), f
   }
 }
 
+// Gustafsson, Programming Efficiently with Binaries and Bit Strings (2007),
+// §5.2. Track a position in the original input. Only a named final tail
+// needs a view. Work on checked reads so we keep all binding diagnostics.
+// A single length guard suffices only when the fields cannot fail to bind.
+fn fixed_bits(input: core.Expr, reads: List(Read), offset: Int, steps: List(core.Step), body: core.Expr) -> Result(core.Expr, Nil) {
+  let num = core.Con("Int", [])
+  case reads {
+    [Read(
+      core.Expr(at, _, core.Direct("flint/bit_array.read_int", [_, core.Expr(_, _, core.Number(size)), core.Expr(_, _, core.Number(flags)) as options])),
+      core.Tag(0, [core.Tag(0, [core.Bind(name, _), core.Bind(_, _)])])
+    ), ..rest] -> {
+      let unit = flags % 512
+      case unit > 0 && size > 0 && size <= 64 / unit {
+        False -> Error(Nil)
+        True -> {
+          let width = size * unit
+          let args = [input, core.Expr(at, num, core.Number(offset)), core.Expr(at, num, core.Number(width)), options]
+          let value = core.Expr(at, num, core.Direct("flint/bit_array.int_at", args))
+          let next = case name { "_" -> steps _ -> [core.Step(at, name, value), ..steps] }
+          fixed_bits(input, rest, offset + width, next, body)
+        }
+      }
+    }
+    [Read(core.Expr(at, _, core.Direct("flint/bit_array.bit_size", [_])), core.Exact(0))]
+    | [Read(core.Expr(at, _, core.Local(_)), core.Bind(_, _))] -> {
+      let pos = core.Expr(at, num, core.Number(offset))
+      let length = core.Expr(at, num, core.Direct("flint/bit_array.bit_size", [input]))
+      let #(op, bindings) = case reads {
+        [Read(_, core.Bind(name, t))] -> {
+          let tail = core.Expr(at, t, core.Direct("flint/bit_array.tail_at", [input, pos]))
+          #(syntax.Ge, case name { "_" -> steps _ -> [core.Step(at, name, tail), ..steps] })
+        }
+        _ -> #(syntax.Eq, steps)
+      }
+      let valid = core.Expr(at, core.Con("Bool", []), core.Binary(op, length, pos))
+      // expr.fl inserts a true guard for let assert so the failure message
+      // is checked. Replace it only now. Other guards may depend on fields.
+      use success <- result.try(case body {
+        core.Expr(_, _, core.Let("guard$", core.Expr(_, _, core.Number(1)), then)) -> Ok(then)
+        core.Expr(_, _, core.Let("guard$", _, _)) -> Error(Nil)
+        _ -> Ok(body)
+      })
+      Ok(core.Expr(at, core.ty(body), core.Let("guard$", valid, core.sequence(bindings, success))))
+    }
+    _ -> Error(Nil)
+  }
+}
+
 // A failed read and a failed guard both resume at the next source arm.
 // Pack the bindings once so neither the remaining arms nor the reads are
 // duplicated, and let the usual match ownership pass release temporaries.
 fn branches(at: syntax.Loc, subject: core.Expr, out: core.Ty, rev: List(Branch)) -> core.Expr {
-  let arms = list.fold(rev, [], fn(rest, branch) { case branch {
-    Branch(arm, [], _) -> [arm, ..rest]
-    Branch(core.Arm(p, body), reads, bindings) -> {
-      let saved = core.Expr(at, core.ty(subject), core.Local("match$"))
-      let #(value, fields) = pack(at, bindings, 0, [], [])
-      let nil = core.Con("Nil", [])
-      let result = core.Con("Result", [core.ty(value), nil])
-      let ok = core.Expr(at, result, core.Make(0, [value]))
-      let miss = core.Expr(at, result, core.Make(1, [core.Expr(at, nil, core.Number(0))]))
-      let attempt = list.fold(reads, ok, fn(success, read) { case read { Read(x, pat) ->
-        core.Expr(at, result, core.Match(x, [core.Arm(pat, success), core.Arm(core.Bind("_", core.ty(x)), miss)]))
-      } })
-      let any = core.Bind("_", core.ty(subject))
-      let candidate = core.Expr(at, result, core.Match(saved, [core.Arm(p, attempt), core.Arm(any, miss)]))
-      let fallback = core.Expr(at, out, core.Match(saved, rest))
-      let matched = core.Arm(core.Tag(0, [fields]), body)
-      let decision = core.Match(candidate, [matched, core.Arm(core.Bind("_", result), fallback)])
-      [core.Arm(core.Bind("match$", core.ty(subject)), core.Expr(at, out, decision))]
+  let arms = list.fold(rev, [], fn(rest, branch) {
+    // Keep the original arm until alternatives have shared its body.
+    let lowered = case branch {
+      Branch(_, [], _) -> branch
+      Branch(core.Arm(core.Bind(root, core.Con("flint/bit_array.BitArray", []) as bits) as p, body), reads, _) -> {
+        let input = core.Expr(at, bits, core.Local(root))
+        case fixed_bits(input, list.reverse(reads), 0, [], body) {
+          Ok(fast) -> Branch(core.Arm(p, fast), [], [])
+          Error(_) -> branch
+        }
+      }
+      _ -> branch
     }
-  } })
+    case lowered {
+      Branch(arm, [], _) -> [arm, ..rest]
+      Branch(core.Arm(p, body), reads, bindings) -> {
+        let saved = core.Expr(at, core.ty(subject), core.Local("match$"))
+        let #(value, fields) = pack(at, bindings, 0, [], [])
+        let nil = core.Con("Nil", [])
+        let result = core.Con("Result", [core.ty(value), nil])
+        let ok = core.Expr(at, result, core.Make(0, [value]))
+        let miss = core.Expr(at, result, core.Make(1, [core.Expr(at, nil, core.Number(0))]))
+        let attempt = list.fold(reads, ok, fn(success, read) { case read { Read(x, pat) ->
+            core.Expr(at, result, core.Match(x, [core.Arm(pat, success), core.Arm(core.Bind("_", core.ty(x)), miss)]))
+        } })
+        let any = core.Bind("_", core.ty(subject))
+        let candidate = core.Expr(at, result, core.Match(saved, [core.Arm(p, attempt), core.Arm(any, miss)]))
+        let fallback = core.Expr(at, out, core.Match(saved, rest))
+        let matched = core.Arm(core.Tag(0, [fields]), body)
+        let decision = core.Match(candidate, [matched, core.Arm(core.Bind("_", result), fallback)])
+        [core.Arm(core.Bind("match$", core.ty(subject)), core.Expr(at, out, decision))]
+      }
+    } })
   core.Expr(at, out, core.Match(subject, arms))
 }
 
