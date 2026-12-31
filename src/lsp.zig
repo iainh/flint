@@ -518,7 +518,7 @@ pub fn serve(io: std.Io) !u8 {
                 const edits = try formatting(a, &projects, msg.object.get("params") orelse .null);
                 try wire.send(a, w, .{ .jsonrpc = "2.0", .id = id, .result = edits });
             } else if (std.meta.stringToEnum(nav.Method, method)) |request| {
-                try nav.respond(a, w, &projects, id.?, request, msg.object.get("params") orelse .null);
+                try nav.respond(io, a, w, &projects, id.?, request, msg.object.get("params") orelse .null);
             } else try reject(a, w, id, -32601, "Method not found");
             continue;
         }

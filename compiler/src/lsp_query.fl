@@ -118,8 +118,9 @@ fn hover(target: Found, selection: spans.Span, actual: core.Ty) -> String {
         }
         _ -> join([name, ": ", describe(case actual { core.Var("") -> t _ -> actual })])
       }
-      let value = case doc { "" -> detail _ -> join([detail, "\n\n", doc]) }
-      join(["{\"contents\":{\"kind\":\"plaintext\",\"value\":", json.quote(value), "},\"range\":", range(selection), "}"])
+      let fenced = join(["```flint\n", detail, "\n```"])
+      let value = case doc { "" -> fenced _ -> join([fenced, "\n\n", doc]) }
+      join(["{\"contents\":{\"kind\":\"markdown\",\"value\":", json.quote(value), "},\"range\":", range(selection), "}"])
     }
     _ -> "null"
   }

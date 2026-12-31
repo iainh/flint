@@ -101,33 +101,40 @@ fn param(p: syntax.Param) -> String {
     case label { "" -> "" _ -> string.append(label, " ") }, name, annotation(a, ": ")]) }
 }
 
-fn signature(name: String, args: List(String), result: String, index: Int) -> String {
+fn doc_field(docs: String) -> String {
+  case docs {
+    "" -> ""
+    _ -> lsp_query.join([",\"documentation\":{\"kind\":\"markdown\",\"value\":", json.quote(docs), "}"])
+  }
+}
+
+fn signature(name: String, args: List(String), result: String, docs: String, index: Int) -> String {
   let label = lsp_query.join([name, "(", lsp_query.separated(args, ", "), ")", result])
   let params = list.map(args, fn(arg) { lsp_query.join(["{\"label\":", json.quote(arg), "}"]) })
   let n = case index < headers.length(args) { True -> index False -> 0 }
-  lsp_query.join(["{\"signatures\":[{\"label\":", json.quote(label), ",\"parameters\":", lsp_query.array(params),
+  lsp_query.join(["{\"signatures\":[{\"label\":", json.quote(label), doc_field(docs), ",\"parameters\":", lsp_query.array(params),
     "}],\"activeSignature\":0,\"activeParameter\":", int.to_string(n), "}"])
 }
 
 type Kind { Function(List(syntax.Param), syntax.Annotation) Constructor(List(syntax.Ref), List(String), String) TypeName }
-type Member { Member(String, Kind) }
+type Member { Member(String, Kind, String) }
 
 fn members(m: syntax.Module, local: Bool) -> List(Member) {
   case m { syntax.Module(_, _, data, functions, _) -> {
-    let values = list.fold(functions, [], fn(acc, f) { case f { syntax.Function(_, name, public, _, ps, ret, _) -> {
+    let values = list.fold(functions, [], fn(acc, f) { case f { syntax.Function(_, name, public, attrs, ps, ret, _) -> {
       let visible = case local { True -> True False -> public }
-      case visible { True -> [Member(name, Function(ps, ret)), ..acc] False -> acc }
+      case visible { True -> [Member(name, Function(ps, ret), attrs.metadata.docs), ..acc] False -> acc }
     } } })
-    list.fold(data, values, fn(acc, d) { case d { syntax.Data(_, ty, syntax.TypeInfo(public, hidden, _), vars, all, _) -> {
+    list.fold(data, values, fn(acc, d) { case d { syntax.Data(_, ty, syntax.TypeInfo(public, hidden, meta), vars, all, _) -> {
       let variants = case local || !hidden { True -> all False -> [] }
       let visible = case local { True -> True False -> public }
       case visible {
         False -> acc
         True -> {
           let out = case vars { [] -> ty _ -> lsp_query.join([ty, "(", lsp_query.separated(vars, ", "), ")"]) }
-          let tags = list.fold(variants, acc, fn(a, v) { case v { syntax.Variant(_, name, fields, labels, _) -> [Member(name, Constructor(fields, labels, out)), ..a] } })
+          let tags = list.fold(variants, acc, fn(a, v) { case v { syntax.Variant(_, name, fields, labels, vmeta) -> [Member(name, Constructor(fields, labels, out), vmeta.docs), ..a] } })
           case list.fold(variants, False, fn(found, v) { case v { syntax.Variant(_, n, _, _, _) -> case n == ty { True -> True False -> found } } }) {
-            True -> tags False -> [Member(ty, TypeName), ..tags]
+            True -> tags False -> [Member(ty, TypeName, meta.docs), ..tags]
           }
         }
       }
@@ -157,19 +164,19 @@ fn fields(ts: List(syntax.Ref), labels: List(String)) -> List(String) {
 
 fn help(modules: List(syntax.Module), scope: headers.Scope, call: Frame) -> String {
   case call {
-    Frame(_, "Ok", i, _) -> signature("Ok", ["a"], " -> Result(a, e)", i)
-    Frame(_, "Error", i, _) -> signature("Error", ["e"], " -> Result(a, e)", i)
+    Frame(_, "Ok", i, _) -> signature("Ok", ["a"], " -> Result(a, e)", "", i)
+    Frame(_, "Error", i, _) -> signature("Error", ["e"], " -> Result(a, e)", "", i)
     Frame(_, name, index, label) -> case headers.resolve(scope, syntax.position(1, 1), name) {
     Error(_) -> "null"
     Ok(id) -> list.fold(modules, "null", fn(acc, m) { case m { syntax.Module(owner, _, _, _, _) -> {
       let local = case scope { headers.Scope(current, _) -> owner == current }
       case string.starts_with(id, string.append(owner, ".")) {
         False -> acc
-        True -> list.fold(members(m, local), acc, fn(a, item) { case item { Member(n, kind) -> case headers.qualify(owner, n) == id {
+        True -> list.fold(members(m, local), acc, fn(a, item) { case item { Member(n, kind, docs) -> case headers.qualify(owner, n) == id {
           False -> a
           True -> case kind {
-            Function(ps, ret) -> signature(name, list.map(ps, param), annotation(ret, " -> "), parameter(syntax.labels(ps), label, 0, index))
-            Constructor(ts, labels, ty) -> signature(name, fields(ts, labels), string.append(" -> ", ty), parameter(labels, label, 0, index))
+            Function(ps, ret) -> signature(name, list.map(ps, param), annotation(ret, " -> "), docs, parameter(syntax.labels(ps), label, 0, index))
+            Constructor(ts, labels, ty) -> signature(name, fields(ts, labels), string.append(" -> ", ty), docs, parameter(labels, label, 0, index))
             TypeName -> a
           }
         } } })
@@ -184,13 +191,13 @@ fn edit(s: spans.Span, text: String) -> String {
 
 type Prefix { Prefix(String, spans.Span) }
 
-fn suggest(acc: List(String), prefix: Prefix, name: String, kind: Int, qualifier: String, extra: String) -> List(String) {
+fn suggest(acc: List(String), prefix: Prefix, name: String, kind: Int, qualifier: String, docs: String, extra: String) -> List(String) {
   case prefix { Prefix(part, span) -> case string.starts_with(name, part) {
     False -> acc
     True -> {
       let insert = string.append(qualifier, name)
       let detail = case qualifier { "" -> "" _ -> lsp_query.join([",\"detail\":", json.quote(insert)]) }
-      [lsp_query.join(["{\"label\":", json.quote(name), ",\"kind\":", int.to_string(kind), ",\"textEdit\":", edit(span, insert), detail, extra, "}"]), ..acc]
+      [lsp_query.join(["{\"label\":", json.quote(name), ",\"kind\":", int.to_string(kind), ",\"textEdit\":", edit(span, insert), detail, doc_field(docs), extra, "}"]), ..acc]
     }
   } }
 }
@@ -199,14 +206,14 @@ fn complete(modules: List(syntax.Module), scope: headers.Scope, alias: String, p
   case scope { headers.Scope(owner, imports) -> {
     let start = case alias {
       "" -> {
-        let names = list.fold(locals, [], fn(a, name) { suggest(a, prefix, name, 6, "", "") })
-        list.fold(["Ok", "Error", "True", "False", "Nil"], names, fn(a, name) { suggest(a, prefix, name, 4, "", "") })
+        let names = list.fold(locals, [], fn(a, name) { suggest(a, prefix, name, 6, "", "", "") })
+        list.fold(["Ok", "Error", "True", "False", "Nil"], names, fn(a, name) { suggest(a, prefix, name, 4, "", "", "") })
       }
       _ -> []
     }
     let items = list.fold(modules, start, fn(acc, m) { case m {
       syntax.Module("flint/builtin", _, _, _, _) -> acc
-      syntax.Module(target, _, _, _, _) -> {
+      syntax.Module(target, _, _, _, mdocs) -> {
         let local = target == owner
         let short = case dict.get(imports, alias) { Ok(id) -> case id == target { True -> alias False -> path.basename(target) } _ -> path.basename(target) }
         let imported = dict.get(imports, short)
@@ -221,10 +228,10 @@ fn complete(modules: List(syntax.Module), scope: headers.Scope, alias: String, p
               Ok(_) -> ""
               _ -> lsp_query.join([",\"additionalTextEdits\":[", edit(spans.Span(0, 0, 0, 0), lsp_query.join(["import ", target, "\n"])), "]"])
             } }
-            let base = case qualify { True -> suggest(acc, prefix, short, 9, "", extra) False -> acc }
-            list.fold(members(m, local), base, fn(a, item) { case item { Member(name, kind) -> {
+            let base = case qualify { True -> suggest(acc, prefix, short, 9, "", mdocs, extra) False -> acc }
+            list.fold(members(m, local), base, fn(a, item) { case item { Member(name, kind, docs) -> {
               let tag = case kind { Function(_, _) -> 3 Constructor(_, _, _) -> 4 TypeName -> 13 }
-              suggest(a, prefix, name, tag, qualifier, extra)
+              suggest(a, prefix, name, tag, qualifier, docs, extra)
             } } })
           }
         }
@@ -237,9 +244,9 @@ fn complete(modules: List(syntax.Module), scope: headers.Scope, alias: String, p
 fn paths(modules: List(syntax.Module), owner: String, prefix: Prefix) -> String {
   lsp_query.array(list.fold(modules, [], fn(acc, m) { case m {
     syntax.Module("flint/builtin", _, _, _, _) -> acc
-    syntax.Module(name, _, _, _, _) -> case name == owner {
+    syntax.Module(name, _, _, _, docs) -> case name == owner {
       True -> acc
-      False -> suggest(acc, prefix, name, 9, "", "")
+      False -> suggest(acc, prefix, name, 9, "", docs, "")
     }
   } }))
 }

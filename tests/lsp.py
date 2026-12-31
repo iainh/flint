@@ -766,7 +766,112 @@ class LanguageServer(unittest.TestCase):
         else:
             self.assertIn('string', unquote(uri))
             text = (Path(__file__).resolve().parents[1] / 'src/string.fl').read_text()
-        self.assertTrue(contains(span, token(text, 'append')['start']), span)
+        decl = token(text, 'pub fn append')
+        decl_name = {'line': decl['start']['line'], 'character': decl['start']['character'] + len('pub fn ')}
+        self.assertTrue(contains(span, decl_name), span)
+
+    def test_stdlib_docs_and_sources(self):
+        main = self.src / 'main.fl'
+        source = (
+            'import flint/dynamic\n'
+            'import flint/dynamic/decode\n'
+            'import flint/io\n'
+            'import flint/string\n'
+            '@native_only pub fn main() -> Nil {\n'
+            '  let s = string.append("a", "b")\n'
+            '  let _ = decode.run(dynamic.string(s), decode.string)\n'
+            '  io.println(s)\n'
+            '}\n'
+        )
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+
+        # Hover renders Markdown with fenced Flint signatures and stdlib docs/examples.
+        for word, occ, expected in [
+            ('flint/string', 0, 'UTF-8 string operations'),
+            ('flint/io', 0, 'Standard input, standard output'),
+            ('flint/dynamic/decode', 0, 'Composable decoders'),
+            ('append', 0, 'Appends `second` to the end of `first`'),
+            ('run', 0, 'Runs `decoder` on `data`'),
+            ('println', 0, 'Writes `text` followed by a newline'),
+        ]:
+            with self.subTest(hover=word):
+                hover = self.at('hover', main, token(source, word, occ))
+                self.assertIsNotNone(hover, word)
+                contents = hover['contents']
+                self.assertEqual(contents['kind'], 'markdown', contents)
+                self.assertTrue(contents['value'].startswith('```flint\n'), contents)
+                self.assertIn(expected, contents['value'])
+                self.assertIn('```flint', contents['value'].partition('\n\n')[2])
+
+        # Go-to-definition resolves nested stdlib modules (dynamic/decode.fl) and io.fl on disk.
+        for word, suffix, decl_prefix in [
+            ('run', 'dynamic/decode.fl', 'pub fn run'),
+            ('println', 'io.fl', 'pub fn println'),
+        ]:
+            with self.subTest(definition=word):
+                uri, span = self.definition(main, token(source, word))
+                target = Path(unquote(urlsplit(uri).path))
+                self.assertTrue(str(target).endswith(suffix), uri)
+                self.assertTrue(target.is_file(), target)
+                text = target.read_text()
+                decl = token(text, decl_prefix)
+                decl_name = {'line': decl['start']['line'], 'character': decl['start']['character'] + len('pub fn ')}
+                self.assertTrue(contains(span, decl_name), span)
+
+        # Completion items carry Markdown documentation for functions and module imports.
+        items = self.complete(main, 2, source.replace('io.println(s)', 'io.pri|'))
+        println_item = next(i for i in items if i['label'] == 'println')
+        self.assertEqual(println_item['documentation']['kind'], 'markdown')
+        self.assertIn('Writes `text` followed by a newline', println_item['documentation']['value'])
+
+        imp_items = self.complete(main, 3, source.replace('import flint/string', 'import flint/str|'))
+        str_item = next(i for i in imp_items if i['label'] == 'flint/string')
+        self.assertEqual(str_item['documentation']['kind'], 'markdown')
+        self.assertIn('UTF-8 string operations', str_item['documentation']['value'])
+
+        # Signature help includes Markdown documentation for stdlib functions including flint/io.
+        sig_src = source.split('io.println(')[0] + 'io.println('
+        self.change(main, 4, sig_src)
+        sig = self.request('textDocument/signatureHelp', textDocument={'uri': main.as_uri()},
+                           position=token(sig_src + '|', '|')['start'])
+        self.assertTrue(sig and sig['signatures'], sig)
+        self.assertEqual(sig['signatures'][0]['documentation']['kind'], 'markdown')
+        self.assertIn('Writes `text` followed by a newline', sig['signatures'][0]['documentation']['value'])
+
+    def test_standalone_stdlib_navigation(self):
+        # Resolve installed stdlib source relative to the server binary without opening any project.
+        candidates = [
+            FLINT.parent / 'src/list.fl',
+            FLINT.parent.parent / 'lib/flint/list.fl',
+            FLINT.parent.parent / 'lib64/flint/list.fl',
+            FLINT.parent.parent.parent / 'src/list.fl',
+        ]
+        stdlib_list = next((Path(os.path.normpath(p)) for p in candidates if p.is_file()), None)
+        self.assertIsNotNone(stdlib_list, candidates)
+        text = stdlib_list.read_text()
+        doc = {'uri': stdlib_list.as_uri()}
+
+        symbols = self.request('textDocument/documentSymbol', textDocument=doc)
+        names = {s['name'] for s in symbols}
+        self.assertTrue({'map', 'fold', 'filter', 'reverse'} <= names, names)
+
+        decl = token(text, 'pub fn reverse')
+        pos = {'line': decl['start']['line'], 'character': decl['start']['character'] + len('pub fn ')}
+        hover = self.request('textDocument/hover', textDocument=doc, position=pos)
+        self.assertIsNotNone(hover)
+        self.assertEqual(hover['contents']['kind'], 'markdown')
+        self.assertIn('reverse', hover['contents']['value'])
+
+        # Jumping from a reference to another stdlib module inside list.fl resolves its installed file.
+        order_ref = token(text, 'order.Order')
+        order_pos = {'line': order_ref['start']['line'], 'character': order_ref['start']['character'] + len('order.')}
+        defn = self.request('textDocument/definition', textDocument=doc, position=order_pos)
+        self.assertIsNotNone(defn)
+        item = defn[0] if isinstance(defn, list) else defn
+        target = Path(unquote(urlsplit(item.get('uri', item.get('targetUri'))).path))
+        self.assertTrue(str(target).endswith('order.fl'), item)
+        self.assertTrue(target.is_file(), target)
 
     def test_c_definition(self):
         # Only this test allows the importer to invoke Clang.

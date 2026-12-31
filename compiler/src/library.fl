@@ -43,14 +43,42 @@ fn builtins() -> Result(syntax.Module, String) {
   }
 }
 
-@native_only pub fn load(root: String, modules: List(syntax.Module), files: List(source.Source)) -> Result(List(syntax.Module), String) {
-  use data <- result.try(builtins())
-  use output <- result.try(declarations("io", "pub fn read_line() -> Result(String, String) {}
+@native_only pub fn directory(root: String) -> String {
+  let src = path.join(root, "src")
+  case fs.read(path.join(src, "string.fl")) {
+    Ok(_) -> src
+    Error(_) -> {
+      let lib = path.join(path.dirname(root), "lib/flint")
+      case fs.read(path.join(lib, "string.fl")) {
+        Ok(_) -> lib
+        Error(_) -> {
+          let lib64 = path.join(path.dirname(root), "lib64/flint")
+          case fs.read(path.join(lib64, "string.fl")) {
+            Ok(_) -> lib64
+            Error(_) -> src
+          }
+        }
+      }
+    }
+  }
+}
+
+@native_only fn load_io(dir: String) -> Result(syntax.Module, String) {
+  case fs.read(path.join(dir, "io.fl")) {
+    Ok(data) -> parser.library("io", data)
+    Error(_) -> declarations("io", "pub fn read_line() -> Result(String, String) {}
     pub fn print(text: String) -> Nil {}
     pub fn println(text: String) -> Nil {}
     pub fn print_error(text: String) -> Nil {}
     pub fn println_error(text: String) -> Nil {}
-    pub fn println_int(value: Int) -> Nil {}"))
+    pub fn println_int(value: Int) -> Nil {}")
+  }
+}
+
+@native_only pub fn load(root: String, modules: List(syntax.Module), files: List(source.Source)) -> Result(List(syntax.Module), String) {
+  use data <- result.try(builtins())
+  let dir = directory(root)
+  use output <- result.try(load_io(dir))
   let names = ["args", "array", "bit_array", "bool", "bytes", "bytes_tree", "dict", "dynamic", "dynamic/decode",
     "float", "fs", "function", "int", "list", "lookup", "option", "order", "pair", "path", "process", "result", "set", "string", "string_tree", "task", "uri", "writer"]
   // The editor indexes the whole library before it opens any project.
@@ -61,7 +89,7 @@ fn builtins() -> Result(syntax.Module, String) {
     [] -> names
     _ -> list.fold(modules, list.fold(files, [], implicit), dependencies)
   }
-  use loaded <- result.try(read(path.join(root, "src"), names, roots, dict.new()))
+  use loaded <- result.try(read(dir, names, roots, dict.new()))
   Ok(list.fold(names, [data, output, ..modules], fn(acc, name) {
     case dict.get(loaded, name) { Ok(tree) -> [tree, ..acc] Error(_) -> acc }
   }))

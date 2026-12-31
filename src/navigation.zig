@@ -449,16 +449,47 @@ pub fn localsAt(a: A, text: Str, offset: usize) ![]const *Symbol {
 }
 
 pub fn source(name: Str) ?Str {
+    if (eq(name, "flint/io")) return @embedFile("io.fl");
     inline for (m.embedded_modules) |part| if (eq(name, "flint/" ++ part)) return @embedFile(part ++ ".fl");
     inline for (.{ "sqlite", "raylib" }) |part| if (eq(name, part)) return @embedFile(part ++ ".fl");
     return null;
 }
 
+fn libraryRel(name: Str) Str {
+    return if (std.mem.startsWith(u8, name, "flint/")) name["flint/".len..] else name;
+}
+
 fn installed(a: A, io: std.Io, dir: Str, name: Str) !Str {
-    const filename = try fmt(a, "{s}.fl", .{std.fs.path.basename(name)});
-    const archive = try std.fs.path.join(a, &.{ dir, "src", filename });
-    std.Io.Dir.accessAbsolute(io, archive, .{}) catch return std.fs.path.resolveAlloc(a, &.{ dir, "../lib/flint", filename });
-    return archive;
+    const filename = try fmt(a, "{s}.fl", .{libraryRel(name)});
+    const candidates = [_][]const Str{
+        &.{ dir, "src", filename },
+        &.{ dir, "../lib/flint", filename },
+        &.{ dir, "../lib64/flint", filename },
+    };
+    for (candidates) |parts| {
+        const candidate = try std.fs.path.resolveAlloc(a, parts);
+        if (std.Io.Dir.accessAbsolute(io, candidate, .{})) |_| return candidate else |_| {}
+    }
+    return std.fs.path.resolveAlloc(a, &.{ dir, "../lib/flint", filename });
+}
+
+pub fn libraryModuleForPath(a: A, io: std.Io, path: Str) !?Str {
+    if (!std.mem.endsWith(u8, path, ".fl")) return null;
+    const dir = std.process.executableDirPathAlloc(io, a) catch return null;
+    const roots = [_][]const Str{
+        &.{ dir, "src" },
+        &.{ dir, "../lib/flint" },
+        &.{ dir, "../lib64/flint" },
+    };
+    for (roots) |parts| {
+        const base = try std.fs.path.resolveAlloc(a, parts);
+        if (path.len <= base.len + 4 or !std.mem.startsWith(u8, path, base) or path[base.len] != '/') continue;
+        const rel = path[base.len + 1 .. path.len - 3];
+        if (source(rel) != null) return rel;
+        const prefixed = try fmt(a, "flint/{s}", .{rel});
+        if (source(prefixed) != null) return prefixed;
+    }
+    return null;
 }
 
 fn cType(t: c.Scalar) Str {
@@ -677,6 +708,23 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
             try decls.attach(&idx, focus == null or scope == .search or eq(mod.name, focus.?));
         }
     }
+    if (!idx.files.contains("flint/io")) {
+        const needs_io = for (modules) |mod| {
+            for (mod.imports) |imp| {
+                if (eq(imp.name, "flint/io")) break;
+            } else continue;
+            break true;
+        } else false;
+        if (needs_io) {
+            const io_decls = session.embedded.navigation.get("flint/io") orelse blk: {
+                const ea = session.embedded.arena.allocator();
+                var ed = m.Diagnostic{ .allocator = ea };
+                const io_mod = try parser.parse(ea, &ed, "flint/io", "<flint/io>", source("flint/io").?);
+                break :blk try Declarations.library(&session.embedded, io, io_mod, fileUri);
+            };
+            try io_decls.attach(&idx, focus == null or scope == .search);
+        }
+    }
     var files = idx.files.valueIterator();
     while (files.next()) |file| {
         if (file.*.tokens.items.len == 0) continue;
@@ -690,6 +738,42 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
     }
     idx.inferred = .empty;
     idx.a = undefined; // Project storage may move when another root opens.
+    return idx;
+}
+
+/// Standalone navigation index for an installed standard-library source file
+/// opened outside any Flint project (or not imported by an open project).
+pub fn buildLibrary(a: A, io: std.Io, name: Str, comptime fileUri: anytype) !Index {
+    var idx = Index{ .a = a };
+    var d = m.Diagnostic{ .allocator = a };
+    const exe_dir = try std.process.executableDirPathAlloc(io, a);
+    var pending: List(Str) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    try pending.append(a, name);
+    try seen.put(a, name, {});
+    var i: usize = 0;
+    while (i < pending.items.len) : (i += 1) {
+        const mod_name = pending.items[i];
+        const text = source(mod_name) orelse continue;
+        const mod = try parser.parseModule(a, &d, mod_name, try fmt(a, "<{s}>", .{mod_name}), text, true);
+        const path = try installed(a, io, exe_dir, mod_name);
+        const decls = try Declarations.create(a, mod, text, try fileUri(a, path), true);
+        try decls.attach(&idx, eq(mod_name, name));
+        for (mod.imports) |imp| {
+            if (source(imp.name) == null) continue;
+            if ((try seen.getOrPut(a, imp.name)).found_existing) continue;
+            try pending.append(a, imp.name);
+        }
+    }
+    if (idx.files.get(name)) |target| {
+        for (target.mod.imports) |imp| {
+            const imported = idx.files.get(imp.name) orelse continue;
+            try target.imports.put(a, imp.qualifier() orelse continue, imported);
+        }
+        var walk = Walk{ .idx = &idx, .file = target };
+        try walk.run();
+    }
+    idx.a = undefined;
     return idx;
 }
 

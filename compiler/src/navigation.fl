@@ -12,6 +12,7 @@ import flint/path
 import flint/set
 import flint/string
 import headers
+import library
 import live
 import spans
 import syntax
@@ -492,10 +493,12 @@ pub fn search(snapshot: Snapshot, owner: String) -> Snapshot {
     Error(e) -> Error(e)
     Ok(index) -> check.bodies(index, modules, dict.new(), True)
   }
+  let dir = library.directory(root)
   case checked {
     Error(_) -> []
     Ok(env) -> list.fold(modules, [], fn(acc, m) { case m { syntax.Module(owner, _, _, _, _) -> {
-      let source = path.join(path.join(root, "src"), string.append(path.basename(owner), ".fl"))
+      let rel = case owner { "flint/" <> rest -> rest _ -> owner }
+      let source = path.join(dir, string.append(rel, ".fl"))
       case fs.read(source) {
         Ok(data) -> case bytes.to_string(data) { Ok(text) -> [file(editor_path.encode(source), text, m, env), ..acc] _ -> acc }
         Error(_) -> acc

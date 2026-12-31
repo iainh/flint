@@ -515,11 +515,11 @@ fn navigate(views: Views, method: String, params: json.Value, id: String, projec
       let result = case workspace {
         True -> answer([])
         False -> case lib {
-          [] -> case lsp_query.searches_calls(method) { True -> "null" False -> answer([]) }
+          [] -> case lsp_query.searches_calls(method) || files == [] { True -> "null" False -> answer([]) }
           _ -> answer(lib)
         }
       }
-      let need = case lib { [] -> result == "null" _ -> False }
+      let need = case lib { [] -> !workspace && (result == "null" || files == []) _ -> False }
       let loaded = case need { True -> case link.root() { Ok(root) -> navigation.library(root, stdlib) _ -> [] } False -> lib }
       let body = case need { True -> answer(loaded) False -> result }
       send(join(["\"id\":", id, ",\"result\":", body]))

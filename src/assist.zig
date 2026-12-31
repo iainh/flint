@@ -16,34 +16,77 @@ fn eq(x: Str, y: Str) bool {
 }
 
 const Edit = struct { range: nav.Range, newText: Str };
+const Markup = struct { kind: Str = "markdown", value: Str };
 const Item = struct {
     label: Str,
     kind: u8,
     detail: Str,
+    documentation: ?Markup = null,
     insertText: Str,
     textEdit: Edit,
     additionalTextEdits: []const Edit = &.{},
+
+    pub fn jsonStringify(item: Item, out: *std.json.Stringify) !void {
+        if (item.documentation) |doc| {
+            return out.write(.{
+                .label = item.label,
+                .kind = item.kind,
+                .detail = item.detail,
+                .documentation = doc,
+                .insertText = item.insertText,
+                .textEdit = item.textEdit,
+                .additionalTextEdits = item.additionalTextEdits,
+            });
+        }
+        return out.write(.{
+            .label = item.label,
+            .kind = item.kind,
+            .detail = item.detail,
+            .insertText = item.insertText,
+            .textEdit = item.textEdit,
+            .additionalTextEdits = item.additionalTextEdits,
+        });
+    }
 };
 const Parameter = struct { label: Str };
-const Signature = struct { label: Str, parameters: []const Parameter };
+const Signature = struct {
+    label: Str,
+    documentation: ?Markup = null,
+    parameters: []const Parameter,
+
+    pub fn jsonStringify(sig: Signature, out: *std.json.Stringify) !void {
+        if (sig.documentation) |doc| {
+            return out.write(.{ .label = sig.label, .documentation = doc, .parameters = sig.parameters });
+        }
+        return out.write(.{ .label = sig.label, .parameters = sig.parameters });
+    }
+};
 const Help = struct { signatures: [1]Signature, activeSignature: usize = 0, activeParameter: usize };
 const Frame = struct { close: u8, name: Str, qualifier: Str, argument: usize, label: Str = "" };
 
-// These are compiler intrinsics without a source module (specialize.builtin).
+// Built-in prelude constructors without a source module.
 const Builtin = struct { path: Str, name: Str, detail: Str };
 const builtins = [_]Builtin{
-    .{ .path = "flint/io", .name = "print", .detail = "fn print(value: String) -> Nil" },
-    .{ .path = "flint/io", .name = "println", .detail = "fn println(value: String) -> Nil" },
-    .{ .path = "flint/io", .name = "print_error", .detail = "fn print_error(value: String) -> Nil" },
-    .{ .path = "flint/io", .name = "println_error", .detail = "fn println_error(value: String) -> Nil" },
-    .{ .path = "flint/io", .name = "println_int", .detail = "fn println_int(value: Int) -> Nil" },
-    .{ .path = "flint/io", .name = "read_line", .detail = "fn read_line() -> Result(String, String)" },
     .{ .path = "", .name = "Ok", .detail = "Ok(a) -> Result(a, e)" },
     .{ .path = "", .name = "Error", .detail = "Error(e) -> Result(a, e)" },
     .{ .path = "", .name = "True", .detail = "True: Bool" },
     .{ .path = "", .name = "False", .detail = "False: Bool" },
     .{ .path = "", .name = "Nil", .detail = "Nil" },
 };
+
+fn moduleDocs(a: A, text: Str) !Str {
+    var docs: List(Str) = .empty;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimStart(u8, line, &std.ascii.whitespace);
+        if (trimmed.len == 0) continue;
+        if (!starts(u8, trimmed, "////")) break;
+        const body = std.mem.trimEnd(u8, trimmed[4..], "\r");
+        try docs.append(a, if (starts(u8, body, " ")) body[1..] else body);
+    }
+    if (docs.items.len == 0) return "";
+    return std.mem.join(a, "\n", docs.items);
+}
 
 pub const Cursor = struct {
     a: A,
@@ -143,7 +186,7 @@ pub const Cursor = struct {
         return nav.localsAt(c.a, text.items, head.len);
     }
 
-    fn offer(c: Cursor, items: *List(Item), name: Str, kind: u8, detail: Str, auto: ?Str) !void {
+    fn offer(c: Cursor, items: *List(Item), name: Str, kind: u8, detail: Str, docs: Str, auto: ?Str) !void {
         if (!starts(u8, name, c.prefix)) return;
         var insert = name;
         var edits: []const Edit = &.{};
@@ -156,7 +199,15 @@ pub const Cursor = struct {
             edit[0] = .{ .range = .{ .start = zero, .end = zero }, .newText = try fmt(c.a, "import {s}\n", .{path}) };
             edits = edit;
         }
-        try items.append(c.a, .{ .label = name, .kind = kind, .detail = description, .insertText = insert, .textEdit = .{ .range = c.range, .newText = insert }, .additionalTextEdits = edits });
+        try items.append(c.a, .{
+            .label = name,
+            .kind = kind,
+            .detail = description,
+            .documentation = if (docs.len == 0) null else .{ .value = docs },
+            .insertText = insert,
+            .textEdit = .{ .range = c.range, .newText = insert },
+            .additionalTextEdits = edits,
+        });
     }
 
     fn module(c: Cursor, items: *List(Item), path: Str, file: ?*nav.File) !void {
@@ -169,20 +220,20 @@ pub const Cursor = struct {
         }
         const existing = c.imported(alias);
         if (c.importing) {
-            if (existing == null or eq(c.prefix, path)) try c.offer(items, path, 9, path, null);
+            if ((existing == null or eq(c.prefix, path)) and starts(u8, path, c.prefix)) {
+                const docs = if (file) |f| f.mod.docs else if (nav.source(path)) |text| try moduleDocs(c.a, text) else "";
+                try c.offer(items, path, 9, path, docs, null);
+            }
             return;
         }
         if (existing) |other| if (!eq(path, other)) return;
         if (c.qualifier.len != 0) {
             if (!eq(alias, c.qualifier)) return;
         } else if (existing != null) {
-            return c.offer(items, alias, 9, path, null);
+            const docs = if (file) |f| f.mod.docs else "";
+            return c.offer(items, alias, 9, path, docs, null);
         }
         const auto = if (existing == null) path else null;
-        if (eq(path, "flint/io")) {
-            for (builtins) |b| if (eq(path, b.path)) try c.offer(items, b.name, 3, b.detail, auto);
-            return;
-        }
         var temporary: nav.File = undefined;
         const target = file orelse blk: {
             const text = nav.source(path) orelse return;
@@ -194,7 +245,7 @@ pub const Cursor = struct {
             break :blk &temporary;
         };
         var values = target.values.valueIterator();
-        while (values.next()) |s| if (s.*.public) try c.offer(items, s.*.name, if (s.*.kind == .function) 3 else 4, s.*.detail, auto);
+        while (values.next()) |s| if (s.*.public) try c.offer(items, s.*.name, if (s.*.kind == .function) 3 else 4, s.*.detail, s.*.docs, auto);
     }
 
     pub fn complete(c: Cursor, idx: *nav.Index) ![]const Item {
@@ -206,18 +257,18 @@ pub const Cursor = struct {
             while (i > 0) {
                 i -= 1;
                 const s = visible[i];
-                if (!(try seen.getOrPut(c.a, s.name)).found_existing) try c.offer(&items, s.name, 6, s.detail, null);
+                if (!(try seen.getOrPut(c.a, s.name)).found_existing) try c.offer(&items, s.name, 6, s.detail, s.docs, null);
             }
             var values = c.file.values.valueIterator();
-            while (values.next()) |s| if (!seen.contains(s.*.name)) try c.offer(&items, s.*.name, if (s.*.kind == .function) 3 else 4, s.*.detail, null);
+            while (values.next()) |s| if (!seen.contains(s.*.name)) try c.offer(&items, s.*.name, if (s.*.kind == .function) 3 else 4, s.*.detail, s.*.docs, null);
             for (c.file.mod.imports) |imp| for (imp.members) |item| {
                 if (seen.contains(item.alias)) continue;
                 if (idx.files.get(imp.name)) |file| {
                     const sym = (if (item.is_type) file.types.get(item.name) else file.values.get(item.name)) orelse continue;
-                    if (sym.public) try c.offer(&items, item.alias, if (item.is_type) 7 else if (sym.kind == .function) 3 else 4, sym.detail, null);
-                } else for (builtins) |b| if (eq(imp.name, b.path) and eq(item.name, b.name)) try c.offer(&items, item.alias, 3, b.detail, null);
+                    if (sym.public) try c.offer(&items, item.alias, if (item.is_type) 7 else if (sym.kind == .function) 3 else 4, sym.detail, sym.docs, null);
+                }
             };
-            for (builtins) |b| if (b.path.len == 0) try c.offer(&items, b.name, 4, b.detail, null);
+            for (builtins) |b| if (b.path.len == 0) try c.offer(&items, b.name, 4, b.detail, "", null);
         }
         var files = idx.files.iterator();
         while (files.next()) |entry| try c.module(&items, entry.key_ptr.*, entry.value_ptr.*);
@@ -235,7 +286,7 @@ pub const Cursor = struct {
             const call = c.frames[i];
             if (call.name.len == 0) continue;
             const path = if (call.qualifier.len == 0) "" else c.imported(call.qualifier) orelse return null;
-            for (builtins) |b| if (eq(path, b.path) and eq(call.name, b.name)) return help(c.a, b.detail, call.argument);
+            for (builtins) |b| if (eq(path, b.path) and eq(call.name, b.name)) return help(c.a, b.detail, "", call.argument);
             const file = if (path.len == 0) c.file else c.file.imports.get(call.qualifier) orelse return null;
             const s = file.values.get(call.name) orelse return null;
             if (file != c.file and !s.public) return null;
@@ -243,14 +294,14 @@ pub const Cursor = struct {
                 if (s.kind == .constructor) {
                     for (file.mod.types) |t| for (t.variants) |v| {
                         if (!eq(v.name, s.name)) continue;
-                        for (v.fields, 0..) |field, n| if (eq(field.label, call.label)) return help(c.a, s.detail, n);
+                        for (v.fields, 0..) |field, n| if (eq(field.label, call.label)) return help(c.a, s.detail, s.docs, n);
                     };
                 } else for (file.mod.functions) |f| {
                     if (!eq(f.name, s.name)) continue;
-                    for (f.params, 0..) |p, n| if (eq(p.label, call.label)) return help(c.a, s.detail, n);
+                    for (f.params, 0..) |p, n| if (eq(p.label, call.label)) return help(c.a, s.detail, s.docs, n);
                 }
             }
-            return help(c.a, s.detail, call.argument);
+            return help(c.a, s.detail, s.docs, call.argument);
         }
         return null;
     }
@@ -258,7 +309,7 @@ pub const Cursor = struct {
 
 // Split only outer parameters, keeping labels, annotations and callback
 // types verbatim even when a parameter itself contains commas.
-fn help(a: A, label: Str, argument: usize) !?Help {
+fn help(a: A, label: Str, docs: Str, argument: usize) !?Help {
     const open = std.mem.findScalar(u8, label, '(') orelse return null;
     var start = open + 1;
     var d = m.Diagnostic{ .allocator = a };
@@ -278,5 +329,12 @@ fn help(a: A, label: Str, argument: usize) !?Help {
         }
         if (eq(t.text, ")")) depth -= 1;
     }
-    return .{ .signatures = .{.{ .label = label, .parameters = params.items }}, .activeParameter = argument };
+    return .{
+        .signatures = .{.{
+            .label = label,
+            .documentation = if (docs.len == 0) null else .{ .value = docs },
+            .parameters = params.items,
+        }},
+        .activeParameter = argument,
+    };
 }
