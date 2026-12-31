@@ -311,6 +311,64 @@ pub fn main() -> Nil {
 ''')
                 self.build(compiler, project, 'probe', [(b'', 0, b'72\n55\n', b'')])
 
+    def test_checked_recursive_workers(self):
+        # A nonnegative counter says nothing about the accumulator. A trap
+        # inside an inlined child must still identify the original operator.
+        project = self.project()
+        source = '''import flint/io
+import flint/int
+fn count(n: Int, acc: Int) -> Int {
+  case n { 0 -> acc _ -> count(n - 1, acc + n % 7) }
+}
+fn tree(n: Int, seed: Int) -> Int {
+  case n < 2 { True -> seed + n False -> tree(n - 1, seed) - tree(n - 2, seed) }
+}
+pub fn main() {
+  let assert Ok(line) = io.read_line()
+  let assert Ok(n) = int.parse(line)
+  case n {
+    1 -> io.println_int(count(n, 9223372036854775807))
+    2 -> io.println_int(tree(n, 9223372036854775807))
+    _ -> { io.println_int(count(n, -5)) io.println_int(tree(8, 3)) }
+  }
+}
+'''
+        (project / 'src/main.fl').write_text(source)
+        for command in ((FLINT, 'build', '--release'), (FRONT, '--build')):
+            self.invoke(project, *command)
+            for n, total in [(0, -5), (10, 22)]:
+                p = self.invoke(project, 'build/probe', stdin=f'{n}\n'.encode())
+                self.assertEqual(p.stdout, f'{total}\n1\n'.encode())
+            for n, line, op in [(-2**63, 4, '-'), (1, 4, '+'), (2, 7, '+')]:
+                col = source.splitlines()[line - 1].index(f' {op} ') + 2
+                p = self.invoke(project, 'build/probe', stdin=f'{n}\n'.encode(), status=70)
+                self.assertEqual(p.stderr, f'src/main.fl:{line}:{col}: integer overflow\n'.encode())
+
+    def test_array_read_matches(self):
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/array
+import flint/io
+fn index(i: Int) { io.println_int(i) i }
+fn read(a: Array(Int), i: Int) {
+  case array.get(a, index(i)) { Ok(n) -> n Error(_) -> -1 }
+}
+pub fn main() {
+  let a = array.set_or_keep(array.new(2, 11), 1, 42)
+  assert read(a, -1) == -1
+  assert read(a, 2) == -1
+  assert read(a, 1) == 42
+  let assert Ok(n) = array.get(a, index(0))
+  assert n == 11
+  let assert Ok(s) = array.get(array.new(1, "held"), 0)
+  io.println(s)
+}
+''')
+        for command in ((FLINT, 'run', '--release'), (FLINT, 'interpret'), (FRONT, '--build')):
+            p = self.invoke(project, *command)
+            if command[0] == FRONT:
+                p = self.invoke(project, 'build/probe')
+            self.assertEqual(p.stdout, b'-1\n2\n1\n0\nheld\n')
+
     def test_inferred_equality(self):
         # src/specialize.zig: the caller picks the type of an inferred operand.
         for compiler in (FLINT, FRONT):

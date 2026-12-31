@@ -133,7 +133,12 @@ class Incremental(unittest.TestCase):
         cold = self.timed()
         release = self.timed('--release')
         self.assertEqual(release['checked'], [])
-        self.assertCountEqual(release['generated'], cold['generated'])
+        # The receipt imports string but only calls append. Unused public
+        # helpers are still checked and cached, not compiled into the release.
+        unused = 'fl_0' + b'flint/string'.hex() + '_concat'
+        self.assertIn(unused, cold['checked'])
+        self.assertNotIn(unused, release['generated'])
+        self.assertTrue({'fl_entry', 'fl_main', TAX} <= set(release['generated']))
         self.assertEqual(self.invoke(self.exe), (ORIGINAL, ''))
         self.pricing.write_text(self.rate15)
         edit = self.timed('--release')

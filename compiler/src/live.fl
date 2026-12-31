@@ -178,6 +178,18 @@ fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
     let done = fn(next, before) { Owned(core.Expr(at, t, next), before) }
     case node {
       core.Local(name) -> use_name(e, name, live)
+      // fold.match_array saves the index before either read. No other
+      // operand can consume the owner between this use and the call.
+      core.Direct("array_get_tag$" as name, [core.Expr(_, _, core.Local(id)) as a, i])
+      | core.Direct("array_get_scalar$" as name, [core.Expr(_, _, core.Local(id)) as a, i]) -> case live {
+        Live(after, _) -> case dict.get(after, id) {
+          Ok(_) -> {
+            let read = case name { "array_get_tag$" -> "array_get_tag_borrow$" _ -> "array_get_scalar_borrow$" }
+            case expr(i, live) { Owned(index, before) -> done(core.Direct(read, [a, index]), before) }
+          }
+          Error(_) -> case operands([a, i], live) { Owned(xs, before) -> done(core.Direct(name, xs), before) }
+        }
+      }
       core.Direct(name, args) -> case operands(args, live) { Owned(xs, before) -> done(core.Direct(name, xs), before) }
       core.Make(tag, args) -> case operands(args, live) { Owned(xs, before) -> done(core.Make(tag, xs), before) }
       core.Apply(f, args) -> case operands(args, live) {

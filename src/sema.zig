@@ -410,9 +410,17 @@ const Body = struct {
             },
             .match => |x| {
                 const v = try b.expr(x.value);
+                if (try b.arrayRead(x.value, v, x.arms)) |args| {
+                    // Keep the Result type for pattern checking and coverage.
+                    // Only the tag, never the box, reaches the generated IR.
+                    b.insts.items[b.insts.items.len - 1].op.call.target = .{ .foreign = "fl_array_get_tag" };
+                    const result = b.ty(v);
+                    b.values.items[v] = m.int;
+                    return b.match(loc, v, x.arms, .{ .tag = v, .array = .{ .result = result, .args = args } });
+                }
                 if (x.value.data != .call or !eq(x.value.data.call.name, "bytes.slice") or
                     !eq(b.c.moduleFor("bytes") orelse "", "flint/bytes") or !utf8OrEmpty(x.arms))
-                    return b.match(loc, v, x.arms);
+                    return b.match(loc, v, x.arms, .{});
 
                 // Check the original arms and keep their type constraints. Only
                 // discard the two Result matches, never the argument expressions
@@ -420,7 +428,7 @@ const Body = struct {
                 const start = b.blocks.items.len;
                 const prefix = b.insts;
                 b.insts = .empty;
-                const result = try b.match(loc, v, x.arms);
+                const result = try b.match(loc, v, x.arms, .{});
                 const ty_result = b.ty(result);
                 b.params = b.blocks.items[start].params;
                 b.insts = prefix;
@@ -430,6 +438,22 @@ const Body = struct {
                 return b.emit(loc, ty_result, .{ .call = .{ .target = .{ .foreign = "fl_bytes_slice_utf8_or_empty" }, .args = args } });
             },
         }
+    }
+
+    // Lumberhack (doi:10.1145/3674634): eliminate the intermediate constructor
+    // only when no arm can capture it. Reuse the already evaluated arguments.
+    fn arrayRead(b: *Body, e: *const m.Expr, v: V, arms: []const m.Arm) Error!?[]const V {
+        if (e.data != .call or !std.mem.endsWith(u8, e.data.call.name, "_get")) return null;
+        const q = try b.c.qualify(e.loc, e.data.call.name);
+        if (!eq(q.module orelse "", "flint/array") or !std.mem.startsWith(u8, q.name, "0spec")) return null;
+        const result = b.c.nodes.items[b.c.root(b.ty(v))];
+        if (result != .result or m.managed(b.c.root(result.result[0]))) return null;
+        for (arms) |arm| switch (arm.pattern.data) {
+            .name => |n| if (!eq(n, "_")) return null,
+            .constructor => |k| if (!eq(k.name, "Ok") and !eq(k.name, "Error")) return null,
+            else => return null,
+        };
+        return b.insts.getLast().op.call.args;
     }
 
     // Fuse only Ok(raw) -> case bytes.to_string(raw) { Ok(s) -> s ... }
@@ -565,7 +589,8 @@ const Body = struct {
     // fails. Aliases see that same subject; child projections need not exist
     // on every path. Never hoist a test or share a guard or suffix owner.
     const StringTest = struct { literal: V, result: V };
-    const Tests = struct { tag: ?V = null, exact: Map(StringTest) = .empty, prefixes: Map(StringTest) = .empty };
+    const ArrayRead = struct { result: Ty, args: []const V };
+    const Tests = struct { tag: ?V = null, array: ?ArrayRead = null, exact: Map(StringTest) = .empty, prefixes: Map(StringTest) = .empty };
 
     fn stringTest(b: *Body, loc: Loc, v: V, text: Str, prefix: bool, tests: ?*Tests) Error!StringTest {
         const cache = if (tests) |t| (if (prefix) &t.prefixes else &t.exact) else null;
@@ -647,7 +672,8 @@ const Body = struct {
         const fields = try b.c.fields(k);
         if (fields.len != args.len) return b.c.d.fail(loc, "pattern '{s}' expects {d} fields, got {d}", .{ name, fields.len, args.len });
         const count = if (b.c.nodes.items[k.ty] == .result) 2 else b.c.types.items[k.ty].variants.len;
-        try b.c.unify(loc, b.ty(v), k.ty);
+        const read = if (tests) |t| t.array else null;
+        try b.c.unify(loc, if (read) |a| a.result else b.ty(v), k.ty);
         // Inside an already guarded pattern, a single-variant child cannot
         // fail its tag test. Keep its projections together so Owned IR can
         // borrow the child from the outer box until the last projection.
@@ -666,7 +692,10 @@ const Body = struct {
                 child.* = .{};
                 continue;
             }
-            const field = try b.emit(arg.loc, t, .{ .field = .{ .base = v, .tag = k.tag, .index = id(i) } });
+            const field = if (read) |a|
+                try b.emit(arg.loc, t, if (k.tag == 0) .{ .call = .{ .target = .{ .foreign = "fl_array_get_scalar" }, .args = a.args } } else .{ .constant = 0 })
+            else
+                try b.emit(arg.loc, t, .{ .field = .{ .base = v, .tag = k.tag, .index = id(i) } });
             child.* = try b.pattern(arg, field, base, miss, null);
         }
         return .{ .count = count, .tag = k.tag, .args = children };
@@ -677,13 +706,13 @@ const Body = struct {
         _ = b.coverage.reset(.retain_capacity);
         return covers(b.coverage.allocator(), rows, &.{shape});
     }
-    fn match(b: *Body, loc: Loc, v: V, arms: []const m.Arm) Error!V {
+    fn match(b: *Body, loc: Loc, v: V, arms: []const m.Arm, initial: Tests) Error!V {
         const result = try b.c.node(.{ .unknown = loc });
         const jumps = try b.a.alloc(u32, arms.len);
         const rows = try b.a.alloc(Row, arms.len);
         var covered: usize = 0;
         var miss: List(u32) = .empty;
-        var tests: Tests = .{};
+        var tests = initial;
         for (arms, jumps) |arm, *jump| {
             const base = b.locals.items.len;
             defer b.locals.shrinkRetainingCapacity(base);
@@ -707,7 +736,8 @@ const Body = struct {
             try b.finish(arm.body.loc, .{ .jump = .{ .block = undefined, .args = try one(b.a, out) } });
             for (miss.items) |block| b.blocks.items[block].term.branch.no.block = id(b.blocks.items.len);
         }
-        if (!try b.coveredBy(rows[0..covered], .{})) return b.c.d.fail(loc, "non-exhaustive case: missing pattern for {s}", .{b.c.describe(b.ty(v))});
+        const subject = if (tests.array) |a| a.result else b.ty(v);
+        if (!try b.coveredBy(rows[0..covered], .{})) return b.c.d.fail(loc, "non-exhaustive case: missing pattern for {s}", .{b.c.describe(subject)});
         if (miss.items.len != 0) try b.finish(loc, .unreachable_case);
         for (jumps) |block| b.blocks.items[block].term.jump.block = id(b.blocks.items.len);
         const param = try b.value(result);

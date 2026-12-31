@@ -229,6 +229,28 @@ Word fl_array_get(Word array, Word index) {
     return fl_make(0, 1, managed, &value);
 }
 
+// Unboxed Result for immediate scalar matches. The unsigned comparison
+// rejects negative indices without reserving any sentinel payload.
+Word fl_array_get_tag_borrow(Word array, Word index) {
+    return (uint64_t)index >= (uint64_t)((Array *)array)->len;
+}
+
+Word fl_array_get_scalar_borrow(Word array, Word index) {
+    return fl_array_get_tag_borrow(array, index) ? 0 : ((Array *)array)->data[index];
+}
+
+Word fl_array_get_tag(Word array, Word index) {
+    Word tag = fl_array_get_tag_borrow(array, index);
+    fl_drop(array);
+    return tag;
+}
+
+Word fl_array_get_scalar(Word array, Word index) {
+    Word value = fl_array_get_scalar_borrow(array, index);
+    fl_drop(array);
+    return value;
+}
+
 // On a miss consume only the value. The caller still owns the input array.
 static Word try_array_set(Word array, Word index, Word value) {
     Array *a = (Array *)array;

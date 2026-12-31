@@ -299,6 +299,52 @@ fn block(work: Work, e: core.Expr, steps: List(core.Step)) -> #(Work, core.Expr)
   }
 }
 
+// Lumberhack (doi:10.1145/3674634): fuse the producer with its immediate
+// consumer. Save both arguments in order; keep the original failure arm
+// (including a lazy assertion message) and never expose an unboxed Result.
+fn match_array(at: syntax.Loc, out: core.Ty, x: core.Expr, arms: List(core.Arm)) -> core.Expr {
+  case x {
+    core.Expr(_, core.Con("Result", [item, core.Con("Nil", [])]), core.Direct("flint/array.get$" <> _, [a, i])) -> {
+      let original = core.Expr(at, out, core.Match(x, arms))
+      case live.managed(item) {
+        True -> original
+        False -> {
+          let int_ty = core.Con("Int", [])
+          // Leave an existing owner visible to liveness for both borrows.
+          let #(array, steps) = case a {
+            core.Expr(_, _, core.Local(_)) -> #(a, [])
+            _ -> #(core.Expr(at, core.ty(a), core.Local("array$")), [core.Step(at, "array$", a)])
+          }
+          let args = [array, core.Expr(at, int_ty, core.Local("index$"))]
+          let tag = core.Expr(at, int_ty, core.Direct("array_get_tag$", args))
+          let cases = list.try_map(arms, fn(arm) { case arm {
+            core.Arm(core.Bind("_", _), body) -> Ok(core.Arm(core.Bind("_", int_ty), body))
+            core.Arm(core.Tag(1, [core.Exact(0)]), body) -> Ok(core.Arm(core.Exact(1), body))
+            core.Arm(core.Tag(n, [core.Bind(name, t)]), body) -> {
+              // let assert inserts a constant guard. A real guard must
+              // still see the binding and be able to reject this arm.
+              use success <- result.try(case body {
+                core.Expr(_, _, core.Let("guard$", core.Expr(_, _, core.Number(1)), then)) -> Ok(then)
+                core.Expr(_, _, core.Let("guard$", _, _)) -> Error(Nil)
+                _ -> Ok(body)
+              })
+              let field = case n { 0 -> core.Direct("array_get_scalar$", args) _ -> core.Number(0) }
+              let branch = case name { "_" -> success _ -> core.Expr(at, out, core.Let(name, core.Expr(at, t, field), success)) }
+              Ok(core.Arm(core.Exact(n), branch))
+            }
+            _ -> Error(Nil)
+          } })
+          case cases {
+            Error(_) -> original
+            Ok(bs) -> core.sequence([core.Step(at, "index$", i), ..steps], core.Expr(at, out, core.Match(tag, bs)))
+          }
+        }
+      }
+    }
+    _ -> aggregate.match_fields(at, out, x, arms)
+  }
+}
+
 fn expr(work: Work, e: core.Expr) -> #(Work, core.Expr) {
   case e { core.Expr(at, t, node) -> case node {
     // Require a map below the outer call, whether it is a terminal or
@@ -357,7 +403,7 @@ fn expr(work: Work, e: core.Expr) -> #(Work, core.Expr) {
         let #(after, y) = expr(w, body)
         #(after, core.Arm(p, y))
       } } })
-      #(next, aggregate.match_fields(at, t, x, cases))
+      #(next, match_array(at, t, x, cases))
     }
     _ -> #(work, e)
   } }

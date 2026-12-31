@@ -211,11 +211,15 @@ pub const Session = struct {
             try out.interface.flush();
             return;
         }
-        // DESIGN §13: submit every function to LLVM. Only ThinLTO knows
-        // which optimized objects can be reused after importing callees.
+        // C adapters and library clients can call public functions outside
+        // the Flint call graph. Only standalone executables are closed here.
         const object = if (self.release) blk: {
-            const bytes = try llvm.emit(a, io, d, owned, target);
-            for (owned.functions) |f| self.cache.generated(f.symbol, "LLVM release optimization");
+            const live = if (self.library or bindings.imports.len != 0) null else try llvm.reachable(a, owned);
+            const bytes = try llvm.emit(a, io, d, owned, target, live);
+            for (owned.functions, 0..) |f, i| {
+                if (live) |set| if (!set.contains(i)) continue;
+                self.cache.generated(f.symbol, "LLVM release optimization");
+            }
             break :blk bytes;
         } else try native.emitCached(a, owned, &self.cache);
         timer.next(&report.publish_ns);

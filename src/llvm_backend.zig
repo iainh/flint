@@ -4,10 +4,45 @@ const std = @import("std");
 const Target = @import("target.zig").Target;
 const m = @import("model.zig");
 const ranges = @import("ranges.zig");
+const recursion = @import("recursion.zig");
 const Allocator = std.mem.Allocator;
 const Str = m.Str;
 
-pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Target) !Str {
+const Live = std.AutoArrayHashMapUnmanaged(usize, void);
+
+fn runtimeRoot(symbol: Str) bool {
+    return std.mem.eql(u8, symbol, "fl_entry") or std.mem.eql(u8, symbol, "fl_invoke_map");
+}
+
+// DESIGN §13: discard unreachable bodies before LLVM optimization, not just
+// at link time (Lattner & Adve, doi:10.1109/CGO.2004.1281665). The insertion
+// order doubles as a work queue. Keep the original IDs for calls and proofs.
+pub fn reachable(a: Allocator, p: m.Program) !Live {
+    var live: Live = .empty;
+    for (p.functions, 0..) |f, i| if (runtimeRoot(f.symbol)) try live.put(a, i, {});
+    var next: usize = 0;
+    while (next < live.count()) : (next += 1) {
+        const f = p.functions[live.keys()[next]];
+        for (f.blocks) |block| for (block.insts) |inst| {
+            if (inst.op != .call) continue;
+            const call = inst.op.call;
+            if (call.target == .function) {
+                try live.put(a, call.target.function, {});
+            } else if (@import("task_abi.zig").dispatch(p, f, call)) |dispatch| {
+                // The scheduler calls this dispatcher through a code pointer.
+                const name = dispatch.apply orelse continue;
+                for (p.functions, 0..) |apply, id| {
+                    if (!std.mem.eql(u8, apply.symbol, name)) continue;
+                    try live.put(a, id, {});
+                    break;
+                } else unreachable;
+            }
+        };
+    }
+    return live;
+}
+
+pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Target, live: ?Live) !Str {
     std.debug.assert(p.stage == .owned);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, "build");
@@ -19,7 +54,7 @@ pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Ta
     defer file.close(io);
     var buffer: [16384]u8 = undefined;
     var out = file.writerStreaming(io, &buffer);
-    var e = Emitter{ .a = a, .w = &out.interface, .p = p };
+    var e = Emitter{ .a = a, .w = &out.interface, .p = p, .live = live };
     e.module(target) catch |err| return out.err orelse err;
     try out.flush();
     // The extra tool invocations don't pay for small programs. Keep cross
@@ -82,6 +117,7 @@ const Emitter = struct {
     a: Allocator,
     w: *std.Io.Writer,
     p: m.Program,
+    live: ?Live = null,
     strings: std.StringArrayHashMapUnmanaged(void) = .empty,
     literals: std.StringArrayHashMapUnmanaged(void) = .empty,
     tags: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
@@ -157,6 +193,7 @@ const Emitter = struct {
         var scratch = std.heap.ArenaAllocator.init(e.a);
         defer scratch.deinit();
         for (e.p.functions, 0..) |f, id| {
+            if (e.live) |live| if (!live.contains(id)) continue;
             _ = scratch.reset(.retain_capacity);
             e.names = try scratch.allocator().alloc(m.Value, f.values.len);
             for (e.names, 0..) |*name, i| name.* = @intCast(i);
@@ -176,7 +213,7 @@ const Emitter = struct {
                 // copies recurse directly, so neither repeats the sign test.
                 // Dots cannot occur in Flint identifiers or C import names.
                 const params = f.blocks[0].params;
-                try w.print("define {s}i64 @{s}(", .{ linkage(f), f.symbol });
+                try w.print("define {s}i64 @{s}(", .{ e.linkage(f), f.symbol });
                 try e.arguments(params);
                 try w.print(") {{\n%ok = icmp sge i64 %v{d}, 0\nbr i1 %ok, label %fast, label %slow\n", .{counter});
                 inline for (.{ "fast", "slow" }) |path| {
@@ -344,7 +381,7 @@ const Emitter = struct {
         }
     }
 
-    fn instruction(e: *Emitter, f: m.Function, inst: m.Inst, tail: ?Str) !void {
+    fn instruction(e: *Emitter, f: m.Function, inst: m.Inst, tail: bool, call_suffix: Str) !void {
         const w = e.w;
         if (inst.op == .drop) return w.print("call void @fl_drop(i64 %v{d})\n", .{e.names[inst.op.drop]});
         const v = inst.out.?;
@@ -408,7 +445,7 @@ const Emitter = struct {
                     },
                 };
                 if (c.target != .function) try e.imports.put(e.a, name, c.args.len);
-                try w.print("%v{d} = {s}call i64 @{s}{s}(", .{ v, if (tail != null) "musttail " else "", name, tail orelse "" });
+                try w.print("%v{d} = {s}call i64 @{s}{s}(", .{ v, if (tail) "musttail " else "", name, call_suffix });
                 try e.arguments(c.args);
                 try w.writeAll(")\n");
             },
@@ -417,9 +454,8 @@ const Emitter = struct {
 
     const Incoming = struct { label: Str, args: []const m.Value };
 
-    fn linkage(f: m.Function) Str {
-        // lookup.c calls the private task trampoline from a separate object.
-        return if (f.public or std.mem.eql(u8, f.symbol, "fl_invoke_map")) "" else "internal ";
+    fn linkage(e: *Emitter, f: m.Function) Str {
+        return if (runtimeRoot(f.symbol) or (e.live == null and f.public)) "" else "internal ";
     }
 
     // Only expand a borrowed test when the miss edge leads to another
@@ -442,11 +478,17 @@ const Emitter = struct {
     }
 
     fn function(e: *Emitter, a: Allocator, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str) !void {
+        if (suffix.len == 0 and recursion.eligible(f, id)) {
+            for (recursion.levels) |level| try e.body(a, f, id, proofs, level.suffix, level.next);
+        } else try e.body(a, f, id, proofs, suffix, null);
+    }
+
+    fn body(e: *Emitter, a: Allocator, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str, next_level: ?Str) !void {
         e.proofs = proofs;
         const loan: ?m.Ty = if (std.mem.eql(u8, suffix, ".borrow")) f.values[f.blocks[0].params[0]] else null;
         var borrowed = try std.DynamicBitSetUnmanaged.initEmpty(a, f.values.len);
         const w = e.w;
-        try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) linkage(f) else "internal ", f.symbol, suffix });
+        try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) e.linkage(f) else "internal ", f.symbol, suffix });
         try e.arguments(f.blocks[0].params);
         var tags: usize = 0;
         var fields: usize = 0;
@@ -471,7 +513,9 @@ const Emitter = struct {
         };
         // Avoid duplicating match trees and their ownership operations in
         // callers. Leave scalar branches and simple projections to LLVM.
-        try w.writeAll(if (tags > 1) ") noinline {\nb0:\n" else ") {\nb0:\n");
+        if (next_level != null and suffix.len != 0) {
+            try w.writeAll(") alwaysinline {\nb0:\n");
+        } else try w.writeAll(if (tags > 1) ") noinline {\nb0:\n" else ") {\nb0:\n");
         // Box and string constructors consume the entries before returning.
         if (fields != 0) try w.print("%fields = alloca i64, i64 {d}\n", .{fields});
         // Owned CFGs are acyclic. Record only emitted edges, so a musttail
@@ -530,7 +574,8 @@ const Emitter = struct {
                 // an immediate ret. It guarantees bounded stack even if the
                 // optimizer doesn't turn this self-call into a loop.
                 const tail = @import("tail.zig").isSelf(f, id, b, inst);
-                try e.instruction(f, inst, if (tail) suffix else null);
+                // In a cloned tree every call is a non-tail self call.
+                try e.instruction(f, inst, tail, if (tail) suffix else next_level orelse "");
                 if (tail) {
                     try w.print("ret i64 %v{d}\n", .{inst.out.?});
                     continue :blocks;
@@ -601,7 +646,7 @@ test "only a copied apply borrows the environment; the final call takes its capt
     try std.testing.expect(std.mem.find(u8, ir, "load i32, ptr %slot") != null);
     // One borrowed Pair and its two scalar projections across both calls.
     try std.testing.expectEqual(3, std.mem.count(u8, ir, "load i64, ptr %slot"));
-    const run = try runObject(a, try emit(a, std.testing.io, &d, e.p, Target.host));
+    const run = try runObject(a, try emit(a, std.testing.io, &d, e.p, Target.host, try reachable(a, e.p)));
     try std.testing.expect(run.term.success());
 }
 
@@ -663,8 +708,8 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
     const mod = try @import("parser.zig").parse(a, &d, "main", "a\"b.fl", source);
     const core = try @import("sema.zig").lower(a, &d, &.{mod});
     const owned = try @import("ir.zig").own(a, core);
-    const object = try emit(a, t.io, &d, owned, .x86_64_linux_gnu);
-    const arm = try emit(a, t.io, &d, owned, .aarch64_linux_musl);
+    const object = try emit(a, t.io, &d, owned, .x86_64_linux_gnu, null);
+    const arm = try emit(a, t.io, &d, owned, .aarch64_linux_musl, null);
     var x86_reader = std.Io.Reader.fixed(object);
     var arm_reader = std.Io.Reader.fixed(arm);
     try t.expectEqual(std.elf.EM.X86_64, (try std.elf.Header.read(&x86_reader)).machine);
@@ -680,7 +725,7 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
         }
         try t.expect(std.mem.find(u8, elf, "fl_literal") == null);
     }
-    const host = if (Target.host == .x86_64_linux_gnu) object else try emit(a, t.io, &d, owned, Target.host);
+    const host = if (Target.host == .x86_64_linux_gnu) object else try emit(a, t.io, &d, owned, Target.host, null);
     const run = try runObject(a, host);
     try t.expectEqualStrings("7\n0\n-1\na\x00é\nagain\nagain\n", run.stdout);
     try t.expectEqualStrings("a\"b.fl:14:25: integer overflow\n", run.stderr);

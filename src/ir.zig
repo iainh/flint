@@ -13,10 +13,14 @@ const invalid = error.InvalidIR;
 const eq_read = "fl_str_eq_borrow";
 const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
+const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar" };
 
 fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (target == .builtin and target.builtin == .str_eq) return eq_read;
     if (target == .foreign and std.mem.eql(u8, target.foreign, "fl_string_starts_with")) return prefix_read;
+    if (target == .foreign) inline for (array_reads) |name| {
+        if (std.mem.eql(u8, target.foreign, name)) return name ++ "_borrow";
+    };
     if (target != .function) return null;
     // Look through the compiler-supplied bytes.get_or thunk. Its symbol
     // alone wouldn't prove that the argument order and body are unchanged.
@@ -351,6 +355,16 @@ const Check = struct {
                         if (c.p.stage != .owned or x.args.len != 2 or ty != m.boolean) return invalid;
                         for (x.args) |v| try c.expect(v, m.string, false);
                         return;
+                    }
+                    inline for (array_reads, 0..) |read, kind| {
+                        const borrowed = std.mem.eql(u8, name, read ++ "_borrow");
+                        if (borrowed or std.mem.eql(u8, name, read)) {
+                            if (borrowed != (c.p.stage == .owned) or x.args.len != 2 or m.managed(ty) or (kind == 0 and ty != m.int)) return invalid;
+                            const array = try c.use(x.args[0], !borrowed);
+                            if (!std.mem.startsWith(u8, c.p.types[array].name, "0closures.Array")) return invalid;
+                            try c.expect(x.args[1], m.int, false);
+                            return;
+                        }
                     }
                     const suffix = std.mem.eql(u8, name, "fl_suffix");
                     if (suffix or std.mem.eql(u8, name, "fl_string_starts_with")) {

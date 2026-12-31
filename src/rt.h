@@ -12,6 +12,10 @@ Word fl_array_new(Word len, Word initial);
 Word fl_array_new_managed(Word len, Word initial);
 Word fl_array_length(Word array);
 Word fl_array_get(Word array, Word index);
+Word fl_array_get_tag(Word array, Word index);
+Word fl_array_get_scalar(Word array, Word index);
+Word fl_array_get_tag_borrow(Word array, Word index);
+Word fl_array_get_scalar_borrow(Word array, Word index);
 Word fl_array_set(Word array, Word index, Word value);
 Word fl_array_set_or_keep(Word array, Word index, Word value);
 // Borrow the words and their contents. End the borrow before consuming the owner.

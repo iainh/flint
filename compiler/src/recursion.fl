@@ -1,0 +1,85 @@
+import core
+import flint/list
+import flint/string
+import live
+
+// Bounded recursive inlining (Heldmann et al., doi:10.1007/978-3-032-07612-0_23).
+// Two non-tail calls in one arm give at most seven bodies after inlining.
+// Stop walking even a long chain of lets when the node budget runs out.
+type Cost { Cost(Int, Int) Reject }
+
+fn scan(self: String, cost: Cost, e: core.Expr, tail: Bool) -> Cost {
+  case cost {
+    Reject | Cost(0, _) -> Reject
+    Cost(left, calls) -> {
+      let next = Cost(left - 1, calls)
+      case live.managed(core.ty(e)) {
+        True -> Reject
+        False -> case e {
+          core.Expr(_, _, core.Number(_)) | core.Expr(_, _, core.Local(_)) -> next
+          core.Expr(_, _, core.Neg(x)) -> scan(self, next, x, False)
+          core.Expr(_, _, core.Binary(_, a, b)) -> scan(self, scan(self, next, a, False), b, False)
+          core.Expr(_, _, core.Let("guard$", _, _)) -> Reject
+          core.Expr(_, _, core.Let(_, a, b)) -> scan(self, scan(self, next, a, False), b, tail)
+          core.Expr(_, _, core.Direct(name, args)) -> case !tail && name == self && calls < 2 {
+            True -> list.fold(args, Cost(left - 1, calls + 1), fn(c, x) { scan(self, c, x, False) })
+            False -> Reject
+          }
+          _ -> Reject
+        }
+      }
+    }
+  }
+}
+
+// Only the direct call targets change. In particular, don't substitute
+// arguments or reconstruct arithmetic at a new source location.
+fn redirect(e: core.Expr, next: String) -> core.Expr {
+  case e {
+    core.Expr(at, t, node) -> core.Expr(at, t, case node {
+      core.Neg(x) -> core.Neg(redirect(x, next))
+      core.Binary(op, a, b) -> core.Binary(op, redirect(a, next), redirect(b, next))
+      core.Let(n, a, b) -> core.Let(n, redirect(a, next), redirect(b, next))
+      core.Direct(_, args) -> core.Direct(next, list.map(args, fn(x) { redirect(x, next) }))
+      core.Match(value, arms) -> core.Match(value, list.map(arms, fn(arm) {
+        case arm { core.Arm(p, body) -> core.Arm(p, redirect(body, next)) }
+      }))
+      _ -> node
+    })
+  }
+}
+
+// Source names cannot end in these suffixes. Keep the module prefix so
+// the emitter uses the same file path for traps at every level.
+pub fn clone(name: String) -> Bool {
+  string.ends_with(name, "$inline1") || string.ends_with(name, "$inline2")
+}
+
+fn branching(name: String, subject: core.Expr, a: core.Expr, b: core.Expr) -> Bool {
+  case scan(name, Cost(24, 0), subject, False) {
+    Cost(left, 0) -> {
+      let first = scan(name, Cost(left, 0), a, True)
+      case first {
+        Cost(_, 0) | Cost(_, 2) -> case scan(name, first, b, True) { Cost(_, 2) -> True _ -> False }
+        _ -> False
+      }
+    }
+    _ -> False
+  }
+}
+
+pub fn versions(f: core.Fun) -> List(core.Fun) {
+  case f {
+    core.Fun(name, params, t, core.Expr(_, _, core.Match(subject, [core.Arm(_, a), core.Arm(_, b)])) as body) -> {
+      case branching(name, subject, a, b) && list.all(params, fn(p) { case p { core.Param(_, ty) -> !live.managed(ty) } }) {
+        True -> {
+          let first = name <> "$inline1"
+          let second = name <> "$inline2"
+          [core.Fun(name, params, t, redirect(body, first)), core.Fun(first, params, t, redirect(body, second)), core.Fun(second, params, t, body)]
+        }
+        False -> [f]
+      }
+    }
+    _ -> [f]
+  }
+}

@@ -7,7 +7,7 @@ dir=${1:-.}/build
 mkdir -p "$dir"
 tmp=$(mktemp "$dir/.front-runtime.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
-clang -O2 -pthread -fPIC -Isrc -nostdlib -r -o "$tmp" compiler/support.c \
+clang -O2 -pthread -fPIC -ffunction-sections -fdata-sections -Isrc -nostdlib -r -o "$tmp" compiler/support.c \
     src/runtime.c src/bytes.c src/bit_array.c src/string.c src/fs.c src/path.c src/process.c \
     src/batch.c src/pool.c src/task_map.c
 chmod 644 "$tmp"

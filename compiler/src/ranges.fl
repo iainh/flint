@@ -1,0 +1,133 @@
+import core
+import flint/dict
+import flint/list
+import live
+import syntax
+
+// A small interval domain for the nonzero arm of a guarded countdown.
+// Cousot & Cousot, doi:10.1145/512950.512973. Like src/ranges.zig, these
+// are bounds on normal completion, not permission to skip earlier checks.
+type Sign { Unknown Nonnegative Positive }
+
+fn sign(e: core.Expr, counter: String) -> Sign {
+  case e {
+    core.Expr(_, _, core.Local(n)) | core.Expr(_, _, core.Copy(n)) -> case n == counter { True -> Positive False -> Unknown }
+    core.Expr(_, _, core.Number(n)) -> case n > 0 { True -> Positive False -> case n { 0 -> Nonnegative _ -> Unknown } }
+    core.Expr(_, _, core.Binary(op, a, b)) -> case op {
+      syntax.Add | syntax.Mul | syntax.Div | syntax.Rem -> case sign(a, counter), sign(b, counter) {
+        Unknown, _ | _, Unknown -> Unknown
+        _, _ -> Nonnegative
+      }
+      _ -> Unknown
+    }
+    _ -> Unknown
+  }
+}
+
+fn decrement(e: core.Expr, counter: String) -> Bool {
+  case e {
+    core.Expr(_, _, core.Binary(syntax.Sub, core.Expr(_, _, core.Local(n)), core.Expr(_, _, core.Number(1)))) -> n == counter
+    _ -> False
+  }
+}
+
+// Only the fast body can use these opcodes. The zero arm is a leaf and
+// the eligibility walk rejects any binding that shadows the counter.
+pub fn opcode(counter: String, op: syntax.Op, a: core.Expr, b: core.Expr) -> String {
+  case op {
+    syntax.Sub -> case sign(a, counter), b {
+      Positive, core.Expr(_, _, core.Number(1)) -> "sub nuw nsw"
+      _, _ -> ""
+    }
+    syntax.Div | syntax.Rem -> case sign(a, counter), sign(b, counter) {
+      Unknown, _ -> ""
+      _, Positive -> case op { syntax.Div -> "udiv" _ -> "urem" }
+      _, _ -> ""
+    }
+    _ -> ""
+  }
+}
+
+type Loop { Loop(Dict(String, core.Fun), String, String, Int) }
+type Scan { Scan(Int, Bool) Reject }
+
+fn step(args: List(core.Expr), slot: Int, counter: String) -> Bool {
+  case args {
+    [] -> False
+    [a, ..rest] -> case slot { 0 -> decrement(a, counter) _ -> step(rest, slot - 1, counter) }
+  }
+}
+
+// As in src/countdown.zig, charge every visit (including helper calls)
+// against one budget. A helper has no facts about its parameters.
+fn walk(loop: Loop, state: Scan, e: core.Expr, tail: Bool) -> Scan {
+  case state, loop, e {
+    Scan(left, useful), Loop(functions, self, counter, slot), core.Expr(_, t, node) -> case left <= 0 || live.managed(t) {
+      True -> Reject
+      False -> {
+        let next = Scan(left - 1, useful)
+        case node {
+          core.Let(name, value, body) -> case name == counter || name == "guard$" {
+            True -> Reject
+            False -> walk(loop, walk(loop, next, value, False), body, tail)
+          }
+          core.Match(value, arms) -> list.fold(arms, walk(loop, next, value, False), fn(acc, arm) {
+            case arm {
+              core.Arm(core.Exact(_), body) -> walk(loop, acc, body, tail)
+              core.Arm(core.Bind(name, _), body) -> case name == counter { True -> Reject False -> walk(loop, acc, body, tail) }
+              _ -> Reject
+            }
+          })
+          core.Direct(name, args) -> {
+            let scanned = list.fold(args, next, fn(acc, arg) { walk(loop, acc, arg, False) })
+            case tail {
+              True -> case name == self && step(args, slot, counter) { True -> scanned False -> Reject }
+              False -> case name == self, dict.get(functions, name) {
+                False, Ok(core.Fun(_, _, _, body)) -> walk(Loop(functions, self, "", slot), scanned, body, False)
+                _, _ -> Reject
+              }
+            }
+          }
+          _ -> case tail {
+            True -> Reject
+            False -> case node {
+              core.Number(_) | core.Local(_) -> next
+              core.Neg(a) -> walk(loop, next, a, False)
+              core.Binary(op, a, b) -> {
+                let found = case op {
+                  syntax.Div | syntax.Rem -> counter != "" && opcode(counter, op, a, b) != "" && opcode("", op, a, b) == ""
+                  _ -> False
+                }
+                walk(loop, walk(loop, Scan(left - 1, useful || found), a, False), b, False)
+              }
+              _ -> Reject
+            }
+          }
+        }
+      }
+    }
+    _, _, _ -> Reject
+  }
+}
+
+// Prove the recurrence before live.fl inserts Copy and Drop. Only clone
+// when the precondition buys an unsigned division or remainder.
+pub fn countdown(functions: Dict(String, core.Fun), f: core.Fun) -> Result(#(String, Int), Nil) {
+  case f {
+    core.Fun(self, params, _, core.Expr(_, _, core.Match(core.Expr(_, core.Con("Int", []), core.Local(n)), [
+      core.Arm(core.Exact(0), core.Expr(_, _, base)), core.Arm(core.Bind(other, _), body)
+    ]))) -> {
+      let leaf = case base { core.Local(_) | core.Number(_) -> True _ -> False }
+      let slot = list.index_fold(params, -1, fn(acc, p, i) { case p { core.Param(name, _) -> case name == n { True -> i False -> acc } } })
+      let scalar = list.all(params, fn(p) { case p { core.Param(_, t) -> !live.managed(t) } })
+      case leaf && scalar && n != other && slot >= 0 {
+        False -> Error(Nil)
+        True -> case walk(Loop(functions, self, n, slot), Scan(64, False), body, True) {
+          Scan(_, True) -> Ok(#(n, slot))
+          _ -> Error(Nil)
+        }
+      }
+    }
+    _ -> Error(Nil)
+  }
+}

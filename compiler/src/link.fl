@@ -70,10 +70,13 @@ fn compile(base: String, input: String, output: String, large: Bool) -> Result(N
       let src = path.join(base, "src")
       let runtime = list.map(["runtime.c", "bytes.c", "bit_array.c", "string.c", "fs.c", "path.c", "process.c",
         "batch.c", "pool.c", "task_map.c"], fn(file) { path.join(src, file) })
-      ["-I", src, path.join(base, "compiler/support.c"), ..runtime]
+      ["-ffunction-sections", "-fdata-sections", "-I", src, path.join(base, "compiler/support.c"), ..runtime]
     }
   }
-  let flags = ["-O2", "-pthread", "-Wno-override-module", "-o", output, input, ..inputs]
+  // Both runtime builds separate functions and data so the final linker can
+  // discard unused sections even from a single relocatable object. See
+  // De Sutter et al., link-time compaction, doi:10.1145/1086642.1086645.
+  let flags = ["-O2", "-pthread", "-Wl,--gc-sections", "-Wno-override-module", "-o", output, input, ..inputs]
   // Missing or incompatible optional LLVM tools leave the original input
   // intact. Report the normal Clang diagnostic if that path fails too.
   case large && partitioned(input, output, inputs) {

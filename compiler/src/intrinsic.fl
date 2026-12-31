@@ -139,6 +139,10 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     }
     "flint/array.array_length" -> Ok("fl_array_length")
     "flint/array.array_get" -> Ok("fl_array_get")
+    "array_get_tag$" -> Ok("fl_array_get_tag")
+    "array_get_scalar$" -> Ok("fl_array_get_scalar")
+    "array_get_tag_borrow$" -> Ok("fl_array_get_tag_borrow")
+    "array_get_scalar_borrow$" -> Ok("fl_array_get_scalar_borrow")
     "flint/array.array_set" -> Ok("fl_array_set")
     "flint/array.array_set_or_keep" -> Ok("fl_array_set_or_keep")
     "flint/task.read_ints" -> Ok("fl_task_read_ints")

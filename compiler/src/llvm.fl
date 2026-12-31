@@ -3,17 +3,19 @@ import flint/bytes
 import flint/dict
 import flint/int
 import flint/list
-import flint/set
 import flint/string
 import flint/writer
 import intrinsic
 import live
+import ranges
+import recursion
 import syntax
 
 // rt.h: every value crosses a call as a Word. A local names an SSA
 // operand, not a stack slot. Its type decides whether it owns a reference.
 type Local { Local(String, core.Ty, String) }
-type Scope { Scope(Set(String), String, String, Dict(String, Local)) }
+type Frame { Frame(String, String, String) }
+type Scope { Scope(Dict(String, core.Fun), Frame, String, Dict(String, Local)) }
 type Job { Job(String, String, List(Local), List(core.Param), core.Expr) }
 // Instructions accumulate in reverse order. Keep globals separate so a
 // literal or a lifted lambda can be discovered in the middle of a block.
@@ -111,9 +113,9 @@ fn symbol(name: String) -> String {
 
 fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) -> Value {
   case s {
-    Scope(names, _, _, _) -> case set.contains(names, name) {
-      True -> Value(g, symbol(name))
-      False -> case intrinsic.symbol(name, args, result) {
+    Scope(names, _, _, _) -> case dict.get(names, name) {
+      Ok(_) -> Value(g, symbol(name))
+      Error(_) -> case intrinsic.symbol(name, args, result) {
         Error(e) -> Value(fail(g, e), "")
         Ok(c) -> {
           let callee = string.append("@", c)
@@ -617,12 +619,12 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
       core.Direct(name, args) -> case arguments(g, s, args) {
         Args(out, vs) -> case target(out, s, name, list.map(args, core.ty), t) {
           Value(end, id) -> case s {
-            Scope(_, self, _, _) -> {
+            Scope(_, Frame(self, current, _), _, _) -> {
               // DESIGN §14: evaluate all arguments before replacing the
               // frame. musttail makes this stack bound independent of -O.
               let recur = case tail { True -> self == name False -> False }
               case recur {
-                True -> assign(end, join(["musttail call i64 ", id, "(", comma(vs, word), ")"]))
+                True -> assign(end, join(["musttail call i64 ", current, "(", comma(vs, word), ")"]))
                 False -> call(end, id, vs)
               }
             }
@@ -648,7 +650,16 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
           Value(out, x) -> case expr(out, s, b, False) {
             Value(end, y) -> case core.ty(a) {
               core.Con("Float", []) -> float_binary(end, op, x, y)
-              _ -> binary(end, s, loc, op, x, y)
+              _ -> {
+                let proven = case s {
+                  Scope(_, Frame(_, _, ""), _, _) -> ""
+                  Scope(_, Frame(_, _, counter), _, _) -> ranges.opcode(counter, op, a, b)
+                }
+                case proven {
+                  "" -> binary(end, s, loc, op, x, y)
+                  _ -> assign(end, join([proven, " i64 ", x, ", ", y]))
+                }
+              }
             }
           }
         }
@@ -731,7 +742,7 @@ fn inline_policy(body: core.Expr) -> String {
   }
 }
 
-fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
+fn function(g: Gen, names: Dict(String, core.Fun), self: String, job: Job, counter: String) -> Gen {
   case job {
     Job(id, path, captures, params, body) -> {
       let args = inputs(params, 0)
@@ -742,7 +753,8 @@ fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
       }
       // front builds one executable. Only the runtime calls in from C.
       let linkage = case self { "main.main" -> "define i64 " _ -> "define internal i64 " }
-      let head = line(g, join([linkage, id, "(", prefix, signature, ")", inline_policy(body), " {"]))
+      let policy = case recursion.clone(self) { True -> " alwaysinline" False -> inline_policy(body) }
+      let head = line(g, join([linkage, id, "(", prefix, signature, ")", policy, " {"]))
       let bound = list.fold(args, dict.new(), define)
       let entry = case captures {
         // lift emits immortal boxes when there is no environment to unpack.
@@ -755,16 +767,35 @@ fn function(g: Gen, names: Set(String), self: String, job: Job) -> Gen {
           let start = list.fold(args, out, fn(state, item) {
             case item { Local("_", t, v) -> drop(state, t, v) _ -> state }
           })
-          case expr(start, Scope(names, self, path, env), body, True) { Value(end, _) -> line(end, "}") }
+          case expr(start, Scope(names, Frame(self, id, counter), path, env), body, True) { Value(end, _) -> line(end, "}") }
         }
       }
     }
   }
 }
 
-fn lifted(g: Gen, names: Set(String)) -> Gen {
+// Ghodrat et al., doi:10.1007/s10617-009-9043-5. Dispatch once, outside
+// both loops. Calls through the original symbol still take this guard.
+fn version(g: Gen, names: Dict(String, core.Fun), f: core.Fun, path: String) -> Gen {
+  case live.function(f) { core.Fun(name, params, _, body) -> case ranges.countdown(names, f) {
+    Error(_) -> function(g, names, name, Job(symbol(name), path, [], params, body), "")
+    Ok(#(counter, slot)) -> {
+      let args = comma(inputs(params, 0), fn(w, item) { case item { Local(_, _, v) -> word(w, v) } })
+      let fast = symbol(name <> ".fast")
+      let slow = symbol(name <> ".slow")
+      let guard = line(g, join(["define internal i64 ", symbol(name), "(", args, ") {\n",
+        "%ok = icmp sge i64 %a", num(slot), ", 0\nbr i1 %ok, label %fast, label %slow\n",
+        "fast:\n%quick = musttail call i64 ", fast, "(", args, ")\nret i64 %quick\n",
+        "slow:\n%orig = musttail call i64 ", slow, "(", args, ")\nret i64 %orig\n}"]))
+      let next = function(guard, names, name, Job(fast, path, [], params, body), counter)
+      function(next, names, name, Job(slow, path, [], params, body), "")
+    }
+  } }
+}
+
+fn lifted(g: Gen, names: Dict(String, core.Fun)) -> Gen {
   case g {
-    Gen(i, n, code, data, [job, ..rest], decls, err) -> lifted(function(Gen(i, n, code, data, rest, decls, err), names, "", job), names)
+    Gen(i, n, code, data, [job, ..rest], decls, err) -> lifted(function(Gen(i, n, code, data, rest, decls, err), names, "", job, ""), names)
     _ -> g
   }
 }
@@ -788,9 +819,10 @@ fn string_test(name: String, predicate: String) -> String {
     "%r = zext i1 %same to i64\nret i64 %r\nmiss:\nret i64 0\n}"])
 }
 
-pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
-  let names = list.fold(functions, set.new(), fn(acc, f) {
-    case f { core.Fun(name, _, _, _) -> set.insert(acc, name) }
+pub fn emit(input: List(core.Fun)) -> Result(String, String) {
+  let functions = list.flat_map(input, recursion.versions)
+  let names = list.fold(functions, dict.new(), fn(acc, f) {
+    case f { core.Fun(name, _, _, _) -> dict.insert(acc, name, f) }
   })
   let runtime = ["declare i64 @fl_copy(i64)", "declare void @fl_drop(i64)",
     "declare i64 @fl_make(i64, i64, i64, ptr)", "declare i64 @fl_take_field(i64, i64)",
@@ -810,8 +842,8 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     ..list.map(["add", "sub", "mul"], fn(op) { join(["declare {i64,i1} @llvm.s", op, ".with.overflow.i64(i64, i64)"]) })]
   let start = Gen(0, 0, [], runtime, [], dict.insert(dict.new(), "fl_str_eq", "fl_str_eq"), "")
   let generated = list.fold(functions, start, fn(g, f) {
-    case live.function(f) {
-      core.Fun(name, params, result_type, body) -> {
+    case f {
+      core.Fun(name, _, result_type, _) -> {
         let path = case string.split(name, ".") { [m, .._] -> join(["src/", m, ".fl"]) _ -> name }
         // Only the process caller discards main's result. Keep ordinary
         // calls typed and release the returned reference exactly once.
@@ -824,7 +856,7 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
           _ -> g
         }
         case constant(entry, path, False) {
-          Value(out, id) -> lifted(function(out, names, name, Job(symbol(name), id, [], params, body)), names)
+          Value(out, id) -> lifted(version(out, names, f, id), names)
         }
       }
     }

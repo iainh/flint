@@ -1,10 +1,12 @@
 # Native release benchmarks
 
-The self-hosted Flint compiler built the receipt in 154 ms versus 650 ms for the Zig bootstrap compiler. It also built the collection program in 159 ms versus 522 ms. **The bootstrap compiler produced the faster tax loop**: 31.3 ms versus 52.4 ms for 30 million calculations. The two compilers took about the same time to build the ten-module chain.
+**The Zig bootstrap compiler cut clean build time by 47–86% across the five workloads.** The biggest changes were the receipt (693 to 96 ms) and collection (574 to 90 ms). The self-hosted compiler cut stripped executable size from 131 KiB to 14.2–14.3 KiB, close to C++. Zig still produced the smallest executables.
 
-Zig produced the smallest stripped executables (4.4–5.2 KiB). OCaml used the least compiler memory (19.5–22.7 MiB). The self-hosted Flint compiler used 87.2–88.4 MiB and produced 131 KiB stripped executables across all five workloads.
+The self-hosted tax loop fell from 55.9 to 34.4 ms, close to the bootstrap compiler’s 34.7 ms and C++’s 35.3 ms. Zig took 22.5 ms. Fibonacci fell from 49.1 to 31.3 ms with the bootstrap compiler and from 55.6 to 32.2 ms with the self-hosted compiler. Rust, Zig and C++ took 30.8–31.6 ms.
 
-The clearest opportunity for both Flint compilers is the collection workload. Flint programs took 23–24 ms and about 24.5 MiB, compared with 5.0 ms and 5.1 MiB for Zig. A useful follow-up would compare Flint lists with Flint arrays before attributing the gap to code generation.
+**Linked lists remain the largest execution and memory gap.** Flint took 24.9–26.2 ms and about 24.4 MiB for the collection workload. Zig took 5.1 ms and 5.1 MiB. A separate [Flint array probe](#scalar-array-reads-no-longer-allocate-a-result-per-element) took 6.8–6.9 ms and about 5 MiB. We kept the original list program in the chart.
+
+Self-hosted build times rose 3–9% on four workloads. The bootstrap tax loop and both list programs took 5–8% longer to run. The baseline and new runs were separate: 17 of 25 non-Flint builds and 23 of 25 non-Flint execution medians also rose. These runs alone can’t isolate the cause of the smaller timing differences.
 
 ![Clean build time, compiler peak RSS, stripped size, execution time and program peak RSS for seven compilers and five workloads](comparison.png)
 
@@ -24,9 +26,28 @@ All programs read a decimal integer from standard input at runtime and print one
 
 The collection benchmark compares representations as well as compilers. Flint and OCaml prepend in descending order to build linked lists. Rust and C++ use vectors, Zig uses a single allocation and Roc appends to a `List`. The reference generates the sequence during the fold. All integer results fit the participating types. These are small native applications, not a measure of compiler throughput on large codebases.
 
+## Which optimizations the workloads exercise
+
+1. The self-hosted compiler separates runtime functions and data into linker sections. The linker drops unused sections from each executable. This applies the code elimination principle in [De Sutter et al., *Link-time binary rewriting techniques for program compaction*](https://doi.org/10.1145/1086642.1086645) using the existing linker.
+2. The Zig bootstrap compiler checks every declaration but only sends reachable functions to LLVM for standalone release executables. It follows task dispatchers as well as direct calls. Libraries and C imports keep the full set because callers can enter from outside Flint. See [Lattner and Adve, *LLVM*](https://doi.org/10.1109/CGO.2004.1281665).
+3. The self-hosted compiler tests the sign of a countdown once. When the counter starts nonnegative and falls by one to zero, the tax loop can use unsigned remainder. The accumulator still checks for overflow. See [Cousot and Cousot, *Abstract interpretation*](https://doi.org/10.1145/512950.512973) and [Ghodrat et al., *Optimizing control flow in loops using interval and dependence analysis*](https://doi.org/10.1007/s10617-009-9043-5).
+4. Both compilers can avoid boxing the `Result` when a match immediately consumes a scalar `array.get`. They borrow the array when the caller still needs it. Managed elements and escaping results keep the ordinary representation. This specializes the producer-consumer idea from [Chen and Parreaux, *The Long Way to Deforestation*](https://doi.org/10.1145/3674634). The linked-list workload never calls `array.get`.
+5. Both compilers inline two levels of small scalar functions with two recursive calls on the same path, including Fibonacci. The limit keeps the expanded tree to seven bodies. Flint keeps the original branches and evaluation order. See [Heldmann et al., *Speculative Recursion Unrolling*](https://doi.org/10.1007/978-3-032-07612-0_23).
+
+## Scalar array reads no longer allocate a result per element
+
+We ran a separate Flint probe with the same 500,000 values and fold as the collection workload. It allocates `array.new(n, 0)`, fills it from the last index down with `array.set_or_keep` and reads it from zero up with `let assert Ok(x) = array.get(a, i)`. All four executables printed `480877`.
+
+| Compiler | Before | After | Peak RSS after |
+|---|---:|---:|---:|
+| Flint · Zig | 18.37 ms | 6.81 ms | 4.97 MiB |
+| Flint · self | 18.33 ms | 6.89 ms | 4.96 MiB |
+
+We shuffled the four executables each round and took medians over 21 rounds after one warm-up. Peak RSS stayed near 5 MiB because the old program freed each temporary result before the next read. In separate builds linked with `--wrap=malloc` against the same portable runtime, calls to `malloc` fell from 500,005 to five for both compilers. This counts direct calls from linked objects, excluding allocations inside shared libraries.
+
 ## How the measurements work
 
-On 31 December 2026, the Linux 6.1.190+ x86-64 host had two available Intel Xeon CPUs at 2.60 GHz and glibc 2.41. We tested Flint [2f443a3](https://github.com/iainh/flint/commit/2f443a3b40c8a2c0c325a8644b59a515949c4398). Both Flint compilers took the same `.fl` inputs and used Clang 19.1.7 at `-O2`. The projects fall below Flint’s 4 MiB ThinLTO threshold.
+On 31 December 2026, the Linux 6.1.190+ x86-64 host had two available Intel Xeon CPUs at 2.60 GHz and glibc 2.41. We tested Flint with the five changes above against a baseline of `3818d01`. Both Flint compilers took the same `.fl` inputs and used Clang 19.1.7 at `-O2`. The projects fall below Flint’s 4 MiB ThinLTO threshold.
 
 | Tool | Release command or settings |
 |---|---|
