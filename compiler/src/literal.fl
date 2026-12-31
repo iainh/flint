@@ -122,10 +122,11 @@ fn bit_option(ts: lexer.Cursor, depth: Int, parse: ParseSize, opts: Options) -> 
         Error(_) -> {
           use parsed <- result.try(case name {
             "size" -> {
-              use start <- result.try(syntax.expect(next, "("))
+              let open = syntax.loc(next)
+              use start <- result.try(syntax.expect_in(next, "(", "bit array"))
               use value <- result.try(parse(start, depth))
               case value { syntax.Parsed(x, tail) -> {
-                use end <- result.try(syntax.expect(tail, ")"))
+                use end <- result.try(syntax.expect_close(tail, ")", "(", open, "parenthesized expression", "", syntax.NoStarter))
                 Ok(syntax.Parsed(x, end))
               } }
             }
@@ -139,12 +140,13 @@ fn bit_option(ts: lexer.Cursor, depth: Int, parse: ParseSize, opts: Options) -> 
       }
       _, "unit" -> case unit {
         0 -> {
-          use start <- result.try(syntax.expect(next, "("))
+          let open = syntax.loc(next)
+          use start <- result.try(syntax.expect_in(next, "(", "bit array"))
           use value <- result.try(integer(start, False))
           case value { syntax.Parsed(n, tail) -> case n < 1 || n > 256 {
             True -> Error(syntax.problem(ts, "bit array unit must be between 1 and 256"))
             False -> {
-              use end <- result.try(syntax.expect(tail, ")"))
+              use end <- result.try(syntax.expect_close(tail, ")", "(", open, "parenthesized expression", "", syntax.NoStarter))
               Ok(syntax.Parsed(Options(kind, order, sign, n, size), end))
             }
           } }
@@ -251,9 +253,11 @@ fn segment_kind(p: syntax.Pattern) -> String {
 }
 
 fn segments(at: syntax.Loc, ts: lexer.Cursor, depth: Int, parse: ParseSize, rev: List(syntax.Pattern)) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
-  case syntax.text(ts) {
-    ">>" -> Ok(syntax.Parsed(syntax.Constructor(at, "Bits$", list.reverse(rev)), syntax.rest(ts)))
-    "<<" -> Error(syntax.problem(ts, "nested bit array patterns are not allowed"))
+  case syntax.peek(ts) {
+    lexer.Token("error", reason, l, c, _) -> Error(syntax.Problem(l, c, reason))
+    lexer.Token("eof", _, _, _, _) -> Error(syntax.close_error(ts, ">>", "<<", at, "bit array", "bit array segments", syntax.NoStarter))
+    lexer.Token(_, ">>", _, _, _) -> Ok(syntax.Parsed(syntax.Constructor(at, "Bits$", list.reverse(rev)), syntax.rest(ts)))
+    lexer.Token(_, "<<", _, _, _) -> Error(syntax.problem(ts, "nested bit array patterns are not allowed"))
     _ -> case pattern(ts, depth, parse) {
       Error(e) -> Error(e)
       Ok(syntax.Parsed(p, tail)) -> case bit_options(ts, tail, depth, parse, segment_kind(p), True) {
@@ -263,7 +267,7 @@ fn segments(at: syntax.Loc, ts: lexer.Cursor, depth: Int, parse: ParseSize, rev:
           case syntax.text(end) {
             "," -> segments(at, syntax.rest(end), depth, parse, [seg, ..rev])
             ">>" -> segments(at, end, depth, parse, [seg, ..rev])
-            _ -> Error(syntax.problem(end, "expected '>>'"))
+            _ -> Error(syntax.close_error(end, ">>", "<<", at, "bit array", "bit array segments", syntax.PatternStarter))
           }
         }
       }
@@ -309,12 +313,15 @@ fn atom(ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(
     True -> Error(syntax.problem(ts, "nesting too deep"))
     False -> case syntax.peek(ts) {
       lexer.Token(_, "#", _, _, _) -> {
-        use inside <- result.try(syntax.expect(syntax.rest(ts), "("))
-        use nodes <- result.try(fields(inside, depth + 1, [], False, parse))
+        let lparen = syntax.rest(ts)
+        let open = syntax.loc(lparen)
+        use inside <- result.try(syntax.expect_in(lparen, "(", "tuple"))
+        use nodes <- result.try(fields(inside, open, depth + 1, [], False, "tuple", "tuple elements", parse))
         syntax.tuple(ts, nodes, syntax.Constructor)
       }
-      lexer.Token(_, "[", _, _, _) -> cells(ts, syntax.rest(ts), depth + 1, parse)
+      lexer.Token(_, "[", _, _, _) -> cells(ts, syntax.loc(ts), syntax.rest(ts), depth + 1, parse)
       lexer.Token(_, "<<", _, _, _) -> segments(syntax.loc(ts), syntax.rest(ts), depth + 1, parse, [])
+      lexer.Token(_, "else", _, _, _) -> Error(syntax.problem_hint(ts, "unexpected 'else' in pattern", "Use '_' as the catch-all pattern in a case arm, not 'else'."))
       lexer.Token("string", _, l, c, _) -> case string_value(ts) {
         Error(e) -> Error(e)
         Ok(syntax.Parsed(s, tail)) -> {
@@ -355,7 +362,7 @@ fn atom(ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(
         Error(e) -> Error(e)
         Ok(syntax.Parsed(name, tail)) -> case syntax.text(tail) {
           "(" -> {
-            use args <- result.try(fields(syntax.rest(tail), depth + 1, [], True, parse))
+            use args <- result.try(fields(syntax.rest(tail), syntax.loc(tail), depth + 1, [], True, "constructor pattern", "pattern fields", parse))
             case args { syntax.Many(nodes, rest) -> Ok(syntax.Parsed(syntax.Constructor(syntax.loc(ts), name, nodes), rest)) }
           }
           _ -> Ok(syntax.Parsed(syntax.PName(syntax.loc(ts), binding_name(name)), tail))
@@ -407,23 +414,25 @@ fn field(ts: lexer.Cursor, depth: Int, labels: Bool, acc: List(syntax.Pattern), 
   }
 }
 
-fn fields(ts: lexer.Cursor, depth: Int, acc: List(syntax.Pattern), labels: Bool, parse: ParseSize) -> Result(syntax.Many(syntax.Pattern), syntax.Problem) {
-  case syntax.text(ts) {
-    ")" -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
-    ".." -> case labels {
+fn fields(ts: lexer.Cursor, open: syntax.Loc, depth: Int, acc: List(syntax.Pattern), labels: Bool, ctx: String, plural: String, parse: ParseSize) -> Result(syntax.Many(syntax.Pattern), syntax.Problem) {
+  case syntax.peek(ts) {
+    lexer.Token("error", reason, l, c, _) -> Error(syntax.Problem(l, c, reason))
+    lexer.Token("eof", _, _, _, _) -> Error(syntax.close_error(ts, ")", "(", open, ctx, plural, syntax.NoStarter))
+    lexer.Token(_, ")", _, _, _) -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
+    lexer.Token(_, "..", _, _, _) -> case labels {
       False -> Error(syntax.problem(ts, "unexpected tuple spread"))
       True -> {
         let next = syntax.rest(ts)
-        use end <- result.try(syntax.expect(case syntax.text(next) { "," -> syntax.rest(next) _ -> next }, ")"))
+        use end <- result.try(syntax.expect_close(case syntax.text(next) { "," -> syntax.rest(next) _ -> next }, ")", "(", open, ctx, plural, syntax.PatternStarter))
         Ok(syntax.Many(list.reverse([syntax.Constructor(syntax.loc(ts), "Rest$", []), ..acc]), end))
       }
     }
     _ -> case field(ts, depth, labels, acc, parse) {
       Error(e) -> Error(e)
       Ok(syntax.Parsed(node, tail)) -> case syntax.text(tail) {
-        "," -> fields(syntax.rest(tail), depth, [node, ..acc], labels, parse)
+        "," -> fields(syntax.rest(tail), open, depth, [node, ..acc], labels, ctx, plural, parse)
         _ -> {
-          use rest <- result.try(syntax.expect(tail, ")"))
+          use rest <- result.try(syntax.expect_close(tail, ")", "(", open, ctx, plural, syntax.PatternStarter))
           Ok(syntax.Many(list.reverse([node, ..acc]), rest))
         }
       }
@@ -434,17 +443,16 @@ fn fields(ts: lexer.Cursor, depth: Int, acc: List(syntax.Pattern), labels: Bool,
 // DESIGN §11 and Parser.list: each implicit Cons adds a level, even in
 // a flat list. Its location is '[' for the first cell and the next token
 // thereafter. An explicit tail replaces the remaining cells, including Nil.
-fn cells(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
-  case syntax.text(ts) {
-    "]" -> Ok(syntax.Parsed(syntax.Constructor(syntax.loc(start), "List$Nil", []), syntax.rest(ts)))
+fn cells(start: lexer.Cursor, open: syntax.Loc, ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(syntax.Pattern), syntax.Problem) {
+  case syntax.peek(ts) {
+    lexer.Token("error", reason, l, c, _) -> Error(syntax.Problem(l, c, reason))
+    lexer.Token("eof", _, _, _, _) -> Error(syntax.close_error(ts, "]", "[", open, "list", "list elements", syntax.NoStarter))
+    lexer.Token(_, "]", _, _, _) -> Ok(syntax.Parsed(syntax.Constructor(syntax.loc(start), "List$Nil", []), syntax.rest(ts)))
     _ -> {
       use item <- result.try(pattern(ts, depth, parse))
       case item {
         syntax.Parsed(head, tail) -> {
-          use after <- result.try(case syntax.text(tail) {
-            "]" -> Ok(tail)
-            _ -> syntax.expect(tail, ",")
-          })
+          use after <- result.try(syntax.expect_list_comma_or_close(tail, open, syntax.PatternStarter))
           use parsed <- result.try(case syntax.text(after) {
             ".." -> {
               let next = syntax.rest(after)
@@ -456,14 +464,14 @@ fn cells(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, parse: ParseSize) ->
               case shared {
                 syntax.Parsed(node, more) -> {
                   let end = case syntax.text(more) { "," -> syntax.rest(more) _ -> more }
-                  use rest <- result.try(syntax.expect(end, "]"))
+                  use rest <- result.try(syntax.expect_list_spread_close(end, open))
                   Ok(syntax.Parsed(node, rest))
                 }
               }
             }
             _ -> case depth >= 256 {
               True -> Error(syntax.problem(after, "nesting too deep"))
-              False -> cells(after, after, depth + 1, parse)
+              False -> cells(after, open, after, depth + 1, parse)
             }
           })
           case parsed {

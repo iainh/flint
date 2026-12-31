@@ -213,7 +213,8 @@ const Project = struct {
                                 };
                             }
                             const range = tokenRange(orig_text, first.line, first.column, 0);
-                            problem.relatedInformation = try a.dupe(Related, &.{.{ .location = .{ .uri = uri, .range = range }, .message = "First declared here" }});
+                            const rel_msg = if (result.original_message.len != 0) result.original_message else "First declared here";
+                            problem.relatedInformation = try a.dupe(Related, &.{.{ .location = .{ .uri = uri, .range = range }, .message = rel_msg }});
                         };
                     } else problem = try diagnostic(a, "", 1, 1, 0, .{ .code = result.code, .message = reason, .hint = result.hint });
                 }

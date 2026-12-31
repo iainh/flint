@@ -1,5 +1,7 @@
+import flint/bytes
 import flint/int
 import flint/list
+import flint/result
 import flint/string
 import flint/writer
 import lexer
@@ -48,6 +50,144 @@ pub fn expect(ts: lexer.Cursor, s: String) -> Result(lexer.Cursor, Problem) {
     True -> Ok(rest(ts))
     False -> Error(problem(ts, string.append("expected '", string.append(s, "'"))))
   }
+}
+
+pub type Starter {
+  NoStarter
+  ExprStarter
+  PatternStarter
+  NameOrAttrStarter
+  TypeRefStarter
+  ImportStarter
+}
+
+pub fn with_hint(message: String, hint: String) -> String {
+  case hint {
+    "" -> message
+    _ -> message <> "\nHint: " <> hint
+  }
+}
+
+pub fn with_note(message: String, open: Loc, label: String) -> String {
+  message <> "\nNote: " <> int.to_string(line(open)) <> ":" <> int.to_string(column(open)) <> ":" <> label
+}
+
+pub fn problem_hint(ts: lexer.Cursor, message: String, hint: String) -> Problem {
+  problem(ts, with_hint(message, hint))
+}
+
+pub fn expect_in(ts: lexer.Cursor, s: String, ctx: String) -> Result(lexer.Cursor, Problem) {
+  case text(ts) == s {
+    True -> Ok(rest(ts))
+    False -> Error(problem(ts, "expected '" <> s <> "' in " <> ctx))
+  }
+}
+
+pub fn is_closing_delim(ts: lexer.Cursor) -> Bool {
+  case peek(ts) {
+    lexer.Token("eof", _, _, _, _) -> True
+    lexer.Token(_, t, _, _, _) -> case t { "}" | ")" | "]" | ">>" -> True _ -> False }
+  }
+}
+
+fn is_decl_start(ts: lexer.Cursor) -> Bool {
+  case text(ts) { "pub" | "import" | "const" | "opaque" | "type" | "fn" -> True _ -> False }
+}
+
+pub fn starts_item(ts: lexer.Cursor, starter: Starter) -> Bool {
+  let k = kind(ts)
+  let t = text(ts)
+  case starter {
+    NoStarter -> False
+    ExprStarter -> k == "name" || k == "number" || k == "string"
+      || case t { "(" | "[" | "#" | "<<" | "{" | "fn" | "case" | "!" | "-" | "unsafe" | "panic" | "todo" | "echo" | ".." -> True _ -> False }
+    PatternStarter -> k == "name" || k == "number" || k == "string"
+      || case t { "[" | "#" | "<<" | "-" | ".." -> True _ -> False }
+    NameOrAttrStarter -> k == "name" || t == "@"
+    TypeRefStarter -> k == "name" || case t { "#" | "fn" | "@" -> True _ -> False }
+    ImportStarter -> k == "name" || t == "type"
+  }
+}
+
+pub fn close_error(ts: lexer.Cursor, close_delim: String, open_delim: String, open: Loc, ctx: String, plural: String, starter: Starter) -> Problem {
+  let hint = case plural != "" && starts_item(ts, starter) {
+    True -> "Did you forget a ',' between " <> plural <> "?"
+    False -> case is_closing_delim(ts) || is_decl_start(ts) || plural == "" {
+      True -> "Add a closing '" <> close_delim <> "' to match the opening '" <> open_delim <> "'."
+      False -> ""
+    }
+  }
+  let body = with_note("expected '" <> close_delim <> "' in " <> ctx, open, "'" <> open_delim <> "' opened here")
+  problem(ts, with_hint(body, hint))
+}
+
+pub fn expect_close(ts: lexer.Cursor, close_delim: String, open_delim: String, open: Loc, ctx: String, plural: String, starter: Starter) -> Result(lexer.Cursor, Problem) {
+  case text(ts) == close_delim {
+    True -> Ok(rest(ts))
+    False -> Error(close_error(ts, close_delim, open_delim, open, ctx, plural, starter))
+  }
+}
+
+pub fn expect_list_comma_or_close(ts: lexer.Cursor, open: Loc, starter: Starter) -> Result(lexer.Cursor, Problem) {
+  case text(ts) {
+    "]" -> Ok(ts)
+    "," -> Ok(rest(ts))
+    _ -> case is_closing_delim(ts) {
+      True -> Error(close_error(ts, "]", "[", open, "list", "list elements", NoStarter))
+      False -> {
+        let hint = case starts_item(ts, starter) {
+          True -> "Did you forget a ',' between list elements?"
+          False -> ""
+        }
+        let body = with_note("expected ',' in list", open, "'[' opened here")
+        Error(problem(ts, with_hint(body, hint)))
+      }
+    }
+  }
+}
+
+pub fn expect_list_spread_close(ts: lexer.Cursor, open: Loc) -> Result(lexer.Cursor, Problem) {
+  case text(ts) == "]" {
+    True -> Ok(rest(ts))
+    False -> {
+      let hint = case is_closing_delim(ts) {
+        True -> "Add a closing ']' to match the opening '['."
+        False -> "The '..' spread must be the final item in a list."
+      }
+      let body = with_note("expected ']' in list", open, "'[' opened here")
+      Error(problem(ts, with_hint(body, hint)))
+    }
+  }
+}
+
+pub fn expect_case_arrow(ts: lexer.Cursor) -> Result(lexer.Cursor, Problem) {
+  case text(ts) {
+    "->" -> Ok(rest(ts))
+    "=" -> Error(problem_hint(ts, "expected '->' in case arm", "Use '->' instead of '=' to separate a case pattern from its body."))
+    _ -> Error(problem_hint(ts, "expected '->' in case arm", "Separate each case pattern from its body with '->'."))
+  }
+}
+
+pub fn is_upper_start(name: String) -> Bool {
+  let b = bytes.get_or(bytes.from_string(name), 0, -1)
+  b >= 65 && b <= 90
+}
+
+pub fn is_lower_start(name: String) -> Bool {
+  let b = bytes.get_or(bytes.from_string(name), 0, -1)
+  b >= 97 && b <= 122
+}
+
+pub fn lowercase_first(name: String) -> String {
+  let head = result.unwrap(string.byte_slice(name, 0, 1), "")
+  let tail = result.unwrap(string.byte_slice(name, 1, string.byte_length(name) - 1), "")
+  string.lowercase(head) <> tail
+}
+
+pub fn uppercase_first(name: String) -> String {
+  let head = result.unwrap(string.byte_slice(name, 0, 1), "")
+  let tail = result.unwrap(string.byte_slice(name, 1, string.byte_length(name) - 1), "")
+  string.uppercase(head) <> tail
 }
 
 // Like Parser.tuple, use one unspellable single-variant type per arity.

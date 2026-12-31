@@ -99,7 +99,8 @@ const Output = struct {
         var labels_buf: [1]diag.Label = undefined;
         var labels: []const diag.Label = &.{};
         if (d.original) |orig| {
-            labels_buf[0] = .{ .path = orig.path, .line = orig.line, .column = orig.column, .message = "first declared here" };
+            const msg = if (d.original_message.len != 0) d.original_message else "first declared here";
+            labels_buf[0] = .{ .path = orig.path, .line = orig.line, .column = orig.column, .message = msg };
             labels = &labels_buf;
         }
         const reason = if (d.reason.len > 0) d.reason else if (d.message.len > 0) d.message else fallback;
@@ -118,7 +119,8 @@ const Output = struct {
         var labels_buf: [1]diag.Label = undefined;
         var labels: []const diag.Label = &.{};
         if (result.original) |orig| {
-            labels_buf[0] = .{ .path = orig.path, .line = orig.line, .column = orig.column, .message = "first declared here" };
+            const msg = if (result.original_message.len != 0) result.original_message else "first declared here";
+            labels_buf[0] = .{ .path = orig.path, .line = orig.line, .column = orig.column, .message = msg };
             labels = &labels_buf;
         }
         self.renderEntry(a, .{

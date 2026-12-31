@@ -170,7 +170,11 @@ pub const Lexer = struct {
                     }
                     try l.skip();
                 }
-                if (l.rest.len == 0) return l.d.fail(t.loc, "unterminated string", .{});
+                if (l.rest.len == 0) {
+                    l.d.original = l.loc;
+                    l.d.original_message = "reached end of file without closing '\"'";
+                    return l.d.failWith(t.loc, "syntax_error", "Add a closing '\"' to terminate this string literal.", "unterminated string", .{});
+                }
                 try l.skip();
             },
             '-', '=', '<', '>', '!' => {
@@ -194,6 +198,7 @@ pub const Lexer = struct {
             '.' => if (l.rest.len != 0 and l.rest[0] == '.') try l.skip(),
             '+', '*', '/' => if (l.rest.len != 0 and l.rest[0] == '.') try l.skip(),
             '#', '@', '(', ')', '{', '}', '[', ']', ',', ':', '%' => {},
+            ';' => return l.d.failWith(t.loc, "syntax_error", "Flint does not use semicolons to terminate statements. Remove the ';'.", "unexpected ';'", .{}),
             else => return l.d.fail(t.loc, "unexpected character", .{}),
         }
         t.text = start[0 .. start.len - l.rest.len];
@@ -255,8 +260,12 @@ const Declarations = struct {
             const path_name = try p.qualified("/");
             var members: List(model.Import.Member) = .empty;
             if (try p.take(".")) {
-                try p.expect("{");
+                const open = p.tok.loc;
+                try p.expectIn("{", "import list");
+                p.push(.import_list, open);
+                defer p.pop();
                 while (!p.at("}")) {
+                    if (p.tok.kind == .eof) return p.failClose(.none);
                     const is_type = try p.take("type");
                     const item = try p.identifier();
                     const alias = if (try p.take("as")) try p.identifier() else item;
@@ -265,7 +274,7 @@ const Declarations = struct {
                     try members.append(p.a, .{ .loc = item.loc, .name = item.text, .alias = alias.text, .is_type = is_type });
                     if (!try p.take(",")) break;
                 }
-                try p.expect("}");
+                try p.expectClose(.import_item);
             }
             const alias = if (try p.take("as")) try p.identifier() else null;
             if (alias) |n| if (std.ascii.isUpper(n.text[0])) return p.lexer.d.fail(n.loc, "invalid module alias '{s}'", .{n.text});
@@ -292,7 +301,7 @@ const Declarations = struct {
             const name = try p.identifier();
             if (!std.ascii.isLower(name.text[0])) return p.lexer.d.fail(name.loc, "expected a lowercase constant name", .{});
             const ty = if (try p.take(":")) try p.typeRef() else null;
-            try p.expect("=");
+            try p.expectIn("=", "constant declaration");
             const body = try p.expression();
             try p.checkDepth(body, 0);
             try decls.functions.append(p.a, .{ .loc = name.loc, .name = name.text, .public = public, .internal = attrs.internal != null, .docs = attrs.docs, .deprecated = attrs.deprecated, .constant = true, .no_suspend = true, .params = &.{}, .result = ty, .body = body });
@@ -300,8 +309,98 @@ const Declarations = struct {
             const decl = try p.function(public, attrs);
             try p.checkDepth(decl.body, 0);
             try decls.functions.append(p.a, decl);
+        } else if (p.at("if") or p.at("else")) {
+            return p.lexer.d.failWith(p.tok.loc, "syntax_error", "Flint has no 'if'/'else' expressions; put conditional logic in a 'case' expression inside a function.", "expected a declaration", .{});
         } else return p.lexer.d.fail(p.tok.loc, "expected a declaration", .{});
     }
+};
+
+const ContextKind = enum {
+    function,
+    type_decl,
+    case_expr,
+    call_args,
+    ctor_pattern,
+    tuple,
+    list,
+    bit_array,
+    import_list,
+    block,
+    task_group,
+    parens,
+    fn_params,
+    type_params,
+    type_args,
+    variant_fields,
+    fn_type,
+    attr_args,
+
+    fn label(k: ContextKind) Str {
+        return switch (k) {
+            .function => "function",
+            .type_decl => "type declaration",
+            .case_expr => "case expression",
+            .call_args => "call arguments",
+            .ctor_pattern => "constructor pattern",
+            .tuple => "tuple",
+            .list => "list",
+            .bit_array => "bit array",
+            .import_list => "import list",
+            .block => "block",
+            .task_group => "task group",
+            .parens => "parenthesized expression",
+            .fn_params => "function parameters",
+            .type_params => "type parameters",
+            .type_args => "type arguments",
+            .variant_fields => "variant fields",
+            .fn_type => "function type",
+            .attr_args => "annotation",
+        };
+    }
+
+    fn openDelim(k: ContextKind) Str {
+        return switch (k) {
+            .function, .type_decl, .case_expr, .import_list, .block, .task_group => "{",
+            .call_args, .ctor_pattern, .tuple, .parens, .fn_params, .type_params, .type_args, .variant_fields, .fn_type, .attr_args => "(",
+            .list => "[",
+            .bit_array => "<<",
+        };
+    }
+
+    fn closeDelim(k: ContextKind) Str {
+        return switch (k) {
+            .function, .type_decl, .case_expr, .import_list, .block, .task_group => "}",
+            .call_args, .ctor_pattern, .tuple, .parens, .fn_params, .type_params, .type_args, .variant_fields, .fn_type, .attr_args => ")",
+            .list => "]",
+            .bit_array => ">>",
+        };
+    }
+
+    fn itemPlural(k: ContextKind) Str {
+        return switch (k) {
+            .call_args => "arguments",
+            .ctor_pattern => "pattern fields",
+            .tuple => "tuple elements",
+            .list => "list elements",
+            .bit_array => "bit array segments",
+            .import_list => "imported items",
+            .task_group => "task expressions",
+            .fn_params => "parameters",
+            .type_params => "type parameters",
+            .type_args => "type arguments",
+            .variant_fields => "variant fields",
+            .fn_type => "function parameter types",
+            else => "",
+        };
+    }
+};
+
+const StarterKind = enum { none, expr, pattern, name_or_attr, type_ref, import_item };
+
+const Frame = struct {
+    kind: ContextKind,
+    line: u32,
+    column: u32,
 };
 
 const Parser = struct {
@@ -317,8 +416,125 @@ const Parser = struct {
     docs: List(Str) = .empty,
     in_attributes: bool = false,
     recover: bool = false,
+    frames: [max_depth + 32]Frame = undefined,
+    frame_len: usize = 0,
 
     const max_depth = 256;
+
+    fn push(p: *Parser, kind: ContextKind, open: Loc) void {
+        if (p.frame_len < p.frames.len) {
+            p.frames[p.frame_len] = .{ .kind = kind, .line = open.line, .column = open.column };
+            p.frame_len += 1;
+        }
+    }
+
+    fn pop(p: *Parser) void {
+        if (p.frame_len > 0) p.frame_len -= 1;
+    }
+
+    fn topFrame(p: *const Parser) ?Frame {
+        return if (p.frame_len > 0) p.frames[p.frame_len - 1] else null;
+    }
+
+    fn frameLoc(p: *const Parser, frame: Frame) Loc {
+        return .{ .path = p.lexer.loc.path, .line = frame.line, .column = frame.column };
+    }
+
+    fn isClosingDelim(tok: Token) bool {
+        return tok.kind == .eof or eql(u8, tok.text, "}") or eql(u8, tok.text, ")") or eql(u8, tok.text, "]") or eql(u8, tok.text, ">>");
+    }
+
+    fn isDeclStart(tok: Token) bool {
+        return eql(u8, tok.text, "pub") or eql(u8, tok.text, "import") or eql(u8, tok.text, "const") or eql(u8, tok.text, "opaque") or eql(u8, tok.text, "type") or eql(u8, tok.text, "fn");
+    }
+
+    fn startsItem(tok: Token, kind: StarterKind) bool {
+        return switch (kind) {
+            .none => false,
+            .expr => tok.kind == .name or tok.kind == .number or tok.kind == .string or
+                eql(u8, tok.text, "(") or eql(u8, tok.text, "[") or eql(u8, tok.text, "#") or
+                eql(u8, tok.text, "<<") or eql(u8, tok.text, "{") or eql(u8, tok.text, "fn") or
+                eql(u8, tok.text, "case") or eql(u8, tok.text, "!") or eql(u8, tok.text, "-") or
+                eql(u8, tok.text, "unsafe") or eql(u8, tok.text, "panic") or eql(u8, tok.text, "todo") or
+                eql(u8, tok.text, "echo") or eql(u8, tok.text, ".."),
+            .pattern => tok.kind == .name or tok.kind == .number or tok.kind == .string or
+                eql(u8, tok.text, "[") or eql(u8, tok.text, "#") or eql(u8, tok.text, "<<") or
+                eql(u8, tok.text, "-") or eql(u8, tok.text, ".."),
+            .name_or_attr => tok.kind == .name or eql(u8, tok.text, "@"),
+            .type_ref => tok.kind == .name or eql(u8, tok.text, "#") or eql(u8, tok.text, "fn") or eql(u8, tok.text, "@"),
+            .import_item => tok.kind == .name or eql(u8, tok.text, "type"),
+        };
+    }
+
+    fn setOpenLabel(p: *Parser, open: Loc, delim: Str) Error!void {
+        p.lexer.d.original = open;
+        p.lexer.d.original_message = try std.fmt.allocPrint(p.lexer.d.allocator, "'{s}' opened here", .{delim});
+    }
+
+    fn expectIn(p: *Parser, text: Str, ctx: Str) Error!void {
+        if (!try p.take(text)) return p.lexer.d.failWith(p.tok.loc, "syntax_error", "", "expected '{s}' in {s}", .{ text, ctx });
+    }
+
+    fn failClose(p: *Parser, starter: StarterKind) Error {
+        const frame = p.topFrame() orelse return p.lexer.d.fail(p.tok.loc, "unexpected token", .{});
+        const open_delim = frame.kind.openDelim();
+        const close_delim = frame.kind.closeDelim();
+        const ctx = frame.kind.label();
+        const plural = frame.kind.itemPlural();
+        p.setOpenLabel(p.frameLoc(frame), open_delim) catch |err| return err;
+        const hint: Str = if (plural.len != 0 and startsItem(p.tok, starter))
+            std.fmt.allocPrint(p.lexer.d.allocator, "Did you forget a ',' between {s}?", .{plural}) catch return error.OutOfMemory
+        else if (isClosingDelim(p.tok) or isDeclStart(p.tok) or plural.len == 0)
+            std.fmt.allocPrint(p.lexer.d.allocator, "Add a closing '{s}' to match the opening '{s}'.", .{ close_delim, open_delim }) catch return error.OutOfMemory
+        else
+            "";
+        return p.lexer.d.failWith(p.tok.loc, "syntax_error", hint, "expected '{s}' in {s}", .{ close_delim, ctx });
+    }
+
+    fn expectClose(p: *Parser, starter: StarterKind) Error!void {
+        const frame = p.topFrame() orelse return p.lexer.d.fail(p.tok.loc, "unexpected token", .{});
+        if (try p.take(frame.kind.closeDelim())) return;
+        return p.failClose(starter);
+    }
+
+    fn expectListCommaOrClose(p: *Parser, starter: StarterKind) Error!void {
+        if (isClosingDelim(p.tok)) return p.failClose(.none);
+        if (try p.take(",")) return;
+        if (p.topFrame()) |frame| try p.setOpenLabel(p.frameLoc(frame), "[");
+        const hint: Str = if (startsItem(p.tok, starter)) "Did you forget a ',' between list elements?" else "";
+        return p.lexer.d.failWith(p.tok.loc, "syntax_error", hint, "expected ',' in list", .{});
+    }
+
+    fn expectListSpreadClose(p: *Parser) Error!void {
+        if (try p.take("]")) return;
+        if (p.topFrame()) |frame| try p.setOpenLabel(p.frameLoc(frame), "[");
+        const hint: Str = if (isClosingDelim(p.tok))
+            "Add a closing ']' to match the opening '['."
+        else
+            "The '..' spread must be the final item in a list.";
+        return p.lexer.d.failWith(p.tok.loc, "syntax_error", hint, "expected ']' in list", .{});
+    }
+
+    fn expectCaseArrow(p: *Parser) Error!void {
+        if (try p.take("->")) return;
+        const hint: Str = if (p.at("="))
+            "Use '->' instead of '=' to separate a case pattern from its body."
+        else
+            "Separate each case pattern from its body with '->'.";
+        return p.lexer.d.failWith(p.tok.loc, "syntax_error", hint, "expected '->' in case arm", .{});
+    }
+
+    fn lowercaseFirst(a: std.mem.Allocator, name: Str) Error!Str {
+        const out = try a.dupe(u8, name);
+        if (out.len > 0) out[0] = std.ascii.toLower(out[0]);
+        return out;
+    }
+
+    fn uppercaseFirst(a: std.mem.Allocator, name: Str) Error!Str {
+        const out = try a.dupe(u8, name);
+        if (out.len > 0) out[0] = std.ascii.toUpper(out[0]);
+        return out;
+    }
 
     fn enter(p: *Parser) Error!void {
         if (p.depth >= max_depth) return p.lexer.d.fail(p.tok.loc, "nesting too deep", .{});
@@ -399,14 +615,18 @@ const Parser = struct {
     }
 
     // All parenthesized lists use the same comma and trailing-comma rules.
-    fn args(p: *Parser, comptime T: type, comptime item: fn (*Parser) Error!T) Error![]const T {
-        try p.expect("(");
+    fn args(p: *Parser, comptime T: type, comptime item: fn (*Parser) Error!T, kind: ContextKind, starter: StarterKind) Error![]const T {
+        const open = p.tok.loc;
+        try p.expectIn("(", kind.label());
+        p.push(kind, open);
+        defer p.pop();
         var items: List(T) = .empty;
         while (!p.at(")")) {
+            if (p.tok.kind == .eof) return p.failClose(.none);
             try items.append(p.a, try item(p));
             if (!try p.take(",")) break;
         }
-        try p.expect(")");
+        try p.expectClose(starter);
         return items.items;
     }
 
@@ -429,18 +649,24 @@ const Parser = struct {
             } else if (declaration and eql(u8, attr.text, "internal") and attrs.internal == null) {
                 attrs.internal = start;
             } else if (declaration and eql(u8, attr.text, "deprecated") and attrs.deprecated == null) {
-                try p.expect("(");
+                const open = p.tok.loc;
+                try p.expectIn("(", "annotation");
+                p.push(.attr_args, open);
+                defer p.pop();
                 if (p.tok.kind != .string) return p.lexer.d.fail(p.tok.loc, "expected a deprecation message", .{});
                 attrs.deprecated = try p.string();
-                try p.expect(")");
+                try p.expectClose(.none);
             } else if (declaration and eql(u8, attr.text, "export") and attrs.export_name == null) {
-                try p.expect("(");
-                try p.expect("c");
-                try p.expect(",");
+                const open = p.tok.loc;
+                try p.expectIn("(", "annotation");
+                p.push(.attr_args, open);
+                defer p.pop();
+                try p.expectIn("c", "annotation");
+                try p.expectIn(",", "annotation");
                 if (p.tok.kind != .string) return p.lexer.d.fail(p.tok.loc, "expected an export name string", .{});
                 attrs.export_name = try p.string();
                 _ = try p.take(",");
-                try p.expect(")");
+                try p.expectClose(.none);
             } else return p.lexer.d.fail(attr.loc, "invalid or repeated function annotation '@{s}'", .{attr.text});
         }
         if (declaration) attrs.docs = try std.mem.join(p.a, "\n", p.docs.items);
@@ -451,18 +677,18 @@ const Parser = struct {
         try p.enter();
         defer p.depth -= 1;
         const loc = p.tok.loc;
-        if (try p.take("#")) return p.tuple(loc, model.TypeRef, try p.args(model.TypeRef, typeRef));
+        if (try p.take("#")) return p.tuple(loc, model.TypeRef, try p.args(model.TypeRef, typeRef, .tuple, .type_ref));
         if (p.at("@") or p.at("fn")) {
             const attrs = try p.attributes(false);
             try p.expect("fn");
-            const params = try p.args(model.TypeRef, typeRef);
-            try p.expect("->");
+            const params = try p.args(model.TypeRef, typeRef, .fn_type, .type_ref);
+            try p.expectIn("->", "function type");
             const types = try std.mem.concat(p.a, model.TypeRef, &.{ params, &.{try p.typeRef()} });
             return .{ .loc = loc, .name = "fn", .args = types, .native_only = attrs.native_only, .no_suspend = attrs.no_suspend };
         }
         const name = try p.qualified(".");
         if (eql(u8, name, "BitArray") or eql(u8, name, "UtfCodepoint")) p.needs_bits = true;
-        const params = if (p.at("(")) try p.args(model.TypeRef, typeRef) else &.{};
+        const params = if (p.at("(")) try p.args(model.TypeRef, typeRef, .type_args, .type_ref) else &.{};
         return .{ .loc = loc, .name = name, .args = params };
     }
 
@@ -497,9 +723,21 @@ const Parser = struct {
 
     fn typeDecl(p: *Parser, public: bool) Error!model.TypeDecl {
         const name = try p.identifier();
+        if (!std.ascii.isUpper(name.text[0])) {
+            const hint: Str = if (std.ascii.isLower(name.text[0]))
+                try std.fmt.allocPrint(p.lexer.d.allocator, "Type names must start with an uppercase letter (PascalCase). Try renaming '{s}' to '{s}'.", .{ name.text, try uppercaseFirst(p.lexer.d.allocator, name.text) })
+            else
+                "Type names must start with an uppercase letter (PascalCase).";
+            return p.lexer.d.failWith(name.loc, "syntax_error", hint, "expected an uppercase type name", .{});
+        }
         var params: std.StringArrayHashMapUnmanaged(void) = .empty;
-        if (try p.take("(")) {
+        if (p.at("(")) {
+            const open = p.tok.loc;
+            try p.advance();
+            p.push(.type_params, open);
+            defer p.pop();
             while (true) {
+                if (p.tok.kind == .eof) return p.failClose(.none);
                 const t = p.tok;
                 if (t.kind != .name or !std.ascii.isLower(t.text[0]))
                     return p.lexer.d.fail(t.loc, "expected a lowercase type parameter", .{});
@@ -508,20 +746,30 @@ const Parser = struct {
                 try p.advance();
                 if (!try p.take(",") or p.at(")")) break;
             }
-            try p.expect(")");
+            try p.expectClose(.name_or_attr);
         }
         if (try p.take("=")) {
-            if (!std.ascii.isUpper(name.text[0])) return p.lexer.d.fail(name.loc, "expected an uppercase type name", .{});
             return .{ .loc = name.loc, .name = name.text, .public = public, .params = params.keys(), .variants = &.{}, .alias = try p.typeRef() };
         }
-        try p.expect("{");
+        const open = p.tok.loc;
+        try p.expectIn("{", "type declaration");
+        p.push(.type_decl, open);
+        defer p.pop();
         var variants: List(model.Variant) = .empty;
         while (!p.at("}")) {
+            if (p.tok.kind == .eof) return p.failClose(.none);
             const attrs = try p.attributes(true);
             if (attrs.native_only or attrs.no_suspend or attrs.export_name != null or attrs.internal != null)
                 return p.lexer.d.fail(p.tok.loc, "invalid variant annotation", .{});
             const tag = try p.identifier();
-            const fields: []const model.TypeRef = if (p.at("(")) try p.args(model.TypeRef, field) else &.{};
+            if (!std.ascii.isUpper(tag.text[0])) {
+                const hint: Str = if (std.ascii.isLower(tag.text[0]))
+                    try std.fmt.allocPrint(p.lexer.d.allocator, "Variant names must start with an uppercase letter (PascalCase); lowercase names are for functions and variables. Try renaming '{s}' to '{s}'.", .{ tag.text, try uppercaseFirst(p.lexer.d.allocator, tag.text) })
+                else
+                    "Variant names must start with an uppercase letter (PascalCase); lowercase names are for functions and variables.";
+                return p.lexer.d.failWith(tag.loc, "syntax_error", hint, "variant names must start with an uppercase letter", .{});
+            }
+            const fields: []const model.TypeRef = if (p.at("(")) try p.args(model.TypeRef, field, .variant_fields, .type_ref) else &.{};
             try p.checkLabels(fields);
             try variants.append(p.a, .{ .loc = tag.loc, .name = tag.text, .fields = fields, .deprecated = attrs.deprecated, .docs = attrs.docs });
         }
@@ -562,7 +810,11 @@ const Parser = struct {
 
     fn function(p: *Parser, public: bool, attrs: Attributes) Error!model.FnDecl {
         const name = try p.identifier();
-        const params = try p.args(model.Param, namedParam);
+        if (std.ascii.isUpper(name.text[0])) {
+            const hint = try std.fmt.allocPrint(p.lexer.d.allocator, "Function names must start with a lowercase letter; uppercase names are reserved for types and variants. Try renaming '{s}' to '{s}'.", .{ name.text, try lowercaseFirst(p.lexer.d.allocator, name.text) });
+            return p.lexer.d.failWith(name.loc, "syntax_error", hint, "function names cannot start with an uppercase letter", .{});
+        }
+        const params = try p.args(model.Param, namedParam, .fn_params, .name_or_attr);
         try p.checkLabels(params);
         return .{
             .loc = name.loc,
@@ -576,7 +828,7 @@ const Parser = struct {
             .body = try p.block(eql(u8, name.loc.path, "<flint/io>") or eql(u8, name.loc.path, "<flint/task>") or eql(u8, name.loc.path, "<flint/lookup>") or attrs.no_suspend and ((!public and attrs.native_only) or
                 (!public and eql(u8, name.loc.path, "<flint/list>") and (eql(u8, name.text, "restore") or eql(u8, name.text, "list_push"))) or
                 (!public and eql(u8, name.loc.path, "<flint/dict>") and (eql(u8, name.text, "hash") or std.mem.startsWith(u8, name.text, "champ_"))) or
-                model.runtimeModule(name.loc.path) != null or eql(u8, name.loc.path, "<flint/array>") or eql(u8, name.loc.path, "<raylib>"))),
+                model.runtimeModule(name.loc.path) != null or eql(u8, name.loc.path, "<flint/array>") or eql(u8, name.loc.path, "<raylib>")), .function),
             .native_only = attrs.native_only,
             .no_suspend = attrs.no_suspend,
             .export_name = attrs.export_name,
@@ -589,14 +841,16 @@ const Parser = struct {
         return e;
     }
 
-    fn block(p: *Parser, allow_stub: bool) Error!*const Expr {
+    fn block(p: *Parser, allow_stub: bool, kind: ContextKind) Error!*const Expr {
         const loc = p.tok.loc;
-        try p.expect("{");
+        try p.expectIn("{", kind.label());
+        p.push(kind, loc);
+        defer p.pop();
         // Runtime declarations have no Flint body. The importer rejects stubs
         // from project sources before any trusted modules enter the program.
         if (allow_stub and try p.take("}")) return p.node(loc, .{ .block = &.{} });
         const body = try p.statements(loc);
-        try p.expect("}");
+        try p.expectClose(.none);
         return body;
     }
 
@@ -617,6 +871,7 @@ const Parser = struct {
     fn statements(p: *Parser, loc: Loc) Error!*const Expr {
         var stmts: List(model.Statement) = .empty;
         while (!p.at("}")) {
+            if (p.tok.kind == .eof) return p.failClose(.none);
             const start = p.tok.loc;
             const source = p.lexer.rest;
             if (try p.take("assert")) {
@@ -648,7 +903,7 @@ const Parser = struct {
                     }
                     if (!try p.take(",")) break;
                 };
-                try p.expect("<-");
+                try p.expectIn("<-", "use statement");
                 const provider = try p.expression();
                 const target = if (provider.data == .name) try p.node(provider.loc, .{ .call = .{ .name = provider.data.name, .args = &.{} } }) else provider;
                 if (target.data != .call or eql(u8, target.data.call.name, "panic$") or eql(u8, target.data.call.name, "echo$")) return p.lexer.d.fail(provider.loc, "expected a call after '<-'", .{});
@@ -673,7 +928,7 @@ const Parser = struct {
                 const asserted = try p.take("assert");
                 const pat = try p.pattern();
                 if (try p.take(":")) ty = try p.typeRef();
-                try p.expect("=");
+                try p.expectIn("=", "let binding");
                 if (asserted or pat.data != .name or std.ascii.isUpper(pat.data.name[0]) or std.mem.findScalar(u8, pat.data.name, '.') != null) {
                     // A single case arm checks irrefutability and scopes the bindings.
                     try p.enter();
@@ -776,20 +1031,21 @@ const Parser = struct {
     // map matches and builds the same cells. Use names source can't spell,
     // keeping the head before the shared tail in ordinary argument order.
     fn list(p: *Parser, loc: Loc, comptime T: type, comptime item: fn (*Parser) Error!T) Error!T {
+        if (p.tok.kind == .eof) return p.failClose(.none);
         if (try p.take("]")) {
             if (T == model.Pattern) return .{ .loc = loc, .data = .{ .constructor = .{ .name = "List$Nil", .args = &.{} } } };
             return p.node(loc, .{ .call = .{ .name = "List$Nil", .args = &.{} } });
         }
         const fields = try p.a.alloc(T, 2);
         fields[0] = try item(p);
-        if (!p.at("]")) try p.expect(",");
+        if (!p.at("]")) try p.expectListCommaOrClose(if (T == model.Pattern) .pattern else .expr);
         if (try p.take("..")) {
             fields[1] = if (T == model.Pattern and (p.at("]") or p.at(",")))
                 .{ .loc = p.tok.loc, .data = .{ .name = "_" } }
             else
                 try item(p);
             _ = try p.take(",");
-            try p.expect("]");
+            try p.expectListSpreadClose();
         } else {
             // Even a flat literal adds one AST level per cell to later passes.
             try p.enter();
@@ -840,16 +1096,22 @@ const Parser = struct {
             if (p.tok.kind == .number or p.at("size")) {
                 if (size != null) return d.fail(at_opt, "duplicate bit array size", .{});
                 if (try p.take("size")) {
-                    try p.expect("(");
+                    const open = p.tok.loc;
+                    try p.expectIn("(", "bit array");
+                    p.push(.parens, open);
+                    defer p.pop();
                     size = try p.expression();
-                    try p.expect(")");
+                    try p.expectClose(.none);
                 } else size = try p.node(at_opt, .{ .int = try p.integer(false) });
             } else if (try p.take("unit")) {
                 if (unit != null) return d.fail(at_opt, "duplicate bit array unit", .{});
-                try p.expect("(");
+                const open = p.tok.loc;
+                try p.expectIn("(", "bit array");
+                p.push(.parens, open);
+                defer p.pop();
                 unit = try p.integer(false);
                 if (unit.? < 1 or unit.? > 256) return d.fail(at_opt, "bit array unit must be between 1 and 256", .{});
-                try p.expect(")");
+                try p.expectClose(.none);
             } else if (p.at("big") or p.at("little") or p.at("native")) {
                 if (little != null) return d.fail(at_opt, "conflicting bit array endianness", .{});
                 little = !p.at("big"); // Both supported targets are little endian.
@@ -919,10 +1181,13 @@ const Parser = struct {
 
     fn bitArray(p: *Parser, loc: Loc, comptime T: type) Error!T {
         p.needs_bits = true;
+        p.push(.bit_array, loc);
+        defer p.pop();
         const matching = T == model.Pattern;
         var segments: List(model.Pattern) = .empty;
         var acc = if (matching) {} else try p.node(loc, .{ .call = .{ .name = model.bit_prefix ++ "empty", .args = &.{} } });
         while (!p.at(">>")) {
+            if (p.tok.kind == .eof) return p.failClose(.none);
             const start = p.tok.loc;
             if (matching and p.at("<<")) return p.lexer.d.fail(start, "nested bit array patterns are not allowed", .{});
             const value = if (matching) try p.pattern() else try p.expression();
@@ -942,7 +1207,7 @@ const Parser = struct {
             }
             if (!try p.take(",")) break;
         }
-        try p.expect(">>");
+        try p.expectClose(if (matching) .pattern else .expr);
         if (matching) return .{ .loc = loc, .data = .{ .constructor = .{ .name = "Bits$", .args = segments.items } } };
         return acc;
     }
@@ -961,8 +1226,14 @@ const Parser = struct {
     fn patternAtom(p: *Parser) Error!model.Pattern {
         const loc = p.tok.loc;
         if (try p.take("<<")) return p.bitArray(loc, model.Pattern);
-        if (try p.take("#")) return p.tuple(loc, model.Pattern, try p.args(model.Pattern, pattern));
-        if (try p.take("[")) return p.list(loc, model.Pattern, pattern);
+        if (try p.take("#")) return p.tuple(loc, model.Pattern, try p.args(model.Pattern, pattern, .tuple, .pattern));
+        if (try p.take("[")) {
+            p.push(.list, loc);
+            defer p.pop();
+            return p.list(loc, model.Pattern, pattern);
+        }
+        if (p.at("else"))
+            return p.lexer.d.failWith(loc, "syntax_error", "Use '_' as the catch-all pattern in a case arm, not 'else'.", "unexpected 'else' in pattern", .{});
         if (p.tok.kind == .string) {
             const literal: model.Pattern = .{ .loc = loc, .data = .{ .string = try p.string() } };
             var lookahead = p.lexer;
@@ -1024,9 +1295,13 @@ const Parser = struct {
         try p.advance();
         var arity: usize = undefined;
         const value = try p.subjects(*const Expr, expression, &arity);
-        try p.expect("{");
+        const open = p.tok.loc;
+        try p.expectIn("{", "case expression");
+        p.push(.case_expr, open);
+        defer p.pop();
         var arms: List(model.Arm) = .empty;
         while (!p.at("}")) {
+            if (p.tok.kind == .eof) return p.failClose(.none);
             const first = arms.items.len;
             while (true) {
                 var count: usize = undefined;
@@ -1042,7 +1317,7 @@ const Parser = struct {
             defer p.depth -= extra;
             const guard_loc = p.tok.loc;
             const condition = if (try p.take("if")) try p.caseGuard() else null;
-            try p.expect("->");
+            try p.expectCaseArrow();
             var body = try p.expression();
             if (condition) |test_expr| body = try p.node(guard_loc, .{ .block = try p.a.dupe(model.Statement, &.{
                 .{ .loc = guard_loc, .binding = "guard$", .value = test_expr },
@@ -1066,9 +1341,15 @@ const Parser = struct {
     }
 
     fn arguments(p: *Parser, comptime T: type, labels: *List(Str), rest: ?*bool) Error![]const T {
-        try p.expect("(");
+        const kind: ContextKind = if (T == model.Pattern) .ctor_pattern else .call_args;
+        const starter: StarterKind = if (T == model.Pattern) .pattern else .expr;
+        const open = p.tok.loc;
+        try p.expectIn("(", kind.label());
+        p.push(kind, open);
+        defer p.pop();
         var items: List(T) = .empty;
         while (!p.at(")")) {
+            if (p.tok.kind == .eof) return p.failClose(.none);
             const loc = p.tok.loc;
             const spread = try p.take("..");
             if (spread) {
@@ -1093,7 +1374,7 @@ const Parser = struct {
             try items.append(p.a, item);
             if (!try p.take(",")) break;
         }
-        try p.expect(")");
+        try p.expectClose(starter);
         return items.items;
     }
 
@@ -1102,17 +1383,20 @@ const Parser = struct {
         if (!(eql(u8, task, "map_limit") or eql(u8, task, "try_map_limit")))
             return p.arguments(*const Expr, labels, null);
         // DESIGN §17 requires a labelled limit even when piping the list.
-        try p.expect("(");
+        const open = p.tok.loc;
+        try p.expectIn("(", "call arguments");
+        p.push(.call_args, open);
+        defer p.pop();
         const values = try p.a.alloc(*const Expr, if (piped) 2 else 3);
         for (values[0 .. values.len - 1]) |*value| {
             value.* = try p.expression();
-            try p.expect(",");
+            try p.expectIn(",", "call arguments");
         }
-        try p.expect("concurrency");
-        try p.expect(":");
+        try p.expectIn("concurrency", "call arguments");
+        try p.expectIn(":", "call arguments");
         values[values.len - 1] = try p.expression();
         _ = try p.take(",");
-        try p.expect(")");
+        try p.expectClose(.expr);
         return values;
     }
 
@@ -1120,15 +1404,18 @@ const Parser = struct {
     // All arms return the same type, so fixed groups can
     // share map's admission, cancellation and capture checks without a
     // second scheduler. The final arm covers the last generated index.
-    fn taskGroup(p: *Parser, loc: Loc, name: Str) Error!*const Expr {
+    fn taskGroup(p: *Parser, loc: Loc, open: Loc, name: Str) Error!*const Expr {
+        p.push(.task_group, open);
+        defer p.pop();
         var arms: List(model.Arm) = .empty;
         while (!p.at("}")) {
+            if (p.tok.kind == .eof) return p.failClose(.none);
             const at_loc = p.tok.loc;
             const index: i64 = @intCast(arms.items.len);
             try arms.append(p.a, .{ .pattern = .{ .loc = at_loc, .data = .{ .int = index } }, .body = try p.expression() });
             if (!try p.take(",")) break;
         }
-        try p.expect("}");
+        try p.expectClose(.expr);
         if (arms.items.len == 0) return p.lexer.d.fail(loc, "expected a task expression", .{});
         var indices = try p.node(loc, .{ .call = .{ .name = "List$Nil", .args = &.{} } });
         var i = arms.items.len;
@@ -1218,8 +1505,12 @@ const Parser = struct {
             return p.failureExpr(loc, "panic$", kind, if (todo) "`todo` expression evaluated. This code has not yet been implemented." else "`panic` expression evaluated.");
         }
         if (try p.take("echo")) return p.echoExpr(loc, try p.expression());
-        if (try p.take("#")) return p.tuple(loc, *const Expr, try p.args(*const Expr, expression));
-        if (try p.take("[")) return p.list(loc, *const Expr, expression);
+        if (try p.take("#")) return p.tuple(loc, *const Expr, try p.args(*const Expr, expression, .tuple, .expr));
+        if (try p.take("[")) {
+            p.push(.list, loc);
+            defer p.pop();
+            return p.list(loc, *const Expr, expression);
+        }
         if (try p.take("!")) return p.logical(loc, try p.binary(9), try p.node(loc, .{ .name = "False" }), try p.node(loc, .{ .name = "True" }));
         if (try p.take("-")) {
             // DESIGN §14: negation may trap. Keep the operator except for
@@ -1234,18 +1525,24 @@ const Parser = struct {
             return p.node(loc, .{ .neg = child });
         }
         if (p.at("case")) return p.match();
-        if (try p.take("unsafe")) return p.node(loc, .{ .unsafe_block = try p.block(false) });
+        if (try p.take("unsafe")) return p.node(loc, .{ .unsafe_block = try p.block(false, .block) });
         if (try p.take("fn")) return p.node(loc, .{ .lambda = .{
-            .params = try p.args(model.Param, param),
+            .params = try p.args(model.Param, param, .fn_params, .name_or_attr),
             .result = if (try p.take("->")) try p.typeRef() else null,
-            .body = try p.block(false),
+            .body = try p.block(false, .block),
         } });
-        if (p.at("{")) return p.block(false);
+        if (p.at("{")) return p.block(false, .block);
         if (try p.take("(")) {
+            p.push(.parens, loc);
+            defer p.pop();
             const e = try p.expression();
-            try p.expect(")");
+            try p.expectClose(.none);
             return e;
         }
+        if (p.at("if"))
+            return p.lexer.d.failWith(loc, "syntax_error", "Flint has no 'if'/'else' expressions; use 'case' instead (for example: case cond { True -> a False -> b }). 'if' is only used for guards in case arms.", "unexpected 'if' outside a case guard", .{});
+        if (p.at("else"))
+            return p.lexer.d.failWith(loc, "syntax_error", "Flint has no 'if'/'else' expressions; use 'case' with arms for each branch instead.", "unexpected 'else'", .{});
         switch (p.tok.kind) {
             .number => return p.node(loc, if (p.tok.isFloat()) .{ .float = try p.floatBits(false) } else .{ .int = try p.integer(false) }),
             .string => return p.node(loc, .{ .string = try p.string() }),
@@ -1262,8 +1559,9 @@ const Parser = struct {
                 if (p.at("{") and std.mem.findScalar(u8, name, '.') != null) {
                     const task = p.taskMember(name);
                     if (eql(u8, task, "all") or eql(u8, task, "try_all")) {
+                        const open = p.tok.loc;
                         try p.advance();
-                        return p.taskGroup(loc, name);
+                        return p.taskGroup(loc, open, name);
                     }
                 }
                 if (!p.at("(")) return p.node(loc, .{ .name = name });
@@ -1652,8 +1950,8 @@ test "type parameters must be distinct lowercase names" {
         .{ "_", "1:10: expected a lowercase type parameter" },
         .{ "a, b, a", "1:16: duplicate type parameter 'a'" },
         .{ "a,,b", "1:12: expected a lowercase type parameter" },
-        .{ "a b", "1:12: expected ')'" },
-        .{ "a.b", "1:11: expected ')'" },
+        .{ "a b", "1:12: expected ')' in type parameters" },
+        .{ "a.b", "1:11: expected ')' in type parameters" },
     };
     inline for (cases) |case| {
         var d = model.Diagnostic{ .allocator = a };
@@ -1672,17 +1970,17 @@ test "invalid input reports the offending source location" {
         .{ "\"é\\q\"", "1:12: invalid string escape" },
         .{ "\"abc", "1:10: unterminated string" },
         .{ "\n\"é\xff\"", "2:3: source is not valid UTF-8" },
-        .{ "case x {\n  True 1", "2:8: expected '->'" },
+        .{ "case x {\n  True 1", "2:8: expected '->' in case arm" },
         .{ "let x =", "1:18: expected an expression" },
         .{ "use x <- 1 x", "1:19: expected a call after '<-'" },
         .{ "use x <- f()", "1:23: expected a final expression" },
         .{ "fn(x: @no_suspend Int) { x }", "1:28: expected 'fn'" },
         .{ "1 |> 2", "1:15: expected a name" },
         .{ "[..xs]", "1:11: expected an expression" },
-        .{ "[x y]", "1:13: expected ','" },
+        .{ "[x y]", "1:13: expected ',' in list" },
         .{ "[x, ..]", "1:16: expected an expression" },
-        .{ "[x, ..xs, y]", "1:20: expected ']'" },
-        .{ "case x { [a, ..b, ..c] -> a }", "1:28: expected ']'" },
+        .{ "[x, ..xs, y]", "1:20: expected ']' in list" },
+        .{ "case x { [a, ..b, ..c] -> a }", "1:28: expected ']' in list" },
         .{ comptime "[" ++ std.mem.asBytes(&@as([260][2]u8, @splat("1,".*))) ++ "]", "1:521: nesting too deep" },
         .{ &@as([260]u8, @splat('(')), "1:266: nesting too deep" },
     };
@@ -1690,5 +1988,59 @@ test "invalid input reports the offending source location" {
         var d = model.Diagnostic{ .allocator = a };
         try testing.expectError(error.InvalidProgram, parse(a, &d, "m", "m.fl", "fn f() { " ++ case[0] ++ " }"));
         try testing.expectEqualStrings("m.fl:" ++ case[1], d.message);
+    }
+}
+
+test "parser attaches opening delimiter labels and targeted syntax hints" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Unclosed brace points to opening '{'
+    {
+        var d = model.Diagnostic{ .allocator = a };
+        try testing.expectError(error.InvalidProgram, parse(a, &d, "m", "m.fl", "fn f() {\n  let x = 1\n  x\n"));
+        try testing.expectEqualStrings("expected '}' in function", d.reason);
+        try testing.expectEqual(@as(u32, 1), d.original.?.line);
+        try testing.expectEqual(@as(u32, 8), d.original.?.column);
+        try testing.expectEqualStrings("'{' opened here", d.original_message);
+    }
+    // Missing comma in call arguments
+    {
+        var d = model.Diagnostic{ .allocator = a };
+        try testing.expectError(error.InvalidProgram, parse(a, &d, "m", "m.fl", "fn f() { g(1 2) }"));
+        try testing.expectEqualStrings("expected ')' in call arguments", d.reason);
+        try testing.expectEqualStrings("'(' opened here", d.original_message);
+        try testing.expectEqualStrings("Did you forget a ',' between arguments?", d.hint);
+    }
+    // Unclosed list points to outermost '['
+    {
+        var d = model.Diagnostic{ .allocator = a };
+        try testing.expectError(error.InvalidProgram, parse(a, &d, "m", "m.fl", "fn f() { [1, 2, 3 }"));
+        try testing.expectEqualStrings("expected ']' in list", d.reason);
+        try testing.expectEqual(@as(u32, 10), d.original.?.column);
+        try testing.expectEqualStrings("'[' opened here", d.original_message);
+    }
+    // Unclosed bit array points to '<<'
+    {
+        var d = model.Diagnostic{ .allocator = a };
+        try testing.expectError(error.InvalidProgram, parse(a, &d, "m", "m.fl", "fn f() { <<1, 2 }"));
+        try testing.expectEqualStrings("expected '>>' in bit array", d.reason);
+        try testing.expectEqual(@as(u32, 10), d.original.?.column);
+        try testing.expectEqualStrings("'<<' opened here", d.original_message);
+    }
+    // '=' instead of '->' in case arm
+    {
+        var d = model.Diagnostic{ .allocator = a };
+        try testing.expectError(error.InvalidProgram, parse(a, &d, "m", "m.fl", "fn f(x) { case x { True = 1 False -> 0 } }"));
+        try testing.expectEqualStrings("expected '->' in case arm", d.reason);
+        try testing.expect(std.mem.find(u8, d.hint, "Use '->' instead of '='") != null);
+    }
+    // Semicolon
+    {
+        var d = model.Diagnostic{ .allocator = a };
+        try testing.expectError(error.InvalidProgram, parse(a, &d, "m", "m.fl", "fn f() { let x = 1; x }"));
+        try testing.expectEqualStrings("unexpected ';'", d.reason);
+        try testing.expect(std.mem.find(u8, d.hint, "semicolons") != null);
     }
 }

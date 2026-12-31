@@ -180,7 +180,7 @@ pub fn classify(reason: Str, severity: Severity, deprecated: bool) Info {
         return .{ .code = "non_exhaustive_case", .title = "MISSING PATTERNS", .hint = "Add arms for the missing patterns, or a catch-all '_' arm." };
     if (contains(reason, "unreachable case arm"))
         return .{ .code = "unreachable_arm", .title = "UNREACHABLE ARM" };
-    if (contains(reason, "case guard"))
+    if (contains(reason, "case guard") and !startsWith(u8, reason, "unexpected "))
         return .{ .code = "invalid_guard", .title = "CASE GUARD" };
     if (contains(reason, "assertion is always false") or contains(reason, "assertion pattern can never match"))
         return .{ .code = "false_assertion", .title = "FALSE ASSERTION" };

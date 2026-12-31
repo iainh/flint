@@ -45,6 +45,7 @@ pub const Report = struct {
     warnings: []const m.Warning = &.{},
     location: ?m.Loc = null,
     original: ?m.Loc = null,
+    original_message: m.Str = "",
     status: u8 = 0,
     parsed: usize = 0,
     functions: usize = 0,
@@ -137,6 +138,7 @@ pub const Session = struct {
             report.hint = d.hint;
             report.location = d.location;
             report.original = d.original;
+            report.original_message = d.original_message;
         };
         report.warnings = d.warnings.items;
         report.parsed = self.syntax.parsed;

@@ -1,5 +1,6 @@
 import flint/bytes
 import flint/dict
+import flint/int
 import flint/list
 import flint/string
 import flint/writer
@@ -293,7 +294,7 @@ fn hex_scalar(s: bytes.Bytes, i: Int, n: Int, count: Int) -> Result(bytes.Rune, 
 
 fn quoted(s: bytes.Bytes, i: Int, l: Int, c: Int, begin: Int, row: Int, column: Int, newline: Bool) -> Cursor {
   case bytes.get_or(s, i, -1) {
-    -1 -> bad("unterminated string", row, column, newline)
+    -1 -> bad("unterminated string\nNote: " <> int.to_string(l) <> ":" <> int.to_string(c) <> ":reached end of file without closing '\"'\nHint: Add a closing '\"' to terminate this string literal.", row, column, newline)
     34 -> Cursor(Token("string", spelling(s, begin, i + 1), row, column, newline), s, i + 1, l, c + 1)
     92 -> case bytes.get_or(s, i + 1, -1) {
       117 -> case unicode_escape(s, i) {
@@ -363,6 +364,7 @@ fn punctuation(s: bytes.Bytes, b: Int, i: Int, l: Int, c: Int, newline: Bool) ->
   case text {
     "" -> case b {
       38 -> bad("expected '&&'", l, c, newline)
+      59 -> bad("unexpected ';'\nHint: Flint does not use semicolons to terminate statements. Remove the ';'.", l, c, newline)
       _ -> bad("unexpected character", l, c, newline)
     }
     "+" | "-" | "*" | "<" | ">" | "<=" | ">=" -> case bytes.get_or(s, i + string.byte_length(text), -1) {

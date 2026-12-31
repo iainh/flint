@@ -1,3 +1,4 @@
+import diagnostics
 import editor
 import flint/bit_array
 import flint/dict
@@ -72,10 +73,11 @@ pub fn names(modules: List(syntax.Module)) -> List(String) {
 }
 
 @native_only pub fn report(message: String, parsed: Int, checked: List(String), generated: List(String), link_ns: Int, start: Int) -> Nil {
-  let ok = case message { "" -> "true,\"status\":0" _ -> "false,\"status\":1" }
-  let retry = case message { "LinkFailed:" <> _ | "SourcesChangedDuringBuild" -> "true" _ -> "false" }
+  let #(clean, _, _) = diagnostics.split_metadata(message, "")
+  let ok = case clean { "" -> "true,\"status\":0" _ -> "false,\"status\":1" }
+  let retry = case clean { "LinkFailed:" <> _ | "SourcesChangedDuringBuild" -> "true" _ -> "false" }
   let writes = case link_ns { 0 -> ",\"bytes_written\":0" _ -> "" }
-  io.println("{\"ok\":" <> ok <> writes <> ",\"retry\":" <> retry <> ",\"diagnostic\":" <> json.quote(message)
+  io.println("{\"ok\":" <> ok <> writes <> ",\"retry\":" <> retry <> ",\"diagnostic\":" <> json.quote(clean)
     <> ",\"parsed\":" <> int.to_string(parsed) <> ",\"functions\":" <> int.to_string(list.length(checked))
     <> ",\"checked\":[" <> string.join(list.map(checked, json.quote), ",")
     <> "],\"generated\":[" <> string.join(list.map(generated, json.quote), ",")

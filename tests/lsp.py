@@ -757,6 +757,28 @@ class LanguageServer(unittest.TestCase):
                             info['location']['range']['start']['line'] == 0
                             for info in item.get('relatedInformation', [])), item)
 
+    def test_unclosed_delimiter_related_information(self):
+        main = self.src / 'main.fl'
+        cases = [
+            ('pub fn main() -> Int {\n  let x = 1\n  x\n', "expected '}' in function", "'{' opened here", 0, 21),
+            ('pub fn main() -> List(Int) {\n  [1, 2, 3\n}\n', "expected ']' in list", "'[' opened here", 1, 2),
+            ('pub fn main() -> String {\n  let s = "hello\n  s\n}\n', 'unterminated string', 'reached end of file without closing \'"\'', 4, 0),
+        ]
+        for version, (source, expected_msg, expected_rel, rel_line, rel_col) in enumerate(cases, 1):
+            with self.subTest(msg=expected_msg):
+                if version == 1:
+                    self.open(main, version, source)
+                else:
+                    self.change(main, version, source)
+                item = self.diagnostics(main, version, expected_msg, full=True)
+                self.assertEqual(item['code'], 'syntax_error')
+                related = item.get('relatedInformation', [])
+                self.assertEqual(len(related), 1, item)
+                self.assertEqual(related[0]['message'], expected_rel)
+                self.assertEqual(related[0]['location']['uri'], main.as_uri())
+                self.assertEqual(related[0]['location']['range']['start']['line'], rel_line)
+                self.assertEqual(related[0]['location']['range']['start']['character'], rel_col)
+
     def test_stdlib_definition(self):
         main = self.src / 'main.fl'
         source = 'import flint/string\npub fn main() -> Int { let s = string.append("a", "b") 0 }\n'

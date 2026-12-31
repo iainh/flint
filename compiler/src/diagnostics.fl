@@ -186,7 +186,7 @@ fn classify_error_names(reason: String) -> Info {
     True -> Info("non_exhaustive_case", "MISSING PATTERNS", "Add arms for the missing patterns, or a catch-all '_' arm.")
     False -> case has(reason, "unreachable case arm") {
       True -> Info("unreachable_arm", "UNREACHABLE ARM", "")
-      False -> case has(reason, "case guard") {
+      False -> case has(reason, "case guard") && !string.starts_with(reason, "unexpected ") {
         True -> Info("invalid_guard", "CASE GUARD", "")
         False -> case any_of(reason, ["assertion is always false", "assertion pattern can never match"]) {
           True -> Info("false_assertion", "FALSE ASSERTION", "")
@@ -645,12 +645,38 @@ pub fn with_hint(message: String, hint: String) -> String {
 }
 
 pub fn split_hint(body: String) -> #(String, String) {
-  case string.find(body, "\nHint: ") {
+  let #(msg, hint, _) = split_metadata(body, "")
+  #(msg, hint)
+}
+
+fn parse_note_label(raw: String, default_file: String) -> List(Label) {
+  case string.split_once(raw, ":") {
+    Error(_) -> []
+    Ok(#(l_str, rest1)) -> case string.split_once(rest1, ":") {
+      Error(_) -> []
+      Ok(#(c_str, label)) -> case int.parse(l_str), int.parse(c_str) {
+        Ok(l), Ok(c) if l > 0 && c > 0 -> [Label(default_file, l, c, 0, label)]
+        _, _ -> []
+      }
+    }
+  }
+}
+
+pub fn split_metadata(body: String, file: String) -> #(String, String, List(Label)) {
+  let #(before_hint, hint) = case string.find(body, "\nHint: ") {
     Error(_) -> #(body, "")
     Ok(idx) -> {
       let msg = result.unwrap(string.byte_slice(body, 0, idx), body)
-      let hint = result.unwrap(string.byte_slice(body, idx + 7, string.byte_length(body) - (idx + 7)), "")
-      #(msg, hint)
+      let h = result.unwrap(string.byte_slice(body, idx + 7, string.byte_length(body) - (idx + 7)), "")
+      #(msg, h)
+    }
+  }
+  case string.find(before_hint, "\nNote: ") {
+    Error(_) -> #(before_hint, hint, [])
+    Ok(idx) -> {
+      let msg = result.unwrap(string.byte_slice(before_hint, 0, idx), before_hint)
+      let raw_note = result.unwrap(string.byte_slice(before_hint, idx + 7, string.byte_length(before_hint) - (idx + 7)), "")
+      #(msg, hint, parse_note_label(raw_note, file))
     }
   }
 }

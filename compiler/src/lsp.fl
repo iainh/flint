@@ -216,16 +216,26 @@ fn finish(project: Project, changed: String, report: editor.Report, enabled: Boo
       let current = case outcome {
         Ok(_) -> warnings(root, docs, next)
         Error(editor.Issue(file, text, line, col, reason)) -> {
-          let first = case enabled { True -> editor.original(next, file, line, col, reason) False -> editor.None }
-          let extra = case first {
-            editor.None -> ""
-            editor.Original(at, name) -> {
-              let uri = case find(docs, file) { Ok(Doc(_, u, _, _)) -> u _ -> editor_path.encode(path.join(root, file)) }
-              let s = spans.name(spans.read(text), at, name)
-              join([",\"relatedInformation\":[{\"location\":", lsp_query.location(uri, s), ",\"message\":\"First declared here\"}]"])
+          let #(clean, hint, note_labels) = diagnostics.split_metadata(diagnostics.strip_prefix(reason), file)
+          let extra = case enabled {
+            False -> ""
+            True -> case note_labels {
+              [diagnostics.Label(lp, ll, lc, _, lmsg), ..] -> {
+                let target = case lp == "" { True -> file False -> lp }
+                let uri = case find(docs, target) { Ok(Doc(_, u, _, _)) -> u _ -> editor_path.encode(path.join(root, target)) }
+                let rel_range = diagnostics.lsp_range(text, ll, lc, 0)
+                join([",\"relatedInformation\":[{\"location\":{\"uri\":", json.quote(uri), ",\"range\":", rel_range, "},\"message\":", json.quote(lmsg), "}]"])
+              }
+              [] -> case editor.original(next, file, line, col, reason) {
+                editor.None -> ""
+                editor.Original(at, name) -> {
+                  let uri = case find(docs, file) { Ok(Doc(_, u, _, _)) -> u _ -> editor_path.encode(path.join(root, file)) }
+                  let s = spans.name(spans.read(text), at, name)
+                  join([",\"relatedInformation\":[{\"location\":", lsp_query.location(uri, s), ",\"message\":\"First declared here\"}]"])
+                }
+              }
             }
           }
-          let #(clean, hint) = diagnostics.split_hint(diagnostics.strip_prefix(reason))
           let entry = diagnostics.resolve_entry(diagnostics.Entry("", "", diagnostics.ErrorSeverity, file, line, col, 0, clean, hint, [], False))
           let diagnostics.Entry(code, _, _, _, _, _, _, _, _, _, _) = entry
           let range = diagnostics.lsp_range(text, line, col, 0)

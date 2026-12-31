@@ -99,9 +99,11 @@ fn rename(ts: lexer.Cursor, name: String, module: Bool) -> Result(syntax.Parsed(
   }
 }
 
-fn members(ts: lexer.Cursor, acc: List(syntax.Member)) -> Result(syntax.Many(syntax.Member), syntax.Problem) {
-  case syntax.text(ts) {
-    "}" -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
+fn members(ts: lexer.Cursor, open: syntax.Loc, acc: List(syntax.Member)) -> Result(syntax.Many(syntax.Member), syntax.Problem) {
+  case syntax.peek(ts) {
+    lexer.Token("error", reason, l, c, _) -> Error(syntax.Problem(l, c, reason))
+    lexer.Token("eof", _, _, _, _) -> Error(syntax.close_error(ts, "}", "{", open, "import list", "imported items", syntax.NoStarter))
+    lexer.Token(_, "}", _, _, _) -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
     _ -> {
       let is_type = syntax.text(ts) == "type"
       let start = case is_type { True -> syntax.rest(ts) False -> ts }
@@ -111,8 +113,12 @@ fn members(ts: lexer.Cursor, acc: List(syntax.Member)) -> Result(syntax.Many(syn
         False -> {
           use parsed <- result.try(rename(syntax.rest(start), name, False))
           case parsed { syntax.Parsed(alias, tail) -> {
-            use next <- result.try(case syntax.text(tail) { "}" -> Ok(tail) _ -> syntax.expect(tail, ",") })
-            members(next, [syntax.Member(syntax.loc(start), is_type, name, alias), ..acc])
+            let member = syntax.Member(syntax.loc(start), is_type, name, alias)
+            case syntax.text(tail) {
+              "," -> members(syntax.rest(tail), open, [member, ..acc])
+              "}" -> Ok(syntax.Many(list.reverse([member, ..acc]), syntax.rest(tail)))
+              _ -> Error(syntax.close_error(tail, "}", "{", open, "import list", "imported items", syntax.ImportStarter))
+            }
           } }
         }
       }
@@ -126,7 +132,7 @@ fn constant(ts: lexer.Cursor, tasks: List(syntax.Import), public: Bool, status: 
     True -> {
       use hint <- result.try(types.annotation(syntax.rest(ts), 0))
       case hint { syntax.Parsed(t, equal) -> {
-        use rhs <- result.try(syntax.expect(equal, "="))
+        use rhs <- result.try(syntax.expect_in(equal, "=", "constant declaration"))
         use parsed <- result.try(expr.expression(rhs, 0, tasks))
         case parsed { syntax.Parsed(body, tail) -> case depth(body, 0) {
           TooDeep(at) -> Error(syntax.problem_at(at, "nesting too deep"))
@@ -150,8 +156,9 @@ fn declaration(ts: lexer.Cursor, name: String, tasks: List(syntax.Import), docs:
         Ok(syntax.Parsed(target, tail)) -> {
           use selected <- result.try(case syntax.text(tail) {
             "." -> {
-              use inside <- result.try(syntax.expect(syntax.rest(tail), "{"))
-              members(inside, [])
+              let brace = syntax.rest(tail)
+              use inside <- result.try(syntax.expect_in(brace, "{", "import list"))
+              members(inside, syntax.loc(brace), [])
             }
             _ -> Ok(syntax.Many([], tail))
           })
@@ -188,6 +195,7 @@ fn declaration(ts: lexer.Cursor, name: String, tasks: List(syntax.Import), docs:
             Error(e) -> Error(e)
             Ok(syntax.Parsed(item, tail)) -> Ok(syntax.Parsed(Function(item), tail))
           }
+          "if" | "else" -> Error(syntax.problem_hint(start, "expected a declaration", "Flint has no 'if'/'else' expressions; put conditional logic in a 'case' expression inside a function."))
           _ -> Error(syntax.problem(start, "expected a declaration"))
         }
       }
@@ -207,14 +215,23 @@ pub fn library(name: String, data: bytes.Bytes) -> Result(syntax.Module, String)
 
 fn function(ts: lexer.Cursor, tasks: List(syntax.Import), public: Bool, attrs: syntax.Attributes, trusted: Bool) -> Result(syntax.Parsed(syntax.Function), syntax.Problem) {
   case syntax.kind(ts) {
-    "name" -> case types.function_params(syntax.rest(ts)) {
-      Error(e) -> Error(e)
-      Ok(syntax.Many(params, tail)) -> case syntax.text(tail) {
-        "->" -> case types.ref(syntax.rest(tail), 0) {
-          Error(e) -> Error(e)
-          Ok(syntax.Parsed(ret, body)) -> finish(ts, tasks, public, attrs, params, syntax.Explicit(ret), body, trusted)
+    "name" -> {
+      let fn_name = syntax.text(ts)
+      case syntax.is_upper_start(fn_name) {
+        True -> {
+          let hint = "Function names must start with a lowercase letter; uppercase names are reserved for types and variants. Try renaming '" <> fn_name <> "' to '" <> syntax.lowercase_first(fn_name) <> "'."
+          Error(syntax.after(ts, syntax.problem_hint(ts, "function names cannot start with an uppercase letter", hint)))
         }
-        _ -> finish(ts, tasks, public, attrs, params, syntax.Inferred, tail, trusted)
+        False -> case types.function_params(syntax.rest(ts)) {
+          Error(e) -> Error(e)
+          Ok(syntax.Many(params, tail)) -> case syntax.text(tail) {
+            "->" -> case types.ref(syntax.rest(tail), 0) {
+              Error(e) -> Error(e)
+              Ok(syntax.Parsed(ret, body)) -> finish(ts, tasks, public, attrs, params, syntax.Explicit(ret), body, trusted)
+            }
+            _ -> finish(ts, tasks, public, attrs, params, syntax.Inferred, tail, trusted)
+          }
+        }
       }
     }
     _ -> Error(syntax.problem(ts, "expected a name"))
@@ -232,7 +249,7 @@ fn finish(start: lexer.Cursor, tasks: List(syntax.Import), public: Bool, attrs: 
       _ -> False
     }
   }
-  case expr.block(body, 0, tasks, stub) {
+  case expr.block_in(body, 0, tasks, stub, "function") {
     Error(e) -> Error(e)
     // Let parse_items handle a lexical error after a complete function so
     // recovery keeps that function. Lexical errors still precede depth errors.

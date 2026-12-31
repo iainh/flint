@@ -27,6 +27,8 @@ pub const Parsed = struct {
     reason: Str = "",
     hint: Str = "",
     location: ?m.Loc = null,
+    original: ?m.Loc = null,
+    original_message: Str = "",
 
     fn parse(self: *Parsed, input: Source) void {
         self.arena.deinit();
@@ -39,6 +41,8 @@ pub const Parsed = struct {
         self.reason = d.reason;
         self.hint = d.hint;
         self.location = d.location;
+        self.original = d.original;
+        self.original_message = d.original_message;
     }
 
     fn parseOwned(self: *Parsed, a: Allocator, d: *m.Diagnostic, input: Source) !m.Module {
@@ -188,6 +192,9 @@ pub const Snapshot = struct {
                 d.hint = if (slot.hint.len != 0) try a.dupe(u8, slot.hint) else "";
                 d.location = slot.location;
                 if (d.location) |*loc| loc.path = d.message[0..loc.path.len];
+                d.original = slot.original;
+                if (d.original) |*loc| loc.path = try a.dupe(u8, loc.path);
+                d.original_message = if (slot.original_message.len != 0) try a.dupe(u8, slot.original_message) else "";
                 return err;
             };
             try ids.put(modules[i].name, i);

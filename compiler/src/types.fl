@@ -42,12 +42,13 @@ fn annotations(ts: lexer.Cursor, docs: Result(lexer.Docs, Nil), native: Bool, no
         lexer.Token("name", "deprecated", _, _, _) -> case decl && status.deprecation == syntax.Current {
           False -> Error(invalid(attr, "function"))
           True -> {
-            use message <- result.try(syntax.expect(tail, "("))
+            let open = syntax.loc(tail)
+            use message <- result.try(syntax.expect_in(tail, "(", "annotation"))
             case syntax.kind(message) {
               "string" -> {
                 use parsed <- result.try(literal.string_value(message))
                 case parsed { syntax.Parsed(value, after) -> {
-                  use rest <- result.try(syntax.expect(after, ")"))
+                  use rest <- result.try(syntax.expect_close(after, ")", "(", open, "annotation", "", syntax.NoStarter))
                   annotations(rest, docs, native, nosuspend, exports, syntax.Metadata(status.docs, status.internal, syntax.Deprecated(value)))
                 } }
               }
@@ -59,15 +60,16 @@ fn annotations(ts: lexer.Cursor, docs: Result(lexer.Docs, Nil), native: Bool, no
           syntax.PrivateSymbol -> case decl {
             False -> Error(invalid(attr, "function"))
             True -> {
-              use c <- result.try(syntax.expect(tail, "("))
-              use comma <- result.try(syntax.expect(c, "c"))
-              use name <- result.try(syntax.expect(comma, ","))
+              let open = syntax.loc(tail)
+              use c <- result.try(syntax.expect_in(tail, "(", "annotation"))
+              use comma <- result.try(syntax.expect_in(c, "c", "annotation"))
+              use name <- result.try(syntax.expect_in(comma, ",", "annotation"))
               case syntax.kind(name) {
                 "string" -> case literal.string_value(name) {
                   Error(e) -> Error(e)
                   Ok(syntax.Parsed(value, after)) -> {
                     let close = case syntax.text(after) { "," -> syntax.rest(after) _ -> after }
-                    use rest <- result.try(syntax.expect(close, ")"))
+                    use rest <- result.try(syntax.expect_close(close, ")", "(", open, "annotation", "", syntax.NoStarter))
                     annotations(rest, docs, native, nosuspend, syntax.Exported(value), status)
                   }
                 }
@@ -88,17 +90,23 @@ fn annotations(ts: lexer.Cursor, docs: Result(lexer.Docs, Nil), native: Bool, no
 // src/parser.zig: args and statements. Parentheses allow a trailing comma.
 // A comma in a use binding always introduces another parameter.
 pub fn items(ts: lexer.Cursor, depth: Int, parens: Bool, item: fn(lexer.Cursor, Int) -> Result(syntax.Parsed(a), syntax.Problem), acc: List(a)) -> Result(syntax.Many(a), syntax.Problem) {
-  let done = case parens { True -> syntax.text(ts) == ")" False -> False }
-  case done {
-    True -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
-    False -> case item(ts, depth) {
+  items_in(ts, syntax.loc(ts), depth, parens, "parenthesized expression", "", syntax.NoStarter, item, acc)
+}
+
+fn items_in(ts: lexer.Cursor, open: syntax.Loc, depth: Int, parens: Bool, ctx: String, plural: String, starter: syntax.Starter,
+            item: fn(lexer.Cursor, Int) -> Result(syntax.Parsed(a), syntax.Problem), acc: List(a)) -> Result(syntax.Many(a), syntax.Problem) {
+  case parens, syntax.peek(ts) {
+    True, lexer.Token("error", reason, l, c, _) -> Error(syntax.Problem(l, c, reason))
+    True, lexer.Token("eof", _, _, _, _) -> Error(syntax.close_error(ts, ")", "(", open, ctx, plural, syntax.NoStarter))
+    True, lexer.Token(_, ")", _, _, _) -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
+    _, _ -> case item(ts, depth) {
       Error(e) -> Error(e)
       Ok(syntax.Parsed(node, tail)) -> case syntax.text(tail) {
-        "," -> items(syntax.rest(tail), depth, parens, item, [node, ..acc])
+        "," -> items_in(syntax.rest(tail), open, depth, parens, ctx, plural, starter, item, [node, ..acc])
         _ -> case parens {
           False -> Ok(syntax.Many(list.reverse([node, ..acc]), tail))
           True -> {
-            use rest <- result.try(syntax.expect(tail, ")"))
+            use rest <- result.try(syntax.expect_close(tail, ")", "(", open, ctx, plural, starter))
             Ok(syntax.Many(list.reverse([node, ..acc]), rest))
           }
         }
@@ -108,13 +116,15 @@ pub fn items(ts: lexer.Cursor, depth: Int, parens: Bool, item: fn(lexer.Cursor, 
 }
 
 pub fn params(ts: lexer.Cursor, depth: Int) -> Result(syntax.Many(syntax.Param), syntax.Problem) {
-  use start <- result.try(syntax.expect(ts, "("))
-  items(start, depth, True, param, [])
+  let open = syntax.loc(ts)
+  use start <- result.try(syntax.expect_in(ts, "(", "function parameters"))
+  items_in(start, open, depth, True, "function parameters", "parameters", syntax.NameOrAttrStarter, param, [])
 }
 
 pub fn function_params(ts: lexer.Cursor) -> Result(syntax.Many(syntax.Param), syntax.Problem) {
-  use start <- result.try(syntax.expect(ts, "("))
-  use parsed <- result.try(items(start, 0, True, fn(cursor, depth) { parameter(cursor, depth, False, False, True) }, []))
+  let open = syntax.loc(ts)
+  use start <- result.try(syntax.expect_in(ts, "(", "function parameters"))
+  use parsed <- result.try(items_in(start, open, 0, True, "function parameters", "parameters", syntax.NameOrAttrStarter, fn(cursor, depth) { parameter(cursor, depth, False, False, True) }, []))
   case parsed { syntax.Many(ps, _) -> {
     use _ <- result.try(validate(ps, fn(p) { case p { syntax.Param(at, _, _, _, _, label) -> Label(at, label) } }, []))
     Ok(parsed)
@@ -192,13 +202,15 @@ pub fn ref(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Ref), sy
       "@" -> callback(ts, depth + 1)
       "fn" -> callback(ts, depth + 1)
       "#" -> {
-        use inside <- result.try(syntax.expect(syntax.rest(ts), "("))
-        use nodes <- result.try(items(inside, depth + 1, True, ref, []))
+        let lparen = syntax.rest(ts)
+        let open = syntax.loc(lparen)
+        use inside <- result.try(syntax.expect_in(lparen, "(", "tuple"))
+        use nodes <- result.try(items_in(inside, open, depth + 1, True, "tuple", "tuple elements", syntax.TypeRefStarter, ref, []))
         syntax.tuple(ts, nodes, syntax.Named)
       }
       _ -> case syntax.qualified(ts, ".") {
         Error(e) -> Error(e)
-        Ok(syntax.Parsed(name, tail)) -> case arguments(tail, depth + 1, ref) {
+        Ok(syntax.Parsed(name, tail)) -> case arguments(tail, depth + 1, "type arguments", "type arguments", ref) {
           Error(e) -> Error(e)
           Ok(syntax.Many(args, rest)) -> Ok(syntax.Parsed(syntax.Named(syntax.loc(ts), name, args), rest))
         }
@@ -207,9 +219,9 @@ pub fn ref(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Ref), sy
   }
 }
 
-fn arguments(ts: lexer.Cursor, depth: Int, item: fn(lexer.Cursor, Int) -> Result(syntax.Parsed(a), syntax.Problem)) -> Result(syntax.Many(a), syntax.Problem) {
+fn arguments(ts: lexer.Cursor, depth: Int, ctx: String, plural: String, item: fn(lexer.Cursor, Int) -> Result(syntax.Parsed(a), syntax.Problem)) -> Result(syntax.Many(a), syntax.Problem) {
   case syntax.text(ts) {
-    "(" -> items(syntax.rest(ts), depth, True, item, [])
+    "(" -> items_in(syntax.rest(ts), syntax.loc(ts), depth, True, ctx, plural, syntax.TypeRefStarter, item, [])
     _ -> Ok(syntax.Many([], ts))
   }
 }
@@ -221,11 +233,12 @@ fn callback(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(syntax.Ref), s
     Error(e) -> Error(e)
     Ok(syntax.Parsed(syntax.Attributes(native, nosuspend, _, _), keyword)) -> {
       use open <- result.try(syntax.expect(keyword, "fn"))
-      use start <- result.try(syntax.expect(open, "("))
-      case items(start, depth, True, ref, []) {
+      let lparen = syntax.loc(open)
+      use start <- result.try(syntax.expect_in(open, "(", "function type"))
+      case items_in(start, lparen, depth, True, "function type", "function parameter types", syntax.TypeRefStarter, ref, []) {
         Error(e) -> Error(e)
         Ok(syntax.Many(args, arrow)) -> {
-          use output <- result.try(syntax.expect(arrow, "->"))
+          use output <- result.try(syntax.expect_in(arrow, "->", "function type"))
           case ref(output, depth) {
             Error(e) -> Error(e)
             Ok(syntax.Parsed(t, tail)) -> {
@@ -252,29 +265,41 @@ fn field(ts: lexer.Cursor, depth: Int) -> Result(syntax.Parsed(Field), syntax.Pr
 // though duplicate detection uses a set.
 pub fn declaration(ts: lexer.Cursor, info: syntax.TypeInfo, docs: lexer.Docs) -> Result(syntax.Parsed(syntax.Data), syntax.Problem) {
   case syntax.peek(ts) {
-    lexer.Token("name", name, l, c, _) -> {
-      let tail = syntax.rest(ts)
-      let header = case syntax.text(tail) {
-        "(" -> type_params(syntax.rest(tail), set.new(), [])
-        _ -> Ok(syntax.Many([], tail))
+    lexer.Token("name", name, l, c, _) -> case syntax.is_upper_start(name) {
+      False -> {
+        let hint = case syntax.is_lower_start(name) {
+          True -> "Type names must start with an uppercase letter (PascalCase). Try renaming '" <> name <> "' to '" <> syntax.uppercase_first(name) <> "'."
+          False -> "Type names must start with an uppercase letter (PascalCase)."
+        }
+        Error(syntax.after(ts, syntax.problem_hint(ts, "expected an uppercase type name", hint)))
       }
-      case header {
-        Error(e) -> Error(e)
-        Ok(syntax.Many(names, open)) -> case syntax.text(open) {
-          "=" -> case info.hidden {
-            True -> Error(syntax.problem(ts, "type aliases cannot be opaque"))
-            False -> {
-              use parsed <- result.try(ref(syntax.rest(open), 0))
-              case parsed { syntax.Parsed(t, rest) -> Ok(syntax.Parsed(syntax.Data(syntax.position(l, c), name, info, names, [], syntax.Explicit(t)), rest)) }
+      True -> {
+        let tail = syntax.rest(ts)
+        let header = case syntax.text(tail) {
+          "(" -> type_params(syntax.rest(tail), syntax.loc(tail), set.new(), [])
+          _ -> Ok(syntax.Many([], tail))
+        }
+        case header {
+          Error(e) -> Error(e)
+          Ok(syntax.Many(names, open)) -> case syntax.text(open) {
+            "=" -> case info.hidden {
+              True -> Error(syntax.problem(ts, "type aliases cannot be opaque"))
+              False -> {
+                use parsed <- result.try(ref(syntax.rest(open), 0))
+                case parsed { syntax.Parsed(t, rest) -> Ok(syntax.Parsed(syntax.Data(syntax.position(l, c), name, info, names, [], syntax.Explicit(t)), rest)) }
+              }
             }
-          }
-          _ -> {
-            use start <- result.try(syntax.expect(open, "{"))
-            case syntax.text(start) {
-              "}" -> Error(syntax.problem(start, "expected a variant"))
-              _ -> case variants(start, [], docs) {
-                Error(e) -> Error(e)
-                Ok(syntax.Many(tags, rest)) -> Ok(syntax.Parsed(syntax.Data(syntax.position(l, c), name, info, names, tags, syntax.Inferred), rest))
+            _ -> {
+              let brace = syntax.loc(open)
+              use start <- result.try(syntax.expect_in(open, "{", "type declaration"))
+              case syntax.peek(start) {
+                lexer.Token("error", reason, rl, rc, _) -> Error(syntax.Problem(rl, rc, reason))
+                lexer.Token("eof", _, _, _, _) -> Error(syntax.close_error(start, "}", "{", brace, "type declaration", "", syntax.NoStarter))
+                lexer.Token(_, "}", _, _, _) -> Error(syntax.problem(start, "expected a variant"))
+                _ -> case variants(start, brace, [], docs) {
+                  Error(e) -> Error(e)
+                  Ok(syntax.Many(tags, rest)) -> Ok(syntax.Parsed(syntax.Data(syntax.position(l, c), name, info, names, tags, syntax.Inferred), rest))
+                }
               }
             }
           }
@@ -285,33 +310,33 @@ pub fn declaration(ts: lexer.Cursor, info: syntax.TypeInfo, docs: lexer.Docs) ->
   }
 }
 
-fn type_params(ts: lexer.Cursor, seen: Set(String), acc: List(String)) -> Result(syntax.Many(String), syntax.Problem) {
-  let name = syntax.text(ts)
-  let lower = case syntax.kind(ts) {
-    "name" -> case string.byte_slice(name, 0, 1) {
-      Ok(first) -> case string.find("abcdefghijklmnopqrstuvwxyz", first) { Ok(_) -> True Error(_) -> False }
-      Error(_) -> False
-    }
-    _ -> False
-  }
-  case lower {
-    False -> Error(syntax.problem(ts, "expected a lowercase type parameter"))
-    True -> case set.contains(seen, name) {
-      True -> Error(syntax.problem(ts, "duplicate type parameter '" |> string.append(name) |> string.append("'")))
-      False -> {
-        let next = [name, ..acc]
-        let tail = syntax.rest(ts)
-        case syntax.text(tail) {
-          "," -> {
-            let more = syntax.rest(tail)
-            case syntax.text(more) {
-              ")" -> Ok(syntax.Many(list.reverse(next), syntax.rest(more)))
-              _ -> type_params(more, set.insert(seen, name), next)
+fn type_params(ts: lexer.Cursor, open: syntax.Loc, seen: Set(String), acc: List(String)) -> Result(syntax.Many(String), syntax.Problem) {
+  case syntax.peek(ts) {
+    lexer.Token("error", reason, l, c, _) -> Error(syntax.Problem(l, c, reason))
+    lexer.Token("eof", _, _, _, _) -> Error(syntax.close_error(ts, ")", "(", open, "type parameters", "type parameters", syntax.NoStarter))
+    _ -> {
+      let name = syntax.text(ts)
+      let lower = syntax.kind(ts) == "name" && syntax.is_lower_start(name)
+      case lower {
+        False -> Error(syntax.problem(ts, "expected a lowercase type parameter"))
+        True -> case set.contains(seen, name) {
+          True -> Error(syntax.problem(ts, "duplicate type parameter '" |> string.append(name) |> string.append("'")))
+          False -> {
+            let next = [name, ..acc]
+            let tail = syntax.rest(ts)
+            case syntax.text(tail) {
+              "," -> {
+                let more = syntax.rest(tail)
+                case syntax.text(more) {
+                  ")" -> Ok(syntax.Many(list.reverse(next), syntax.rest(more)))
+                  _ -> type_params(more, open, set.insert(seen, name), next)
+                }
+              }
+              _ -> {
+                use rest <- result.try(syntax.expect_close(tail, ")", "(", open, "type parameters", "type parameters", syntax.NameOrAttrStarter))
+                Ok(syntax.Many(list.reverse(next), rest))
+              }
             }
-          }
-          _ -> {
-            use rest <- result.try(syntax.expect(tail, ")"))
-            Ok(syntax.Many(list.reverse(next), rest))
           }
         }
       }
@@ -319,34 +344,45 @@ fn type_params(ts: lexer.Cursor, seen: Set(String), acc: List(String)) -> Result
   }
 }
 
-fn variants(ts: lexer.Cursor, acc: List(syntax.Variant), docs: lexer.Docs) -> Result(syntax.Many(syntax.Variant), syntax.Problem) {
-  case syntax.text(ts) {
-    "}" -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
-    "@" -> {
+fn variants(ts: lexer.Cursor, open: syntax.Loc, acc: List(syntax.Variant), docs: lexer.Docs) -> Result(syntax.Many(syntax.Variant), syntax.Problem) {
+  case syntax.peek(ts) {
+    lexer.Token("error", reason, l, c, _) -> Error(syntax.Problem(l, c, reason))
+    lexer.Token("eof", _, _, _, _) -> Error(syntax.close_error(ts, "}", "{", open, "type declaration", "", syntax.NoStarter))
+    lexer.Token(_, "}", _, _, _) -> Ok(syntax.Many(list.reverse(acc), syntax.rest(ts)))
+    lexer.Token(_, "@", _, _, _) -> {
       use parsed <- result.try(attributes(ts, docs))
       case parsed {
         syntax.Parsed(syntax.Attributes(False, False, syntax.PrivateSymbol, status), tail) -> case status.internal {
           True -> Error(syntax.problem(tail, "invalid variant annotation"))
-          False -> variant(tail, acc, status, docs)
+          False -> variant(tail, open, acc, status, docs)
         }
         syntax.Parsed(_, tail) -> Error(syntax.problem(tail, "invalid variant annotation"))
       }
     }
-    _ -> variant(ts, acc, syntax.Metadata(lexer.attached(docs, ts, ""), False, syntax.Current), docs)
+    _ -> variant(ts, open, acc, syntax.Metadata(lexer.attached(docs, ts, ""), False, syntax.Current), docs)
   }
 }
 
-fn variant(ts: lexer.Cursor, acc: List(syntax.Variant), status: syntax.Metadata, docs: lexer.Docs) -> Result(syntax.Many(syntax.Variant), syntax.Problem) {
+fn variant(ts: lexer.Cursor, open: syntax.Loc, acc: List(syntax.Variant), status: syntax.Metadata, docs: lexer.Docs) -> Result(syntax.Many(syntax.Variant), syntax.Problem) {
   case syntax.peek(ts) {
-    lexer.Token("name", name, l, c, _) -> case arguments(syntax.rest(ts), 0, field) {
-      Error(e) -> Error(e)
-      Ok(syntax.Many(fields, tail)) -> {
-        use _ <- result.try(validate(fields, fn(f) { case f {
-          Field(n, syntax.Named(at, _, _)) | Field(n, syntax.Callback(at, _, _, _, _)) -> Label(at, n)
-        } }, []))
-        let ts = list.map(fields, fn(f) { case f { Field(_, t) -> t } })
-        let labels = list.map(fields, fn(f) { case f { Field(label, _) -> label } })
-        variants(tail, [syntax.Variant(syntax.position(l, c), name, ts, labels, status), ..acc], docs)
+    lexer.Token("name", name, l, c, _) -> case syntax.is_upper_start(name) {
+      False -> {
+        let hint = case syntax.is_lower_start(name) {
+          True -> "Variant names must start with an uppercase letter (PascalCase); lowercase names are for functions and variables. Try renaming '" <> name <> "' to '" <> syntax.uppercase_first(name) <> "'."
+          False -> "Variant names must start with an uppercase letter (PascalCase); lowercase names are for functions and variables."
+        }
+        Error(syntax.after(ts, syntax.problem_hint(ts, "variant names must start with an uppercase letter", hint)))
+      }
+      True -> case arguments(syntax.rest(ts), 0, "variant fields", "variant fields", field) {
+        Error(e) -> Error(e)
+        Ok(syntax.Many(fields, tail)) -> {
+          use _ <- result.try(validate(fields, fn(f) { case f {
+            Field(n, syntax.Named(at, _, _)) | Field(n, syntax.Callback(at, _, _, _, _)) -> Label(at, n)
+          } }, []))
+          let ts = list.map(fields, fn(f) { case f { Field(_, t) -> t } })
+          let labels = list.map(fields, fn(f) { case f { Field(label, _) -> label } })
+          variants(tail, open, [syntax.Variant(syntax.position(l, c), name, ts, labels, status), ..acc], docs)
+        }
       }
     }
     _ -> Error(syntax.problem(ts, "expected a name"))

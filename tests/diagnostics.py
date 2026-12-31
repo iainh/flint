@@ -325,6 +325,162 @@ class Diagnostics(unittest.TestCase):
         self.assertIn('flint.toml:1:', err)
         self.assertIn('1 | name = "bad name"\n', err)
 
+    def test_unclosed_delimiters_point_to_opening_span(self):
+        cases = [
+            (
+                'pub fn main() -> Int {\n  let x = 1\n  x\n',
+                "expected '}' in function",
+                "'{' opened here",
+                1,
+                22,
+                "Add a closing '}' to match the opening '{'.",
+            ),
+            (
+                'pub fn main() -> Int {\n  case True {\n    True -> 1\n',
+                "expected '}' in case expression",
+                "'{' opened here",
+                2,
+                13,
+                "Add a closing '}' to match the opening '{'.",
+            ),
+            (
+                'import flint/list.{ map\npub fn main() -> Int { 0 }\n',
+                "expected '}' in import list",
+                "'{' opened here",
+                1,
+                19,
+                "Add a closing '}' to match the opening '{'.",
+            ),
+            (
+                'fn add(a: Int, b: Int) -> Int { a + b }\npub fn main() -> Int { add(1, 2 }\n',
+                "expected ')' in call arguments",
+                "'(' opened here",
+                2,
+                27,
+                "Add a closing ')' to match the opening '('.",
+            ),
+            (
+                'pub fn main() -> #(Int, Int) { #(1, 2 }\n',
+                "expected ')' in tuple",
+                "'(' opened here",
+                1,
+                33,
+                "Add a closing ')' to match the opening '('.",
+            ),
+            (
+                'pub fn main() -> List(Int) { [1, 2, 3 }\n',
+                "expected ']' in list",
+                "'[' opened here",
+                1,
+                30,
+                "Add a closing ']' to match the opening '['.",
+            ),
+            (
+                'pub fn main() -> BitArray { <<1, 2 }\n',
+                "expected '>>' in bit array",
+                "'<<' opened here",
+                1,
+                29,
+                "Add a closing '>>' to match the opening '<<'.",
+            ),
+            (
+                'pub fn main() -> String {\n  let s = "hello\n  s\n}\n',
+                'unterminated string',
+                'reached end of file without closing \'"\'',
+                5,
+                1,
+                'Add a closing \'"\' to terminate this string literal.',
+            ),
+        ]
+        for code, expected_msg, expected_note, note_line, note_col, expected_hint in cases:
+            with self.subTest(msg=expected_msg):
+                self.main.write_text(code)
+                human = self.run_cli('check').stderr
+                self.assertIn('-- SYNTAX ERROR [syntax_error]', human)
+                self.assertIn(expected_msg, human)
+                self.assertIn(f'Note: {expected_note} (src/main.fl:{note_line}:{note_col})\n', human)
+                self.assertIn(f'Hint: {expected_hint}\n', human)
+
+                payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+                self.assertEqual(payload['code'], 'syntax_error')
+                self.assertEqual(payload['message'], expected_msg)
+                self.assertEqual(payload['hint'], expected_hint)
+                self.assertEqual(len(payload['labels']), 1, payload)
+                self.assertEqual(payload['labels'][0]['line'], note_line)
+                self.assertEqual(payload['labels'][0]['column'], note_col)
+                self.assertEqual(payload['labels'][0]['message'], expected_note)
+
+    def test_high_frequency_syntax_mistakes(self):
+        cases = [
+            (
+                'pub fn main() -> Int {\n  case True {\n    True = 1\n    False -> 0\n  }\n}\n',
+                "expected '->' in case arm",
+                "Use '->' instead of '=' to separate a case pattern from its body.",
+            ),
+            (
+                'pub fn main() -> Int {\n  if True { 1 } else { 2 }\n}\n',
+                "unexpected 'if' outside a case guard",
+                "Flint has no 'if'/'else' expressions; use 'case' instead",
+            ),
+            (
+                'pub fn main() -> Int {\n  case True {\n    True -> 1\n    else -> 0\n  }\n}\n',
+                "unexpected 'else' in pattern",
+                "Use '_' as the catch-all pattern in a case arm, not 'else'.",
+            ),
+            (
+                'pub fn main() -> Int {\n  let x = 1;\n  x\n}\n',
+                "unexpected ';'",
+                "Flint does not use semicolons to terminate statements. Remove the ';'.",
+            ),
+            (
+                'fn add(a: Int, b: Int) -> Int { a + b }\npub fn main() -> Int { add(1 2) }\n',
+                "expected ')' in call arguments",
+                "Did you forget a ',' between arguments?",
+            ),
+            (
+                'pub fn main() -> #(Int, Int) { #(1 2) }\n',
+                "expected ')' in tuple",
+                "Did you forget a ',' between tuple elements?",
+            ),
+            (
+                'pub fn main() -> List(Int) { [1 2] }\n',
+                "expected ',' in list",
+                "Did you forget a ',' between list elements?",
+            ),
+            (
+                'pub fn main() -> BitArray { <<1 2>> }\n',
+                "expected '>>' in bit array",
+                "Did you forget a ',' between bit array segments?",
+            ),
+            (
+                'import flint/list.{ map filter }\npub fn main() -> Int { 0 }\n',
+                "expected '}' in import list",
+                "Did you forget a ',' between imported items?",
+            ),
+            (
+                'fn Bad() -> Int { 1 }\npub fn main() -> Int { 0 }\n',
+                'function names cannot start with an uppercase letter',
+                "Try renaming 'Bad' to 'bad'.",
+            ),
+            (
+                'type Color { red }\npub fn main() -> Int { 0 }\n',
+                'variant names must start with an uppercase letter',
+                "Try renaming 'red' to 'Red'.",
+            ),
+            (
+                'type color { Red }\npub fn main() -> Int { 0 }\n',
+                'expected an uppercase type name',
+                "Try renaming 'color' to 'Color'.",
+            ),
+        ]
+        for code, expected_msg, expected_hint in cases:
+            with self.subTest(msg=expected_msg):
+                self.main.write_text(code)
+                payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+                self.assertEqual(payload['code'], 'syntax_error')
+                self.assertEqual(payload['message'], expected_msg)
+                self.assertIn(expected_hint, payload['hint'])
+
     def test_invalid_format_and_color_flags(self):
         self.main.write_text('pub fn main() -> Int { 0 }\n')
         for flags in (

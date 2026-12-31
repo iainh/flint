@@ -66,6 +66,7 @@ pub const Diagnostic = struct {
     hint: Str = "",
     location: ?Loc = null,
     original: ?Loc = null,
+    original_message: Str = "",
     pub fn fail(d: *Diagnostic, loc: Loc, comptime fmt: Str, args: anytype) error{ InvalidProgram, OutOfMemory } {
         return d.failWith(loc, "", "", fmt, args);
     }

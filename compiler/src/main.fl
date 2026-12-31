@@ -239,8 +239,11 @@ fn manifest_for_warning(revision: Revision) -> String {
 
 @native_only fn print_error(raw: String, modules: List(syntax.Module), files: List(source.Source), manifest: String, options: cli.Options) -> Nil {
   let #(file, line, col, raw_message) = diagnostics.parse(raw)
-  let #(message, hint) = diagnostics.split_hint(raw_message)
-  let labels = diagnostics.original_labels(modules, file, line, col, message)
+  let #(message, hint, note_labels) = diagnostics.split_metadata(raw_message, file)
+  let labels = case note_labels {
+    [] -> diagnostics.original_labels(modules, file, line, col, message)
+    _ -> note_labels
+  }
   let entry = diagnostics.Entry("", "", diagnostics.ErrorSeverity, file, line, col, 0, message, hint, labels, False)
   io.print_error(diagnostics.render(entry, files, manifest, options.format, diagnostics.should_color(options.color)))
 }
