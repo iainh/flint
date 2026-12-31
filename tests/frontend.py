@@ -306,6 +306,14 @@ if __name__ == '__main__':
 
         bootstrap.conformance(flint, fronts)
         subprocess.run([sys.executable, ROOT / 'tests/gleam.py', fronts[-1], '--front'], check=True)
+        # Stage 2 has both packaged runtime objects and no support.c. Use
+        # the same CLI fixtures as the seed, including resident sessions,
+        # cache restarts, C hosts and failures that preserve prior outputs.
+        for suite in ('projects', 'args', 'tasks', 'exports', 'integration', 'identities',
+                      'incremental', 'relink'):
+            flags = ['--front'] if suite == 'incremental' else []
+            subprocess.run([sys.executable, ROOT / f'tests/{suite}.py', fronts[1], *flags],
+                           check=True, timeout=180)
 
         # The tree dump deliberately omits build metadata. Exercise the same
         # manifest API a code generator consumes, including linker order.

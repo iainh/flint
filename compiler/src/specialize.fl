@@ -96,7 +96,7 @@ type Memo {
   Build
   Inspect(Dict(String, core.Fun), Result(Record, Nil), List(Edge), List(Call))
 }
-type Work { Work(Dict(String, List(Instance)), List(Job), Int, Memo) }
+type Work { Work(Dict(String, List(Instance)), List(Job), Memo) }
 type Program { Program(Dict(String, core.Fun), Layout) }
 type Context { Context(Program, Dict(String, core.Ty), List(Frame)) }
 type Step(a) { Step(a, Work) }
@@ -191,6 +191,7 @@ fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schem
         core.Con("Nil", []) -> append(s, "N")
         core.Con("flint/bit_array.BitArray", []) -> append(s, "Q")
         core.Con("flint/bytes.Bytes", _) -> append(s, case comparing { True -> "Y" False -> "X" })
+        core.Con("sqlite.Connection", _) | core.Con("sqlite.Statement", _) |
         core.Con("flint/writer.Writer", _) | core.Con("flint/task.Scope", _) | core.Con("flint/task.Handle", _) ->
           unsupported_schema(s, "equality is not defined for native handles")
         core.Fn(args, _) -> case comparing {
@@ -243,7 +244,7 @@ fn location_text(ctx: Context, loc: syntax.Loc) -> core.Expr {
 
 fn inspection_schema(ctx: Context, work: Work, loc: syntax.Loc, t: core.Ty) -> core.Expr {
   let description = case work {
-    Work(_, _, _, Build) -> case ctx { Context(Program(_, layout), _, _) ->
+    Work(_, _, Build) -> case ctx { Context(Program(_, layout), _, _) ->
       case schema(layout, t, [], 64, Schema(writer.new(), 4096, False)) {
         Schema(w, _, _) -> writer.finish(w)
         Invalid(_) -> "X"
@@ -265,32 +266,39 @@ fn find(xs: List(Instance), sig: core.Ty) -> Result(String, Nil) {
   }
 }
 
+fn worker(name: String) -> Bool {
+  case name {
+    "flint/task.map" | "flint/task.map_limit" | "flint/task.try_map" | "flint/task.try_map_limit" | "flint/task.start" -> True
+    _ -> False
+  }
+}
+
 fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Result(Step(String), String) {
   case ctx { Context(Program(fs, Layout(modules, _)), _, path) -> case dict.get(fs, name) {
     // Only missing standard functions are intrinsics. Source functions
     // such as flint/list.map go through exactly the same queue as user code.
     Error(_) -> case sig {
       core.Fn(args, result_type) -> {
-        use symbol <- result.try(intrinsic.symbol(name, args, result_type))
+        use _ <- result.try(intrinsic.symbol(name, args, result_type))
         // Check the worker's input and output before erasing the payload
         // types to the managed/scalar bits in the runtime entry point.
-        case string.starts_with(symbol, "fl_task_map_") {
+        case worker(name) {
           False -> Ok(Step(name, work))
           True -> case args {
-            [_, core.Fn([input], output), .._] -> case contracts.transferable(modules, input) {
+            [_, core.Fn(inputs, output), .._] -> case list.all(inputs, fn(input) { contracts.transferable(modules, input) }) {
               True -> case contracts.transferable(modules, output) {
                 True -> Ok(Step(name, work))
                 False -> Error("worker output must be shareable")
               }
               False -> Error("worker input must be shareable")
             }
-            _ -> Error("expected a unary task callback")
+            _ -> Error("expected a task callback")
           }
         }
       }
       _ -> Error(string.append("unknown function: ", name))
     }
-    Ok(f) -> case work { Work(seen, jobs, id, memo) -> {
+    Ok(f) -> case work { Work(seen, jobs, memo) -> {
       let instances = case dict.get(seen, name) { Ok(xs) -> xs Error(_) -> [] }
       case find(instances, sig) {
         Ok(symbol) -> Ok(Step(symbol, work))
@@ -307,11 +315,12 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
               }))
               let symbol = case name == "main.main" && instances == [] || verify.same(scheme, sig) {
                 True -> name
-                False -> name |> string.append("$") |> string.append(int.to_string(id))
+                // Adding an unrelated declaration must not rename every later instance.
+                False -> name |> string.append("$") |> string.append(int.to_string(list.length(instances)))
               }
               let next = dict.insert(seen, name, [Instance(sig, symbol), ..instances])
               let job = Job(f, symbol, sig, sub, [Frame(name, loc), ..path])
-              Ok(Step(symbol, Work(next, [job, ..jobs], id + 1, memo)))
+              Ok(Step(symbol, Work(next, [job, ..jobs], memo)))
             }
           }
         }
@@ -322,8 +331,8 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
 
 fn trace(work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Work {
   case work {
-    Work(seen, jobs, id, Inspect(base, record, edges, calls)) ->
-      Work(seen, jobs, id, Inspect(base, record, edges, [Call(loc, name, sig), ..calls]))
+    Work(seen, jobs, Inspect(base, record, edges, calls)) ->
+      Work(seen, jobs, Inspect(base, record, edges, [Call(loc, name, sig), ..calls]))
     _ -> work
   }
 }
@@ -515,11 +524,9 @@ fn save(record: Record, name: String, sig: core.Ty, calls: List(Call)) -> Record
   case record { Record(old, saved, verified, fresh, workers) -> {
     let proofs = dict.insert(saved, name, [Proof(sig, calls), ..entries(saved, name)])
     // A nominal argument can keep its name while its fields change.
-    let checks = list.fold(calls, workers, fn(acc, c) { case c { Call(_, target, _) -> case target {
-      "flint/task.map" -> [c, ..acc]
-      "flint/task.map_limit" -> [c, ..acc]
-      "equal$" -> [c, ..acc]
-      _ -> acc
+    let checks = list.fold(calls, workers, fn(acc, c) { case c { Call(_, target, _) -> case worker(target) || target == "equal$" {
+      True -> [c, ..acc]
+      False -> acc
     } } })
     Record(old, proofs, verified, fresh, checks)
   } }
@@ -531,21 +538,21 @@ fn root(path: List(Frame)) -> String {
 
 fn finish(work: Work, path: List(Frame), name: String, sig: core.Ty, f: core.Fun, body: core.Expr) -> Work {
   case work {
-    Work(seen, jobs, id, Inspect(base, record, edges, calls)) -> case dict.get(base, name) {
+    Work(seen, jobs, Inspect(base, record, edges, calls)) -> case dict.get(base, name) {
       Error(_) -> {
         let owner = root(path)
         let more = list.fold_right(calls, edges, fn(acc, c) { case c { Call(_, target, t) -> case dict.get(base, target) {
           Ok(_) -> [Edge(owner, target, t), ..acc]
           _ -> acc
         } } })
-        Work(seen, jobs, id, Inspect(base, record, more, []))
+        Work(seen, jobs, Inspect(base, record, more, []))
       }
       Ok(_) -> case record {
         Ok(Record(old, saved, verified, fresh, workers)) -> {
           // Share the generic body rather than retaining specialized trees.
           let stub = case f { core.Fun(symbol, ps, t, _) -> core.Fun(symbol, ps, t, body) }
           let next = save(Record(old, saved, verified, [stub, ..fresh], workers), name, sig, list.reverse(calls))
-          Work(seen, jobs, id, Inspect(base, Ok(next), edges, []))
+          Work(seen, jobs, Inspect(base, Ok(next), edges, []))
         }
         _ -> work
       }
@@ -556,8 +563,8 @@ fn finish(work: Work, path: List(Frame), name: String, sig: core.Ty, f: core.Fun
 
 fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(Step(List(core.Fun)), String) {
   case work {
-    Work(_, [], _, _) -> Ok(Step(rev, work))
-    Work(seen, [Job(core.Fun(name, ps, t, body), symbol, sig, sub, path), ..rest], id, memo) -> {
+    Work(_, [], _) -> Ok(Step(rev, work))
+    Work(seen, [Job(core.Fun(name, ps, t, body), symbol, sig, sub, path), ..rest], memo) -> {
       let ctx = Context(fs, sub, path)
       let hit = case memo {
         Inspect(base, Ok(Record(proofs, saved, verified, fresh, workers)), edges, _) -> case lookup(entries(proofs, name), sig) {
@@ -566,7 +573,7 @@ fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(Step(List(core.F
             // entry never reaches code generation or the body verifier.
             let f = core.Fun(symbol, params(ps, sub), subst(t, sub), body)
             let record = save(Record(proofs, saved, dict.insert(verified, symbol, f), fresh, workers), name, sig, calls)
-            Ok(replay(ctx, Work(seen, rest, id, Inspect(base, Ok(record), edges, [])), calls))
+            Ok(replay(ctx, Work(seen, rest, Inspect(base, Ok(record), edges, [])), calls))
           }
           _ -> Error(Nil)
         }
@@ -579,7 +586,7 @@ fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(Step(List(core.F
       case hit {
         Ok(Ok(next)) -> emit(fs, next, rev)
         Ok(Error(e)) -> Error(e)
-        _ -> case expr(ctx, Work(seen, rest, id, memo), body) {
+        _ -> case expr(ctx, Work(seen, rest, memo), body) {
           Error(why) -> Error(why)
           Ok(Step(b, next)) -> {
             let f = core.Fun(symbol, params(ps, sub), subst(t, sub), b)
@@ -598,7 +605,7 @@ fn emit(fs: Program, work: Work, rev: List(core.Fun)) -> Result(Step(List(core.F
 fn unreachable(program: Program, functions: List(core.Fun), work: Work, rev: List(core.Fun)) -> Result(Step(List(core.Fun)), String) {
   case functions {
     [] -> Ok(Step(rev, work))
-    [core.Fun(name, ps, t, _), ..rest] -> case work { Work(seen, _, _, _) -> {
+    [core.Fun(name, ps, t, _), ..rest] -> case work { Work(seen, _, _) -> {
       let known = case dict.get(seen, name) { Ok(_) -> True Error(_) -> string.starts_with(name, "flint/") }
       case known {
         True -> unreachable(program, rest, work, rev)
@@ -620,8 +627,11 @@ fn unreachable(program: Program, functions: List(core.Fun), work: Work, rev: Lis
 fn start(program: Program, library: Bool, initial: Work) -> Result(Step(List(core.Fun)), String) {
   case library {
     True -> Ok(Step([], initial))
-    False -> case program { Program(fs, _) -> case dict.get(fs, "main.main") {
-      Error(_) -> Error("missing main.main")
+    False -> case program { Program(fs, Layout(modules, _)) -> case dict.get(fs, "main.main") {
+      Error(_) -> case dict.has_key(modules, "main") {
+        True -> Error("flint.toml:1:1: missing pub fn main()")
+        False -> Error("flint.toml:1:1: missing main module")
+      }
       Ok(core.Fun(_, ps, t, _)) -> {
         // A process supplies no result constraint, even for a generic empty list.
         let sig = subst(verify.signature(ps, t), dict.new())
@@ -632,15 +642,16 @@ fn start(program: Program, library: Bool, initial: Work) -> Result(Step(List(cor
   }
 }
 
-pub fn run(functions: List(core.Fun), modules: Dict(String, syntax.Module), declarations: headers.Index) -> Result(List(core.Fun), String) {
+pub fn run(functions: List(core.Fun), modules: Dict(String, syntax.Module), declarations: headers.Index, library: Bool, foreign: Bool) -> Result(List(core.Fun), String) {
   use fs <- result.try(verify.index(functions))
   let program = case declarations { headers.Index(_, values) -> Program(fs, Layout(modules, values)) }
-  use reached <- result.try(start(program, False, Work(dict.new(), [], 0, Build)))
+  use reached <- result.try(start(program, library, Work(dict.new(), [], Build)))
   case reached { Step(rev, work) -> {
     use all <- result.try(unreachable(program, functions, work, rev))
     case all { Step(done, _) -> {
-      use _ <- result.try(verify.check(list.reverse(done), False, dict.new()))
-      Ok(fold.lower(list.reverse(rev)))
+      use _ <- result.try(verify.check(list.reverse(done), library, dict.new()))
+      // C callbacks need not have a caller in the Flint reachability graph.
+      Ok(fold.lower(list.reverse(case library || foreign { True -> done False -> rev })))
     } }
   } }
 }
@@ -703,12 +714,12 @@ fn same_order(xs: List(String), ys: List(String)) -> Bool {
 // Retry any failure from scratch with proofs for source-order diagnostics.
 fn reuse(program: Program, base: Dict(String, core.Fun), edits: List(core.Fun), library: Bool, graph: Graph) -> Result(Nil, String) {
   case graph { Graph(seen, verified, edges, workers) -> {
-    let initial = Work(seen, [], 0, Inspect(base, Error(Nil), [], []))
+    let initial = Work(seen, [], Inspect(base, Error(Nil), [], []))
     use reached <- result.try(start(program, library, initial))
     case reached { Step(rev, work) -> {
       use all <- result.try(unreachable(program, edits, work, rev))
       case all {
-        Step(done, Work(_, _, _, Inspect(_, _, actual, _))) -> case matches(actual, edges) {
+        Step(done, Work(_, _, Inspect(_, _, actual, _))) -> case matches(actual, edges) {
           False -> Error("changed stable calls")
           True -> {
             use _ <- result.try(replay(Context(program, dict.new(), []), initial, workers))
@@ -742,12 +753,12 @@ pub fn inspect(project: List(syntax.Module), stable: List(syntax.Module), base: 
       let prior = case cache { Empty -> dict.new() Verified(proofs, _, _, _) -> proofs }
       let saved = case cache { Empty -> dict.new() Verified(_, _, _, xs) -> xs }
       let record = Record(prior, dict.new(), dict.new(), [], [])
-      let initial = Work(dict.new(), [], 0, Inspect(base, Ok(record), [], []))
+      let initial = Work(dict.new(), [], Inspect(base, Ok(record), [], []))
       use reached <- result.try(start(program, library, initial))
       case reached { Step(rev, work) -> {
         use all <- result.try(unreachable(program, roots(project, fs, saved), work, rev))
         case all {
-          Step(done, Work(seen, _, _, Inspect(_, Ok(Record(_, proofs, verified, fresh, workers)), edges, _))) -> {
+          Step(done, Work(seen, _, Inspect(_, Ok(Record(_, proofs, verified, fresh, workers)), edges, _))) -> {
             use _ <- result.try(verify.check(list.reverse(done), library, verified))
             use signatures <- result.try(verify.extend_index(verified, fresh))
             let keep = list.fold(edits, seen, fn(acc, f) { case f { core.Fun(name, _, _, _) -> dict.delete(acc, name) } })

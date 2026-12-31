@@ -94,7 +94,7 @@ static int execute(char **argv, FlBuffer streams[2], int *status) {
     return err;
 }
 
-Word fl_process_run(Word program, Word args) {
+static Word launch(Word program, Word args, int replace) {
     // Keep the original list alive for the borrowed argv strings. fl_field
     // gives us an extra reference to each managed field (runtime.c).
     size_t count = 1, cap = 16;
@@ -127,7 +127,16 @@ Word fl_process_run(Word program, Word args) {
     int status = 0;
     if (!error) {
         argv[count] = NULL;
-        int err = execute(argv, streams, &status);
+        int err;
+        if (replace) {
+            // Use the exact output path, never PATH or a shell. Keep stdin,
+            // stdout and the PID so a terminal can signal the program directly.
+            const char *path = fl_bytes(program);
+            const char *slash = strrchr(path, '/');
+            if (slash) argv[0] = (char *)slash + 1;
+            execv(path, argv);
+            err = errno;
+        } else err = execute(argv, streams, &status);
         if (err) {
             error = strerror(err);
             // A C host can select a locale with non-UTF-8 diagnostics.
@@ -149,4 +158,24 @@ Word fl_process_run(Word program, Word args) {
                                          fl_buffer_finish(&streams[1])});
     }
     return fl_make(error != NULL, 1, 1, &value);
+}
+
+Word fl_process_run(Word program, Word args) { return launch(program, args, 0); }
+Word fl_process_exec(Word path, Word args) { return launch(path, args, 1); }
+
+Word fl_process_sleep_ms(Word ms) {
+    if (ms > 0) {
+        struct timespec delay = {ms / 1000, (ms % 1000) * 1000000};
+        while (nanosleep(&delay, &delay) && errno == EINTR) {}
+    }
+    return 0;
+}
+
+Word fl_process_host_target(void) {
+#ifdef __aarch64__
+    const char target[] = "aarch64-linux-gnu";
+#else
+    const char target[] = "x86_64-linux-gnu";
+#endif
+    return fl_literal(target, sizeof target - 1);
 }

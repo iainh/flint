@@ -14,9 +14,9 @@ fn lower(b: Int) -> Int {
 }
 
 fn prefix(data: bytes.Bytes, expected: bytes.Bytes, i: Int) -> Bool {
-  case bytes.get(expected, i) {
-    Error(_) -> True
-    Ok(b) -> case lower(bytes.get_or(data, i, -1)) == b {
+  case bytes.get_or(expected, i, -1) {
+    -1 -> True
+    b -> case lower(bytes.get_or(data, i, -1)) == b {
       True -> prefix(data, expected, i + 1)
       False -> False
     }

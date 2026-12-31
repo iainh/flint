@@ -64,6 +64,14 @@ class Bootstrap(unittest.TestCase):
                 with self.subTest(name=name, compiler=compiler):
                     self.build(compiler, self.project('examples/' + name), name, cases)
 
+    def test_standalone_interpreter(self):
+        project = self.project('examples/receipt')
+        for stdin, status, stdout, stderr in RECEIPT:
+            p = subprocess.run([FRONT, 'interpret'], cwd=project, env={'PATH': ''},
+                               input=stdin, capture_output=True, timeout=15)
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (status, stdout, stderr))
+        self.assertFalse((project / 'build').exists())
+
     def test_formatted_receipt(self):
         for compiler, command in [(FLINT, 'fmt'), (FRONT, '--fmt')]:
             with self.subTest(compiler=compiler):
@@ -616,6 +624,38 @@ pub fn main() {
             with self.subTest(compiler=compiler):
                 self.build(compiler, project, 'probe', cases)
         self.assertEqual(self.invoke(project, FLINT, 'interpret', stdin=cases[0][0]).stdout, cases[0][2])
+
+    def test_line_ownership_and_byte_reads(self):
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/io
+import flint/bytes
+fn line() { case io.read_line() { Ok(s) -> s Error(e) -> e } }
+@native_only pub fn main() {
+  let first = bytes.from_string(line())
+  let saved = io.read_line()
+  let assert Ok(raw) = bytes.read_stdin(2)
+  io.println_int(bytes.get_or(raw, 0, -1))
+  io.println_int(bytes.get_or(raw, 1, -1))
+  io.println(line())
+  io.println(line())
+  io.println(line())
+  io.println(line())
+  let assert Ok(second) = saved
+  io.println(second)
+  io.println_int(bytes.skip_ascii_word(first, -1))
+  io.println_int(bytes.skip_ascii_word(first, 0))
+  io.println_int(bytes.get_or(first, -1, 700))
+  io.println_int(bytes.get_or(first, bytes.length(first), 701))
+  io.println_int(bytes.get_or(first, 4, 702))
+}''')
+        long_line = b'a' * 70000
+        data = b'a_B9\xc3\xa9\r\nsaved\x00line\n\xff\x00\xff\n' + long_line + b'\r\nlast'
+        expected = (b'255\n0\ninvalid UTF-8\n' + long_line +
+                    b'\nlast\nend of input\nsaved\x00line\n-1\n4\n700\n701\n195\n')
+        for command in [(FLINT, 'build', '--release'), (FRONT, '--build')]:
+            with self.subTest(command=command):
+                self.invoke(project, *command)
+                self.assertEqual(self.invoke(project, 'build/probe', stdin=data).stdout, expected)
 
     def test_bit_arrays(self):
         project = self.project()

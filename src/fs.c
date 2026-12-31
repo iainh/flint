@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -103,6 +104,17 @@ Word fl_fs_read(Word path) {
     return fl_fs_read_limit(path, INT64_MAX);
 }
 
+static int write_all(int fd, Word data) {
+    size_t len = fl_length(data), offset = 0;
+    while (offset < len) {
+        ssize_t n = write(fd, fl_bytes(data) + offset, len - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n ? errno : EIO;
+        offset += n;
+    }
+    return 0;
+}
+
 static Word write_file(Word path, Word data, int replace) {
     int error = check_path(path);
     char tmp[PATH_MAX];
@@ -115,14 +127,7 @@ static Word write_file(Word path, Word data, int replace) {
     }
     if (!error) {
         int fd = replace ? mkstemp(tmp) : open(fl_bytes(path), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-        if (fd < 0) error = errno;
-        size_t len = fl_length(data), offset = 0;
-        while (!error && offset < len) {
-            ssize_t n = write(fd, fl_bytes(data) + offset, len - offset);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) error = n ? errno : EIO;
-            else offset += n;
-        }
+        error = fd < 0 ? errno : write_all(fd, data);
         if (!error && replace && fchmod(fd, st.st_mode & 0777)) error = errno;
         // Linux close(2): report delayed write errors, but never retry a
         // close. Another thread may already have reused the descriptor.
@@ -241,5 +246,193 @@ Word fl_fs_rename(Word source, Word destination) {
     if (!error && rename(fl_bytes(source), fl_bytes(destination))) error = errno;
     fl_drop(source);
     fl_drop(destination);
+    return result(error, 0);
+}
+
+// Descriptor operations return Int or Nil, not a managed success payload.
+// Give callers stable names for errors that control directory traversal.
+static Word at_result(int error, Word value) {
+    if (!error) return fl_make(0, 1, 0, &value);
+    const char *message;
+    switch (error) {
+        case ENOENT: message = "FileNotFound"; break;
+        case EEXIST: message = "PathAlreadyExists"; break;
+        case ENOTDIR: message = "NotDir"; break;
+        case ELOOP: message = "SymLinkLoop"; break;
+        default: return result(error, 0);
+    }
+    Word text = fl_literal(message, strlen(message));
+    return fl_make(1, 1, 1, &text);
+}
+
+// Reject traversal before relying on O_NOFOLLOW or AT_SYMLINK_NOFOLLOW.
+static int child_name(Word name) {
+    int error = check_path(name);
+    if (error) return error;
+    const char *s = fl_bytes(name);
+    return !*s || strchr(s, '/') || !strcmp(s, ".") || !strcmp(s, "..") ? EINVAL : 0;
+}
+
+// Never narrow an arbitrary Flint Int to a different, valid descriptor.
+static int descriptor(Word fd) { return fd == AT_FDCWD || (fd >= 0 && fd <= INT_MAX) ? (int)fd : -1; }
+
+Word fl_fs_open_dir_at(Word parent, Word path, Word follow) {
+    int error = follow ? check_path(path) : child_name(path);
+    int fd = -1;
+    if (!error) {
+        fd = openat(descriptor(parent), fl_bytes(path), O_DIRECTORY | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW));
+        if (fd < 0) error = errno;
+    }
+    fl_drop(path);
+    return at_result(error, fd);
+}
+
+Word fl_fs_close(Word fd) { return result(close(descriptor(fd)) ? errno : 0, 0); }
+
+Word fl_fs_absolute_dir(Word fd) {
+    char path[PATH_MAX];
+    size_t n;
+    if (fd == AT_FDCWD) {
+        if (!getcwd(path, sizeof path)) return result(errno, 0);
+        n = strlen(path);
+    } else {
+        char link[64];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", descriptor(fd));
+        ssize_t len = readlink(link, path, sizeof path);
+        if (len < 0) return result(errno, 0);
+        if ((size_t)len == sizeof path) return result(ENAMETOOLONG, 0);
+        n = len;
+    }
+    if (!fl_valid_utf8((const unsigned char *)path, n)) return result(EILSEQ, 0);
+    return result(0, fl_literal(path, n));
+}
+
+Word fl_fs_descriptor_path(Word fd) {
+    char path[64];
+    int n = snprintf(path, sizeof path, "/proc/%d/fd/%d", getpid(), descriptor(fd));
+    return fl_literal(path, n);
+}
+
+Word fl_fs_mkdir_at(Word parent, Word path) {
+    int error = check_path(path);
+    if (!error && mkdirat(descriptor(parent), fl_bytes(path), 0777)) error = errno;
+    fl_drop(path);
+    return at_result(error, 0);
+}
+
+Word fl_fs_kind_at(Word parent, Word path) {
+    int error = check_path(path), kind = 0;
+    struct stat st;
+    if (!error) {
+        if (!fstatat(descriptor(parent), fl_bytes(path), &st, AT_SYMLINK_NOFOLLOW)) kind = S_ISREG(st.st_mode) ? 1 : 2;
+        else if (errno != ENOENT) error = errno;
+    }
+    fl_drop(path);
+    return at_result(error, kind);
+}
+
+Word fl_fs_create_at(Word parent, Word name, Word data) {
+    int error = child_name(name);
+    if (!error) {
+        int fd = openat(descriptor(parent), fl_bytes(name), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+        error = fd < 0 ? errno : write_all(fd, data);
+        if (fd >= 0 && close(fd) && !error) error = errno;
+    }
+    fl_drop(name);
+    fl_drop(data);
+    return at_result(error, 0);
+}
+
+Word fl_fs_open_single_at(Word parent, Word name, Word create) {
+    int error = child_name(name), fd = -1;
+    if (!error) {
+        int flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_APPEND;
+        fd = openat(descriptor(parent), fl_bytes(name), flags | (create ? O_CREAT : 0), 0666);
+        struct stat st;
+        if (fd < 0 || fstat(fd, &st)) error = errno;
+        else if (!S_ISREG(st.st_mode) || st.st_nlink != 1) error = EINVAL;
+        if (fd >= 0 && error) close(fd);
+    }
+    fl_drop(name);
+    return at_result(error, fd);
+}
+
+Word fl_fs_read_tail(Word fd, Word count) {
+    if (count < 0) return result(EINVAL, 0);
+    struct stat st;
+    if (fstat(descriptor(fd), &st)) return result(errno, 0);
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) return result(EINVAL, 0);
+    if (count > st.st_size) count = st.st_size;
+    FlBuffer data = {0};
+    if (count && !fl_buffer_grow(&data, count)) return result(ENOMEM, 0);
+    while (data.len < (size_t)count) {
+        ssize_t n = pread(descriptor(fd), data.data + data.len, count - data.len, st.st_size - count + data.len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            int error = errno;
+            free(data.storage);
+            return result(error, 0);
+        }
+        if (!n) break;
+        data.len += n;
+    }
+    return result(0, fl_buffer_finish(&data));
+}
+
+Word fl_fs_write_fd(Word fd, Word data) {
+    int error = write_all(descriptor(fd), data);
+    fl_drop(data);
+    return result(error, 0);
+}
+
+Word fl_fs_lock_exclusive(Word fd) {
+    int rc;
+    do rc = flock(descriptor(fd), LOCK_EX); while (rc && errno == EINTR);
+    return result(rc ? errno : 0, 0);
+}
+
+// Verify the opened inode, then recheck identity just before unlinkat.
+// O_NONBLOCK avoids waiting on a FIFO substituted after the initial stat.
+static int remove_matching(int parent, const char *name, const char *prefix, size_t len) {
+    struct stat st, current;
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT ? 0 : errno;
+    if (!S_ISREG(st.st_mode)) return 0;
+    int fd = openat(parent, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? 0 : errno;
+    int error = 0;
+    if (fstat(fd, &st)) error = errno;
+    else if (S_ISREG(st.st_mode) && (len || !st.st_size)) {
+        char block[4096];
+        size_t i = 0;
+        while (i < len) {
+            ssize_t n = pread(fd, block, len - i < sizeof block ? len - i : sizeof block, i);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) error = errno;
+            if (n <= 0 || memcmp(block, prefix + i, n)) break;
+            i += n;
+        }
+        if (i == len) {
+            if (fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW)) error = errno == ENOENT ? 0 : errno;
+            else if (current.st_ino == st.st_ino && current.st_dev == st.st_dev &&
+                     unlinkat(parent, name, 0) && errno != ENOENT) error = errno;
+        }
+    }
+    close(fd);
+    return error;
+}
+
+Word fl_fs_remove_matching(Word parent, Word name, Word prefix) {
+    int error = child_name(name);
+    if (!error) error = remove_matching(descriptor(parent), fl_bytes(name), fl_bytes(prefix), fl_length(prefix));
+    fl_drop(name);
+    fl_drop(prefix);
+    return result(error, 0);
+}
+
+Word fl_fs_remove_empty_at(Word parent, Word name) {
+    int error = child_name(name);
+    if (!error && unlinkat(descriptor(parent), fl_bytes(name), AT_REMOVEDIR) && errno != ENOTEMPTY && errno != ENOENT)
+        error = errno;
+    fl_drop(name);
     return result(error, 0);
 }

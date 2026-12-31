@@ -110,7 +110,14 @@ class Incremental(unittest.TestCase):
         # Check the receipt and its imported functions without tying restart
         # behavior to the number of other functions in each library module.
         # The process wrapper is generated from main's signature after checking.
-        self.assertCountEqual([*cold['checked'], 'fl_entry'], cold['generated'])
+        if FRONT:
+            # The Flint checker visits whole imported modules. Its LLVM
+            # backend emits only reachable library bodies, never intrinsics.
+            self.assertTrue({'fl_entry', 'fl_main', 'fl_main_receipt', 'fl_main_invalid_input', TAX}
+                            <= set(cold['generated']))
+            self.assertNotIn('fl_0' + b'flint/int'.hex() + '_parse', cold['generated'])
+        else:
+            self.assertCountEqual([*cold['checked'], 'fl_entry'], cold['generated'])
         self.assertTrue({'fl_main', 'fl_main_receipt', 'fl_main_invalid_input', TAX,
                          'fl_0' + b'flint/int'.hex() + '_parse',
                          'fl_0' + b'flint/string'.hex() + '_concat'} <= set(cold['checked']))
@@ -388,4 +395,7 @@ exec "$real" "$@"'''), subprocess.Popen(
 
 if __name__ == '__main__':
     FLINT = Path(sys.argv.pop(1)).resolve()
+    FRONT = sys.argv[1:2] == ['--front']
+    if FRONT:
+        sys.argv.pop(1)
     unittest.main()

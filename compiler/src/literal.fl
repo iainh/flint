@@ -79,12 +79,12 @@ pub fn string_value(ts: lexer.Cursor) -> Result(syntax.Parsed(String), syntax.Pr
 // Copy each unescaped run once. Skip the whole escape so a
 // literal backslash followed by n doesn't become a newline.
 fn decode(body: String, data: bytes.Bytes, start: Int, i: Int, out: writer.Writer) -> Result(String, Nil) {
-  case bytes.get(data, i) {
-    Error(_) -> case string.byte_slice(body, start, i - start) {
+  case bytes.get_or(data, i, -1) {
+    -1 -> case string.byte_slice(body, start, i - start) {
       Ok(last) -> Ok(writer.finish(writer.write(out, last)))
       Error(_) -> Error(Nil)
     }
-    Ok(92) -> case string.byte_slice(body, start, i - start) {
+    92 -> case string.byte_slice(body, start, i - start) {
       Ok(run) -> case bytes.get_or(data, i + 1, -1) {
         117 -> case lexer.unicode_escape(data, i) {
           Ok(bytes.Rune(n, end)) -> case unicode.encode(n) {

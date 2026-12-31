@@ -1,0 +1,251 @@
+import flint/bytes
+import flint/dict
+import flint/fs
+import flint/int
+import flint/list
+import flint/path
+import flint/process
+import flint/result
+import flint/string
+import headers
+import json
+import parser
+import resolve
+import syntax
+
+// Read only top-level declarations and their direct parameters. Clang
+// elides repeated location fields even on declarations we don't import.
+type Prototype { Prototype(String, syntax.Loc, String, List(String)) }
+type Tree { Tree(String, Int, Dict(String, String), Dict(String, Prototype)) }
+pub type Site { Site(String, String, String, syntax.Loc) }
+pub type Bindings { Bindings(List(syntax.Module), List(String), List(String), List(Site)) }
+
+fn text(v: json.Value, key: String) -> String {
+  case json.get(v, key) { json.Text(s) -> s _ -> "" }
+}
+fn number(v: json.Value, key: String, default: Int) -> Int {
+  case json.get(v, key) { json.Number(s) -> result.unwrap(int.parse(s), default) _ -> default }
+}
+fn children(v: json.Value) -> List(json.Value) {
+  case json.get(v, "inner") { json.Items(items) -> items _ -> [] }
+}
+fn scalar(aliases: Dict(String, String), name: String) -> String {
+  case string.trim(name) {
+    "const " <> rest | "volatile " <> rest -> scalar(aliases, rest)
+    "void" -> "void" "_Bool" -> "boolean"
+    "signed char" -> "i8" "unsigned char" -> "u8"
+    "short" -> "i16" "unsigned short" -> "u16"
+    "int" -> "i32" "unsigned int" -> "u32"
+    "long" | "long long" -> "i64" "unsigned long" | "unsigned long long" -> "u64"
+    "float" -> "f32" "double" -> "f64"
+    s -> case string.ends_with(s, "*") { True -> "pointer" False -> result.unwrap(dict.get(aliases, s), "unsupported") }
+  }
+}
+fn canonical(aliases: Dict(String, String), v: json.Value) -> String {
+  let t = json.get(v, "type")
+  scalar(aliases, case text(t, "desugaredQualType") { "" -> text(t, "qualType") s -> s })
+}
+fn extract(tree: Tree, d: json.Value) -> Tree {
+  let Tree(file, line, aliases, funcs) = tree
+  let loc = json.get(d, "loc")
+  let pos = case json.get(loc, "expansionLoc") { json.Null -> loc other -> other }
+  let current = case text(pos, "file") { "" -> file s -> s }
+  let row = number(pos, "line", line)
+  let name = text(d, "name")
+  let next = Tree(current, row, aliases, funcs)
+  case text(d, "kind") {
+    "TypedefDecl" -> Tree(current, row, dict.insert(aliases, name, canonical(aliases, d)), funcs)
+    "FunctionDecl" -> case text(d, "storageClass") == "static" || json.get(d, "isImplicit") == json.BoolValue(True) {
+      True -> next
+      False -> case string.split_once(text(json.get(d, "type"), "qualType"), "(") {
+        Error(_) -> next
+        Ok(#(ret, args)) -> {
+          let ps = list.filter_map(children(d), fn(p) { case text(p, "kind") {
+            "ParmVarDecl" -> Ok(canonical(aliases, p)) _ -> Error(Nil)
+          } })
+          let bad = string.starts_with(args, ")") || string.contains(args, "(") || list.contains(ps, "unsupported") || json.get(d, "variadic") == json.BoolValue(True)
+          let ty = case bad { True -> "unsupported" False -> scalar(aliases, ret) }
+          let proto = Prototype(current, syntax.position(row, number(pos, "col", 1)), ty, ps)
+          case dict.get(funcs, name) {
+            Error(_) | Ok(Prototype(_, _, "unsupported", _)) -> Tree(current, row, aliases, dict.insert(funcs, name, proto))
+            _ -> next
+          }
+        }
+      }
+    }
+    _ -> next
+  }
+}
+
+fn clang(root: String, lib: resolve.Library, cross: Bool, flags: List(String)) -> Result(bytes.Bytes, String) {
+  let includes = list.flat_map(lib.headers, fn(h) { ["-include", h] })
+  let search = case root { "" -> [] _ -> ["-working-directory", root] }
+  let args = list.append(search, list.append(includes, ["-I.", "-std=c17", "-x", "c", ..list.append(flags, ["/dev/null"])]))
+  let error = "flint.toml:1:1: clang failed importing c/" <> lib.name <> ": "
+  let output = case cross {
+    // As in src/cimport.zig, request a dependency file so Zig doesn't
+    // try to cache a nonexistent object after a syntax-only invocation.
+    True -> process.run("/usr/bin/env", ["-u", "CPATH", "-u", "C_INCLUDE_PATH", "zig", "cc", "-target", "aarch64-linux-musl", "-O2", "-c", "-MD", "-MF", "/dev/null", ..args])
+    False -> process.run("clang", args)
+  }
+  case output {
+    Error(e) -> Error(error <> e)
+    Ok(process.Output(0, raw, _)) -> Ok(raw)
+    Ok(process.Output(_, _, err)) -> Error(error <> string.trim_end(result.unwrap(bytes.to_string(err), "invalid diagnostic")))
+  }
+}
+
+// Include nested headers and search-path changes, even without a .fl edit.
+@native_only pub fn revision(root: String, libs: List(resolve.Library), cross: Bool) -> Result(List(bytes.Bytes), String) {
+  list.try_map(libs, fn(lib) { clang(root, lib, cross, ["-E", "-frewrite-includes"]) })
+}
+
+fn declarations(root: String, lib: resolve.Library, cross: Bool) -> Result(Dict(String, Prototype), String) {
+  use raw <- result.try(clang(root, lib, cross, ["-fsyntax-only", "-Xclang", "-ast-dump=json"]))
+  let error = "flint.toml:1:1: clang failed importing c/" <> lib.name <> ": "
+  use ast <- result.try(result.map_error(result.try(bytes.to_string(raw), json.parse), fn(_) { error <> "cannot read clang AST" }))
+  let char = case process.run("clang", ["-dumpmachine"]) {
+    Ok(process.Output(0, target, _)) -> case bytes.to_string(target) { Ok("aarch64" <> _) -> "u8" _ -> "i8" }
+    _ -> "i8"
+  }
+  let initial = Tree("", 1, dict.insert(dict.new(), "char", case cross { True -> "u8" False -> char }), dict.new())
+  let Tree(_, _, _, fs) = list.fold(children(ast), initial, extract)
+  Ok(fs)
+}
+
+// Collect before checking so even unreachable code has to respect the
+// unsafe boundary. A deferred lambda never inherits its creator's permit.
+type Call { Call(headers.Scope, syntax.Loc, String, Bool) }
+fn calls(scope: headers.Scope, allowed: Bool, e: syntax.Expr, acc: List(Call)) -> List(Call) {
+  case e {
+    syntax.Name(at, name) -> [Call(scope, at, name, False), ..acc]
+    syntax.Call(at, name, args) -> list.fold(args, [Call(scope, at, name, allowed), ..acc], fn(xs, arg) { calls(scope, allowed, arg, xs) })
+    syntax.Unsafe(_, x) -> calls(scope, True, x, acc)
+    syntax.Lambda(_, _, _, x) -> calls(scope, False, x, acc)
+    syntax.Neg(_, x) -> calls(scope, allowed, x, acc)
+    syntax.Binary(_, _, x, y) -> calls(scope, allowed, y, calls(scope, allowed, x, acc))
+    syntax.Block(_, body) -> syntax.fold_stmts(body, acc, fn(xs, stmt) { case stmt {
+      syntax.Evaluate(_, x, _) | syntax.Bind(_, _, _, x, _) -> calls(scope, allowed, x, xs)
+      _ -> xs
+    } })
+    syntax.Match(_, x, arms) -> list.fold(arms, calls(scope, allowed, x, acc), fn(xs, arm) {
+      let syntax.Arm(_, body, _) = arm
+      calls(scope, allowed, body, xs)
+    })
+    _ -> acc
+  }
+}
+
+fn annotation(at: syntax.Loc, t: String) -> syntax.Annotation {
+  let ty = case t { "void" -> "Nil" "boolean" -> "Bool" _ -> "Int" }
+  syntax.Explicit(syntax.Named(at, ty, []))
+}
+fn cast(t: String) -> String {
+  case t { "boolean" -> "_Bool" "i" <> n -> "int" <> n <> "_t" "u" <> n -> "uint" <> n <> "_t" _ -> "" }
+}
+pub fn symbol(lib: String, name: String) -> String {
+  "fl_c_" <> int.to_string(string.byte_length(lib)) <> "_" <> lib <> "_" <> name
+}
+type Used { Used(Dict(String, syntax.Function), List(String), List(Site)) }
+fn require(lib: String, fs: Dict(String, Prototype), used: Used, call: Call) -> Result(Used, String) {
+  let Call(scope, at, raw, allowed) = call
+  let Used(done, code, sites) = used
+  case string.split(result.unwrap(headers.resolve(scope, at, raw), ""), ".") {
+    [owner, name] -> case owner == "c/" <> lib {
+      False -> Ok(used)
+      True -> case allowed {
+        False -> Error(headers.issue(scope, at, "raw C function '" <> raw <> "' requires a direct call in unsafe { ... }"))
+        True -> case dict.has_key(done, name) {
+          True -> Ok(used)
+          False -> case dict.get(fs, name) {
+            Error(_) -> Error(headers.issue(scope, at, "unknown C function '" <> name <> "'"))
+            Ok(Prototype(file, loc, ret, args)) -> {
+              use _ <- result.try(list.try_map([ret, ..args], fn(t) { case t {
+                "void" | "boolean" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" -> Ok(Nil)
+                _ -> Error(headers.issue(scope, at, "unsupported C type '" <> t <> "' in scalar import"))
+              } }))
+              let ps = list.index_map(args, fn(t, i) { syntax.Param(loc, "p" <> int.to_string(i), False, False, annotation(loc, t), "") })
+              let attrs = syntax.Attributes(True, True, syntax.PrivateSymbol, syntax.Metadata("", False, syntax.Current))
+              let decl = syntax.Function(loc, name, True, attrs, ps, annotation(loc, ret), syntax.Block(loc, syntax.End))
+              let params = case args { [] -> "void" _ -> string.join(list.index_map(args, fn(_, i) { "int64_t p" <> int.to_string(i) }), ", ") }
+              let values = string.join(list.index_map(args, fn(t, i) { "(" <> cast(t) <> ")p" <> int.to_string(i) }), ", ")
+              let invoke = name <> "(" <> values <> ");"
+              let body = case ret { "void" -> invoke <> " return 0;" _ -> "return " <> invoke }
+              let adapter = "int64_t " <> symbol(lib, name) <> "(" <> params <> ") { " <> body <> " }\n"
+              Ok(Used(dict.insert(done, name, decl), [adapter, ..code], [Site(owner, name, file, loc), ..sites]))
+            }
+          }
+        }
+      }
+    }
+    _ -> Ok(used)
+  }
+}
+
+// Only toolchain sources can mark a stub with line zero. A project file
+// named sqlite.fl must never be able to declare arbitrary runtime calls.
+fn wrapper(base: String, name: String) -> Result(syntax.Module, String) {
+  use data <- result.try(fs.read(path.join(base, "src/" <> name <> ".fl")))
+  use tree <- result.try(parser.library(name, data))
+  let syntax.Module(_, imports, types, functions, docs) = tree
+  let opaque_types = list.map(types, fn(t) { case t {
+    syntax.Data(loc, "Connection" as id, info, ps, vs, a) | syntax.Data(loc, "Statement" as id, info, ps, vs, a) ->
+      syntax.Data(loc, id, syntax.TypeInfo(..info, hidden: True), ps, vs, a)
+    _ -> t
+  } })
+  let stubs = list.map(functions, fn(f) { case f {
+    syntax.Function(loc, id, pub_fn, attrs, ps, ret, syntax.Block(_, syntax.End)) ->
+      syntax.Function(loc, id, pub_fn, attrs, ps, ret, syntax.Block(syntax.position(0, 0), syntax.End))
+    _ -> f
+  } })
+  Ok(syntax.Module(name, imports, opaque_types, stubs, docs))
+}
+
+@native_only pub fn load(root: String, base: String, libs: List(resolve.Library), modules: List(syntax.Module), cross: Bool) -> Result(Bindings, String) {
+  let needed = list.flat_map(modules, fn(m) { let syntax.Module(_, imports, _, _, _) = m list.map(imports, fn(i) { i.path }) })
+  let lookup = list.contains(needed, "flint/lookup")
+  use _ <- result.try(case lookup && !list.any(libs, fn(lib) { lib.name == "sqlite" }) {
+    True -> Error("flint/lookup requires [c.sqlite]") False -> Ok(Nil)
+  })
+  let native = case lookup { True -> ["lookup", "owner", "loopback", "reactor"] False -> [] }
+  let empty = Bindings([], [], list.map(native, fn(n) { path.join(base, "src/" <> n <> ".c") }), [])
+  case libs {
+    [] -> Ok(empty)
+    _ -> {
+      use refs <- result.try(list.try_map(modules, fn(m) {
+        let syntax.Module(owner, imports, _, funcs, _) = m
+        use scope <- result.try(headers.scope(owner, imports))
+        Ok(list.reverse(list.fold(funcs, [], fn(acc, f) {
+          let syntax.Function(_, _, _, _, _, _, body) = f
+          calls(scope, False, body, acc)
+        })))
+      }))
+      list.fold(libs, Ok(empty), fn(acc, lib) {
+        use previous <- result.try(acc)
+        let Bindings(ms, sources, links, locations) = previous
+        use fs <- result.try(declarations(root, lib, cross))
+        let wrapped = list.contains(needed, lib.name) && { lib.name == "sqlite" || lib.name == "raylib" }
+        let sql = dict.has_key(fs, "sqlite3_open")
+        let linked = list.contains(lib.link, "sqlite3")
+        let window = dict.has_key(fs, "InitWindow")
+        use _ <- result.try(case lib.name {
+          "sqlite" if { wrapped || lookup } && !sql -> Error("[c.sqlite] must import sqlite3.h")
+          "sqlite" if lookup && !linked -> Error("flint/lookup requires sqlite3 in [c.sqlite] link")
+          "raylib" if wrapped && !window -> Error("[c.raylib] must import raylib.h")
+          _ -> Ok(Nil)
+        })
+        use extra <- result.try(case wrapped { True -> result.map(wrapper(base, lib.name), fn(w) { [w, ..ms] }) False -> Ok(ms) })
+        use used <- result.try(list.fold(list.flatten(refs), Ok(Used(dict.new(), [], locations)), fn(prev, call) {
+          use state <- result.try(prev)
+          require(lib.name, fs, state, call)
+        }))
+        let Used(done, code, sites) = used
+        let m = syntax.Module("c/" <> lib.name, [], [], dict.values(done), "")
+        let includes = list.map(lib.headers, fn(h) { "#include <" <> h <> ">\n" })
+        let next = case code { [] -> sources _ -> ["#include <stdint.h>\n" <> string.join(list.append(includes, code), ""), ..sources] }
+        let inputs = case wrapped { True -> [path.join(base, "src/" <> lib.name <> ".c"), ..links] False -> links }
+        Ok(Bindings([m, ..extra], next, list.append(inputs, list.map(lib.link, fn(l) { "-l" <> l })), sites))
+      })
+    }
+  }
+}

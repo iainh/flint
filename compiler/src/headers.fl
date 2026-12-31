@@ -118,9 +118,7 @@ fn variable(name: String) -> Bool {
   } }
 }
 
-// src/task_rights.zig confines these to the body of task.scope, which
-// front can't compile. Reject them even in a function nobody calls, as
-// main.fl does for C imports. Only the library's own signatures need them.
+// task_rights.parameters handles the sole exception: a scope callback.
 fn confined(scope: Scope, id: String) -> Bool {
   case scope { Scope(owner, _) -> case owner {
     "flint/task" -> False
@@ -196,7 +194,7 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
           }
         })
         use _ <- result.try(case confined(scope, id) {
-          True -> Error(issue(scope, at, string.append("task scopes require the Zig compiler: ", name)))
+          True -> Error(issue(scope, at, name <> " is confined to the task.scope body"))
           False -> Ok(Nil)
         })
         case id {
@@ -365,7 +363,7 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
       True -> Ok(index)
       False -> case functions {
         [] -> Ok(index)
-        [syntax.Function(at, name, public, attrs, ps, ret, body), ..rest] -> case upper(name) {
+        [syntax.Function(at, name, public, attrs, ps, ret, body), ..rest] -> case upper(name) && !string.starts_with(owner, "c/") {
           True -> Error(issue(scope, at, "function names cannot start with an uppercase letter"))
           False -> {
             let id = qualify(owner, name)

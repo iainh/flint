@@ -13,6 +13,7 @@ const invalid = error.InvalidIR;
 const eq_read = "fl_str_eq_borrow";
 const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
+const word_read = "fl_bytes_skip_ascii_word_borrow";
 const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar" };
 
 fn readTarget(p: m.Program, target: m.Target) ?m.Str {
@@ -22,14 +23,16 @@ fn readTarget(p: m.Program, target: m.Target) ?m.Str {
         if (std.mem.eql(u8, target.foreign, name)) return name ++ "_borrow";
     };
     if (target != .function) return null;
-    // Look through the compiler-supplied bytes.get_or thunk. Its symbol
+    // Look through the compiler-supplied byte reader thunks. Their symbols
     // alone wouldn't prove that the argument order and body are unchanged.
     const f = p.functions[target.function];
     const b = f.blocks[0];
     if (b.insts.len != 1 or b.term != .ret or b.term.ret != b.insts[0].out or b.insts[0].op != .call) return null;
     const call = b.insts[0].op.call;
-    if (call.target != .foreign or !std.mem.eql(u8, call.target.foreign, "fl_bytes_get_or") or !std.mem.eql(V, call.args, b.params)) return null;
-    return byte_read;
+    if (call.target != .foreign or !std.mem.eql(V, call.args, b.params)) return null;
+    if (std.mem.eql(u8, call.target.foreign, "fl_bytes_get_or")) return byte_read;
+    if (std.mem.eql(u8, call.target.foreign, "fl_bytes_skip_ascii_word")) return word_read;
+    return null;
 }
 
 fn edges(t: m.Term) [2]?m.Edge {
@@ -374,9 +377,10 @@ const Check = struct {
                         return;
                     }
                     const slice = std.mem.eql(u8, name, "fl_bytes_slice_utf8_or_empty");
-                    if (slice or std.mem.eql(u8, name, byte_read)) {
+                    const word = std.mem.eql(u8, name, word_read);
+                    if (slice or word or std.mem.eql(u8, name, byte_read)) {
                         if (!slice and c.p.stage != .owned) return invalid;
-                        if (x.args.len != 3 or ty != (if (slice) m.string else m.int)) return invalid;
+                        if (x.args.len != (if (word) @as(usize, 2) else 3) or ty != (if (slice) m.string else m.int)) return invalid;
                         const bytes = try c.use(x.args[0], slice);
                         if (!std.mem.eql(u8, c.p.types[bytes].name, "flint/bytes.Bytes")) return invalid;
                         for (x.args[1..]) |v| try c.expect(v, m.int, false);
@@ -627,7 +631,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
 // See Ullrich and de Moura (doi:10.1145/3412932.3412935) and Lorenzen and
 // Leijen (doi:10.1145/3547634). Unlike local Owned loans, these can follow
 // a match across guards. Never change the verified graph or move a load.
-pub fn projectionLoans(a: Allocator, f: m.Function, ids: []const usize) !Set {
+pub fn observations(a: Allocator, f: m.Function, ids: []const usize) !struct { loans: Set, raw_lines: Set } {
     const incoming = try a.alloc(usize, f.blocks.len);
     @memset(incoming, 0);
     for (f.blocks) |b| for (edges(b.term)) |maybe| if (maybe) |e| {
@@ -642,11 +646,19 @@ pub fn projectionLoans(a: Allocator, f: m.Function, ids: []const usize) !Set {
     const live = try a.alloc(usize, f.values.len);
     @memset(live, f.blocks.len);
     var loans = try Set.initEmpty(a, f.values.len);
+    var raw_lines = try Set.initEmpty(a, f.values.len);
     for (ids) |id| {
         const b = f.blocks[id];
         for (b.params) |v| live[source[v]] = id;
-        for (b.insts) |inst| {
+        for (b.insts, 0..) |inst, i| {
             if (inst.out) |v| live[v] = id;
+            // A worker result can replace the box only for an immediate
+            // match whose uses are all tags, fields and drops. The same
+            // escape checks as projection loans apply to the entire tree.
+            if (inst.op == .call and inst.op.call.target == .builtin and inst.op.call.target.builtin == .read_line and i + 1 < b.insts.len) {
+                const next = b.insts[i + 1].op;
+                if (next == .tag and next.tag == inst.out.?) raw_lines.set(inst.out.?);
+            }
             switch (inst.op) {
                 .field => |x| {
                     const v = inst.out.?;
@@ -666,25 +678,37 @@ pub fn projectionLoans(a: Allocator, f: m.Function, ids: []const usize) !Set {
                     if (live[root[s]] != id) loans.unset(s);
                     live[s] = f.blocks.len;
                 },
-                .copy => |v| loans.unset(source[v]),
+                .copy => |v| {
+                    loans.unset(source[v]);
+                    raw_lines.unset(source[v]);
+                },
                 inline .call, .make => |x| for (x.args) |v| {
                     loans.unset(source[v]);
+                    raw_lines.unset(source[v]);
                     live[source[v]] = f.blocks.len;
                 },
                 else => {},
             }
         }
-        if (b.term == .ret) loans.unset(source[b.term.ret]);
+        if (b.term == .ret) {
+            loans.unset(source[b.term.ret]);
+            raw_lines.unset(source[b.term.ret]);
+        }
         for (edges(b.term)) |maybe| if (maybe) |e| {
             for (e.args, f.blocks[e.block].params) |arg, param| {
-                if (incoming[e.block] == 1) source[param] = source[arg] else loans.unset(source[arg]);
+                if (incoming[e.block] == 1) {
+                    source[param] = source[arg];
+                } else {
+                    loans.unset(source[arg]);
+                    raw_lines.unset(source[arg]);
+                }
             }
         };
     }
     for (source, 0..) |s, v| if (loans.isSet(s)) {
         loans.set(v);
     };
-    return loans;
+    return .{ .loans = loans, .raw_lines = raw_lines };
 }
 
 // A field followed by a local drop has no consuming use. Look only through
@@ -723,7 +747,7 @@ fn borrowFields(insts: []m.Inst) []m.Inst {
                     }
                 }
             },
-            .call => |call| if (call.target != .foreign or (!std.mem.eql(u8, call.target.foreign, eq_read) and !std.mem.eql(u8, call.target.foreign, prefix_read) and !std.mem.eql(u8, call.target.foreign, byte_read))) {
+            .call => |call| if (call.target != .foreign or (!std.mem.eql(u8, call.target.foreign, eq_read) and !std.mem.eql(u8, call.target.foreign, prefix_read) and !std.mem.eql(u8, call.target.foreign, byte_read) and !std.mem.eql(u8, call.target.foreign, word_read))) {
                 candidate = null;
             },
             .make => candidate = null,
@@ -915,7 +939,7 @@ test "projection loans require a live owner on both edges and retain escaping le
     const p = m.Program{ .stage = .owned, .types = &types, .functions = &.{f} };
     const ids = try order(a, f);
     try verify(a, p);
-    const loans = try projectionLoans(a, f, ids);
+    const loans = (try observations(a, f, ids)).loans;
     try std.testing.expectEqual(3, loans.count());
     for ([_]V{ 2, 4, 7 }) |v| try std.testing.expect(loans.isSet(v));
 
@@ -923,11 +947,11 @@ test "projection loans require a live owner on both edges and retain escaping le
     // must also disable the loan on the successful arm.
     std.mem.swap(m.Inst, &miss[0], &miss[1]);
     try verify(a, p);
-    try std.testing.expectEqual(0, (try projectionLoans(a, f, ids)).count());
+    try std.testing.expectEqual(0, (try observations(a, f, ids)).loans.count());
     blocks[2].insts = miss[0..1];
     blocks[2].term = .{ .ret = 7 };
     try verify(a, p);
-    try std.testing.expectEqual(0, (try projectionLoans(a, f, ids)).count());
+    try std.testing.expectEqual(0, (try observations(a, f, ids)).loans.count());
 
     // The success and miss parameters have different SSA names but refer
     // to the same projection. Reject a retained alias on just one edge.
@@ -939,7 +963,7 @@ test "projection loans require a live owner on both edges and retain escaping le
         drop(loc0, 3),
     };
     try verify(a, p);
-    try std.testing.expectEqual(0, (try projectionLoans(a, f, ids)).count());
+    try std.testing.expectEqual(0, (try observations(a, f, ids)).loans.count());
 }
 
 test "a borrowed string needs its box until the last read and cannot be transferred" {

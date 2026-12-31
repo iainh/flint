@@ -1,0 +1,652 @@
+import core
+import flint/array
+import flint/bit_array
+import flint/bytes
+import flint/dict
+import flint/float
+import flint/int
+import flint/io
+import flint/list
+import flint/order
+import flint/path
+import flint/process
+import flint/result
+import flint/string
+import flint/writer
+import inspection
+import syntax
+
+// Evaluate specialized Core, before live.function. Environments are immutable:
+// a closure keeps its lexical bindings and a failed guard discards its own.
+type Value {
+  I(Int)
+  F(Float)
+  S(String)
+  Box(Int, List(Value))
+  Named(String)
+  Lambda(String, Dict(String, Value), List(core.Param), core.Expr)
+  Buffer(bytes.Bytes)
+  Bits(bit_array.BitArray)
+  Output(writer.Writer)
+  Items(Array(Value))
+  Destination(List(Value))
+  Branch(Dict(Int, Value), Int)
+  Entry(Int, Value, Value, Value)
+}
+
+type Failure { Trap(String) Unsupported }
+type Step { Return(Value) Enter(String, Dict(String, Value), core.Expr) }
+
+@native_only pub fn run(functions: List(core.Fun)) -> Result(String, String) {
+  let table = list.fold(functions, dict.new(), fn(acc, f) {
+    case f { core.Fun(name, _, _, _) -> dict.insert(acc, name, f) }
+  })
+  case dict.get(table, "main.main") {
+    Error(_) -> Error("MissingMain")
+    Ok(core.Fun(name, _, _, body)) -> {
+      process.set_exit_status(0)
+      case eval(table, name, dict.new(), body) {
+        Ok(_) -> Ok("")
+        Error(Unsupported) -> Error("ForeignCallRequiresNativeBuild")
+        Error(Trap(text)) -> { io.println_error(text) process.set_exit_status(70) Ok("") }
+      }
+    }
+  }
+}
+
+fn trap(owner: String, at: syntax.Loc, reason: String) -> Failure {
+  let module = case string.split(owner, ".") { [m, .._] -> m _ -> owner }
+  let file = case module { "flint/" <> _ -> "<" <> module <> ">" _ -> "src/" <> module <> ".fl" }
+  Trap(syntax.diagnostic(file, syntax.Problem(syntax.line(at), syntax.column(at), reason)))
+}
+
+fn bind(env: Dict(String, Value), name: String, v: Value) -> Dict(String, Value) {
+  case name { "_" -> env _ -> dict.insert(env, name, v) }
+}
+
+fn enter(name: String, env: Dict(String, Value), ps: List(core.Param), xs: List(Value), body: core.Expr) -> Result(Step, Failure) {
+  case ps, xs {
+    [], [] -> Ok(Enter(name, env, body))
+    [core.Param(id, _), ..rest], [v, ..tail] -> enter(name, bind(env, id, v), rest, tail, body)
+    _, _ -> Error(Unsupported)
+  }
+}
+
+fn apply(fs: Dict(String, core.Fun), callee: Value, xs: List(Value)) -> Result(Step, Failure) {
+  case callee {
+    Named(name) -> case dict.get(fs, name) {
+      Ok(core.Fun(_, ps, _, body)) -> enter(name, dict.new(), ps, xs, body)
+      Error(_) -> result.map(primitive(name, xs), Return)
+    }
+    Lambda(owner, env, ps, body) -> enter(owner, env, ps, xs, body)
+    _ -> Error(Unsupported)
+  }
+}
+
+fn from_bits(n: Int) -> Float {
+  case <<n:64>> { <<x:float>> -> x _ -> 0.0 }
+}
+
+fn pattern(env: Dict(String, Value), p: core.Pat, v: Value) -> Result(Dict(String, Value), Nil) {
+  case p, v {
+    core.Bind(name, _), _ -> Ok(bind(env, name, v))
+    core.Tag(_, _), Destination(reversed) -> pattern(env, p, Box(1, [pack(list.reverse(reversed), Box(0, [])), I(0)]))
+    core.Tag(_, _), Branch(_, mask) -> pattern(env, p, Box(1, [I(0), I(mask), I(0)]))
+    core.Tag(_, _), Entry(h, k, x, tail) -> pattern(env, p, Box(2, [I(h), k, x, tail]))
+    core.Alias(inner, alias), _ -> {
+      use next <- result.try(pattern(env, inner, v))
+      pattern(next, alias, v)
+    }
+    core.Exact(n), I(x) if n == x -> Ok(env)
+    core.Literal(s), S(x) if s == x -> Ok(env)
+    core.Floating(bits), F(x) -> case from_bits(bits) == x { True -> Ok(env) False -> Error(Nil) }
+    core.Prefix(prefix, name), S(x) -> case string.starts_with(x, prefix) {
+      False -> Error(Nil)
+      True -> {
+        let n = string.byte_length(prefix)
+        use suffix <- result.try(string.byte_slice(x, n, string.byte_length(x) - n))
+        Ok(bind(env, name, S(suffix)))
+      }
+    }
+    core.Tag(tag, ps), Box(n, xs) if tag == n -> list.fold(list.zip(ps, xs), Ok(env), fn(acc, pair) {
+      use next <- result.try(acc)
+      let #(child, value) = pair
+      pattern(next, child, value)
+    })
+    _, _ -> Error(Nil)
+  }
+}
+
+fn choose(fs: Dict(String, core.Fun), owner: String, env: Dict(String, Value), at: syntax.Loc, v: Value, arms: List(core.Arm)) -> Result(Step, Failure) {
+  case arms {
+    [] -> Error(trap(owner, at, "unreachable case"))
+    [core.Arm(p, body), ..rest] -> case pattern(env, p, v) {
+      Error(_) -> choose(fs, owner, env, at, v, rest)
+      Ok(next) -> case body {
+        core.Expr(_, _, core.Let("guard$", condition, then)) -> case eval(fs, owner, next, condition) {
+          Error(e) -> Error(e)
+          Ok(I(0)) -> choose(fs, owner, env, at, v, rest)
+          Ok(_) -> Ok(Enter(owner, next, then))
+        }
+        _ -> Ok(Enter(owner, next, body))
+      }
+    }
+  }
+}
+
+fn arguments(fs: Dict(String, core.Fun), owner: String, env: Dict(String, Value), xs: List(core.Expr), acc: List(Value)) -> Result(List(Value), Failure) {
+  case xs {
+    [] -> Ok(list.reverse(acc))
+    [x, ..tail] -> case eval(fs, owner, env, x) {
+      Error(e) -> Error(e)
+      Ok(v) -> arguments(fs, owner, env, tail, [v, ..acc])
+    }
+  }
+}
+
+// Only operands need a new stack frame. A call in tail position, including
+// one under a match or a chain of lets, replaces the current expression.
+fn eval(fs: Dict(String, core.Fun), owner: String, env: Dict(String, Value), e: core.Expr) -> Result(Value, Failure) {
+  case step(fs, owner, env, e) {
+    Error(err) -> Error(err)
+    Ok(Return(v)) -> Ok(v)
+    Ok(Enter(name, next, body)) -> eval(fs, name, next, body)
+  }
+}
+
+fn step(fs: Dict(String, core.Fun), owner: String, env: Dict(String, Value), e: core.Expr) -> Result(Step, Failure) {
+  case e { core.Expr(at, t, node) -> case node {
+    core.Number(n) -> case t { core.Con("Float", _) -> Ok(Return(F(from_bits(n)))) _ -> Ok(Return(I(n))) }
+    core.Text(s) -> Ok(Return(S(s)))
+    core.Local(id) -> case dict.get(env, id) { Ok(v) -> Ok(Return(v)) Error(_) -> Error(Unsupported) }
+    core.Global(name) -> Ok(Return(Named(name)))
+    core.Lambda(ps, body) -> Ok(Return(Lambda(owner, env, ps, body)))
+    core.Direct(name, args) -> {
+      use xs <- result.try(arguments(fs, owner, env, args, []))
+      apply(fs, Named(name), xs)
+    }
+    core.Apply(f, args) -> {
+      use callee <- result.try(eval(fs, owner, env, f))
+      use xs <- result.try(arguments(fs, owner, env, args, []))
+      apply(fs, callee, xs)
+    }
+    core.Make(tag, args) -> {
+      use xs <- result.try(arguments(fs, owner, env, args, []))
+      case t, tag, xs {
+        core.Con("Trie", _), 2, [I(h), k, v, rest] -> Ok(Return(Entry(h, k, v, rest)))
+        _, _, _ -> Ok(Return(Box(tag, xs)))
+      }
+    }
+    core.Let(id, value, body) -> {
+      use v <- result.try(eval(fs, owner, env, value))
+      Ok(Enter(owner, bind(env, id, v), body))
+    }
+    core.Match(value, arms) -> {
+      use v <- result.try(eval(fs, owner, env, value))
+      choose(fs, owner, env, at, v, arms)
+    }
+    core.Binary(op, a, b) -> {
+      use x <- result.try(eval(fs, owner, env, a))
+      use y <- result.try(eval(fs, owner, env, b))
+      binary(owner, at, op, x, y)
+    }
+    core.Neg(a) -> {
+      use x <- result.try(eval(fs, owner, env, a))
+      case x { F(n) -> Ok(Return(F(float.negate(n)))) _ -> binary(owner, at, syntax.Sub, I(0), x) }
+    }
+    _ -> Error(Unsupported)
+  } }
+}
+
+fn boolean(b: Bool) -> Value { case b { True -> I(1) False -> I(0) } }
+
+// Check before doing host arithmetic so a trap names the guest operation.
+fn overflow(op: syntax.Op, x: Int, y: Int) -> Bool {
+  let low = -9223372036854775808
+  let high = 9223372036854775807
+  case op {
+    syntax.Add -> y > 0 && x > high - y || y < 0 && x < low - y
+    syntax.Sub -> y > 0 && x < low + y || y < 0 && x > high + y
+    syntax.Mul -> case x > 0 {
+      True -> y > high / x || y < low / x
+      False -> y > 0 && x < low / y || y < 0 && x < high / y
+    }
+    syntax.Div -> x == low && y == -1
+    _ -> False
+  }
+}
+
+fn binary(owner: String, at: syntax.Loc, op: syntax.Op, a: Value, b: Value) -> Result(Step, Failure) {
+  case a, b {
+    I(x), I(y) -> case overflow(op, x, y) {
+      True -> Error(trap(owner, at, "integer overflow"))
+      False -> Ok(Return(case op {
+        syntax.Add -> I(x + y) syntax.Sub -> I(x - y) syntax.Mul -> I(x * y)
+        syntax.Div -> I(x / y) syntax.Rem -> I(x % y)
+        syntax.Lt -> boolean(x < y) syntax.Le -> boolean(x <= y)
+        syntax.Gt -> boolean(x > y) syntax.Ge -> boolean(x >= y)
+        syntax.Eq -> boolean(x == y) _ -> boolean(x != y)
+      }))
+    }
+    F(x), F(y) -> Ok(Return(case op {
+      syntax.FAdd -> F(x +. y) syntax.FSub -> F(x -. y)
+      syntax.FMul -> F(x *. y) syntax.FDiv -> F(x /. y)
+      syntax.FLt -> boolean(x <. y) syntax.FLe -> boolean(x <=. y)
+      syntax.FGt -> boolean(x >. y) syntax.FGe -> boolean(x >=. y)
+      syntax.Eq -> boolean(x == y) _ -> boolean(x != y)
+    }))
+    S(x), S(y) -> Ok(Return(boolean(case op { syntax.Eq -> x == y _ -> x != y })))
+    _, _ -> Error(Unsupported)
+  }
+}
+
+fn wrapped(r: Result(a, Nil), convert: fn(a) -> Value) -> Value {
+  case r { Ok(x) -> Box(0, [convert(x)]) Error(_) -> Box(1, [I(0)]) }
+}
+
+fn unpack(v: Value, acc: List(Value)) -> List(Value) {
+  case v { Box(1, [x, tail]) -> unpack(tail, [x, ..acc]) _ -> list.reverse(acc) }
+}
+
+fn pack(xs: List(Value), tail: Value) -> Value {
+  list.fold_right(xs, tail, fn(acc, item) { Box(1, [item, acc]) })
+}
+
+// This is an allowlist, not a lookup in the native backend. In particular,
+// never forward args, filesystem, task or process execution to the host.
+fn primitive(name: String, xs: List(Value)) -> Result(Value, Failure) {
+  case name, xs {
+    "flint/io.read_line", [] -> case io.read_line() {
+      Ok(s) -> Ok(Box(0, [S(s)])) Error(e) -> Ok(Box(1, [S(e)]))
+    }
+    "flint/io.print", [S(s)] -> { io.print(s) Ok(I(0)) }
+    "flint/io.println", [S(s)] -> { io.println(s) Ok(I(0)) }
+    "flint/io.print_error", [S(s)] -> { io.print_error(s) Ok(I(0)) }
+    "flint/io.println_error", [S(s)] -> { io.println_error(s) Ok(I(0)) }
+    "flint/io.println_int", [I(n)] -> { io.println_int(n) Ok(I(0)) }
+    "flint/process.set_exit_status", [I(n)] -> { process.set_exit_status(n) Ok(I(0)) }
+    "inspect$", [v, S(schema)] -> Ok(S(display(v, inspection.parse(schema), [], 256)))
+    "echo$", [v, S(label), S(location), S(schema)] -> {
+      let message = case label { "" -> location _ -> location <> " " <> label }
+      io.println_error(message <> "\n" <> display(v, inspection.parse(schema), [], 256))
+      Ok(v)
+    }
+    "panic$", [S(reason), S(message), S(location)] | "assert$", [S(reason), S(message), S(location)] -> {
+      let prefix = case name { "assert$" -> "assertion failed: " _ -> "" }
+      let suffix = case message { "" -> "" _ -> ": " <> message }
+      Error(Trap(location <> ": " <> prefix <> reason <> suffix))
+    }
+    "flint/int.parse", [S(s)] -> Ok(wrapped(int.parse(s), I))
+    "flint/float.parse", [S(s)] -> Ok(wrapped(float.parse(s), F))
+    "flint/writer.new", [] -> Ok(Output(writer.new()))
+    "flint/writer.write", [Output(w), S(s)] -> Ok(Output(writer.write(w, s)))
+    "flint/writer.finish", [Output(w)] -> Ok(S(writer.finish(w)))
+    "flint/path.basename", [S(s)] -> Ok(S(path.basename(s)))
+    "flint/path.dirname", [S(s)] -> Ok(S(path.dirname(s)))
+    "flint/path.join", [S(a), S(b)] -> Ok(S(path.join(a, b)))
+    "flint/int." <> op, _ | "flint/float." <> op, _ -> numeric(op, xs)
+    "flint/string." <> op, _ -> strings(op, xs)
+    "flint/bytes." <> op, _ -> buffers(op, xs)
+    "flint/bit_array." <> op, _ -> bits(op, xs)
+    _, _ -> collections(name, xs)
+  }
+}
+
+fn numeric(op: String, xs: List(Value)) -> Result(Value, Failure) {
+  case op, xs {
+    "to_string", [I(n)] -> Ok(S(int.to_string(n)))
+    "to_string", [F(n)] -> Ok(S(float.to_string(n)))
+    "random", [I(n)] -> Ok(I(int.random(n)))
+    "random", [] -> Ok(F(float.random()))
+    "to_float", [I(n)] | "from_int", [I(n)] -> Ok(F(int.to_float(n)))
+    "base_parse", [S(s), I(n)] -> Ok(wrapped(int.base_parse(s, n), I))
+    "format_base", [I(x), I(n)] -> Ok(S(result.unwrap(int.to_base_string(x, n), "")))
+    "bitwise_not", [I(x)] -> Ok(I(int.bitwise_not(x)))
+    "bitwise_and", [I(x), I(y)] -> Ok(I(int.bitwise_and(x, y)))
+    "bitwise_or", [I(x), I(y)] -> Ok(I(int.bitwise_or(x, y)))
+    "bitwise_exclusive_or", [I(x), I(y)] -> Ok(I(int.bitwise_exclusive_or(x, y)))
+    "bitwise_shift_left", [I(x), I(y)] -> Ok(I(int.bitwise_shift_left(x, y)))
+    "bitwise_shift_right", [I(x), I(y)] -> Ok(I(int.bitwise_shift_right(x, y)))
+    "literal_bits", [S(s)] -> Ok(wrapped(float.literal_bits(s), I))
+    "truncate", [F(n)] -> Ok(I(float.truncate(n)))
+    "ceiling", [F(n)] -> Ok(F(float.ceiling(n)))
+    "exponential", [F(n)] -> Ok(F(float.exponential(n)))
+    "do_log", [F(n)] -> Ok(F(result.unwrap(float.logarithm(n), 0.0)))
+    "do_power", [F(x), F(y)] -> Ok(F(result.unwrap(float.power(x, y), 0.0)))
+    _, _ -> Error(Unsupported)
+  }
+}
+
+fn strings(op: String, xs: List(Value)) -> Result(Value, Failure) {
+  case op, xs {
+    "append", [S(a), S(b)] -> Ok(S(a <> b))
+    "length", [S(s)] -> Ok(I(string.length(s)))
+    "byte_length", [S(s)] -> Ok(I(string.byte_length(s)))
+    "hash", [S(s)] -> Ok(I(string.hash(s)))
+    "reverse", [S(s)] -> Ok(S(string.reverse(s)))
+    "uppercase", [S(s)] -> Ok(S(string.uppercase(s)))
+    "lowercase", [S(s)] -> Ok(S(string.lowercase(s)))
+    "trim_start", [S(s)] -> Ok(S(string.trim_start(s)))
+    "trim_end", [S(s)] -> Ok(S(string.trim_end(s)))
+    "drop_start", [S(s), I(n)] -> Ok(S(string.drop_start(s, n)))
+    "drop_end", [S(s), I(n)] -> Ok(S(string.drop_end(s, n)))
+    "slice", [S(s), I(i), I(n)] -> Ok(S(string.slice(s, i, n)))
+    "byte_slice", [S(s), I(i), I(n)] -> Ok(wrapped(string.byte_slice(s, i, n), S))
+    "less_than", [S(a), S(b)] -> Ok(boolean(string.compare(a, b) == order.Lt))
+    "starts_with", [S(a), S(b)] -> Ok(boolean(string.starts_with(a, b)))
+    "ends_with", [S(a), S(b)] -> Ok(boolean(string.ends_with(a, b)))
+    "find", [S(a), S(b)] -> Ok(wrapped(string.find(a, b), I))
+    "split", [S(a), S(b)] -> Ok(pack(list.map(string.split(a, b), S), Box(0, [])))
+    _, _ -> Error(Unsupported)
+  }
+}
+
+fn buffers(op: String, xs: List(Value)) -> Result(Value, Failure) {
+  case op, xs {
+    "from_string", [S(s)] -> Ok(Buffer(bytes.from_string(s)))
+    "from_list", [items] -> {
+      let ns = list.map(unpack(items, []), fn(x) { case x { I(n) -> n _ -> -1 } })
+      Ok(wrapped(bytes.from_list(ns), Buffer))
+    }
+    "to_string", [Buffer(b)] -> Ok(wrapped(bytes.to_string(b), S))
+    "length", [Buffer(b)] -> Ok(I(bytes.length(b)))
+    "get", [Buffer(b), I(i)] -> Ok(wrapped(bytes.get(b, i), I))
+    "get_or", [Buffer(b), I(i), I(n)] -> Ok(I(bytes.get_or(b, i, n)))
+    "skip_ascii_word", [Buffer(b), I(i)] -> Ok(I(bytes.skip_ascii_word(b, i)))
+    "skip_ascii_line", [Buffer(b), I(i)] -> Ok(I(bytes.skip_ascii_line(b, i)))
+    "skip_spaces", [Buffer(b), I(i)] -> Ok(I(bytes.skip_spaces(b, i)))
+    "slice", [Buffer(b), I(i), I(n)] -> Ok(wrapped(bytes.slice(b, i, n), Buffer))
+    "decode", [Buffer(b), I(i)] -> Ok(wrapped(bytes.decode(b, i), fn(r) {
+      case r { bytes.Rune(n, size) -> Box(0, [I(n), I(size)]) }
+    }))
+    _, _ -> Error(Unsupported)
+  }
+}
+
+fn collections(name: String, xs: List(Value)) -> Result(Value, Failure) {
+  case name, xs {
+    "flint/array.array_new", [I(n), item] -> Ok(Items(array.new(n, item)))
+    "flint/array.array_length", [Items(a)] -> Ok(I(array.length(a)))
+    "flint/array.array_get", [Items(a), I(i)] -> Ok(wrapped(array.get(a, i), fn(v) { v }))
+    "array_get_tag$", [Items(a), I(i)] -> Ok(boolean(i < 0 || i >= array.length(a)))
+    "array_get_scalar$", [Items(a), I(i)] -> Ok(result.unwrap(array.get(a, i), I(0)))
+    "flint/array.array_set", [Items(a), I(i), x] -> Ok(wrapped(array.set(a, i, x), Items))
+    "flint/array.array_set_or_keep", [Items(a), I(i), x] -> Ok(Items(array.set_or_keep(a, i, x)))
+    "flint/list.restore", [prefix, tail] -> Ok(pack(list.reverse(unpack(prefix, [])), tail))
+    "flint/list.list_push", [dest, input, I(mask)] -> {
+      let before = case dest { Destination(items) -> items _ -> [] }
+      Ok(Destination(selected(input, mask, before)))
+    }
+    "equal$", [a, b, _] -> Ok(boolean(equal([#(a, b)])))
+    "hash$", [a, _] -> Ok(I(hash(a)))
+    "flint/dict.champ_slot", [I(h), I(shift)] -> {
+      let n = int.bitwise_and(int.bitwise_shift_right(h, shift), 15)
+      let i = n % 2 * 8 + n / 2 % 2 * 4 + n / 4 % 2 * 2 + n / 8
+      Ok(I(int.bitwise_shift_left(1, i)))
+    }
+    "flint/dict.champ_at", [Branch(nodes, _), I(slot)] -> Ok(result.unwrap(dict.get(nodes, slot), Box(0, [])))
+    "flint/dict.champ_put", [node, I(slot), child] -> {
+      let #(nodes, mask) = case node { Branch(d, m) -> #(d, m) _ -> #(dict.new(), 0) }
+      let others = int.bitwise_and(mask, int.bitwise_not(slot))
+      case child {
+        Entry(_, _, _, _) if mask != 0 && others == 0 -> Ok(child)
+        Box(0, _) -> case others {
+          0 -> Ok(child)
+          _ -> case dict.get(nodes, others) {
+            Ok(Entry(_, _, _, _) as only) -> Ok(only)
+            _ -> Ok(Branch(dict.delete(nodes, slot), others))
+          }
+        }
+        _ -> Ok(Branch(dict.insert(nodes, slot, child), others + slot))
+      }
+    }
+    _, _ -> Error(Unsupported)
+  }
+}
+
+fn selected(items: Value, mask: Int, acc: List(Value)) -> List(Value) {
+  case mask, items {
+    0, _ -> acc
+    _, Box(1, [x, rest]) -> selected(rest, mask / 2, case mask % 2 { 0 -> acc _ -> [x, ..acc] })
+    _, _ -> acc
+  }
+}
+
+// A full-hash collision is an unordered bucket. Compare keys even when
+// their hashes agree; insertion order is not part of Dict equality.
+fn lookup(bucket: Value, key: Value) -> Result(Value, Nil) {
+  case bucket {
+    Entry(_, k, v, rest) -> case equal([#(k, key)]) { True -> Ok(v) False -> lookup(rest, key) }
+    _ -> Error(Nil)
+  }
+}
+
+fn bucket_equal(a: Value, b: Value, remaining: Value) -> Bool {
+  case a, remaining {
+    Box(0, []), Box(0, []) -> True
+    Entry(_, key, value, tail), Entry(_, _, _, rest) -> case lookup(b, key) {
+      Ok(other) -> case equal([#(value, other)]) { True -> bucket_equal(tail, b, rest) False -> False }
+      Error(_) -> False
+    }
+    _, _ -> False
+  }
+}
+
+fn equal(pairs: List(#(Value, Value))) -> Bool {
+  case pairs {
+    [] -> True
+    [#(a, b), ..rest] -> case a, b {
+      I(x), I(y) if x == y -> equal(rest)
+      F(x), F(y) if x == y -> equal(rest)
+      S(x), S(y) if x == y -> equal(rest)
+      Buffer(x), Buffer(y) if x == y -> equal(rest)
+      Bits(x), Bits(y) if x == y -> equal(rest)
+      Box(x, xs), Box(y, ys) if x == y -> equal(list.append(list.zip(xs, ys), rest))
+      Entry(x, _, _, _), Entry(y, _, _, _) if x == y -> case bucket_equal(a, b, b) {
+        True -> equal(rest) False -> False
+      }
+      Branch(xs, m), Branch(ys, n) if m == n -> {
+        let more = dict.fold(xs, rest, fn(acc, slot, value) {
+          [#(value, result.unwrap(dict.get(ys, slot), Box(0, []))), ..acc]
+        })
+        equal(more)
+      }
+      _, _ -> False
+    }
+  }
+}
+
+// Match runtime.c's FNV step modulo 2^64 without overflowing Flint's Int.
+// The multiplier is 2^40 + 435. Keep the carry from the low half.
+fn mix(acc: Int, part: Int) -> Int {
+  let x = int.bitwise_exclusive_or(acc, part)
+  let low = int.bitwise_and(x, 4294967295)
+  let product = low * 435
+  let high = int.bitwise_shift_right(x, 32) * 435 + low * 256 + product / 4294967296
+  int.bitwise_or(int.bitwise_shift_left(high, 32), int.bitwise_and(product, 4294967295))
+}
+
+fn hash_bytes(data: bytes.Bytes, i: Int, acc: Int) -> Int {
+  case bytes.get(data, i) {
+    Ok(n) -> hash_bytes(data, i + 1, mix(acc, n))
+    _ -> acc
+  }
+}
+
+fn hash_bits(b: bit_array.BitArray, acc: Int) -> Int {
+  case b {
+    <<x, rest:bits>> -> hash_bits(rest, mix(acc, x))
+    <<>> -> acc
+    _ -> {
+      let n = bit_array.bit_size(b)
+      let assert <<x:size(n)>> = b
+      mix(acc, x)
+    }
+  }
+}
+
+fn hash_fields(pending: List(Value), acc: Int) -> Int {
+  case pending {
+    [] -> acc
+    [Box(tag, fields), ..rest] -> hash_fields(list.append(fields, rest), mix(acc, tag))
+    [Bits(b), ..rest] -> hash_fields(rest, mix(acc, hash_bits(b, bit_array.bit_size(b))))
+    [x, ..rest] -> hash_fields(rest, mix(acc, hash(x)))
+  }
+}
+
+fn hash(item: Value) -> Int {
+  case item {
+    I(x) -> x
+    S(x) -> string.hash(x)
+    F(x) -> case x == 0.0 { True -> 0 False -> case <<x:float>> { <<bits:64>> -> bits _ -> 0 } }
+    Buffer(x) -> hash_bytes(x, 0, -3750763034362895579)
+    Bits(_) | Box(_, _) -> hash_fields([item], 0)
+    Branch(_, mask) -> mask
+    Entry(h, _, _, _) -> h
+    _ -> 0
+  }
+}
+
+fn display(v: Value, layout: inspection.Layout, parents: List(inspection.Layout), depth: Int) -> String {
+  case depth {
+    0 -> "..."
+    _ -> case layout, v {
+      inspection.Scalar("S"), S(s) -> string.inspect(s)
+      inspection.Scalar("I"), I(n) -> int.to_string(n)
+      inspection.Scalar("B"), I(n) -> case n { 0 -> "False" _ -> "True" }
+      inspection.Scalar("N"), _ -> "Nil"
+      inspection.Scalar("G"), F(n) -> string.inspect(n)
+      inspection.Scalar("Q"), Bits(bits) -> bit_array.inspect(bits)
+      inspection.Function(arity), _ -> {
+        let names = list.index_map(list.repeat(Nil, arity), fn(_, i) {
+          case i < 26 { True -> string.slice("abcdefghijklmnopqrstuvwxyz", i, 1) False -> "arg" <> int.to_string(i) }
+        })
+        "//fn(" <> string.join(names, ", ") <> ") { ... }"
+      }
+      inspection.Sequence(child), _ -> {
+        let items = unpack(v, [])
+        case child {
+          inspection.Scalar("I") -> string.inspect(list.map(items, fn(x) { case x { I(n) -> n _ -> 0 } }))
+          _ -> "[" <> string.join(list.map(items, fn(x) { display(x, child, parents, depth - 1) }), ", ") <> "]"
+        }
+      }
+      inspection.Data(variants), Box(tag, xs) -> case list.drop(variants, tag) {
+        [inspection.Variant(name, []), .._] -> name
+        [inspection.Variant(name, fields), .._] -> name <> show_fields(fields, xs, [layout, ..parents], depth)
+        _ -> "<opaque>"
+      }
+      inspection.Tuple(fields), Box(_, xs) -> "#" <> show_fields(fields, xs, parents, depth)
+      inspection.Ref(n), _ -> case list.drop(parents, n) {
+        [parent, ..rest] -> display(v, parent, rest, depth)
+        [] -> "<opaque>"
+      }
+      _, _ -> "<opaque>"
+    }
+  }
+}
+
+fn show_fields(fields: List(inspection.Field), values: List(Value), parents: List(inspection.Layout), depth: Int) -> String {
+  let parts = list.map(list.zip(fields, values), fn(pair) {
+    case pair { #(inspection.Field(label, layout), value) -> {
+      let prefix = case label { "" -> "" _ -> label <> ": " }
+      prefix <> display(value, layout, parents, depth - 1)
+    } }
+  })
+  "(" <> string.join(parts, ", ") <> ")"
+}
+
+// literal.fl encodes the unit in the low nine bits. Convert once before
+// using the host's bit syntax, whose default unit is one bit.
+fn width(size: Int, flags: Int) -> Int {
+  let unit = flags % 512
+  case size < 0 || size > 9223372036854775807 / unit { True -> -1 False -> size * unit }
+}
+
+fn encoded(s: String, flags: Int) -> bit_array.BitArray {
+  case flags / 512 {
+    4 -> <<s:utf16>> 5 -> <<s:utf16-little>>
+    8 -> <<s:utf32>> 9 -> <<s:utf32-little>>
+    _ -> <<s:utf8>>
+  }
+}
+
+fn segment(value: Value, rest: bit_array.BitArray) -> Value {
+  Box(0, [Box(0, [value, Bits(rest)])])
+}
+
+fn point(cp: bit_array.UtfCodepoint, rest: bit_array.BitArray) -> Value {
+  segment(Box(0, [I(bit_array.utf_codepoint_to_int(cp))]), rest)
+}
+
+fn read_bits(op: String, input: bit_array.BitArray, size: Int, flags: Int) -> Value {
+  let n = width(size, flags)
+  case op, flags / 512, input {
+    "read_int", 0, <<x:size(n), r:bits>> -> segment(I(x), r)
+    "read_int", 1, <<x:size(n)-little, r:bits>> -> segment(I(x), r)
+    "read_int", 2, <<x:size(n)-signed, r:bits>> -> segment(I(x), r)
+    "read_int", 3, <<x:size(n)-signed-little, r:bits>> -> segment(I(x), r)
+    "read_float", 0, <<x:float-size(n), r:bits>> -> segment(F(x), r)
+    "read_float", 1, <<x:float-size(n)-little, r:bits>> -> segment(F(x), r)
+    "read_codepoint", 0, <<x:utf8_codepoint, r:bits>> -> point(x, r)
+    "read_codepoint", 4, <<x:utf16_codepoint, r:bits>> -> point(x, r)
+    "read_codepoint", 5, <<x:utf16_codepoint-little, r:bits>> -> point(x, r)
+    "read_codepoint", 8, <<x:utf32_codepoint, r:bits>> -> point(x, r)
+    "read_codepoint", 9, <<x:utf32_codepoint-little, r:bits>> -> point(x, r)
+    "read_bits", _, _ if size == -1 -> case flags % 512 == 8 && bit_array.bit_size(input) % 8 != 0 {
+      True -> Box(1, [I(0)]) False -> segment(Bits(input), <<>>)
+    }
+    "read_bits", _, <<x:bits-size(n), r:bits>> -> segment(Bits(x), r)
+    _, _, _ -> Box(1, [I(0)])
+  }
+}
+
+fn bits(op: String, xs: List(Value)) -> Result(Value, Failure) {
+  case op, xs {
+    "empty", [] -> Ok(Bits(<<>>))
+    "from_string", [S(s)] -> Ok(Bits(bit_array.from_string(s)))
+    "to_string", [Bits(b)] -> Ok(wrapped(bit_array.to_string(b), S))
+    "bit_size", [Bits(b)] -> Ok(I(bit_array.bit_size(b)))
+    "byte_size", [Bits(b)] -> Ok(I(bit_array.byte_size(b)))
+    "inspect", [Bits(b)] -> Ok(S(bit_array.inspect(b)))
+    "slice", [Bits(b), I(i), I(n)] -> Ok(wrapped(bit_array.slice(b, i, n), Bits))
+    "concat", [items] -> Ok(Bits(bit_array.concat(list.map(unpack(items, []), fn(v) { case v { Bits(b) -> b _ -> <<>> } }))))
+    "starts_with", [Bits(b), Bits(prefix)] -> Ok(boolean(bit_array.starts_with(b, prefix)))
+    "push_string", [Bits(b), S(s), _, I(flags)] -> Ok(Bits(bit_array.append(b, encoded(s, flags))))
+    "push_codepoint", [Bits(b), Box(0, [I(n)]), _, I(flags)] -> case bit_array.utf_codepoint(n) {
+      Ok(cp) -> Ok(Bits(bit_array.append(b, encoded(string.from_utf_codepoints([cp]), flags))))
+      _ -> Error(Unsupported)
+    }
+    "push_int", [Bits(b), I(value), I(size), I(flags)] -> {
+      let n = width(size, flags)
+      let part = case flags / 512 % 2 { 0 -> <<value:size(n)>> _ -> <<value:size(n)-little>> }
+      Ok(Bits(bit_array.append(b, part)))
+    }
+    "push_float", [Bits(b), F(value), I(size), I(flags)] -> {
+      let n = width(size, flags)
+      let part = case flags / 512 % 2 { 0 -> <<value:float-size(n)>> _ -> <<value:float-size(n)-little>> }
+      Ok(Bits(bit_array.append(b, part)))
+    }
+    "push_bits", [Bits(b), Bits(value), I(size), I(flags)] -> case size {
+      -1 -> Ok(Bits(bit_array.append(b, value)))
+      _ -> Ok(Bits(<<b:bits, value:bits-size(width(size, flags))>>))
+    }
+    "tail_at", [Bits(b), I(i)] -> case b { <<_:size(i), r:bits>> -> Ok(Bits(r)) _ -> Error(Unsupported) }
+    "int_at", [Bits(b), I(i), I(n), I(flags)] -> case b {
+      <<_:size(i), rest:bits>> -> case read_bits("read_int", rest, n, flags / 512 * 512 + 1) {
+        Box(0, [Box(0, [value, _])]) -> Ok(value)
+        _ -> Error(Unsupported)
+      }
+      _ -> Error(Unsupported)
+    }
+    "read_string", [Bits(b), S(s), I(flags)] -> {
+      let prefix = encoded(s, flags)
+      let n = bit_array.bit_size(prefix)
+      case b {
+        <<x:bits-size(n), rest:bits>> if x == prefix -> Ok(Box(0, [Bits(rest)]))
+        _ -> Ok(Box(1, [I(0)]))
+      }
+    }
+    "read_" <> _, [Bits(b), I(size), I(flags)] -> Ok(read_bits(op, b, size, flags))
+    _, _ -> Error(Unsupported)
+  }
+}

@@ -1,0 +1,69 @@
+import flint/io
+import flint/list
+import flint/process
+import flint/string
+
+// The original --build spelling and the project CLI share the same driver.
+// Stop parsing at run's separator: even an empty argument is significant.
+pub type Options { Options(timed: Bool, cross: Bool, lib: Bool, header: Bool, stdio: Bool, release: Bool) }
+
+pub fn defaults() -> Options { Options(False, False, False, False, False, False) }
+
+pub fn help(command: String) -> String {
+  let args = case command {
+    "new" -> " <path> [--bin|--lib] [--name <name>] [--vcs git|none]"
+    "init" -> " [path] [--bin|--lib] [--name <name>] [--vcs git|none]"
+    "fmt" -> " [--check]"
+    "build" -> " [--release] [--target " <> process.host_target() <> "|aarch64-linux-musl] [--lib [--header]] [--timings]"
+    "run" -> " [--release] [-- args...]"
+    "watch" -> " [--stdio] [--lib [--header]]"
+    "editor" | "check" -> " [--lib]"
+    "" -> "<command> [options]\n\n  new init fmt check build run clean watch editor lsp interpret core owned\n  --serial --parallel --tokens --tree --llvm\n\nUse 'front <command> --help' for usage or 'front --version' for the compiler version."
+    _ -> ""
+  }
+  "usage: flint " <> command <> args
+}
+
+@native_only pub fn usage(command: String) -> Int { io.println_error(help(command)) 2 }
+
+@native_only pub fn invalid(command: String, flags: List(String)) -> Int {
+  io.println_error(help(command))
+  case flags { [] -> Nil _ -> io.println_error("invalid arguments: " <> string.join(flags, " ")) }
+  2
+}
+
+pub fn options(command: String, flags: List(String)) -> Result(Options, Nil) {
+  let allowed = case command {
+    "build" -> ["--release", "--lib", "--header", "--timings", "--target"]
+    "watch" -> ["--stdio", "--lib", "--header"]
+    "editor" | "check" -> ["--lib"]
+    _ -> []
+  }
+  parse(flags, allowed, [], "")
+}
+
+fn parse(flags: List(String), allowed: List(String), seen: List(String), target: String) -> Result(Options, Nil) {
+  let has = fn(flag) { list.any(seen, fn(x) { x == flag }) }
+  case flags {
+    [] -> {
+      let lib = has("--lib")
+      let header = has("--header")
+      let cross = target == "aarch64-linux-musl"
+      case header && !lib || { cross && { !has("--release") || lib } } {
+        True -> Error(Nil)
+        False -> Ok(Options(has("--timings"), cross, lib, header, has("--stdio"), has("--release")))
+      }
+    }
+    [flag, ..rest] -> case !has(flag) && list.any(allowed, fn(x) { x == flag }) {
+      False -> Error(Nil)
+      True -> case flag, rest {
+        "--target", [value, ..more] -> case value == process.host_target() || value == "aarch64-linux-musl" {
+          True -> parse(more, allowed, [flag, ..seen], value)
+          False -> Error(Nil)
+        }
+        "--target", [] -> Error(Nil)
+        _, _ -> parse(rest, allowed, [flag, ..seen], target)
+      }
+    }
+  }
+}

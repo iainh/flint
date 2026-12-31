@@ -254,8 +254,14 @@ fn term(w: writer.Writer, e: core.Expr) -> writer.Writer {
         core.Match(value, arms) -> list.fold(arms, term(start(w, "match", loc, ""), value), fn(acc, a) {
           case a { core.Arm(p, body) -> pat(acc, p) |> term(body) }
         })
-        // program prints Core before live.fl adds ownership.
-        _ -> start(w, "owned", loc, "")
+        core.Copy(name) -> start(w, "copy", loc, name)
+        core.Borrow(name) -> start(w, "borrow", loc, name)
+        core.Drop(xs, body) -> list.fold(xs, start(w, "drop", loc, ""), term) |> term(body)
+        core.Closure(xs, params, body) -> {
+          let captures = list.fold(xs, start(w, "closure", loc, ""), term)
+          list.fold(params, captures, core_param) |> term(body)
+        }
+        core.Let(_, _, _) -> block(w, e, 0)
       }
       close(ty(out, t))
     }

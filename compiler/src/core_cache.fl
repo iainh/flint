@@ -1,0 +1,223 @@
+import core
+import dump
+import flint/bytes
+import flint/int
+import flint/list
+import flint/result
+import flint/string
+import syntax
+
+// Checked lets have their body's type, so dump.program retains every field.
+// Require an end marker even for an empty program: a file cut exactly between
+// two functions must not be accepted as a smaller program.
+pub fn encode(fs: List(core.Fun)) -> String {
+  "CORE1\n" <> dump.program(fs) <> "!"
+}
+
+type Item {
+  Ty(core.Ty)
+  Param(core.Param)
+  Pat(core.Pat)
+  Expr(core.Expr)
+  Fun(core.Fun)
+}
+
+// Children arrive in reverse order, with the type of an expression first.
+type Frame { Frame(String, syntax.Loc, String, Int, List(Item)) }
+
+pub fn decode(text: String, delta: Int) -> Result(List(core.Fun), Nil) {
+  case string.starts_with(text, "CORE1\n") {
+    True -> read(bytes.from_string(text), 6, [], [], delta)
+    False -> Error(Nil)
+  }
+}
+
+fn slice(data: bytes.Bytes, start: Int, end: Int) -> Result(String, Nil) {
+  result.try(bytes.slice(data, start, end - start), bytes.to_string)
+}
+
+fn number(s: String) -> Result(Int, Nil) {
+  use n <- result.try(int.parse(s))
+  case int.to_string(n) == s { True -> Ok(n) False -> Error(Nil) }
+}
+
+fn field(data: bytes.Bytes, start: Int, separator: Int) -> Result(#(Int, Int), Nil) {
+  let end = bytes.skip_ascii_word(data, start)
+  case end - start <= 10 && bytes.get_or(data, end, -1) == separator {
+    False -> Error(Nil)
+    True -> {
+      use text <- result.try(slice(data, start, end))
+      use n <- result.try(number(text))
+      case n >= 0 && n <= 0xffffffff {
+        True -> Ok(#(n, end + 1))
+        False -> Error(Nil)
+      }
+    }
+  }
+}
+
+fn open(data: bytes.Bytes, start: Int, depth: Int) -> Result(#(Frame, Int), Nil) {
+  let end = bytes.skip_ascii_word(data, start)
+  case depth > 512 || end == start || bytes.get_or(data, end, -1) != 32 {
+    True -> Error(Nil)
+    False -> {
+      use tag <- result.try(slice(data, start, end))
+      use row <- result.try(field(data, end + 1, 32))
+      let #(line, i) = row
+      use col <- result.try(field(data, i, 32))
+      let #(column, j) = col
+      use size <- result.try(field(data, j, 58))
+      let #(length, k) = size
+      case bytes.get_or(data, k + length, -1) {
+        10 -> {
+          use value <- result.try(slice(data, k, k + length))
+          Ok(#(Frame(tag, syntax.position(line, column), value, depth, []), k + length + 1))
+        }
+        _ -> Error(Nil)
+      }
+    }
+  }
+}
+
+// Keep the stack on the heap. Bound the nesting seen by subsequent passes,
+// except along the body edge of a let, which they traverse by tail calls.
+fn read(data: bytes.Bytes, i: Int, stack: List(Frame), fs: List(core.Fun), delta: Int) -> Result(List(core.Fun), Nil) {
+  case bytes.get_or(data, i, -1) {
+    33 -> case stack, i + 1 == bytes.length(data) {
+      [], True -> Ok(list.reverse(fs))
+      _, _ -> Error(Nil)
+    }
+    46 -> case stack, bytes.get_or(data, i + 1, -1) {
+      [frame, ..rest], 10 -> case close(frame) {
+        Error(_) -> Error(Nil)
+        Ok(Fun(f)) -> case rest {
+          [] -> read(data, i + 2, [], [f, ..fs], delta)
+          _ -> Error(Nil)
+        }
+        Ok(item) -> case rest {
+          [Frame(tag, at, s, d, xs), ..tail] -> read(data, i + 2, [Frame(tag, at, s, d, [item, ..xs]), ..tail], fs, delta)
+          [] -> Error(Nil)
+        }
+      }
+      _, _ -> Error(Nil)
+    }
+    _ -> {
+      let depth = case stack {
+        [] -> 0
+        [Frame("let", _, _, d, [Expr(_)]), .._] -> d
+        [Frame(_, _, _, d, _), .._] -> d + 1
+      }
+      case open(data, i, depth) {
+        Ok(#(Frame(tag, loc, value, d, xs) as frame, next)) -> {
+          let row = syntax.line(loc)
+          case delta == 0 || row == 0 {
+            True -> read(data, next, [frame, ..stack], fs, delta)
+            False -> case row + delta > 0 && row + delta <= 0xffffffff {
+              False -> Error(Nil)
+              True -> {
+                let moved = Frame(tag, syntax.position(row + delta, syntax.column(loc)), value, d, xs)
+                read(data, next, [moved, ..stack], fs, delta)
+              }
+            }
+          }
+        }
+        Error(_) -> Error(Nil)
+      }
+    }
+  }
+}
+
+fn types(xs: List(Item)) -> Result(List(core.Ty), Nil) {
+  list.try_map(list.reverse(xs), fn(x) { case x { Ty(t) -> Ok(t) _ -> Error(Nil) } })
+}
+
+fn params(xs: List(Item)) -> Result(List(core.Param), Nil) {
+  list.try_map(list.reverse(xs), fn(x) { case x { Param(p) -> Ok(p) _ -> Error(Nil) } })
+}
+
+fn expressions(xs: List(Item)) -> Result(List(core.Expr), Nil) {
+  list.try_map(list.reverse(xs), fn(x) { case x { Expr(e) -> Ok(e) _ -> Error(Nil) } })
+}
+
+fn close(frame: Frame) -> Result(Item, Nil) {
+  let Frame(tag, at, s, _, xs) = frame
+  case tag, at, xs {
+    "fn", 0, [Expr(body), Ty(t), ..args] -> {
+      use ps <- result.try(params(args))
+      Ok(Fun(core.Fun(s, ps, t, body)))
+    }
+    "param", 0, [Ty(t)] -> Ok(Param(core.Param(s, t)))
+    "type", 0, _ -> {
+      use args <- result.try(types(xs))
+      Ok(Ty(core.Con(s, args)))
+    }
+    "var", 0, [] -> Ok(Ty(core.Var(s)))
+    "callback", 0, [Ty(out), ..args] if s == "" -> {
+      use ts <- result.try(types(args))
+      Ok(Ty(core.Fn(ts, out)))
+    }
+    "bind", 0, [Ty(t)] -> Ok(Pat(core.Bind(s, t)))
+    "exact", 0, [] -> result.map(number(s), fn(n) { Pat(core.Exact(n)) })
+    "float", 0, [] -> result.map(number(s), fn(n) { Pat(core.Floating(n)) })
+    "literal", 0, [] -> Ok(Pat(core.Literal(s)))
+    "prefix", 0, [Pat(core.Bind(name, core.Con("String", [])))] -> Ok(Pat(core.Prefix(s, name)))
+    "alias", 0, [Pat(alias), Pat(inner)] if s == "" -> Ok(Pat(core.Alias(inner, alias)))
+    "tag", 0, _ -> {
+      use n <- result.try(number(s))
+      use ps <- result.try(list.try_map(list.reverse(xs), fn(x) { case x { Pat(p) -> Ok(p) _ -> Error(Nil) } }))
+      Ok(Pat(core.Tag(n, ps)))
+    }
+    _, _, [Ty(t), ..children] -> {
+      use node <- result.try(term(tag, s, t, children))
+      Ok(Expr(core.Expr(at, t, node)))
+    }
+    _, _, _ -> Error(Nil)
+  }
+}
+
+fn arms(xs: List(Item), acc: List(core.Arm)) -> Result(core.Node, Nil) {
+  case xs {
+    [Expr(body), Pat(p), ..rest] -> arms(rest, [core.Arm(p, body), ..acc])
+    [Expr(value)] -> Ok(core.Match(value, acc))
+    _ -> Error(Nil)
+  }
+}
+
+fn term(tag: String, s: String, t: core.Ty, xs: List(Item)) -> Result(core.Node, Nil) {
+  case tag, xs {
+    "constant", [] -> result.map(number(s), fn(n) { core.Number(n) })
+    "literal", [] -> Ok(core.Text(s))
+    "local", [] -> Ok(core.Local(s))
+    "global", [] -> Ok(core.Global(s))
+    "call", _ -> result.map(expressions(xs), fn(args) { core.Direct(s, args) })
+    "apply", _ if s == "" -> case expressions(xs) {
+      Ok([f, ..args]) -> Ok(core.Apply(f, args))
+      _ -> Error(Nil)
+    }
+    "make", _ -> {
+      use n <- result.try(number(s))
+      use args <- result.try(expressions(xs))
+      Ok(core.Make(n, args))
+    }
+    "binary", [Expr(b), Expr(a)] -> result.map(operator(s), fn(op) { core.Binary(op, a, b) })
+    "neg", [Expr(a)] if s == "" -> Ok(core.Neg(a))
+    "let", [Expr(body), Expr(value)] -> case t == core.ty(body) {
+      True -> Ok(core.Let(s, value, body))
+      False -> Error(Nil)
+    }
+    "lambda", [Expr(body), ..args] if s == "" -> result.map(params(args), fn(ps) { core.Lambda(ps, body) })
+    "match", _ if s == "" -> arms(xs, [])
+    _, _ -> Error(Nil)
+  }
+}
+
+fn operator(s: String) -> Result(syntax.Op, Nil) {
+  case s {
+    "eq" -> Ok(syntax.Eq) "ne" -> Ok(syntax.Ne) "lt" -> Ok(syntax.Lt) "le" -> Ok(syntax.Le)
+    "gt" -> Ok(syntax.Gt) "ge" -> Ok(syntax.Ge) "add" -> Ok(syntax.Add) "sub" -> Ok(syntax.Sub)
+    "mul" -> Ok(syntax.Mul) "div" -> Ok(syntax.Div) "rem" -> Ok(syntax.Rem)
+    "fadd" -> Ok(syntax.FAdd) "fsub" -> Ok(syntax.FSub) "fmul" -> Ok(syntax.FMul) "fdiv" -> Ok(syntax.FDiv)
+    "flt" -> Ok(syntax.FLt) "fle" -> Ok(syntax.FLe) "fgt" -> Ok(syntax.FGt) "fge" -> Ok(syntax.FGe)
+    _ -> Error(Nil)
+  }
+}

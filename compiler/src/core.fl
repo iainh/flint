@@ -23,7 +23,7 @@ pub type Node {
   // Only live.fl creates these, after verification. Local then moves its
   // owner, Copy retains it, and Drop releases names before its body runs.
   Copy(String)
-  // Only in callee position. The caller keeps the owner through the call.
+  // Callee or read-only byte operand. The owner survives the whole call.
   Borrow(String)
   Drop(List(Expr), Expr)
   Closure(List(Expr), List(Param), Expr)

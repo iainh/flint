@@ -13,6 +13,17 @@ pub type Output { Output(Int, bytes.Bytes, bytes.Bytes) }
 @native_only @no_suspend
 pub fn run(program: String, args: List(String)) -> Result(Output, String) {}
 
+// Replace this process, inheriting its streams. The basename becomes argv[0].
+// Only a failed exec returns. The path is literal and never searched on PATH.
+@native_only @no_suspend
+pub fn exec(path: String, args: List(String)) -> Result(Nil, String) {}
+
+@native_only @no_suspend
+pub fn sleep_ms(milliseconds: Int) -> Nil {}
+
+@no_suspend
+pub fn host_target() -> String {}
+
 // Only differences between readings are meaningful.
 @native_only @no_suspend
 pub fn monotonic_ns() -> Int {}

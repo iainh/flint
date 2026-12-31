@@ -54,6 +54,7 @@ fn visit(roots: List(syntax.Module), stack: List(Frame), index: Dict(String, Sta
   case stack {
     [] -> case roots {
       [] -> Ok(Nil)
+      [syntax.Module("flint/task", _, _, _, _), ..] -> Error(source_error("flint/task", 1, 1, "flint/task is compiler-owned"))
       [syntax.Module(name, imports, _, _, _), ..rest] -> case dict.get(index, name) {
         Ok(Done) -> visit(rest, [], index)
         _ -> visit(rest, [Frame(name, imports)], dict.insert(index, name, Visiting))
@@ -207,7 +208,7 @@ fn project(field: String, value: String, name: String, version: Bool) -> Result(
           "name" -> case name {
             "" -> {
               let id = part(value, 1, end)
-              case allowed(id, 0, Project) {
+              case valid_project_name(id) {
                 True -> Ok(Draft(id, version, []))
                 False -> Error("invalid project name")
               }
@@ -298,6 +299,8 @@ fn between(c: Int, low: Int, high: Int) -> Bool {
   case c < low { True -> False False -> c <= high }
 }
 
+pub fn valid_project_name(name: String) -> Bool { allowed(name, 0, Project) }
+
 // src/project.zig, validProjectName and the ASCII allowlists. Headers may
 // contain spaces and slashes; linker names must remain single library names.
 fn allowed(text: String, i: Int, kind: Kind) -> Bool {
@@ -342,7 +345,7 @@ fn finished(text: String, start: Int) -> Bool {
 }
 
 fn at(text: String, i: Int) -> Int {
-  case bytes.get(bytes.from_string(text), i) { Ok(c) -> c Error(_) -> -1 }
+  bytes.get_or(bytes.from_string(text), i, -1)
 }
 
 fn part(text: String, start: Int, end: Int) -> String {

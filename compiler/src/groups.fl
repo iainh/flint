@@ -1,5 +1,6 @@
 import flint/dict
 import flint/list
+import flint/result
 import flint/set
 import flint/string
 import headers
@@ -108,7 +109,26 @@ fn function_name(f: syntax.Function) -> String {
   case f { syntax.Function(_, n, _, _, _, _, _) -> n }
 }
 
-pub fn order(items: List(syntax.Function), scope: headers.Scope) -> List(List(syntax.Function)) {
+// As in specialize.zig's exprAs, bound the active chain of unsolved
+// signatures, not the number of declarations. A known signature ends a
+// lookup; a back edge uses the group's provisional signature.
+fn dependency(graph: Dict(String, List(String)), functions: Dict(String, syntax.Function), scope: headers.Scope, seen: Set(String), name: String, depth: Int) -> Result(Set(String), String) {
+  case set.contains(seen, name), dict.get(functions, name) {
+    False, Ok(syntax.Function(at, _, _, _, ps, ret, _)) -> {
+      let unknown = ret == syntax.Inferred || list.any(ps, fn(p) { p.annotation == syntax.Inferred })
+      case unknown, depth >= 512 {
+        False, _ -> Ok(seen)
+        True, True -> Error(headers.issue(scope, at, "type inference too deep"))
+        True, False -> list.try_fold(adjacent(graph, name), set.insert(seen, name), fn(acc, child) {
+          dependency(graph, functions, scope, acc, child, depth + 1)
+        })
+      }
+    }
+    _, _ -> Ok(seen)
+  }
+}
+
+pub fn order(items: List(syntax.Function), scope: headers.Scope) -> Result(List(List(syntax.Function)), String) {
   // A selection on a local constant depends on its inferred type. Don't
   // introduce an edge for a module alias with the same spelling.
   let all = list.fold(items, set.new(), fn(acc, f) {
@@ -133,6 +153,12 @@ pub fn order(items: List(syntax.Function), scope: headers.Scope) -> List(List(sy
     } } }
   })
   case graph { Graph(forward, back) -> {
+    use _ <- result.try(case list.length(items) > 512 {
+      False -> Ok(set.new())
+      True -> list.try_fold(items, set.new(), fn(seen, item) {
+        dependency(forward, functions, scope, seen, function_name(item), 0)
+      })
+    })
     let start = Walk(set.new(), [])
     let pass = list.map_reduce(items, start, function_name, fn(w, n) { visit(forward, w, n) })
     case pass { Walk(_, roots) -> {
@@ -145,7 +171,7 @@ pub fn order(items: List(syntax.Function), scope: headers.Scope) -> List(List(sy
           }
         } }
       })
-      case groups { Groups(_, result) -> result }
+      case groups { Groups(_, ordered) -> Ok(ordered) }
     } }
   } }
 }

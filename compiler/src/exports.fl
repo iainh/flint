@@ -1,0 +1,234 @@
+import core
+import flint/bytes
+import flint/dict
+import flint/int
+import flint/list
+import flint/result
+import flint/set
+import flint/string
+import headers
+import llvm
+import syntax
+import verify
+
+// Keep C spelling out of the internal ABI. Each external alias points at
+// the checked function in the same LLVM module, even for non-ASCII paths.
+pub type Api { Api(String, String, String) }
+type Context { Plain Managed(core.Ty, Bool, Bool) }
+type State { State(Set(String), Context, List(Api)) }
+
+// A managed call holds a worker permit, unlike a plain scalar adapter.
+// The factory's inferred result is available before contract checking.
+pub fn permits(modules: List(syntax.Module), functions: Dict(String, core.Fun)) -> Bool {
+  list.any(modules, fn(m) {
+    let syntax.Module(owner, _, _, items, _) = m
+    list.any(items, fn(item) { case item {
+      syntax.Function(_, n, _, syntax.Attributes(_, _, syntax.Exported(_), _), _, _, _) ->
+        case dict.get(functions, headers.qualify(owner, n)) {
+          Ok(core.Fun(_, _, core.Con(name, []), _)) -> !list.contains(["Int", "Bool", "Nil", "Float"], name)
+          _ -> True
+        }
+      _ -> False
+    } })
+  })
+}
+
+fn word(data: bytes.Bytes, i: Int) -> Bool {
+  let c = bytes.get_or(data, i, -1)
+  case c {
+    -1 -> i > 0
+    _ -> case c >= 65 && c <= 90 || c >= 97 && c <= 122 || i > 0 && (c == 95 || c >= 48 && c <= 57) {
+      True -> word(data, i + 1)
+      False -> False
+    }
+  }
+}
+
+fn identifier(name: String, imports: Set(String)) -> Bool {
+  let keywords = "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while main bool true false int64_t"
+  word(bytes.from_string(name), 0) && !string.starts_with(name, "fl_")
+    && !list.contains(string.split(keywords, " "), name) && !set.contains(imports, name)
+}
+
+fn scalar(t: core.Ty) -> Result(String, String) {
+  case t {
+    core.Con("Int", []) -> Ok("int64_t")
+    core.Con("Bool", []) -> Ok("_Bool")
+    _ -> Error("C export parameters must be Int or Bool")
+  }
+}
+
+// Look up the resolved constructor, not the source spelling of a field.
+// An alias or a concrete argument of a generic record can be scalar too.
+fn record(t: core.Ty, modules: List(syntax.Module), index: headers.Index) -> Bool {
+  case t, index {
+    core.Con(id, args), headers.Index(_, values) -> list.any(modules, fn(m) {
+      let syntax.Module(owner, _, types, _, _) = m
+      list.any(types, fn(d) { case d {
+        syntax.Data(_, name, _, vars, [syntax.Variant(_, tag, [_, ..], _, _)], _) ->
+          case headers.qualify(owner, name) == id {
+            False -> False
+            True -> case dict.get(values, headers.qualify(owner, tag)) {
+              Ok(headers.Value(_, headers.Constructor(_, _), core.Fn(fields, _), _)) -> list.all(fields, fn(field) {
+                let concrete = case field { core.Var(v) -> result.unwrap(syntax.type_argument(vars, args, v), field) _ -> field }
+                case scalar(concrete) { Ok(_) -> True _ -> False }
+              })
+              _ -> False
+            }
+          }
+        _ -> False
+      } })
+    })
+    _, _ -> False
+  }
+}
+
+fn host(project: String) -> Api {
+  let declarations = string.replace("typedef struct $_runtime $_runtime;
+typedef struct $_context $_context;
+enum { $_ok, $_busy, $_closing, $_wrong_runtime, $_wrong_thread, $_failed };
+// Keep the runtime and code live through every dispatch, including refusals.
+// Close admission, stop dispatch, drain adapters and drop contexts before free.
+$_runtime *$_runtime_new(unsigned permits);
+void $_runtime_close($_runtime *);
+unsigned $_runtime_active($_runtime *);
+int $_runtime_free($_runtime *);
+// Drop once on the creating thread. A closed runtime still accepts cleanup.
+int $_context_drop($_runtime *, $_context *);
+// Checked calls write the output only on success. Readers borrow the context.
+", "$", project)
+  let wrappers = string.replace("$_runtime *$_runtime_new(unsigned n) { return ($_runtime *)fl_host_new(n); }
+void $_runtime_close($_runtime *r) { fl_host_close((FlHost *)r); }
+unsigned $_runtime_active($_runtime *r) { return fl_host_active((FlHost *)r); }
+int $_runtime_free($_runtime *r) { return fl_host_free((FlHost *)r); }
+int $_context_drop($_runtime *r, $_context *v) { return fl_host_drop((FlHost *)r, (FlContext *)v); }
+", "$", project)
+  Api(declarations, "#include \"host.h\"\n" <> declarations <> wrappers, "")
+}
+
+// The executable's C entry points share the word ABI with fl_main.
+// A polymorphic instance has a suffixed internal name and no fixed ABI.
+pub fn entry_points(modules: List(syntax.Module), functions: List(core.Fun)) -> String {
+  let names = set.from_list(list.map(functions, fn(f) { let core.Fun(id, _, _, _) = f id }))
+  string.concat(list.flat_map(modules, fn(m) { case m {
+    syntax.Module("main", _, _, items, _) -> list.filter_map(items, fn(f) { case f {
+      syntax.Function(_, name, True, _, ps, _, _) -> {
+        let id = "main." <> name
+        case name != "main" && set.contains(names, id) {
+          False -> Error(Nil)
+          True -> {
+            let types = string.join(list.map(ps, fn(_) { "i64" }), ", ")
+            Ok("\n@fl_main_" <> name <> " = alias i64 (" <> types <> "), ptr " <> llvm.symbol(id) <> "\n")
+          }
+        }
+      }
+      _ -> Error(Nil)
+    } })
+    _ -> []
+  } }))
+}
+
+fn adapter(id: String, symbol: String, args: List(core.Param), prototype: String, body: String) -> Api {
+  let words = case args { [] -> "void" _ -> string.join(list.map(args, fn(_) { "int64_t" }), ", ") }
+  let types = string.join(list.map(args, fn(_) { "i64" }), ", ")
+  let alias = "\n@" <> symbol <> " = alias i64 (" <> types <> "), ptr " <> llvm.symbol(id) <> "\n"
+  Api(prototype <> ";\n", "extern int64_t " <> symbol <> "(" <> words <> ");\n" <> prototype <> " { " <> body <> " }\n", alias)
+}
+
+fn generate_one(state: State, project: String, name: String, f: core.Fun, native: Bool, params: List(syntax.Param), modules: List(syntax.Module), index: headers.Index, imports: Set(String)) -> Result(State, String) {
+  let State(names, context, rev) = state
+  let core.Fun(id, args, ret, _) = f
+  let symbol = "fl_export_" <> name
+  use _ <- result.try(case identifier(name, imports), set.contains(names, name) {
+    False, _ -> Error("invalid or reserved C export name '" <> name <> "'")
+    _, True -> Error("duplicate C export '" <> name <> "'")
+    _, _ -> Ok(Nil)
+  })
+  let added = set.insert(names, name)
+  let input = case args { [core.Param(_, t)] -> t _ -> core.Con("Nil", []) }
+  let creates = verify.same(input, core.Con("Int", [])) && record(ret, modules, index)
+  let reads = verify.same(ret, core.Con("Int", [])) && record(input, modules, index)
+  case creates || reads {
+    True -> {
+      let t = case creates { True -> ret False -> input }
+      use updated <- result.try(case context {
+        Plain -> case project == "fl" || !identifier(project, imports) {
+          True -> Error("managed C exports require a non-reserved C project name")
+          False -> Ok(Managed(t, creates, reads))
+        }
+        Managed(old, factory, reader) -> case verify.same(t, old) {
+          False -> Error("managed C exports must use the same context type")
+          True -> Ok(Managed(t, creates || factory, reads || reader))
+        }
+      })
+      let valid = case params { [syntax.Param(_, _, borrowed, False, _, _)] -> borrowed == reads _ -> False }
+      use _ <- result.try(case native, valid {
+        True, _ -> Error("managed C exports must be worker-safe")
+        _, False -> Error("C context readers require @borrow and factories require an owned Int")
+        _, _ -> Ok(Nil)
+      })
+      let start = "int " <> name <> "(" <> project <> "_runtime *r, "
+      let api = case creates {
+        True -> adapter(id, symbol, args, start <> "int64_t value, " <> project <> "_context **out)",
+          "FlContext *v; int rc = fl_host_create((FlHost *)r, value, out ? &v : 0, " <> symbol <> "); if (!rc) *out = (" <> project <> "_context *)v; return rc;")
+        False -> adapter(id, symbol, args, start <> project <> "_context *v, int64_t *out)",
+          "return fl_host_call((FlHost *)r, (FlContext *)v, out, " <> symbol <> ");")
+      }
+      let previous = case context { Plain -> [host(project), ..rev] _ -> rev }
+      Ok(State(added, updated, [api, ..previous]))
+    }
+    False -> {
+      use output <- result.try(case ret {
+        core.Con("Nil", []) -> Ok("void")
+        _ -> result.map_error(scalar(ret), fn(_) { "C exports must return Int, Bool or Nil" })
+      })
+      use types <- result.try(list.try_map(args, fn(p) { let core.Param(_, t) = p scalar(t) }))
+      let vars = list.index_map(types, fn(_, i) { "a" <> int.to_string(i) })
+      let signature = case types {
+        [] -> "void"
+        _ -> string.join(list.map2(types, vars, fn(t, v) { t <> " " <> v }), ", ")
+      }
+      let prototype = output <> " " <> name <> "(" <> signature <> ")"
+      let prefix = case output { "void" -> "" _ -> "return " }
+      let body = prefix <> symbol <> "(" <> string.join(vars, ", ") <> ");"
+      Ok(State(added, context, [adapter(id, symbol, args, prototype, body), ..rev]))
+    }
+  }
+}
+
+pub fn generate(project: String, modules: List(syntax.Module), index: headers.Index, functions: List(core.Fun), imports: Set(String)) -> Result(Api, String) {
+  use fs <- result.try(verify.index(functions))
+  use state <- result.try(list.try_fold(modules, State(set.new(), Plain, []), fn(acc, m) {
+    let syntax.Module(owner, _, _, items, _) = m
+    list.try_fold(items, acc, fn(current, item) { case item {
+      syntax.Function(at, n, _, syntax.Attributes(native, _, syntax.Exported(name), _), ps, _, _) -> {
+        let generated = case dict.get(fs, headers.qualify(owner, n)) {
+          Error(_) -> Error("missing C export body")
+          Ok(f) -> generate_one(current, project, name, f, native, ps, modules, index, imports)
+        }
+        result.map_error(generated, fn(reason) { headers.issue(headers.Scope(owner, dict.new()), at, reason) })
+      }
+      _ -> Ok(current)
+    } })
+  }))
+  let State(names, context, rev) = state
+  use _ <- result.try(case context {
+    Plain -> Ok(Nil)
+    Managed(_, True, True) -> {
+      let suffixes = ["runtime", "context", "runtime_new", "runtime_close", "runtime_active", "runtime_free", "context_drop", "ok", "busy", "closing", "wrong_runtime", "wrong_thread", "failed"]
+      let reserved = list.map(suffixes, fn(s) { project <> "_" <> s })
+      list.try_each(set.to_list(names), fn(n) {
+        case list.contains(reserved, n) || n == "FlHost" || n == "FlContext" || string.starts_with(n, "FL_HOST_") {
+          True -> Error("flint.toml:1:1: reserved managed C name '" <> n <> "'")
+          False -> Ok(Nil)
+        }
+      })
+    }
+    _ -> Error("flint.toml:1:1: managed C exports need both a context factory and a reader")
+  })
+  let pieces = list.reverse(rev)
+  let header = string.concat(list.map(pieces, fn(p) { let Api(h, _, _) = p h }))
+  let adapters = string.concat(list.map(pieces, fn(p) { let Api(_, c, _) = p c }))
+  let aliases = string.concat(list.map(pieces, fn(p) { let Api(_, _, ir) = p ir }))
+  Ok(Api("#pragma once\n#include <stdint.h>\n\n" <> header, "#include <stdint.h>\n" <> adapters, aliases))
+}

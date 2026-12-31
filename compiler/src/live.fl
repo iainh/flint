@@ -173,6 +173,19 @@ fn abstraction(params: List(core.Param), body: core.Expr) -> Function {
   }
 }
 
+// Ullrich & de Moura, doi:10.1145/3412932.3412935. A copy alone is
+// insufficient: a later argument could consume the last owner. Check
+// liveness after the entire call, not just after the operand.
+fn borrow(e: core.Expr, live: Live) -> core.Expr {
+  case e {
+    core.Expr(loc, ty, core.Copy(name)) -> case live { Live(after, _) -> case dict.get(after, name) {
+      Ok(_) -> core.Expr(loc, ty, core.Borrow(name))
+      Error(_) -> e
+    } }
+    _ -> e
+  }
+}
+
 fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
   case e { core.Expr(at, t, node) -> {
     let done = fn(next, before) { Owned(core.Expr(at, t, next), before) }
@@ -190,21 +203,18 @@ fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
           Error(_) -> case operands([a, i], live) { Owned(xs, before) -> done(core.Direct(name, xs), before) }
         }
       }
-      core.Direct(name, args) -> case operands(args, live) { Owned(xs, before) -> done(core.Direct(name, xs), before) }
+      core.Direct(name, args) -> case operands(args, live) { Owned(xs, before) -> {
+        let inputs = case name, xs {
+          "flint/bytes.get_or", [a, ..rest] | "flint/bytes.skip_ascii_word", [a, ..rest] -> [borrow(a, live), ..rest]
+          _, _ -> xs
+        }
+        done(core.Direct(name, inputs), before)
+      } }
       core.Make(tag, args) -> case operands(args, live) { Owned(xs, before) -> done(core.Make(tag, xs), before) }
       core.Apply(f, args) -> case operands(args, live) {
-        Owned(xs, middle) -> case expr(f, middle) { Owned(g, before) -> {
-          // A copy alone is insufficient: the last use could be in args.
-          // Borrow only when the same binding survives the whole call.
-          let callee = case g {
-            core.Expr(loc, ty, core.Copy(name)) -> case live { Live(after, _) -> case dict.get(after, name) {
-              Ok(_) -> core.Expr(loc, ty, core.Borrow(name))
-              Error(_) -> g
-            } }
-            _ -> g
-          }
-          done(core.Apply(callee, xs), before)
-        } }
+        Owned(xs, middle) -> case expr(f, middle) {
+          Owned(g, before) -> done(core.Apply(borrow(g, live), xs), before)
+        }
       }
       core.Binary(op, a, b) -> case expr(b, live) {
         Owned(y, middle) -> case expr(a, middle) { Owned(x, before) -> done(core.Binary(op, x, y), before) }

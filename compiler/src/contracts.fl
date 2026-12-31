@@ -42,19 +42,21 @@ fn forward(owner: String, params: List(syntax.Param)) -> Bool {
   }
 }
 
-// The editor can check library bodies and their effects without linking a
-// C library. Never accept an export in the executable compiler path.
+// A project can supply both a process entry and C entry points. Only
+// validate the entry declarations for the selected output.
 fn exports(jobs: List(Job), library: Bool, found: Bool) -> Result(Bool, String) {
-  case jobs {
-    [] -> Ok(found)
-    [Job(owner, _, syntax.Function(at, _, public, syntax.Attributes(_, _, syntax.Exported(_), _), _, _, _)), ..rest] -> {
-      let reason = case library { False -> "C exports require the Zig compiler" True -> "C exports must be public" }
-      case both(library, public) {
+  case library, jobs {
+    _, [] -> Ok(found)
+    False, [Job("main", _, syntax.Function(at, "main", False, _, _, _, _)), ..]
+    | False, [Job("main", _, syntax.Function(at, "main", True, _, [_, ..], _, _)), ..] ->
+      Error(syntax.diagnostic("src/main.fl", syntax.problem_at(at, "expected pub fn main()")))
+    True, [Job(owner, _, syntax.Function(at, _, public, syntax.Attributes(_, _, syntax.Exported(_), _), _, _, _)), ..rest] -> {
+      case public {
         True -> exports(rest, library, True)
-        False -> Error(syntax.diagnostic("src/" |> string.append(owner) |> string.append(".fl"), syntax.problem_at(at, reason)))
+        False -> Error(syntax.diagnostic("src/" |> string.append(owner) |> string.append(".fl"), syntax.problem_at(at, "C exports must be public")))
       }
     }
-    [_, ..rest] -> exports(rest, library, found)
+    _, [_, ..rest] -> exports(rest, library, found)
   }
 }
 
@@ -78,7 +80,7 @@ pub fn finish(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Re
   use complete <- result.try(extend(base, modules, library))
   case complete { Snapshot(World(_, index, _, _), found) -> case library == found {
     True -> Ok(index)
-    False -> Error("flint.toml:1:1: library needs at least one C export")
+    False -> Error("flint.toml:1:1: library needs at least one @export(c, \"name\")")
   } }
 }
 
@@ -205,9 +207,6 @@ fn solve(work: Work, world: World, users: Dict(String, List(Reader))) -> Result(
 
 fn check_job(job: Job, world: World) -> Result(Checked, String) {
   case job {
-    Job("main", imports, syntax.Function(at, "main", False, _, _, _, _))
-    | Job("main", imports, syntax.Function(at, "main", True, _, [_, ..], _, _)) ->
-      Error(diagnostic(Env(world, "main", imports, 0, []), at, "expected pub fn main()"))
     Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol, _), ps, ret, body)) -> {
       let id = qualified(owner, name)
       let env = Env(world, owner, imports, 0, [])
@@ -932,7 +931,15 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
       }
       let slot = case forwards { True -> syntax.Inferred False -> task_slot(target, first(ts)) }
       let worker = both(restricted(target), callback(slot))
-      case expr(env, arg, slot, state) {
+      // A provider closes its handle as soon as the callback returns.
+      // Track aliases and captures just like an explicit @borrow parameter.
+      let actual = case target, arg {
+        Target("sqlite", "with_connection", _, _, _), syntax.Lambda(loc, [syntax.Param(at, id, _, n, hint, label)], ret_type, body) |
+        Target("sqlite", "with_statement", _, _, _), syntax.Lambda(loc, [syntax.Param(at, id, _, n, hint, label)], ret_type, body) ->
+          syntax.Lambda(loc, [syntax.Param(at, id, True, n, hint, label)], ret_type, body)
+        _, _ -> arg
+      }
+      case expr(env, actual, slot, state) {
         Error(msg) -> Error(msg)
         Ok(Eval(v, next)) -> case v { Value(e, _, _, loan, safe, _, _) -> {
           let transfer = case worker {

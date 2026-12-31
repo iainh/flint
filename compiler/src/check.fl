@@ -12,6 +12,7 @@ import labels
 import proof
 import records
 import syntax
+import task_rights
 import unify
 import verify
 
@@ -217,27 +218,33 @@ fn call(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target:
     }
     core.Con(_, _) -> Error(problem(env, at, string.append(display, " is not callable")))
     core.Fn(ts, ret) -> case headers.length(args) == headers.length(ts) {
-      False -> Error(problem(env, at, display |> string.append(" expects ") |> string.append(int.to_string(headers.length(ts)))
-        |> string.append(" arguments, got ") |> string.append(int.to_string(headers.length(args)))))
-      True -> case arguments(env, state, args, ts, []) {
-        Error(e) -> Error(e)
-        Ok(Checked(xs, next)) -> {
-          let node = case target {
-            Local(id) -> core.Apply(core.Expr(at, sig, core.Local(id)), xs)
-            Global(headers.Function(id)) -> core.Direct(id, xs)
-            Global(headers.Constant(id)) -> core.Apply(core.Expr(at, sig, core.Direct(id, [])), xs)
-            Global(headers.Constructor(tag, _)) -> core.Make(tag, xs)
-            Global(headers.Scalar(i)) -> core.Number(i)
-          }
-          Ok(Checked(core.Expr(at, ret, node), next))
+      False -> {
+        let count = headers.length(ts)
+        let noun = case count { 1 -> " argument, got " _ -> " arguments, got " }
+        Error(problem(env, at, "'" <> display <> "' expects " <> int.to_string(count) <> noun <> int.to_string(headers.length(args))))
+      }
+      True -> {
+        use _ <- result.try(case target {
+          Global(headers.Function(id)) -> result.map_error(task_rights.direct(id, args), fn(reason) { problem(env, at, reason) })
+          _ -> Ok(Nil)
+        })
+        use checked <- result.try(arguments(env, state, args, ts, []))
+        let Checked(xs, next) = checked
+        let node = case target {
+          Local(id) -> core.Apply(core.Expr(at, sig, core.Local(id)), xs)
+          Global(headers.Function(id)) -> core.Direct(id, xs)
+          Global(headers.Constant(id)) -> core.Apply(core.Expr(at, sig, core.Direct(id, [])), xs)
+          Global(headers.Constructor(tag, _)) -> core.Make(tag, xs)
+          Global(headers.Scalar(i)) -> core.Number(i)
         }
+        Ok(Checked(core.Expr(at, ret, node), next))
       }
     }
   } }
 }
 
 fn lambda(env: Env, state: State, at: syntax.Loc, ps: List(syntax.Param), ret: syntax.Annotation, body: syntax.Expr, context: List(core.Ty)) -> Result(Checked(core.Expr), String) {
-  case env { Env(index, scope, _, _, _) -> case state { State(n, s) -> case headers.signature(index, scope, at, prefix(n), False, ps, ret) {
+  case env { Env(index, scope, _, _, _) -> case state { State(n, s) -> case headers.signature(index, scope, at, prefix(n), False, task_rights.parameters(scope, context, ps), ret) {
     Error(e) -> Error(e)
     Ok(core.Fn(args, out)) -> {
       // A use callback may select fields whose types come from the provider.
@@ -285,10 +292,15 @@ fn block(env: Env, state: State, at: syntax.Loc, items: syntax.Stmts, steps: Lis
     syntax.Bind(loc, name, hint, x, rest) -> case expr(env, state, x) {
       Error(e) -> Error(e)
       Ok(Checked(value, next)) -> {
-        let checked = case name, hint {
-          "guard$", _ -> constrain(env, next, loc, core.Con("Bool", []), core.ty(value))
-          _, syntax.Inferred -> Ok(next)
-          _, syntax.Explicit(t) -> case env { Env(index, scope, _, _, _) -> {
+        let wrapped = case value {
+          core.Expr(_, _, core.Direct("flint/task.start", _)) -> case x { syntax.Call(_, _, _) -> False _ -> True }
+          _ -> False
+        }
+        let checked = case wrapped, name, hint {
+          True, _, _ -> Error(problem(env, loc, "bind task.start directly with let"))
+          False, "guard$", _ -> constrain(env, next, loc, core.Con("Bool", []), core.ty(value))
+          False, _, syntax.Inferred -> Ok(next)
+          False, _, syntax.Explicit(t) -> case env { Env(index, scope, _, _, _) -> {
             use expected <- result.try(headers.local_type(index, scope, t))
             constrain(env, next, loc, expected, core.ty(value))
           } }
@@ -908,13 +920,14 @@ fn functions(index: headers.Index, scope: headers.Scope, group: Group, items: Li
         })
         use bindings <- result.try(params(env, ps, ts, []))
         case body {
-          syntax.Block(_, syntax.End) -> case string.starts_with(id, "flint/") {
+          syntax.Block(loc, syntax.End) -> case syntax.line(loc) == 0 || string.starts_with(id, "flint/") || string.starts_with(id, "c/") {
             True -> functions(index, scope, group, rest, state, acc)
             False -> Error(problem(env, at, "expected a final expression"))
           }
           _ -> case expr(extend(env, bindings), state, body) {
             Error(e) -> Error(e)
             Ok(Checked(x, after)) -> case x { core.Expr(loc, actual, _) -> {
+              use _ <- result.try(task_rights.check(scope, x))
               use checked <- result.try(constrain(env, after, loc, ret, actual))
               // A diverging entry point has no caller to constrain its result.
               use solved <- result.try(case checked { State(_, s) -> case id, unify.root(s, ret) {
@@ -963,7 +976,7 @@ fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax
 // A failed recursive group has no solved types. Other groups can still
 // contribute inferred signatures and local types to the editor.
 pub fn partial(index: headers.Index, scope: headers.Scope, items: List(syntax.Function)) -> Dict(String, core.Fun) {
-  case infer(index, scope, groups.order(items, scope), dict.new(), True) {
+  case infer(index, scope, result.unwrap(groups.order(items, scope), []), dict.new(), True) {
     Ok(Solved(_, done)) -> done
     Error(_) -> dict.new()
   }
@@ -992,7 +1005,8 @@ pub fn bodies(index: headers.Index, modules: List(syntax.Module), base: Dict(Str
     use solved <- result.try(acc)
     case solved { Solved(current, done) -> case m { syntax.Module(name, imports, _, items, _) -> {
       use scope <- result.try(headers.scope(name, imports))
-      use next <- result.try(infer(current, scope, groups.order(items, scope), done, tolerant))
+      use ordered_groups <- result.try(groups.order(items, scope))
+      use next <- result.try(infer(current, scope, ordered_groups, done, tolerant))
       case tolerant { True -> Ok(next) False -> exports(scope, items, next) }
     } } }
   })

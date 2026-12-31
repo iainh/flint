@@ -1,0 +1,174 @@
+import cli
+import flint/bytes
+import flint/dict
+import flint/fs
+import flint/int
+import flint/list
+import flint/path
+import flint/process
+import flint/result
+import flint/string
+import source
+
+// Like src/link_cache.zig, trust only a local build directory and known
+// system tools. Never assume a custom driver is a function of its argv.
+// This record holds no executable code. A miss always takes the cold path.
+pub type Recipe { Disabled Recipe(String, String, List(String)) }
+
+fn capture(command: String, args: List(String)) -> Result(String, Nil) {
+  case process.run(command, args) {
+    Ok(process.Output(0, data, _)) -> bytes.to_string(data)
+    _ -> Error(Nil)
+  }
+}
+
+fn stamp(files: List(String)) -> Result(String, Nil) {
+  // Inode and nanosecond change time also catch chmod, atomic replacement
+  // and same-size edits followed by restoration of the modification time.
+  capture("/usr/bin/stat", ["-L", "--printf=%d:%i:%s:%f:%z:%N\\n", "--", ..files])
+}
+
+@native_only pub fn recipe(base: String, name: String, options: cli.Options, files: List(source.Source)) -> Recipe {
+  let probe = "set -eu
+test -z \"${LIBRARY_PATH-}${GCC_EXEC_PREFIX-}${COMPILER_PATH-}${LD_PRELOAD-}${LD_LIBRARY_PATH-}${LD_AUDIT-}${LD_RUN_PATH-}${CPATH-}${C_INCLUDE_PATH-}${DEPENDENCIES_OUTPUT-}${GCC_SPECS-}${SOURCE_DATE_EPOCH-}${LDEMULATION-}${GNUTARGET-}\"
+for tool in cc ld clang ar as objcopy nm; do
+  case $(command -v $tool) in /bin/*|/usr/bin/*) ;; *) exit 1;; esac
+done
+case $(readlink -f $(command -v ld)) in /usr/bin/*-ld.bfd) ;; *) exit 1;; esac
+case $(readlink -f $(command -v cc)) in /usr/bin/*-gcc-*) ;; *) exit 1;; esac
+printf '%s\\n' \"$PATH\"
+command -v flint-llvm || :"
+  let inputs = {
+    use tools <- result.try(capture("/bin/sh", ["-c", probe]))
+    use compiler <- result.try(result.map_error(fs.executable(), fn(_) { Nil }))
+    use stdlib <- result.try(result.map_error(source.read(base, dict.new()), fn(_) { Nil }))
+    let runtime = case options.lib { True -> "front-library.o" False -> "front-runtime.o" }
+    let paths = list.append(list.map(files, fn(s) { let source.Source(file, _) = s file }),
+      list.map(stdlib, fn(s) { let source.Source(file, _) = s path.join(base, file) }))
+    let drivers = list.map(["cc", "ld", "clang", "ar", "as", "objcopy", "nm"], fn(t) { "/usr/bin/" <> t })
+    let helper = case string.split(tools, "\n") { [_, exe, .._] if exe != "" -> [exe] _ -> [] }
+    use state <- result.try(stamp([compiler, "flint.toml", path.join(base, "build/" <> runtime), path.join(base, "src/rt.h"), path.join(base, "src/host.h"), ..list.flatten([paths, drivers, helper])]))
+    Ok(case options.release { True -> "release\n" False -> "dev\n" } <> tools <> state)
+  }
+  case inputs {
+    Error(_) -> Disabled
+    Ok(key) -> case options.lib {
+      False -> Recipe("front-app", key, ["build/" <> name, "build/program.o"])
+      True -> {
+        let header = case options.header { True -> ["build/" <> name <> ".h"] False -> [] }
+        Recipe("front-lib", key, ["build/lib" <> name <> ".a", "build/lib" <> name <> ".so", ..header])
+      }
+    }
+  }
+}
+
+fn record(key: String, outputs: List(String), deps: String) -> Result(String, Nil) {
+  let paths = list.flat_map(string.split(deps, "\n"), fn(file) { [file, path.dirname(file)] })
+  use state <- result.try(stamp(list.append(outputs, paths)))
+  // A same-size write can share the original ctime tick, even on a
+  // nanosecond filesystem. Keep the mode check and verify the bytes too.
+  use contents <- result.try(capture("/usr/bin/sha256sum", ["--", ..outputs]))
+  Ok("FRONT1\n" <> deps <> "\n\n" <> key <> state <> contents)
+}
+
+@native_only pub fn hit(recipe: Recipe) -> Bool {
+  case recipe {
+    Disabled -> False
+    Recipe(id, key, outputs) -> {
+      let cache = fs.read_limit("build/.flint-cache/" <> id, 1024 * 1024)
+      case cache {
+        Ok(data) -> case bytes.to_string(data) {
+          Ok("FRONT1\n" <> rest) -> case string.split_once(rest, "\n\n") {
+            Ok(#(deps, _)) -> record(key, outputs, deps) == Ok("FRONT1\n" <> rest)
+            _ -> False
+          }
+          _ -> False
+        }
+        _ -> False
+      }
+    }
+  }
+}
+
+// GNU ld's first rule lists the startup objects, linker scripts and shared
+// libraries actually consumed. Staged objects are covered by the recipe.
+@native_only pub fn save(recipe: Recipe, dir: String) -> Nil {
+  case recipe {
+    Disabled -> Nil
+    Recipe(id, key, outputs) -> {
+      let saved = {
+        use data <- result.try(result.map_error(fs.read(dir <> "/link.d"), fn(_) { Nil }))
+        use text <- result.try(bytes.to_string(data))
+        use pair <- result.try(string.split_once(text, "\n\n"))
+        let #(rule, _) = pair
+        let deps = list.filter_map(string.split(rule, "\n"), fn(line) { case string.trim(line) {
+          "/" <> tail -> Ok("/" <> string.trim(string.replace(tail, "\\", "")))
+          _ -> Error(Nil)
+        } })
+        use entry <- result.try(record(key, outputs, string.join(deps, "\n")))
+        store(dir, id, entry)
+      }
+      Nil
+    }
+  }
+}
+
+fn store(dir: String, id: String, entry: String) -> Result(Nil, Nil) {
+  fs.mkdir("build/.flint-cache")
+  use build <- result.try(result.map_error(fs.open_dir_at(-100, "build", False), fn(_) { Nil }))
+  let opened = fs.open_dir_at(build, ".flint-cache", False)
+  fs.close(build)
+  use cache <- result.try(result.map_error(opened, fn(_) { Nil }))
+  let tmp = dir <> "/record"
+  let outcome = result.try(fs.write(tmp, bytes.from_string(entry)), fn(_) { fs.rename(tmp, fs.descriptor_path(cache) <> "/" <> id) })
+  fs.remove(tmp)
+  fs.close(cache)
+  result.map_error(outcome, fn(_) { Nil })
+}
+
+// Checked bodies survive a change of optimization level. Keep the compiler
+// and library identity separate from the link recipe and project sources.
+@native_only pub fn identity(root: String) -> String {
+  let key = {
+    use compiler <- result.try(result.map_error(fs.executable(), fn(_) { Nil }))
+    use files <- result.try(result.map_error(source.read(root, dict.new()), fn(_) { Nil }))
+    stamp([compiler, ..list.map(files, fn(s) { let source.Source(file, _) = s path.join(root, file) })])
+  }
+  result.unwrap(key, "")
+}
+
+@native_only pub fn read(id: String, key: String) -> String {
+  case key {
+    "" -> ""
+    _ -> {
+      let decoded = {
+        use data <- result.try(result.map_error(fs.read_limit("build/.flint-cache/" <> id, 64 * 1024 * 1024), fn(_) { Nil }))
+        use text <- result.try(bytes.to_string(data))
+        use pair <- result.try(string.split_once(text, "\n\n"))
+        let #(header, body) = pair
+        case header == "FRONT1\n" <> int.to_string(string.hash(body)) <> "\n" <> key {
+          True -> Ok(body)
+          False -> Error(Nil)
+        }
+      }
+      result.unwrap(decoded, "")
+    }
+  }
+}
+
+@native_only pub fn write(id: String, key: String, body: String) -> Nil {
+  case key {
+    "" -> Nil
+    _ -> {
+      fs.mkdir("build")
+      case fs.temp_dir("build/.front-cache-") {
+        Error(_) -> Nil
+        Ok(dir) -> {
+          store(dir, id, "FRONT1\n" <> int.to_string(string.hash(body)) <> "\n" <> key <> "\n\n" <> body)
+          fs.remove(dir)
+          Nil
+        }
+      }
+    }
+  }
+}

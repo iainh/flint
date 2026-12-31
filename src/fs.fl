@@ -52,3 +52,51 @@ pub fn remove(path: String) -> Result(Nil, String) {}
 
 @native_only @no_suspend
 pub fn rename(source: String, destination: String) -> Result(Nil, String) {}
+
+// Linux descriptors. Use -100 (AT_FDCWD) for the working directory.
+// Close each successful open once. With follow=False open a single child
+// name, never a path whose intermediate components could be symlinks.
+@native_only @no_suspend
+pub fn open_dir_at(parent: Int, path: String, follow: Bool) -> Result(Int, String) {}
+
+@native_only @no_suspend
+pub fn close(fd: Int) -> Result(Nil, String) {}
+
+@native_only @no_suspend
+pub fn absolute_dir(fd: Int) -> Result(String, String) {}
+
+// A path a child process can use while the parent holds fd open.
+@native_only @no_suspend
+pub fn descriptor_path(fd: Int) -> String {}
+
+@native_only @no_suspend
+pub fn mkdir_at(parent: Int, path: String) -> Result(Nil, String) {}
+
+// Do not follow the last link. Missing = 0, regular file = 1, other = 2.
+@native_only @no_suspend
+pub fn kind_at(parent: Int, path: String) -> Result(Int, String) {}
+
+// Exclusive creation. Existing entries, including broken links, fail.
+@native_only @no_suspend
+pub fn create_at(parent: Int, name: String, data: bytes.Bytes) -> Result(Nil, String) {}
+
+// Open a single-link regular file for reading and appending. Never truncate.
+@native_only @no_suspend
+pub fn open_single_at(parent: Int, name: String, create: Bool) -> Result(Int, String) {}
+
+@native_only @no_suspend
+pub fn read_tail(fd: Int, count: Int) -> Result(bytes.Bytes, String) {}
+
+@native_only @no_suspend
+pub fn write_fd(fd: Int, data: bytes.Bytes) -> Result(Nil, String) {}
+
+// Hold the exclusive lock until close.
+@native_only @no_suspend
+pub fn lock_exclusive(fd: Int) -> Result(Nil, String) {}
+
+// Only remove a regular file with this prefix. Empty matches empty files only.
+@native_only @no_suspend
+pub fn remove_matching(parent: Int, name: String, prefix: bytes.Bytes) -> Result(Nil, String) {}
+
+@native_only @no_suspend
+pub fn remove_empty_at(parent: Int, name: String) -> Result(Nil, String) {}

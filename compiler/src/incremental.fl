@@ -1,0 +1,172 @@
+import build_cache
+import check
+import core
+import core_cache
+import flint/bytes
+import flint/dict
+import flint/list
+import flint/result
+import flint/string
+import headers
+import json
+import parser
+import source
+import syntax
+import verify
+
+// Only a body edit behind a fully declared interface can leave an importer
+// untouched. In particular, labels, aliases, visibility and variant order
+// are part of the interface even when the machine-level signature is equal.
+fn interface(m: syntax.Module) -> syntax.Module {
+  let syntax.Module(name, imports, types, items, docs) = m
+  let signatures = list.map(items, fn(f) { case f {
+    syntax.Function(at, n, pub_fn, attrs, ps, syntax.Explicit(_) as ret, _) -> {
+      let fixed = list.all(ps, fn(p) { case p.annotation { syntax.Explicit(_) -> True _ -> False } })
+      case fixed {
+        True -> syntax.Function(at, n, pub_fn, attrs, ps, ret, syntax.Block(0, syntax.End))
+        False -> f
+      }
+    }
+    _ -> f
+  } })
+  syntax.Module(name, imports, types, signatures, docs)
+}
+
+fn previous(text: String) -> Result(#(Dict(String, syntax.Module), List(core.Fun), Dict(String, String)), Nil) {
+  use pair <- result.try(string.split_once(text, "\n"))
+  let #(sources, encoded) = pair
+  use functions <- result.try(core_cache.decode(encoded, 0))
+  case json.parse(sources) {
+    Ok(json.Items(rows)) -> {
+      use prior <- result.try(list.try_fold(rows, #(dict.new(), dict.new()), fn(acc, row) {
+        let #(modules, sources_by_name) = acc
+        case row {
+          json.Items([json.Text(path), json.Text(body)]) -> {
+            use m <- result.try(result.map_error(parser.parse(source.Source(path, bytes.from_string(body))), fn(_) { Nil }))
+            let syntax.Module(name, _, _, _, _) = m
+            Ok(#(dict.insert(modules, name, m), dict.insert(sources_by_name, name, body)))
+          }
+          _ -> Error(Nil)
+        }
+      }))
+      let #(modules, texts) = prior
+      Ok(#(modules, functions, texts))
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn partition(all: List(syntax.Module), old: Dict(String, syntax.Module), files: List(source.Source), imports: List(syntax.Module)) -> #(List(syntax.Module), List(syntax.Module)) {
+  let external = fn(m) {
+    let syntax.Module(name, _, _, _, _) = m
+    string.starts_with(name, "flint/") || list.contains(imports, m)
+  }
+  let edits = list.filter(all, fn(m) {
+    let syntax.Module(name, _, _, _, _) = m
+    !external(m) && dict.has_key(old, name) && dict.get(old, name) != Ok(m)
+  })
+  let changed = !list.all(edits, fn(m) {
+    let syntax.Module(name, _, _, _, _) = m
+    case dict.get(old, name) { Ok(before) -> interface(before) == interface(m) Error(_) -> True }
+  })
+  // Proofs may follow calls through several modules, even when their types
+  // are fixed. Revisit assertions and guarded arms after any body change.
+  let proofs = case edits {
+    [] -> []
+    _ -> list.filter_map(files, fn(file) {
+      let source.Source(path, data) = file
+      case bytes.to_string(data) {
+        Ok(s) -> case string.contains(s, "assert") || string.contains(s, "if") { True -> Ok(path) False -> Error(Nil) }
+        Error(_) -> Ok(path)
+      }
+    })
+  }
+  list.partition(all, fn(m) {
+    let syntax.Module(name, _, _, _, _) = m
+    external(m) || { !changed && dict.get(old, name) == Ok(m) && !list.contains(proofs, "src/" <> name <> ".fl") }
+  })
+}
+
+// A new private declaration can move an entire block of existing functions.
+// Reparse with the line offset and compare every syntax node, including
+// columns. Reject additions that could shadow any previous reference.
+fn additions(m: syntax.Module, old: Dict(String, syntax.Module), texts: Dict(String, String), lookup: Dict(String, core.Fun)) -> Result(#(syntax.Module, List(core.Fun), Int), Nil) {
+  let syntax.Module(name, imports, types, items, docs) = m
+  use before <- result.try(dict.get(old, name))
+  use text <- result.try(dict.get(texts, name))
+  let syntax.Module(_, original, data, prior, _) = before
+  let extra = list.length(items) - list.length(prior)
+  let #(added, kept) = list.split(items, extra)
+  case prior, kept {
+    [syntax.Function(a, _, _, _, _, _, _), .._], [syntax.Function(b, _, _, _, _, _, _), .._] if extra > 0 && imports == original && types == data -> {
+      let delta = syntax.line(b) - syntax.line(a)
+      let independent = list.all(added, fn(f) { case f {
+        syntax.Function(_, id, False, syntax.Attributes(_, _, syntax.PrivateSymbol, _), _, _, _) -> !string.contains(text, id)
+        _ -> False
+      } })
+      case independent && delta >= 0 {
+        False -> Error(Nil)
+        True -> {
+          let padded = bytes.from_string(string.repeat("\n", delta) <> text)
+          use shifted <- result.try(result.map_error(parser.parse(source.Source("src/" <> name <> ".fl", padded)), fn(_) { Nil }))
+          let syntax.Module(_, _, _, expected, _) = shifted
+          case expected == kept {
+            False -> Error(Nil)
+            True -> {
+              use moved <- result.map(core_cache.decode(core_cache.encode(check.ordered([before], lookup)), delta))
+              #(syntax.Module(name, imports, types, added, docs), moved, delta)
+            }
+          }
+        }
+      }
+    }
+    _, _ -> Error(Nil)
+  }
+}
+
+@native_only pub fn bodies(key: String, index: headers.Index, all: List(syntax.Module), files: List(source.Source), imports: List(syntax.Module), cross: Bool) -> Result(#(List(core.Fun), Dict(String, core.Fun), List(syntax.Module), Int), String) {
+  let record = case cross { True -> "front-arm-core" False -> "front-core" }
+  let prior = previous(build_cache.read(record, key))
+  let #(edits, saved, offset) = case prior {
+    Error(_) -> #(all, [], 0)
+    Ok(#(old, fs, texts)) -> {
+      let #(same, dirty) = partition(all, old, files, imports)
+      let lookup = list.fold(fs, dict.new(), fn(acc, f) { let core.Fun(id, _, _, _) = f dict.insert(acc, id, f) })
+      let base = check.ordered(same, lookup)
+      let moved = case dirty { [m] -> additions(m, old, texts, lookup) _ -> Error(Nil) }
+      case moved {
+        Ok(#(added, kept, delta)) -> #([added], list.append(kept, base), delta)
+        _ -> #(dirty, base, 0)
+      }
+    }
+  }
+  // Restore inferred schemes alongside the trees. A caller must never
+  // instantiate a fresh copy of the declaration's original inference holes.
+  let headers.Index(types, values) = index
+  let solved = list.fold(saved, values, fn(acc, f) {
+    let core.Fun(id, ps, ret, _) = f
+    case dict.get(acc, id) {
+      Ok(headers.Value(public, target, _, labels)) -> dict.insert(acc, id, headers.Value(public, target, verify.signature(ps, ret), labels))
+      Error(_) -> acc
+    }
+  })
+  use base <- result.try(verify.index(saved))
+  use checked <- result.try(check.bodies(headers.Index(types, solved), edits, base, False))
+  let check.Solved(_, fs) = checked
+  let generic = check.ordered(all, fs)
+  case key != "" && edits != [] {
+    True -> {
+      let rows = list.try_map(files, fn(file) {
+        let source.Source(path, data) = file
+        use body <- result.map(bytes.to_string(data))
+        "[" <> json.quote(path) <> "," <> json.quote(body) <> "]"
+      })
+      case rows {
+        Ok(items) -> build_cache.write(record, key, "[" <> string.join(items, ",") <> "]\n" <> core_cache.encode(generic))
+        _ -> Nil
+      }
+    }
+    False -> Nil
+  }
+  Ok(#(generic, fs, edits, offset))
+}

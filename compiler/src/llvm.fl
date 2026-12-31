@@ -1,8 +1,11 @@
 import core
+import core_cache
+import dump
 import flint/bytes
 import flint/dict
 import flint/int
 import flint/list
+import flint/result
 import flint/string
 import flint/writer
 import intrinsic
@@ -111,8 +114,17 @@ fn once(g: Gen, name: String, text: String) -> Gen {
   } }
 }
 
-fn symbol(name: String) -> String {
-  case name { "main.main" -> "@fl_main" _ -> join(["@\"fl.", name, "\""]) }
+pub fn symbol(name: String) -> String {
+  case name {
+    "main.main" -> "@fl_main"
+    _ -> {
+      let safe = case string.contains(name, "\"") || string.contains(name, "\\") {
+        True -> escape(bytes.from_string(name), 0, writer.new())
+        False -> name
+      }
+      join(["@\"fl.", safe, "\""])
+    }
+  }
 }
 
 fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) -> Value {
@@ -139,9 +151,9 @@ fn hex(n: Int) -> String {
 }
 
 fn escape(b: bytes.Bytes, i: Int, w: writer.Writer) -> String {
-  case bytes.get(b, i) {
-    Error(_) -> writer.finish(w)
-    Ok(x) -> escape(b, i + 1, w |> writer.write("\\") |> writer.write(hex(x / 16)) |> writer.write(hex(x % 16)))
+  case bytes.get_or(b, i, -1) {
+    -1 -> writer.finish(w)
+    x -> escape(b, i + 1, w |> writer.write("\\") |> writer.write(hex(x / 16)) |> writer.write(hex(x % 16)))
   }
 }
 
@@ -597,6 +609,25 @@ fn parts(e: core.Expr, rest: List(core.Expr)) -> List(core.Expr) {
   }
 }
 
+// rt.h: length follows the three header words. Unsigned bounds tests
+// exclude negative offsets too, before any byte is loaded.
+fn byte_worker(scan: Bool) -> String {
+  let layout = "%p = inttoptr i64 %s to ptr\n%lp = getelementptr i64, ptr %p, i64 3\n%len = load i64, ptr %lp\n%data = getelementptr i64, ptr %p, i64 4\n"
+  let read = "%addr = getelementptr i8, ptr %data, i64 %i\n%b = load i8, ptr %addr\n"
+  case scan {
+    False -> join(["define internal i64 @fl_bytes_get_or.inline(i64 %s, i64 %i, i64 %fallback) alwaysinline {\n", layout,
+      "%ok = icmp ult i64 %i, %len\nbr i1 %ok, label %get, label %miss\nget:\n", read,
+      "%value = zext i8 %b to i64\nret i64 %value\nmiss:\nret i64 %fallback\n}"])
+    True -> join(["define internal i64 @fl_bytes_skip_ascii_word.inline(i64 %s, i64 %start) alwaysinline {\nentry:\n", layout,
+      "br label %loop\nloop:\n%i = phi i64 [ %start, %entry ], [ %next, %test ]\n",
+      "%ok = icmp ult i64 %i, %len\nbr i1 %ok, label %test, label %exit\ntest:\n", read,
+      "%lower = or i8 %b, 32\n%a = sub i8 %lower, 97\n%letter = icmp ult i8 %a, 26\n",
+      "%d = sub i8 %b, 48\n%digit = icmp ult i8 %d, 10\n%underscore = icmp eq i8 %b, 95\n",
+      "%alnum = or i1 %letter, %digit\n%word = or i1 %alnum, %underscore\n%next = add i64 %i, 1\n",
+      "br i1 %word, label %loop, label %exit\nexit:\nret i64 %i\n}"])
+  }
+}
+
 fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
   case e {
     core.Expr(loc, t, node) -> case node {
@@ -612,6 +643,22 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         core.Expr(_, _, core.Borrow(name)) -> operand(g, s, name)
         _ -> expr(g, s, f, False)
       } |> invoke(s, f, args)
+      core.Direct("flint/bytes.get_or" as name, [a, ..rest])
+      | core.Direct("flint/bytes.skip_ascii_word" as name, [a, ..rest]) -> {
+        let scan = name == "flint/bytes.skip_ascii_word"
+        let id = case scan { True -> "@fl_bytes_skip_ascii_word.inline" False -> "@fl_bytes_get_or.inline" }
+        let first = case a {
+          core.Expr(_, _, core.Borrow(n)) -> operand(g, s, n)
+          _ -> expr(g, s, a, False)
+        }
+        let Value(out, bytes) = first
+        let Args(next, vs) = arguments(out, s, rest)
+        let Value(end, v) = call(once(next, id, byte_worker(scan)), id, [bytes, ..vs])
+        case a {
+          core.Expr(_, _, core.Borrow(_)) -> Value(end, v)
+          _ -> Value(drop(end, core.ty(a), bytes), v)
+        }
+      }
       core.Direct("flint/string.append", [a, b]) -> case arguments(g, s, parts(a, parts(b, []))) {
         Args(out, [x, y]) -> call(once(out, "fl_concat", "declare i64 @fl_concat(i64, i64)"), "@fl_concat", [x, y])
         Args(out, vs) -> case assign(out, string.append("alloca i64, i64 ", num(list.length(vs)))) {
@@ -679,6 +726,24 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
   }
 }
 
+// Worker-wrapper (doi:10.1017/S0956796803004751). Only an immediate,
+// exhaustive pair of unguarded field bindings can bypass the Result box.
+// Match the low bit and move the untagged owner into a normal let, so
+// even a discarded field is dropped before a tail call.
+fn line_arm(a: core.Arm) -> Result(core.Arm, Nil) {
+  case a {
+    core.Arm(core.Tag(tag, [core.Bind(name, t)]), core.Expr(at, ty, core.Drop(unused, body))) -> case body {
+      core.Expr(_, _, core.Let("guard$", _, _)) -> Error(Nil)
+      _ -> {
+        let value = core.Expr(at, t, core.Local("line$"))
+        let bind = core.Expr(at, ty, core.Let(name, value, body))
+        Ok(core.Arm(core.Exact(tag), core.Expr(at, ty, core.Drop(unused, bind))))
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
 fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
   case e {
     core.Expr(_, _, core.Let(name, value, body)) -> case expr(g, s, value, False) {
@@ -687,25 +752,41 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         _ -> expr(out, extend(s, Local(name, core.ty(value), v)), body, tail)
       }
     }
-    core.Expr(_, _, core.Match(value, items)) -> {
-      // Ullrich & de Moura, doi:10.1145/3412932.3412935. A Copy's
-      // original owner survives every test, including failed guards.
-      // Retain escaping bindings before the arm can drop that owner.
-      let borrow = borrowable(value)
-      let owned = !borrow && live.managed(core.ty(value))
-      case read_operand(g, s, value, borrow) {
-        Value(out, x) -> case tail {
-          True -> branches(out, s, items, x, dict.new(), owned, "", "", False)
-          False -> case assign(out, "alloca i64") {
-            Value(next, slot) -> case fresh(next, "done") {
-              Value(end, done) -> branches(end, s, items, x, dict.new(), owned, slot, done, False)
-            }
-          }
+    core.Expr(_, _, core.Match(core.Expr(_, _, core.Direct("flint/io.read_line", [])) as value, [a, b])) ->
+      case line_arm(a), line_arm(b) {
+        Ok(left), Ok(right) -> {
+          let Value(out, raw) = call(once(g, "fl_read_line_raw", "declare i64 @fl_read_line_raw()"), "@fl_read_line_raw", [])
+          let Value(next, tag) = assign(out, join(["and i64 ", raw, ", 1"]))
+          let Value(end, text) = assign(next, join(["and i64 ", raw, ", -2"]))
+          let scope = extend(s, Local("line$", core.Con("String", []), text))
+          match_arms(end, scope, tag, [left, right], False, tail)
         }
+        _, _ -> match_value(g, s, value, [a, b], tail)
       }
-    }
+    core.Expr(_, _, core.Match(value, items)) -> match_value(g, s, value, items, tail)
     _ -> case simple(g, s, e, tail) {
       Value(out, v) -> case tail { False -> Value(out, v) True -> Value(line(out, string.append("ret i64 ", v)), "") }
+    }
+  }
+}
+
+fn match_value(g: Gen, s: Scope, value: core.Expr, items: List(core.Arm), tail: Bool) -> Value {
+  // Ullrich & de Moura, doi:10.1145/3412932.3412935. A Copy's
+  // original owner survives every test, including failed guards.
+  // Retain escaping bindings before the arm can drop that owner.
+  let borrow = borrowable(value)
+  let owned = !borrow && live.managed(core.ty(value))
+  let Value(out, x) = read_operand(g, s, value, borrow)
+  match_arms(out, s, x, items, owned, tail)
+}
+
+fn match_arms(g: Gen, s: Scope, x: String, items: List(core.Arm), owned: Bool, tail: Bool) -> Value {
+  case tail {
+    True -> branches(g, s, items, x, dict.new(), owned, "", "", False)
+    False -> case assign(g, "alloca i64") {
+      Value(next, slot) -> case fresh(next, "done") {
+        Value(end, done) -> branches(end, s, items, x, dict.new(), owned, slot, done, False)
+      }
     }
   }
 }
@@ -762,7 +843,7 @@ fn function(g: Gen, names: Dict(String, core.Fun), self: String, job: Job, count
         "" -> case args { [] -> "i64 %env" _ -> "i64 %env, " }
         _ -> ""
       }
-      // front builds one executable. Only the runtime calls in from C.
+      // Library adapters reach internal functions via aliases in this module.
       let linkage = case self { "main.main" -> "define i64 " _ -> "define internal i64 " }
       let policy = case recursion.clone(self) { True -> " alwaysinline" False -> inline_policy(body) }
       let head = line(g, join([linkage, id, "(", prefix, signature, ")", policy, " {"]))
@@ -864,12 +945,8 @@ fn string_test(name: String, predicate: String) -> String {
     "%r = zext i1 %same to i64\nret i64 %r\nmiss:\nret i64 0\n}"])
 }
 
-pub fn emit(input: List(core.Fun)) -> Result(String, String) {
-  let functions = list.flat_map(input, recursion.versions)
-  let names = list.fold(functions, dict.new(), fn(acc, f) {
-    case f { core.Fun(name, _, _, _) -> dict.insert(acc, name, f) }
-  })
-  let runtime = ["declare i64 @fl_copy(i64)", "declare void @fl_drop(i64)",
+fn runtime() -> List(String) {
+  ["declare i64 @fl_copy(i64)", "declare void @fl_drop(i64)",
     "declare i64 @fl_make(i64, i64, i64, ptr)", "declare i64 @fl_take_field(i64, i64)",
     "declare i64 @fl_concat_many(i64, ptr nocapture readonly)",
     "declare i64 @fl_make1(i64, i64, i64)", "declare i64 @fl_make2(i64, i64, i64, i64)",
@@ -885,20 +962,41 @@ pub fn emit(input: List(core.Fun)) -> Result(String, String) {
     "declare void @fl_trap(ptr, i64, i64, ptr) cold noreturn",
     "@.overflow = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\"",
     ..list.map(["add", "sub", "mul"], fn(op) { join(["declare {i64,i1} @llvm.s", op, ".with.overflow.i64(i64, i64)"]) })]
-  let start = Gen(0, 0, [], runtime, [], dict.insert(dict.new(), "fl_str_eq", "fl_str_eq"), "")
+}
+
+fn initial(next: Int, data: List(String)) -> Gen {
+  Gen(0, next, [], data, [], dict.insert(dict.new(), "fl_str_eq", "fl_str_eq"), "")
+}
+
+fn source_path(name: String) -> String {
+  case string.split(name, ".") { [m, .._] -> join(["src/", m, ".fl"]) _ -> name }
+}
+
+// Only the process caller discards main's result. Keep ordinary calls
+// typed and release the returned reference exactly once.
+fn process_entry(g: Gen, owned: Bool) -> Gen {
+  let call = line(g, "define i64 @fl_entry() {\n%r = call i64 @fl_main()")
+  let cleanup = case owned { True -> line(call, "call void @fl_drop(i64 %r)") False -> call }
+  line(cleanup, "ret i64 0\n}")
+}
+
+fn index(functions: List(core.Fun)) -> Dict(String, core.Fun) {
+  list.fold(functions, dict.new(), fn(acc, f) {
+    case f { core.Fun(name, _, _, _) -> dict.insert(acc, name, f) }
+  })
+}
+
+pub fn emit(input: List(core.Fun)) -> Result(String, String) {
+  let functions = list.flat_map(input, recursion.versions)
+  let names = index(functions)
+  let start = initial(0, runtime())
   let generated = list.fold(functions, start, fn(g, f) {
     case f {
-      core.Fun(name, _, result_type, _) -> {
-        let path = case string.split(name, ".") { [m, .._] -> join(["src/", m, ".fl"]) _ -> name }
-        // Only the process caller discards main's result. Keep ordinary
-        // calls typed and release the returned reference exactly once.
-        let entry = case name {
-          "main.main" -> {
-            let call = line(g, "define i64 @fl_entry() {\n%r = call i64 @fl_main()")
-            let cleanup = case live.managed(result_type) { True -> line(call, "call void @fl_drop(i64 %r)") False -> call }
-            line(cleanup, "ret i64 0\n}")
-          }
-          _ -> g
+      core.Fun(name, params, result_type, _) -> {
+        let path = source_path(name)
+        let entry = case name, params {
+          "main.main", [] -> process_entry(g, live.managed(result_type))
+          _, _ -> g
         }
         case constant(entry, path, False) {
           Value(out, id) -> lifted(version(out, names, f, id), names)
@@ -914,4 +1012,178 @@ pub fn emit(input: List(core.Fun)) -> Result(String, String) {
     }
     Gen(_, _, _, _, _, _, e) -> Error(e)
   }
+}
+
+// A development fragment owns its lifted jobs and private globals. Keep
+// every once() definition it uses, even if another fragment also needs it:
+// the first user can disappear on the next edit. Merge whole definitions
+// (including multi-line byte workers), not individual lines, at assembly.
+type Fragment { Fragment(String, String, List(String), List(String)) }
+
+// Only target() consults other declarations in development mode. Record
+// whether each direct call or function value resolves to a definition or
+// an intrinsic. Argument and result types are already in the Core dump.
+fn targets(w: writer.Writer, names: Dict(String, core.Fun), e: core.Expr) -> writer.Writer {
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Direct(name, args) -> {
+      let out = writer.write(w, case dict.has_key(names, name) { True -> "1" False -> "0" })
+      list.fold(args, out, fn(acc, x) { targets(acc, names, x) })
+    }
+    core.Global(name) -> writer.write(w, case dict.has_key(names, name) { True -> "1" False -> "0" })
+    core.Apply(f, args) -> list.fold(args, targets(w, names, f), fn(acc, x) { targets(acc, names, x) })
+    core.Make(_, args) -> list.fold(args, w, fn(acc, x) { targets(acc, names, x) })
+    core.Binary(_, a, b) | core.Let(_, a, b) -> targets(targets(w, names, a), names, b)
+    core.Neg(x) | core.Lambda(_, x) -> targets(w, names, x)
+    core.Match(value, arms) -> list.fold(arms, targets(w, names, value), fn(acc, a) {
+      let core.Arm(_, body) = a
+      targets(acc, names, body)
+    })
+    _ -> w
+  }
+}
+
+// Generated LLVM uses LF and spaces, with literal bytes escaped. The Core
+// dump includes arbitrary literal bytes, so quote both separators there.
+// Compare the complete typed, located tree, not just a hash or source text.
+fn fragment_key(f: core.Fun, names: Dict(String, core.Fun)) -> String {
+  let core.Fun(_, _, _, body) = f
+  let tree = dump.program([f]) |> string.replace("%", "%25") |> string.replace("\t", "%09") |> string.replace("\r", "%0D")
+  writer.finish(targets(writer.new(), names, body) |> writer.write(tree))
+}
+
+fn fragments(old: String) -> #(List(String), Dict(String, Fragment)) {
+  case string.split(old, "\t") {
+    [header, ..rows] if header != "" -> #(string.split(header, "\n"), list.fold(rows, dict.new(), fn(acc, row) {
+      case string.split(row, "\r") {
+        [key, code, ..data] -> dict.insert(acc, key, Fragment(key, code, data, []))
+        _ -> acc
+      }
+    }))
+    _ -> #([], dict.new())
+  }
+}
+
+// Retain a function's global namespace even when another module sorts
+// before it. Fill holes left by deleted definitions before growing the table.
+fn layout(previous: List(String), input: List(core.Fun), names: Dict(String, core.Fun)) -> List(String) {
+  let known = list.fold(previous, dict.new(), fn(acc, name) { dict.insert(acc, name, Nil) })
+  let added = list.filter_map(input, fn(f) {
+    let core.Fun(name, _, _, _) = f
+    case dict.has_key(known, name) { True -> Error(Nil) False -> Ok(name) }
+  })
+  let #(extra, slots) = list.map_fold(previous, added, fn(rest, name) {
+    case dict.has_key(names, name), rest {
+      True, _ -> #(rest, name)
+      False, [next, ..tail] -> #(tail, next)
+      False, [] -> #([], "")
+    }
+  })
+  list.append(slots, extra)
+}
+
+fn lifted_names(name: String, code: List(String)) -> List(String) {
+  let jobs = list.filter(code, fn(line) { string.starts_with(line, "define internal i64 @lambda") })
+  list.index_map(jobs, fn(_, i) { join(["0lambda", num(i), "_", name]) })
+}
+
+fn fragment(saved: Dict(String, Fragment), key: String, name: String, slot: Int, generate: fn(Gen) -> Gen) -> Result(Fragment, String) {
+  case dict.get(saved, key) {
+    Ok(hit) -> Ok(hit)
+    Error(_) -> {
+      // Reserve disjoint ranges for @s and @lambda. Adding literals or
+      // closures in this slot cannot renumber another fragment's globals.
+      let base = slot * 4294967296
+      case generate(initial(base, [])) {
+        Gen(_, next, code, data, [], _, "") -> case next - base <= 4294967296 {
+          True -> Ok(Fragment(key, string.join(list.reverse(code), "\n"), data, [name, ..lifted_names(name, code)]))
+          False -> Error("LLVM fragment exceeds global ID range")
+        }
+        Gen(_, _, _, _, _, _, "") -> Error("unfinished LLVM fragment")
+        Gen(_, _, _, _, _, _, e) -> Error(e)
+      }
+    }
+  }
+}
+
+// Only overflow checks embed numeric source rows in instructions. Other
+// source locations (echo, panic) are Core literals, so a changed location
+// there forces a miss. Never rewrite bytes in a string constant.
+fn relocate(line: String, delta: Int) -> Result(String, Nil) {
+  case line {
+    "call void @fl_trap(ptr " <> rest -> {
+      use parts <- result.try(string.split_once(rest, ", i64 "))
+      let #(path, args) = parts
+      use pair <- result.try(string.split_once(args, ","))
+      let #(row, tail) = pair
+      use n <- result.try(int.parse(row))
+      Ok("call void @fl_trap(ptr " <> path <> ", i64 " <> num(case n { 0 -> 0 _ -> n + delta }) <> "," <> tail)
+    }
+    _ -> Ok(line)
+  }
+}
+
+fn moved_fragment(saved: Dict(String, Fragment), names: Dict(String, core.Fun), f: core.Fun, key: String, delta: Int) -> Result(Fragment, Nil) {
+  case core_cache.decode(core_cache.encode([f]), -delta) {
+    Ok([prior]) -> {
+      use hit <- result.try(dict.get(saved, fragment_key(prior, names)))
+      let Fragment(_, code, data, _) = hit
+      use lines <- result.map(list.try_map(string.split(code, "\n"), fn(line) { relocate(line, delta) }))
+      Fragment(key, string.join(lines, "\n"), data, [])
+    }
+    _ -> Error(Nil)
+  }
+}
+
+pub fn incremental(input: List(core.Fun), old: String, delta: Int) -> Result(#(String, String, List(String)), String) {
+  let names = index(input)
+  let #(previous, saved) = fragments(old)
+  let order = layout(previous, input, names)
+  let header = string.join(order, "\n")
+  let slots = list.filter_map(list.index_map(order, fn(name, i) { #(name, i) }), fn(pair) {
+    let #(name, i) = pair
+    use f <- result.map(dict.get(names, name))
+    #(f, i)
+  })
+  // Don't run release-only countdown versioning: it can embed another
+  // body's code, violating the dependency rule in targets().
+  use bodies <- result.try(list.try_map(slots, fn(pair) {
+    let #(f, i) = pair
+    let core.Fun(name, _, _, _) = f
+    let key = fragment_key(f, names)
+    let available = case delta > 0 && !dict.has_key(saved, key) {
+      True -> case moved_fragment(saved, names, f, key, delta) {
+        Ok(hit) -> dict.insert(saved, key, hit)
+        Error(_) -> saved
+      }
+      False -> saved
+    }
+    fragment(available, key, name, i, fn(g) {
+      let core.Fun(_, params, _, body) = live.function(f)
+      let Value(out, path) = constant(g, source_path(name), False)
+      let job = Job(symbol(name), path, [], params, body)
+      lifted(function(out, names, name, job, ""), names)
+    })
+  }))
+  use all <- result.try(case dict.get(names, "main.main") {
+    Ok(core.Fun(_, [], t, _)) -> {
+      let owned = live.managed(t)
+      let key = case owned { True -> "entry:drop" False -> "entry" }
+      use entry <- result.map(fragment(saved, key, "fl_entry", 0, fn(g) { process_entry(g, owned) }))
+      [entry, ..bodies]
+    }
+    _ -> Ok(bodies)
+  })
+  let data = list.flat_map(all, fn(item) { let Fragment(_, _, globals, _) = item globals })
+  let prefix = list.fold(runtime(), write(writer.new(), "source_filename = \"flint\""), write)
+  let ir = list.fold(all, list.fold(list.unique(data), prefix, write), fn(w, item) {
+    let Fragment(_, code, _, _) = item
+    write(w, code)
+  })
+  let cache = list.fold(all, writer.write(writer.new(), header), fn(w, item) {
+    let Fragment(key, code, globals, _) = item
+    w |> writer.write("\t") |> writer.write(string.join([key, code, ..globals], "\r"))
+  })
+  let generated = list.flat_map(all, fn(item) { let Fragment(_, _, _, changed) = item changed })
+  Ok(#(writer.finish(ir), writer.finish(cache), generated))
 }

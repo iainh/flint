@@ -60,6 +60,11 @@ pub fn clean(a: std.mem.Allocator, io: Io, name: []const u8) !void {
                 try remove(cache, io, entry.name, std.elf.MAGIC);
             } else if (std.mem.eql(u8, entry.name, "llvmcache.timestamp")) {
                 try remove(cache, io, entry.name, "");
+            } else if (std.mem.eql(u8, entry.name, "front-app") or std.mem.eql(u8, entry.name, "front-lib") or
+                std.mem.eql(u8, entry.name, "front-core") or std.mem.eql(u8, entry.name, "front-arm-core") or
+                std.mem.eql(u8, entry.name, "front-ir"))
+            {
+                try remove(cache, io, entry.name, "FRONT1\n");
             }
         }
         build.deleteDir(io, ".flint-cache") catch |err| switch (err) {

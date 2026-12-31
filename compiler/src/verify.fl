@@ -150,7 +150,7 @@ fn local(ps: List(core.Param), name: String, t: core.Ty) -> Result(Nil, String) 
 fn target(fs: Dict(String, core.Fun), name: String, sig: core.Ty) -> Result(Nil, String) {
   case dict.get(fs, name) {
     Ok(core.Fun(_, ps, t, _)) -> require(same(signature(ps, t), sig), string.append("wrong Core signature: ", name))
-    Error(_) -> require(string.starts_with(name, "flint/"), string.append("unknown Core function: ", name))
+    Error(_) -> require(string.starts_with(name, "flint/") || string.starts_with(name, "c/") || string.starts_with(name, "sqlite.sql_") || string.starts_with(name, "raylib.ray_"), string.append("unknown Core function: ", name))
   }
 }
 

@@ -1,17 +1,20 @@
+import cimport
 import core
 import flint/string
 import live
 
 // src/task_abi.zig: the pool needs the layout of each slot before and
 // after a callback, including when cancellation leaves a mix of both.
-fn map_symbol(prefix: String, args: List(core.Ty)) -> Result(String, String) {
+fn mask(t: core.Ty) -> String {
+  case live.managed(t) { True -> "m" False -> "s" }
+}
+
+fn map_symbol(prefix: String, args: List(core.Ty), fallible: Bool) -> Result(String, String) {
   case args {
-    [_, core.Fn([input], output), .._] -> {
-      let layout = case live.managed(input) {
-        True -> case live.managed(output) { True -> "mm" False -> "ms" }
-        False -> case live.managed(output) { True -> "sm" False -> "ss" }
-      }
-      Ok(string.append(prefix, layout))
+    [_, core.Fn([input], output), .._] -> case fallible, output {
+      False, _ -> Ok(prefix <> mask(input) <> mask(output))
+      True, core.Con("Result", [ok, error]) -> Ok(prefix <> mask(input) <> mask(ok) <> mask(error))
+      True, _ -> Error("expected a fallible task callback")
     }
     _ -> Error("expected a unary task callback")
   }
@@ -21,6 +24,13 @@ fn map_symbol(prefix: String, args: List(core.Ty)) -> Result(String, String) {
 // checking. Never infer a foreign symbol from an arbitrary source name.
 pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(String, String) {
   case name {
+    "c/" <> id -> case string.split(id, ".") {
+      [lib, member] -> Ok(cimport.symbol(lib, member))
+      _ -> Error("invalid C function: " <> id)
+    }
+    "flint/lookup.exchange" -> Ok("fl_lookup_exchange")
+    "sqlite.sql_" <> op -> Ok("fl_sql_" <> op)
+    "raylib.ray_" <> op -> Ok("fl_ray_" <> op)
     "echo$" -> Ok("fl_echo")
     "assert$" -> Ok("fl_assert_fail")
     "panic$" -> Ok("fl_panic")
@@ -127,10 +137,26 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/fs.rename" -> Ok("fl_fs_rename")
     "flint/fs.executable" -> Ok("fl_fs_executable")
     "flint/fs.temp_dir" -> Ok("fl_fs_temp_dir")
+    "flint/fs.open_dir_at" -> Ok("fl_fs_open_dir_at")
+    "flint/fs.close" -> Ok("fl_fs_close")
+    "flint/fs.absolute_dir" -> Ok("fl_fs_absolute_dir")
+    "flint/fs.descriptor_path" -> Ok("fl_fs_descriptor_path")
+    "flint/fs.mkdir_at" -> Ok("fl_fs_mkdir_at")
+    "flint/fs.kind_at" -> Ok("fl_fs_kind_at")
+    "flint/fs.create_at" -> Ok("fl_fs_create_at")
+    "flint/fs.open_single_at" -> Ok("fl_fs_open_single_at")
+    "flint/fs.read_tail" -> Ok("fl_fs_read_tail")
+    "flint/fs.write_fd" -> Ok("fl_fs_write_fd")
+    "flint/fs.lock_exclusive" -> Ok("fl_fs_lock_exclusive")
+    "flint/fs.remove_matching" -> Ok("fl_fs_remove_matching")
+    "flint/fs.remove_empty_at" -> Ok("fl_fs_remove_empty_at")
     "flint/path.join" -> Ok("fl_path_join")
     "flint/path.basename" -> Ok("fl_path_basename")
     "flint/path.dirname" -> Ok("fl_path_dirname")
     "flint/process.run" -> Ok("fl_process_run")
+    "flint/process.exec" -> Ok("fl_process_exec")
+    "flint/process.sleep_ms" -> Ok("fl_process_sleep_ms")
+    "flint/process.host_target" -> Ok("fl_process_host_target")
     "flint/process.set_exit_status" -> Ok("fl_process_set_exit_status")
     "flint/process.monotonic_ns" -> Ok("fl_process_monotonic_ns")
     "flint/array.array_new" -> case result {
@@ -151,8 +177,17 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/list.restore" -> Ok("fl_list_restore")
     "flint/list.list_push" -> Ok("fl_list_push")
     "flint/task.read_ints" -> Ok("fl_task_read_ints")
-    "flint/task.map" -> map_symbol("fl_task_map_", args)
-    "flint/task.map_limit" -> map_symbol("fl_task_map_limit_", args)
+    "flint/task.map" -> map_symbol("fl_task_map_", args, False)
+    "flint/task.map_limit" -> map_symbol("fl_task_map_limit_", args, False)
+    "flint/task.try_map" -> map_symbol("fl_task_try_map_", args, True)
+    "flint/task.try_map_limit" -> map_symbol("fl_task_try_map_limit_", args, True)
+    "flint/task.scope" -> Ok("fl_task_scope")
+    "flint/task.start" -> case args {
+      [_, core.Fn([], output)] -> Ok("fl_task_start_" <> mask(output))
+      _ -> Error("expected a nullary task callback")
+    }
+    "flint/task.await" -> Ok("fl_task_await_run")
+    "flint/task.discard" -> Ok("fl_task_discard_run")
     _ -> Error(string.append("unsupported intrinsic: ", name))
   }
 }

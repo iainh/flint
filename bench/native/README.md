@@ -1,10 +1,10 @@
 # Native release benchmarks
 
-**Both Flint compilers used less peak memory than Go on all seven builds.** Workload medians ranged from 36.1 to 37.2 MiB for Flint, 61.1 to 62.1 MiB for Go and 19.5 to 22.6 MiB for OCaml. Flint had the fastest clean build on every workload: the bootstrap compiler led six and self-hosted Flint led the ten-module chain.
+**Access-log processing fell from 51.79 to 35.44 ms for bootstrap Flint and from 90.16 to 39.28 ms for self-hosted Flint.** Go still led at 18.48 ms. The [paired measurements](#faster-line-input-and-byte-scans) also show gains in six other parsers and scanners.
 
-Compared with the previous nine-compiler run (`ba16bf1`), the median of the seven build medians fell from 84.61 to 69.53 ms for the bootstrap compiler and from 167.98 to 74.98 ms for self-hosted Flint. Every workload built faster. A separate comparison against the previous builds found all 14 stripped Flint executables byte-identical. Execution times still varied between runs, including bootstrap Fibonacci (34.74 to 37.03 ms).
+Both Flint compilers used less peak memory than Go on all seven builds. Workload medians ranged from 36.1 to 37.3 MiB for Flint, 61.0 to 62.3 MiB for Go and 19.5 to 22.7 MiB for OCaml. Flint led five clean builds, OCaml led collection and Zig led access logs. Compared with the previous run, the median of the seven build medians went from 69.53 to 69.84 ms for bootstrap Flint and from 74.98 to 66.79 ms for self-hosted Flint. Both access-log builds took about 5 ms longer.
 
-Go still processed access logs in 18.31 ms, compared with 51.79 ms for the Flint bootstrap compiler and 90.16 ms for self-hosted Flint. The gap narrowed on the cache simulation: Go took 43.32 ms and Flint took 48.34 and 47.97 ms.
+The stripped access-log binaries grew by 16 bytes each. The self-hosted collection binary grew from 14,600 to 18,696 bytes. Its executable segment grew from 3,881 to 4,169 bytes, crossing a 4 KiB page boundary and moving the next segment by one page. The reusable line slot occupies zero-initialized memory, so its contents take no space in the file.
 
 The chart uses the optional `flint-llvm` helper for both Flint compilers and selective library loading for self-hosted Flint. The [earlier experiments](#compiler-experiments) separate these effects and compare alternative linker settings.
 
@@ -31,6 +31,28 @@ The log input contains 4,346,955 bytes of well-formed ASCII, including statuses 
 The cache trace mixes three accesses to a hot region of 384 lines with one access across 8,192 lines. Each program generates the same trace, promotes hits and replaces the least recently used line on a full-set miss. It counts dirty evictions without flushing at exit. The reference tracks full addresses in ordered dictionaries rather than packed tags. This measures indexed updates and branch behaviour, not hardware cache latency.
 
 The collection benchmark compares representations as well as compilers. The Flint and OCaml sources prepend in descending order to build linked lists. Both Flint compilers now eliminate this particular list. Rust, Blood and C++ use vectors, Go fills a slice, Zig uses a single allocation and Roc appends to a `List`. The reference generates the sequence during the fold. All integer results fit the participating types. These are small native applications, not a measure of compiler throughput on large codebases.
+
+## Faster line input and byte scans
+
+The same access-log source now takes 30% less time with the bootstrap compiler and 60% less with self-hosted Flint. On 10,007 records, Valgrind counted 56 heap allocations per program, down from 30,035. The full comparison above measures different runs. These [paired samples](byte-scans.csv) compare the previous and current builds in the same session, with one warm-up and 15 measured rounds shuffled with seed 51. Each process read from a pipe and checked its answer against the same expected output.
+
+| Work per process | Flint · Zig (ms, before → after) | Flint · self (ms, before → after) |
+|---|---:|---:|
+| Process 250,000 access records | 49.37 → 34.40 | 89.09 → 35.74 |
+| Parse 18,000 JSON objects and check a field | 48.47 → 46.66 | 88.99 → 51.36 |
+| Percent-decode 30,000 URIs | 24.02 → 22.07 | 39.95 → 22.70 |
+| Scan 12,000 source lines | 18.98 → 17.59 | 25.04 → 17.63 |
+| Decode 24,000 editor paths | 49.95 → 34.55 | 62.24 → 35.53 |
+| Parse 18,000 manifests | 40.81 → 34.04 | 42.47 → 34.12 |
+| Decode 12,000 escaped string literals | 23.15 → 7.98 | 34.05 → 8.86 |
+
+Only the access-log program reads a stream of distinct records. Each other probe reads one example and repeats the operation in memory. The editor path, manifest and literal probes include changes to the Flint source: their loops use `bytes.get_or` with −1, outside the byte range, instead of allocating a `Result` at each position. The same change applies to language server headers, manifest comments and LLVM escaping. The table measures the combined changes, not the contribution of each optimization.
+
+1. Self-hosted Flint borrows a byte buffer only when the owner survives evaluation of **all** arguments. This avoids reference-count updates inside loops. See [Ullrich and de Moura, *Counting Immutable Beans*](https://doi.org/10.1145/3412932.3412935).
+2. Both compilers expose byte reads and ASCII word scans to LLVM for inlining. An unsigned comparison rejects negative offsets and offsets past the last byte before the load. See [Peyton Jones and Santos, *A Transformation-Based Optimiser for Haskell*](https://doi.org/10.1016/S0167-6423(97)00029-4).
+3. On glibc, the runtime scans the existing standard input buffer for a newline with `memchr`. It shares the stream cursor with binary reads. `getline` handles refills, split records, unterminated lines and other C libraries. Compare [Ellmann and Neumann, *One Pass to Parse Them All*](https://www.vldb.org/pvldb/vol19/p3579-ellmann.pdf).
+4. For eligible immediate matches on `io.read_line()`, a private worker returns the tag in the low bit of the aligned string pointer. A stored or escaping `Result` keeps its ordinary representation. This adapts the worker/wrapper approach in [Baker-Finch et al., *Constructed Product Result Analysis for Haskell*](https://doi.org/10.1017/S0956796803004751).
+5. The stream retains one 1 KiB slot. It reuses the bytes only when no client still owns the string. Long lines and reads while the slot is shared get independent storage. See [Reinking et al., *Perceus*](https://doi.org/10.1145/3453483.3454032).
 
 ## Compiler experiments
 

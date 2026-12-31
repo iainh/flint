@@ -1,0 +1,281 @@
+import flint/bytes
+import flint/fs
+import flint/io
+import flint/list
+import flint/path
+import flint/process
+import flint/result
+import flint/string
+import resolve
+
+fn opened(file: Result(Int, String), @noescape work: @native_only fn(Int) -> Result(Nil, String)) -> Result(Nil, String) {
+  use fd <- result.try(file)
+  let outcome = work(fd)
+  let closed = fs.close(fd)
+  use _ <- result.try(outcome)
+  closed
+}
+
+fn mkdir(parent: Int, name: String, exclusive: Bool) -> Result(Nil, String) {
+  case fs.mkdir_at(parent, name) {
+    Error("PathAlreadyExists") -> case exclusive {
+      True -> Error("Destination already exists. Use 'flint init' in an existing directory.")
+      False -> Ok(Nil)
+    }
+    outcome -> outcome
+  }
+}
+
+// Linux AT_FDCWD. Reserve the leaf with one exclusive mkdir for new.
+fn directories(dest: String, exclusive: Bool) -> Result(Nil, String) {
+  let parent = path.dirname(dest)
+  use _ <- result.try(case parent == dest || parent == "." || parent == "/" {
+    True -> Ok(Nil)
+    False -> directories(parent, False)
+  })
+  mkdir(-100, dest, exclusive)
+}
+
+fn create(parent: Int, name: String, data: String) -> Result(Nil, String) {
+  fs.create_at(parent, name, bytes.from_string(data))
+}
+
+fn sources(parent: Int, target: String) -> Result(Nil, String) {
+  use _ <- result.try(mkdir(parent, "src", False))
+  use src <- opened(fs.open_dir_at(parent, "src", False))
+  use main <- result.try(fs.kind_at(src, "main.fl"))
+  use api <- result.try(fs.kind_at(src, "api.fl"))
+  let lib = target == "--lib" || (target == "" && api == 1)
+  case target == "" && main == 1 && api == 1 {
+    True -> Error("Found both src/main.fl and src/api.fl. Choose --bin or --lib.")
+    False -> case case lib { True -> api False -> main } {
+      1 -> Ok(Nil)
+      0 -> case lib {
+        True -> create(src, "api.fl", "@export(c, \"flint_add\")\npub fn add(a: Int, b: Int) -> Int {\n  a + b\n}\n")
+        False -> create(src, "main.fl", "import flint/io\n\npub fn main() -> Nil {\n  io.println(\"Hello, world!\")\n}\n")
+      }
+      _ -> Error("The source path must be a regular file.")
+    }
+  }
+}
+
+fn line_end(data: bytes.Bytes, end: Int) -> Int {
+  case bytes.get_or(data, end - 1, -1) { 10 | 13 -> line_end(data, end - 1) _ -> end }
+}
+
+// A later negation can cancel an earlier rule. Inspect only the last rule,
+// not the whole file, and never require the other lines to be UTF-8.
+fn ignore_build(parent: Int) -> Result(Nil, String) {
+  let file = fs.open_single_at(parent, ".gitignore", True)
+  use fd <- opened(result.map_error(file, fn(_) { "Refusing to modify a linked or non-regular .gitignore." }))
+  use tail <- result.try(fs.read_tail(fd, 10))
+  let n = bytes.length(tail)
+  let start = line_end(tail, n) - 7
+  let complete = (start == 0 && n < 10) || bytes.get_or(tail, start - 1, -1) == 10
+  let rule = bytes.slice(tail, start, 7) |> result.try(bytes.to_string)
+  case complete && result.unwrap(rule, "") == "/build/" {
+    True -> Ok(Nil)
+    False -> case bytes.get_or(tail, n - 1, 10) {
+      10 -> fs.write_fd(fd, bytes.from_string("/build/\n"))
+      _ -> fs.write_fd(fd, bytes.from_string("\n/build/\n"))
+    }
+  }
+}
+
+fn inside_repo(dir: String) -> Result(Bool, String) {
+  use marker <- result.try(fs.kind_at(-100, path.join(dir, ".git")))
+  case marker == 0 && dir != "/" { True -> inside_repo(path.dirname(dir)) False -> Ok(marker != 0) }
+}
+
+fn git(parent: Int, vcs: String) -> Result(Nil, String) {
+  use _ <- result.try(ignore_build(parent))
+  use skip <- result.try(case vcs {
+    "none" -> Ok(True)
+    "git" -> Ok(False)
+    _ -> fs.absolute_dir(parent) |> result.try(inside_repo)
+  })
+  case skip {
+    True -> Ok(Nil)
+    False -> {
+      // The child cannot inherit a CLOEXEC descriptor. Resolve the pinned
+      // directory via our process, not the possibly replaced project path.
+      let dir = fs.descriptor_path(parent)
+      case process.run("git", ["-C", dir, "init", "--quiet"]) {
+        Ok(process.Output(0, _, _)) -> Ok(Nil)
+        Error("No such file or directory") -> Error("Git was not found. Install Git or retry with 'flint init --vcs none' in this directory.")
+        _ -> Error("Git initialization failed. Retry with 'flint init' after correcting the Git configuration.")
+      }
+    }
+  }
+}
+
+fn inferred(dest: String) -> Result(String, String) {
+  use base <- result.try(case string.starts_with(dest, "/") { True -> Ok("/") False -> fs.absolute_dir(-100) })
+  let full = list.fold(string.split(dest, "/"), base, fn(dir, component) {
+    case component { "" | "." -> dir ".." -> path.dirname(dir) _ -> path.join(dir, component) }
+  })
+  Ok(path.basename(full))
+}
+
+fn scaffold(dest: String, new: Bool, name: Result(String, Nil), target: String, vcs: String) -> Result(Nil, String) {
+  use project <- result.try(case name { Ok(s) -> Ok(s) Error(_) -> inferred(dest) })
+  case resolve.valid_project_name(project) {
+    False -> Error("Invalid project name. Use --name with ASCII letters, digits, '_' or '-', starting with a letter or digit.")
+    True -> {
+      use _ <- result.try(directories(dest, new))
+      use dir <- opened(fs.open_dir_at(-100, dest, True))
+      use manifest <- result.try(fs.kind_at(dir, "flint.toml"))
+      case manifest {
+        0 -> {
+          use _ <- result.try(sources(dir, target))
+          use _ <- result.try(git(dir, vcs))
+          create(dir, "flint.toml", "name = \"" <> project <> "\"\nversion = \"0.1.0\"\n")
+        }
+        _ -> Error("This directory already contains flint.toml.")
+      }
+    }
+  }
+}
+
+fn usage(command: String) -> Int {
+  let arg = case command { "new" -> "<path>" _ -> "[path]" }
+  io.println_error("usage: flint " <> command <> " " <> arg <> " [--bin|--lib] [--name <name>] [--vcs git|none]")
+  2
+}
+
+fn options(command: String, args: List(String), dest: String, name: Result(String, Nil), target: String, vcs: String) -> Int {
+  case args {
+    [] -> case command == "new" && dest == "" {
+      True -> usage(command)
+      False -> {
+        let dir = case dest { "" -> "." _ -> dest }
+        case scaffold(dir, command == "new", name, target, vcs) {
+          Error(e) -> { io.println_error("flint " <> command <> ": " <> dir <> ": " <> e) 1 }
+          Ok(_) -> {
+            let verb = case command { "new" -> "Created" _ -> "Initialized" }
+            io.println_error(verb <> " Flint project in " <> dir)
+            0
+          }
+        }
+      }
+    }
+    ["--name", value, ..rest] -> case result.is_ok(name) || string.starts_with(value, "-") {
+      True -> usage(command)
+      False -> options(command, rest, dest, Ok(value), target, vcs)
+    }
+    ["--vcs", value, ..rest] -> case vcs == "" && (value == "git" || value == "none") {
+      True -> options(command, rest, dest, name, target, value)
+      False -> usage(command)
+    }
+    [arg, ..rest] -> case arg {
+      "--bin" | "--lib" -> case target {
+        "" -> options(command, rest, dest, name, arg, vcs)
+        _ -> usage(command)
+      }
+      _ -> case dest != "" || arg == "" || string.starts_with(arg, "-") {
+        True -> usage(command)
+        False -> options(command, rest, arg, name, target, vcs)
+      }
+    }
+  }
+}
+
+@native_only pub fn run(command: String, args: List(String)) -> Int {
+  options(command, args, "", Error(Nil), "", "")
+}
+
+// Keep each parent pinned. O_NOFOLLOW only protects the final component.
+fn child(parent: Int, name: String, @noescape work: @native_only fn(Int) -> Result(Nil, String)) -> Result(Nil, String) {
+  case fs.open_dir_at(parent, name, False) {
+    Error("FileNotFound") | Error("NotDir") | Error("SymLinkLoop") -> Ok(Nil)
+    fd -> opened(fd, work)
+  }
+}
+
+fn remove(dir: Int, name: String, prefix: String) -> Result(Nil, String) {
+  fs.remove_matching(dir, name, bytes.from_string(prefix))
+}
+
+fn hex(data: bytes.Bytes, i: Int, first: Int) -> Bool {
+  let c = bytes.get_or(data, i, -1)
+  c == -1 || (((c >= 48 && c <= 57) || (c >= first && c < first + 6)) && hex(data, i + 1, first))
+}
+
+fn cache_entry(cache: Int, name: String) -> Result(Nil, String) {
+  case string.byte_length(name) {
+    64 -> case hex(bytes.from_string(name), 0, 97) {
+      True -> remove(cache, name, "FLINT\u{1}")
+      False -> Ok(Nil)
+    }
+    50 -> case string.starts_with(name, "llvmcache-") && hex(bytes.from_string(name), 10, 65) {
+      True -> remove(cache, name, "\u{7f}ELF")
+      False -> Ok(Nil)
+    }
+    _ -> case name {
+      "llvmcache.timestamp" -> remove(cache, name, "")
+      "front-app" | "front-lib" | "front-core" | "front-arm-core" | "front-ir" -> remove(cache, name, "FRONT1\n")
+      _ -> Ok(Nil)
+    }
+  }
+}
+
+fn clean_cache(build: Int) -> Result(Nil, String) {
+  use cache <- child(build, ".flint-cache")
+  use entries <- result.try(fs.entries(fs.descriptor_path(cache)))
+  use _ <- result.try(list.try_fold(entries, Nil, fn(_, name) { cache_entry(cache, name) }))
+  fs.remove_empty_at(build, ".flint-cache")
+}
+
+fn executable(dir: Int, name: String) -> Result(Nil, String) {
+  use _ <- result.try(remove(dir, name, "\u{7f}ELF"))
+  remove(dir, "program.o", "\u{7f}ELF")
+}
+
+fn cross(base: Int, name: String) -> Result(Nil, String) {
+  use target <- child(base, "aarch64-linux-musl")
+  use release <- child(target, "release")
+  executable(release, name)
+}
+
+fn published(build: Int, name: String) -> Result(Nil, String) {
+  use _ <- result.try(clean_cache(build))
+  use _ <- result.try(executable(build, name))
+  use _ <- result.try(remove(build, "lib" <> name <> ".a", "!<arch>\n"))
+  use _ <- result.try(remove(build, "lib" <> name <> ".so", "\u{7f}ELF"))
+  use _ <- result.try(remove(build, name <> ".h", "#pragma once\n#include <stdint.h>\n\n"))
+  case name {
+    "aarch64-linux-musl" -> child(build, ".targets", fn(base) { cross(base, name) })
+    _ -> cross(build, name)
+  }
+}
+
+// Build and clean must agree on which inode serializes publication. Keep
+// the lock in place even after all generated files have been removed.
+@native_only pub fn publish(@noescape work: @native_only fn() -> Result(Nil, String)) -> Result(Nil, String) {
+  use build <- opened(fs.open_dir_at(-100, "build", False))
+  use lock <- opened(fs.open_single_at(build, ".lock", True))
+  use _ <- result.try(fs.lock_exclusive(lock))
+  work()
+}
+
+// Without a publication lock only cached objects can belong to Flint.
+fn clean_project(manifest: String) -> Result(Nil, String) {
+  use config <- result.try(resolve.manifest(manifest))
+  let name = case config { resolve.Manifest(project, _) -> project }
+  use build <- child(-100, "build")
+  case fs.open_single_at(build, ".lock", False) {
+    Error("FileNotFound") -> clean_cache(build)
+    fd -> {
+      use lock <- opened(fd)
+      use _ <- result.try(fs.lock_exclusive(lock))
+      published(build, name)
+    }
+  }
+}
+
+@native_only pub fn clean(manifest: String) -> Int {
+  case clean_project(manifest) {
+    Ok(_) -> 0
+    Error(e) -> { io.println_error(e) 1 }
+  }
+}

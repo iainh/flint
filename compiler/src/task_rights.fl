@@ -1,0 +1,209 @@
+import core
+import flint/dict
+import flint/list
+import flint/result
+import headers
+import syntax
+
+// DESIGN §17. The scope parameter may name the otherwise confined type.
+// Infer it from the callback slot only when its annotation resolves to Scope.
+pub fn parameters(scope: headers.Scope, context: List(core.Ty), ps: List(syntax.Param)) -> List(syntax.Param) {
+  case context, ps {
+    [core.Fn([core.Con("flint/task.Scope", [])], _)],
+    [syntax.Param(at, id, b, n, syntax.Explicit(syntax.Named(loc, name, [])), label)] ->
+      case headers.resolve_member(scope, loc, name, True) {
+        Ok("flint/task.Scope") -> [syntax.Param(at, id, b, n, syntax.Inferred, label)]
+        _ -> ps
+      }
+    _, _ -> ps
+  }
+}
+
+// A one-expression block disappears in Core. Check the direct argument
+// requirement while we still have syntax, after ordering labels and pipes.
+pub fn direct(name: String, args: List(syntax.Expr)) -> Result(Nil, String) {
+  case name {
+    "flint/task.scope" -> case args {
+      [syntax.Lambda(_, [_], _, _)] -> Ok(Nil)
+      _ -> Error("task.scope requires a direct fn(scope) callback")
+    }
+    "flint/task.start" -> case args {
+      [syntax.Name(_, _), syntax.Lambda(_, [], _, _)] -> Ok(Nil)
+      _ -> Error("expected let handle = task.start(scope, fn() { ... })")
+    }
+    "flint/task.await" | "flint/task.discard" -> case args {
+      [syntax.Name(_, _)] -> Ok(Nil)
+      _ -> Error("expected a handle bound directly by let from task.start")
+    }
+    _ -> Ok(Nil)
+  }
+}
+
+// Check resolved calls before specialization or closure conversion. Imports,
+// use, labels and pipes now have the same representation as ordinary calls.
+type State { Owner Live Taken Outer }
+type Right { Right(String, syntax.Loc, State) }
+type Rights = List(Right)
+
+pub fn check(scope: headers.Scope, body: core.Expr) -> Result(Nil, String) {
+  let headers.Scope(_, imports) = scope
+  let enabled = dict.fold(imports, False, fn(found, _, target) { case target {
+    "flint/task" | "flint/task." <> _ -> True
+    _ -> found
+  } })
+  case enabled {
+    False -> Ok(Nil)
+    True -> { use _ <- result.try(expr(scope, [], body)) Ok(Nil) }
+  }
+}
+
+fn find(rs: Rights, name: String) -> Result(Right, Nil) {
+  list.find(rs, fn(r) { case r { Right(id, _, _) -> id == name } })
+}
+
+fn binding(scope: headers.Scope, rs: Rights, at: syntax.Loc, name: String) -> Result(Nil, String) {
+  case find(rs, name) {
+    Ok(_) -> Error(headers.issue(scope, at, "cannot shadow task right '" <> name <> "'"))
+    _ -> Ok(Nil)
+  }
+}
+
+fn pattern(scope: headers.Scope, rs: Rights, at: syntax.Loc, p: core.Pat) -> Result(Nil, String) {
+  case p {
+    core.Bind(name, _) | core.Prefix(_, name) -> binding(scope, rs, at, name)
+    core.Alias(x, y) -> {
+      use _ <- result.try(pattern(scope, rs, at, x))
+      pattern(scope, rs, at, y)
+    }
+    core.Tag(_, fields) -> list.fold(fields, Ok(Nil), fn(acc, x) {
+      use _ <- result.try(acc)
+      pattern(scope, rs, at, x)
+    })
+    _ -> Ok(Nil)
+  }
+}
+
+fn callback(scope: headers.Scope, rs: Rights, at: syntax.Loc, ps: List(core.Param), body: core.Expr, owner: Bool) -> Result(Rights, String) {
+  use _ <- result.try(list.fold(ps, Ok(Nil), fn(acc, p) {
+    use _ <- result.try(acc)
+    case p { core.Param(name, _) -> binding(scope, rs, at, name) }
+  }))
+  let outer = list.map(rs, fn(r) { case r { Right(id, loc, _) -> Right(id, loc, Outer) } })
+  let inner = case owner, ps {
+    True, [core.Param(name, _)] -> case name { "_" -> outer _ -> [Right(name, at, Owner), ..outer] }
+    _, _ -> outer
+  }
+  use _ <- result.try(expr(scope, inner, body))
+  Ok(rs)
+}
+
+fn use_right(scope: headers.Scope, rs: Rights, arg: core.Expr, start: Bool) -> Result(Rights, String) {
+  let core.Expr(at, _, node) = arg
+  let name = case node { core.Local(id) -> id _ -> "" }
+  case find(rs, name), start {
+    Ok(Right(_, _, Outer)), _ -> Error(headers.issue(scope, at, "cannot capture task right '" <> name <> "'"))
+    Ok(Right(_, _, Owner)), True -> Ok(rs)
+    Ok(Right(_, _, Live)), False -> Ok(list.map(rs, fn(r) { case r { Right(id, loc, _) -> case id == name {
+      True -> Right(id, loc, Taken)
+      False -> r
+    } } }))
+    Ok(Right(_, _, Taken)), False -> Error(headers.issue(scope, at, "task handle '" <> name <> "' was already consumed"))
+    _, True -> Error(headers.issue(scope, at, "task.start requires the owning task.scope parameter"))
+    _, False -> Error(headers.issue(scope, at, "expected a handle bound directly by let from task.start"))
+  }
+}
+
+fn leave(scope: headers.Scope, rs: Rights, count: Int) -> Result(Rights, String) {
+  case count, rs {
+    0, _ -> Ok(rs)
+    _, [Right(name, at, Live), ..] -> Error(headers.issue(scope, at, "unused task handle '" <> name <> "'; await or discard it on every path"))
+    _, [_, ..rest] -> leave(scope, rest, count - 1)
+    _, [] -> Ok([])
+  }
+}
+
+fn statement(scope: headers.Scope, rs: Rights, at: syntax.Loc, name: String, value: core.Expr) -> Result(Rights, String) {
+  use _ <- result.try(binding(scope, rs, at, name))
+  case value {
+    core.Expr(_, _, core.Direct("flint/task.start", [owner, core.Expr(loc, _, core.Lambda([], body))])) -> case name {
+      "_" -> Error(headers.issue(scope, at, "expected let handle = task.start(scope, fn() { ... })"))
+      _ -> {
+        use _ <- result.try(use_right(scope, rs, owner, True))
+        use _ <- result.try(callback(scope, rs, loc, [], body, False))
+        Ok([Right(name, at, Live), ..rs])
+      }
+    }
+    _ -> expr(scope, rs, value)
+  }
+}
+
+fn block(scope: headers.Scope, rs: Rights, e: core.Expr, count: Int) -> Result(Rights, String) {
+  case e {
+    core.Expr(at, _, core.Let(name, value, tail)) -> case statement(scope, rs, at, name, value) {
+      Error(e) -> Error(e)
+      Ok(next) -> {
+        let added = case value { core.Expr(_, _, core.Direct("flint/task.start", _)) -> 1 _ -> 0 }
+        block(scope, next, tail, count + added)
+      }
+    }
+    _ -> {
+      use after <- result.try(expr(scope, rs, e))
+      leave(scope, after, count)
+    }
+  }
+}
+
+fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String) {
+  let core.Expr(at, _, node) = e
+  case node {
+    core.Local(name) -> case find(rs, name) {
+      Error(_) -> Ok(rs)
+      Ok(Right(_, _, Outer)) -> Error(headers.issue(scope, at, "cannot capture task right '" <> name <> "'"))
+      _ -> Error(headers.issue(scope, at, "task right '" <> name <> "' cannot escape or be aliased"))
+    }
+    core.Global(name) -> case name {
+      "flint/task.scope" | "flint/task.start" | "flint/task.await" | "flint/task.discard" ->
+        Error(headers.issue(scope, at, name <> " must be called directly"))
+      _ -> Ok(rs)
+    }
+    core.Direct("flint/task.scope", args) -> case args {
+      [core.Expr(loc, _, core.Lambda(ps, body))] -> callback(scope, rs, loc, ps, body, True)
+      _ -> Error(headers.issue(scope, at, "task.scope requires a direct fn(scope) callback"))
+    }
+    core.Direct("flint/task.start", _) -> Error(headers.issue(scope, at, "bind task.start directly with let and a fn() callback"))
+    core.Direct("flint/task.await", [arg]) | core.Direct("flint/task.discard", [arg]) -> use_right(scope, rs, arg, False)
+    core.Direct(_, args) | core.Make(_, args) -> arguments(scope, rs, args)
+    core.Apply(f, args) -> arguments(scope, rs, [f, ..args])
+    core.Binary(_, x, y) -> arguments(scope, rs, [x, y])
+    core.Neg(x) -> expr(scope, rs, x)
+    core.Lambda(ps, body) -> callback(scope, rs, at, ps, body, False)
+    core.Let(_, _, _) -> block(scope, rs, e, 0)
+    core.Match(x, arms) -> {
+      use before <- result.try(expr(scope, rs, x))
+      // Every arm starts after the scrutinee and must leave the same
+      // rights for the suffix. Returning Error is a normal exit too.
+      use states <- result.try(list.fold(arms, Ok([]), fn(acc, arm) {
+        use previous <- result.try(acc)
+        let core.Arm(p, core.Expr(loc, _, _) as body) = arm
+        use _ <- result.try(pattern(scope, before, loc, p))
+        use after <- result.try(expr(scope, before, body))
+        case previous {
+          [] -> Ok([after])
+          [first, ..] -> case first == after {
+            True -> Ok(previous)
+            False -> Error(headers.issue(scope, loc, "task handle must be awaited or discarded on every path"))
+          }
+        }
+      }))
+      case states { [] -> Ok(before) [after, ..] -> Ok(after) }
+    }
+    _ -> Ok(rs)
+  }
+}
+
+fn arguments(scope: headers.Scope, rs: Rights, args: List(core.Expr)) -> Result(Rights, String) {
+  list.fold(args, Ok(rs), fn(acc, x) {
+    use next <- result.try(acc)
+    expr(scope, next, x)
+  })
+}

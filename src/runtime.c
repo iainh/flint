@@ -631,25 +631,67 @@ int fl_valid_utf8(const unsigned char *p, uint64_t len) {
     return 1;
 }
 
-Word fl_read_line(void) {
-    char *line = NULL;
-    size_t capacity = 0;
-    ssize_t len = getline(&line, &capacity, stdin);
-    if (len < 0 || ferror(stdin)) {
-        free(line);
-        return error_result(feof(stdin) ? "end of input" : "read failed");
-    }
+// Like Perceus (Reinking et al., doi:10.1145/3453483.3454032), reuse only
+// when exclusive. The stream owns one permanent reference. Its lock serializes
+// readers; acquire pairs with the last client's release, including task drops.
+// A retained line never blocks input or gets overwritten. Bound retained space
+// independently of the largest line and keep arbitrary lengths on the heap.
+static Word line_text(const char *line, size_t len) {
+    enum { capacity = 1024 };
+    // Zero until first use so the buffer occupies no space in the executable.
+    static String slot = { .bytes = { [capacity - 1] = 0 } };
     if (len && line[len - 1] == '\n') {
         len--;
         if (len && line[len - 1] == '\r') len--;
     }
-    if (!fl_valid_utf8((const unsigned char *)line, (size_t)len)) {
-        free(line);
-        return error_result("invalid UTF-8");
+    if (!fl_valid_utf8((const unsigned char *)line, len)) return fl_literal("invalid UTF-8", 13) | 1;
+    if (len >= capacity || atomic_load_explicit(&slot.header.refs, memory_order_acquire) > 1)
+        return fl_literal(line, len);
+    memcpy(slot.bytes, line, len);
+    slot.len = len;
+    slot.bytes[len] = 0;
+    atomic_store_explicit(&slot.header.refs, 2, memory_order_relaxed);
+    return (Word)&slot;
+}
+
+// Worker/wrapper (doi:10.1017/S0956796803004751): both variants carry one
+// aligned string, so an immediate match can receive the tag in its low bit.
+Word fl_read_line_raw(void) {
+    flockfile(stdin);
+#ifdef __GLIBC__
+    // Scan a complete buffered record in place, as in Ellmann & Neumann,
+    // One Pass to Parse Them All (PVLDB 19). Use the same cursor as glibc's
+    // getc_unlocked, never a private read-ahead queue: bytes.read_stdin and
+    // C callers must see exactly the bytes following this newline.
+    const char *start = stdin->_IO_read_ptr;
+    if (start && start < stdin->_IO_read_end && !ferror(stdin)) {
+        char *nl = memchr(start, '\n', stdin->_IO_read_end - start);
+        if (nl) {
+            Word result = line_text(start, nl + 1 - start);
+            stdin->_IO_read_ptr = nl + 1;
+            funlockfile(stdin);
+            return result;
+        }
     }
-    Word text = fl_literal(line, len);
+#endif
+    // Let stdio refill, join split records and handle unterminated final lines.
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t len = getline(&line, &capacity, stdin);
+    Word result;
+    if (len < 0 || ferror(stdin)) {
+        const char *message = feof(stdin) ? "end of input" : "read failed";
+        result = fl_literal(message, strlen(message)) | 1;
+    } else result = line_text(line, len);
+    funlockfile(stdin);
     free(line);
-    return fl_make(0, 1, 1, &text);
+    return result;
+}
+
+Word fl_read_line(void) {
+    Word raw = fl_read_line_raw();
+    Word text = raw & ~(Word)1;
+    return fl_make(raw & 1, 1, 1, &text);
 }
 
 Word fl_parse(Word string) { return fl_int_base_parse(string, 10); }

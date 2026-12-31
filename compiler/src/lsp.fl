@@ -33,9 +33,9 @@ fn send(fields: String) -> Nil {
 }
 
 fn length_header(line: bytes.Bytes, expected: bytes.Bytes, i: Int) -> Bool {
-  case bytes.get(expected, i) {
-    Error(_) -> True
-    Ok(c) -> {
+  case bytes.get_or(expected, i, -1) {
+    -1 -> True
+    c -> {
       let b = bytes.get_or(line, i, -1)
       let lower = case b >= 65 { True -> case b <= 90 { True -> b + 32 False -> b } False -> b }
       case lower == c { True -> length_header(line, expected, i + 1) False -> False }
@@ -177,7 +177,7 @@ fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
           case doc { Doc(file, _, _, text) -> dict.insert(acc, file, text) }
         })
         let names = list.map(docs, fn(doc) { case doc { Doc(file, _, _, _) -> file } })
-        editor.inspect(root, buffers, names, cache, stdlib)
+        editor.inspect(root, buffers, names, cache, stdlib, Error(Nil))
       }
     }
   } }

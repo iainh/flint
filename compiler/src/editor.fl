@@ -1,6 +1,8 @@
 import check
+import cimport
 import contracts
 import core
+import exports
 import flint/bytes
 import flint/dict
 import flint/fs
@@ -13,6 +15,7 @@ import flint/set
 import flint/string
 import headers
 import lexer
+import link
 import parser
 import resolve
 import source
@@ -26,7 +29,7 @@ type Input { Input(String, String) }
 type Base { Ready(List(Input), Bool, Bool, headers.Index, Dict(String, core.Fun), contracts.Snapshot, specialize.Cache) }
 type Work { Work(Int, String) }
 pub type Stats { Stats(Int, Bool, Int, Int, String) }
-type Previous { Previous(String, Result(Base, Nil)) }
+type Previous { Previous(String, Result(Base, Nil), List(cimport.Site), String, List(bytes.Bytes)) }
 pub type Cache { Cache(Dict(String, Parsed), Result(Base, Nil), List(source.Source), Stats, Previous) }
 pub type Issue { Issue(String, String, Int, Int, String) }
 pub type Report { Report(Cache, Result(Nil, Issue)) }
@@ -35,7 +38,11 @@ pub type Report { Report(Cache, Result(Nil, Issue)) }
 pub type Progress { Done(Report, Int, Int, Work) More(fn() -> Progress) }
 type Trees { Trees(Dict(String, Parsed), Result(List(syntax.Module), String), Int) }
 
-pub fn empty() -> Cache { Cache(dict.new(), Error(Nil), [], Stats(0, False, 0, 0, ""), Previous("", Error(Nil))) }
+pub fn empty() -> Cache { Cache(dict.new(), Error(Nil), [], Stats(0, False, 0, 0, ""), Previous("", Error(Nil), [], "", [])) }
+
+pub fn foreign(cache: Cache) -> List(cimport.Site) {
+  case cache { Cache(_, _, _, _, Previous(_, _, sites, _, _)) -> sites }
+}
 
 pub fn stats(cache: Cache) -> Stats { case cache { Cache(_, _, _, costs, _) -> costs } }
 
@@ -152,6 +159,13 @@ fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(Strin
       }
     }
   }
+}
+
+// Watch can share syntax across builds but must never reuse editor overlays.
+pub fn reparse(files: List(source.Source), cache: Cache) -> #(Cache, Result(List(syntax.Module), String), Int) {
+  let Cache(old, _, _, stats, previous) = cache
+  let Trees(next, trees, count) = parse(files, old, dict.new(), [], 0)
+  #(Cache(next, Error(Nil), files, stats, previous), trees, count)
 }
 
 // Keep each base dependency-closed. An edit can change imports,
@@ -317,12 +331,12 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
   let fail = fn(e) { finish(old, spare, Error(e), Work(0, "resolution failed")) }
   use _ <- phase(resolve.check(modules, config), fail)
   case config {
-    resolve.Manifest(_, []) -> {
+    resolve.Manifest(project, _) -> {
       let active = list.fold(names, [], fn(acc, file) { case dict.get(files, file) {
         Ok(Parsed(_, Ok(syntax.Module(name, _, _, _, _)))) -> [name, ..acc]
         _ -> acc
       } })
-      let permits = case contracts.permits_tasks(modules) { True -> True False -> contracts.permits_tasks(stdlib) }
+      let permits = library || contracts.permits_tasks(modules)
       case partition(modules, files, active) { Split(inputs, clean, changed) -> {
         let stable = list.fold_right(stdlib, clean, fn(acc, m) { [m, ..acc] })
         // Count project modules submitted to the checker, excluding stdlib.
@@ -352,6 +366,13 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
           use generic <- phase(check.bodies(extended, changed, fs, False), invalid)
           let edits = case generic { check.Solved(_, checked) -> check.ordered(changed, checked) }
           use table <- phase(contracts.finish(solved, changed, library), invalid)
+          use _ <- phase(case library {
+            True -> {
+              let check.Solved(table_index, bodies) = generic
+              result.map(exports.generate(project, modules, table_index, check.ordered(modules, bodies), set.new()), fn(_) { Nil })
+            }
+            False -> Ok(Nil)
+          }, invalid)
           case specialize.inspect(modules, clean, fs, edits, table, extended, library, memo) {
             Error(e) -> invalid(e)
             Ok(next) -> finish(Ok(Ready(inputs, library, permits, index, fs, solved, next)), backup, Ok(Nil), work)
@@ -359,7 +380,6 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
         } }
       } }
     }
-    _ -> fail("flint.toml:1:1: C imports require the Zig compiler")
   }
 }
 
@@ -420,7 +440,7 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
   }
 }
 
-@native_only pub fn inspect(root: String, buffers: Dict(String, String), names: List(String), cached: Cache, stdlib: List(syntax.Module)) -> Progress {
+@native_only pub fn inspect(root: String, buffers: Dict(String, String), names: List(String), cached: Cache, stdlib: List(syntax.Module), target: Result(Bool, Nil)) -> Progress {
   let start = process.monotonic_ns()
   let failed = fn(problem) { Done(Report(cached, Error(problem)), start, 0, Work(0, "snapshot failed")) }
   case read_manifest(root, buffers) {
@@ -438,24 +458,56 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
             }
           } })
           let files = merge(disk, open, [])
-          case cached { Cache(old, base, _, previous, Previous(last, spare)) -> case parse(files, old, dict.new(), [], 0) {
+          case cached { Cache(old, base, prior_files, previous, Previous(last, spare, prior, prior_manifest, prior_headers)) -> case parse(files, old, dict.new(), [], 0) {
             Trees(next, trees, parsed) -> {
               let current = case names { [file, .._] -> file _ -> "" }
               let recent = case dict.get(buffers, last) {
                 Ok(_) -> case current == last { True -> [current] False -> [current, last] }
                 _ -> [current]
               }
-              let library = case dict.get(next, "src/main.fl") {
-                Ok(_) -> False
-                Error(_) -> case dict.get(next, "src/api.fl") { Ok(_) -> True _ -> False }
+              // The project CLI takes an explicit --lib flag. LSP clients
+              // have no target argument, so infer it from the open project.
+              let library = case target {
+                Ok(lib) -> lib
+                Error(_) -> case dict.get(next, "src/main.fl") {
+                  Ok(_) -> False
+                  Error(_) -> case dict.get(next, "src/api.fl") { Ok(_) -> True _ -> False }
+                }
               }
+              let resolve.Manifest(_, libs) = config
+              let includes = cimport.revision(root, libs, False)
+              // A stdio editor has a fixed target. LSP also tracks the
+              // active document and must still update the dependency base.
+              let unchanged = case target, previous {
+                Ok(_), Stats(_, True, _, _, _) -> parsed == 0 && prior_manifest == manifest && files == prior_files && includes == Ok(prior_headers)
+                _, _ -> False
+              }
+              case unchanged {
+                True -> Done(Report(cached, Ok(Nil)), start, 0, Work(0, "unchanged snapshot"))
+                False -> {
+              let bindings = case trees {
+                Error(e) -> Error(e)
+                Ok(ms) -> {
+                  use _ <- result.try(includes)
+                  use base_dir <- result.try(link.root())
+                  cimport.load(root, base_dir, libs, ms, False)
+                }
+              }
+              let locations = case bindings { Ok(cimport.Bindings(_, _, _, sites)) -> sites _ -> [] }
               let finish = fn(updated, backup, outcome, work) {
                 let errors = result.map_error(outcome, fn(e) { issue(files, manifest, e) })
-                Done(Report(Cache(next, updated, files, previous, Previous(current, backup)), errors), start, parsed, work)
+                Done(Report(Cache(next, updated, files, previous, Previous(current, backup, locations, manifest, result.unwrap(includes, []))), errors), start, parsed, work)
               }
-              case trees {
-                Error(e) -> finish(base, spare, Error(e), Work(0, "parse failed"))
-                Ok(ms) -> check_project(config, ms, stdlib, library, next, recent, base, spare, finish)
+              case trees, bindings {
+                Ok(ms), Ok(cimport.Bindings(imports, _, _, _)) -> case libs == [] && prior == [] {
+                  True -> check_project(config, ms, stdlib, library, next, recent, base, spare, finish)
+                  // Include search can change independently of every Flint file.
+                  False -> check_project(config, ms, list.append(imports, stdlib), library, next, recent, Error(Nil), Error(Nil), finish)
+                }
+                _, Error(e) -> finish(Error(Nil), Error(Nil), Error(e), Work(0, "parse or C import failed"))
+                Error(e), _ -> finish(base, spare, Error(e), Work(0, "parse failed"))
+              }
+                }
               }
             }
           } }

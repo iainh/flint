@@ -334,7 +334,7 @@ Install the [Flint extension](editors/vscode) with **Extensions: Install from VS
 
 ### Try unsaved changes
 
-For `front --lsp`, put `front` on your `PATH` or use the absolute path to `compiler/build/front` from a source checkout. This server runs its own parser, checker and verifier without invoking `flint`, Zig or Clang. It checks library bodies but leaves C export ABI validation to `flint`. Use `flint lsp` for C imports and task features that `front` doesn’t support.
+For `front lsp` (also `front --lsp`), put `front` on your `PATH` or use the absolute path to `compiler/build/front` from a source checkout. The server runs its own parser, checker and verifier. Projects with C imports also need Clang to read headers. Use `front check --lib` to validate the exported C interface against the runtime.
 
 Open both [receipt](examples/receipt/src) files. Change `pricing.calculate_tax` to `pricing.new_tax` in `main.fl`. The server reports the unknown name. Change the declaration in `pricing.fl` to `new_tax` and the error clears, even if neither file is saved. A separate `flint build` still uses the saved files.
 
@@ -464,7 +464,11 @@ Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(
 
 ## Compile a project with the compiler written in Flint
 
-The experimental [Flint compiler](compiler/src/main.fl) is called `front`. It can compile itself, the receipt calculator and the batch example. The default `flint` command still uses the Zig implementation. Use `flint` for incremental builds, cross-compilation, C imports, exported libraries, task scopes and fallible task maps. `front` rejects a project that uses these features, even in a function nobody calls.
+The [compiler written in Flint](compiler/src/main.fl) is called `front`. The default `flint` command still uses Zig. You can use the same project commands with `front`, including `new`, `init`, `fmt`, `check`, `build`, `run`, `clean`, `watch`, `editor`, `lsp` and `interpret`. Native builds support task scopes, fallible task maps, C imports and exported libraries. `front build --lib --header` produces a static archive, a shared library and a C header.
+
+`front build` caches checked modules and individual LLVM functions under `build/.flint-cache`. `front build --release` reuses checked modules but optimizes the program as a whole. `front build --timings` reports the declarations checked and functions generated. They can differ because LLVM only needs reachable standard library bodies and calls runtime intrinsics directly. `front clean` and `flint clean` both recognize these cache files.
+
+For ARM64 Linux, use `front build --release --target aarch64-linux-musl`. This uses `zig cc` as the cross C toolchain and keeps the target output separate from the host build. As with `flint`, cross-builds don’t support external libraries or `--lib`.
 
 Install Clang 15 or later and the libc development files. Keep `front` alongside the extracted `src/`, `compiler/` and `build/` directories. From the root of the Linux archive, build a second compiler, then use it to compile the calculator:
 
@@ -478,7 +482,7 @@ Expect `tax=26 total=226`. Neither build calls Zig or `flint`. `front` reads the
 
 Use `front --build --timings` to print phase times in nanoseconds to standard error after a successful build. See the [matched build and program benchmarks](bench/bootstrap.md) for what each phase measures and why `flint` remains the default.
 
-Use `--check` to stop after verification, `--core` to print the specialized expression trees or `--llvm` to print the generated IR. These commands leave the build directory untouched. The [conformance tests](tests/bootstrap.py) compare selected Core operations, diagnostics and program behaviour with Zig. The two compilers use different IR representations and can report errors in different orders.
+Use `front check` to stop after verification, `front core` to print specialized expression trees, `front owned` to see ownership operations or `front --llvm` to print the generated IR. These commands leave the build directory untouched. `front interpret` evaluates Core without a native build. Use `front run` for native calls such as C imports and task execution. The [conformance tests](tests/bootstrap.py) compare selected Core operations, diagnostics and program behaviour with Zig. The two compilers use different IR representations and can report errors in different orders.
 
 For parsing alone, use `--tree` to see the syntax after Flint rewrites pipes, lists and callbacks. Use `--tokens` for raw spelling and locations. A `+` before a token kind marks a preceding line break. Both dumps prefix values with their byte lengths so embedded newlines are unambiguous. Lines and columns start at one and count Unicode scalars. Synthetic flags with no source location use `0 0`.
 

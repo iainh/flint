@@ -132,6 +132,7 @@ const Emitter = struct {
     names: []m.Value = &.{},
     borrow_apply: std.DynamicBitSetUnmanaged = .{},
     shared_tests: std.DynamicBitSetUnmanaged = .{},
+    raw_lines: std.DynamicBitSetUnmanaged = .{},
 
     // Only the generated dispatcher gets a private borrowing entry point.
     // Require one source of the environment type, so all block parameters
@@ -243,6 +244,58 @@ const Emitter = struct {
             } else try e.function(scratch.allocator(), f, id, general, "");
         }
         for (e.imports.keys(), e.imports.values()) |name, arity| {
+            // bytes.c: the unsigned comparison also rejects negative indices.
+            // Neither reader loads even a single byte past the logical end.
+            const scan = std.mem.eql(u8, name, "fl_bytes_skip_ascii_word.inline");
+            if (scan or std.mem.eql(u8, name, "fl_bytes_get_or.inline")) {
+                try w.print(
+                    \\define internal i64 @{s}(i64 %s, {s}) alwaysinline {{
+                    \\entry:
+                    \\  %p = inttoptr i64 %s to ptr
+                    \\  %lp = getelementptr i64, ptr %p, i64 3
+                    \\  %len = load i64, ptr %lp
+                    \\  %data = getelementptr i64, ptr %p, i64 4
+                    \\
+                , .{ name, if (scan) "i64 %start" else "i64 %i, i64 %fallback" });
+                if (scan) try w.writeAll(
+                    \\  br label %loop
+                    \\loop:
+                    \\  %i = phi i64 [ %start, %entry ], [ %next, %get ]
+                    \\
+                );
+                try w.writeAll(
+                    \\  %ok = icmp ult i64 %i, %len
+                    \\  br i1 %ok, label %get, label %exit
+                    \\get:
+                    \\  %addr = getelementptr i8, ptr %data, i64 %i
+                    \\  %b = load i8, ptr %addr
+                    \\
+                );
+                if (scan) try w.writeAll(
+                    \\  %lower = or i8 %b, 32
+                    \\  %a = sub i8 %lower, 97
+                    \\  %letter = icmp ult i8 %a, 26
+                    \\  %d = sub i8 %b, 48
+                    \\  %digit = icmp ult i8 %d, 10
+                    \\  %underscore = icmp eq i8 %b, 95
+                    \\  %alnum = or i1 %letter, %digit
+                    \\  %word = or i1 %alnum, %underscore
+                    \\  %next = add i64 %i, 1
+                    \\  br i1 %word, label %loop, label %exit
+                    \\exit:
+                    \\  ret i64 %i
+                    \\}
+                    \\
+                ) else try w.writeAll(
+                    \\  %byte = zext i8 %b to i64
+                    \\  ret i64 %byte
+                    \\exit:
+                    \\  ret i64 %fallback
+                    \\}
+                    \\
+                );
+                continue;
+            }
             // Maranget (2008), §1, and OCaml #6269: discriminate by length
             // before contents. Inlining exposes the common length load and
             // repeated bounds tests to LLVM without reordering guarded arms.
@@ -282,7 +335,7 @@ const Emitter = struct {
                 continue;
             }
             for (0..arity) |i| try w.writeAll(if (i == 0) "i64" else ",i64");
-            const read = std.mem.eql(u8, name, "fl_str_eq_borrow") or std.mem.eql(u8, name, "fl_prefix_borrow") or std.mem.eql(u8, name, "fl_bytes_get_or_borrow");
+            const read = std.mem.eql(u8, name, "fl_str_eq_borrow") or std.mem.eql(u8, name, "fl_prefix_borrow");
             try w.writeAll(if (read) ") readonly nounwind willreturn\n" else ")\n");
         }
         // fl_trap takes C strings, not pointers to Flint headers.
@@ -470,10 +523,15 @@ const Emitter = struct {
             // rt.h: read only the low u32 at byte 16, not the array flag
             // or header padding. Keep projections behind their tag guards.
             .tag => |x| {
+                if (e.raw_lines.isSet(e.names[x])) return w.print("%v{d} = and i64 %raw{d}, 1\n", .{ v, e.names[x] });
                 try w.print("%box{d} = inttoptr i64 %v{d} to ptr\n", .{ v, e.names[x] });
                 try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 2\n%tag{0d} = load i32, ptr %slot{0d}, align 4\n%v{0d} = zext i32 %tag{0d} to i64\n", .{v});
             },
             .field => |x| {
+                if (e.raw_lines.isSet(e.names[x.base])) {
+                    if (x.borrowed) return w.print("%v{d} = add i64 %v{d}, 0\n", .{ v, e.names[x.base] });
+                    return w.print("%v{d} = call i64 @fl_copy(i64 %v{d})\n", .{ v, e.names[x.base] });
+                }
                 if (!x.borrowed and m.managed(f.values[v])) return w.print("%v{d} = call i64 @fl_field(i64 %v{d}, i64 {d})\n", .{ v, e.names[x.base], x.index });
                 try w.print("%box{d} = inttoptr i64 %v{d} to ptr\n", .{ v, e.names[x.base] });
                 try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 {1d}\n%v{0d} = load i64, ptr %slot{0d}, align 8\n", .{ v, 3 + x.index });
@@ -496,6 +554,13 @@ const Emitter = struct {
                 try w.print("%v{d} = call i64 @fl_make(i64 {d}, i64 {d}, i64 {d}, ptr %fields)\n", .{ v, box.tag, box.args.len, mask });
             },
             .call => |c| {
+                // Worker/wrapper (doi:10.1017/S0956796803004751). Keep the
+                // tagged word private: every ordinary use, including an
+                // ignored arm's drop, sees only the owned String pointer.
+                if (e.raw_lines.isSet(v)) {
+                    try e.imports.put(e.a, "fl_read_line_raw", 0);
+                    return w.print("%raw{0d} = call i64 @fl_read_line_raw()\n%v{0d} = and i64 %raw{0d}, -2\n", .{v});
+                }
                 if (m.concatMany(inst)) {
                     try e.storeFields(v, c.args);
                     return w.print("%v{d} = call i64 @fl_concat_many(i64 {d}, ptr %fields)\n", .{ v, c.args.len });
@@ -511,7 +576,14 @@ const Emitter = struct {
                 }
                 const name = switch (c.target) {
                     .function => |id| e.p.functions[id].symbol,
-                    .foreign => |s| if (!e.shared_tests.isSet(v)) s else if (std.mem.eql(u8, s, "fl_prefix_borrow")) "fl_prefix_borrow.match" else "fl_str_eq_borrow.match",
+                    .foreign => |s| blk: {
+                        // ThinLTO can promote internal symbols. Keep the inline
+                        // workers distinct from their runtime counterparts.
+                        if (std.mem.eql(u8, s, "fl_bytes_get_or_borrow")) break :blk "fl_bytes_get_or.inline";
+                        if (std.mem.eql(u8, s, "fl_bytes_skip_ascii_word_borrow")) break :blk "fl_bytes_skip_ascii_word.inline";
+                        if (!e.shared_tests.isSet(v)) break :blk s;
+                        break :blk if (std.mem.eql(u8, s, "fl_prefix_borrow")) "fl_prefix_borrow.match" else "fl_str_eq_borrow.match";
+                    },
                     .builtin => |id| switch (id) {
                         inline else => |builtin| "fl_" ++ @tagName(builtin),
                     },
@@ -559,7 +631,9 @@ const Emitter = struct {
         e.proofs = proofs;
         const loan: ?m.Ty = if (std.mem.eql(u8, suffix, ".borrow")) f.values[f.blocks[0].params[0]] else null;
         const ids = try @import("ir.zig").order(a, f);
-        var borrowed = try @import("ir.zig").projectionLoans(a, f, ids);
+        const observations = try @import("ir.zig").observations(a, f, ids);
+        var borrowed = observations.loans;
+        e.raw_lines = observations.raw_lines;
         const w = e.w;
         try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) e.linkage(f) else "internal ", f.symbol, suffix });
         try e.arguments(f.blocks[0].params);
@@ -641,7 +715,9 @@ const Emitter = struct {
                     const x = inst.op.field;
                     const next = b.insts[pos + 1].op;
                     if (!x.borrowed and m.managed(f.values[inst.out.?]) and f.values[x.base] != loan and !borrowed.isSet(x.base) and next == .drop and next.drop == x.base) {
-                        try w.print("%v{d} = call i64 @fl_take_field(i64 %v{d}, i64 {d})\n", .{ inst.out.?, e.names[x.base], x.index });
+                        if (e.raw_lines.isSet(e.names[x.base])) {
+                            try w.print("%v{d} = add i64 %v{d}, 0\n", .{ inst.out.?, e.names[x.base] });
+                        } else try w.print("%v{d} = call i64 @fl_take_field(i64 %v{d}, i64 {d})\n", .{ inst.out.?, e.names[x.base], x.index });
                         pos += 1;
                         continue;
                     }

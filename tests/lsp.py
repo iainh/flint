@@ -727,8 +727,6 @@ class LanguageServer(unittest.TestCase):
         self.assertTrue(contains(span, token(text, 'append')['start']), span)
 
     def test_c_definition(self):
-        if COMMAND == '--lsp':
-            self.skipTest('front does not import C headers')
         # Only this test allows the importer to invoke Clang.
         (self.root / 'clang').symlink_to(shutil.which('clang'))
         (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
