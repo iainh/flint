@@ -309,7 +309,11 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
         try cwd.writeFile(io, .{ .sub_path = path, .data = tasks });
         try argv.appendSlice(a, &.{ path, "-pthread" });
     }
-    const modules_size = try bindings.sources(a, io, stage, &argv, target);
+    const cc: []const m.Str = switch (target) {
+        .x86_64_linux_gnu, .aarch64_linux_gnu => &.{"clang"},
+        .aarch64_linux_musl => &(@import("target.zig").musl_cc ++ [_]m.Str{"-std=c17"}),
+    };
+    const modules_size = try bindings.sources(a, io, stage, &argv, target, cc, link_ns);
     try bindings.libraries(a, &argv);
     const deps = try std.fs.path.join(a, &.{ stage, "link.d" });
     if (link != null) try argv.append(a, try std.fmt.allocPrint(a, "-Wl,--dependency-file,{s}", .{deps}));

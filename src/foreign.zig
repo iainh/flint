@@ -158,7 +158,10 @@ pub const Bindings = struct {
     tasks: bool,
     lookup: bool,
 
-    pub fn sources(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str), target: @import("target.zig").Target) !u64 {
+    // cc compiles each adapter, the only C that may read project headers.
+    // In the final command, -I. would also let ./string.h replace libc's
+    // for sqlite.c, raylib.c and owner.c.
+    pub fn sources(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str), target: @import("target.zig").Target, cc: []const Str, link_ns: *i96) !u64 {
         const cwd = std.Io.Dir.cwd();
         var runtime_bytes: u64 = 0;
         inline for (m.runtime_modules) |name| {
@@ -183,8 +186,11 @@ pub const Bindings = struct {
         for (self.imports, 0..) |*imp, i| {
             if (imp.decls.items.len == 0) continue;
             const path = try std.fmt.allocPrint(a, "{s}/c{d}.c", .{ stage, i });
+            const object = try std.fmt.allocPrint(a, "{s}/c{d}.o", .{ stage, i });
             try cwd.writeFile(io, .{ .sub_path = path, .data = imp.adapters.written() });
-            try argv.appendSlice(a, &.{ "-I.", path });
+            const compile = try std.mem.concat(a, Str, &.{ cc, &.{ "-I.", "-c", path, "-o", object } });
+            try @import("exports.zig").runLinkTool(io, compile, link_ns);
+            try argv.append(a, object);
         }
         return runtime_bytes;
     }

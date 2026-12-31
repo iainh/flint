@@ -361,6 +361,24 @@ pub fn main() -> Nil {
                 self.invoke(project, *command)
                 self.assertEqual(self.invoke(project, 'build/probe').stdout, b'5\nab!\n-8\nab:ab\n')
 
+    def test_project_header_named_like_libc(self):
+        # Only C import adapters search the project for headers. A local
+        # string.h must not replace libc's in sqlite.c or the C runtime,
+        # which front compiles from source without build/front-runtime.o.
+        project = self.project()
+        (project / 'flint.toml').write_text('name = "probe"\n[c.sqlite]\nheaders = ["sqlite3.h"]\nlink = ["sqlite3"]\n')
+        (project / 'string.h').write_text('#error "project string.h replaced libc"\n')
+        (project / 'src/main.fl').write_text('''import c/sqlite as c
+import flint/io
+import sqlite
+@native_only @no_suspend
+pub fn main() -> Nil { io.println_int(unsafe { c.sqlite3_libversion_number() } / 1000000) }
+''')
+        for command in ((FLINT, 'build'), (FRONT, '--build')):
+            with self.subTest(compiler=command[0]):
+                self.invoke(project, *command)
+                self.assertEqual(self.invoke(project, 'build/probe').stdout, b'3\n')
+
     def test_recursion(self):
         # src/tail.zig: the recursive call needs both old arguments before
         # assigning either new value. An odd count makes the swap observable.

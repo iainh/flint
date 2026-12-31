@@ -71,18 +71,27 @@ fn sources(base: String) -> List(String) {
   ["-ffunction-sections", "-fdata-sections", "-I", src, path.join(base, "compiler/support.c"), ..runtime]
 }
 
+// The C toolchain for aarch64-linux-musl, as in src/target.zig.
+fn musl() -> List(String) {
+  ["-u", "CPATH", "-u", "C_INCLUDE_PATH", "zig", "cc", "-target", "aarch64-linux-musl", "-O2"]
+}
+
 // Keep translation units separate: headers in unrelated libraries may
-// define conflicting macros or static helpers. Always remove staged files.
-fn adapters(dir: String, bindings: cimport.Bindings, run: @native_only fn(List(String), List(String)) -> Result(String, String)) -> Result(String, String) {
+// define conflicting macros or static helpers. Only adapters search the
+// project for headers. In the final command, -I. would also let ./string.h
+// replace libc's for the runtime and native shims. Always remove staged files.
+fn adapters(dir: String, bindings: cimport.Bindings, cc: String, flags: List(String), run: @native_only fn(List(String), List(String)) -> Result(String, String)) -> Result(String, String) {
   let cimport.Bindings(_, code, links, _) = bindings
   let files = list.index_map(code, fn(_, i) { path.join(dir, "c" <> int.to_string(i) <> ".c") })
+  let objects = list.map(files, fn(file) { file <> ".o" })
   let status = list.try_map(list.zip(files, code), fn(item) {
     let #(file, text) = item
-    fs.write(file, bytes.from_string(text))
+    use _ <- result.try(fs.write(file, bytes.from_string(text)))
+    result.map_error(tool(cc, list.append(flags, ["-I.", "-c", file, "-o", file <> ".o"])), fn(e) { "LinkFailed: " <> e })
   })
   let #(libs, native) = list.partition(links, fn(arg) { string.starts_with(arg, "-l") })
-  let outcome = result.try(status, fn(_) { run(case files { [] -> native _ -> ["-I.", ..list.append(files, native)] }, libs) })
-  list.each(files, fs.remove)
+  let outcome = result.try(status, fn(_) { run(list.append(objects, native), libs) })
+  list.each(list.append(files, objects), fs.remove)
   outcome
 }
 
@@ -115,7 +124,7 @@ fn compile(base: String, input: String, output: String, large: Bool, cross: Bool
       // Host objects and ThinLTO cache entries have the wrong ABI. Use
       // Clang for IR and the same musl C toolchain as src/target.zig.
       use _ <- result.try(tool("clang", ["--target=aarch64-linux-musl", "-Wno-override-module", "-O2", "-c", input, "-o", object]))
-      result.map_error(tool("/usr/bin/env", ["-u", "CPATH", "-u", "C_INCLUDE_PATH", "zig", "cc", "-target", "aarch64-linux-musl", "-O2", "-static", "-pthread", "-Wl,--gc-sections", "-o", output, object, ..inputs]), fn(e) { "LinkFailed: " <> e })
+      result.map_error(tool("/usr/bin/env", list.append(musl(), ["-static", "-pthread", "-Wl,--gc-sections", "-o", output, object, ..inputs])), fn(e) { "LinkFailed: " <> e })
     }
     False, True -> Ok(Nil)
     False, False -> {
@@ -169,9 +178,10 @@ fn tool(program: String, flags: List(String)) -> Result(Nil, String) {
     Ok(dir) -> {
       let input = path.join(dir, "program.ll")
       let output = path.join(dir, "program")
+      let #(cc, flags) = case cross { True -> #("/usr/bin/env", musl()) False -> #("clang", ["-fPIC", "-O2"]) }
       let status = case fs.write(input, bytes.from_string(ir)) {
         Error(e) -> Error(e)
-        Ok(_) -> case adapters(dir, bindings, fn(files, links) {
+        Ok(_) -> case adapters(dir, bindings, cc, flags, fn(files, links) {
           let cimport.Bindings(imports, _, _, _) = bindings
           result.map(compile(base, input, output, string.byte_length(ir) >= 4 * 1024 * 1024, cross, list.append(files, links), recipe, imports != []), fn(_) { "" })
         }) {
@@ -297,7 +307,7 @@ fn archive(base: String, dir: String, runtime: String, ir: String, api: exports.
     case check {
       True -> Ok("")
       False -> {
-        use _ <- result.try(adapters(dir, bindings, fn(files, links) { archive(base, dir, object, ir, api, files, list.append(dependencies(recipe, dir), links)) }))
+        use _ <- result.try(adapters(dir, bindings, "clang", ["-O2", "-fPIC"], fn(files, links) { archive(base, dir, object, ir, api, files, list.append(dependencies(recipe, dir), links)) }))
         result.map(projects.publish(fn() {
           use _ <- result.try(validate())
           result.map(publish(dir, name, header), fn(_) { build_cache.save(recipe, dir) })

@@ -231,7 +231,7 @@ pub fn publish(a: std.mem.Allocator, io: std.Io, d: *m.Diagnostic, snapshot: Sna
         try cwd.writeFile(io, .{ .sub_path = host, .data = @embedFile("host.o") });
         try argv.append(a, host);
     }
-    const modules_size = try bindings.sources(a, io, stage, &argv, Target.host);
+    const modules_size = try bindings.sources(a, io, stage, &argv, Target.host, &.{ "clang", "-std=c17", "-fPIC" }, link_ns);
     try runLinkTool(io, argv.items, link_ns);
     const object_bytes = try cwd.readFileAlloc(io, internal, a, .unlimited);
     for (api.globals) |global| {
