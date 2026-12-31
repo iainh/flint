@@ -206,6 +206,7 @@ const Binding = struct { name: Str, value: V };
 const Body = struct {
     c: *Check,
     a: A,
+    coverage: *std.heap.ArenaAllocator,
     locals: List(Binding) = .empty,
     values: List(Ty) = .empty,
     blocks: List(m.Block) = .empty,
@@ -670,6 +671,12 @@ const Body = struct {
         }
         return .{ .count = count, .tag = k.tag, .args = children };
     }
+    fn coveredBy(b: *Body, rows: []const Row, shape: Pat) Error!bool {
+        // Only the recursive specialization matrices die with this query.
+        // The original rows must survive even a nested match in an arm.
+        _ = b.coverage.reset(.retain_capacity);
+        return covers(b.coverage.allocator(), rows, &.{shape});
+    }
     fn match(b: *Body, loc: Loc, v: V, arms: []const m.Arm) Error!V {
         const result = try b.c.node(.{ .unknown = loc });
         const jumps = try b.a.alloc(u32, arms.len);
@@ -682,7 +689,7 @@ const Body = struct {
             defer b.locals.shrinkRetainingCapacity(base);
             miss.clearRetainingCapacity();
             const shape = try b.pattern(arm.pattern, v, base, &miss, &tests);
-            if (try covers(b.a, rows[0..covered], &.{shape})) return b.c.d.fail(arm.pattern.loc, "unreachable case arm", .{});
+            if (try b.coveredBy(rows[0..covered], shape)) return b.c.d.fail(arm.pattern.loc, "unreachable case arm", .{});
             const body = arm.body;
             const stmts = if (body.data == .block) body.data.block else &.{};
             const guarded = stmts.len == 2 and eq(stmts[0].binding orelse "", "guard$");
@@ -700,7 +707,7 @@ const Body = struct {
             try b.finish(arm.body.loc, .{ .jump = .{ .block = undefined, .args = try one(b.a, out) } });
             for (miss.items) |block| b.blocks.items[block].term.branch.no.block = id(b.blocks.items.len);
         }
-        if (!try covers(b.a, rows[0..covered], &.{.{}})) return b.c.d.fail(loc, "non-exhaustive case: missing pattern for {s}", .{b.c.describe(b.ty(v))});
+        if (!try b.coveredBy(rows[0..covered], .{})) return b.c.d.fail(loc, "non-exhaustive case: missing pattern for {s}", .{b.c.describe(b.ty(v))});
         if (miss.items.len != 0) try b.finish(loc, .unreachable_case);
         for (jumps) |block| b.blocks.items[block].term.jump.block = id(b.blocks.items.len);
         const param = try b.value(result);
@@ -1035,6 +1042,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
     const resident = if (cache) |store| if (store.editor_core) |*snapshot| snapshot else null else null;
     const hits = if (resident) |snapshot| try snapshot.load(&c, modules, functions) else null;
     const queries = if (resident == null and cache != null) try Query.load(&c, cache.?, modules, symbols, functions) else null;
+    var coverage = std.heap.ArenaAllocator.init(a);
+    defer coverage.deinit();
     var i: usize = 0;
     for (modules) |mod| {
         c.scope = c.scopes.getPtr(mod.name).?;
@@ -1050,7 +1059,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
             }
             if (cache) |store| store.checked(symbols[i], "no matching Core for body and dependencies");
             const sig = c.signatures.items[i];
-            var b = Body{ .a = a, .c = &c };
+            var b = Body{ .a = a, .c = &c, .coverage = &coverage };
             const params = try a.alloc(V, f.params.len);
             for (f.params, sig.params, params) |p, t, *v| {
                 v.* = try b.value(t);
@@ -1276,6 +1285,7 @@ test "semantic errors in unused code, signatures, scope and coverage" {
         .{ "fn bad() -> Int {\n  False\n}", "main.fl:3:3: type mismatch: expected Int, got Bool" },
         .{ "pub fn bad(x) -> Int { x == x }", "type mismatch" },
         .{ "fn bad() { case 1 { 0 -> 0 } }", "non-exhaustive" },
+        .{ "fn bad(x: Result(Bool, Int)) { case x { Ok(True) -> case 1 { 1 -> 1 _ -> 0 } Ok(True) -> 2 _ -> 3 } }", "unreachable case arm" },
         .{ "fn bad(x: Result(Bool, Int)) { case x { Ok(True) -> 0 Error(_) -> 1 } }", "non-exhaustive" },
         .{ "type Pair { Pair(Bool, Bool) } fn bad(x: Pair) { case x { Pair(True, True) -> 1 Pair(False, False) -> 2 } }", "non-exhaustive" },
         .{ "fn bad() { case True { True -> 0 False -> Nil } }", "type mismatch" },
