@@ -25,6 +25,9 @@ const Import = struct {
     // Emit only referenced functions. Importing sqlite3.h must not introduce
     // link dependencies on every optional extension in the header. Let Clang
     // apply the prototype's integer conversions (notably signed int returns).
+    // Parameters share the adapters' fl_ prefix, so they don't shadow a C
+    // function named p0. A parenthesized callee calls the function even if
+    // the header also defines a function-like macro (C17 §7.1.4p1).
     fn require(self: *Import, a: A, d: *m.Diagnostic, loc: m.Loc, name: Str) !Str {
         // Both specialization and sema recognize uppercase constructors.
         // Like 0spec, a leading digit cannot collide with a source identifier.
@@ -35,29 +38,31 @@ const Import = struct {
             const result = try scalar(d, loc, f.result);
             const params = try a.alloc(m.Param, f.params.len);
             const w = &self.adapters.writer;
-            try w.print("int64_t fl_c_{x}_{s}(", .{ self.lib.name, internal });
+            try w.print("__INT64_TYPE__ fl_c_{x}_{s}(", .{ self.lib.name, internal });
             for (params, f.params, 0..) |*param, ty, i| {
-                const key = try std.fmt.allocPrint(a, "p{d}", .{i});
+                const key = try std.fmt.allocPrint(a, "fl_p{d}", .{i});
                 param.* = .{ .name = key, .loc = f.loc, .ty = try scalar(d, loc, ty) };
                 if (i != 0) try w.writeAll(", ");
-                try w.print("int64_t {s}", .{key});
+                try w.print("__INT64_TYPE__ {s}", .{key});
             }
             if (params.len == 0) try w.writeAll("void");
             try w.writeAll(") { ");
             if (f.result != .void) try w.writeAll("return ");
-            try w.print("{s}(", .{name});
+            try w.print("({s})(", .{name});
             for (params, f.params, 0..) |param, ty, i| {
                 if (i != 0) try w.writeAll(", ");
                 // Raw calls use C's explicit narrowing conversions. Do not
-                // accidentally pass an int64_t to a narrower builtin.
+                // accidentally pass an int64_t to a narrower builtin. Use
+                // predefined types: <stdint.h> would be one more header that
+                // only the adapter compile searches for (DESIGN §13).
                 const cast: Str = switch (ty) {
-                    .i8 => "int8_t",
-                    .u8 => "uint8_t",
-                    .i16 => "int16_t",
-                    .u16 => "uint16_t",
-                    .i32 => "int32_t",
-                    .u32 => "uint32_t",
-                    .i64 => "int64_t",
+                    .i8 => "__INT8_TYPE__",
+                    .u8 => "__UINT8_TYPE__",
+                    .i16 => "__INT16_TYPE__",
+                    .u16 => "__UINT16_TYPE__",
+                    .i32 => "__INT32_TYPE__",
+                    .u32 => "__UINT32_TYPE__",
+                    .i64 => "__INT64_TYPE__",
                     .boolean => "_Bool",
                     else => unreachable, // scalar rejected unsupported parameters.
                 };
@@ -114,11 +119,26 @@ const Boundary = struct {
             .match => |*x| {
                 x.value = try b.lower(x.value, allowed);
                 const arms = try b.a.dupe(m.Arm, x.arms);
-                for (arms) |*arm| arm.body = try b.lower(arm.body, allowed);
+                for (arms) |*arm| {
+                    arm.pattern = try b.pattern(arm.pattern, allowed);
+                    arm.body = try b.lower(arm.body, allowed);
+                }
                 x.arms = arms;
             },
             .int, .float, .string => return e,
         }
+        return out;
+    }
+
+    // Bit array segment sizes are expressions too: <<x:size(lib.f)>>.
+    fn pattern(b: *Boundary, p: m.Pattern, allowed: bool) anyerror!m.Pattern {
+        if (p.data != .constructor) return p;
+        var out = p;
+        const k = &out.data.constructor;
+        const args = try b.a.dupe(m.Pattern, k.args);
+        for (args) |*arg| arg.* = try b.pattern(arg.*, allowed);
+        k.args = args;
+        if (k.bit_size) |size| k.bit_size = try b.lower(size, allowed);
         return out;
     }
 };
@@ -201,7 +221,6 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
     const imports = try a.alloc(Import, libs.len);
     for (imports, libs) |*imp, lib| {
         imp.* = .{ .lib = lib, .adapters = .init(a) };
-        try imp.adapters.writer.writeAll("#include <stdint.h>\n");
         for (lib.headers) |header| try imp.adapters.writer.print("#include <{s}>\n", .{header});
     }
     var modules: std.ArrayList(m.Module) = .empty;

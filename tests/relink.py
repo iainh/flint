@@ -22,6 +22,10 @@ system_link = unittest.skipUnless(
     'link reuse requires system GCC and GNU ld.bfd')
 
 
+# tests/frontend.py runs this suite with the self-hosted compiler too.
+FRONT = Path(sys.argv[1]).name == 'front' if __name__ == '__main__' else False
+
+
 class Relink(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -114,6 +118,62 @@ pub fn main() -> Nil { io.println_int(unsafe { lib.convert(97) }) }
             (self.project / 'nested.h').write_text(f'int convert(int) __asm__("{symbol}");\n')
             self.assertGreater(self.timed(), 0)
             self.assertEqual(self.invoke(self.exe).stdout, expected)
+
+    def test_c_adapter(self):
+        (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
+        # A function named like a generated parameter, declared through a
+        # function typedef, and a prototype hidden behind a same-name macro.
+        # <fnmatch.h> resolves to the project's copy for prototypes and adapter
+        # alike. A project stdint.h must not break the adapter. front still
+        # compiles its C runtime from source with the same -I.
+        (self.project / 'api.h').write_text('#include <fnmatch.h>\ntypedef int Fn(int);\n'
+                                            'Fn p0 __asm__("abs");\n#define p1(x) 0\n')
+        (self.project / 'fnmatch.h').write_text('int p1(int) __asm__("toupper");\n')
+        if not FRONT:
+            (self.project / 'stdint.h').write_text('#error project stdint.h\n')
+        self.main.write_text('''import c/lib
+import flint/io
+@native_only @no_suspend
+pub fn main() -> Nil { io.println_int(unsafe { lib.p0(-5) + lib.p1(97) }) }
+''')
+        self.assertEqual(self.invoke(FLINT, 'run').stdout, '70\n')  # 5 + 'A'
+
+    def test_c_bit_size(self):
+        # Pattern sizes allow names but not calls, so a C function can only
+        # appear there as a value. The boundary must still see it, even after
+        # another call registers it.
+        (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
+        (self.project / 'api.h').write_text('int width(int) __asm__("abs");\n')
+        self.main.write_text('''import c/lib
+import flint/io
+fn take(bits: BitArray) -> Int { case bits { <<x:size(lib.width), _:bits>> -> x _ -> 0 } }
+@native_only @no_suspend
+pub fn main() -> Nil { io.println_int(take(<<42, 1>>) + unsafe { lib.width(-8) }) }
+''')
+        self.assertIn("raw C function 'lib.width' requires a direct call in unsafe",
+                      self.invoke(FLINT, 'build', status=1).stderr)
+
+    @unittest.skipUnless(FRONT, 'only the self-hosted compiler imports C members unqualified')
+    def test_c_shadowed_member(self):
+        (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
+        (self.project / 'api.h').write_text('int convert(int) __asm__("toupper");\n')
+        source = '''import c/lib.{convert}
+import flint/io
+fn param(convert: Int) -> Int { convert }
+fn bound() -> Int { let convert = fn(x) { x + 1 } convert(1) }
+fn matched(x: Result(Int, Int)) -> Int { case x { Ok(convert) -> convert Error(_) -> 0 } }
+fn sized(bits: BitArray) -> Int { case bits { <<convert, x:size(convert)>> -> x _ -> 0 } }
+@native_only @no_suspend
+pub fn main() -> Nil {
+  io.println_int(param(1) + bound() + matched(Ok(3)) + sized(<<8, 4>>) + unsafe { convert(97) })
+}
+'''
+        self.main.write_text(source)
+        self.assertEqual(self.invoke(FLINT, 'run').stdout, '75\n')  # 1 + 2 + 3 + 4 + 'A'
+        self.main.write_text(source.replace('fn param(convert: Int) -> Int { convert }',
+                                            'fn param(x: Int) -> Int { convert(x) }'))
+        self.assertIn("raw C function 'convert' requires a direct call in unsafe",
+                      self.invoke(FLINT, 'build', status=1).stderr)
 
     def test_custom_cc(self):
         wrapper = self.project / 'cc'

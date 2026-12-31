@@ -176,7 +176,8 @@ pub fn capture(a: Allocator, io: std.Io, driver: Id, headers: []const Str, pp: s
         if (starts(u8, line, ignored) and std.mem.endsWith(u8, line, "\"")) try search.dirs.append(a, line[ignored.len .. line.len - 1]);
         if (eql(u8, line, "End of search list.")) break;
         if (inside) {
-            if (!starts(u8, line, " /")) return error.Unsupported;
+            // -I. lists the working directory, which Clang reports as ".".
+            if (!starts(u8, line, " /") and !eql(u8, line, " .")) return error.Unsupported;
             try search.dirs.append(a, line[1..]);
         }
         if (eql(u8, line, "#include <...> search starts here:")) inside = true;

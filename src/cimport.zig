@@ -41,7 +41,10 @@ pub fn load(a: Allocator, d: *m.Diagnostic, sections: []const project.CSection, 
 fn clang(a: Allocator, io: std.Io, d: *m.Diagnostic, target: Target, section: project.CSection, flags: []const Str) !std.process.RunResult {
     var argv: std.ArrayList(Str) = .empty;
     switch (target) {
-        .x86_64_linux_gnu, .aarch64_linux_gnu => try argv.appendSlice(a, &.{ "clang", target.clangArg() }),
+        // Adapters compile with -I. (foreign.zig), as does musl_cc. Read
+        // prototypes with the same search, or a project header could shadow
+        // a system header only when compiling the adapter (DESIGN §13).
+        .x86_64_linux_gnu, .aarch64_linux_gnu => try argv.appendSlice(a, &.{ "clang", target.clangArg(), "-I." }),
         .aarch64_linux_musl => {
             try argv.appendSlice(a, &@import("target.zig").musl_cc);
             // Zig 0.17.1: -c skips linking. Direct dependencies to /dev/null
@@ -84,7 +87,7 @@ fn transcriptKey(pp: std.process.RunResult) [32]u8 {
     // definitions and whitespace, since even columns are cached facts.
     // https://clang.llvm.org/docs/CommandGuide/clang.html
     var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("flint-c-import-v1\x00");
+    hash.update("flint-c-import-v2\x00");
     hash.update(pp.stderr);
     hash.update("\x00");
     hash.update(pp.stdout);
@@ -169,7 +172,8 @@ fn extract(a: Allocator, tmp: Allocator, tree: Tree, header: Str, target: Target
             continue;
         }
         if (!eql(u8, decl.kind, "FunctionDecl") or decl.isImplicit or eql(u8, decl.storageClass, "static")) continue;
-        const signature = decl.type.qualType;
+        // typedef int Fn(int); Fn add; spells only the typedef in qualType.
+        const signature = decl.type.desugaredQualType orelse decl.type.qualType;
         const end = std.mem.findScalar(u8, signature, '(') orelse continue;
         var result = scalar(&aliases, signature[0..end]);
         // C17 f() has no prototype. Reject callbacks and nonstandard

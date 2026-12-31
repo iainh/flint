@@ -41,9 +41,11 @@ fn scalar(aliases: Dict(String, String), name: String) -> String {
     s -> case string.ends_with(s, "*") { True -> "pointer" False -> result.unwrap(dict.get(aliases, s), "unsupported") }
   }
 }
+fn signature(t: json.Value) -> String {
+  case text(t, "desugaredQualType") { "" -> text(t, "qualType") s -> s }
+}
 fn canonical(aliases: Dict(String, String), v: json.Value) -> String {
-  let t = json.get(v, "type")
-  scalar(aliases, case text(t, "desugaredQualType") { "" -> text(t, "qualType") s -> s })
+  scalar(aliases, signature(json.get(v, "type")))
 }
 fn extract(tree: Tree, d: json.Value) -> Tree {
   let Tree(file, line, aliases, funcs) = tree
@@ -57,7 +59,8 @@ fn extract(tree: Tree, d: json.Value) -> Tree {
     "TypedefDecl" -> Tree(current, row, dict.insert(aliases, name, canonical(aliases, d)), funcs)
     "FunctionDecl" -> case text(d, "storageClass") == "static" || json.get(d, "isImplicit") == json.BoolValue(True) {
       True -> next
-      False -> case string.split_once(text(json.get(d, "type"), "qualType"), "(") {
+      // typedef int Fn(int); Fn add; spells only the typedef in qualType.
+      False -> case string.split_once(signature(json.get(d, "type")), "(") {
         Error(_) -> next
         Ok(#(ret, args)) -> {
           let ps = list.filter_map(children(d), fn(p) { case text(p, "kind") {
@@ -115,24 +118,52 @@ fn declarations(root: String, lib: resolve.Library, cross: Bool) -> Result(Dict(
 
 // Collect before checking so even unreachable code has to respect the
 // unsafe boundary. A deferred lambda never inherits its creator's permit.
+// Skip unqualified names that a parameter, let or pattern shadows.
 type Call { Call(headers.Scope, syntax.Loc, String, Bool) }
-fn calls(scope: headers.Scope, allowed: Bool, e: syntax.Expr, acc: List(Call)) -> List(Call) {
+fn local(locals: List(String), name: String) -> Bool {
+  list.contains(locals, name) && !string.contains(name, ".")
+}
+fn calls(scope: headers.Scope, locals: List(String), allowed: Bool, e: syntax.Expr, acc: List(Call)) -> List(Call) {
   case e {
-    syntax.Name(at, name) -> [Call(scope, at, name, False), ..acc]
-    syntax.Call(at, name, args) -> list.fold(args, [Call(scope, at, name, allowed), ..acc], fn(xs, arg) { calls(scope, allowed, arg, xs) })
-    syntax.Unsafe(_, x) -> calls(scope, True, x, acc)
-    syntax.Lambda(_, _, _, x) -> calls(scope, False, x, acc)
-    syntax.Neg(_, x) -> calls(scope, allowed, x, acc)
-    syntax.Binary(_, _, x, y) -> calls(scope, allowed, y, calls(scope, allowed, x, acc))
-    syntax.Block(_, body) -> syntax.fold_stmts(body, acc, fn(xs, stmt) { case stmt {
-      syntax.Evaluate(_, x, _) | syntax.Bind(_, _, _, x, _) -> calls(scope, allowed, x, xs)
-      _ -> xs
-    } })
-    syntax.Match(_, x, arms) -> list.fold(arms, calls(scope, allowed, x, acc), fn(xs, arm) {
-      let syntax.Arm(_, body, _) = arm
-      calls(scope, allowed, body, xs)
+    syntax.Name(at, name) -> case local(locals, name) { True -> acc False -> [Call(scope, at, name, False), ..acc] }
+    syntax.Call(at, name, args) -> {
+      let start = case local(locals, name) { True -> acc False -> [Call(scope, at, name, allowed), ..acc] }
+      list.fold(args, start, fn(xs, arg) { calls(scope, locals, allowed, arg, xs) })
+    }
+    syntax.Unsafe(_, x) -> calls(scope, locals, True, x, acc)
+    syntax.Lambda(_, ps, _, x) -> calls(scope, params(locals, ps), False, x, acc)
+    syntax.Neg(_, x) -> calls(scope, locals, allowed, x, acc)
+    syntax.Binary(_, _, x, y) -> calls(scope, locals, allowed, y, calls(scope, locals, allowed, x, acc))
+    syntax.Block(_, body) -> {
+      let #(_, out) = syntax.fold_stmts(body, #(locals, acc), fn(state, stmt) {
+        let #(names, xs) = state
+        case stmt {
+          syntax.Evaluate(_, x, _) -> #(names, calls(scope, names, allowed, x, xs))
+          syntax.Bind(_, name, _, x, _) -> #([name, ..names], calls(scope, names, allowed, x, xs))
+          syntax.End -> state
+        }
+      })
+      out
+    }
+    syntax.Match(_, x, arms) -> list.fold(arms, calls(scope, locals, allowed, x, acc), fn(xs, arm) {
+      let syntax.Arm(p, body, _) = arm
+      let #(names, ys) = bound(scope, allowed, p, #(locals, xs))
+      calls(scope, names, allowed, body, ys)
     })
     _ -> acc
+  }
+}
+fn params(locals: List(String), ps: List(syntax.Param)) -> List(String) {
+  list.fold(ps, locals, fn(names, p) { let syntax.Param(_, name, _, _, _, _) = p [name, ..names] })
+}
+// A segment size may use names bound by earlier segments: <<n, x:size(n)>>.
+fn bound(scope: headers.Scope, allowed: Bool, p: syntax.Pattern, state: #(List(String), List(Call))) -> #(List(String), List(Call)) {
+  let #(names, acc) = state
+  case p {
+    syntax.PName(_, name) -> case string.contains(name, ".") || headers.upper(name) { True -> state False -> #([name, ..names], acc) }
+    syntax.Segment(_, _, inner, size, _) -> bound(scope, allowed, inner, #(names, calls(scope, names, allowed, size, acc)))
+    syntax.Constructor(_, _, args) -> list.fold(args, state, fn(st, arg) { bound(scope, allowed, arg, st) })
+    _ -> state
   }
 }
 
@@ -141,7 +172,8 @@ fn annotation(at: syntax.Loc, t: String) -> syntax.Annotation {
   syntax.Explicit(syntax.Named(at, ty, []))
 }
 fn cast(t: String) -> String {
-  case t { "boolean" -> "_Bool" "i" <> n -> "int" <> n <> "_t" "u" <> n -> "uint" <> n <> "_t" _ -> "" }
+  // As in src/foreign.zig, don't include <stdint.h> only in the adapter.
+  case t { "boolean" -> "_Bool" "i" <> n -> "__INT" <> n <> "_TYPE__" "u" <> n -> "__UINT" <> n <> "_TYPE__" _ -> "" }
 }
 pub fn symbol(lib: String, name: String) -> String {
   "fl_c_" <> int.to_string(string.byte_length(lib)) <> "_" <> lib <> "_" <> name
@@ -164,14 +196,16 @@ fn require(lib: String, fs: Dict(String, Prototype), used: Used, call: Call) -> 
                 "void" | "boolean" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" -> Ok(Nil)
                 _ -> Error(headers.issue(scope, at, "unsupported C type '" <> t <> "' in scalar import"))
               } }))
-              let ps = list.index_map(args, fn(t, i) { syntax.Param(loc, "p" <> int.to_string(i), False, False, annotation(loc, t), "") })
+              let ps = list.index_map(args, fn(t, i) { syntax.Param(loc, "fl_p" <> int.to_string(i), False, False, annotation(loc, t), "") })
               let attrs = syntax.Attributes(True, True, syntax.PrivateSymbol, syntax.Metadata("", False, syntax.Current))
               let decl = syntax.Function(loc, name, True, attrs, ps, annotation(loc, ret), syntax.Block(loc, syntax.End))
-              let params = case args { [] -> "void" _ -> string.join(list.index_map(args, fn(_, i) { "int64_t p" <> int.to_string(i) }), ", ") }
-              let values = string.join(list.index_map(args, fn(t, i) { "(" <> cast(t) <> ")p" <> int.to_string(i) }), ", ")
-              let invoke = name <> "(" <> values <> ");"
+              let params = case args { [] -> "void" _ -> string.join(list.index_map(args, fn(_, i) { "__INT64_TYPE__ fl_p" <> int.to_string(i) }), ", ") }
+              let values = string.join(list.index_map(args, fn(t, i) { "(" <> cast(t) <> ")fl_p" <> int.to_string(i) }), ", ")
+              // As in src/foreign.zig: fl_ parameters don't shadow a C
+              // function named p0, and (name) bypasses a function-like macro.
+              let invoke = "(" <> name <> ")(" <> values <> ");"
               let body = case ret { "void" -> invoke <> " return 0;" _ -> "return " <> invoke }
-              let adapter = "int64_t " <> symbol(lib, name) <> "(" <> params <> ") { " <> body <> " }\n"
+              let adapter = "__INT64_TYPE__ " <> symbol(lib, name) <> "(" <> params <> ") { " <> body <> " }\n"
               Ok(Used(dict.insert(done, name, decl), [adapter, ..code], [Site(owner, name, file, loc), ..sites]))
             }
           }
@@ -216,8 +250,8 @@ fn wrapper(base: String, name: String) -> Result(syntax.Module, String) {
         let syntax.Module(owner, imports, _, funcs, _) = m
         use scope <- result.try(headers.scope(owner, imports))
         Ok(list.reverse(list.fold(funcs, [], fn(acc, f) {
-          let syntax.Function(_, _, _, _, _, _, body) = f
-          calls(scope, False, body, acc)
+          let syntax.Function(_, _, _, _, ps, _, body) = f
+          calls(scope, params([], ps), False, body, acc)
         })))
       }))
       list.fold(libs, Ok(empty), fn(acc, lib) {
@@ -242,7 +276,7 @@ fn wrapper(base: String, name: String) -> Result(syntax.Module, String) {
         let Used(done, code, sites) = used
         let m = syntax.Module("c/" <> lib.name, [], [], dict.values(done), "")
         let includes = list.map(lib.headers, fn(h) { "#include <" <> h <> ">\n" })
-        let next = case code { [] -> sources _ -> ["#include <stdint.h>\n" <> string.join(list.append(includes, code), ""), ..sources] }
+        let next = case code { [] -> sources _ -> [string.join(list.append(includes, code), ""), ..sources] }
         let inputs = case wrapped { True -> [path.join(base, "src/" <> lib.name <> ".c"), ..links] False -> links }
         Ok(Bindings([m, ..extra], next, list.append(inputs, list.map(lib.link, fn(l) { "-l" <> l })), sites))
       })
