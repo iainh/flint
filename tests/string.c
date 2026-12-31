@@ -60,6 +60,12 @@ int main(void) {
     assert(fl_str_eq(fl_string_reverse(TEXT("각क्ष")), TEXT("क्ष각")));
     assert(fl_str_eq(fl_string_drop_end(TEXT("🇨🇦🇺"), 1), TEXT("🇨🇦")));
 
+    assert(fl_str_eq(fl_string_trim_end(TEXT("")), TEXT("")));
+    assert(fl_str_eq(fl_string_trim_end(TEXT("\u3000\xc2\x85\t\r\n")), TEXT("")));
+    assert(fl_str_eq(fl_string_trim_end(TEXT(" é\0🍁\u00a0\u200a ")), TEXT(" é\0🍁")));
+    assert(fl_str_eq(fl_string_trim_end(TEXT("x \0\n")), TEXT("x \0")));
+    assert(fl_str_eq(fl_string_trim_end(TEXT("x \u200b")), TEXT("x \u200b")));
+
     assert(fl_string_starts_with(fl_copy(text), TEXT("é\0")));
     assert(!fl_string_starts_with(fl_copy(text), TEXT("é\0x")));
     assert(fl_string_ends_with(fl_copy(text), TEXT("🍁z")));

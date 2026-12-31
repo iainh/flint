@@ -126,9 +126,26 @@ Word fl_string_trim_start(Word text) {
 
 Word fl_string_trim_end(Word text) {
     const unsigned char *s = (const unsigned char *)fl_bytes(text);
-    Word end = 0, i = 0;
-    while (i < fl_length(text)) if (!whitespace(scalar(s, &i))) end = i;
-    if (end == i) return text;
+    Word len = fl_length(text), end = len;
+    while (end > 0) {
+        Word start = end - 1;
+        uint32_t cp = s[start];
+        if (cp >= 0x80) {
+            // A non-ASCII final byte is a continuation. No four-byte
+            // scalar belongs to Unicode White_Space.
+            unsigned prev = s[--start];
+            cp &= 0x3f;
+            if (prev >= 0xc0) cp |= (prev & 0x1f) << 6;
+            else {
+                unsigned lead = s[--start];
+                if (lead < 0xc0) break;
+                cp |= ((lead & 0xf) << 12) | ((prev & 0x3f) << 6);
+            }
+        }
+        if (!whitespace(cp)) break;
+        end = start;
+    }
+    if (end == len) return text;
     Word result = fl_literal((const char *)s, end);
     fl_drop(text);
     return result;
