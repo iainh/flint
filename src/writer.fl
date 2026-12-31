@@ -1,10 +1,60 @@
-// DESIGN §§22–24: a writer is a value. Keeping a prefix and appending to
-// it twice yields independent results. A last-use write can reuse storage.
+//// Persistent incremental string builder.
+////
+//// DESIGN §§22–24: a writer is a value. Keeping a prefix and appending to
+//// it twice yields independent results. A last-use write can reuse storage
+//// in place without copying the accumulated buffer.
+////
+//// ```flint
+//// import flint/writer
+////
+//// let prefix = writer.new() |> writer.write("hello")
+//// let a = prefix |> writer.write(", Ada") |> writer.finish
+//// let b = prefix |> writer.write(", Bob") |> writer.finish
+//// assert a == "hello, Ada"
+//// assert b == "hello, Bob"
+//// ```
+
+/// An immutable text buffer that supports amortized linear-time appending.
+///
+/// Built incrementally with `new`, `write` and `finish`.
 pub type Writer { RawWriter(Int) }
 
+/// Creates an empty `Writer`.
+///
+/// ```flint
+/// import flint/writer
+///
+/// assert writer.finish(writer.new()) == ""
+/// ```
 @no_suspend
 pub fn new() -> Writer {}
+
+/// Returns a writer containing the contents of `buffer` followed by `text`.
+///
+/// Leaves `buffer` unchanged if it is still referenced elsewhere. When
+/// `buffer` is uniquely owned at its last use, the runtime may append into
+/// its existing storage (DESIGN §§22–24).
+///
+/// ```flint
+/// import flint/writer
+///
+/// let out =
+///   writer.new()
+///   |> writer.write("src/")
+///   |> writer.write("main.fl")
+///   |> writer.finish
+/// assert out == "src/main.fl"
+/// ```
 @no_suspend
 pub fn write(buffer: Writer, text: String) -> Writer {}
+
+/// Materializes the accumulated contents of `buffer` as a `String`.
+///
+/// ```flint
+/// import flint/writer
+///
+/// let w = writer.write(writer.new(), "done")
+/// assert writer.finish(w) == "done"
+/// ```
 @no_suspend
 pub fn finish(buffer: Writer) -> String {}

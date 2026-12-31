@@ -1,20 +1,70 @@
+//// UTF-8 string operations covering grapheme clusters, codepoints and bytes.
+////
+//// Flint strings are immutable valid UTF-8. Character-oriented operations
+//// (`length`, `slice`, `drop_start`, `drop_end`, `reverse`, `pad_start`,
+//// `pad_end`) count extended grapheme clusters so combining marks and
+//// multi-scalar emoji stay intact. Byte-oriented operations (`byte_length`,
+//// `byte_size`, `code_unit_size`, `byte_slice`, `find`) operate on UTF-8
+//// byte offsets.
+////
+//// ```flint
+//// import flint/string
+////
+//// assert string.length("café") == 4
+//// assert string.byte_length("café") == 5
+//// assert string.join(["a", "b", "c"], with: "-") == "a-b-c"
+//// ```
+
 import flint/bit_array
 import flint/list
 import flint/option
 import flint/order
 import flint/writer
 
+/// Appends `second` to the end of `first`. Equivalent to `first <> second`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.append(to: "hello, ", suffix: "world") == "hello, world"
+/// ```
 @no_suspend pub fn append(to first: String, suffix second: String) -> String {}
 
-// Specialization supplies the same type description as echo. Keep a real
-// wrapper so inspect can also be passed to a higher-order function.
+/// Formats any Flint value into a human-readable debug string using the same
+/// type representation as `echo`.
+///
+/// Native handles and unsupported layouts appear as `<opaque>`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.inspect(42) == "42"
+/// assert string.inspect([1, 2]) == "[1, 2]"
+/// ```
 @no_suspend pub fn inspect(value: a) -> String { describe(value) }
 @no_suspend fn describe(value: a) -> String {}
 
-// Build into a single growing buffer. Repeatedly appending to an immutable
-// prefix would copy the first part once for every remaining string.
+/// Concatenates a list of strings into a single string in linear time.
+///
+/// Builds into a single growing buffer (`writer.Writer`) so repeated items do
+/// not recopy the prefix.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.concat(["a", "b", "c"]) == "abc"
+/// assert string.concat([]) == ""
+/// ```
 @no_suspend pub fn concat(strings: List(String)) -> String { join(strings, "") }
 
+/// Joins `strings` with `separator` placed between adjacent elements.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.join(["a", "b", "c"], with: ", ") == "a, b, c"
+/// assert string.join([], with: ", ") == ""
+/// ```
 @no_suspend pub fn join(strings: List(String), with separator: String) -> String {
   case strings {
     [] -> ""
@@ -29,67 +79,268 @@ import flint/writer
   }
 }
 
-// These operations count extended grapheme clusters, not bytes.
-// Non-positive counts leave the text unchanged.
+/// Drops up to `count` extended grapheme clusters from the start of `text`.
+///
+/// Non-positive counts leave `text` unchanged.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.drop_start(from: "café", up_to: 2) == "fé"
+/// assert string.drop_start(from: "abc", up_to: 0) == "abc"
+/// assert string.drop_start(from: "abc", up_to: 10) == ""
+/// ```
 @no_suspend
 pub fn drop_start(from text: String, up_to count: Int) -> String {}
 
+/// Drops up to `count` extended grapheme clusters from the end of `text`.
+///
+/// Non-positive counts leave `text` unchanged.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.drop_end(from: "café", up_to: 1) == "caf"
+/// assert string.drop_end(from: "abc", up_to: -1) == "abc"
+/// ```
 @no_suspend
 pub fn drop_end(from text: String, up_to count: Int) -> String {}
 
+/// Reverses `text` by extended grapheme clusters, keeping combining marks
+/// attached to their base characters.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.reverse("café") == "éfac"
+/// ```
 @no_suspend
 pub fn reverse(text: String) -> String {}
 
+/// Returns the length of `text` in UTF-8 bytes.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.byte_length("é") == 2
+/// assert string.byte_length("abc") == 3
+/// ```
 @no_suspend
 pub fn byte_length(text: String) -> Int {}
 
-// Both ends of the byte range must fall on UTF-8 boundaries.
+/// Extracts `length` UTF-8 bytes from `text` starting at byte offset `start`.
+///
+/// Both ends of the byte range must fall on UTF-8 character boundaries;
+/// returns `Error(Nil)` if the range is out of bounds or splits a multi-byte
+/// character.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.byte_slice(from: "é::猫", at_index: 4, length: 3) == Ok("猫")
+/// assert string.byte_slice(from: "é", at_index: 0, length: 1) == Error(Nil)
+/// ```
 @no_suspend
 pub fn byte_slice(from text: String, at_index start: Int, length length: Int) -> Result(String, Nil) {}
 
-// The native code unit is one UTF-8 byte. In contrast, positions in slice
-// count user-perceived characters, including multi-scalar emoji.
+/// Returns the length of `text` in UTF-8 bytes. Alias for `byte_length`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.byte_size("é") == 2
+/// ```
 @no_suspend pub fn byte_size(text: String) -> Int { byte_length(text) }
+
+/// Returns the number of native UTF-8 code units (bytes) in `text`.
+///
+/// On Flint's native runtime the code unit is one UTF-8 byte, so this matches
+/// `byte_length`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.code_unit_size("é") == 2
+/// ```
 @no_suspend pub fn code_unit_size(text: String) -> Int { byte_length(text) }
+
+/// Returns the number of extended grapheme clusters in `text`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.length("café") == 4
+/// assert string.length("") == 0
+/// ```
 @no_suspend pub fn length(text: String) -> Int {}
+
+/// Extracts up to `count` extended grapheme clusters from `text` starting at
+/// grapheme index `start`.
+///
+/// Negative `start` counts backwards from the end of `text`; non-positive
+/// `count` returns `""`. Positions count user-perceived characters, including
+/// multi-scalar emoji.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.slice(from: "café", at_index: 1, length: 3) == "afé"
+/// assert string.slice(from: "café", at_index: -1, length: 1) == "é"
+/// ```
 @no_suspend pub fn slice(from text: String, at_index start: Int, length count: Int) -> String {}
+
+/// Returns `True` when `text` is `""`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.is_empty("") == True
+/// assert string.is_empty("a") == False
+/// ```
 @no_suspend pub fn is_empty(text: String) -> Bool { text == "" }
+
+/// Converts `text` to Unicode lowercase.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.lowercase("Flint É") == "flint é"
+/// ```
 @no_suspend pub fn lowercase(text: String) -> String {}
+
+/// Converts `text` to Unicode uppercase.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.uppercase("flint é") == "FLINT É"
+/// ```
 @no_suspend pub fn uppercase(text: String) -> String {}
 @no_suspend fn less_than(a: String, b: String) -> Bool {}
 
+/// Compares `a` and `b` lexicographically by UTF-8 byte order.
+///
+/// ```flint
+/// import flint/order
+/// import flint/string
+///
+/// assert string.compare("apple", "banana") == order.Lt
+/// assert string.compare("same", "same") == order.Eq
+/// assert string.compare("z", "a") == order.Gt
+/// ```
 @no_suspend pub fn compare(a: String, b: String) -> order.Order {
   case a == b { True -> order.Eq False -> case less_than(a, b) { True -> order.Lt False -> order.Gt } }
 }
 
+/// Returns `True` if `text` starts with `prefix`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.starts_with("flint/list", "flint/") == True
+/// assert string.starts_with("flint/list", "list") == False
+/// ```
 @no_suspend
 pub fn starts_with(text: String, prefix: String) -> Bool {}
 
+/// Returns `True` if `text` ends with `suffix`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.ends_with("main.fl", ".fl") == True
+/// assert string.ends_with("main.fl", ".zig") == False
+/// ```
 @no_suspend
 pub fn ends_with(text: String, suffix: String) -> Bool {}
 
-// Return the first byte offset. An empty needle matches at zero.
+/// Finds the first UTF-8 byte offset of `needle` in `text`, or returns
+/// `Error(Nil)` if absent.
+///
+/// An empty `needle` matches at byte offset `0`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.find("é::z", "::") == Ok(2)
+/// assert string.find("abc", "") == Ok(0)
+/// assert string.find("abc", "x") == Error(Nil)
+/// ```
 @no_suspend
 pub fn find(text: String, needle: String) -> Result(Int, Nil) {}
 
-// Keep empty fields between and around matches. An empty separator splits
-// at grapheme boundaries, without manufacturing empty leading/trailing fields.
+/// Splits `text` on every non-overlapping occurrence of `separator`.
+///
+/// Keeps empty fields between and around matches. An empty separator splits
+/// `text` at extended grapheme cluster boundaries without manufacturing
+/// leading or trailing empty strings.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.split("a::b::", on: "::") == ["a", "b", ""]
+/// assert string.split("ab", on: "") == ["a", "b"]
+/// ```
 @no_suspend
 pub fn split(text: String, on separator: String) -> List(String) {}
 
+/// Computes an integer hash of `text`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.hash("flint") == string.hash("flint")
+/// ```
 @no_suspend
 pub fn hash(text: String) -> Int {}
 
+/// Converts an integer scalar value into a validated `UtfCodepoint`, or
+/// returns `Error(Nil)` for surrogates or out-of-range values.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert case string.utf_codepoint(65) {
+///   Ok(cp) -> string.utf_codepoint_to_int(cp) == 65
+///   Error(_) -> False
+/// }
+/// assert string.utf_codepoint(-1) == Error(Nil)
+/// ```
 @no_suspend pub fn utf_codepoint(value: Int) -> Result(UtfCodepoint, Nil) {
   bit_array.utf_codepoint(value)
 }
 
+/// Returns the integer Unicode scalar value of `cp`.
+///
+/// ```flint
+/// import flint/string
+///
+/// let assert Ok(cp) = string.utf_codepoint(233)
+/// assert string.utf_codepoint_to_int(cp) == 233
+/// ```
 @no_suspend pub fn utf_codepoint_to_int(cp: UtfCodepoint) -> Int {
   bit_array.utf_codepoint_to_int(cp)
 }
 
+/// Splits `text` into a list of its extended grapheme clusters.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.to_graphemes("café") == ["c", "a", "f", "é"]
+/// assert string.to_graphemes("") == []
+/// ```
 @no_suspend pub fn to_graphemes(text: String) -> List(String) { split(text, "") }
 
+/// Decodes `text` into its list of Unicode scalar values (`UtfCodepoint`).
+///
+/// ```flint
+/// import flint/list
+/// import flint/string
+///
+/// let codes = string.to_utf_codepoints("Aé") |> list.map(string.utf_codepoint_to_int)
+/// assert codes == [65, 233]
+/// ```
 @no_suspend pub fn to_utf_codepoints(text: String) -> List(UtfCodepoint) {
   points(bit_array.from_string(text), [])
 }
@@ -103,32 +354,91 @@ pub fn hash(text: String) -> Int {}
   }
 }
 
+/// Encodes a list of `UtfCodepoint` values into a `String`.
+///
+/// ```flint
+/// import flint/string
+///
+/// let assert Ok(a) = string.utf_codepoint(65)
+/// let assert Ok(b) = string.utf_codepoint(66)
+/// assert string.from_utf_codepoints([a, b]) == "AB"
+/// ```
 @no_suspend pub fn from_utf_codepoints(items: List(UtfCodepoint)) -> String {
   let parts = list.map(items, fn(cp) { <<cp:utf8_codepoint>> })
   let assert Ok(text) = bit_array.to_string(bit_array.concat(parts))
   text
 }
 
+/// Returns the first grapheme cluster of `text`, or `Error(Nil)` if empty.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.first("café") == Ok("c")
+/// assert string.first("") == Error(Nil)
+/// ```
 @no_suspend pub fn first(text: String) -> Result(String, Nil) {
   case text { "" -> Error(Nil) _ -> Ok(slice(text, 0, 1)) }
 }
 
+/// Returns the last grapheme cluster of `text`, or `Error(Nil)` if empty.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.last("café") == Ok("é")
+/// assert string.last("") == Error(Nil)
+/// ```
 @no_suspend pub fn last(text: String) -> Result(String, Nil) {
   case text { "" -> Error(Nil) _ -> Ok(slice(text, -1, 1)) }
 }
 
+/// Splits `text` into `#(first_grapheme, rest)`, or returns `Error(Nil)` if
+/// `text` is empty.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.pop_grapheme("café") == Ok(#("c", "afé"))
+/// assert string.pop_grapheme("") == Error(Nil)
+/// ```
 @no_suspend pub fn pop_grapheme(text: String) -> Result(#(String, String), Nil) {
   case first(text) { Error(_) -> Error(Nil) Ok(head) -> Ok(#(head, drop_start(text, 1))) }
 }
 
+/// Uppercases the first grapheme cluster of `text` and lowercases the rest.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.capitalise("hELLO") == "Hello"
+/// assert string.capitalise("") == ""
+/// ```
 @no_suspend pub fn capitalise(text: String) -> String {
   case pop_grapheme(text) { Error(_) -> "" Ok(#(head, rest)) -> uppercase(head) <> lowercase(rest) }
 }
 
+/// Converts `""` to `option.None` and any non-empty string to `option.Some(text)`.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+/// import flint/string
+///
+/// assert string.to_option("") == None
+/// assert string.to_option("hi") == Some("hi")
+/// ```
 @no_suspend pub fn to_option(text: String) -> option.Option(String) {
   case text { "" -> option.None _ -> option.Some(text) }
 }
 
+/// Returns `True` if `part` occurs anywhere inside `text`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.contains(does: "hello world", contain: "world") == True
+/// assert string.contains(does: "hello world", contain: "mars") == False
+/// ```
 @no_suspend pub fn contains(does text: String, contain part: String) -> Bool {
   case find(text, part) { Ok(_) -> True Error(_) -> False }
 }
@@ -140,18 +450,54 @@ pub fn hash(text: String) -> Int {}
   value
 }
 
+/// Drops everything before the first occurrence of `marker` in `text`,
+/// returning `text` unchanged if `marker` is absent.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.crop(from: "hello:world", before: ":") == ":world"
+/// assert string.crop(from: "hello", before: ":") == "hello"
+/// ```
 @no_suspend pub fn crop(from text: String, before marker: String) -> String {
   case find(text, marker) { Error(_) -> text Ok(i) -> part(text, i, byte_length(text)) }
 }
 
+/// Removes `prefix` from the start of `text` if present, otherwise returns
+/// `text` unchanged.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.remove_prefix(from: "flint/list", matching: "flint/") == "list"
+/// assert string.remove_prefix(from: "list", matching: "flint/") == "list"
+/// ```
 @no_suspend pub fn remove_prefix(from text: String, matching prefix: String) -> String {
   case starts_with(text, prefix) { True -> part(text, byte_length(prefix), byte_length(text)) False -> text }
 }
 
+/// Removes `suffix` from the end of `text` if present, otherwise returns
+/// `text` unchanged.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.remove_suffix(from: "main.fl", matching: ".fl") == "main"
+/// assert string.remove_suffix(from: "main.fl", matching: ".c") == "main.fl"
+/// ```
 @no_suspend pub fn remove_suffix(from text: String, matching suffix: String) -> String {
   case ends_with(text, suffix) { True -> part(text, 0, byte_length(text) - byte_length(suffix)) False -> text }
 }
 
+/// Splits `text` at the first occurrence of `sep` into `#(before, after)`,
+/// or returns `Error(Nil)` if `sep` is not found.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.split_once("a=b=c", on: "=") == Ok(#("a", "b=c"))
+/// assert string.split_once("abc", on: "=") == Error(Nil)
+/// ```
 @no_suspend pub fn split_once(text: String, on sep: String) -> Result(#(String, String), Nil) {
   case find(text, sep) {
     Error(_) -> Error(Nil)
@@ -159,10 +505,27 @@ pub fn hash(text: String) -> Int {}
   }
 }
 
+/// Replaces every non-overlapping occurrence of `pattern` in `text` with
+/// `replacement`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.replace(in: "a-b-c", each: "-", with: "_") == "a_b_c"
+/// ```
 @no_suspend pub fn replace(in text: String, each pattern: String, with replacement: String) -> String {
   join(split(text, pattern), replacement)
 }
 
+/// Repeats `text` `count` times, returning `""` when `count <= 0` or `text`
+/// is empty.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.repeat("ha", times: 3) == "hahaha"
+/// assert string.repeat("ha", times: 0) == ""
+/// ```
 @no_suspend pub fn repeat(text: String, times count: Int) -> String {
   case count <= 0 || text == "" { True -> "" False -> repeat_loop(text, count, writer.new()) }
 }
@@ -183,14 +546,56 @@ pub fn hash(text: String) -> Int {}
   }
 }
 
+/// Pads the start of `text` with `pad` until its grapheme length reaches
+/// `target`, returning `text` unchanged if it is already long enough or `pad`
+/// is empty.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.pad_start("42", to: 5, with: "0") == "00042"
+/// assert string.pad_start("hello", to: 3, with: "0") == "hello"
+/// ```
 @no_suspend pub fn pad_start(text: String, to target: Int, with pad: String) -> String {
   padding(text, target, pad) <> text
 }
 
+/// Pads the end of `text` with `pad` until its grapheme length reaches
+/// `target`, returning `text` unchanged if it is already long enough or `pad`
+/// is empty.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.pad_end("hi", to: 5, with: ".") == "hi..."
+/// ```
 @no_suspend pub fn pad_end(text: String, to target: Int, with pad: String) -> String {
   text <> padding(text, target, pad)
 }
 
+/// Removes leading Unicode whitespace from `text`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.trim_start("  \t hello ") == "hello "
+/// ```
 @no_suspend pub fn trim_start(text: String) -> String {}
+
+/// Removes trailing Unicode whitespace from `text`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.trim_end(" hello \n ") == " hello"
+/// ```
 @no_suspend pub fn trim_end(text: String) -> String {}
+
+/// Removes leading and trailing Unicode whitespace from `text`.
+///
+/// ```flint
+/// import flint/string
+///
+/// assert string.trim(" \n hello \t ") == "hello"
+/// ```
 @no_suspend pub fn trim(text: String) -> String { trim_end(trim_start(text)) }

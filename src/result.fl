@@ -1,39 +1,141 @@
+//// Combinators for the built-in `Result(a, e)` type (`Ok(a)` or `Error(e)`).
+////
+//// Per DESIGN §15, callback-taking combinators (`try`, `map`, `map_error`,
+//// `try_recover`, `lazy_unwrap` and `lazy_or`) mark their callbacks `@noescape`
+//// and never retain them, so the callback's `@native_only` and `@no_suspend`
+//// requirements apply directly to the calling context.
+////
+//// ```flint
+//// import flint/int
+//// import flint/result
+////
+//// let doubled =
+////   int.parse("21")
+////   |> result.map(with: fn(n) { n * 2 })
+//// assert doubled == Ok(42)
+//// ```
+
 import flint/list
 
+/// Returns `True` when `value` is `Ok(_)`.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.is_ok(Ok(1)) == True
+/// assert result.is_ok(Error("no")) == False
+/// ```
 @no_suspend pub fn is_ok(value: Result(a, e)) -> Bool {
   case value { Ok(_) -> True Error(_) -> False }
 }
 
+/// Returns `True` when `value` is `Error(_)`.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.is_error(Error("no")) == True
+/// assert result.is_error(Ok(1)) == False
+/// ```
 @no_suspend pub fn is_error(value: Result(a, e)) -> Bool {
   case value { Ok(_) -> False Error(_) -> True }
 }
 
+/// Returns the inner value of `Ok(x)`, or `fallback` when `value` is `Error(_)`.
+///
+/// `fallback` is evaluated eagerly; use `lazy_unwrap` to compute it on demand.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.unwrap(Ok(1), or: 0) == 1
+/// assert result.unwrap(Error("bad"), or: 0) == 0
+/// ```
 @no_suspend pub fn unwrap(value: Result(a, e), or fallback: a) -> a {
   case value { Ok(x) -> x Error(_) -> fallback }
 }
 
+/// Returns the inner value of `Ok(x)`, or calls `fallback` on `Error(_)`.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.lazy_unwrap(Ok(1), or: fn() { 0 }) == 1
+/// assert result.lazy_unwrap(Error("bad"), or: fn() { 99 }) == 99
+/// ```
 pub fn lazy_unwrap(value: Result(a, e), @noescape or fallback: fn() -> a) -> a {
   case value { Ok(x) -> x Error(_) -> fallback() }
 }
 
+/// Returns the inner error of `Error(err)`, or `fallback` when `value` is `Ok(_)`.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.unwrap_error(Error("bad"), or: "none") == "bad"
+/// assert result.unwrap_error(Ok(1), or: "none") == "none"
+/// ```
 @no_suspend pub fn unwrap_error(value: Result(a, e), or fallback: e) -> e {
   case value { Ok(_) -> fallback Error(err) -> err }
 }
 
+/// Returns `first` when it is `Ok(_)`, otherwise returns `second`.
+///
+/// `second` is evaluated eagerly; use `lazy_or` to evaluate it only on `Error`.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.or(Ok(1), Ok(2)) == Ok(1)
+/// assert result.or(Error("a"), Ok(2)) == Ok(2)
+/// assert result.or(Error("a"), Error("b")) == Error("b")
+/// ```
 @no_suspend pub fn or(first: Result(a, e), second: Result(a, e)) -> Result(a, e) {
   case first { Ok(_) -> first Error(_) -> second }
 }
 
+/// Returns `first` when it is `Ok(_)`, otherwise calls `second`.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.lazy_or(Ok(1), fn() { Ok(2) }) == Ok(1)
+/// assert result.lazy_or(Error("a"), fn() { Ok(2) }) == Ok(2)
+/// ```
 pub fn lazy_or(first: Result(a, e), @noescape second: fn() -> Result(a, e)) -> Result(a, e) {
   case first { Ok(_) -> first Error(_) -> second() }
 }
 
+/// Removes one layer of nesting from `Result(Result(a, e), e)`.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.flatten(Ok(Ok(1))) == Ok(1)
+/// assert result.flatten(Ok(Error("inner"))) == Error("inner")
+/// assert result.flatten(Error("outer")) == Error("outer")
+/// ```
 @no_suspend pub fn flatten(value: Result(Result(a, e), e)) -> Result(a, e) {
   case value { Ok(inner) -> inner Error(err) -> Error(err) }
 }
 
-// DESIGN §15: these combinators never store the callback. Its placement and
-// suspension requirements therefore apply directly to the calling context.
+/// Chains a fallible step onto `value`, propagating `Error(err)` unchanged.
+///
+/// DESIGN §15: these combinators never store the callback. Its placement and
+/// suspension requirements therefore apply directly to the calling context.
+/// Pairs cleanly with `use` to sequence steps that return `Result`.
+///
+/// ```flint
+/// import flint/int
+/// import flint/result
+///
+/// let parsed = {
+///   use a <- result.try(int.parse("12"))
+///   use b <- result.try(int.parse("3"))
+///   int.divide(a, by: b)
+/// }
+/// assert parsed == Ok(4)
+/// ```
 pub fn try(value: Result(a, e), @noescape apply next: fn(a) -> Result(b, e)) -> Result(b, e) {
   case value {
     Ok(x) -> next(x)
@@ -41,6 +143,14 @@ pub fn try(value: Result(a, e), @noescape apply next: fn(a) -> Result(b, e)) -> 
   }
 }
 
+/// Transforms the `Ok` value with `convert`, leaving `Error` unchanged.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.map(Ok(3), with: fn(n) { n + 1 }) == Ok(4)
+/// assert result.map(Error("no"), with: fn(n) { n + 1 }) == Error("no")
+/// ```
 pub fn map(over value: Result(a, e), @noescape with convert: fn(a) -> b) -> Result(b, e) {
   case value {
     Ok(x) -> Ok(convert(x))
@@ -48,6 +158,14 @@ pub fn map(over value: Result(a, e), @noescape with convert: fn(a) -> b) -> Resu
   }
 }
 
+/// Transforms the `Error` value with `convert`, leaving `Ok` unchanged.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.map_error(Error(404), with: fn(c) { c + 1 }) == Error(405)
+/// assert result.map_error(Ok("ok"), with: fn(c) { c + 1 }) == Ok("ok")
+/// ```
 pub fn map_error(over value: Result(a, e), @noescape with convert: fn(e) -> f) -> Result(a, f) {
   case value {
     Ok(x) -> Ok(x)
@@ -55,26 +173,73 @@ pub fn map_error(over value: Result(a, e), @noescape with convert: fn(e) -> f) -
   }
 }
 
+/// Calls `recover` on `Error(err)` to produce a new `Result`, leaving `Ok`
+/// unchanged.
+///
+/// ```flint
+/// import flint/result
+///
+/// let recovered =
+///   Error("missing")
+///   |> result.try_recover(with: fn(_) { Ok(0) })
+/// assert recovered == Ok(0)
+/// ```
 pub fn try_recover(value: Result(a, e), @noescape with recover: fn(e) -> Result(a, f)) -> Result(a, f) {
   case value { Ok(x) -> Ok(x) Error(err) -> recover(err) }
 }
 
+/// Replaces the inner value of `Ok(_)` with `value`, preserving `Error`.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.replace(Ok(1), "done") == Ok("done")
+/// assert result.replace(Error("no"), "done") == Error("no")
+/// ```
 @no_suspend pub fn replace(result: Result(a, e), value: b) -> Result(b, e) {
   case result { Ok(_) -> Ok(value) Error(err) -> Error(err) }
 }
 
+/// Replaces the inner error of `Error(_)` with `error`, preserving `Ok`.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.replace_error(Error(1), "failed") == Error("failed")
+/// assert result.replace_error(Ok(1), "failed") == Ok(1)
+/// ```
 @no_suspend pub fn replace_error(result: Result(a, e), error: f) -> Result(a, f) {
   case result { Ok(x) -> Ok(x) Error(_) -> Error(error) }
 }
 
-// Stop at the first error, without inspecting the remaining list. Only a
-// successful traversal needs to restore the original order of the values.
+/// Combines a list of results into a single `Result` of a list, preserving
+/// input order.
+///
+/// Stops at the first error without inspecting the remaining list. Only a
+/// successful traversal needs to restore the original order of the values.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.all([Ok(1), Ok(2)]) == Ok([1, 2])
+/// assert result.all([Ok(1), Error("a"), Error("b")]) == Error("a")
+/// assert result.all([]) == Ok([])
+/// ```
 @no_suspend pub fn all(results: List(Result(a, e))) -> Result(List(a), e) {
   list.try_map(results, fn(result) { result })
 }
 
-// Gleam's partition returns both accumulators in reverse encounter order,
-// unlike values, which retains input order and allocates no error list.
+/// Splits a list of results into `#(oks, errors)`.
+///
+/// Matching Gleam's `partition`, both returned lists are in reverse encounter
+/// order, unlike `values`, which retains input order and allocates no error
+/// list.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.partition([Ok(1), Error("a"), Ok(2), Error("b")]) == #([2, 1], ["b", "a"])
+/// ```
 @no_suspend pub fn partition(results: List(Result(a, e))) -> #(List(a), List(e)) {
   partition_loop(results, [], [])
 }
@@ -87,6 +252,14 @@ pub fn try_recover(value: Result(a, e), @noescape with recover: fn(e) -> Result(
   }
 }
 
+/// Extracts all `Ok` values in input order, discarding errors.
+///
+/// ```flint
+/// import flint/result
+///
+/// assert result.values([Ok(1), Error("a"), Ok(2)]) == [1, 2]
+/// assert result.values([Error("a")]) == []
+/// ```
 @no_suspend pub fn values(results: List(Result(a, e))) -> List(a) {
   list.filter_map(results, fn(result) { result })
 }

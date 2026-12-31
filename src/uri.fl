@@ -1,16 +1,49 @@
+//// URI parsing, formatting, percent-encoding, query strings and relative
+//// reference resolution.
+////
+//// Parsed `Uri` components stay as written without percent-decoding so that
+//// escaped delimiters (such as `%2F` inside a path segment) keep their
+//// syntactic role. Query form encoding and parsing match `encodeURIComponent`
+//// and Gleam's JS form parser conventions.
+////
+//// ```flint
+//// import flint/option.{Some}
+//// import flint/uri
+////
+//// let assert Ok(parsed) = uri.parse("https://example.com:8080/docs?q=1#top")
+//// assert parsed.host == Some("example.com")
+//// assert parsed.port == Some(8080)
+//// assert uri.to_string(parsed) == "https://example.com:8080/docs?q=1#top"
+//// ```
+
 import flint/bytes
 import flint/int
 import flint/list
 import flint/option.{type Option, None, Some}
 import flint/string
 
-// Components are stored as written, not percent decoded. In particular, an
-// escaped slash is data within a segment, not a second path separator.
+/// Structured representation of a URI.
+///
+/// Components are stored as written, not percent-decoded. In particular, an
+/// escaped slash (`%2F`) is data within a segment, not a second path
+/// separator.
 pub type Uri {
+  /// Constructs a `Uri` from its optional scheme, userinfo, host, port,
+  /// path, query and fragment components.
   Uri(scheme: Option(String), userinfo: Option(String), host: Option(String),
       port: Option(Int), path: String, query: Option(String), fragment: Option(String))
 }
 
+/// An empty `Uri` with `None` for every optional component and `""` for
+/// `path`. Useful as a base for record update syntax `Uri(..uri.empty, ...)`.
+///
+/// ```flint
+/// import flint/option.{Some}
+/// import flint/uri
+///
+/// let target = uri.Uri(..uri.empty, scheme: Some("https"), host: Some("example.com"), path: "/a")
+/// assert uri.to_string(target) == "https://example.com/a"
+/// ```
 pub const empty = Uri(None, None, None, None, "", None, None)
 
 // All delimiters below are single ASCII bytes. Their offsets are safe UTF-8
@@ -26,6 +59,25 @@ fn cut(text: String, delimiter: String) -> #(String, Option(String)) {
   }
 }
 
+/// Parses `uri_string` into a `Uri`, lowercasing any scheme and preserving
+/// percent-encoded components as written.
+///
+/// Supports IPv6 bracketed hosts and empty authorities (`file:///path`).
+/// Returns `Error(Nil)` on an empty scheme, an unclosed IPv6 bracket or a
+/// malformed port.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+/// import flint/uri
+///
+/// let assert Ok(u) = uri.parse("HTTPS://example.com/a/b?k=v#frag")
+/// assert u.scheme == Some("https")
+/// assert u.host == Some("example.com")
+/// assert u.path == "/a/b"
+/// assert u.query == Some("k=v")
+/// assert u.fragment == Some("frag")
+/// assert uri.parse("://bad") == Error(Nil)
+/// ```
 pub fn parse(uri_string: String) -> Result(Uri, Nil) {
   // Peel off the suffixes first: '?' is ordinary text inside a fragment,
   // and neither ':' nor '@' in the query belongs to the authority.
@@ -92,6 +144,18 @@ fn with_port(uri: Uri, host: String, text: String) -> Result(Uri, Nil) {
   }
 }
 
+/// Formats `uri` back into a URI string without re-encoding its components.
+///
+/// Inserts a leading `'/'` before a non-empty relative path when a host is
+/// present.
+///
+/// ```flint
+/// import flint/option.{Some}
+/// import flint/uri
+///
+/// let u = uri.Uri(..uri.empty, scheme: Some("http"), host: Some("localhost"), port: Some(3000), path: "/api")
+/// assert uri.to_string(u) == "http://localhost:3000/api"
+/// ```
 pub fn to_string(uri: Uri) -> String {
   let scheme = case uri.scheme { Some(s) -> s <> ":" None -> "" }
   let authority = case uri.host {
@@ -108,6 +172,19 @@ pub fn to_string(uri: Uri) -> String {
   scheme <> authority <> uri.path <> query <> fragment
 }
 
+/// Returns the origin (`scheme://host[:port]`) for `http` and `https` URIs,
+/// omitting default ports (`80` for `http`, `443` for `https`).
+///
+/// Returns `Error(Nil)` for other schemes or when `host` is `None`.
+///
+/// ```flint
+/// import flint/uri
+///
+/// let assert Ok(a) = uri.parse("https://example.com:443/path?x=1")
+/// assert uri.origin(a) == Ok("https://example.com")
+/// let assert Ok(b) = uri.parse("http://example.com:8080/path")
+/// assert uri.origin(b) == Ok("http://example.com:8080")
+/// ```
 pub fn origin(uri: Uri) -> Result(String, Nil) {
   case uri.scheme, uri.host {
     Some(s), Some(_) if s == "http" || s == "https" -> {
@@ -122,6 +199,18 @@ pub fn origin(uri: Uri) -> Result(String, Nil) {
   }
 }
 
+/// Percent-encodes `value` for URI components.
+///
+/// Leaves ASCII alphanumerics and `!'()*-._~+` unescaped (matching
+/// `encodeURIComponent`, with `+` also kept unescaped outside form queries)
+/// and encodes every other UTF-8 byte as `%XX` in uppercase hexadecimal.
+///
+/// ```flint
+/// import flint/uri
+///
+/// assert uri.percent_encode("a b/c") == "a%20b%2Fc"
+/// assert uri.percent_encode("a+b") == "a+b"
+/// ```
 pub fn percent_encode(value: String) -> String {
   encode(value, False)
 }
@@ -166,6 +255,20 @@ fn unhex(b: Int) -> Int {
   }
 }
 
+/// Decodes `%XX` escape sequences in `value` and validates the resulting
+/// bytes as UTF-8.
+///
+/// Leaves literal `'+'` unchanged (unlike `parse_query`, which decodes `'+'`
+/// as a space). Returns `Error(Nil)` on incomplete escapes, non-hex digits
+/// or invalid UTF-8.
+///
+/// ```flint
+/// import flint/uri
+///
+/// assert uri.percent_decode("a%20b%2Fc") == Ok("a b/c")
+/// assert uri.percent_decode("%C3%A9") == Ok("é")
+/// assert uri.percent_decode("%ZZ") == Error(Nil)
+/// ```
 pub fn percent_decode(value: String) -> Result(String, Nil) {
   decode(bytes.from_string(value), 0, False, [])
 }
@@ -190,6 +293,14 @@ fn decode(data: bytes.Bytes, i: Int, form: Bool, acc: List(Int)) -> Result(Strin
   }
 }
 
+/// Serializes `#(key, value)` pairs into an `&`-separated query string,
+/// percent-encoding keys and values (including `'+'` as `%2B`).
+///
+/// ```flint
+/// import flint/uri
+///
+/// assert uri.query_to_string([#("q", "a+b"), #("page", "2")]) == "q=a%2Bb&page=2"
+/// ```
 pub fn query_to_string(query: List(#(String, String))) -> String {
   let pairs = list.map(query, fn(pair) {
     let #(key, value) = pair
@@ -198,6 +309,19 @@ pub fn query_to_string(query: List(#(String, String))) -> String {
   string.join(pairs, "&")
 }
 
+/// Parses an `&`-separated query string into `#(key, value)` pairs, decoding
+/// `%XX` escapes and `'+'` as spaces.
+///
+/// Matches Gleam's JS form parser: ignores empty keys, treats a missing `'='`
+/// as an empty value and uses only the first two unescaped `'='` fields.
+/// Returns `Error(Nil)` on invalid percent escapes or invalid UTF-8.
+///
+/// ```flint
+/// import flint/uri
+///
+/// assert uri.parse_query("q=hello+world&flag") == Ok([#("q", "hello world"), #("flag", "")])
+/// assert uri.parse_query("bad=%ZZ") == Error(Nil)
+/// ```
 pub fn parse_query(query: String) -> Result(List(#(String, String)), Nil) {
   parse_pairs(string.split(query, "&"), [])
 }
@@ -223,6 +347,15 @@ fn parse_pairs(parts: List(String), acc: List(#(String, String))) -> Result(List
   }
 }
 
+/// Splits `path` on `'/'` and resolves `.` and `..` dot segments, dropping
+/// empty segments.
+///
+/// ```flint
+/// import flint/uri
+///
+/// assert uri.path_segments("/a/b/../c/./d/") == ["a", "c", "d"]
+/// assert uri.path_segments("/") == []
+/// ```
 pub fn path_segments(path: String) -> List(String) {
   list.reverse(resolve(string.split(path, "/"), []))
 }
@@ -271,6 +404,21 @@ fn prefer(first: Option(a), second: Option(a)) -> Option(a) {
   case first { Some(_) -> first None -> second }
 }
 
+/// Resolves a `relative` URI reference against an absolute `base` URI.
+///
+/// Requires `base` to have both `scheme` and `host`; otherwise returns
+/// `Error(Nil)`. Normalizes dot segments while retaining directory trailing
+/// slashes, discards base credentials (`userinfo`), and inherits `base.query`
+/// only when `relative.path` is empty.
+///
+/// ```flint
+/// import flint/uri
+///
+/// let assert Ok(base) = uri.parse("https://example.com/a/b/c")
+/// let assert Ok(rel) = uri.parse("../d")
+/// let assert Ok(merged) = uri.merge(base, rel)
+/// assert uri.to_string(merged) == "https://example.com/a/d"
+/// ```
 pub fn merge(base: Uri, relative: Uri) -> Result(Uri, Nil) {
   case base.scheme, base.host {
     Some(_), Some(_) -> case relative.scheme, relative.host {

@@ -1,29 +1,107 @@
+//// Subprocess execution, exit status, timing and host target inspection.
+////
+//// Subprocess calls and timing require native execution (`@native_only`).
+//// `set_exit_status` and `host_target` also work in the Core interpreter.
+////
+//// ```flint
+//// import flint/bytes
+//// import flint/process
+////
+//// let assert Ok(process.Output(status, out, _)) = process.run("/bin/echo", ["hi"])
+//// assert status == 0
+//// assert bytes.to_string(out) == Ok("hi\n")
+//// ```
+
 import flint/bytes
 
-// Set the low eight bits returned to the shell after main finishes. Unlike
-// exiting immediately, this lets scopes join workers and release resources.
+/// Sets the low eight bits returned to the shell after `main` finishes.
+///
+/// Unlike exiting immediately, this lets active scopes join workers and
+/// release resources cleanly. Calling it more than once overwrites the
+/// previous status; normal completion defaults to `0`.
+///
+/// ```flint no_run
+/// import flint/process
+///
+/// process.set_exit_status(1)
+/// ```
 @no_suspend
 pub fn set_exit_status(code: Int) -> Nil {}
 
-// Exit code or negative signal number, then standard output and standard error.
-pub type Output { Output(Int, bytes.Bytes, bytes.Bytes) }
+/// Result of a completed child process started by `run`.
+pub type Output {
+  /// Exit code (`>= 0`) or negative signal number (`< 0`), followed by
+  /// captured standard output and standard error bytes.
+  Output(Int, bytes.Bytes, bytes.Bytes)
+}
 
-// Search PATH for a bare program name. Pass arguments literally, read stdin
-// from /dev/null and wait for both streams to close and the child to exit.
+/// Runs `program` with literal `args` without invoking a shell.
+///
+/// Searches `PATH` when `program` is a bare name, reads stdin from
+/// `/dev/null`, and waits for both stdout and stderr to close and the child
+/// to exit. Returns `Error` only if launching the child fails; a non-zero
+/// exit code or signal termination is returned inside `Ok(Output(...))`.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/process
+///
+/// let assert Ok(process.Output(0, out, err)) = process.run("/bin/true", [])
+/// assert bytes.length(out) == 0 && bytes.length(err) == 0
+/// assert case process.run("./definitely-missing-binary", []) {
+///   Error(_) -> True
+///   Ok(_) -> False
+/// }
+/// ```
 @native_only @no_suspend
 pub fn run(program: String, args: List(String)) -> Result(Output, String) {}
 
-// Replace this process, inheriting its streams. The basename becomes argv[0].
-// Only a failed exec returns. The path is literal and never searched on PATH.
+/// Replaces the current process image with `path`, inheriting its open
+/// standard streams.
+///
+/// Uses `path.basename(path)` as `argv[0]`. `path` is passed literally and is
+/// never searched on `PATH`. Returns only if `execve` fails.
+///
+/// ```flint no_run
+/// import flint/process
+///
+/// let _ = process.exec("/bin/true", [])
+/// ```
 @native_only @no_suspend
 pub fn exec(path: String, args: List(String)) -> Result(Nil, String) {}
 
+/// Suspends the calling thread for at least `milliseconds`.
+///
+/// ```flint
+/// import flint/process
+///
+/// process.sleep_ms(0)
+/// ```
 @native_only @no_suspend
 pub fn sleep_ms(milliseconds: Int) -> Nil {}
 
+/// Returns the target triple of the host platform (for example
+/// `"x86_64-linux-gnu"` or `"aarch64-linux-musl"`).
+///
+/// ```flint
+/// import flint/process
+/// import flint/string
+///
+/// assert string.is_empty(process.host_target()) == False
+/// ```
 @no_suspend
 pub fn host_target() -> String {}
 
-// Only differences between readings are meaningful.
+/// Reads a monotonic clock in nanoseconds.
+///
+/// Only differences between readings are meaningful; the epoch is arbitrary.
+///
+/// ```flint
+/// import flint/process
+///
+/// let start = process.monotonic_ns()
+/// let stop = process.monotonic_ns()
+/// assert stop >= start
+/// ```
 @native_only @no_suspend
 pub fn monotonic_ns() -> Int {}

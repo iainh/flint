@@ -1,19 +1,59 @@
+//// Tree-structured string builder for constant-time appending and prepending.
+////
+//// Each branch shares both inputs and records their combined UTF-8 byte size.
+//// Unlike grapheme counts, byte counts add even if a combining mark in the
+//// right subtree extends a character at the end of the left subtree.
+////
+//// ```flint
+//// import flint/string_tree
+////
+//// let out =
+////   string_tree.new()
+////   |> string_tree.append("hello")
+////   |> string_tree.append(", ")
+////   |> string_tree.append("world")
+////   |> string_tree.to_string
+//// assert out == "hello, world"
+//// ```
+
 import flint/list
 import flint/string
 import flint/writer
 
-// A branch shares both inputs and records their combined UTF-8 byte size.
-// Unlike grapheme counts, byte counts add even if a combining mark in the
-// right subtree extends a character at the end of the left subtree.
+/// An opaque tree of `String` leaves that supports constant-time concatenation
+/// and byte-size queries.
 pub opaque type StringTree {
   Text(String)
   Branch(Int, StringTree, StringTree)
 }
 
+/// Creates an empty `StringTree`.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// assert string_tree.is_empty(string_tree.new()) == True
+/// assert string_tree.to_string(string_tree.new()) == ""
+/// ```
 @no_suspend pub fn new() -> StringTree { Text("") }
 
+/// Wraps a `String` as a `StringTree`.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// assert string_tree.to_string(string_tree.from_string("flint")) == "flint"
+/// ```
 @no_suspend pub fn from_string(string: String) -> StringTree { Text(string) }
 
+/// Returns the total UTF-8 byte length of `tree` in constant time.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let tree = string_tree.from_strings(["é", "!"])
+/// assert string_tree.byte_size(tree) == 3
+/// ```
 @no_suspend pub fn byte_size(tree: StringTree) -> Int {
   case tree {
     Text(text) -> string.byte_length(text)
@@ -21,8 +61,26 @@ pub opaque type StringTree {
   }
 }
 
+/// Returns `True` when `tree` contains zero bytes.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// assert string_tree.is_empty(string_tree.new()) == True
+/// assert string_tree.is_empty(string_tree.from_string("a")) == False
+/// ```
 @no_suspend pub fn is_empty(tree: StringTree) -> Bool { byte_size(tree) == 0 }
 
+/// Appends `suffix` to `tree` in constant time.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let combined =
+///   string_tree.from_string("a")
+///   |> string_tree.append_tree(suffix: string_tree.from_string("b"))
+/// assert string_tree.to_string(combined) == "ab"
+/// ```
 @no_suspend pub fn append_tree(to tree: StringTree, suffix suffix: StringTree) -> StringTree {
   case byte_size(tree), byte_size(suffix) {
     0, _ -> suffix
@@ -31,26 +89,76 @@ pub opaque type StringTree {
   }
 }
 
+/// Prepends `prefix` before `tree` in constant time.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let combined =
+///   string_tree.from_string("world")
+///   |> string_tree.prepend_tree(prefix: string_tree.from_string("hello "))
+/// assert string_tree.to_string(combined) == "hello world"
+/// ```
 @no_suspend pub fn prepend_tree(to tree: StringTree, prefix prefix: StringTree) -> StringTree {
   append_tree(prefix, tree)
 }
 
+/// Appends a `String` to the end of `tree`.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let tree = string_tree.from_string("hi") |> string_tree.append(suffix: "!")
+/// assert string_tree.to_string(tree) == "hi!"
+/// ```
 @no_suspend pub fn append(to tree: StringTree, suffix second: String) -> StringTree {
   append_tree(tree, Text(second))
 }
 
+/// Prepends a `String` before `tree`.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let tree = string_tree.from_string("world") |> string_tree.prepend(prefix: "hi ")
+/// assert string_tree.to_string(tree) == "hi world"
+/// ```
 @no_suspend pub fn prepend(to tree: StringTree, prefix prefix: String) -> StringTree {
   append_tree(Text(prefix), tree)
 }
 
+/// Builds a `StringTree` from a list of strings in order.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// assert string_tree.to_string(string_tree.from_strings(["a", "b", "c"])) == "abc"
+/// ```
 @no_suspend pub fn from_strings(strings: List(String)) -> StringTree {
   list.fold(strings, new(), append)
 }
 
+/// Concatenates a list of `StringTree` values in order.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let parts = [string_tree.from_string("x"), string_tree.from_string("y")]
+/// assert string_tree.to_string(string_tree.concat(parts)) == "xy"
+/// ```
 @no_suspend pub fn concat(trees: List(StringTree)) -> StringTree {
   list.fold(trees, new(), append_tree)
 }
 
+/// Joins `trees` with `sep` inserted between adjacent elements, including
+/// empty trees.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let parts = [string_tree.from_string("a"), string_tree.new(), string_tree.from_string("b")]
+/// assert string_tree.to_string(string_tree.join(parts, with: ",")) == "a,,b"
+/// ```
 @no_suspend pub fn join(trees: List(StringTree), with sep: String) -> StringTree {
   // Separate positions in the list, including those holding empty trees.
   case trees {
@@ -61,6 +169,17 @@ pub opaque type StringTree {
   }
 }
 
+/// Materializes `tree` into a single `String`.
+///
+/// Walks pending subtrees iteratively with an explicit list so deeply nested
+/// append chains do not overflow the call stack.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let tree = string_tree.from_string("a") |> string_tree.append("b")
+/// assert string_tree.to_string(tree) == "ab"
+/// ```
 @no_suspend pub fn to_string(tree: StringTree) -> String {
   case tree {
     Text(text) -> text
@@ -78,28 +197,93 @@ pub opaque type StringTree {
   }
 }
 
-// Text operations must see across leaf boundaries: the pattern, grapheme,
-// or context needed for a case conversion can span multiple leaves.
+/// Converts the full contents of `tree` to Unicode lowercase.
+///
+/// Flattens the tree first so context-sensitive case mappings see across leaf
+/// boundaries.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let tree = string_tree.from_strings(["HE", "LLO"])
+/// assert string_tree.to_string(string_tree.lowercase(tree)) == "hello"
+/// ```
 @no_suspend pub fn lowercase(tree: StringTree) -> StringTree {
   Text(string.lowercase(to_string(tree)))
 }
 
+/// Converts the full contents of `tree` to Unicode uppercase.
+///
+/// Flattens the tree first so case mappings see across leaf boundaries.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let tree = string_tree.from_strings(["he", "llo"])
+/// assert string_tree.to_string(string_tree.uppercase(tree)) == "HELLO"
+/// ```
 @no_suspend pub fn uppercase(tree: StringTree) -> StringTree {
   Text(string.uppercase(to_string(tree)))
 }
 
+/// Reverses `tree` by extended grapheme clusters.
+///
+/// Flattens the tree first so combining marks that cross a leaf boundary stay
+/// attached to their base character.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let tree = string_tree.from_strings(["ab", "cd"])
+/// assert string_tree.to_string(string_tree.reverse(tree)) == "dcba"
+/// ```
 @no_suspend pub fn reverse(tree: StringTree) -> StringTree {
   Text(string.reverse(to_string(tree)))
 }
 
+/// Splits the flattened contents of `tree` on `pattern`, returning each
+/// piece as a `StringTree`.
+///
+/// ```flint
+/// import flint/list
+/// import flint/string_tree
+///
+/// let parts =
+///   string_tree.from_strings(["a:", ":b"])
+///   |> string_tree.split(on: "::")
+///   |> list.map(string_tree.to_string)
+/// assert parts == ["a", "b"]
+/// ```
 @no_suspend pub fn split(tree: StringTree, on pattern: String) -> List(StringTree) {
   list.map(string.split(to_string(tree), pattern), from_string)
 }
 
+/// Replaces every non-overlapping occurrence of `pattern` in `tree` with
+/// `substitute`.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let tree =
+///   string_tree.from_strings(["foo", "bar"])
+///   |> string_tree.replace(each: "ob", with: "OB")
+/// assert string_tree.to_string(tree) == "foOBar"
+/// ```
 @no_suspend pub fn replace(in tree: StringTree, each pattern: String, with substitute: String) -> StringTree {
   Text(string.replace(to_string(tree), pattern, substitute))
 }
 
+/// Returns `True` when `a` and `b` represent the same sequence of characters,
+/// regardless of how their branches are grouped.
+///
+/// ```flint
+/// import flint/string_tree
+///
+/// let a = string_tree.from_strings(["ab", "c"])
+/// let b = string_tree.from_strings(["a", "bc"])
+/// assert string_tree.is_equal(a, b) == True
+/// assert string_tree.is_equal(a, string_tree.from_string("abd")) == False
+/// ```
 @no_suspend pub fn is_equal(a: StringTree, b: StringTree) -> Bool {
   byte_size(a) == byte_size(b) && to_string(a) == to_string(b)
 }

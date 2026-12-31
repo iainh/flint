@@ -1,19 +1,134 @@
+//// Bit-level binary buffers (`BitArray`), UTF-8 conversions and base16/base64
+//// codecs.
+////
+//// `BitArray` values can hold any number of bits, not just whole bytes, and
+//// can be constructed or matched directly with `<<...>>` syntax. Slices and
+//// matched tails share the underlying buffer. Base16 and base64 encoding
+//// index a byte alphabet in packed groups (compare Zig's `Base64Encoder` and
+//// Muła & Lemire, arXiv:1704.00605 §2.2).
+////
+//// ```flint
+//// import flint/bit_array
+////
+//// let bits = bit_array.from_string("Flint")
+//// assert bit_array.byte_size(bits) == 5
+//// assert bit_array.base16_encode(bits) == "466C696E74"
+//// assert bit_array.base16_decode("466C696E74") == Ok(bits)
+//// ```
+
 import flint/list
 import flint/order
 import flint/writer
 
+/// An immutable bit-addressed binary sequence, also constructible with
+/// `<<...>>` syntax.
 pub opaque type BitArray { RawBits(Int) }
+
+/// A validated Unicode scalar value (`U+0000`–`U+D7FF` or
+/// `U+E000`–`U+10FFFF`).
 pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 
+/// Converts the UTF-8 bytes of `x` into a `BitArray`.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.from_string("hi") == <<104, 105>>
+/// ```
 @no_suspend pub fn from_string(x: String) -> BitArray {}
+
+/// Returns the number of bits in `x`.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.bit_size(<<1:3>>) == 3
+/// assert bit_array.bit_size(<<1, 2>>) == 16
+/// ```
 @no_suspend pub fn bit_size(x: BitArray) -> Int {}
+
+/// Returns the number of bytes needed to hold `x`, rounding a partial final
+/// byte up.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.byte_size(<<1, 2>>) == 2
+/// assert bit_array.byte_size(<<1:1>>) == 1
+/// assert bit_array.byte_size(<<>>) == 0
+/// ```
 @no_suspend pub fn byte_size(x: BitArray) -> Int {}
+
+/// Extracts a byte-aligned slice of `length` bytes starting at byte offset
+/// `position`, sharing the underlying buffer.
+///
+/// Negative `position` counts backwards from the end of `data`, and negative
+/// `length` slices backwards from `position`. Returns `Error(Nil)` if the
+/// requested range is out of bounds or `data` is not whole bytes.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.slice(from: <<1, 2, 3, 4>>, at: 1, take: 2) == Ok(<<2, 3>>)
+/// assert bit_array.slice(from: <<1, 2, 3>>, at: 0, take: 5) == Error(Nil)
+/// ```
 @no_suspend pub fn slice(from data: BitArray, at position: Int, take length: Int) -> Result(BitArray, Nil) {}
+
+/// Validates `bits` as whole-byte UTF-8 and returns it as a `String`, or
+/// `Error(Nil)` if it has trailing bits or invalid UTF-8.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.to_string(<<104, 105>>) == Ok("hi")
+/// assert bit_array.to_string(<<192, 128>>) == Error(Nil)
+/// ```
 @no_suspend pub fn to_string(bits: BitArray) -> Result(String, Nil) {}
+
+/// Concatenates a list of `BitArray` values into a single `BitArray` in order,
+/// preserving bit lengths without inserting byte padding between elements.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.concat([<<1>>, <<2, 3>>]) == <<1, 2, 3>>
+/// assert bit_array.concat([<<1:4>>, <<2:4>>]) == <<18>>
+/// ```
 @no_suspend pub fn concat(items: List(BitArray)) -> BitArray {}
+
+/// Formats `input` as a Flint bit-array literal string (for example
+/// `"<<1, 2>>"` or `"<<1:size(3)>>"`).
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.inspect(<<1, 2>>) == "<<1, 2>>"
+/// assert bit_array.inspect(<<>>) == "<<>>"
+/// ```
 @no_suspend pub fn inspect(input: BitArray) -> String {}
+
+/// Returns `True` if `bits` begins with the exact bit sequence `prefix`.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.starts_with(<<1, 2, 3>>, <<1, 2>>) == True
+/// assert bit_array.starts_with(<<1, 2, 3>>, <<2>>) == False
+/// ```
 @no_suspend pub fn starts_with(bits: BitArray, prefix: BitArray) -> Bool {}
 
+/// Validates `value` as a Unicode scalar value (`0` through `0x10FFFF`,
+/// excluding UTF-16 surrogates `0xD800`–`0xDFFF`).
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert case bit_array.utf_codepoint(65) {
+///   Ok(cp) -> bit_array.utf_codepoint_to_int(cp) == 65
+///   Error(_) -> False
+/// }
+/// assert bit_array.utf_codepoint(0xd800) == Error(Nil)
+/// ```
 @no_suspend pub fn utf_codepoint(value: Int) -> Result(UtfCodepoint, Nil) {
   case value < 0 || value > 0x10ffff || value >= 0xd800 && value <= 0xdfff {
     True -> Error(Nil)
@@ -21,14 +136,38 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
   }
 }
 
+/// Extracts the integer scalar value of `cp`.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// let assert Ok(cp) = bit_array.utf_codepoint(0x1f600)
+/// assert bit_array.utf_codepoint_to_int(cp) == 0x1f600
+/// ```
 @no_suspend pub fn utf_codepoint_to_int(cp: UtfCodepoint) -> Int {
   case cp { UtfCodepoint(n) -> n }
 }
 
+/// Appends the bits of `second` directly after `first`.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.append(to: <<1>>, suffix: <<2, 3>>) == <<1, 2, 3>>
+/// ```
 @no_suspend pub fn append(to first: BitArray, suffix second: BitArray) -> BitArray {
   push_bits(first, second, -1, 1)
 }
 
+/// Zero-pads `data` on the right to a whole number of bytes, returning `data`
+/// unchanged if `bit_size(data)` is already a multiple of 8.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.pad_to_bytes(<<1:1>>) == <<128>>
+/// assert bit_array.pad_to_bytes(<<5>>) == <<5>>
+/// ```
 @no_suspend pub fn pad_to_bytes(data: BitArray) -> BitArray {
   case bit_size(data) % 8 {
     0 -> data
@@ -36,20 +175,57 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
   }
 }
 
+/// Returns `True` if `bits` is whole-byte valid UTF-8.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.is_utf8(bit_array.from_string("é")) == True
+/// assert bit_array.is_utf8(<<255>>) == False
+/// ```
 @no_suspend pub fn is_utf8(bits: BitArray) -> Bool {
   case to_string(bits) { Ok(_) -> True Error(_) -> False }
 }
 
-// Both alphabets encode whole bytes. A partial final byte is zero-filled
-// first, independently of whether the caller wants '=' in the output.
+/// Encodes `input` as an uppercase hexadecimal (base16) string.
+///
+/// Zero-pads a partial final byte to a whole byte before encoding.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.base16_encode(<<0x0f, 0xa0>>) == "0FA0"
+/// ```
 @no_suspend pub fn base16_encode(input: BitArray) -> String {
   writer.finish(encode(pad_to_bytes(input), from_string("0123456789ABCDEF"), 4))
 }
 
+/// Encodes `input` using standard base64 (`+` and `/`), including trailing
+/// `'='` padding characters when `padding` is `True`.
+///
+/// Zero-pads a partial final byte before encoding, independently of `padding`.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.base64_encode(bit_array.from_string("hi"), True) == "aGk="
+/// assert bit_array.base64_encode(bit_array.from_string("hi"), False) == "aGk"
+/// ```
 @no_suspend pub fn base64_encode(input: BitArray, padding: Bool) -> String {
   encode64(input, padding, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
 }
 
+/// Encodes `input` using URL-safe base64 (`-` and `_`), including trailing
+/// `'='` padding characters when `padding` is `True`.
+///
+/// Zero-pads a partial final byte before encoding, independently of `padding`.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.base64_url_encode(<<251, 255>>, False) == "-_8"
+/// assert bit_array.base64_url_encode(<<251, 255>>, True) == "-_8="
+/// ```
 @no_suspend pub fn base64_url_encode(input: BitArray, padding: Bool) -> String {
   encode64(input, padding, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
 }
@@ -95,6 +271,18 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
   }
 }
 
+/// Decodes a hexadecimal (base16) string (upper- or lowercase) into a
+/// `BitArray`.
+///
+/// Returns `Error(Nil)` if `input` has an odd length or contains non-hex
+/// characters.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.base16_decode("0fa0") == Ok(<<15, 160>>)
+/// assert bit_array.base16_decode("abc") == Error(Nil)
+/// ```
 @no_suspend pub fn base16_decode(input: String) -> Result(BitArray, Nil) {
   decode16(from_string(input), [])
 }
@@ -125,10 +313,33 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
   }
 }
 
+/// Decodes a standard base64 string (with or without `'='` padding, ignoring
+/// ASCII whitespace) into a `BitArray`.
+///
+/// Returns `Error(Nil)` on invalid digits or malformed padding.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.base64_decode("aGk=") == Ok(bit_array.from_string("hi"))
+/// assert bit_array.base64_decode("aGk") == Ok(bit_array.from_string("hi"))
+/// assert bit_array.base64_decode("!!!") == Error(Nil)
+/// ```
 @no_suspend pub fn base64_decode(encoded: String) -> Result(BitArray, Nil) {
   decode64(from_string(encoded), False)
 }
 
+/// Decodes a URL-safe base64 string (accepting `-`, `_`, and standard `+`,
+/// `/`, with or without `'='` padding, ignoring ASCII whitespace).
+///
+/// Returns `Error(Nil)` on invalid digits or malformed padding.
+///
+/// ```flint
+/// import flint/bit_array
+///
+/// assert bit_array.base64_url_decode("-_8") == Ok(<<251, 255>>)
+/// assert bit_array.base64_url_decode("-_8=") == Ok(<<251, 255>>)
+/// ```
 @no_suspend pub fn base64_url_decode(encoded: String) -> Result(BitArray, Nil) {
   decode64(from_string(encoded), True)
 }
@@ -189,9 +400,20 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
   }
 }
 
-// Compare complete bytes lexicographically. When one side has fewer than
-// eight bits left, Gleam compares the remaining unsigned values, breaking
-// ties by bit length. Do not right-pad a short value before comparing it.
+/// Compares `a` with `b` lexicographically by unsigned byte value.
+///
+/// When one side has fewer than eight bits left, matches Gleam by comparing
+/// the remaining unsigned values and breaking ties by bit length rather than
+/// right-padding the shorter value.
+///
+/// ```flint
+/// import flint/bit_array
+/// import flint/order
+///
+/// assert bit_array.compare(<<1, 2>>, with: <<1, 3>>) == order.Lt
+/// assert bit_array.compare(<<1:2>>, with: <<1:3>>) == order.Lt
+/// assert bit_array.compare(<<2>>, with: <<2>>) == order.Eq
+/// ```
 @no_suspend pub fn compare(a: BitArray, with b: BitArray) -> order.Order {
   case a, b {
     <<x, xs:bits>>, <<y, ys:bits>> -> case x == y {

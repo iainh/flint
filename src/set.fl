@@ -1,13 +1,46 @@
+//// Persistent hash-based sets (`Set(k)`).
+////
+//// Backed by `flint/dict`, so membership uses structural equality and
+//// hashing, and edits share untouched branches with earlier versions
+//// (DESIGN §24). Traversal order (`to_list`, `fold`, `each`) is unspecified.
+////
+//// ```flint
+//// import flint/set
+////
+//// let a = set.from_list([1, 2, 3])
+//// let b = set.from_list([3, 4])
+//// assert set.size(set.union(of: a, and: b)) == 4
+//// assert set.contains(in: set.intersection(of: a, and: b), this: 3)
+//// ```
+
 import flint/dict
 import flint/list
 
-// Membership is the presence of a key. The dictionary shares untouched
-// branches with earlier selections (DESIGN §24).
+/// Creates an empty `Set(k)`.
+///
+/// Membership is the presence of a key in an underlying `Dict`, sharing
+/// untouched branches with earlier versions (DESIGN §24).
+///
+/// ```flint
+/// import flint/set
+///
+/// assert set.is_empty(set.new()) == True
+/// assert set.size(set.new()) == 0
+/// ```
 @no_suspend
 pub fn new() -> Set(k) {
   SetRoot(dict.new())
 }
 
+/// Returns a set containing `item` in addition to the members of `s`.
+///
+/// ```flint
+/// import flint/set
+///
+/// let s = set.new() |> set.insert(this: "a") |> set.insert(this: "a")
+/// assert set.size(s) == 1
+/// assert set.contains(in: s, this: "a") == True
+/// ```
 @no_suspend
 pub fn insert(into s: Set(k), this item: k) -> Set(k) {
   case s {
@@ -15,6 +48,15 @@ pub fn insert(into s: Set(k), this item: k) -> Set(k) {
   }
 }
 
+/// Returns `True` if `item` is a member of `s`.
+///
+/// ```flint
+/// import flint/set
+///
+/// let s = set.from_list([1, 2])
+/// assert set.contains(in: s, this: 2) == True
+/// assert set.contains(in: s, this: 9) == False
+/// ```
 @no_suspend
 pub fn contains(in s: Set(k), this item: k) -> Bool {
   case s {
@@ -25,6 +67,15 @@ pub fn contains(in s: Set(k), this item: k) -> Bool {
   }
 }
 
+/// Returns a set with `item` removed from `s` if it was present.
+///
+/// ```flint
+/// import flint/set
+///
+/// let s = set.from_list([1, 2]) |> set.delete(this: 1)
+/// assert set.contains(in: s, this: 1) == False
+/// assert set.contains(in: s, this: 2) == True
+/// ```
 @no_suspend
 pub fn delete(from s: Set(k), this item: k) -> Set(k) {
   case s {
@@ -32,49 +83,137 @@ pub fn delete(from s: Set(k), this item: k) -> Set(k) {
   }
 }
 
+/// Returns the number of elements in `s`.
+///
+/// ```flint
+/// import flint/set
+///
+/// assert set.size(set.from_list([1, 2, 2, 3])) == 3
+/// ```
 pub fn size(s: Set(k)) -> Int {
   case s { SetRoot(d) -> dict.size(d) }
 }
 
+/// Returns `True` if `s` has no members.
+///
+/// ```flint
+/// import flint/set
+///
+/// assert set.is_empty(set.new()) == True
+/// assert set.is_empty(set.from_list([1])) == False
+/// ```
 pub fn is_empty(s: Set(k)) -> Bool {
   case s { SetRoot(d) -> dict.is_empty(d) }
 }
 
+/// Returns all members of `s` as a list in unspecified order.
+///
+/// ```flint
+/// import flint/list
+/// import flint/set
+///
+/// let items = set.to_list(set.from_list([1, 2]))
+/// assert list.length(items) == 2
+/// assert list.contains(items, 1) && list.contains(items, 2)
+/// ```
 pub fn to_list(s: Set(k)) -> List(k) {
   case s { SetRoot(d) -> dict.keys(d) }
 }
 
+/// Builds a set containing the unique elements of `members`.
+///
+/// ```flint
+/// import flint/set
+///
+/// let s = set.from_list(["a", "b", "a"])
+/// assert set.size(s) == 2
+/// assert set.contains(in: s, this: "b")
+/// ```
 pub fn from_list(members: List(k)) -> Set(k) {
   list.fold(members, new(), insert)
 }
 
-// Visit keys directly in dictionary fold order. Going via keys would
-// reverse the traversal and allocate an intermediate list.
+/// Folds `reducer` over every member of `s` starting from `initial`.
+///
+/// Visits keys directly in dictionary fold order rather than allocating an
+/// intermediate list. Traversal order is unspecified.
+///
+/// ```flint
+/// import flint/set
+///
+/// let total = set.fold(over: set.from_list([1, 2, 3]), from: 0, with: fn(acc, n) { acc + n })
+/// assert total == 6
+/// ```
 pub fn fold(over s: Set(k), from initial: a, with reducer: fn(a, k) -> a) -> a {
   case s {
     SetRoot(d) -> dict.fold(d, initial, fn(acc, key, _) { reducer(acc, key) })
   }
 }
 
+/// Calls `fun` on every member of `s` for side effects and returns `Nil`.
+///
+/// ```flint
+/// import flint/set
+///
+/// assert set.each(set.from_list([1, 2]), fn(n) { n + 1 }) == Nil
+/// ```
 pub fn each(s: Set(k), fun: fn(k) -> a) -> Nil {
   fold(s, Nil, fn(_, item) { fun(item) Nil })
 }
 
+/// Returns a set containing only the members of `s` for which `keep` returns
+/// `True`.
+///
+/// ```flint
+/// import flint/set
+///
+/// let evens = set.filter(in: set.from_list([1, 2, 3, 4]), keeping: fn(n) { n % 2 == 0 })
+/// assert set.size(evens) == 2
+/// assert set.contains(in: evens, this: 2) && set.contains(in: evens, this: 4)
+/// ```
 pub fn filter(in s: Set(k), keeping keep: fn(k) -> Bool) -> Set(k) {
   case s {
     SetRoot(d) -> SetRoot(dict.filter(d, fn(key, _) { keep(key) }))
   }
 }
 
-// Insert into a fresh set so that distinct inputs can map to the same key.
+/// Builds a new set by applying `convert` to every member of `s`.
+///
+/// Inserts into a fresh set so distinct inputs that map to the same key are
+/// deduplicated.
+///
+/// ```flint
+/// import flint/set
+///
+/// let doubled = set.map(set.from_list([1, 2, 3]), with: fn(n) { n * 2 })
+/// assert set.size(doubled) == 3
+/// assert set.contains(in: doubled, this: 6)
+/// ```
 pub fn map(s: Set(k), with convert: fn(k) -> b) -> Set(b) {
   fold(s, new(), fn(acc, item) { insert(acc, convert(item)) })
 }
 
+/// Returns a set with every item in `unwanted` removed from `s`.
+///
+/// ```flint
+/// import flint/set
+///
+/// let s = set.drop(from: set.from_list([1, 2, 3]), drop: [1, 3, 9])
+/// assert set.to_list(s) == [2]
+/// ```
 pub fn drop(from s: Set(k), drop unwanted: List(k)) -> Set(k) {
   case s { SetRoot(d) -> SetRoot(dict.drop(d, unwanted)) }
 }
 
+/// Returns a set containing only the elements of `desired` that are present
+/// in `s`.
+///
+/// ```flint
+/// import flint/set
+///
+/// let s = set.take(from: set.from_list([1, 2, 3]), keeping: [2, 9])
+/// assert set.to_list(s) == [2]
+/// ```
 pub fn take(from s: Set(k), keeping desired: List(k)) -> Set(k) {
   case s { SetRoot(d) -> SetRoot(dict.take(d, desired)) }
 }
@@ -88,28 +227,80 @@ fn by_size(first: Set(k), second: Set(k)) -> #(Set(k), Set(k)) {
   }
 }
 
+/// Returns a set containing all members present in `first`, `second` or both.
+///
+/// ```flint
+/// import flint/set
+///
+/// let u = set.union(of: set.from_list([1, 2]), and: set.from_list([2, 3]))
+/// assert set.size(u) == 3
+/// assert set.contains(in: u, this: 1) && set.contains(in: u, this: 3)
+/// ```
 pub fn union(of first: Set(k), and second: Set(k)) -> Set(k) {
   let #(larger, smaller) = by_size(first, second)
   fold(smaller, larger, insert)
 }
 
+/// Returns a set containing only the members present in both `first` and
+/// `second`.
+///
+/// ```flint
+/// import flint/set
+///
+/// let i = set.intersection(of: set.from_list([1, 2]), and: set.from_list([2, 3]))
+/// assert set.to_list(i) == [2]
+/// ```
 pub fn intersection(of first: Set(k), and second: Set(k)) -> Set(k) {
   let #(larger, smaller) = by_size(first, second)
   take(larger, to_list(smaller))
 }
 
+/// Returns the members of `first` that are not in `second`.
+///
+/// ```flint
+/// import flint/set
+///
+/// let d = set.difference(from: set.from_list([1, 2, 3]), minus: set.from_list([2, 4]))
+/// assert set.size(d) == 2
+/// assert set.contains(in: d, this: 1) && set.contains(in: d, this: 3)
+/// ```
 pub fn difference(from first: Set(k), minus second: Set(k)) -> Set(k) {
   drop(first, to_list(second))
 }
 
+/// Returns `True` if every member of `first` is also a member of `second`.
+///
+/// ```flint
+/// import flint/set
+///
+/// assert set.is_subset(set.from_list([1, 2]), of: set.from_list([1, 2, 3])) == True
+/// assert set.is_subset(set.from_list([1, 4]), of: set.from_list([1, 2, 3])) == False
+/// ```
 pub fn is_subset(first: Set(k), of second: Set(k)) -> Bool {
   size(intersection(first, second)) == size(first)
 }
 
+/// Returns `True` if `first` and `second` share no members.
+///
+/// ```flint
+/// import flint/set
+///
+/// assert set.is_disjoint(set.from_list([1, 2]), from: set.from_list([3, 4])) == True
+/// assert set.is_disjoint(set.from_list([1, 2]), from: set.from_list([2, 3])) == False
+/// ```
 pub fn is_disjoint(first: Set(k), from second: Set(k)) -> Bool {
   is_empty(intersection(first, second))
 }
 
+/// Returns the members present in either `first` or `second`, but not both.
+///
+/// ```flint
+/// import flint/set
+///
+/// let diff = set.symmetric_difference(of: set.from_list([1, 2]), and: set.from_list([2, 3]))
+/// assert set.size(diff) == 2
+/// assert set.contains(in: diff, this: 1) && set.contains(in: diff, this: 3)
+/// ```
 pub fn symmetric_difference(of first: Set(k), and second: Set(k)) -> Set(k) {
   difference(union(first, second), intersection(first, second))
 }

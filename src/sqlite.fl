@@ -1,15 +1,58 @@
-// DESIGN §15. Only this module can construct or inspect a handle. The
-// runtime stores one pointer in its box; dropping the box never closes it.
+//// Scoped, resource-safe SQLite bindings.
+////
+//// DESIGN §15: only this module can construct or inspect a `Connection` or
+//// `Statement` handle. Handles are lent to `@noescape` callbacks in
+//// `with_connection` and `with_statement` so they cannot escape their
+//// lifetime, and cleanup runs on both `Ok` and `Error`.
+////
+//// Requires `[c.sqlite]` with `headers = ["sqlite3.h"]` and `link = ["sqlite3"]`
+//// in `flint.toml`, and native execution (`flint run`).
+////
+//// ```flint
+//// import flint/result
+//// import sqlite
+////
+//// let out = {
+////   use db <- sqlite.with_connection(":memory:")
+////   use _ <- result.try(sqlite.exec(db, "CREATE TABLE t(id INTEGER, name TEXT)"))
+////   use _ <- result.try(sqlite.exec(db, "INSERT INTO t VALUES (1, 'Ada')"))
+////   use stmt <- sqlite.with_statement(db, "SELECT name FROM t WHERE id = ?")
+////   use _ <- result.try(result.map_error(sqlite.bind_int(stmt, 1, 1), sqlite.BindFailed))
+////   sqlite.query_string(stmt)
+//// }
+//// assert out == Ok("Ada")
+//// ```
+
+/// An open SQLite database connection handle lent by `with_connection`.
+///
+/// DESIGN §15: only this module can construct or inspect a handle. The
+/// runtime stores one pointer in its box; dropping the box never closes it.
 pub type Connection { RawConnection(Int) }
+
+/// A prepared SQLite statement handle lent by `with_statement`.
+///
+/// DESIGN §15: only this module can construct or inspect a handle. Valid
+/// only inside the callback passed to `with_statement`.
 pub type Statement { RawStatement(Int) }
+
+/// Failure returned by SQLite operations and scoped resource cleanup.
 pub type Error {
+  /// Opening the database connection failed.
   OpenFailed(String)
+  /// Preparing the SQL statement failed.
   PrepareFailed(String)
+  /// Binding a statement parameter failed.
   BindFailed(String)
+  /// Stepping or executing a SQL statement failed.
   StepFailed(String)
+  /// `query_string` reached the end of the result set without a row.
   NoRow
+  /// The queried column contained SQL `NULL`.
   NullColumn
+  /// The queried text column was not valid UTF-8.
   InvalidUtf8
+  /// Closing a connection, finalizing a statement or removing a temp file
+  /// failed after the body returned `Ok`.
   CleanupFailed(String)
 }
 
@@ -26,6 +69,22 @@ fn finish(first: Result(a, Error), cleanup: Result(Nil, Error)) -> Result(a, Err
   }
 }
 
+/// Opens a SQLite database at `path` (or `":memory:"`), runs `body` with
+/// the connection and closes it before returning.
+///
+/// Cleanup runs on both `Ok` and `Error`. If `body` fails, its original
+/// error is preserved; if `body` succeeds and closing fails, returns the
+/// cleanup error (see `sqlite.org/c3ref/finalize.html`).
+///
+/// ```flint
+/// import sqlite
+///
+/// let out = {
+///   use db <- sqlite.with_connection(":memory:")
+///   sqlite.exec(db, "CREATE TABLE items(n INTEGER)")
+/// }
+/// assert out == Ok(Nil)
+/// ```
 @native_only @no_suspend
 pub fn with_connection(path: String, @noescape body: @native_only @no_suspend fn(Connection) -> Result(a, Error)) -> Result(a, Error) {
   case sql_open(path) {
@@ -34,6 +93,23 @@ pub fn with_connection(path: String, @noescape body: @native_only @no_suspend fn
   }
 }
 
+/// Prepares `sql` on `db`, runs `body` with the `Statement` and finalizes it
+/// before returning.
+///
+/// Cleanup runs even when `body` returns `Error`; SQLite finalize can repeat
+/// the last step error (`sqlite.org/c3ref/finalize.html`), so `finish` keeps
+/// the body's error when both fail.
+///
+/// ```flint
+/// import sqlite
+///
+/// let out = {
+///   use db <- sqlite.with_connection(":memory:")
+///   use stmt <- sqlite.with_statement(db, "SELECT 'Ada'")
+///   sqlite.query_string(stmt)
+/// }
+/// assert out == Ok("Ada")
+/// ```
 @native_only @no_suspend
 pub fn with_statement(@borrow db: Connection, sql: String, @noescape body: @native_only @no_suspend fn(Statement) -> Result(a, Error)) -> Result(a, Error) {
   case sql_prepare(db, sql) {
@@ -42,6 +118,19 @@ pub fn with_statement(@borrow db: Connection, sql: String, @noescape body: @nati
   }
 }
 
+/// Creates a temporary file, passes its path to `body` and removes the file
+/// before returning.
+///
+/// ```flint
+/// import sqlite
+///
+/// let out = {
+///   use file <- sqlite.with_temp_file()
+///   use db <- sqlite.with_connection(file)
+///   sqlite.exec(db, "CREATE TABLE t(x INTEGER)")
+/// }
+/// assert out == Ok(Nil)
+/// ```
 @native_only @no_suspend
 pub fn with_temp_file(@noescape body: @native_only @no_suspend fn(String) -> Result(a, Error)) -> Result(a, Error) {
   case sql_temp() {
@@ -50,22 +139,85 @@ pub fn with_temp_file(@noescape body: @native_only @no_suspend fn(String) -> Res
   }
 }
 
+/// Binds 64-bit integer `id` to the one-based `?` placeholder at `index` in
+/// `stmt`.
+///
+/// Returns `Error(message)` if binding fails; wrap with
+/// `result.map_error(..., sqlite.BindFailed)` to combine with other `Error`
+/// results.
+///
+/// ```flint
+/// import flint/result
+/// import sqlite
+///
+/// let out = {
+///   use db <- sqlite.with_connection(":memory:")
+///   use stmt <- sqlite.with_statement(db, "SELECT ?")
+///   use _ <- result.try(result.map_error(sqlite.bind_int(stmt, 1, 42), sqlite.BindFailed))
+///   sqlite.query_ints(stmt)
+/// }
+/// assert out == Ok([42])
+/// ```
 @native_only @no_suspend
 pub fn bind_int(@borrow stmt: Statement, index: Int, id: Int) -> Result(Nil, String) {
   sql_bind(stmt, index, id)
 }
 
+/// Steps `stmt` once and copies column zero of the first row into a `String`.
+///
+/// Returns `Error(NoRow)` if the query produces no rows, `Error(NullColumn)`
+/// if column zero is `NULL`, or `Error(InvalidUtf8)` if its bytes are not
+/// valid UTF-8.
+///
+/// ```flint
+/// import sqlite
+///
+/// let out = {
+///   use db <- sqlite.with_connection(":memory:")
+///   use stmt <- sqlite.with_statement(db, "SELECT 'hello'")
+///   sqlite.query_string(stmt)
+/// }
+/// assert out == Ok("hello")
+/// ```
 @native_only @no_suspend
 pub fn query_string(@borrow stmt: Statement) -> Result(String, Error) {
   sql_query(stmt)
 }
 
-// Copy column zero in row order. No rows yield an empty list.
+/// Copies column zero of every row produced by `stmt` into a `List(Int)` in
+/// row order.
+///
+/// An empty result set yields `Ok([])`.
+///
+/// ```flint
+/// import flint/result
+/// import sqlite
+///
+/// let out = {
+///   use db <- sqlite.with_connection(":memory:")
+///   use _ <- result.try(sqlite.exec(db, "CREATE TABLE n(x INTEGER)"))
+///   use _ <- result.try(sqlite.exec(db, "INSERT INTO n VALUES (10), (20)"))
+///   use stmt <- sqlite.with_statement(db, "SELECT x FROM n ORDER BY x")
+///   sqlite.query_ints(stmt)
+/// }
+/// assert out == Ok([10, 20])
+/// ```
 @native_only @no_suspend
 pub fn query_ints(@borrow stmt: Statement) -> Result(List(Int), Error) {
   sql_query_ints(stmt)
 }
 
+/// Executes one or more SQL statements on `db` without returning rows.
+///
+/// ```flint
+/// import sqlite
+///
+/// let out = {
+///   use db <- sqlite.with_connection(":memory:")
+///   sqlite.exec(db, "CREATE TABLE log(id INTEGER PRIMARY KEY)")
+/// }
+/// assert out == Ok(Nil)
+/// ```
 @native_only @no_suspend
 pub fn exec(@borrow db: Connection, sql: String) -> Result(Nil, Error) {
   sql_exec(db, sql)

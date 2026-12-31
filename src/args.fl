@@ -1,9 +1,51 @@
-// True only when the program received exactly one argument equal to value.
-// The executable name does not count.
+//// Access to process command-line arguments.
+////
+//// Both functions require native execution (`@native_only`) and exclude the
+//// program's own executable name (`argv[0]`). When invoking via `flint run`,
+//// place program arguments after `--`.
+////
+//// ```flint no_run
+//// import flint/args
+//// import flint/io
+////
+//// case args.all() {
+////   Ok(items) -> io.println_int(0)
+////   Error(message) -> io.println_error(message)
+//// }
+//// ```
+
+/// Returns `True` only when the program received exactly one argument equal
+/// to `value`.
+///
+/// The executable name (`argv[0]`) does not count.
+///
+/// ```flint no_run
+/// import flint/args
+/// import flint/io
+///
+/// case args.matches("--version") {
+///   True -> io.println("1.0")
+///   False -> io.println("run with --version")
+/// }
+/// ```
 @native_only @no_suspend
 pub fn matches(value: String) -> Bool {}
 
-// Linux permits arbitrary nonzero bytes in argv. Never silently replace
-// invalid UTF-8: two different paths could then name the same file.
+/// Returns all command-line arguments after the executable name.
+///
+/// Linux permits arbitrary nonzero bytes in `argv`. Returns `Error` if any
+/// argument is not valid UTF-8 rather than silently replacing bytes, because
+/// replacement could cause two different paths to name the same file.
+///
+/// ```flint no_run
+/// import flint/args
+/// import flint/io
+/// import flint/list
+///
+/// case args.all() {
+///   Ok(values) -> list.each(values, io.println)
+///   Error(message) -> io.println_error(message)
+/// }
+/// ```
 @native_only @no_suspend
 pub fn all() -> Result(List(String), String) {}

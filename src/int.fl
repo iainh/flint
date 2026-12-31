@@ -1,13 +1,103 @@
+//// Operations on signed 64-bit integers (`Int`).
+////
+//// `Int` spans `-9_223_372_036_854_775_808` to `9_223_372_036_854_775_807`.
+//// Arithmetic operators (`+`, `-`, `*`) trap on overflow; `/` and `%` return
+//// `0` for a zero divisor, whereas `divide`, `floor_divide`, `remainder` and
+//// `modulo` return `Result(Int, Nil)`.
+////
+//// ```flint
+//// import flint/int
+////
+//// assert int.parse("42") == Ok(42)
+//// assert int.to_base16(255) == "FF"
+//// assert int.clamp(15, min: 0, max: 10) == 10
+//// ```
+
 import flint/float
 import flint/order
 
+/// Parses a base-10 integer string with an optional leading `+` or `-`.
+///
+/// Returns `Error(Nil)` on empty input, non-digit characters, whitespace or
+/// 64-bit overflow.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.parse("123") == Ok(123)
+/// assert int.parse("-42") == Ok(-42)
+/// assert int.parse("+7") == Ok(7)
+/// assert int.parse("12x") == Error(Nil)
+/// ```
 @no_suspend pub fn parse(text: String) -> Result(Int, Nil) {}
+
+/// Formats `value` as a base-10 decimal string.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.to_string(42) == "42"
+/// assert int.to_string(-7) == "-7"
+/// ```
 @no_suspend pub fn to_string(value: Int) -> String {}
+
+/// Generates a uniformly distributed random integer using the OS random source.
+///
+/// Returns `0` when `limit == 0`, a value in `0 ..< limit` when `limit > 0`,
+/// and a value in `limit ..< 0` when `limit < 0`.
+///
+/// ```flint
+/// import flint/int
+///
+/// let n = int.random(10)
+/// assert n >= 0 && n < 10
+/// assert int.random(0) == 0
+/// ```
 @no_suspend pub fn random(limit: Int) -> Int {}
+
+/// Converts `value` to an IEEE 754 binary64 `Float`.
+///
+/// Integers with magnitude above `2^53` round to the nearest representable
+/// `Float`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.to_float(42) == 42.0
+/// assert int.to_float(-3) == -3.0
+/// ```
 @no_suspend pub fn to_float(value: Int) -> Float {}
+
+/// Parses an integer written in `base` (`2` through `36`), accepting upper-
+/// or lowercase ASCII letters for digits above `9` and an optional leading
+/// `+` or `-`.
+///
+/// Returns `Error(Nil)` if `base` is outside `2..36`, any digit is invalid
+/// for `base`, or the value overflows 64-bit signed `Int`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.base_parse("-Ff", 16) == Ok(-255)
+/// assert int.base_parse("1010", 2) == Ok(10)
+/// assert int.base_parse("2", 2) == Error(Nil)
+/// assert int.base_parse("10", 1) == Error(Nil)
+/// ```
 @no_suspend pub fn base_parse(text: String, base: Int) -> Result(Int, Nil) {}
+
 @no_suspend fn format_base(value: Int, base: Int) -> String {}
 
+/// Formats `value` in `base` (`2` through `36`) using uppercase ASCII digits.
+///
+/// Returns `Error(Nil)` when `base < 2` or `base > 36`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.to_base_string(255, 16) == Ok("FF")
+/// assert int.to_base_string(-10, 2) == Ok("-1010")
+/// assert int.to_base_string(10, 37) == Error(Nil)
+/// ```
 @no_suspend pub fn to_base_string(value: Int, base: Int) -> Result(String, Nil) {
   case base < 2 || base > 36 {
     True -> Error(Nil)
@@ -15,11 +105,54 @@ import flint/order
   }
 }
 
+/// Formats `value` in base 2 (binary).
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.to_base2(10) == "1010"
+/// assert int.to_base2(-5) == "-101"
+/// ```
 @no_suspend pub fn to_base2(value: Int) -> String { format_base(value, 2) }
+
+/// Formats `value` in base 8 (octal).
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.to_base8(64) == "100"
+/// ```
 @no_suspend pub fn to_base8(value: Int) -> String { format_base(value, 8) }
+
+/// Formats `value` in base 16 (uppercase hexadecimal).
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.to_base16(255) == "FF"
+/// assert int.to_base16(-255) == "-FF"
+/// ```
 @no_suspend pub fn to_base16(value: Int) -> String { format_base(value, 16) }
+
+/// Formats `value` in base 36 using digits `0-9` and `A-Z`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.to_base36(35) == "Z"
+/// ```
 @no_suspend pub fn to_base36(value: Int) -> String { format_base(value, 36) }
 
+/// Compares `a` with `b`, returning `order.Lt`, `order.Eq` or `order.Gt`.
+///
+/// ```flint
+/// import flint/int
+/// import flint/order
+///
+/// assert int.compare(1, with: 2) == order.Lt
+/// assert int.compare(2, with: 2) == order.Eq
+/// assert int.compare(3, with: 2) == order.Gt
+/// ```
 @no_suspend pub fn compare(a: Int, with b: Int) -> order.Order {
   case a < b {
     True -> order.Lt
@@ -27,14 +160,41 @@ import flint/order
   }
 }
 
+/// Returns the larger of `a` and `b`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.max(3, 7) == 7
+/// assert int.max(-5, -2) == -2
+/// ```
 @no_suspend pub fn max(a: Int, b: Int) -> Int {
   case a > b { True -> a False -> b }
 }
 
+/// Returns the smaller of `a` and `b`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.min(3, 7) == 3
+/// assert int.min(-5, -2) == -5
+/// ```
 @no_suspend pub fn min(a: Int, b: Int) -> Int {
   case a < b { True -> a False -> b }
 }
 
+/// Restricts `value` to the inclusive range between `low` and `high`.
+///
+/// If `low > high`, the bounds are swapped before clamping.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.clamp(15, min: 0, max: 10) == 10
+/// assert int.clamp(-3, min: 0, max: 10) == 0
+/// assert int.clamp(5, min: 10, max: 0) == 5
+/// ```
 @no_suspend pub fn clamp(value: Int, min low: Int, max high: Int) -> Int {
   case low > high {
     True -> max(high, min(value, low))
@@ -42,10 +202,34 @@ import flint/order
   }
 }
 
+/// Returns the non-negative magnitude of `value`.
+///
+/// Traps on overflow for the minimum 64-bit integer
+/// `-9_223_372_036_854_775_808`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.absolute_value(-42) == 42
+/// assert int.absolute_value(42) == 42
+/// assert int.absolute_value(0) == 0
+/// ```
 @no_suspend pub fn absolute_value(value: Int) -> Int {
   case value < 0 { True -> 0 - value False -> value }
 }
 
+/// Computes the truncating remainder of `value / divisor`, matching `%`.
+///
+/// Returns `Error(Nil)` when `divisor == 0`. For non-zero results, the
+/// remainder has the sign of `value`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.remainder(11, by: 3) == Ok(2)
+/// assert int.remainder(-11, by: 3) == Ok(-2)
+/// assert int.remainder(1, by: 0) == Error(Nil)
+/// ```
 @no_suspend pub fn remainder(value: Int, by divisor: Int) -> Result(Int, Nil) {
   case divisor {
     0 -> Error(Nil)
@@ -54,13 +238,35 @@ import flint/order
   }
 }
 
+/// Computes integer division truncated towards zero, matching `/`.
+///
+/// Returns `Error(Nil)` when `divisor == 0`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.divide(11, by: 3) == Ok(3)
+/// assert int.divide(-11, by: 3) == Ok(-3)
+/// assert int.divide(1, by: 0) == Error(Nil)
+/// ```
 @no_suspend pub fn divide(value: Int, by divisor: Int) -> Result(Int, Nil) {
   case divisor { 0 -> Error(Nil) _ -> Ok(value / divisor) }
 }
 
-// Truncation and flooring differ only for negative, non-integral quotients.
-// Compare signs directly: multiplying the arguments can overflow even when
-// the quotient and modulus are both representable.
+/// Computes integer division rounded towards negative infinity.
+///
+/// Truncation and flooring differ only for negative, non-integral quotients.
+/// Compares signs directly because multiplying the arguments can overflow
+/// even when the quotient and modulus are both representable. Returns
+/// `Error(Nil)` when `divisor == 0`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.floor_divide(11, by: -3) == Ok(-4)
+/// assert int.floor_divide(-11, by: -3) == Ok(3)
+/// assert int.floor_divide(1, by: 0) == Error(Nil)
+/// ```
 @no_suspend pub fn floor_divide(value: Int, by divisor: Int) -> Result(Int, Nil) {
   case divisor {
     0 -> Error(Nil)
@@ -74,6 +280,18 @@ import flint/order
   }
 }
 
+/// Computes the floored modulus of `value` and `divisor`.
+///
+/// Non-zero results carry the sign of `divisor`. Returns `Error(Nil)` when
+/// `divisor == 0`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.modulo(-11, by: 3) == Ok(1)
+/// assert int.modulo(11, by: -3) == Ok(-1)
+/// assert int.modulo(1, by: 0) == Error(Nil)
+/// ```
 @no_suspend pub fn modulo(value: Int, by divisor: Int) -> Result(Int, Nil) {
   case remainder(value, divisor) {
     Error(_) -> Error(Nil)
@@ -84,42 +302,191 @@ import flint/order
   }
 }
 
+/// Raises `base` to the floating-point power `exponent`.
+///
+/// Delegates to `float.power`, returning `Error(Nil)` for `0` raised to a
+/// negative exponent or a negative base raised to a non-integer exponent.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.power(2, of: 3.0) == Ok(8.0)
+/// assert int.power(0, of: -1.0) == Error(Nil)
+/// ```
 @no_suspend pub fn power(base: Int, of exponent: Float) -> Result(Float, Nil) {
   float.power(to_float(base), exponent)
 }
 
+/// Returns the square root of `value` as a `Float`, or `Error(Nil)` if
+/// `value < 0`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.square_root(9) == Ok(3.0)
+/// assert int.square_root(-1) == Error(Nil)
+/// ```
 @no_suspend pub fn square_root(value: Int) -> Result(Float, Nil) {
   float.square_root(to_float(value))
 }
 
+/// Returns `True` if `value` is divisible by 2.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.is_even(4) == True
+/// assert int.is_even(-2) == True
+/// assert int.is_even(3) == False
+/// ```
 @no_suspend pub fn is_even(value: Int) -> Bool { value % 2 == 0 }
+
+/// Returns `True` if `value` is not divisible by 2.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.is_odd(3) == True
+/// assert int.is_odd(-1) == True
+/// assert int.is_odd(4) == False
+/// ```
 @no_suspend pub fn is_odd(value: Int) -> Bool { value % 2 != 0 }
+
+/// Returns `-value`, trapping on overflow for `-9_223_372_036_854_775_808`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.negate(5) == -5
+/// assert int.negate(-5) == 5
+/// ```
 @no_suspend pub fn negate(value: Int) -> Int { 0 - value }
+
+/// Adds `a` and `b`. Useful when passing addition to higher-order functions.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.add(2, 3) == 5
+/// ```
 @no_suspend pub fn add(a: Int, b: Int) -> Int { a + b }
+
+/// Subtracts `b` from `a`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.subtract(10, 4) == 6
+/// ```
 @no_suspend pub fn subtract(a: Int, b: Int) -> Int { a - b }
+
+/// Multiplies `a` and `b`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.multiply(3, 4) == 12
+/// ```
 @no_suspend pub fn multiply(a: Int, b: Int) -> Int { a * b }
 
+/// Returns the sum of all integers in `numbers`, or `0` for an empty list.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.sum([1, 2, 3, 4]) == 10
+/// assert int.sum([]) == 0
+/// ```
 @no_suspend pub fn sum(numbers: List(Int)) -> Int { sum_loop(numbers, 0) }
 
 @no_suspend fn sum_loop(numbers: List(Int), acc: Int) -> Int {
   case numbers { [] -> acc [x, ..xs] -> sum_loop(xs, acc + x) }
 }
 
+/// Returns the product of all integers in `numbers`, or `1` for an empty list.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.product([2, 3, 4]) == 24
+/// assert int.product([]) == 1
+/// ```
 @no_suspend pub fn product(numbers: List(Int)) -> Int { product_loop(numbers, 1) }
 
 @no_suspend fn product_loop(numbers: List(Int), acc: Int) -> Int {
   case numbers { [] -> acc [x, ..xs] -> product_loop(xs, acc * x) }
 }
 
+/// Computes the bitwise AND of `x` and `y`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.bitwise_and(6, 3) == 2
+/// ```
 @no_suspend pub fn bitwise_and(x: Int, y: Int) -> Int {}
+
+/// Computes the bitwise one's complement (NOT) of `x`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.bitwise_not(0) == -1
+/// assert int.bitwise_not(-1) == 0
+/// ```
 @no_suspend pub fn bitwise_not(x: Int) -> Int {}
+
+/// Computes the bitwise OR of `x` and `y`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.bitwise_or(6, 3) == 7
+/// ```
 @no_suspend pub fn bitwise_or(x: Int, y: Int) -> Int {}
+
+/// Computes the bitwise XOR of `x` and `y`.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.bitwise_exclusive_or(6, 3) == 5
+/// ```
 @no_suspend pub fn bitwise_exclusive_or(x: Int, y: Int) -> Int {}
+
+/// Shifts the bits of `x` left by `y` bit positions.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.bitwise_shift_left(1, 3) == 8
+/// ```
 @no_suspend pub fn bitwise_shift_left(x: Int, y: Int) -> Int {}
+
+/// Arithmetically shifts the bits of `x` right by `y` bit positions.
+///
+/// ```flint
+/// import flint/int
+///
+/// assert int.bitwise_shift_right(8, 2) == 2
+/// assert int.bitwise_shift_right(-8, 1) == -4
+/// ```
 @no_suspend pub fn bitwise_shift_right(x: Int, y: Int) -> Int {}
 
-// The stop is exclusive. Step toward it rather than computing a distance,
-// which need not fit in Int when the endpoints have different signs.
+/// Folds `step` over each integer from `start` up to (or down to) `stop`,
+/// excluding `stop`.
+///
+/// Steps one by one towards `stop` rather than computing `stop - start`,
+/// which need not fit in `Int` when the endpoints have opposite signs.
+///
+/// ```flint
+/// import flint/int
+///
+/// let sum = int.range(from: 1, to: 5, with: 0, run: int.add)
+/// assert sum == 10
+/// let desc = int.range(from: 3, to: 0, with: [], run: fn(acc, n) { [n, ..acc] })
+/// assert desc == [1, 2, 3]
+/// ```
 pub fn range(from start: Int, to stop: Int, with acc: a, @noescape run step: fn(a, Int) -> a) -> a {
   case start == stop {
     True -> acc

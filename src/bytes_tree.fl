@@ -1,29 +1,95 @@
+//// Tree-structured byte builder for efficient concatenation of binary and text
+//// fragments.
+////
+//// Each branch shares its children and caches their combined byte size, so
+//// `append`, `prepend`, `append_tree` and `byte_size` run in constant time
+//// and let callers compute frame lengths before materializing the payload.
+//// Text trees stay intact until bytes are requested.
+////
+//// ```flint
+//// import flint/bytes_tree
+////
+//// let frame =
+////   bytes_tree.new()
+////   |> bytes_tree.append_string("OK:")
+////   |> bytes_tree.append(<<1, 2>>)
+//// assert bytes_tree.byte_size(frame) == 5
+//// assert bytes_tree.to_bit_array(frame) == <<"OK:", 1, 2>>
+//// ```
+
 import flint/bit_array
 import flint/list
 import flint/string_tree
 
-// Keep text trees intact until bytes are requested. Caching each branch's
-// size lets callers compute a frame length without constructing its payload.
+/// An opaque tree of byte chunks and `StringTree` leaves that supports
+/// constant-time concatenation and size queries.
 pub opaque type BytesTree {
   Bytes(BitArray)
   Text(string_tree.StringTree)
   Branch(Int, BytesTree, BytesTree)
 }
 
+/// Creates an empty `BytesTree`.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// assert bytes_tree.byte_size(bytes_tree.new()) == 0
+/// assert bytes_tree.to_bit_array(bytes_tree.new()) == <<>>
+/// ```
 @no_suspend pub fn new() -> BytesTree { Bytes(<<>>) }
 
+/// Wraps `bits` in a `BytesTree`, zero-padding a partial final byte so every
+/// leaf is byte-aligned.
+///
+/// The byte boundary belongs to each leaf: two one-bit inputs occupy two
+/// bytes, not two bits in one byte as they would in `bit_array.concat`.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// assert bytes_tree.to_bit_array(bytes_tree.from_bit_array(<<1:1>>)) == <<128>>
+/// assert bytes_tree.byte_size(bytes_tree.from_bit_array(<<1, 2>>)) == 2
+/// ```
 @no_suspend pub fn from_bit_array(bits: BitArray) -> BytesTree {
   // The boundary belongs to the leaf: two one-bit inputs occupy two
   // bytes, not two bits in one byte as they would in bit_array.concat.
   Bytes(bit_array.pad_to_bytes(bits))
 }
 
+/// Wraps the UTF-8 bytes of `string` in a `BytesTree`.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let tree = bytes_tree.from_string("é")
+/// assert bytes_tree.byte_size(tree) == 2
+/// assert bytes_tree.to_bit_array(tree) == <<"é":utf8>>
+/// ```
 @no_suspend pub fn from_string(string: String) -> BytesTree {
   Text(string_tree.from_string(string))
 }
 
+/// Wraps an existing `StringTree` in a `BytesTree` without flattening it.
+///
+/// ```flint
+/// import flint/bytes_tree
+/// import flint/string_tree
+///
+/// let text = string_tree.from_strings(["a", "b"])
+/// let tree = bytes_tree.from_string_tree(text)
+/// assert bytes_tree.to_bit_array(tree) == <<"ab":utf8>>
+/// ```
 @no_suspend pub fn from_string_tree(tree: string_tree.StringTree) -> BytesTree { Text(tree) }
 
+/// Returns the total size of `tree` in bytes in constant time.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let tree = bytes_tree.from_string("hi") |> bytes_tree.append(<<0, 1, 2>>)
+/// assert bytes_tree.byte_size(tree) == 5
+/// ```
 @no_suspend pub fn byte_size(tree: BytesTree) -> Int {
   case tree {
     Bytes(bits) -> bit_array.byte_size(bits)
@@ -32,6 +98,16 @@ pub opaque type BytesTree {
   }
 }
 
+/// Appends `second` to the end of `first` in constant time.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let combined =
+///   bytes_tree.from_string("he")
+///   |> bytes_tree.append_tree(suffix: bytes_tree.from_string("llo"))
+/// assert bytes_tree.to_bit_array(combined) == <<"hello":utf8>>
+/// ```
 @no_suspend pub fn append_tree(to first: BytesTree, suffix second: BytesTree) -> BytesTree {
   case byte_size(first), byte_size(second) {
     0, _ -> second
@@ -40,34 +116,107 @@ pub opaque type BytesTree {
   }
 }
 
+/// Prepends `first` before `second` in constant time.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let combined =
+///   bytes_tree.from_string("world")
+///   |> bytes_tree.prepend_tree(prefix: bytes_tree.from_string("hello "))
+/// assert bytes_tree.to_bit_array(combined) == <<"hello world":utf8>>
+/// ```
 @no_suspend pub fn prepend_tree(to second: BytesTree, prefix first: BytesTree) -> BytesTree {
   append_tree(first, second)
 }
 
+/// Appends `second` (byte-padded if needed) to the end of `first`.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let tree = bytes_tree.from_bit_array(<<1>>) |> bytes_tree.append(suffix: <<2, 3>>)
+/// assert bytes_tree.to_bit_array(tree) == <<1, 2, 3>>
+/// ```
 @no_suspend pub fn append(to first: BytesTree, suffix second: BitArray) -> BytesTree {
   append_tree(first, from_bit_array(second))
 }
 
+/// Prepends `first` (byte-padded if needed) before `second`.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let tree = bytes_tree.from_bit_array(<<2, 3>>) |> bytes_tree.prepend(prefix: <<1>>)
+/// assert bytes_tree.to_bit_array(tree) == <<1, 2, 3>>
+/// ```
 @no_suspend pub fn prepend(to second: BytesTree, prefix first: BitArray) -> BytesTree {
   append_tree(from_bit_array(first), second)
 }
 
+/// Appends the UTF-8 bytes of `second` to the end of `first`.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let tree = bytes_tree.from_string("a") |> bytes_tree.append_string(suffix: "b")
+/// assert bytes_tree.to_bit_array(tree) == <<"ab":utf8>>
+/// ```
 @no_suspend pub fn append_string(to first: BytesTree, suffix second: String) -> BytesTree {
   append_tree(first, from_string(second))
 }
 
+/// Prepends the UTF-8 bytes of `first` before `second`.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let tree = bytes_tree.from_string("b") |> bytes_tree.prepend_string(prefix: "a")
+/// assert bytes_tree.to_bit_array(tree) == <<"ab":utf8>>
+/// ```
 @no_suspend pub fn prepend_string(to second: BytesTree, prefix first: String) -> BytesTree {
   append_tree(from_string(first), second)
 }
 
+/// Concatenates a list of `BytesTree` values in order.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let tree = bytes_tree.concat([bytes_tree.from_string("a"), bytes_tree.from_string("b")])
+/// assert bytes_tree.to_bit_array(tree) == <<"ab":utf8>>
+/// ```
 @no_suspend pub fn concat(trees: List(BytesTree)) -> BytesTree {
   list.fold(trees, new(), append_tree)
 }
 
+/// Concatenates a list of `BitArray` values into a `BytesTree`, zero-padding
+/// any non-byte-aligned element at its leaf boundary.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let tree = bytes_tree.concat_bit_arrays([<<1, 2>>, <<3>>])
+/// assert bytes_tree.to_bit_array(tree) == <<1, 2, 3>>
+/// ```
 @no_suspend pub fn concat_bit_arrays(bits: List(BitArray)) -> BytesTree {
   list.fold(bits, new(), append)
 }
 
+/// Flattens `tree` into a single contiguous `BitArray`.
+///
+/// Uses an explicit stack so deeply nested append chains flatten without
+/// deep call-stack recursion.
+///
+/// ```flint
+/// import flint/bytes_tree
+///
+/// let tree =
+///   bytes_tree.new()
+///   |> bytes_tree.append(<<1>>)
+///   |> bytes_tree.append_string("A")
+/// assert bytes_tree.to_bit_array(tree) == <<1, 65>>
+/// ```
 @no_suspend pub fn to_bit_array(tree: BytesTree) -> BitArray {
   case tree {
     Bytes(bits) -> bits

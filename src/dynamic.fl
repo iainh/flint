@@ -1,20 +1,58 @@
+//// Dynamically typed tagged values for unstructured data and decoding.
+////
+//// The tag is part of the value rather than a guess based on a backend's
+//// memory layout: `1` (`DInt`) and `1.0` (`DFloat`) remain distinct, as do
+//// strings (`DString`) and bit arrays (`DBits`). Use `flint/dynamic/decode`
+//// to validate and convert `Dynamic` values into typed Flint data.
+////
+//// ```flint
+//// import flint/dynamic
+//// import flint/dynamic/decode
+////
+//// let payload = dynamic.properties([#(dynamic.string("age"), dynamic.int(30))])
+//// assert dynamic.classify(payload) == "Dict"
+//// assert decode.run(payload, decode.at(["age"], decode.int)) == Ok(30)
+//// ```
+
 import flint/dict
 
-// The tag is part of the value, not a guess based on a backend's memory
-// layout. In particular, 1 and 1.0 remain distinct, as do strings and bits.
-// The decoder module matches these constructors to recover typed payloads.
+/// A tagged dynamically typed value.
+///
+/// The tag is part of the value, not a guess based on a backend's memory
+/// layout. In particular, `1` and `1.0` remain distinct, as do strings and
+/// bit arrays. The `flint/dynamic/decode` module matches these constructors
+/// to recover typed payloads.
 pub type Dynamic {
+  /// A dynamically tagged `Bool`.
   DBool(Bool)
+  /// A dynamically tagged `String`.
   DString(String)
+  /// A dynamically tagged `Float`.
   DFloat(Float)
+  /// A dynamically tagged `Int`.
   DInt(Int)
+  /// A dynamically tagged `BitArray`.
   DBits(BitArray)
+  /// A dynamically tagged list of `Dynamic` elements.
   DList(List(Dynamic))
+  /// A dynamically tagged array sequence of `Dynamic` elements.
   DArray(List(Dynamic))
+  /// A dynamically tagged dictionary mapping `Dynamic` keys to values.
   DDict(Dict(Dynamic, Dynamic))
+  /// A dynamically tagged `Nil` (null / absent value).
   DNil
 }
 
+/// Returns the human-readable Flint type name of `data` (for example
+/// `"Int"`, `"String"`, `"List"`, `"Dict"` or `"Nil"`).
+///
+/// ```flint
+/// import flint/dynamic
+///
+/// assert dynamic.classify(dynamic.int(1)) == "Int"
+/// assert dynamic.classify(dynamic.float(1.0)) == "Float"
+/// assert dynamic.classify(dynamic.nil()) == "Nil"
+/// ```
 pub fn classify(data: Dynamic) -> String {
   case data {
     DBool(_) -> "Bool"
@@ -29,16 +67,92 @@ pub fn classify(data: Dynamic) -> String {
   }
 }
 
+/// Wraps a `Bool` as a `Dynamic` value.
+///
+/// ```flint
+/// import flint/dynamic
+///
+/// assert dynamic.classify(dynamic.bool(True)) == "Bool"
+/// ```
 pub fn bool(value: Bool) -> Dynamic { DBool(value) }
+
+/// Wraps a `String` as a `Dynamic` value.
+///
+/// ```flint
+/// import flint/dynamic
+///
+/// assert dynamic.classify(dynamic.string("hi")) == "String"
+/// ```
 pub fn string(value: String) -> Dynamic { DString(value) }
+
+/// Wraps a `Float` as a `Dynamic` value.
+///
+/// ```flint
+/// import flint/dynamic
+///
+/// assert dynamic.classify(dynamic.float(1.5)) == "Float"
+/// ```
 pub fn float(value: Float) -> Dynamic { DFloat(value) }
+
+/// Wraps an `Int` as a `Dynamic` value.
+///
+/// ```flint
+/// import flint/dynamic
+///
+/// assert dynamic.classify(dynamic.int(7)) == "Int"
+/// ```
 pub fn int(value: Int) -> Dynamic { DInt(value) }
+
+/// Wraps a `BitArray` as a `Dynamic` value.
+///
+/// ```flint
+/// import flint/dynamic
+///
+/// assert dynamic.classify(dynamic.bit_array(<<1, 2>>)) == "BitArray"
+/// ```
 pub fn bit_array(value: BitArray) -> Dynamic { DBits(value) }
+
+/// Wraps a `List(Dynamic)` as a dynamic list value.
+///
+/// ```flint
+/// import flint/dynamic
+///
+/// assert dynamic.classify(dynamic.list([dynamic.int(1)])) == "List"
+/// ```
 pub fn list(items: List(Dynamic)) -> Dynamic { DList(items) }
+
+/// Wraps a `List(Dynamic)` as a dynamic array value.
+///
+/// ```flint
+/// import flint/dynamic
+///
+/// assert dynamic.classify(dynamic.array([dynamic.int(1)])) == "Array"
+/// ```
 pub fn array(items: List(Dynamic)) -> Dynamic { DArray(items) }
+
+/// Returns the dynamic `Nil` value.
+///
+/// ```flint
+/// import flint/dynamic
+///
+/// assert dynamic.classify(dynamic.nil()) == "Nil"
+/// ```
 pub fn nil() -> Dynamic { DNil }
 
-// As with dict.from_list, the last value for a repeated key wins.
+/// Builds a dynamic dictionary from key-value pairs.
+///
+/// As with `dict.from_list`, the last value for a repeated key wins.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let obj = dynamic.properties([
+///   #(dynamic.string("k"), dynamic.int(1)),
+///   #(dynamic.string("k"), dynamic.int(2)),
+/// ])
+/// assert decode.run(obj, decode.at(["k"], decode.int)) == Ok(2)
+/// ```
 pub fn properties(entries: List(#(Dynamic, Dynamic))) -> Dynamic {
   DDict(dict.from_list(entries))
 }

@@ -1,102 +1,510 @@
+//// Blocking native filesystem operations and Linux directory-descriptor
+//// primitives.
+////
+//// All operations require native execution (`@native_only`) and cannot run
+//// on CPU workers. Paths must be valid UTF-8 without embedded NUL bytes.
+//// File contents are arbitrary `bytes.Bytes`, including NUL bytes and
+//// invalid UTF-8.
+////
+//// ```flint
+//// import flint/bytes
+//// import flint/fs
+//// import flint/path
+////
+//// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+//// let file = path.join(dir, "note.txt")
+//// let assert Ok(_) = fs.write(file, bytes.from_string("hello"))
+//// let assert Ok(data) = fs.read(file)
+//// assert bytes.to_string(data) == Ok("hello")
+//// let assert Ok(_) = fs.remove(file)
+//// let assert Ok(_) = fs.remove(dir)
+//// ```
+
 import flint/bytes
 
-// Blocking operations. Paths must be UTF-8 without NUL. File contents
-// are arbitrary bytes, including zeroes and invalid UTF-8.
+/// Reads the entire file at `path` into a `bytes.Bytes` buffer.
+///
+/// File contents may hold arbitrary octets, including zero bytes and invalid
+/// UTF-8. Use `read_limit` to bound the number of bytes read.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let file = path.join(dir, "a.bin")
+/// let assert Ok(_) = fs.write(file, bytes.from_string("ok"))
+/// let assert Ok(data) = fs.read(file)
+/// assert bytes.to_string(data) == Ok("ok")
+/// let _ = fs.remove(file)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn read(path: String) -> Result(bytes.Bytes, String) {}
 
-// Require a positive byte limit. Return Error("StreamTooLong") as soon
-// as the stream reaches it, without waiting for EOF.
+/// Reads a file at `path`, requiring its size to be strictly less than
+/// `limit` bytes.
+///
+/// Requires a positive `limit`. Returns `Error("StreamTooLong")` as soon as
+/// the stream reaches `limit` bytes, without waiting for EOF.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let file = path.join(dir, "a.txt")
+/// let assert Ok(_) = fs.write(file, bytes.from_string("hello"))
+/// assert fs.read_limit(file, 5) == Error("StreamTooLong")
+/// let assert Ok(data) = fs.read_limit(file, 6)
+/// assert bytes.to_string(data) == Ok("hello")
+/// let _ = fs.remove(file)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn read_limit(path: String, limit: Int) -> Result(bytes.Bytes, String) {}
 
-// Create or truncate the file. A failed write can leave partial contents.
+/// Writes `data` to `path`, creating the file or truncating any existing
+/// contents.
+///
+/// A failed write can leave partial contents on disk. Use `replace` to
+/// atomically update an existing regular file.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let file = path.join(dir, "out.txt")
+/// let assert Ok(_) = fs.write(file, bytes.from_string("hi"))
+/// let assert Ok(data) = fs.read(file)
+/// assert bytes.to_string(data) == Ok("hi")
+/// let _ = fs.remove(file)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn write(path: String, data: bytes.Bytes) -> Result(Nil, String) {}
 
-// Atomically replace an existing regular file, keeping its rwx permissions.
+/// Atomically replaces an existing regular file at `path` with `data`,
+/// preserving its `rwx` permissions.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let file = path.join(dir, "cfg.txt")
+/// let assert Ok(_) = fs.write(file, bytes.from_string("v1"))
+/// let assert Ok(_) = fs.replace(file, bytes.from_string("v2"))
+/// let assert Ok(data) = fs.read(file)
+/// assert bytes.to_string(data) == Ok("v2")
+/// let _ = fs.remove(file)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn replace(path: String, data: bytes.Bytes) -> Result(Nil, String) {}
 
-// Exclude "." and ".." and sort names in UTF-8 byte order. An invalid
-// name fails the whole listing rather than hiding an entry.
+/// Lists the entry names in directory `path`, excluding `.` and `..`, sorted
+/// in UTF-8 byte order.
+///
+/// An invalid UTF-8 entry name fails the whole listing rather than silently
+/// hiding the entry.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(_) = fs.write(path.join(dir, "b"), bytes.from_string(""))
+/// let assert Ok(_) = fs.write(path.join(dir, "a"), bytes.from_string(""))
+/// assert fs.list(dir) == Ok(["a", "b"])
+/// let _ = fs.remove(path.join(dir, "a"))
+/// let _ = fs.remove(path.join(dir, "b"))
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn list(path: String) -> Result(List(String), String) {}
 
-// For recursive walks, include only regular files and directories. Append
-// '/' to directories before sorting so descent preserves full path order.
+/// Lists only regular files and directories in `path`, appending `'/'` to
+/// directory names before sorting so recursive walks preserve full path order.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(_) = fs.mkdir(path.join(dir, "sub"))
+/// let assert Ok(_) = fs.write(path.join(dir, "a.fl"), bytes.from_string(""))
+/// assert fs.entries(dir) == Ok(["a.fl", "sub/"])
+/// let _ = fs.remove(path.join(dir, "a.fl"))
+/// let _ = fs.remove(path.join(dir, "sub"))
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn entries(path: String) -> Result(List(String), String) {}
 
-// Like entries, but keep all directories and only regular files whose
-// names end with suffix. Check UTF-8 only for the names kept.
+/// Like `entries`, keeping all directories (with trailing `'/'`) and only
+/// regular files whose names end with `suffix`.
+///
+/// Checks UTF-8 validity only for the names kept, skipping unrelated files
+/// without failing.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(_) = fs.write(path.join(dir, "main.fl"), bytes.from_string(""))
+/// let assert Ok(_) = fs.write(path.join(dir, "notes.txt"), bytes.from_string(""))
+/// assert fs.entries_with_suffix(dir, ".fl") == Ok(["main.fl"])
+/// let _ = fs.remove(path.join(dir, "main.fl"))
+/// let _ = fs.remove(path.join(dir, "notes.txt"))
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn entries_with_suffix(path: String, suffix: String) -> Result(List(String), String) {}
 
-// Linux resolves the running binary independently of the working directory.
+/// Returns the resolved absolute path of the running executable.
+///
+/// On Linux, resolves `/proc/self/exe` independently of the current working
+/// directory.
+///
+/// ```flint
+/// import flint/fs
+/// import flint/string
+///
+/// let assert Ok(exe) = fs.executable()
+/// assert string.starts_with(exe, "/")
+/// ```
 @native_only @no_suspend
 pub fn executable() -> Result(String, String) {}
 
-// Create a private directory by appending six random characters to prefix.
-// The caller owns the directory and must remove it when finished.
+/// Creates a private temporary directory by appending six random characters
+/// to `prefix`, returning its path.
+///
+/// The caller owns the directory and must remove it when finished.
+///
+/// ```flint
+/// import flint/fs
+/// import flint/string
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// assert string.starts_with(dir, "/tmp/flint-doc-")
+/// let assert Ok(_) = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn temp_dir(prefix: String) -> Result(String, String) {}
 
-// Create one directory. Its parent must already exist.
+/// Creates a single directory at `path`. Its parent directory must already
+/// exist.
+///
+/// ```flint
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let sub = path.join(dir, "child")
+/// let assert Ok(_) = fs.mkdir(sub)
+/// let assert Ok(_) = fs.remove(sub)
+/// let assert Ok(_) = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn mkdir(path: String) -> Result(Nil, String) {}
 
-// Remove a file, a symbolic link or an empty directory.
+/// Removes a file, a symbolic link or an empty directory at `path`.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let file = path.join(dir, "tmp")
+/// let assert Ok(_) = fs.write(file, bytes.from_string("x"))
+/// let assert Ok(_) = fs.remove(file)
+/// let assert Ok(_) = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn remove(path: String) -> Result(Nil, String) {}
 
+/// Renames or moves `source` to `destination` on the same filesystem.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let a = path.join(dir, "a")
+/// let b = path.join(dir, "b")
+/// let assert Ok(_) = fs.write(a, bytes.from_string("data"))
+/// let assert Ok(_) = fs.rename(a, b)
+/// let assert Ok(content) = fs.read(b)
+/// assert bytes.to_string(content) == Ok("data")
+/// let _ = fs.remove(b)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn rename(source: String, destination: String) -> Result(Nil, String) {}
 
-// Linux descriptors. Use -100 (AT_FDCWD) for the working directory.
-// Close each successful open once. With follow=False open a single child
-// name, never a path whose intermediate components could be symlinks.
+/// Opens a directory relative to Linux directory descriptor `parent`
+/// (use `-100` for `AT_FDCWD`, the current working directory).
+///
+/// Close each returned descriptor once with `close`. With `follow: False`,
+/// open a single child name rather than a path whose intermediate components
+/// could be symlinks.
+///
+/// ```flint
+/// import flint/fs
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(fd) = fs.open_dir_at(-100, dir, True)
+/// let assert Ok(_) = fs.close(fd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn open_dir_at(parent: Int, path: String, follow: Bool) -> Result(Int, String) {}
 
+/// Closes a file or directory descriptor opened by `open_dir_at` or
+/// `open_single_at`.
+///
+/// ```flint
+/// import flint/fs
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(fd) = fs.open_dir_at(-100, dir, True)
+/// assert fs.close(fd) == Ok(Nil)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn close(fd: Int) -> Result(Nil, String) {}
 
+/// Returns the resolved absolute path of open directory descriptor `fd`.
+///
+/// ```flint
+/// import flint/fs
+/// import flint/string
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(fd) = fs.open_dir_at(-100, dir, True)
+/// let assert Ok(resolved) = fs.absolute_dir(fd)
+/// assert string.starts_with(resolved, "/")
+/// let _ = fs.close(fd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn absolute_dir(fd: Int) -> Result(String, String) {}
 
-// A path a child process can use while the parent holds fd open.
+/// Returns a `/proc/self/fd/<n>` path that a child process can use while the
+/// parent holds `fd` open.
+///
+/// ```flint
+/// import flint/fs
+/// import flint/string
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(fd) = fs.open_dir_at(-100, dir, True)
+/// assert string.starts_with(fs.descriptor_path(fd), "/proc/")
+/// let _ = fs.close(fd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn descriptor_path(fd: Int) -> String {}
 
+/// Creates a directory `path` relative to open directory descriptor `parent`.
+///
+/// ```flint
+/// import flint/fs
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(fd) = fs.open_dir_at(-100, dir, True)
+/// let assert Ok(_) = fs.mkdir_at(fd, "sub")
+/// let assert Ok(_) = fs.remove_empty_at(fd, "sub")
+/// let _ = fs.close(fd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn mkdir_at(parent: Int, path: String) -> Result(Nil, String) {}
 
-// Do not follow the last link. Missing = 0, regular file = 1, other = 2.
+/// Classifies the entry at `path` relative to `parent` without following the
+/// final symbolic link.
+///
+/// Returns `Ok(0)` when missing, `Ok(1)` for a regular file, and `Ok(2)` for
+/// any other entry kind (such as a directory or symlink).
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(fd) = fs.open_dir_at(-100, dir, True)
+/// assert fs.kind_at(fd, "absent") == Ok(0)
+/// let assert Ok(_) = fs.create_at(fd, "file", bytes.from_string("x"))
+/// assert fs.kind_at(fd, "file") == Ok(1)
+/// let assert Ok(_) = fs.mkdir_at(fd, "sub")
+/// assert fs.kind_at(fd, "sub") == Ok(2)
+/// let _ = fs.remove_matching(fd, "file", bytes.from_string("x"))
+/// let _ = fs.remove_empty_at(fd, "sub")
+/// let _ = fs.close(fd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn kind_at(parent: Int, path: String) -> Result(Int, String) {}
 
-// Exclusive creation. Existing entries, including broken links, fail.
+/// Exclusively creates a new regular file `name` inside directory descriptor
+/// `parent` and writes `data` to it.
+///
+/// Fails if any entry already exists at `name`, including a broken symbolic
+/// link.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(fd) = fs.open_dir_at(-100, dir, True)
+/// let assert Ok(_) = fs.create_at(fd, "item", bytes.from_string("1"))
+/// assert case fs.create_at(fd, "item", bytes.from_string("2")) {
+///   Error(_) -> True
+///   Ok(_) -> False
+/// }
+/// let _ = fs.remove_matching(fd, "item", bytes.from_string("1"))
+/// let _ = fs.close(fd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn create_at(parent: Int, name: String, data: bytes.Bytes) -> Result(Nil, String) {}
 
-// Open a single-link regular file for reading and appending. Never truncate.
+/// Opens a single-link regular file `name` inside `parent` for reading and
+/// appending without truncating it.
+///
+/// When `create` is `True`, creates the file if it does not exist. Close the
+/// returned descriptor with `close`.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(dfd) = fs.open_dir_at(-100, dir, True)
+/// let assert Ok(ffd) = fs.open_single_at(dfd, "log", True)
+/// let assert Ok(_) = fs.write_fd(ffd, bytes.from_string("ab"))
+/// let assert Ok(tail) = fs.read_tail(ffd, 2)
+/// assert bytes.to_string(tail) == Ok("ab")
+/// let _ = fs.close(ffd)
+/// let _ = fs.remove_matching(dfd, "log", bytes.from_string("ab"))
+/// let _ = fs.close(dfd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn open_single_at(parent: Int, name: String, create: Bool) -> Result(Int, String) {}
 
+/// Reads up to the last `count` bytes from open file descriptor `fd`.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(dfd) = fs.open_dir_at(-100, dir, True)
+/// let assert Ok(ffd) = fs.open_single_at(dfd, "log", True)
+/// let assert Ok(_) = fs.write_fd(ffd, bytes.from_string("hello"))
+/// let assert Ok(tail) = fs.read_tail(ffd, 3)
+/// assert bytes.to_string(tail) == Ok("llo")
+/// let _ = fs.close(ffd)
+/// let _ = fs.remove_matching(dfd, "log", bytes.from_string("hello"))
+/// let _ = fs.close(dfd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn read_tail(fd: Int, count: Int) -> Result(bytes.Bytes, String) {}
 
+/// Writes `data` to open file descriptor `fd`.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(dfd) = fs.open_dir_at(-100, dir, True)
+/// let assert Ok(ffd) = fs.open_single_at(dfd, "log", True)
+/// assert fs.write_fd(ffd, bytes.from_string("ok")) == Ok(Nil)
+/// let _ = fs.close(ffd)
+/// let _ = fs.remove_matching(dfd, "log", bytes.from_string("ok"))
+/// let _ = fs.close(dfd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn write_fd(fd: Int, data: bytes.Bytes) -> Result(Nil, String) {}
 
-// Hold the exclusive lock until close.
+/// Acquires an advisory exclusive lock on `fd` and holds it until `fd` is
+/// closed.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(dfd) = fs.open_dir_at(-100, dir, True)
+/// let assert Ok(ffd) = fs.open_single_at(dfd, "lock", True)
+/// assert fs.lock_exclusive(ffd) == Ok(Nil)
+/// let _ = fs.close(ffd)
+/// let _ = fs.remove_matching(dfd, "lock", bytes.from_string(""))
+/// let _ = fs.close(dfd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn lock_exclusive(fd: Int) -> Result(Nil, String) {}
 
-// Only remove a regular file with this prefix. Empty matches empty files only.
+/// Removes regular file `name` inside `parent` only if its contents begin
+/// with `prefix`.
+///
+/// An empty `prefix` matches empty files only. Missing files, non-regular
+/// entries and files whose contents do not match `prefix` are left untouched
+/// and still return `Ok(Nil)`.
+///
+/// ```flint
+/// import flint/bytes
+/// import flint/fs
+/// import flint/path
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(dfd) = fs.open_dir_at(-100, dir, True)
+/// let assert Ok(_) = fs.create_at(dfd, "f", bytes.from_string("abc"))
+/// assert fs.remove_matching(dfd, "f", bytes.from_string("xyz")) == Ok(Nil)
+/// assert fs.read(path.join(dir, "f")) == Ok(bytes.from_string("abc"))
+/// assert fs.remove_matching(dfd, "f", bytes.from_string("ab")) == Ok(Nil)
+/// assert case fs.read(path.join(dir, "f")) {
+///   Error(_) -> True
+///   Ok(_) -> False
+/// }
+/// let _ = fs.close(dfd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn remove_matching(parent: Int, name: String, prefix: bytes.Bytes) -> Result(Nil, String) {}
 
+/// Removes empty directory `name` inside open directory descriptor `parent`.
+///
+/// Missing or non-empty directories are left untouched and still return
+/// `Ok(Nil)`.
+///
+/// ```flint
+/// import flint/fs
+///
+/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
+/// let assert Ok(dfd) = fs.open_dir_at(-100, dir, True)
+/// let assert Ok(_) = fs.mkdir_at(dfd, "empty")
+/// assert fs.remove_empty_at(dfd, "empty") == Ok(Nil)
+/// let _ = fs.close(dfd)
+/// let _ = fs.remove(dir)
+/// ```
 @native_only @no_suspend
 pub fn remove_empty_at(parent: Int, name: String) -> Result(Nil, String) {}

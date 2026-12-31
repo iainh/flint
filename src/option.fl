@@ -1,5 +1,21 @@
+//// Optional values that may be present (`Some`) or absent (`None`).
+////
+//// Use `Option(a)` when absence is expected and carries no error reason.
+//// Use `Result(a, e)` when failures need a diagnostic value.
+////
+//// ```flint
+//// import flint/option.{None, Some}
+////
+//// let doubled = option.map(Some(21), with: fn(n) { n * 2 })
+//// assert option.unwrap(doubled, or: 0) == 42
+//// assert option.unwrap(None, or: 0) == 0
+//// ```
+
+/// A value that is either present (`Some(a)`) or absent (`None`).
 pub type Option(a) {
+  /// Contains a present value.
   Some(a)
+  /// Represents the absence of a value.
   None
 }
 
@@ -12,6 +28,17 @@ pub type Option(a) {
   }
 }
 
+/// Combines a list of options into a single option of a list, preserving order.
+///
+/// Returns `None` if any element is `None`.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.all([Some(1), Some(2)]) == Some([1, 2])
+/// assert option.all([Some(1), None, Some(2)]) == None
+/// assert option.all([]) == Some([])
+/// ```
 @no_suspend pub fn all(options: List(Option(a))) -> Option(List(a)) {
   all_loop(options, [])
 }
@@ -24,7 +51,16 @@ pub type Option(a) {
   }
 }
 
-// Unlike all, missing values are skipped, not grounds to stop early.
+/// Extracts all `Some` values from `options` in input order, skipping `None`.
+///
+/// Unlike `all`, missing values are skipped rather than stopping early.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.values([Some(1), None, Some(3)]) == [1, 3]
+/// assert option.values([None]) == []
+/// ```
 @no_suspend pub fn values(options: List(Option(a))) -> List(a) {
   values_loop(options, [])
 }
@@ -37,46 +73,155 @@ pub type Option(a) {
   }
 }
 
+/// Returns `True` if `option` is `Some(_)`.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.is_some(Some(1)) == True
+/// assert option.is_some(None) == False
+/// ```
 @no_suspend pub fn is_some(option: Option(a)) -> Bool {
   case option { Some(_) -> True None -> False }
 }
 
+/// Returns `True` if `option` is `None`.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.is_none(None) == True
+/// assert option.is_none(Some(1)) == False
+/// ```
 @no_suspend pub fn is_none(option: Option(a)) -> Bool {
   case option { Some(_) -> False None -> True }
 }
 
+/// Converts `Some(x)` to `Ok(x)` and `None` to `Error(error)`.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.to_result(Some(5), "missing") == Ok(5)
+/// assert option.to_result(None, "missing") == Error("missing")
+/// ```
 @no_suspend pub fn to_result(option: Option(a), error: e) -> Result(a, e) {
   case option { Some(x) -> Ok(x) None -> Error(error) }
 }
 
+/// Converts `Ok(x)` to `Some(x)` and `Error(_)` to `None`, discarding the
+/// error value.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.from_result(Ok(5)) == Some(5)
+/// assert option.from_result(Error("oops")) == None
+/// ```
 @no_suspend pub fn from_result(result: Result(a, e)) -> Option(a) {
   case result { Ok(x) -> Some(x) Error(_) -> None }
 }
 
+/// Returns the inner value of `Some(x)`, or `fallback` when `option` is `None`.
+///
+/// `fallback` is evaluated eagerly; use `lazy_unwrap` when computing the
+/// fallback is expensive.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.unwrap(Some(10), or: 0) == 10
+/// assert option.unwrap(None, or: 0) == 0
+/// ```
 @no_suspend pub fn unwrap(option: Option(a), or fallback: a) -> a {
   case option { Some(x) -> x None -> fallback }
 }
 
+/// Returns the inner value of `Some(x)`, or calls `fallback` when `option` is
+/// `None`.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.lazy_unwrap(Some(10), or: fn() { 0 }) == 10
+/// assert option.lazy_unwrap(None, or: fn() { 42 }) == 42
+/// ```
 pub fn lazy_unwrap(option: Option(a), @noescape or fallback: fn() -> a) -> a {
   case option { Some(x) -> x None -> fallback() }
 }
 
+/// Transforms the inner value of `Some(x)` with `convert`, leaving `None`
+/// unchanged.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.map(Some(3), with: fn(n) { n * 2 }) == Some(6)
+/// assert option.map(None, with: fn(n) { n * 2 }) == None
+/// ```
 pub fn map(over option: Option(a), @noescape with convert: fn(a) -> b) -> Option(b) {
   case option { Some(x) -> Some(convert(x)) None -> None }
 }
 
+/// Unwraps one layer of nesting from `Option(Option(a))`.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.flatten(Some(Some(1))) == Some(1)
+/// assert option.flatten(Some(None)) == None
+/// assert option.flatten(None) == None
+/// ```
 @no_suspend pub fn flatten(option: Option(Option(a))) -> Option(a) {
   case option { Some(inner) -> inner None -> None }
 }
 
+/// Chains an option-returning function onto `option`.
+///
+/// Calls `next` when `option` is `Some(x)` and short-circuits on `None`.
+/// Pairs with `use` when chaining several optional lookups.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// let half = fn(n: Int) {
+///   case n % 2 == 0 {
+///     True -> Some(n / 2)
+///     False -> None
+///   }
+/// }
+/// assert option.then(Some(8), apply: half) == Some(4)
+/// assert option.then(Some(3), apply: half) == None
+/// assert option.then(None, apply: half) == None
+/// ```
 pub fn then(option: Option(a), @noescape apply next: fn(a) -> Option(b)) -> Option(b) {
   case option { Some(x) -> next(x) None -> None }
 }
 
+/// Returns `first` when it is `Some(_)`, otherwise returns `second`.
+///
+/// `second` is evaluated eagerly; use `lazy_or` to compute the fallback only
+/// when `first` is `None`.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.or(Some(1), Some(2)) == Some(1)
+/// assert option.or(None, Some(2)) == Some(2)
+/// assert option.or(None, None) == None
+/// ```
 @no_suspend pub fn or(first: Option(a), second: Option(a)) -> Option(a) {
   case first { Some(_) -> first None -> second }
 }
 
+/// Returns `first` when it is `Some(_)`, otherwise calls `second`.
+///
+/// ```flint
+/// import flint/option.{None, Some}
+///
+/// assert option.lazy_or(Some(1), fn() { Some(2) }) == Some(1)
+/// assert option.lazy_or(None, fn() { Some(2) }) == Some(2)
+/// ```
 pub fn lazy_or(first: Option(a), @noescape second: fn() -> Option(a)) -> Option(a) {
   case first { Some(_) -> first None -> second() }
 }

@@ -1,3 +1,19 @@
+//// Persistent hash-array mapped dictionaries (`Dict(k, v)`).
+////
+//// DESIGN §24: implemented as a CHAMP trie (Steindorfer & Vinju,
+//// doi:10.1145/2814270.2814312). Keys use structural equality and hashing,
+//// edits return a new dictionary sharing untouched branches with earlier
+//// versions, and traversal order (`to_list`, `keys`, `values`, `fold`) is
+//// unspecified.
+////
+//// ```flint
+//// import flint/dict
+////
+//// let prices = dict.new() |> dict.insert(for: "tea", insert: 300)
+//// assert dict.get(prices, "tea") == Ok(300)
+//// assert dict.get(prices, "cake") == Error(Nil)
+//// ```
+
 import flint/int
 import flint/list
 import flint/option
@@ -6,6 +22,15 @@ import flint/option
 // Branch exposes only its bitmaps. The runtime packs inline bindings and
 // child pointers after them, using the ordinary box ownership mask. An
 // Entry chain represents a full-hash collision or a detached binding.
+
+/// Creates an empty `Dict(k, v)`.
+///
+/// ```flint
+/// import flint/dict
+///
+/// assert dict.is_empty(dict.new()) == True
+/// assert dict.size(dict.new()) == 0
+/// ```
 @no_suspend
 pub fn new() -> Dict(k, v) {
   DictRoot(Empty)
@@ -18,6 +43,17 @@ fn hash(item: k) -> Int {}
 @no_suspend fn champ_at(node: Trie(k, v), slot: Int) -> Trie(k, v) {}
 @no_suspend fn champ_put(node: Trie(k, v), slot: Int, child: Trie(k, v)) -> Trie(k, v) {}
 
+/// Builds a dictionary from a list of `#(key, value)` pairs.
+///
+/// When a key appears more than once, the last value wins.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let d = dict.from_list([#("a", 1), #("a", 2), #("b", 3)])
+/// assert dict.get(d, "a") == Ok(2)
+/// assert dict.get(d, "b") == Ok(3)
+/// ```
 pub fn from_list(items: List(#(k, v))) -> Dict(k, v) {
   list.fold(items, new(), fn(d, pair) {
     let #(key, value) = pair
@@ -25,10 +61,32 @@ pub fn from_list(items: List(#(k, v))) -> Dict(k, v) {
   })
 }
 
+/// Returns all `#(key, value)` entries in `dict` as a list in unspecified
+/// order.
+///
+/// ```flint
+/// import flint/dict
+/// import flint/list
+///
+/// let pairs = dict.to_list(dict.from_list([#("a", 1), #("b", 2)]))
+/// assert list.length(pairs) == 2
+/// assert list.contains(pairs, #("a", 1))
+/// ```
 pub fn to_list(dict: Dict(k, v)) -> List(#(k, v)) {
   fold(dict, [], fn(acc, key, value) { [#(key, value), ..acc] })
 }
 
+/// Folds `step` over every key and value in `dict` starting from `initial`.
+///
+/// Traversal order is unspecified.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let d = dict.from_list([#("a", 2), #("b", 3)])
+/// let sum = dict.fold(over: d, from: 0, with: fn(acc, _, v) { acc + v })
+/// assert sum == 5
+/// ```
 pub fn fold(over dict: Dict(k, v), from initial: a, @noescape with step: fn(a, k, v) -> a) -> a {
   case dict { DictRoot(root) -> walk(root, -1, initial, step) }
 }
@@ -52,54 +110,173 @@ fn walk(node: Trie(k, v), pending: Int, acc: a, @noescape step: fn(a, k, v) -> a
   }
 }
 
+/// Returns the number of key-value entries in `dict`.
+///
+/// ```flint
+/// import flint/dict
+///
+/// assert dict.size(dict.from_list([#("a", 1), #("b", 2)])) == 2
+/// ```
 pub fn size(dict: Dict(k, v)) -> Int {
   fold(dict, 0, fn(n, _, _) { n + 1 })
 }
 
+/// Returns `True` if `dict` has no entries.
+///
+/// ```flint
+/// import flint/dict
+///
+/// assert dict.is_empty(dict.new()) == True
+/// assert dict.is_empty(dict.from_list([#("a", 1)])) == False
+/// ```
 pub fn is_empty(dict: Dict(k, v)) -> Bool {
   case dict { DictRoot(Empty) -> True _ -> False }
 }
 
+/// Returns `True` if `key` is present in `dict`.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let d = dict.from_list([#("a", 1)])
+/// assert dict.has_key(d, "a") == True
+/// assert dict.has_key(d, "b") == False
+/// ```
 pub fn has_key(dict: Dict(k, v), key: k) -> Bool {
   case get(dict, key) { Ok(_) -> True Error(_) -> False }
 }
 
+/// Returns all keys in `dict` as a list in unspecified order.
+///
+/// ```flint
+/// import flint/dict
+/// import flint/list
+///
+/// let ks = dict.keys(dict.from_list([#("a", 1), #("b", 2)]))
+/// assert list.length(ks) == 2
+/// assert list.contains(ks, "a") && list.contains(ks, "b")
+/// ```
 pub fn keys(dict: Dict(k, v)) -> List(k) {
   fold(dict, [], fn(acc, key, _) { [key, ..acc] })
 }
 
+/// Returns all values in `dict` as a list in unspecified order.
+///
+/// ```flint
+/// import flint/dict
+/// import flint/list
+///
+/// let vs = dict.values(dict.from_list([#("a", 1), #("b", 2)]))
+/// assert list.length(vs) == 2
+/// assert list.contains(vs, 1) && list.contains(vs, 2)
+/// ```
 pub fn values(dict: Dict(k, v)) -> List(v) {
   fold(dict, [], fn(acc, _, value) { [value, ..acc] })
 }
 
+/// Calls `fun` on every key and value in `dict` for side effects and returns
+/// `Nil`.
+///
+/// ```flint
+/// import flint/dict
+///
+/// assert dict.each(dict.from_list([#("a", 1)]), fn(_, v) { v + 1 }) == Nil
+/// ```
 pub fn each(dict: Dict(k, v), fun: fn(k, v) -> a) -> Nil {
   fold(dict, Nil, fn(_, key, value) { fun(key, value) Nil })
 }
 
+/// Builds a new dictionary with the same keys and each value transformed by
+/// `fun(key, value)`.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let d = dict.from_list([#("a", 2), #("b", 3)])
+/// let doubled = dict.map_values(in: d, with: fn(_, v) { v * 2 })
+/// assert dict.get(doubled, "a") == Ok(4)
+/// assert dict.get(doubled, "b") == Ok(6)
+/// ```
 pub fn map_values(in dict: Dict(k, v), with fun: fn(k, v) -> a) -> Dict(k, a) {
   fold(dict, new(), fn(acc, key, value) { insert(acc, key, fun(key, value)) })
 }
 
+/// Returns a dictionary keeping only the entries for which `keep(key, value)`
+/// returns `True`.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let d = dict.from_list([#("a", 1), #("b", 4)])
+/// let big = dict.filter(in: d, keeping: fn(_, v) { v > 2 })
+/// assert dict.has_key(big, "a") == False
+/// assert dict.get(big, "b") == Ok(4)
+/// ```
 pub fn filter(in dict: Dict(k, v), keeping keep: fn(k, v) -> Bool) -> Dict(k, v) {
   fold(dict, new(), fn(acc, key, value) {
     case keep(key, value) { True -> insert(acc, key, value) False -> acc }
   })
 }
 
+/// Returns a dictionary containing only the keys in `desired` that exist in
+/// `dict`.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let d = dict.from_list([#("a", 1), #("b", 2), #("c", 3)])
+/// let sub = dict.take(from: d, keeping: ["b", "z"])
+/// assert dict.size(sub) == 1
+/// assert dict.get(sub, "b") == Ok(2)
+/// ```
 pub fn take(from dict: Dict(k, v), keeping desired: List(k)) -> Dict(k, v) {
   list.fold(desired, new(), fn(acc, key) {
     case get(dict, key) { Ok(value) -> insert(acc, key, value) Error(_) -> acc }
   })
 }
 
+/// Returns a dictionary with all keys in `unwanted` removed from `dict`.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let d = dict.from_list([#("a", 1), #("b", 2)])
+/// let trimmed = dict.drop(from: d, drop: ["a", "z"])
+/// assert dict.size(trimmed) == 1
+/// assert dict.get(trimmed, "b") == Ok(2)
+/// ```
 pub fn drop(from dict: Dict(k, v), drop unwanted: List(k)) -> Dict(k, v) {
   list.fold(unwanted, dict, delete)
 }
 
+/// Merges `other` into `dict`, preferring entries from `other` on key
+/// collisions.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let a = dict.from_list([#("x", 1), #("y", 2)])
+/// let b = dict.from_list([#("y", 20), #("z", 30)])
+/// let merged = dict.merge(into: a, from: b)
+/// assert dict.get(merged, "y") == Ok(20)
+/// assert dict.get(merged, "z") == Ok(30)
+/// ```
 pub fn merge(into dict: Dict(k, v), from other: Dict(k, v)) -> Dict(k, v) {
   fold(other, dict, insert)
 }
 
+/// Merges `other` into `dict`, resolving key collisions with
+/// `fun(left_value, right_value)`.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let a = dict.from_list([#("x", 1), #("y", 2)])
+/// let b = dict.from_list([#("y", 3), #("z", 4)])
+/// let sum = dict.combine(a, b, with: fn(left, right) { left + right })
+/// assert dict.get(sum, "y") == Ok(5)
+/// assert dict.get(sum, "z") == Ok(4)
+/// ```
 pub fn combine(dict: Dict(k, v), other: Dict(k, v), with fun: fn(v, v) -> v) -> Dict(k, v) {
   fold(other, dict, fn(acc, key, right) {
     let value = case get(acc, key) { Ok(left) -> fun(left, right) Error(_) -> right }
@@ -107,11 +284,34 @@ pub fn combine(dict: Dict(k, v), other: Dict(k, v), with fun: fn(v, v) -> v) -> 
   })
 }
 
+/// Inserts or updates `key` in `dict` by passing `Some(existing)` or `None`
+/// to `fun`.
+///
+/// ```flint
+/// import flint/dict
+/// import flint/option.{None, Some}
+///
+/// let inc = fn(old) { case old { Some(n) -> n + 1 None -> 1 } }
+/// let d = dict.new() |> dict.upsert(update: "hits", with: inc) |> dict.upsert(update: "hits", with: inc)
+/// assert dict.get(d, "hits") == Ok(2)
+/// ```
 pub fn upsert(in dict: Dict(k, v), update key: k, with fun: fn(option.Option(v)) -> v) -> Dict(k, v) {
   let old = case get(dict, key) { Ok(value) -> option.Some(value) Error(_) -> option.None }
   insert(dict, key, fun(old))
 }
 
+/// Groups `items` into a dictionary keyed by `key(item)`.
+///
+/// Prepends each element to its bucket as it traverses `items`, so each
+/// group's list is in reverse input order.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let grouped = dict.group(fn(n) { n % 2 }, [1, 2, 3, 4])
+/// assert dict.get(grouped, 0) == Ok([4, 2])
+/// assert dict.get(grouped, 1) == Ok([3, 1])
+/// ```
 pub fn group(key: fn(v) -> k, items: List(v)) -> Dict(k, List(v)) {
   list.fold(items, new(), fn(acc, value) {
     let item = key(value)
@@ -120,6 +320,16 @@ pub fn group(key: fn(v) -> k, items: List(v)) -> Dict(k, List(v)) {
   })
 }
 
+/// Looks up `item` in `d`, returning `Ok(value)` if present or `Error(Nil)`
+/// if absent.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let d = dict.from_list([#("a", 1)])
+/// assert dict.get(d, "a") == Ok(1)
+/// assert dict.get(d, "b") == Error(Nil)
+/// ```
 @no_suspend
 pub fn get(d: Dict(k, v), item: k) -> Result(v, Nil) {
   case d {
@@ -141,11 +351,31 @@ fn lookup(node: Trie(k, v), item: k, hash: Int, shift: Int) -> Result(v, Nil) {
   }
 }
 
+/// Returns a new dictionary with `item` mapped to `value`, replacing any
+/// existing binding for `item`.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let d1 = dict.new() |> dict.insert(for: "a", insert: 1)
+/// let d2 = dict.insert(into: d1, for: "a", insert: 2)
+/// assert dict.get(d1, "a") == Ok(1)
+/// assert dict.get(d2, "a") == Ok(2)
+/// ```
 @no_suspend
 pub fn insert(into d: Dict(k, v), for item: k, insert value: v) -> Dict(k, v) {
   update(d, item, Ok(value))
 }
 
+/// Returns a new dictionary with `item` removed from `d` if present.
+///
+/// ```flint
+/// import flint/dict
+///
+/// let d = dict.from_list([#("a", 1), #("b", 2)]) |> dict.delete(delete: "a")
+/// assert dict.get(d, "a") == Error(Nil)
+/// assert dict.get(d, "b") == Ok(2)
+/// ```
 @no_suspend
 pub fn delete(from d: Dict(k, v), delete item: k) -> Dict(k, v) {
   update(d, item, Error(Nil))

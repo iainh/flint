@@ -1,30 +1,87 @@
+//// Helpers for two-element tuples `#(a, b)`.
+////
+//// ```flint
+//// import flint/pair
+////
+//// let p = pair.new("tea", 3) |> pair.map_second(with: fn(n) { n * 2 })
+//// assert p == #("tea", 6)
+//// ```
+
+/// Returns the first element of a pair.
+///
+/// ```flint
+/// import flint/pair
+///
+/// assert pair.first(#("a", 1)) == "a"
+/// ```
 @no_suspend pub fn first(pair: #(a, b)) -> a {
   let #(x, _) = pair
   x
 }
 
+/// Returns the second element of a pair.
+///
+/// ```flint
+/// import flint/pair
+///
+/// assert pair.second(#("a", 1)) == 1
+/// ```
 @no_suspend pub fn second(pair: #(a, b)) -> b {
   let #(_, y) = pair
   y
 }
 
+/// Returns a new pair with its two elements swapped.
+///
+/// ```flint
+/// import flint/pair
+///
+/// assert pair.swap(#("a", 1)) == #(1, "a")
+/// ```
 @no_suspend pub fn swap(pair: #(a, b)) -> #(b, a) {
   let #(x, y) = pair
   #(y, x)
 }
 
-// Only the selected component changes type. The other travels through
-// unchanged, even if the callback suspends.
+/// Applies `convert` to the first element of `pair` and keeps the second
+/// unchanged.
+///
+/// Only the selected component changes type. The other travels through
+/// unchanged, even if the callback suspends.
+///
+/// ```flint
+/// import flint/pair
+///
+/// assert pair.map_first(of: #(2, "ok"), with: fn(n) { n + 1 }) == #(3, "ok")
+/// ```
 pub fn map_first(of pair: #(a, b), @noescape with convert: fn(a) -> c) -> #(c, b) {
   let #(x, y) = pair
   #(convert(x), y)
 }
 
+/// Applies `convert` to the second element of `pair` and keeps the first
+/// unchanged.
+///
+/// Only the selected component changes type. The other travels through
+/// unchanged, even if the callback suspends.
+///
+/// ```flint
+/// import flint/pair
+///
+/// assert pair.map_second(of: #("ok", 2), with: fn(n) { n * 10 }) == #("ok", 20)
+/// ```
 pub fn map_second(of pair: #(a, b), @noescape with convert: fn(b) -> c) -> #(a, c) {
   let #(x, y) = pair
   #(x, convert(y))
 }
 
+/// Constructs a two-element tuple `#(first, second)`.
+///
+/// ```flint
+/// import flint/pair
+///
+/// assert pair.new(1, "two") == #(1, "two")
+/// ```
 @no_suspend pub fn new(first: a, second: b) -> #(a, b) {
   #(first, second)
 }

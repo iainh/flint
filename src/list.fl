@@ -1,11 +1,41 @@
+//// Immutable singly linked lists (`List(a)`).
+////
+//// DESIGN §11: an exclusive head can still share its tail with earlier lists.
+//// Traversals are tail-recursive so long lists never require a stack frame
+//// per element. `map` and `filter` build their output in one pass via
+//// destination passing (Allain et al., doi:10.1145/3704915), `sort` uses a
+//// prefix-consuming stable merge sort adapted from Cohen & Sakaguchi
+//// (arXiv:2403.08173), and `shuffle`/`sample` use a partial Fisher-Yates
+//// shuffle.
+////
+//// ```flint
+//// import flint/list
+////
+//// let evens =
+////   [1, 2, 3, 4]
+////   |> list.filter(keeping: fn(n) { n % 2 == 0 })
+////   |> list.map(with: fn(n) { n * 10 })
+//// assert evens == [20, 40]
+//// ```
+
 import flint/array
 import flint/dict
 import flint/int
 import flint/order
 
-// DESIGN §11: an exclusive head can still have a shared tail.
-// The tail call transfers the remaining list, accumulator and callback to
-// the next iteration. No traversal needs a stack frame per element.
+/// Reduces `items` from left to right starting with `initial`, passing the
+/// accumulator first to `step(acc, item)`.
+///
+/// DESIGN §11: an exclusive head can still have a shared tail. The tail call
+/// transfers the remaining list, accumulator and callback to the next
+/// iteration so no traversal needs a stack frame per element.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.fold(over: [1, 2, 3], from: 0, with: fn(sum, n) { sum + n }) == 6
+/// assert list.fold(over: [1, 2, 3], from: [], with: fn(acc, n) { [n, ..acc] }) == [3, 2, 1]
+/// ```
 pub fn fold(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> b) -> b {
   case items {
     [] -> initial
@@ -13,8 +43,20 @@ pub fn fold(over items: List(a), from initial: b, @noescape with step: fn(b, a) 
   }
 }
 
-// Thread the state left to right even though we build the output backwards.
-// Each callback sees the state returned for the previous input element.
+/// Maps over `items` from left to right while threading an accumulator state,
+/// returning `#(final_state, mapped_items)`.
+///
+/// Each callback sees the state returned for the previous input element, and
+/// the output list preserves input order.
+///
+/// ```flint
+/// import flint/list
+///
+/// let result = list.map_fold(over: [1, 2, 3], from: 0, with: fn(sum, n) {
+///   #(sum + n, sum + n)
+/// })
+/// assert result == #(6, [1, 3, 6])
+/// ```
 pub fn map_fold(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> #(b, c)) -> #(b, List(c)) {
   map_fold_loop(items, initial, step, [])
 }
@@ -29,8 +71,17 @@ fn map_fold_loop(items: List(a), state: b, @noescape step: fn(b, a) -> #(b, c), 
   }
 }
 
-// Unlike fold(map(...), ...), step runs before the next transform. Use this
-// when only the final accumulator is needed: no output list is allocated.
+/// Transforms each element with `transform` and folds it immediately into
+/// `initial` with `step` without allocating an intermediate list.
+///
+/// Unlike `fold(map(...), ...)`, `step` runs before the next `transform`.
+///
+/// ```flint
+/// import flint/list
+///
+/// let sum_squares = list.map_reduce([1, 2, 3], 0, fn(n) { n * n }, fn(a, b) { a + b })
+/// assert sum_squares == 14
+/// ```
 pub fn map_reduce(items: List(a), initial: c, @noescape transform: fn(a) -> b, @noescape step: fn(c, b) -> c) -> c {
   case items {
     [] -> initial
@@ -38,11 +89,28 @@ pub fn map_reduce(items: List(a), initial: c, @noescape transform: fn(a) -> b, @
   }
 }
 
+/// Returns a new list containing the elements of `items` in reverse order.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.reverse([1, 2, 3]) == [3, 2, 1]
+/// assert list.reverse([]) == []
+/// ```
 @no_suspend
 pub fn reverse(items: List(a)) -> List(a) {
   restore(items, [])
 }
 
+/// Returns `Ok(item)` for the first element of `items` satisfying `keep`, or
+/// `Error(Nil)` if none match.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.find(in: [1, 4, 6], one_that: fn(n) { n > 3 }) == Ok(4)
+/// assert list.find(in: [1, 2], one_that: fn(n) { n > 5 }) == Error(Nil)
+/// ```
 pub fn find(in items: List(a), @noescape one_that keep: fn(a) -> Bool) -> Result(a, Nil) {
   case items {
     [] -> Error(Nil)
@@ -53,6 +121,15 @@ pub fn find(in items: List(a), @noescape one_that keep: fn(a) -> Bool) -> Result
   }
 }
 
+/// Builds a list containing `times` copies of `item`, or `[]` when
+/// `times <= 0`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.repeat(item: "x", times: 3) == ["x", "x", "x"]
+/// assert list.repeat(item: "x", times: 0) == []
+/// ```
 @no_suspend pub fn repeat(item item: a, times times: Int) -> List(a) {
   repeat_loop(item, times, [])
 }
@@ -64,6 +141,17 @@ pub fn find(in items: List(a), @noescape one_that keep: fn(a) -> Bool) -> Result
   }
 }
 
+/// Returns a list of the elements in `items` for which `keep` returns `True`,
+/// preserving input order.
+///
+/// Evaluates `keep` left to right and builds the result in one pass using
+/// destination passing (Allain et al., doi:10.1145/3704915).
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.filter([1, 2, 3, 4], keeping: fn(n) { n % 2 == 0 }) == [2, 4]
+/// ```
 pub fn filter(items: List(a), @noescape keeping keep: fn(a) -> Bool) -> List(a) {
   filter_loop(items, keep, Start)
 }
@@ -87,6 +175,14 @@ fn filter_loop(items: List(a), @noescape keep: fn(a) -> Bool, out: Destination(a
   }
 }
 
+/// Reduces `items` from right to left starting with `initial`, visiting the
+/// last element first and passing the accumulator first to `step(acc, item)`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.fold_right(over: [1, 2, 3], from: [], with: fn(acc, n) { [n, ..acc] }) == [1, 2, 3]
+/// ```
 pub fn fold_right(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> b) -> b {
   fold(reverse(items), initial, step)
 }
@@ -104,6 +200,17 @@ fn finish(out: Destination(a)) -> List(a) {
   case out { Start -> [] EndAt(items, _) -> items }
 }
 
+/// Applies `transform` to every element of `items` from left to right and
+/// returns the resulting list.
+///
+/// Builds the output in one pass via destination passing (Allain et al.,
+/// doi:10.1145/3704915).
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.map([1, 2, 3], with: fn(n) { n * 2 }) == [2, 4, 6]
+/// ```
 pub fn map(items: List(a), @noescape with transform: fn(a) -> b) -> List(b) {
   map_into(items, transform, Start)
 }
@@ -115,18 +222,65 @@ fn map_into(items: List(a), @noescape transform: fn(a) -> b, out: Destination(b)
   }
 }
 
+/// Returns an empty list `[]`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.new() == []
+/// ```
 @no_suspend pub fn new() -> List(a) { [] }
+
+/// Wraps a single element `item` in a one-element list `[item]`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.wrap(42) == [42]
+/// ```
 @no_suspend pub fn wrap(item: a) -> List(a) { [item] }
+
+/// Prepends `item` to the front of `items` in constant time (`[item, ..items]`).
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.prepend(to: [2, 3], this: 1) == [1, 2, 3]
+/// ```
 @no_suspend pub fn prepend(to items: List(a), this item: a) -> List(a) { [item, ..items] }
 
+/// Returns the number of elements in `items`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.length(of: [1, 2, 3]) == 3
+/// assert list.length(of: []) == 0
+/// ```
 @no_suspend pub fn length(of items: List(a)) -> Int {
   fold(items, 0, fn(n, _) { n + 1 })
 }
 
+/// Returns `True` if `items` is `[]`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.is_empty([]) == True
+/// assert list.is_empty([1]) == False
+/// ```
 @no_suspend pub fn is_empty(items: List(a)) -> Bool {
   case items { [] -> True _ -> False }
 }
 
+/// Returns `True` if any element in `items` equals `wanted`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.contains([1, 2, 3], any: 2) == True
+/// assert list.contains([1, 2, 3], any: 9) == False
+/// ```
 @no_suspend pub fn contains(items: List(a), any wanted: a) -> Bool {
   case items {
     [] -> False
@@ -134,14 +288,39 @@ fn map_into(items: List(a), @noescape transform: fn(a) -> b, out: Destination(b)
   }
 }
 
+/// Returns `Ok` with the first element of `items`, or `Error(Nil)` if empty.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.first([10, 20]) == Ok(10)
+/// assert list.first([]) == Error(Nil)
+/// ```
 @no_suspend pub fn first(items: List(a)) -> Result(a, Nil) {
   case items { [] -> Error(Nil) [x, .._] -> Ok(x) }
 }
 
+/// Returns `Ok` with all elements of `items` after the first, or `Error(Nil)`
+/// if `items` is empty.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.rest([1, 2, 3]) == Ok([2, 3])
+/// assert list.rest([]) == Error(Nil)
+/// ```
 @no_suspend pub fn rest(items: List(a)) -> Result(List(a), Nil) {
   case items { [] -> Error(Nil) [_, ..xs] -> Ok(xs) }
 }
 
+/// Returns `Ok` with the final element of `items`, or `Error(Nil)` if empty.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.last([1, 2, 3]) == Ok(3)
+/// assert list.last([]) == Error(Nil)
+/// ```
 @no_suspend pub fn last(items: List(a)) -> Result(a, Nil) {
   case items {
     [] -> Error(Nil)
@@ -154,30 +333,77 @@ fn map_into(items: List(a), @noescape transform: fn(a) -> b, out: Destination(b)
 // lets flatten accumulate all the inner lists without recopying earlier ones.
 @no_suspend fn restore(prefix: List(a), suffix: List(a)) -> List(a) {}
 
+/// Concatenates `left` followed by `right`, sharing `right` without copying it.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.append([1, 2], [3, 4]) == [1, 2, 3, 4]
+/// ```
 pub fn append(left: List(a), right: List(a)) -> List(a) {
   restore(reverse(left), right)
 }
 
+/// Flattens one level of nested lists in order.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.flatten([[1, 2], [], [3]]) == [1, 2, 3]
+/// ```
 pub fn flatten(rows: List(List(a))) -> List(a) {
   reverse(fold(rows, [], fn(acc, row) { restore(row, acc) }))
 }
 
+/// Maps `transform` over each element of `items` and flattens the resulting
+/// lists in order.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.flat_map(over: [1, 2], with: fn(n) { [n, n * 10] }) == [1, 10, 2, 20]
+/// ```
 pub fn flat_map(over items: List(a), @noescape with transform: fn(a) -> List(b)) -> List(b) {
   reverse(map_reduce(items, [], transform, fn(acc, row) { restore(row, acc) }))
 }
 
+/// Counts the number of elements in `items` for which `predicate` returns
+/// `True`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.count([1, 2, 3, 4], where: fn(n) { n > 2 }) == 2
+/// ```
 pub fn count(items: List(a), @noescape where predicate: fn(a) -> Bool) -> Int {
   map_reduce(items, 0, predicate, fn(n, hit) { case hit { True -> n + 1 False -> n } })
 }
 
-// filter_map skips errors, find_map stops at the first success, and try_map
-// stops at the first error. In each case callbacks run in input order.
+/// Applies `transform` to each element in input order, keeping every `Ok(x)`
+/// value and skipping `Error(_)` results.
+///
+/// ```flint
+/// import flint/int
+/// import flint/list
+///
+/// assert list.filter_map(["1", "x", "3"], with: int.parse) == [1, 3]
+/// ```
 pub fn filter_map(items: List(a), @noescape with transform: fn(a) -> Result(b, e)) -> List(b) {
   reverse(map_reduce(items, [], transform, fn(acc, result) {
     case result { Ok(x) -> [x, ..acc] Error(_) -> acc }
   }))
 }
 
+/// Applies `transform` in input order and returns the first `Ok(value)`, or
+/// `Error(Nil)` if every element fails.
+///
+/// ```flint
+/// import flint/int
+/// import flint/list
+///
+/// assert list.find_map(in: ["a", "42", "99"], with: int.parse) == Ok(42)
+/// assert list.find_map(in: ["a", "b"], with: int.parse) == Error(Nil)
+/// ```
 pub fn find_map(in items: List(a), @noescape with transform: fn(a) -> Result(b, e)) -> Result(b, Nil) {
   case items {
     [] -> Error(Nil)
@@ -188,6 +414,18 @@ pub fn find_map(in items: List(a), @noescape with transform: fn(a) -> Result(b, 
   }
 }
 
+/// Maps `transform` over `items` in input order, stopping at the first
+/// `Error(reason)`.
+///
+/// Returns `Ok` with all transformed values when every element succeeds.
+///
+/// ```flint
+/// import flint/int
+/// import flint/list
+///
+/// assert list.try_map(over: ["1", "2"], with: int.parse) == Ok([1, 2])
+/// assert list.try_map(over: ["1", "x"], with: int.parse) == Error(Nil)
+/// ```
 pub fn try_map(over items: List(a), @noescape with transform: fn(a) -> Result(b, e)) -> Result(List(b), e) {
   try_map_into(items, transform, [])
 }
@@ -202,6 +440,16 @@ fn try_map_into(items: List(a), @noescape transform: fn(a) -> Result(b, e), acc:
   }
 }
 
+/// Returns `True` if `predicate` returns `True` for every element of `items`,
+/// stopping at the first `False`. Vacuously `True` for `[]`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.all(in: [2, 4, 6], satisfying: fn(n) { n % 2 == 0 }) == True
+/// assert list.all(in: [2, 3, 6], satisfying: fn(n) { n % 2 == 0 }) == False
+/// assert list.all(in: [], satisfying: fn(n) { n > 0 }) == True
+/// ```
 pub fn all(in items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> Bool {
   case items {
     [] -> True
@@ -209,10 +457,27 @@ pub fn all(in items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> 
   }
 }
 
+/// Returns `True` if `predicate` returns `True` for at least one element of
+/// `items`, stopping at the first match. Returns `False` for `[]`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.any(in: [1, 2, 3], satisfying: fn(n) { n > 2 }) == True
+/// assert list.any(in: [1, 2, 3], satisfying: fn(n) { n > 9 }) == False
+/// ```
 pub fn any(in items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> Bool {
   case find(items, predicate) { Ok(_) -> True Error(_) -> False }
 }
 
+/// Applies `transform(item, index)` to every element of `items` with its
+/// zero-based index and returns the resulting list.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.index_map(["a", "b"], with: fn(s, i) { #(i, s) }) == [#(0, "a"), #(1, "b")]
+/// ```
 pub fn index_map(items: List(a), @noescape with transform: fn(a, Int) -> b) -> List(b) {
   map_at(items, transform, 0, [])
 }
@@ -224,6 +489,15 @@ fn map_at(items: List(a), @noescape transform: fn(a, Int) -> b, index: Int, acc:
   }
 }
 
+/// Folds `step(acc, item, index)` from left to right over `items` with each
+/// element's zero-based index.
+///
+/// ```flint
+/// import flint/list
+///
+/// let weighted = list.index_fold(over: [10, 20, 30], from: 0, with: fn(acc, x, i) { acc + x * i })
+/// assert weighted == 80
+/// ```
 pub fn index_fold(over items: List(a), from initial: b, @noescape with step: fn(b, a, Int) -> b) -> b {
   fold_at(items, initial, step, 0)
 }
@@ -235,6 +509,17 @@ fn fold_at(items: List(a), acc: b, @noescape step: fn(b, a, Int) -> b, index: In
   }
 }
 
+/// Folds a fallible `step(acc, item)` from left to right, stopping at the
+/// first `Error(reason)`.
+///
+/// ```flint
+/// import flint/list
+///
+/// let sum = list.try_fold(over: [1, 2, 3], from: 0, with: fn(acc, n) {
+///   case n >= 0 { True -> Ok(acc + n) False -> Error("negative") }
+/// })
+/// assert sum == Ok(6)
+/// ```
 pub fn try_fold(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> Result(b, e)) -> Result(b, e) {
   case items {
     [] -> Ok(initial)
@@ -245,8 +530,28 @@ pub fn try_fold(over items: List(a), from initial: b, @noescape with step: fn(b,
   }
 }
 
-pub type ContinueOrStop(a) { Continue(a) Stop(a) }
+/// Control-flow signal returned by the step function of `fold_until`.
+pub type ContinueOrStop(a) {
+  /// Continue folding with the updated accumulator.
+  Continue(a)
+  /// Stop folding immediately and return the enclosed value.
+  Stop(a)
+}
 
+/// Folds `step(acc, item)` from left to right until either the list ends or
+/// `step` returns `Stop(value)`.
+///
+/// ```flint
+/// import flint/list
+///
+/// let capped = list.fold_until(over: [2, 3, 10, 5], from: 0, with: fn(sum, n) {
+///   case sum + n > 10 {
+///     True -> list.Stop(sum)
+///     False -> list.Continue(sum + n)
+///   }
+/// })
+/// assert capped == 5
+/// ```
 pub fn fold_until(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> ContinueOrStop(b)) -> b {
   case items {
     [] -> initial
@@ -257,6 +562,14 @@ pub fn fold_until(over items: List(a), from initial: b, @noescape with step: fn(
   }
 }
 
+/// Calls `visit` on every element of `items` from left to right and returns
+/// `Nil`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.each([1, 2, 3], fn(n) { n + 1 }) == Nil
+/// ```
 pub fn each(items: List(a), @noescape visit: fn(a) -> b) -> Nil {
   case items {
     [] -> Nil
@@ -264,6 +577,17 @@ pub fn each(items: List(a), @noescape visit: fn(a) -> b) -> Nil {
   }
 }
 
+/// Calls fallible `visit` on each element from left to right, stopping at
+/// the first `Error(reason)` or returning `Ok(Nil)`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.try_each(over: [1, 2], with: fn(n) { Ok(n) }) == Ok(Nil)
+/// assert list.try_each(over: [1, -1, 2], with: fn(n) {
+///   case n > 0 { True -> Ok(Nil) False -> Error(n) }
+/// }) == Error(-1)
+/// ```
 pub fn try_each(over items: List(a), @noescape with visit: fn(a) -> Result(b, e)) -> Result(Nil, e) {
   case items {
     [] -> Ok(Nil)
@@ -274,11 +598,30 @@ pub fn try_each(over items: List(a), @noescape with visit: fn(a) -> Result(b, e)
   }
 }
 
+/// Reduces a non-empty list using its first element as the initial
+/// accumulator, or returns `Error(Nil)` if `items` is empty.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.reduce(over: [1, 2, 3], with: fn(a, b) { a + b }) == Ok(6)
+/// assert list.reduce(over: [], with: fn(a, b) { a + b }) == Error(Nil)
+/// ```
 pub fn reduce(over items: List(a), @noescape with step: fn(a, a) -> a) -> Result(a, Nil) {
   case items { [] -> Error(Nil) [x, ..xs] -> Ok(fold(xs, x, step)) }
 }
 
-// Only post-step states belong in the output, not the initial seed.
+/// Like `fold`, but returns the list of every intermediate accumulator state
+/// produced by `step`.
+///
+/// Only post-step states belong in the output, not the `initial` seed.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.scan(over: [1, 2, 3], from: 0, with: fn(sum, n) { sum + n }) == [1, 3, 6]
+/// assert list.scan(over: [], from: 0, with: fn(sum, n) { sum + n }) == []
+/// ```
 pub fn scan(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> b) -> List(b) {
   scan_into(items, initial, step, [])
 }
@@ -293,8 +636,14 @@ fn scan_into(items: List(a), state: b, @noescape step: fn(b, a) -> b, acc: List(
   }
 }
 
-// Pairing stops at the shorter input. strict_zip also checks that neither
-// input has an unpaired suffix, without first measuring the lists.
+/// Combines corresponding elements of `left` and `right` with `combine`,
+/// stopping when the shorter list ends.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.map2([1, 2, 3], [10, 20], with: fn(a, b) { a + b }) == [11, 22]
+/// ```
 pub fn map2(left: List(a), right: List(b), @noescape with combine: fn(a, b) -> c) -> List(c) {
   pair_into(left, right, combine, [])
 }
@@ -306,10 +655,30 @@ fn pair_into(left: List(a), right: List(b), @noescape combine: fn(a, b) -> c, ac
   }
 }
 
+/// Pairs corresponding elements of `items` and `other` into tuples, stopping
+/// at the shorter list.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.zip([1, 2], with: ["a", "b", "c"]) == [#(1, "a"), #(2, "b")]
+/// ```
 pub fn zip(items: List(a), with other: List(b)) -> List(#(a, b)) {
   map2(items, other, fn(x, y) { #(x, y) })
 }
 
+/// Pairs corresponding elements of `items` and `other`, returning `Error(Nil)`
+/// if the two lists have different lengths.
+///
+/// Checks that neither input has an unpaired suffix without measuring the
+/// lists first.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.strict_zip([1, 2], with: ["a", "b"]) == Ok([#(1, "a"), #(2, "b")])
+/// assert list.strict_zip([1], with: ["a", "b"]) == Error(Nil)
+/// ```
 pub fn strict_zip(items: List(a), with other: List(b)) -> Result(List(#(a, b)), Nil) {
   zip_equal(items, other, [])
 }
@@ -322,6 +691,14 @@ fn zip_equal(left: List(a), right: List(b), pairs: List(#(a, b))) -> Result(List
   }
 }
 
+/// Splits a list of pairs into a pair of lists `#(firsts, seconds)`,
+/// preserving input order.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.unzip([#(1, "a"), #(2, "b")]) == #([1, 2], ["a", "b"])
+/// ```
 pub fn unzip(pairs: List(#(a, b))) -> #(List(a), List(b)) {
   fold_right(pairs, #([], []), fn(acc, pair) {
     let #(left, right) = acc
@@ -330,6 +707,15 @@ pub fn unzip(pairs: List(#(a, b))) -> #(List(a), List(b)) {
   })
 }
 
+/// Inserts `separator` between every pair of adjacent elements in `items`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.intersperse([1, 2, 3], with: 0) == [1, 0, 2, 0, 3]
+/// assert list.intersperse([1], with: 0) == [1]
+/// assert list.intersperse([], with: 0) == []
+/// ```
 pub fn intersperse(items: List(a), with separator: a) -> List(a) {
   case items {
     [] -> []
@@ -337,13 +723,32 @@ pub fn intersperse(items: List(a), with separator: a) -> List(a) {
   }
 }
 
-// dict.group prepends each value to its bucket, so each group's values
-// are in reverse input order. This differs from contiguous chunk below.
+/// Groups elements of `items` into a dictionary keyed by `key(item)`.
+///
+/// Delegates to `dict.group`, which prepends each value to its bucket so each
+/// group's list is in reverse input order. For contiguous runs in input
+/// order, see `chunk`.
+///
+/// ```flint
+/// import flint/dict
+/// import flint/list
+///
+/// let grouped = list.group([1, 2, 3, 4], by: fn(n) { n % 2 })
+/// assert dict.get(grouped, 0) == Ok([4, 2])
+/// assert dict.get(grouped, 1) == Ok([3, 1])
+/// ```
 pub fn group(items: List(v), by key: fn(v) -> k) -> Dict(k, List(v)) {
   dict.group(key, items)
 }
 
-// Use the dictionary only for membership, never to decide result order.
+/// Removes duplicate elements from `items`, preserving the order of first
+/// occurrence.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.unique([1, 2, 1, 3, 2]) == [1, 2, 3]
+/// ```
 pub fn unique(items: List(a)) -> List(a) {
   distinct(items, dict.new(), [])
 }
@@ -358,8 +763,18 @@ fn distinct(items: List(a), seen: Dict(a, Nil), acc: List(a)) -> List(a) {
   }
 }
 
-// A split copies only the prefix. Dropping that prefix directly needs no
-// allocation, even if the requested length exceeds the entire input.
+/// Drops up to `n` leading elements from `items`, sharing the remaining
+/// suffix with no allocation.
+///
+/// Non-positive `n` returns `items` unchanged; `n` larger than the list
+/// returns `[]`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.drop(from: [1, 2, 3, 4], up_to: 2) == [3, 4]
+/// assert list.drop(from: [1, 2], up_to: 5) == []
+/// ```
 pub fn drop(from items: List(a), up_to n: Int) -> List(a) {
   case items {
     [_, ..xs] if n > 0 -> drop(xs, n - 1)
@@ -367,11 +782,28 @@ pub fn drop(from items: List(a), up_to n: Int) -> List(a) {
   }
 }
 
+/// Returns up to the first `n` elements of `items`, or `[]` when `n <= 0`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.take(from: [1, 2, 3, 4], up_to: 2) == [1, 2]
+/// assert list.take(from: [1, 2], up_to: 5) == [1, 2]
+/// ```
 pub fn take(from items: List(a), up_to n: Int) -> List(a) {
   let #(prefix, _) = split(items, n)
   prefix
 }
 
+/// Splits `items` at `index` into `#(prefix, suffix)`, copying only the
+/// prefix and sharing `suffix`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.split(list: [1, 2, 3, 4], at: 2) == #([1, 2], [3, 4])
+/// assert list.split(list: [1, 2], at: 0) == #([], [1, 2])
+/// ```
 @no_suspend pub fn split(list items: List(a), at index: Int) -> #(List(a), List(a)) {
   cut(items, index, [])
 }
@@ -383,6 +815,15 @@ fn cut(items: List(a), n: Int, prefix: List(a)) -> #(List(a), List(a)) {
   }
 }
 
+/// Drops leading elements from `items` while `predicate` returns `True`,
+/// returning the remaining suffix starting at the first element where
+/// `predicate` is `False`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.drop_while(in: [1, 2, 4, 1], satisfying: fn(n) { n < 3 }) == [4, 1]
+/// ```
 pub fn drop_while(in items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> List(a) {
   case items {
     [] -> []
@@ -390,11 +831,26 @@ pub fn drop_while(in items: List(a), @noescape satisfying predicate: fn(a) -> Bo
   }
 }
 
+/// Takes leading elements from `items` while `predicate` returns `True`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.take_while(in: [1, 2, 4, 1], satisfying: fn(n) { n < 3 }) == [1, 2]
+/// ```
 pub fn take_while(in items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> List(a) {
   let #(prefix, _) = split_while(items, predicate)
   prefix
 }
 
+/// Splits `items` at the first element for which `predicate` returns `False`,
+/// returning `#(matching_prefix, remaining_suffix)`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.split_while(list: [1, 2, 4, 1], satisfying: fn(n) { n < 3 }) == #([1, 2], [4, 1])
+/// ```
 pub fn split_while(list items: List(a), @noescape satisfying predicate: fn(a) -> Bool) -> #(List(a), List(a)) {
   cut_while(items, predicate, [])
 }
@@ -409,8 +865,17 @@ fn cut_while(items: List(a), @noescape predicate: fn(a) -> Bool, prefix: List(a)
   }
 }
 
-// Unlike split_while, partition tests every item. Both outputs retain the
-// relative order of the input, including elements after the first mismatch.
+/// Separates `items` into `#(matching, non_matching)` by testing every
+/// element against `predicate`.
+///
+/// Unlike `split_while`, tests every item; both output lists preserve the
+/// relative order of the input.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.partition([1, 2, 3, 4], with: fn(n) { n % 2 == 0 }) == #([2, 4], [1, 3])
+/// ```
 pub fn partition(items: List(a), @noescape with predicate: fn(a) -> Bool) -> #(List(a), List(a)) {
   separate(items, predicate, [], [])
 }
@@ -425,8 +890,15 @@ fn separate(items: List(a), @noescape predicate: fn(a) -> Bool, yes: List(a), no
   }
 }
 
-// Keyword lists may have duplicate keys. Only key_filter searches past
-// the first matching pair; an absent key is inserted at the end by key_set.
+/// Finds the first value associated with `wanted` in a keyword list of
+/// `#(key, value)` pairs, or returns `Error(Nil)` if absent.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.key_find(in: [#("a", 1), #("b", 2), #("a", 3)], find: "a") == Ok(1)
+/// assert list.key_find(in: [#("a", 1)], find: "z") == Error(Nil)
+/// ```
 pub fn key_find(in pairs: List(#(k, v)), find wanted: k) -> Result(v, Nil) {
   case pairs {
     [] -> Error(Nil)
@@ -437,6 +909,14 @@ pub fn key_find(in pairs: List(#(k, v)), find wanted: k) -> Result(v, Nil) {
   }
 }
 
+/// Returns every value associated with `wanted` in a keyword list, preserving
+/// input order.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.key_filter(in: [#("a", 1), #("b", 2), #("a", 3)], find: "a") == [1, 3]
+/// ```
 pub fn key_filter(in pairs: List(#(k, v)), find wanted: k) -> List(v) {
   fold_right(pairs, [], fn(acc, pair) {
     let #(key, value) = pair
@@ -444,6 +924,15 @@ pub fn key_filter(in pairs: List(#(k, v)), find wanted: k) -> List(v) {
   })
 }
 
+/// Removes the first entry matching `key` from `pairs` and returns
+/// `Ok(#(value, remaining))`, or `Error(Nil)` if `key` is absent.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.key_pop([#("a", 1), #("b", 2)], "a") == Ok(#(1, [#("b", 2)]))
+/// assert list.key_pop([#("a", 1)], "z") == Error(Nil)
+/// ```
 pub fn key_pop(pairs: List(#(k, v)), key: k) -> Result(#(v, List(#(k, v))), Nil) {
   pop_at(pairs, key, [])
 }
@@ -461,6 +950,15 @@ fn pop_at(pairs: List(#(k, v)), wanted: k, prefix: List(#(k, v))) -> Result(#(v,
   }
 }
 
+/// Replaces the first entry matching `key` with `#(key, value)`, or appends
+/// `#(key, value)` to the end of `pairs` if `key` is absent.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.key_set([#("a", 1), #("b", 2)], "a", 9) == [#("a", 9), #("b", 2)]
+/// assert list.key_set([#("a", 1)], "b", 2) == [#("a", 1), #("b", 2)]
+/// ```
 pub fn key_set(pairs: List(#(k, v)), key: k, value: v) -> List(#(k, v)) {
   set_at(pairs, key, value, [])
 }
@@ -478,8 +976,19 @@ fn set_at(pairs: List(#(k, v)), wanted: k, value: v, prefix: List(#(k, v))) -> L
   }
 }
 
-// Only the balanced subdivision consumes stack (logarithmic depth). Merge
-// iterates in tail position and takes the left item on ties for stability.
+/// Sorts `items` stably in ascending order according to `compare`.
+///
+/// Uses a prefix-consuming merge sort adapted from Cohen & Sakaguchi
+/// (arXiv:2403.08173). Only balanced subdivision uses stack (logarithmic
+/// depth); merging is tail-recursive and keeps the left item on ties for
+/// stability.
+///
+/// ```flint
+/// import flint/int
+/// import flint/list
+///
+/// assert list.sort([3, 1, 4, 1, 5], by: int.compare) == [1, 1, 3, 4, 5]
+/// ```
 pub fn sort(items: List(a), @noescape by compare: fn(a, a) -> order.Order) -> List(a) {
   case items {
     [] | [_] -> items
@@ -517,6 +1026,16 @@ fn merge(left: List(a), right: List(a), @noescape compare: fn(a, a) -> order.Ord
   }
 }
 
+/// Returns the greatest element of `items` under `compare`, or `Error(Nil)`
+/// if `items` is empty. On ties, keeps the earlier element.
+///
+/// ```flint
+/// import flint/int
+/// import flint/list
+///
+/// assert list.max(over: [3, 9, 2], with: int.compare) == Ok(9)
+/// assert list.max(over: [], with: int.compare) == Error(Nil)
+/// ```
 pub fn max(over items: List(a), @noescape with compare: fn(a, a) -> order.Order) -> Result(a, Nil) {
   case items { [] -> Error(Nil) [x, ..xs] -> Ok(greatest(xs, x, compare)) }
 }
@@ -531,8 +1050,16 @@ fn greatest(items: List(a), best: a, @noescape compare: fn(a, a) -> order.Order)
   }
 }
 
-// The leading cursor is n-1 cells ahead. When it runs out there is no
-// complete window left, even if the trailing cursor is still nonempty.
+/// Returns every contiguous sliding window of length `n` in `items`.
+///
+/// Returns `[]` when `n <= 0` or `items` has fewer than `n` elements.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.window([1, 2, 3, 4], by: 2) == [[1, 2], [2, 3], [3, 4]]
+/// assert list.window([1, 2], by: 3) == []
+/// ```
 pub fn window(items: List(a), by n: Int) -> List(List(a)) {
   case n > 0 {
     True -> windows(items, drop(items, n - 1), n, [])
@@ -547,12 +1074,27 @@ fn windows(start: List(a), end: List(a), n: Int, acc: List(List(a))) -> List(Lis
   }
 }
 
+/// Returns adjacent pairs `#(a, b)` across `items`, or `[]` if `items` has
+/// fewer than two elements.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.window_by_2([1, 2, 3]) == [#(1, 2), #(2, 3)]
+/// assert list.window_by_2([1]) == []
+/// ```
 pub fn window_by_2(items: List(a)) -> List(#(a, a)) {
   zip(items, drop(items, 1))
 }
 
-// Carry the previous key so the callback runs exactly once per item,
-// including the first item on the far side of each boundary.
+/// Groups consecutive elements that share the same `key(item)` into runs,
+/// preserving input order and calling `key` once per item.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.chunk(in: [1, 3, 2, 4, 5], by: fn(n) { n % 2 }) == [[1, 3], [2, 4], [5]]
+/// ```
 pub fn chunk(in items: List(a), @noescape by key: fn(a) -> k) -> List(List(a)) {
   case items {
     [] -> []
@@ -573,7 +1115,17 @@ fn runs(items: List(a), @noescape key: fn(a) -> k, previous: k, run: List(a), ac
   }
 }
 
-// Nonpositive chunk sizes still consume one item, unlike window.
+/// Splits `items` into consecutive chunks of at most `size` elements.
+///
+/// Non-positive `size` is clamped to `1` so every call still makes progress,
+/// unlike `window`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.sized_chunk(in: [1, 2, 3, 4, 5], into: 2) == [[1, 2], [3, 4], [5]]
+/// assert list.sized_chunk(in: [1, 2], into: 0) == [[1], [2]]
+/// ```
 pub fn sized_chunk(in items: List(a), into size: Int) -> List(List(a)) {
   batches(items, int.max(1, size), [])
 }
@@ -588,8 +1140,16 @@ fn batches(items: List(a), size: Int, acc: List(List(a))) -> List(List(a)) {
   }
 }
 
-// Each nonempty row contributes once per column. Exhausted rows vanish
-// instead of cutting off longer rows or leaving empty columns behind.
+/// Transposes rows into columns.
+///
+/// Each non-empty row contributes once per column; exhausted rows vanish
+/// rather than truncating longer rows or leaving empty columns behind.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.transpose([[1, 2, 3], [4, 5]]) == [[1, 4], [2, 5], [3]]
+/// ```
 pub fn transpose(rows: List(List(a))) -> List(List(a)) {
   columns(rows, [])
 }
@@ -605,12 +1165,27 @@ fn columns(rows: List(List(a)), acc: List(List(a))) -> List(List(a)) {
   case column { [] -> reverse(acc) _ -> columns(tails, [column, ..acc]) }
 }
 
+/// Interleaves elements from `rows` round-robin by taking the first element
+/// of each non-empty row, then the second, and so on.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.interleave([[1, 2], [10, 20, 30]]) == [1, 10, 2, 20, 30]
+/// ```
 pub fn interleave(rows: List(List(a))) -> List(a) {
   flatten(transpose(rows))
 }
 
-// Choose each position in turn, not each distinct value. The prefix is
-// reversed so restoring it onto the tail removes just the chosen position.
+/// Returns all permutations of `items` by position (not deduplicated by
+/// value). The empty list has one permutation: `[[]]`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.permutations([1, 2]) == [[1, 2], [2, 1]]
+/// assert list.permutations([]) == [[]]
+/// ```
 pub fn permutations(items: List(a)) -> List(List(a)) {
   permute(items, [], [])
 }
@@ -628,8 +1203,18 @@ fn permute(items: List(a), prefix: List(a), acc: List(List(a))) -> List(List(a))
   }
 }
 
-// Visit combinations containing the head before those omitting it. Bound
-// the search by the remaining length to prune impossible branches early.
+/// Returns all `n`-element combinations of `items`, preserving input order.
+///
+/// Visits combinations including the head before those omitting it. Returns
+/// `[]` when `n < 0` or `n` exceeds the length of `items`, and `[[]]` when
+/// `n == 0`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.combinations([1, 2, 3], by: 2) == [[1, 2], [1, 3], [2, 3]]
+/// assert list.combinations([1, 2], by: 0) == [[]]
+/// ```
 pub fn combinations(items: List(a), by n: Int) -> List(List(a)) {
   case n < 0 { True -> [] False -> reverse(choose(items, length(items), n, [], [])) }
 }
@@ -647,6 +1232,14 @@ fn choose(items: List(a), left: Int, n: Int, prefix: List(a), acc: List(List(a))
   }
 }
 
+/// Returns every unordered pair `#(x, y)` with `x` appearing before `y` in
+/// `items`.
+///
+/// ```flint
+/// import flint/list
+///
+/// assert list.combination_pairs([1, 2, 3]) == [#(1, 2), #(1, 3), #(2, 3)]
+/// ```
 pub fn combination_pairs(items: List(a)) -> List(#(a, a)) {
   pairs_into(items, [])
 }
@@ -658,13 +1251,35 @@ fn pairs_into(items: List(a), acc: List(#(a, a))) -> List(#(a, a)) {
   }
 }
 
-// A partial Fisher-Yates shuffle samples positions uniformly without
-// replacement. Move the last live item into the chosen slot and shrink
-// the live prefix; the discarded slot never needs to be written again.
+/// Returns a uniformly random permutation of `items` using a Fisher-Yates
+/// shuffle backed by the OS random source.
+///
+/// ```flint
+/// import flint/int
+/// import flint/list
+///
+/// let shuffled = list.shuffle([1, 2, 3, 4])
+/// assert list.sort(shuffled, by: int.compare) == [1, 2, 3, 4]
+/// ```
 pub fn shuffle(items: List(a)) -> List(a) {
   sample(items, length(items))
 }
 
+/// Draws up to `n` elements uniformly at random without replacement from
+/// `items` using a partial Fisher-Yates shuffle.
+///
+/// Moves the last live item into the chosen slot and shrinks the live prefix
+/// so the discarded slot never needs to be written again. Returns `[]` when
+/// `n <= 0` or `items` is empty.
+///
+/// ```flint
+/// import flint/list
+///
+/// let picked = list.sample(from: [1, 2, 3, 4], up_to: 2)
+/// assert list.length(picked) == 2
+/// assert list.all(in: picked, satisfying: fn(x) { list.contains([1, 2, 3, 4], any: x) })
+/// assert list.sample(from: [1, 2], up_to: 0) == []
+/// ```
 pub fn sample(from items: List(a), up_to n: Int) -> List(a) {
   case items {
     [x, .._] if n > 0 -> {

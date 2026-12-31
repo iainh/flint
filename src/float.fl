@@ -1,21 +1,101 @@
+//// Operations on IEEE 754 binary64 floating-point numbers (`Float`).
+////
+//// Floating-point literals always include a decimal point (such as `1.0` or
+//// `3.0e-4`) and use dotted operators (`+.`, `-.`, `*.`, `/.`, `<.`, `<=.`,
+//// `>.`, `>=.`). Division by zero with `/.` yields `0.0`; use `divide` or
+//// `modulo` to get `Error(Nil)` instead.
+////
+//// ```flint
+//// import flint/float
+////
+//// assert float.parse("3.5") == Ok(3.5)
+//// assert float.round(2.5) == 3
+//// assert float.clamp(12.0, min: 0.0, max: 10.0) == 10.0
+//// ```
+
 import flint/order
 
+/// Parses a decimal floating-point string into a `Float`.
+///
+/// Returns `Error(Nil)` if `text` is not a valid finite floating-point
+/// literal.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.parse("3.14") == Ok(3.14)
+/// assert float.parse("-0.5") == Ok(-0.5)
+/// assert float.parse("abc") == Error(Nil)
+/// ```
 @no_suspend pub fn parse(text: String) -> Result(Float, Nil) {}
+
+/// Formats `value` as a decimal string.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.to_string(2.5) == "2.5"
+/// ```
 @no_suspend pub fn to_string(value: Float) -> String {}
+
+/// Generates a uniformly distributed random `Float` in `[0.0, 1.0)` using
+/// the OS random source.
+///
+/// ```flint
+/// import flint/float
+///
+/// let x = float.random()
+/// assert x >=. 0.0 && x <. 1.0
+/// ```
 @no_suspend pub fn random() -> Float {}
 
+/// Returns the larger of `a` and `b`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.max(1.5, 2.5) == 2.5
+/// ```
 @no_suspend pub fn max(a: Float, b: Float) -> Float {
   case a >. b { True -> a False -> b }
 }
 
+/// Returns the smaller of `a` and `b`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.min(1.5, 2.5) == 1.5
+/// ```
 @no_suspend pub fn min(a: Float, b: Float) -> Float {
   case a <. b { True -> a False -> b }
 }
 
+/// Restricts `value` to the inclusive range between `low` and `high`.
+///
+/// If `low > high`, the bounds are swapped before clamping.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.clamp(12.5, min: 0.0, max: 10.0) == 10.0
+/// assert float.clamp(-1.0, min: 0.0, max: 10.0) == 0.0
+/// assert float.clamp(5.0, min: 10.0, max: 0.0) == 5.0
+/// ```
 @no_suspend pub fn clamp(value: Float, min low: Float, max high: Float) -> Float {
   max(min(low, high), min(value, max(low, high)))
 }
 
+/// Compares `a` with `b`, returning `order.Lt`, `order.Eq` or `order.Gt`.
+///
+/// ```flint
+/// import flint/float
+/// import flint/order
+///
+/// assert float.compare(1.0, with: 2.0) == order.Lt
+/// assert float.compare(-0.0, with: 0.0) == order.Eq
+/// assert float.compare(2.0, with: 1.0) == order.Gt
+/// ```
 @no_suspend pub fn compare(a: Float, with b: Float) -> order.Order {
   case a <. b {
     True -> order.Lt
@@ -23,20 +103,73 @@ import flint/order
   }
 }
 
+/// Returns `True` when `|a - b| <= tolerance`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.loosely_equals(0.1 +. 0.2, with: 0.3, tolerating: 1.0e-9) == True
+/// assert float.loosely_equals(1.0, with: 2.0, tolerating: 0.5) == False
+/// ```
 @no_suspend pub fn loosely_equals(a: Float, with b: Float, tolerating tolerance: Float) -> Bool {
   absolute_value(a -. b) <=. tolerance
 }
 
+/// Compares `a` with `b`, returning `order.Eq` when `|a - b| <= tolerance`.
+///
+/// ```flint
+/// import flint/float
+/// import flint/order
+///
+/// assert float.loosely_compare(1.0, with: 1.05, tolerating: 0.1) == order.Eq
+/// assert float.loosely_compare(1.0, with: 2.0, tolerating: 0.1) == order.Lt
+/// ```
 @no_suspend pub fn loosely_compare(a: Float, with b: Float, tolerating tolerance: Float) -> order.Order {
   case loosely_equals(a, b, tolerance) { True -> order.Eq False -> compare(a, b) }
 }
 
+/// Returns the non-negative magnitude of `value`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.absolute_value(-3.5) == 3.5
+/// assert float.absolute_value(3.5) == 3.5
+/// ```
 @no_suspend pub fn absolute_value(value: Float) -> Float {
   case value <. 0.0 { True -> negate(value) False -> value }
 }
 
+/// Rounds `x` up towards positive infinity to the smallest integral `Float`
+/// not less than `x`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.ceiling(2.1) == 3.0
+/// assert float.ceiling(-2.1) == -2.0
+/// ```
 @no_suspend pub fn ceiling(x: Float) -> Float {}
+
+/// Rounds `x` down towards negative infinity to the largest integral `Float`
+/// not greater than `x`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.floor(2.9) == 2.0
+/// assert float.floor(-2.1) == -3.0
+/// ```
 @no_suspend pub fn floor(x: Float) -> Float { negate(ceiling(negate(x))) }
+
+/// Truncates `x` towards zero and returns the integer part as an `Int`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.truncate(2.9) == 2
+/// assert float.truncate(-2.9) == -2
+/// ```
 @no_suspend pub fn truncate(x: Float) -> Int {}
 
 // Test the fractional part instead of adding 0.5, which can itself round
@@ -48,13 +181,44 @@ import flint/order
   case x <. 0.0 { True -> negate(rounded) False -> rounded }
 }
 
+/// Rounds `x` to the nearest `Int`, rounding halfway cases away from zero.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.round(2.5) == 3
+/// assert float.round(-2.5) == -3
+/// assert float.round(2.4) == 2
+/// ```
 @no_suspend pub fn round(x: Float) -> Int { truncate(nearest(x)) }
 
 @no_suspend fn from_int(value: Int) -> Float {}
 @no_suspend fn do_power(base: Float, exponent: Float) -> Float {}
 @no_suspend fn do_log(value: Float) -> Float {}
+
+/// Computes `e^value` (the natural exponential function).
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.loosely_equals(float.exponential(0.0), with: 1.0, tolerating: 1.0e-12)
+/// ```
 @no_suspend pub fn exponential(value: Float) -> Float {}
 
+/// Rounds `x` to `precision` decimal places, rounding halfway cases away from
+/// zero.
+///
+/// Negative `precision` rounds to powers of 10 before the decimal point.
+/// Keeps intermediate scaling in `Float` so large integral values do not
+/// overflow `Int`; precision below `-308` returns `0.0` and above `308`
+/// returns `x`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.to_precision(2.345, 2) == 2.35
+/// assert float.to_precision(1234.0, -2) == 1200.0
+/// ```
 @no_suspend pub fn to_precision(x: Float, precision: Int) -> Float {
   // Keep the intermediate in Float: it may already be integral but too
   // large for Int. Beyond 308 decimal places the scale itself overflows.
@@ -76,6 +240,18 @@ import flint/order
   }
 }
 
+/// Raises `base` to `exponent`.
+///
+/// Returns `Error(Nil)` when `base == 0.0` with a negative exponent or when
+/// `base < 0.0` with a non-integer exponent.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.power(2.0, of: 3.0) == Ok(8.0)
+/// assert float.power(-2.0, of: 0.5) == Error(Nil)
+/// assert float.power(0.0, of: -1.0) == Error(Nil)
+/// ```
 @no_suspend pub fn power(base: Float, of exponent: Float) -> Result(Float, Nil) {
   // Reject division by zero and non-real results before calling pow.
   case base == 0.0 && exponent <. 0.0 || base <. 0.0 && ceiling(exponent) != exponent {
@@ -84,16 +260,54 @@ import flint/order
   }
 }
 
+/// Computes the square root of `value`, or returns `Error(Nil)` if
+/// `value < 0.0`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.square_root(9.0) == Ok(3.0)
+/// assert float.square_root(-1.0) == Error(Nil)
+/// ```
 @no_suspend pub fn square_root(value: Float) -> Result(Float, Nil) { power(value, 0.5) }
 
+/// Computes the natural logarithm (base `e`) of `value`, or returns
+/// `Error(Nil)` when `value <= 0.0`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.logarithm(1.0) == Ok(0.0)
+/// assert float.logarithm(0.0) == Error(Nil)
+/// assert float.logarithm(-2.0) == Error(Nil)
+/// ```
 @no_suspend pub fn logarithm(value: Float) -> Result(Float, Nil) {
   case value <=. 0.0 { True -> Error(Nil) False -> Ok(do_log(value)) }
 }
 
+/// Divides `value` by `divisor`, returning `Error(Nil)` when `divisor == 0.0`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.divide(9.0, by: 2.0) == Ok(4.5)
+/// assert float.divide(9.0, by: 0.0) == Error(Nil)
+/// ```
 @no_suspend pub fn divide(value: Float, by divisor: Float) -> Result(Float, Nil) {
   case divisor == 0.0 { True -> Error(Nil) False -> Ok(value /. divisor) }
 }
 
+/// Computes the floored floating-point remainder `value - floor(value / divisor) * divisor`.
+///
+/// Returns `Error(Nil)` when `divisor == 0.0`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.modulo(5.5, by: 2.0) == Ok(1.5)
+/// assert float.modulo(-1.0, by: 3.0) == Ok(2.0)
+/// assert float.modulo(1.0, by: 0.0) == Error(Nil)
+/// ```
 @no_suspend pub fn modulo(value: Float, by divisor: Float) -> Result(Float, Nil) {
   case divisor == 0.0 {
     True -> Error(Nil)
@@ -101,22 +315,82 @@ import flint/order
   }
 }
 
+/// Adds `a` and `b`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.add(1.5, 2.5) == 4.0
+/// ```
 @no_suspend pub fn add(a: Float, b: Float) -> Float { a +. b }
+
+/// Subtracts `b` from `a`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.subtract(5.0, 1.5) == 3.5
+/// ```
 @no_suspend pub fn subtract(a: Float, b: Float) -> Float { a -. b }
+
+/// Multiplies `a` and `b`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.multiply(2.5, 4.0) == 10.0
+/// ```
 @no_suspend pub fn multiply(a: Float, b: Float) -> Float { a *. b }
+
+/// Negates `value`.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.negate(2.5) == -2.5
+/// assert float.negate(-2.5) == 2.5
+/// ```
 @no_suspend pub fn negate(value: Float) -> Float { -1.0 *. value }
 
+/// Returns the sum of all floats in `numbers`, or `0.0` for an empty list.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.sum([1.5, 2.5, 3.0]) == 7.0
+/// assert float.sum([]) == 0.0
+/// ```
 @no_suspend pub fn sum(numbers: List(Float)) -> Float { sum_loop(numbers, 0.0) }
 
 @no_suspend fn sum_loop(numbers: List(Float), acc: Float) -> Float {
   case numbers { [] -> acc [x, ..xs] -> sum_loop(xs, acc +. x) }
 }
 
+/// Returns the product of all floats in `numbers`, or `1.0` for an empty list.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.product([2.0, 3.0, 0.5]) == 3.0
+/// assert float.product([]) == 1.0
+/// ```
 @no_suspend pub fn product(numbers: List(Float)) -> Float { product_loop(numbers, 1.0) }
 
 @no_suspend fn product_loop(numbers: List(Float), acc: Float) -> Float {
   case numbers { [] -> acc [x, ..xs] -> product_loop(xs, acc *. x) }
 }
 
-// The self-hosted parser stores binary64 literals as one Core word.
+/// Parses a Flint floating-point literal (including `_` digit separators)
+/// into its IEEE 754 binary64 bit pattern as an `Int`.
+///
+/// The self-hosted parser stores binary64 literals as one Core word. Returns
+/// `Error(Nil)` if `text` is malformed or non-finite.
+///
+/// ```flint
+/// import flint/float
+///
+/// assert float.literal_bits("0.0") == Ok(0)
+/// assert float.literal_bits("1.0") == Ok(4607182418800017408)
+/// assert float.literal_bits("bad") == Error(Nil)
+/// ```
 @no_suspend pub fn literal_bits(text: String) -> Result(Int, Nil) {}

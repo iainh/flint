@@ -1,0 +1,76 @@
+//// Standard input, standard output and standard error operations.
+////
+//// These functions are compiler intrinsics available in both native builds
+//// and the Core interpreter. In programs that import `flint/task` or build
+//// a C library with `--lib`, standard I/O can block a CPU worker, so callers
+//// must run on the native thread (`@native_only`).
+////
+//// ```flint
+//// import flint/io
+////
+//// io.println("Hello, world!")
+//// io.println_int(42)
+//// ```
+
+/// Reads one line from standard input without its trailing `\n` or `\r\n`.
+///
+/// Returns `Error` on end of input or invalid UTF-8. For raw bytes without
+/// UTF-8 validation, use `bytes.read_stdin` or `bytes.read_stdin_part`.
+///
+/// ```flint no_run
+/// import flint/io
+///
+/// case io.read_line() {
+///   Ok(line) -> io.println(line)
+///   Error(_) -> io.println_error("No input")
+/// }
+/// ```
+pub fn read_line() -> Result(String, String) {}
+
+/// Writes `text` to standard output without a trailing newline.
+///
+/// ```flint
+/// import flint/io
+///
+/// io.print("hello")
+/// io.println(", world")
+/// ```
+pub fn print(text: String) -> Nil {}
+
+/// Writes `text` followed by a newline to standard output.
+///
+/// ```flint
+/// import flint/io
+///
+/// io.println("Hello, world!")
+/// ```
+pub fn println(text: String) -> Nil {}
+
+/// Writes `text` to standard error without a trailing newline.
+///
+/// ```flint
+/// import flint/io
+///
+/// io.print_error("warning: ")
+/// io.println_error("missing value")
+/// ```
+pub fn print_error(text: String) -> Nil {}
+
+/// Writes `text` followed by a newline to standard error.
+///
+/// ```flint
+/// import flint/io
+///
+/// io.println_error("Could not open file")
+/// ```
+pub fn println_error(text: String) -> Nil {}
+
+/// Writes a signed decimal integer followed by a newline to standard output.
+///
+/// ```flint
+/// import flint/io
+///
+/// io.println_int(42)
+/// io.println_int(-7)
+/// ```
+pub fn println_int(value: Int) -> Nil {}

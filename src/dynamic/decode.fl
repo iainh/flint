@@ -1,18 +1,47 @@
+//// Composable decoders for turning `flint/dynamic.Dynamic` values into
+//// strongly typed Flint data.
+////
+//// Decoders accumulate all independent field errors in one pass by supplying
+//// a typed placeholder on failure; only `run` decides whether the final
+//// value is safe to return.
+////
+//// ```flint
+//// import flint/dynamic
+//// import flint/dynamic/decode
+////
+//// let raw = dynamic.properties([
+////   #(dynamic.string("name"), dynamic.string("Ada")),
+////   #(dynamic.string("score"), dynamic.int(98)),
+//// ])
+//// let decoder = {
+////   use name <- decode.field("name", decode.string)
+////   use score <- decode.field("score", decode.int)
+////   decode.success(#(name, score))
+//// }
+//// assert decode.run(raw, decoder) == Ok(#("Ada", 98))
+//// ```
+
 import flint/dict
 import flint/dynamic
 import flint/int
 import flint/list
 import flint/option.{type Option, None, Some}
 
+/// Alias for `flint/dynamic.Dynamic`.
 pub type Dynamic = dynamic.Dynamic
 
+/// Describes one type or lookup mismatch encountered while decoding.
 pub type DecodeError {
+  /// The expected type or field name, the actual classified type found, and
+  /// the path of keys or indices leading to the failure.
   DecodeError(expected: String, found: String, path: List(String))
 }
 
-// A failed decode still supplies a typed placeholder when it can. This lets
-// field continuations check independent siblings and report all their errors.
-// Only run decides whether the final value is safe to return.
+/// An opaque decoder that validates and converts a `Dynamic` value into `a`.
+///
+/// A failed decode still supplies a typed placeholder when it can so field
+/// continuations can check independent siblings and report all their errors.
+/// Only `run` decides whether the final value is safe to return.
 pub opaque type Decoder(a) {
   Decoder(fn(Dynamic, Mode) -> #(Option(a), List(DecodeError)))
 }
@@ -26,6 +55,16 @@ fn apply(decoder: Decoder(a), data: Dynamic, mode: Mode) -> #(Option(a), List(De
   case decoder { Decoder(read) -> read(data, mode) }
 }
 
+/// Runs `decoder` on `data`, returning `Ok(value)` if no errors occurred or
+/// `Error(errors)` with every collected `DecodeError`.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// assert decode.run(dynamic.int(42), decode.int) == Ok(42)
+/// assert decode.run(dynamic.string("x"), decode.int) == Error([decode.DecodeError("Int", "String", [])])
+/// ```
 pub fn run(data: Dynamic, decoder: Decoder(a)) -> Result(a, List(DecodeError)) {
   case apply(decoder, data, Decode) {
     #(Some(value), []) -> Ok(value)
@@ -33,15 +72,78 @@ pub fn run(data: Dynamic, decoder: Decoder(a)) -> Result(a, List(DecodeError)) {
   }
 }
 
+/// Constructs a single-item `DecodeError` list reporting that `name` was
+/// expected where `data` was found.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// assert decode.decode_error(expected: "Int", found: dynamic.bool(True))
+///   == [decode.DecodeError("Int", "Bool", [])]
+/// ```
 pub fn decode_error(expected name: String, found data: Dynamic) -> List(DecodeError) {
   [DecodeError(name, dynamic.classify(data), [])]
 }
 
+/// Decodes a `Dynamic` `Int` (`DInt`).
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// assert decode.run(dynamic.int(7), decode.int) == Ok(7)
+/// ```
 pub const int: Decoder(Int) = Decoder(read_int)
+
+/// Decodes a `Dynamic` `String` (`DString`).
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// assert decode.run(dynamic.string("hi"), decode.string) == Ok("hi")
+/// ```
 pub const string: Decoder(String) = Decoder(read_string)
+
+/// Decodes a `Dynamic` `Bool` (`DBool`).
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// assert decode.run(dynamic.bool(True), decode.bool) == Ok(True)
+/// ```
 pub const bool: Decoder(Bool) = Decoder(read_bool)
+
+/// Decodes a `Dynamic` `Float` (`DFloat`).
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// assert decode.run(dynamic.float(2.5), decode.float) == Ok(2.5)
+/// ```
 pub const float: Decoder(Float) = Decoder(read_float)
+
+/// Decodes a `Dynamic` `BitArray` (`DBits`).
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// assert decode.run(dynamic.bit_array(<<1, 2>>), decode.bit_array) == Ok(<<1, 2>>)
+/// ```
 pub const bit_array: Decoder(BitArray) = Decoder(read_bits)
+
+/// Accepts any `Dynamic` value without inspecting or converting it.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// assert decode.run(dynamic.int(1), decode.dynamic) == Ok(dynamic.int(1))
+/// ```
 pub const dynamic: Decoder(Dynamic) = Decoder(read_dynamic)
 
 fn read_int(data: Dynamic, _: Mode) -> #(Option(Int), List(DecodeError)) {
@@ -81,14 +183,48 @@ fn read_bits(data: Dynamic, _: Mode) -> #(Option(BitArray), List(DecodeError)) {
 
 fn read_dynamic(data: Dynamic, _: Mode) -> #(Option(Dynamic), List(DecodeError)) { #(Some(data), []) }
 
+/// Returns a decoder that ignores its input and always succeeds with `value`.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// assert decode.run(dynamic.nil(), decode.success("ok")) == Ok("ok")
+/// ```
 pub fn success(value: a) -> Decoder(a) {
   Decoder(fn(_, _) { #(Some(value), []) })
 }
 
+/// Returns a decoder that always fails reporting `expected: name`, supplying
+/// `placeholder` to downstream field continuations.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// assert decode.run(dynamic.int(1), decode.failure("", expected: "Name"))
+///   == Error([decode.DecodeError("Name", "Int", [])])
+/// ```
 pub fn failure(placeholder: a, expected name: String) -> Decoder(a) {
   Decoder(fn(data, _) { #(Some(placeholder), decode_error(name, data)) })
 }
 
+/// Builds a primitive decoder named `name` from a function that returns
+/// `Ok(value)` on success or `Error(placeholder)` on mismatch.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let positive = decode.new_primitive_decoder("PositiveInt", fn(data) {
+///   case data {
+///     dynamic.DInt(n) if n > 0 -> Ok(n)
+///     _ -> Error(0)
+///   }
+/// })
+/// assert decode.run(dynamic.int(5), positive) == Ok(5)
+/// assert decode.run(dynamic.int(0), positive) == Error([decode.DecodeError("PositiveInt", "Int", [])])
+/// ```
 pub fn new_primitive_decoder(name: String, read: fn(Dynamic) -> Result(a, a)) -> Decoder(a) {
   Decoder(fn(data, _) {
     case read(data) {
@@ -98,6 +234,17 @@ pub fn new_primitive_decoder(name: String, read: fn(Dynamic) -> Result(a, a)) ->
   })
 }
 
+/// Decodes `dynamic.nil()` as `option.None`, and any other value with `inner`
+/// wrapped in `option.Some`.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+/// import flint/option.{None, Some}
+///
+/// assert decode.run(dynamic.nil(), decode.optional(decode.int)) == Ok(None)
+/// assert decode.run(dynamic.int(3), decode.optional(decode.int)) == Ok(Some(3))
+/// ```
 pub fn optional(inner: Decoder(a)) -> Decoder(Option(a)) {
   Decoder(fn(data, mode) {
     case data {
@@ -110,6 +257,16 @@ pub fn optional(inner: Decoder(a)) -> Decoder(Option(a)) {
   })
 }
 
+/// Transforms the decoded value of `decoder` with `transform`, preserving any
+/// collected errors.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let doubled = decode.map(decode.int, fn(n) { n * 2 })
+/// assert decode.run(dynamic.int(21), doubled) == Ok(42)
+/// ```
 pub fn map(decoder: Decoder(a), transform: fn(a) -> b) -> Decoder(b) {
   Decoder(fn(data, mode) {
     let #(value, errors) = apply(decoder, data, mode)
@@ -117,6 +274,18 @@ pub fn map(decoder: Decoder(a), transform: fn(a) -> b) -> Decoder(b) {
   })
 }
 
+/// Rewrites the list of `DecodeError`s produced by `decoder` using `transform`.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+/// import flint/list
+///
+/// let renamed = decode.map_errors(decode.int, fn(errs) {
+///   list.map(errs, fn(e) { decode.DecodeError("Age", e.found, e.path) })
+/// })
+/// assert decode.run(dynamic.string("x"), renamed) == Error([decode.DecodeError("Age", "String", [])])
+/// ```
 pub fn map_errors(decoder: Decoder(a), transform: fn(List(DecodeError)) -> List(DecodeError)) -> Decoder(a) {
   Decoder(fn(data, mode) {
     let #(value, errors) = apply(decoder, data, mode)
@@ -124,6 +293,16 @@ pub fn map_errors(decoder: Decoder(a), transform: fn(List(DecodeError)) -> List(
   })
 }
 
+/// Replaces any errors from `decoder` with a single `DecodeError` expecting
+/// `name` at the current value.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let d = decode.collapse_errors(decode.int, "UserId")
+/// assert decode.run(dynamic.bool(False), d) == Error([decode.DecodeError("UserId", "Bool", [])])
+/// ```
 pub fn collapse_errors(decoder: Decoder(a), name: String) -> Decoder(a) {
   Decoder(fn(data, mode) {
     let #(value, errors) = apply(decoder, data, mode)
@@ -134,8 +313,27 @@ pub fn collapse_errors(decoder: Decoder(a), name: String) -> Decoder(a) {
   })
 }
 
-// Unlike independent fields, next depends on the first result. If it was a
-// placeholder, keep the original errors rather than reporting cascades.
+/// Runs `decoder`, then chooses a follow-up decoder with `next` based on the
+/// first result.
+///
+/// Unlike independent fields, `next` depends on the first result. If the
+/// first decoder failed and supplied a placeholder, keeps the original errors
+/// rather than reporting cascading errors from `next`.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let non_empty = decode.then(decode.string, fn(s) {
+///   case s {
+///     "" -> decode.failure("", expected: "NonEmptyString")
+///     _ -> decode.success(s)
+///   }
+/// })
+/// assert decode.run(dynamic.string("ok"), non_empty) == Ok("ok")
+/// assert decode.run(dynamic.string(""), non_empty)
+///   == Error([decode.DecodeError("NonEmptyString", "String", [])])
+/// ```
 pub fn then(decoder: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
   Decoder(fn(data, mode) {
     case apply(decoder, data, mode) {
@@ -148,6 +346,20 @@ pub fn then(decoder: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
   })
 }
 
+/// Tries `first`, then each decoder in `alternatives` in order until one
+/// succeeds.
+///
+/// If every decoder fails, returns the placeholder and errors from `first`.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+/// import flint/int
+///
+/// let text = decode.one_of(decode.string, or: [decode.map(decode.int, int.to_string)])
+/// assert decode.run(dynamic.string("hi"), text) == Ok("hi")
+/// assert decode.run(dynamic.int(42), text) == Ok("42")
+/// ```
 pub fn one_of(first: Decoder(a), or alternatives: List(Decoder(a))) -> Decoder(a) {
   Decoder(fn(data, mode) {
     let #(value, errors) = apply(first, data, mode)
@@ -169,7 +381,16 @@ fn try_others(data: Dynamic, mode: Mode, choices: List(Decoder(a)), original: #(
   }
 }
 
-// Build the next layer only when the decoder actually reaches it.
+/// Defers constructing a recursive decoder until data actually reaches that
+/// layer.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let d = decode.recursive(fn() { decode.int })
+/// assert decode.run(dynamic.int(9), d) == Ok(9)
+/// ```
 pub fn recursive(inner: fn() -> Decoder(a)) -> Decoder(a) {
   Decoder(fn(data, mode) {
     case mode {
@@ -217,10 +438,35 @@ fn position(items: List(Dynamic), index: Result(Int, Nil)) -> Lookup {
   }
 }
 
+/// Navigates along string `path` segments and runs `inner` on the target value.
+///
+/// Each segment names a string key in a dictionary or a zero-based integer
+/// index in a list or array. Any error is prefixed with the traversed path.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let data = dynamic.properties([#(dynamic.string("nums"), dynamic.list([dynamic.int(10), dynamic.int(20)]))])
+/// assert decode.run(data, decode.at(["nums", "1"], decode.int)) == Ok(20)
+/// ```
 pub fn at(path: List(String), inner: Decoder(a)) -> Decoder(a) {
   Decoder(fn(data, mode) { walk(data, path, inner, None, mode) })
 }
 
+/// Navigates along `path` and runs `inner`, returning `default` if any
+/// segment along `path` is missing.
+///
+/// A present value that fails `inner` still fails rather than falling back to
+/// `default`, and a non-container along `path` fails at that container.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let empty = dynamic.properties([])
+/// assert decode.run(empty, decode.optionally_at(["host"], "localhost", decode.string)) == Ok("localhost")
+/// ```
 pub fn optionally_at(path: List(String), default: a, inner: Decoder(a)) -> Decoder(a) {
   Decoder(fn(data, mode) { walk(data, path, inner, Some(default), mode) })
 }
@@ -255,14 +501,64 @@ fn placeholder(inner: Decoder(a), mode: Mode) -> Option(a) {
   value
 }
 
+/// Decodes field `key` with `inner` and passes the result (or a placeholder
+/// on failure) to `next`, combining errors from both.
+///
+/// Pairs with `use` to decode records while collecting errors from every
+/// field in one pass.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let raw = dynamic.properties([#(dynamic.string("id"), dynamic.int(7))])
+/// let d = {
+///   use id <- decode.field("id", decode.int)
+///   decode.success(id)
+/// }
+/// assert decode.run(raw, d) == Ok(7)
+/// ```
 pub fn field(key: String, inner: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
   subfield([key], inner, next)
 }
 
+/// Decodes a nested field at `path` with `inner` and continues with `next`,
+/// accumulating errors from both.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let raw = dynamic.properties([
+///   #(dynamic.string("user"), dynamic.properties([#(dynamic.string("name"), dynamic.string("Ada"))])),
+/// ])
+/// let d = {
+///   use name <- decode.subfield(["user", "name"], decode.string)
+///   decode.success(name)
+/// }
+/// assert decode.run(raw, d) == Ok("Ada")
+/// ```
 pub fn subfield(path: List(String), inner: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
   continue_fields(at(path, inner), next)
 }
 
+/// Decodes field `key` with `inner`, falling back to `default` when `key` is
+/// absent, and continues with `next`.
+///
+/// A present field with an invalid type still produces an error rather than
+/// using `default`.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let raw = dynamic.properties([])
+/// let d = {
+///   use port <- decode.optional_field("port", 8080, decode.int)
+///   decode.success(port)
+/// }
+/// assert decode.run(raw, d) == Ok(8080)
+/// ```
 pub fn optional_field(key: String, default: a, inner: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
   continue_fields(optionally_at([key], default, inner), next)
 }
@@ -279,8 +575,19 @@ fn continue_fields(first: Decoder(a), next: fn(a) -> Decoder(b)) -> Decoder(b) {
   })
 }
 
-// Collections stop at the first bad entry. Discard any partial output and
-// preserve all the errors from that entry under its index or key.
+/// Decodes a dynamic list (`DList`) or array (`DArray`) by running `inner` on
+/// each element in order.
+///
+/// Stops at the first invalid element, discarding partial output and
+/// prefixing all errors from that element with its zero-based index.
+///
+/// ```flint
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let raw = dynamic.list([dynamic.int(1), dynamic.int(2)])
+/// assert decode.run(raw, decode.list(of: decode.int)) == Ok([1, 2])
+/// ```
 pub fn list(of inner: Decoder(a)) -> Decoder(List(a)) {
   Decoder(fn(data, _) {
     case data {
@@ -301,6 +608,21 @@ fn elements(items: List(Dynamic), inner: Decoder(a), index: Int, acc: List(a)) -
   }
 }
 
+/// Decodes a dynamic dictionary (`DDict`), validating every key with `key`
+/// and every value with `value`.
+///
+/// Stops at the first invalid entry, prefixing key errors with `"keys"` and
+/// value errors with the offending key.
+///
+/// ```flint
+/// import flint/dict
+/// import flint/dynamic
+/// import flint/dynamic/decode
+///
+/// let raw = dynamic.properties([#(dynamic.string("a"), dynamic.int(1))])
+/// let assert Ok(parsed) = decode.run(raw, decode.dict(decode.string, decode.int))
+/// assert dict.get(parsed, "a") == Ok(1)
+/// ```
 pub fn dict(key: Decoder(k), value: Decoder(v)) -> Decoder(Dict(k, v)) {
   Decoder(fn(data, _) {
     case data {

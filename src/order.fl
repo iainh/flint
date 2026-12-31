@@ -1,18 +1,62 @@
+//// Ordering results and comparator combinators.
+////
+//// Comparisons across the standard library (such as `int.compare`,
+//// `float.compare`, `string.compare` and `bit_array.compare`) return an
+//// `Order` value.
+////
+//// ```flint
+//// import flint/int
+//// import flint/order
+////
+//// let by_desc = order.reverse(int.compare)
+//// assert by_desc(1, 2) == order.Gt
+//// ```
+
+/// The result of comparing two ordered values.
 pub type Order {
+  /// The first value is less than the second.
   Lt
+  /// Both values are equal under the ordering.
   Eq
+  /// The first value is greater than the second.
   Gt
 }
 
+/// Inverts an ordering, swapping `Lt` and `Gt` while keeping `Eq`.
+///
+/// ```flint
+/// import flint/order
+///
+/// assert order.negate(order.Lt) == order.Gt
+/// assert order.negate(order.Eq) == order.Eq
+/// assert order.negate(order.Gt) == order.Lt
+/// ```
 @no_suspend pub fn negate(order: Order) -> Order {
   case order { Lt -> Gt Eq -> Eq Gt -> Lt }
 }
 
+/// Converts an `Order` to `-1` (`Lt`), `0` (`Eq`) or `1` (`Gt`).
+///
+/// ```flint
+/// import flint/order
+///
+/// assert order.to_int(order.Lt) == -1
+/// assert order.to_int(order.Eq) == 0
+/// assert order.to_int(order.Gt) == 1
+/// ```
 @no_suspend pub fn to_int(order: Order) -> Int {
   case order { Lt -> -1 Eq -> 0 Gt -> 1 }
 }
 
-// Order the outcomes themselves as Lt < Eq < Gt, independent of tag layout.
+/// Compares two `Order` values using `Lt < Eq < Gt`, independent of tag layout.
+///
+/// ```flint
+/// import flint/order
+///
+/// assert order.compare(order.Lt, with: order.Eq) == order.Lt
+/// assert order.compare(order.Eq, with: order.Eq) == order.Eq
+/// assert order.compare(order.Gt, with: order.Lt) == order.Gt
+/// ```
 @no_suspend pub fn compare(a: Order, with b: Order) -> Order {
   case a == b {
     True -> Eq
@@ -20,16 +64,52 @@ pub type Order {
   }
 }
 
-// Swap the arguments rather than negating the result: the comparator can
-// observe argument order, and is retained by the returned closure.
+/// Returns a comparator that orders values in the opposite direction.
+///
+/// Swaps the arguments rather than negating the result: the comparator can
+/// observe argument order, and is retained by the returned closure.
+///
+/// ```flint
+/// import flint/int
+/// import flint/order
+///
+/// let descending = order.reverse(int.compare)
+/// assert descending(1, 5) == order.Gt
+/// assert descending(5, 5) == order.Eq
+/// assert descending(5, 1) == order.Lt
+/// ```
 pub fn reverse(orderer: fn(a, a) -> Order) -> fn(a, a) -> Order {
   fn(x, y) { orderer(y, x) }
 }
 
+/// Returns `other` when `order` is `Eq`, otherwise returns `order`.
+///
+/// Useful for lexicographic comparisons over multiple fields. Both arguments
+/// are evaluated before the call; use `lazy_break_tie` to avoid computing the
+/// secondary comparison when `order` is already decided.
+///
+/// ```flint
+/// import flint/order
+///
+/// assert order.break_tie(in: order.Eq, with: order.Gt) == order.Gt
+/// assert order.break_tie(in: order.Lt, with: order.Gt) == order.Lt
+/// ```
 @no_suspend pub fn break_tie(in order: Order, with other: Order) -> Order {
   case order { Eq -> other _ -> order }
 }
 
+/// Calls `comparison` when `order` is `Eq`, otherwise returns `order` without
+/// calling `comparison`.
+///
+/// ```flint
+/// import flint/int
+/// import flint/order
+///
+/// let result =
+///   int.compare(1, 1)
+///   |> order.lazy_break_tie(with: fn() { int.compare(2, 5) })
+/// assert result == order.Lt
+/// ```
 pub fn lazy_break_tie(in order: Order, @noescape with comparison: fn() -> Order) -> Order {
   case order { Eq -> comparison() _ -> order }
 }

@@ -1,29 +1,157 @@
-// These are ordinary functions: both operands are evaluated before the
-// call. Use && or || directly when the right operand must short-circuit.
+//// Boolean operations and conditional guards.
+////
+//// Unlike `&&` and `||`, the binary functions here (`and`, `or`, `nor`,
+//// `nand`, `exclusive_or` and `exclusive_nor`) are ordinary functions, so
+//// both arguments are evaluated before the call. Use `&&` or `||` directly
+//// when the right operand must short-circuit.
+////
+//// ```flint
+//// import flint/bool
+////
+//// assert bool.and(True, False) == False
+//// assert bool.to_string(True) == "True"
+//// ```
+
+/// Returns `True` when both `a` and `b` are `True`.
+///
+/// Both operands are evaluated before the call. Use `&&` when `b` must
+/// short-circuit.
+///
+/// ```flint
+/// import flint/bool
+///
+/// assert bool.and(True, True) == True
+/// assert bool.and(True, False) == False
+/// assert bool.and(False, False) == False
+/// ```
 @no_suspend pub fn and(a: Bool, b: Bool) -> Bool { a && b }
 
+/// Returns `True` when at least one of `a` or `b` is `True`.
+///
+/// Both operands are evaluated before the call. Use `||` when `b` must
+/// short-circuit.
+///
+/// ```flint
+/// import flint/bool
+///
+/// assert bool.or(True, False) == True
+/// assert bool.or(False, True) == True
+/// assert bool.or(False, False) == False
+/// ```
 @no_suspend pub fn or(a: Bool, b: Bool) -> Bool { a || b }
 
+/// Returns the logical negation of `value`.
+///
+/// ```flint
+/// import flint/bool
+///
+/// assert bool.negate(True) == False
+/// assert bool.negate(False) == True
+/// ```
 @no_suspend pub fn negate(value: Bool) -> Bool { !value }
 
+/// Returns `True` only when both `a` and `b` are `False`.
+///
+/// Both operands are evaluated before the call.
+///
+/// ```flint
+/// import flint/bool
+///
+/// assert bool.nor(False, False) == True
+/// assert bool.nor(True, False) == False
+/// assert bool.nor(True, True) == False
+/// ```
 @no_suspend pub fn nor(a: Bool, b: Bool) -> Bool { !(a || b) }
 
+/// Returns `False` only when both `a` and `b` are `True`.
+///
+/// Both operands are evaluated before the call.
+///
+/// ```flint
+/// import flint/bool
+///
+/// assert bool.nand(True, True) == False
+/// assert bool.nand(True, False) == True
+/// assert bool.nand(False, False) == True
+/// ```
 @no_suspend pub fn nand(a: Bool, b: Bool) -> Bool { !(a && b) }
 
+/// Returns `True` when `a` and `b` have different values.
+///
+/// Both operands are evaluated before the call.
+///
+/// ```flint
+/// import flint/bool
+///
+/// assert bool.exclusive_or(True, False) == True
+/// assert bool.exclusive_or(False, True) == True
+/// assert bool.exclusive_or(True, True) == False
+/// assert bool.exclusive_or(False, False) == False
+/// ```
 @no_suspend pub fn exclusive_or(a: Bool, b: Bool) -> Bool { a != b }
 
+/// Returns `True` when `a` and `b` have the same value.
+///
+/// Both operands are evaluated before the call.
+///
+/// ```flint
+/// import flint/bool
+///
+/// assert bool.exclusive_nor(True, True) == True
+/// assert bool.exclusive_nor(False, False) == True
+/// assert bool.exclusive_nor(True, False) == False
+/// ```
 @no_suspend pub fn exclusive_nor(a: Bool, b: Bool) -> Bool { a == b }
 
+/// Formats a boolean as `"True"` or `"False"`.
+///
+/// ```flint
+/// import flint/bool
+///
+/// assert bool.to_string(True) == "True"
+/// assert bool.to_string(False) == "False"
+/// ```
 @no_suspend pub fn to_string(value: Bool) -> String {
   case value { True -> "True" False -> "False" }
 }
 
-// guard delays only the alternative; lazy_guard delays both branches and
-// calls exactly one. The last parameter can be supplied by a use block.
+/// Returns `consequence` when `requirement` is `True`, otherwise calls
+/// `alternative` and returns its result.
+///
+/// `guard` delays only the `alternative` branch; `consequence` is evaluated
+/// eagerly. Because `alternative` is the final parameter, it pairs with `use`
+/// for early returns.
+///
+/// ```flint
+/// import flint/bool
+///
+/// let check = fn(n: Int) -> String {
+///   use <- bool.guard(when: n < 0, return: "negative")
+///   "non-negative"
+/// }
+/// assert check(-3) == "negative"
+/// assert check(0) == "non-negative"
+/// ```
 pub fn guard(when requirement: Bool, return consequence: a, @noescape otherwise alternative: fn() -> a) -> a {
   case requirement { True -> consequence False -> alternative() }
 }
 
+/// Calls `consequence` when `requirement` is `True`, otherwise calls
+/// `alternative`.
+///
+/// Unlike `guard`, `lazy_guard` delays both branches and invokes exactly one.
+/// The final parameter can be supplied by a `use` block.
+///
+/// ```flint
+/// import flint/bool
+///
+/// let label = fn(empty: Bool) -> String {
+///   use <- bool.lazy_guard(when: empty, return: fn() { "none" })
+///   "some"
+/// }
+/// assert label(True) == "none"
+/// assert label(False) == "some"
+/// ```
 pub fn lazy_guard(when requirement: Bool, @noescape return consequence: fn() -> a, @noescape otherwise alternative: fn() -> a) -> a {
   case requirement { True -> consequence() False -> alternative() }
 }

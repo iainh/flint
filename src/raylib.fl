@@ -1,13 +1,77 @@
-// Keep the window and its frame loop on the native main thread.
+//// Minimal raylib 5.5 adapter for an eight-column by six-row interactive tile
+//// grid.
+////
+//// Keep the window and its frame loop on the native main thread
+//// (`@native_only @no_suspend`). Requires `[c.raylib]` with
+//// `headers = ["raylib.h"]` and `link = ["raylib"]` in `flint.toml`.
+////
+//// ```flint no_run
+//// import flint/array
+//// import raylib
+////
+//// case raylib.ray_open() {
+////   False -> Nil
+////   True -> {
+////     let pixels = array.new(48, 0)
+////     raylib.ray_draw(pixels, 0)
+////     let _ = raylib.ray_poll()
+////     raylib.ray_close()
+////   }
+//// }
+//// ```
+
+/// Opens the raylib tile window on the native main thread.
+///
+/// Returns `True` if the window opened successfully, or `False` otherwise.
+/// Pair a `True` result with `ray_close`.
+///
+/// ```flint no_run
+/// import raylib
+///
+/// case raylib.ray_open() {
+///   True -> raylib.ray_close()
+///   False -> Nil
+/// }
+/// ```
 @native_only @no_suspend
 pub fn ray_open() -> Bool {}
 
-// Poll once per frame: close (-3), undo (-2), idle (-1), or a row-major tile.
+/// Polls input once per frame.
+///
+/// Returns `-3` to close the window (Escape or window close), `-2` for undo
+/// (`U`), `-1` when idle, or `0` through `47` for a clicked row-major tile
+/// index on the 8×6 grid.
+///
+/// ```flint no_run
+/// import raylib
+///
+/// let event = raylib.ray_poll()
+/// assert event >= -3 && event <= 47
+/// ```
 @native_only @no_suspend
 pub fn ray_poll() -> Int {}
 
+/// Draws one frame from `pixels` (a 48-element row-major colour array) and
+/// displays the current undo `depth`.
+///
+/// Borrows the contiguous array buffer while drawing without copying.
+///
+/// ```flint no_run
+/// import flint/array
+/// import raylib
+///
+/// let board = array.new(48, 0)
+/// raylib.ray_draw(board, 0)
+/// ```
 @native_only @no_suspend
 pub fn ray_draw(pixels: Array(Int), depth: Int) -> Nil {}
 
+/// Closes the raylib window opened by `ray_open`.
+///
+/// ```flint no_run
+/// import raylib
+///
+/// raylib.ray_close()
+/// ```
 @native_only @no_suspend
 pub fn ray_close() -> Nil {}

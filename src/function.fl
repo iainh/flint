@@ -1,3 +1,21 @@
-// Pass a value through unchanged, for example when a higher-order function
-// expects a projection but the input already has the desired shape.
+//// General-purpose function combinators.
+////
+//// ```flint
+//// import flint/function
+////
+//// assert function.identity(42) == 42
+//// ```
+
+/// Returns `x` unchanged.
+///
+/// Useful when a higher-order function expects a projection or transform,
+/// and the input already has the desired shape.
+///
+/// ```flint
+/// import flint/function
+/// import flint/list
+///
+/// assert function.identity("flint") == "flint"
+/// assert list.map([1, 2, 3], function.identity) == [1, 2, 3]
+/// ```
 @no_suspend pub fn identity(x: a) -> a { x }

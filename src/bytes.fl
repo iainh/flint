@@ -1,52 +1,235 @@
-// Bytes can hold arbitrary octets. Only to_string requires valid UTF-8.
-pub type Bytes { RawBytes(Int) }
-// Unicode scalar value and the byte offset immediately after it.
-pub type Rune { Rune(Int, Int) }
+//// Immutable byte buffers for binary I/O, UTF-8 decoding and ASCII scanning.
+////
+//// Unlike `String`, a `Bytes` value can hold arbitrary octets including NUL
+//// bytes and invalid UTF-8 sequences. Only `to_string` requires valid UTF-8.
+////
+//// ```flint
+//// import flint/bytes
+////
+//// let data = bytes.from_string("Aé")
+//// assert bytes.length(data) == 3
+//// assert bytes.get(data, 0) == Ok(65)
+//// assert bytes.to_string(data) == Ok("Aé")
+//// ```
 
-// Read exactly count bytes from the same stream as io.read_line. Counts
-// outside 0 through 16 MiB, short input and read errors return Error(Nil).
+/// An immutable buffer of raw octets (0 through 255).
+///
+/// Only `to_string` requires valid UTF-8; all other operations treat the
+/// contents as raw bytes.
+pub type Bytes { RawBytes(Int) }
+
+/// One decoded Unicode scalar value and the byte offset immediately after it.
+pub type Rune {
+  /// Holds the Unicode scalar code point and the next byte offset in the buffer.
+  Rune(Int, Int)
+}
+
+/// Reads exactly `count` bytes from standard input, sharing the stream with
+/// `io.read_line`.
+///
+/// Counts outside `0` through `16_777_216` (16 MiB), short input before EOF
+/// and read errors return `Error(Nil)`.
+///
+/// ```flint no_run
+/// import flint/bytes
+///
+/// let size = case bytes.read_stdin(4) {
+///   Ok(chunk) -> bytes.length(chunk)
+///   Error(_) -> 0
+/// }
+/// assert size == 0 || size == 4
+/// ```
 @native_only @no_suspend
 pub fn read_stdin(count: Int) -> Result(Bytes, Nil) {}
 
-// Extend prefix to limit bytes (at most 16 MiB), stopping after LF in
-// line mode. With wait=False, return a short prefix rather than waiting.
-// Requires exclusive use of stdin. EOF before completion returns Error(Nil).
+/// Extends `prefix` from standard input up to `limit` bytes (at most 16 MiB).
+///
+/// In `line: True` mode, reading stops immediately after `\n` (LF). With
+/// `wait: False`, returns a short prefix instead of blocking when no more
+/// bytes are immediately available. Requires exclusive use of stdin; EOF
+/// before completion returns `Error(Nil)`.
+///
+/// ```flint no_run
+/// import flint/bytes
+///
+/// let empty = bytes.from_string("")
+/// let size = case bytes.read_stdin_part(empty, 4096, True, True) {
+///   Ok(chunk) -> bytes.length(chunk)
+///   Error(_) -> 0
+/// }
+/// assert size <= 4096
+/// ```
 @native_only @no_suspend
 pub fn read_stdin_part(prefix: Bytes, limit: Int, line: Bool, wait: Bool) -> Result(Bytes, Nil) {}
 
+/// Returns the UTF-8 bytes of `text` as a `Bytes` buffer.
+///
+/// ```flint
+/// import flint/bytes
+///
+/// assert bytes.length(bytes.from_string("é")) == 2
+/// ```
 @no_suspend
 pub fn from_string(text: String) -> Bytes {}
+
+/// Validates `bytes` as UTF-8 and converts it to a `String`.
+///
+/// Returns `Error(Nil)` if `bytes` contains any malformed UTF-8 sequence
+/// (such as overlong forms, surrogates or scalars above `U+10FFFF`).
+///
+/// ```flint
+/// import flint/bytes
+///
+/// assert bytes.to_string(bytes.from_string("hello")) == Ok("hello")
+/// let assert Ok(bad) = bytes.from_list([192, 128])
+/// assert bytes.to_string(bad) == Error(Nil)
+/// ```
 @no_suspend
 pub fn to_string(bytes: Bytes) -> Result(String, Nil) {}
+
+/// Returns the number of bytes in `bytes`.
+///
+/// ```flint
+/// import flint/bytes
+///
+/// assert bytes.length(bytes.from_string("flint")) == 5
+/// assert bytes.length(bytes.from_string("")) == 0
+/// ```
 @no_suspend
 pub fn length(bytes: Bytes) -> Int {}
+
+/// Returns the byte value (`0` through `255`) at zero-based `index`, or
+/// `Error(Nil)` if `index` is out of bounds.
+///
+/// For hot loops that want to avoid allocating a `Result`, use `get_or`.
+///
+/// ```flint
+/// import flint/bytes
+///
+/// let data = bytes.from_string("AB")
+/// assert bytes.get(data, 0) == Ok(65)
+/// assert bytes.get(data, 1) == Ok(66)
+/// assert bytes.get(data, 2) == Error(Nil)
+/// assert bytes.get(data, -1) == Error(Nil)
+/// ```
 @no_suspend
 pub fn get(bytes: Bytes, index: Int) -> Result(Int, Nil) {}
 
-// Return the byte (0 through 255) or fallback unchanged if out of bounds.
+/// Returns the byte (`0` through `255`) at `index`, or `fallback` unchanged
+/// if `index` is out of bounds.
+///
+/// Using `-1` as `fallback` distinguishes end of input from a zero byte
+/// without allocating a `Result`.
+///
+/// ```flint
+/// import flint/bytes
+///
+/// let data = bytes.from_string("A")
+/// assert bytes.get_or(data, 0, -1) == 65
+/// assert bytes.get_or(data, 1, -1) == -1
+/// ```
 @no_suspend
 pub fn get_or(bytes: Bytes, index: Int, fallback: Int) -> Int {}
 
-// Return the first offset not in the run, or start unchanged if out of
-// bounds. These scans stop before any non-ASCII byte without decoding it.
-// Word bytes are A-Z, a-z, 0-9 and underscore, including at start.
+/// Advances past contiguous ASCII word bytes (`A-Z`, `a-z`, `0-9`, `_`)
+/// starting at `start`.
+///
+/// Returns the first offset not in the run, or `start` unchanged if out of
+/// bounds. Stops before any non-ASCII byte without decoding it.
+///
+/// ```flint
+/// import flint/bytes
+///
+/// let data = bytes.from_string("abc_12+x")
+/// assert bytes.skip_ascii_word(data, 0) == 6
+/// assert bytes.skip_ascii_word(data, 6) == 6
+/// ```
 @no_suspend
 pub fn skip_ascii_word(bytes: Bytes, start: Int) -> Int {}
-// Skip ASCII up to but not including LF. CR and NUL are ordinary bytes.
+
+/// Advances past printable and control ASCII bytes up to, but not including,
+/// LF (`\n`), starting at `start`.
+///
+/// CR (`\r`) and NUL (`\0`) are treated as ordinary ASCII bytes. Stops before
+/// any non-ASCII byte without decoding it, and returns `start` unchanged if
+/// out of bounds.
+///
+/// ```flint
+/// import flint/bytes
+///
+/// let data = bytes.from_string("hello\nworld")
+/// assert bytes.skip_ascii_line(data, 0) == 5
+/// ```
 @no_suspend
 pub fn skip_ascii_line(bytes: Bytes, start: Int) -> Int {}
-// Skip spaces (0x20) only.
+
+/// Advances past ASCII space bytes (`0x20`) starting at `start`.
+///
+/// Returns the first offset that is not `0x20`, or `start` unchanged if out
+/// of bounds.
+///
+/// ```flint
+/// import flint/bytes
+///
+/// let data = bytes.from_string("   hi")
+/// assert bytes.skip_spaces(data, 0) == 3
+/// ```
 @no_suspend
 pub fn skip_spaces(bytes: Bytes, start: Int) -> Int {}
 
-// A slice can split a UTF-8 sequence. An empty slice at the end is valid.
+/// Returns a slice of `length` bytes starting at `start`, or `Error(Nil)` if
+/// the range is negative or extends past the end of `bytes`.
+///
+/// A slice can split a multi-byte UTF-8 sequence. An empty slice at
+/// `start == length(bytes)` is valid.
+///
+/// ```flint
+/// import flint/bytes
+///
+/// let data = bytes.from_string("abcdef")
+/// assert case bytes.slice(data, 2, 3) {
+///   Ok(part) -> bytes.to_string(part) == Ok("cde")
+///   Error(_) -> False
+/// }
+/// assert case bytes.slice(data, 6, 0) {
+///   Ok(part) -> bytes.length(part) == 0
+///   Error(_) -> False
+/// }
+/// assert bytes.slice(data, 5, 2) == Error(Nil)
+/// ```
 @no_suspend
 pub fn slice(bytes: Bytes, start: Int, length: Int) -> Result(Bytes, Nil) {}
 
-// Decode one scalar starting at offset, without validating surrounding bytes.
+/// Decodes one UTF-8 scalar starting at byte `offset`, without validating
+/// surrounding bytes.
+///
+/// Returns `Ok(Rune(scalar, next_offset))` on success, or `Error(Nil)` if
+/// `offset` is out of bounds or does not start a valid UTF-8 scalar.
+///
+/// ```flint
+/// import flint/bytes
+///
+/// let data = bytes.from_string("Aé")
+/// assert bytes.decode(data, 0) == Ok(bytes.Rune(65, 1))
+/// assert bytes.decode(data, 1) == Ok(bytes.Rune(233, 3))
+/// assert bytes.decode(data, 2) == Error(Nil)
+/// ```
 @no_suspend
 pub fn decode(bytes: Bytes, offset: Int) -> Result(Rune, Nil) {}
 
-// Reject any element outside 0 through 255.
+/// Builds a `Bytes` buffer from a list of byte values (`0` through `255`).
+///
+/// Returns `Error(Nil)` if any element is negative or greater than `255`.
+///
+/// ```flint
+/// import flint/bytes
+///
+/// assert case bytes.from_list([72, 105]) {
+///   Ok(data) -> bytes.to_string(data) == Ok("Hi")
+///   Error(_) -> False
+/// }
+/// assert bytes.from_list([256]) == Error(Nil)
+/// assert bytes.from_list([-1]) == Error(Nil)
+/// ```
 @no_suspend
 pub fn from_list(items: List(Int)) -> Result(Bytes, Nil) {}
