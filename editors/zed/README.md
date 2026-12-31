@@ -12,7 +12,7 @@ Install this directory as a development extension. It detects `.fl` files, highl
    sh editors/zed/prepare.sh
    ```
 
-   Zed compiles `parser.c` but doesn’t generate it. The script fetches the Flint revision pinned in `extension.toml` (v0.19.4), generates the parser in Zed’s grammar checkout and copies the matching highlight query. Run it again if you change the pin.
+   Zed compiles `parser.c` but doesn’t generate it. The script fetches the grammar revision pinned in `extension.toml`, generates the parser in Zed’s grammar checkout and copies the matching highlight query. Run it again when upgrading to 0.20.0 so Zed recognizes `@scoped` types.
 3. Start Zed from the same shell. Run **zed: install dev extension** in the command palette and select `editors/zed`, not the repository root.
 4. Open `examples/receipt` as a project and trust it to let Zed start the server. If Zed can’t find `flint`, check `flint --version` in Zed’s terminal, correct your shell’s `PATH` and restart Zed.
 

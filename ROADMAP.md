@@ -422,12 +422,12 @@ Both [Zig](src/parser.zig) and [Flint](compiler/src/expr.fl) already lower simpl
 - [x] Lower direct `<>` and `string.append` chains to one sized allocation. Use bounds-checked, byte-aligned loads and stores for 8-, 16-, 32- and 64-bit numbers. [Measure both loops](bench/bootstrap.md#string-chains-and-aligned-bit-segments) and check shared strings, effect order, truncation and unaligned views.
 - [x] Eliminate intermediate results and tails in [fixed-width integer matches](bench/bootstrap.md#fixed-width-bit-matches). Check the prefix length once and keep the backing bytes alive when a tail escapes.
 - [x] Share [byte-length checks across distinct literals and prefixes](bench/bootstrap.md#shared-string-length-checks) in both LLVM backends. Preserve guard order and check embedded zeros and UTF-8.
-- [ ] Require matched before/after runs on both compilers. Record allocation counts, peak memory, runtime, code size, clean builds and edit latency. Include effectful and failing controls. Keep only measured wins that preserve behaviour, regardless of whether the source uses pipes or nested calls.
+- [x] Require matched before/after runs on both compilers. Record [allocation counts, peak memory, runtime, code size, clean builds](bench/bootstrap.md#0200-pipeline-and-nested-call-parity) and [edit latency](bench/editor.md#0200-measurements-across-four-projects). Include effectful and failing controls. Keep only measured wins that preserve behaviour, regardless of whether the source uses pipes or nested calls.
 
 ### 7. Ship both compilers and tools together
 
-- [ ] Extend the interpreter, native backends, both formatters and language servers, Tree-sitter and editor integrations alongside each feature. Check formatting round trips, diagnostics, completion, rename and navigation across aliases, labels and patterns. Test stale interfaces after unsaved edits.
-- [ ] Run the portable corpus in development and release builds on x86-64 and ARM64. Build the migrated compiler with the updated Zig compiler, then rebuild without Zig and compare stages 2 and 3. Run the migrated examples and publish the compatibility matrix with the release. Keep every native exception visible rather than counting skipped tests as passes.
+- [x] Extend the interpreter, native backends, both formatters and language servers, [Tree-sitter](tree-sitter-flint) and [editor integrations](editors) alongside each feature. Check [formatting round trips](tests/format.py), diagnostics, completion, rename and navigation across [aliases, labels and patterns](tests/lsp.py). Test stale interfaces after unsaved edits.
+- [x] Run the [portable corpus](tests/gleam.py) in development and release builds on x86-64 and ARM64. Build the migrated compiler with the updated Zig compiler, then rebuild without Zig and compare stages 2 and 3. Run the migrated examples and publish the [compatibility matrix](GLEAM_COMPATIBILITY.md#0200-release-verification-matrix) with the release. Keep every native exception visible rather than counting skipped tests as passes.
 
 ## 0.21.0 · Catch mistakes in Flint programs with `flint lint`
 

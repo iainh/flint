@@ -1,6 +1,6 @@
 id = "flint"
 name = "Flint"
-version = "0.19.6"
+version = "0.20.0"
 schema_version = 1
 authors = ["Flint contributors"]
 description = "Flint syntax highlighting, snippets and language server."
@@ -9,7 +9,7 @@ snippets = ["snippets/flint.json"]
 
 [grammars.flint]
 repository = "https://github.com/iainh/flint"
-rev = "8602a3f2ab97b87bc7c23d49d7c6035811d48dfd"
+rev = "a2c726e94983509768f9fb365ddb9bbd640d1997"
 path = "tree-sitter-flint"
 
 [language_servers.flint]
