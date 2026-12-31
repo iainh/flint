@@ -245,6 +245,46 @@ class LanguageServer(unittest.TestCase):
                          [{'range': token(source, pipe), 'newText': nested}])
         self.assertEqual(self.actions(main, source, 'inc |> sub(inc(2))', 'refactor.rewrite'), {})
 
+    def test_pipeline_rewrites_keep_meaning(self):
+        main = self.src / 'main.fl'
+        source = ('import flint/bool\nfn f(a: Int, b: Int) -> Int { a - b }\nfn g(n: Int) -> Int { n * 2 }\n'
+                  'fn y() -> Int { 3 }\nfn shout(s: String) -> String { s }\n'
+                  'pub fn main() -> Int { let x = 4 let flag = bool.negate(x == 2) '
+                  'let r = y() |> f(1, _) |> g let s = "a" <> "b" |> shout '
+                  'let p = x |> f(_, 1) let q = x |> f(1, _) |> g let total = p + q + r '
+                  'case flag && s == "ab" { True -> total False -> 0 } }')
+        self.open(main, 1, source)
+        self.diagnostics(main, 1)
+
+        def rewrite(selected, title):
+            edits = self.actions(main, source, selected, 'refactor.rewrite')
+            return edits[title][0]['newText'] if title in edits else None
+
+        # == binds looser than |>, so the input needs parentheses.
+        self.assertEqual(rewrite('bool.negate(x == 2)', 'Convert to pipeline'), '(x == 2) |> bool.negate')
+        self.assertEqual(rewrite('x |> f(_, 1)', 'Convert to nested calls'), 'f(x, 1)')
+        self.assertEqual(rewrite('x |> f(1, _) |> g', 'Convert to nested calls'), 'g(f(1, x))')
+        # The pipe calls y() before it evaluates 1, and the input of shout is "b".
+        self.assertIsNone(rewrite('y() |> f(1, _) |> g', 'Convert to nested calls'))
+        self.assertIsNone(rewrite('"a" <> "b" |> shout', 'Convert to nested calls'))
+
+    def test_invalid_module_names(self):
+        # Qualified names split at the first '.', and "" and 0closures belong
+        # to the compiler. Never add such a buffer to the project.
+        main = self.src / 'main.fl'
+        bad = {self.src / name for name in ('.fl', 'foo.test.fl', '0closures.fl')}
+        for path in bad:
+            self.open(path, 1, 'pub fn main() -> Int { missing }')
+        self.open(main, 1, 'pub fn main() -> Int { 0 }')
+        for message in self.messages('main.fl v1: clear'):
+            if message.get('method') != 'textDocument/publishDiagnostics':
+                continue
+            report = message['params']
+            self.assertNotIn(report['uri'], {path.as_uri() for path in bad})
+            if report['uri'] == main.as_uri() and report.get('version') == 1:
+                self.assertEqual(report['diagnostics'], [])
+                break
+
     def test_extract_expression(self):
         main = self.src / 'main.fl'
         source = 'pub fn main() -> Int { let extracted = 3 let x = 5 extracted + x * 2 }\n'

@@ -234,6 +234,17 @@ fn run(path) {
         for mode in ('--serial', '--parallel'):
             self.assertEqual(run(FRONT, self.project, mode), (0, b'ok=1\n', b''))
 
+    def test_module_names(self):
+        # src/project.zig validModuleName: each segment is an import name.
+        for name in ('.fl', 'foo.test.fl', '0closures.fl', 'Main.fl', 'shop/_price.fl'):
+            with self.subTest(name=name):
+                shutil.rmtree(self.src)
+                path = self.src / name
+                path.parent.mkdir(parents=True)
+                path.write_text('fn f(){ 1 }')
+                _, _, error = self.compare(self.project, '--tree', False)
+                self.assertIn(b':1:1: invalid module name', error)
+
     def test_manifest_comments(self):
         # A quoted hash belongs to the value. Ignore only comment bytes and
         # keep the next line's location if it contains a diagnostic.

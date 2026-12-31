@@ -32,7 +32,9 @@ class LibraryProject(unittest.TestCase):
 
 class Exports(LibraryProject):
     def test_c_host(self):
-        self.api = self.api.with_name('café API.fl')
+        # A nested module still keeps its generated symbols private.
+        self.api = self.api.with_name('shop') / 'api_2.fl'
+        self.api.parent.mkdir()
         self.api.write_text('''
 fn adjust(n: Int) -> Int { n - 3 }
 @export(c, "pick")

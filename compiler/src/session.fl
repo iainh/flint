@@ -10,6 +10,7 @@ import flint/string
 import json
 import library
 import link
+import resolve
 import syntax
 
 // Like project.Snapshot.withOverlay, replace one project source for this
@@ -24,8 +25,7 @@ fn overlay(line: String) -> Result(Dict(String, String), String) {
         True, json.Null, _ -> Error("MissingPath")
         True, _, json.Null -> Error("MissingText")
         True, json.Text(path), json.Text(text) -> {
-          let valid = list.all(string.split(path, "/"), fn(part) { case part { "" | "." | ".." -> False _ -> True } })
-          case valid && string.starts_with(path, "src/") && string.ends_with(path, ".fl") {
+          case resolve.valid_source_path(path) {
             True -> Ok(dict.insert(dict.new(), path, text))
             False -> Error("InvalidPath")
           }

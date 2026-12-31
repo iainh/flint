@@ -1241,6 +1241,25 @@ test "reuse relocates symbols, nested types and source positions; matches read c
     }
 }
 
+test "a cached closure dispatcher keeps the file of each lambda" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    var cache = Cache.init(testing.io, false);
+    defer cache.deinit();
+    // Both lambdas start at line 2, column 32 of their own file.
+    const lib = try parse(a, &d, "lib", "src/lib.fl", "fn one() -> Int { 1 }\npub fn mine() -> Int { let f = fn(x) { x + one() } f(1) }");
+    const main = try parse(a, &d, "main", "src/main.fl", "import lib\npub fn main() -> Int { let f = fn(x) { x + 2 } f(lib.mine()) }");
+    const modules = try @import("specialize.zig").lower(a, &d, &.{ lib, main });
+    cache.begin(a);
+    _ = try lowerCached(a, &d, modules, &cache);
+    cache.begin(a);
+    const warm = try lowerCached(a, &d, modules, &cache);
+    try testing.expectEqual(0, cache.checks.items.len);
+    try testing.expectEqualDeep(try lower(a, &d, modules), warm);
+}
+
 test "private inference follows later callers, stopping at explicit signatures" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

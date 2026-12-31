@@ -6,6 +6,7 @@ import flint/result
 import flint/string
 import lexer
 import literal
+import resolve
 import source
 import syntax
 import types
@@ -18,9 +19,12 @@ pub fn parse(file: source.Source) -> Result(syntax.Module, String) {
         True -> Error(string.append(path, ":1:1: reserved module prefix flint/"))
         False -> case string.starts_with(name, "c/") {
           True -> Error(string.append(path, ":1:1: reserved module prefix c/"))
-          False -> case parse_items(lexer.scan(data), name, [], [], [], [], False, lexer.documentation(data)) {
-            Ok(tree) -> Ok(tree)
-            Error(issue) -> Error(syntax.diagnostic(path, issue))
+          False -> case resolve.valid_module_name(name) {
+            False -> Error(string.concat([path, ":1:1: invalid module name '", name, "'"]))
+            True -> case parse_items(lexer.scan(data), name, [], [], [], [], False, lexer.documentation(data)) {
+              Ok(tree) -> Ok(tree)
+              Error(issue) -> Error(syntax.diagnostic(path, issue))
+            }
           }
         }
       }

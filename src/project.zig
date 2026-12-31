@@ -46,7 +46,23 @@ pub fn parseSource(a: Allocator, d: *m.Diagnostic, path: Str, text: Str) !m.Modu
     const name = path[4 .. path.len - 3];
     if (std.mem.startsWith(u8, name, "flint/")) return d.fail(.{ .path = path, .line = 1, .column = 1 }, "reserved module prefix flint/", .{});
     if (std.mem.startsWith(u8, name, "c/")) return d.fail(.{ .path = path, .line = 1, .column = 1 }, "reserved module prefix c/", .{});
+    if (!validModuleName(name)) return d.fail(.{ .path = path, .line = 1, .column = 1 }, "invalid module name '{s}'", .{name});
     return parser.parse(a, d, name, path, text);
+}
+
+// Qualified names split at the first '.', and the empty name and
+// 0closures belong to the compiler. Each segment must be an import name.
+fn validModuleName(name: Str) bool {
+    var parts = std.mem.splitScalar(u8, name, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or !std.ascii.isLower(part[0])) return false;
+        for (part) |ch| if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and ch != '_') return false;
+    }
+    return true;
+}
+
+pub fn validSourcePath(path: Str) bool {
+    return std.mem.startsWith(u8, path, "src/") and std.mem.endsWith(u8, path, ".fl") and validModuleName(path[4 .. path.len - 3]);
 }
 
 pub const Syntax = struct {
@@ -115,9 +131,7 @@ pub const Snapshot = struct {
     }
 
     fn validatePath(path: Str) !void {
-        if (!std.mem.startsWith(u8, path, "src/") or !std.mem.endsWith(u8, path, ".fl")) return error.InvalidPath;
-        var parts = std.mem.splitScalar(u8, path, '/');
-        while (parts.next()) |part| if (part.len == 0 or eql(u8, part, ".") or eql(u8, part, "..")) return error.InvalidPath;
+        if (!validSourcePath(path)) return error.InvalidPath;
     }
 
     pub fn withOverlay(s: Snapshot, a: Allocator, edit: Overlay) !Snapshot {
@@ -307,6 +321,25 @@ test "only configured C modules and their wrappers resolve" {
     try std.testing.expect(std.mem.endsWith(u8, d.message, "unknown module 'c/math'"));
     for ([_]Str{ "headers=[]", "link=[]", "headers='math.h'", "headers=['@args']", "headers=['a']\n[c.math]\nheaders=['b']", "headers=['a']\nlink=[]\nlink=[]" }) |bad| {
         try std.testing.expectError(error.InvalidProgram, parseManifest(&d, try std.mem.concat(a, u8, &.{ "name='x'\n[c.math]\n", bad })));
+    }
+}
+
+test "source paths must name importable modules" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const disk = Snapshot{ .manifest = "name='demo'", .files = &.{} };
+    for ([_]Str{ "src/main.fl", "src/shop/price_2.fl" }) |path| {
+        _ = try disk.withOverlay(a, .{ .path = path, .text = "fn f() { 1 }" });
+        _ = try parseSource(a, &d, path, "fn f() { 1 }");
+    }
+    // An empty name collides with builtins, a dot with qualified names, and
+    // 0closures with the compiler's dispatch module.
+    for ([_]Str{ "src/.fl", "src/foo.test.fl", "src/0closures.fl", "src/Main.fl", "src/_x.fl", "src/a-b.fl", "src/shop/.fl", "src/../main.fl" }) |path| {
+        try std.testing.expectError(error.InvalidPath, disk.withOverlay(a, .{ .path = path, .text = "fn f() { 1 }" }));
+        try std.testing.expectError(error.InvalidProgram, parseSource(a, &d, path, "fn f() { 1 }"));
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{s}:1:1: invalid module name '{s}'", .{ path, path[4 .. path.len - 3] }), d.message);
     }
 }
 

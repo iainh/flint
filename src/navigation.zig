@@ -576,7 +576,9 @@ pub const Scope = enum {
 pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manifest_text: Str, root: Str, focus: ?Str, scope: Scope, comptime fileUri: anytype) !Index {
     const io = session.io;
     var idx = Index{ .a = a };
-    var d = m.Diagnostic{ .allocator = a };
+    // `a` lives until the next edit. Keep resolution and header buffers in
+    // scratch, and copy only the names an index entry retains.
+    var d = m.Diagnostic{ .allocator = scratch };
     var available: std.StringHashMapUnmanaged(*project.Parsed) = .empty;
     // Searches expand beyond the active file after resolving the cursor.
     const all_decls = scope == .completion or scope == .actions or scope == .search;
@@ -627,8 +629,8 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
         } else continue;
         break true;
     } else false;
-    const libs: []const c.Library = if (!needs_c) &.{} else if (project.parseManifest(&d, manifest_text)) |manifest| c.load(a, &d, manifest.libraries, &session.cache) catch &.{} else |_| &.{};
-    const modules = if (foreign.resolve(a, &d, sources.items, libs, &session.embedded)) |bindings| bindings.modules else |_| sources.items;
+    const libs: []const c.Library = if (!needs_c) &.{} else if (project.parseManifest(&d, manifest_text)) |manifest| c.load(scratch, &d, manifest.libraries, &session.cache) catch &.{} else |_| &.{};
+    const modules = if (foreign.resolve(scratch, &d, sources.items, libs, &session.embedded)) |bindings| bindings.modules else |_| sources.items;
     if (scope == .typed or scope == .actions or scope == .workspace or (implicit and scope != .direct and scope != .search)) {
         _ = specialize.analyze(scratch, &d, modules, &idx.inferred, focus) catch |err| if (err != error.InvalidProgram) return err;
     }
@@ -636,20 +638,22 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
         const external = i >= sources.items.len;
         const mod = if (external) resolved else sources.items[i];
         if (eq(mod.path, "<clang>")) {
+            // The adapters in mod.functions are only inputs to analysis.
+            const name = try a.dupe(u8, mod.name);
             const file = try a.create(File);
-            file.* = .{ .mod = mod, .external = true, .uri = try fileUri(a, root), .text = "" };
-            try idx.files.put(a, mod.name, file);
+            file.* = .{ .mod = .{ .name = name, .path = mod.path, .imports = &.{}, .types = &.{}, .functions = &.{} }, .external = true, .uri = try fileUri(a, root), .text = "" };
+            try idx.files.put(a, name, file);
             // Clang reports byte columns. Read each physical header once,
             // including declarations reached via a transitive include.
             var headers: std.StringHashMapUnmanaged([]const Str) = .empty;
-            for (libs) |lib| if (eq(lib.name, mod.name[2..])) {
+            for (libs) |lib| if (eq(lib.name, name[2..])) {
                 for (lib.functions) |f| {
-                    const header = try headers.getOrPut(a, f.loc.path);
+                    const header = try headers.getOrPut(scratch, f.loc.path);
                     if (!header.found_existing) {
                         var rows: List(Str) = .empty;
-                        const text = std.Io.Dir.cwd().readFileAlloc(io, f.loc.path, a, .limited(16 * 1024 * 1024)) catch "";
+                        const text = std.Io.Dir.cwd().readFileAlloc(io, f.loc.path, scratch, .limited(16 * 1024 * 1024)) catch "";
                         var lines = std.mem.splitScalar(u8, text, '\n');
-                        while (lines.next()) |line| try rows.append(a, line);
+                        while (lines.next()) |line| try rows.append(scratch, line);
                         header.value_ptr.* = rows.items;
                     }
                     const rows = header.value_ptr.*;
@@ -657,13 +661,14 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
                     const col = f.loc.column -| 1;
                     const units = if (line < rows.len and col <= rows[line].len) std.unicode.calcUtf16LeLen(rows[line][0..col]) catch col else col;
                     const range = span(line, units, f.name.len);
-                    const uri = try fileUri(a, try std.fs.path.resolveAlloc(a, &.{ root, f.loc.path }));
+                    const uri = try fileUri(a, try std.fs.path.resolveAlloc(scratch, &.{ root, f.loc.path }));
                     if (file.values.count() == 0) file.uri = uri;
-                    const args = try a.alloc(Str, f.params.len);
+                    const args = try scratch.alloc(Str, f.params.len);
                     for (args, f.params) |*arg, t| arg.* = cType(t);
-                    const detail = try fmt(a, "fn {s}({s}) -> {s}", .{ f.name, try std.mem.join(a, ", ", args), cType(f.result) });
-                    const s = try idx.add(.{ .kind = .function, .name = f.name, .module = mod.name, .external = true, .public = true, .detail = detail, .extent = range, .location = .{ .uri = uri, .range = range } });
-                    try file.values.put(a, f.name, s);
+                    const function = try a.dupe(u8, f.name);
+                    const detail = try fmt(a, "fn {s}({s}) -> {s}", .{ function, try std.mem.join(scratch, ", ", args), cType(f.result) });
+                    const s = try idx.add(.{ .kind = .function, .name = function, .module = name, .external = true, .public = true, .detail = detail, .extent = range, .location = .{ .uri = uri, .range = range } });
+                    try file.values.put(a, function, s);
                 }
             };
             try addModule(&idx, file);
@@ -686,4 +691,39 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
     idx.inferred = .empty;
     idx.a = undefined; // Project storage may move when another root opens.
     return idx;
+}
+
+test "C definitions read headers without retaining them in the index arena" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    // One long line: rows cost little, so the text itself must not stay.
+    const padding = 4 * 1024 * 1024;
+    const tail = "\nint convert(int);\n";
+    const header = try scratch.alloc(u8, 2 + padding + tail.len);
+    @memcpy(header[0..2], "//");
+    @memset(header[2..][0..padding], 'x');
+    @memcpy(header[2 + padding ..], tail);
+    try dir.dir.writeFile(t.io, .{ .sub_path = "api.h", .data = header });
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", scratch);
+    const manifest = try fmt(scratch, "name='probe'\n[c.api]\nheaders=['{s}/api.h']\n", .{root});
+    var session = @import("compiler.zig").Session.init(t.io, true);
+    defer session.deinit();
+    const snapshot = project.Snapshot{ .manifest = manifest, .files = &.{.{ .path = "src/main.fl", .text = "import c/api\n@native_only @no_suspend\npub fn main() -> Int { unsafe { api.convert(42) } }\n" }} };
+    try snapshot.parse(scratch, t.io, &session.syntax);
+    const Uri = struct {
+        fn make(a: A, path: Str) !Str {
+            return std.mem.concat(a, u8, &.{ "file://", path });
+        }
+    };
+    var storage = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer storage.deinit();
+    const idx = try build(storage.allocator(), scratch, &session, manifest, root, "main", .direct, Uri.make);
+    const s = idx.files.get("c/api").?.values.get("convert").?;
+    try t.expectEqualStrings("fn convert(Int) -> Int", s.detail);
+    try t.expectEqual(1, s.location.range.start.line);
+    try t.expect(storage.queryCapacity() < padding / 4);
 }

@@ -18,6 +18,7 @@ import link
 import lsp_query
 import navigation
 import refactor
+import resolve
 import spans
 import syntax
 
@@ -381,10 +382,7 @@ fn update(method: String, params: json.Value, projects: List(Project), stdlib: L
   use file <- result.try(string.byte_slice(absolute, start, string.byte_length(absolute) - start))
   use _ <- result.try(case file {
     "flint.toml" -> Ok(Nil)
-    _ -> case string.starts_with(file, "src/") {
-      False -> Error(Nil)
-      True -> case string.ends_with(file, ".fl") { True -> Ok(Nil) False -> Error(Nil) }
-    }
+    _ -> case resolve.valid_source_path(file) { True -> Ok(Nil) False -> Error(Nil) }
   })
   let project = list.fold(projects, Project(root, [], editor.empty(), []), fn(acc, p) {
     case p { Project(dir, _, _, _) -> case dir == root { True -> p False -> acc } }

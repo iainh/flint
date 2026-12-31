@@ -18,6 +18,7 @@ pub const Target = @import("target.zig").Target;
 pub const navigation = @import("navigation.zig");
 pub const format = @import("format.zig").format;
 pub const parseSource = project.parseSource;
+pub const validSourcePath = project.validSourcePath;
 pub const Snapshot = project.Snapshot;
 pub const validProjectName = project.validProjectName;
 pub const readManifest = project.readManifest;
@@ -344,6 +345,7 @@ test {
     _ = project;
     _ = @import("parser.zig");
     _ = sema;
+    _ = navigation;
     _ = ir;
     _ = native;
     _ = llvm;

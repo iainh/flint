@@ -49,6 +49,66 @@ fn split(ts: lexer.Cursor, end: Int, sep: String, depth: Int, last: Int) -> Cut 
   }
 }
 
+// src/refactor.zig loose_ops: these bind no tighter than |>.
+fn low(word: String) -> Bool {
+  case word {
+    "||" | "&&" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "<." | "<=." | ">." | ">=." | "<>" | "|>" -> True
+    _ -> False
+  }
+}
+
+fn depth_after(word: String, depth: Int) -> Int {
+  case word { "(" -> depth + 1 "[" -> depth + 1 "{" -> depth + 1
+    ")" -> depth - 1 "]" -> depth - 1 "}" -> depth - 1 _ -> depth }
+}
+
+// Whether a token at this depth, ending by offset end, binds no tighter than |>.
+fn loose(ts: lexer.Cursor, end: Int, depth: Int) -> Bool {
+  case ts {
+    lexer.Stopped(_) -> False
+    lexer.Cursor(lexer.Token(_, word, _, _, _), _, i, _, _) -> case i > end {
+      True -> False
+      False -> case depth == 0 && low(word) {
+        True -> True
+        False -> loose(lexer.next(ts), end, depth_after(word, depth))
+      }
+    }
+  }
+}
+
+// A capture hole is a whole argument: `_` or `label: _`. First means the
+// pipe input takes the first slot without moving past other arguments.
+type Hole { Hole(Int, Bool) NoHole }
+
+fn hole(ts: lexer.Cursor, end: Int, depth: Int, prev: String) -> Hole {
+  case ts {
+    lexer.Stopped(_) -> NoHole
+    lexer.Cursor(lexer.Token(_, word, _, _, _), _, i, _, _) -> case i > end {
+      True -> NoHole
+      False -> {
+        let next = lexer.next(ts)
+        let whole = case syntax.text(next) { "," -> True ")" -> True _ -> False }
+        let after = case prev { "(" -> True "," -> True ":" -> True _ -> False }
+        case depth == 0 && word == "_" && whole && after {
+          True -> Hole(i - 1, prev == "(")
+          False -> hole(next, end, depth_after(word, depth), word)
+        }
+      }
+    }
+  }
+}
+
+// Only a single name or literal can move past a hole's earlier arguments.
+fn atom(value: String) -> Bool {
+  case lexer.scan(bytes.from_string(value)) {
+    lexer.Cursor(lexer.Token(kind, _, _, _, _), _, _, _, _) as ts -> case lexer.next(ts) {
+      lexer.Stopped(_) -> case kind { "name" -> True "number" -> True "string" -> True _ -> False }
+      _ -> False
+    }
+    _ -> False
+  }
+}
+
 fn rewrite(text: String, ts: lexer.Cursor, end: Int, value: String) -> String {
   let following = lexer.next(ts)
   let last = case syntax.text(following) { "." -> lexer.next(following) _ -> ts }
@@ -67,9 +127,10 @@ fn rewrite(text: String, ts: lexer.Cursor, end: Int, value: String) -> String {
                 False -> ""
                 True -> case value {
                   "" -> case split(args, end - 1, ",", 0, -1) { Cut(first, comma) -> {
-                    let input = slice(text, begin(args), first)
+                    let spelled = slice(text, begin(args), first)
+                    let input = case loose(args, first, 0) { True -> actions.join(["(", spelled, ")"]) False -> spelled }
                     let rest = begin(lexer.next(comma))
-                    case input {
+                    case spelled {
                       "" -> ""
                       _ -> case rest < stop {
                         True -> actions.join([input, " |> ", name, "(", slice(text, rest, stop), ")"])
@@ -77,9 +138,15 @@ fn rewrite(text: String, ts: lexer.Cursor, end: Int, value: String) -> String {
                       }
                     }
                   } }
-                  _ -> case stop < 0 {
-                    True -> actions.join([name, "(", value, ")"])
-                    False -> actions.join([name, "(", value, ", ", slice(text, begin(args), stop), ")"])
+                  _ -> case hole(args, end - 1, 0, "(") {
+                    Hole(at, first) -> case first || atom(value) {
+                      True -> actions.join([name, "(", slice(text, begin(args), at), value, slice(text, at + 1, stop), ")"])
+                      False -> ""
+                    }
+                    NoHole -> case stop < 0 {
+                      True -> actions.join([name, "(", value, ")"])
+                      False -> actions.join([name, "(", value, ", ", slice(text, begin(args), stop), ")"])
+                    }
                   }
                 }
               }
@@ -100,7 +167,11 @@ fn chain(text: String, ts: lexer.Cursor, end: Int, value: String) -> Change {
   case split(ts, end, "|>", 0, -1) { Cut(stop, after) -> {
     let part = case stop == end {
       True -> rewrite(text, ts, stop, value)
-      False -> case value { "" -> slice(text, begin(ts), stop) _ -> rewrite(text, ts, stop, value) }
+      False -> case value {
+        // `a <> b |> f` is `a <> f(b)`, so the head isn't the pipe input.
+        "" -> case loose(ts, stop, 0) { True -> "" False -> slice(text, begin(ts), stop) }
+        _ -> rewrite(text, ts, stop, value)
+      }
     }
     case part {
       "" -> Skip

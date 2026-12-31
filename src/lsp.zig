@@ -322,7 +322,7 @@ fn update(io: std.Io, a: Allocator, input: *std.Io.Reader, w: *Writer, projects:
         break;
     }
     const path = std.mem.trimStart(u8, absolute[root.len..], "/");
-    if (!eql(u8, path, "flint.toml") and !(std.mem.startsWith(u8, path, "src/") and std.mem.endsWith(u8, path, ".fl"))) return;
+    if (!eql(u8, path, "flint.toml") and !flint.validSourcePath(path)) return;
     if (!projects.contains(root)) {
         if (action != .didOpen or doc.version == null or doc.text == null) return;
         try projects.put(heap, try heap.dupe(u8, root), .{ .session = flint.Session.init(io, true), .related = related });

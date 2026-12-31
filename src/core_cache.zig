@@ -8,11 +8,24 @@ const Str = m.Str;
 const Ty = m.Ty;
 const TypeTag = enum { named, result, previous };
 
+const LocContext = struct {
+    pub fn hash(_: LocContext, loc: m.Loc) u64 {
+        var h = std.hash.Wyhash.init(0);
+        std.hash.autoHashStrat(&h, loc, .Deep);
+        return h.final();
+    }
+    pub fn eql(_: LocContext, x: m.Loc, y: m.Loc) bool {
+        return x.line == y.line and x.column == y.column and std.mem.eql(u8, x.path, y.path);
+    }
+};
+
 pub const Writer = struct {
     a: A,
     bytes: std.ArrayList(u8) = .empty,
     symbols: []const Str,
-    positions: std.AutoHashMapUnmanaged([2]u32, u32) = .empty,
+    // A 0closures dispatcher combines lambdas from several files, so two
+    // locations can share a line and column.
+    positions: std.HashMapUnmanaged(m.Loc, u32, LocContext, std.hash_map.default_max_load_percentage) = .empty,
     seen: std.AutoHashMapUnmanaged(Ty, u32) = .empty,
 
     // Result forms a DAG, not a tree. Backreferences are local to this
@@ -35,7 +48,7 @@ pub const Writer = struct {
 
     pub fn function(w: *Writer, types: []const m.Type, f: m.Function, locations: []const m.Loc) !void {
         w.positions.clearRetainingCapacity();
-        for (locations, 0..) |loc, i| try w.positions.put(w.a, .{ loc.line, loc.column }, @intCast(i));
+        for (locations, 0..) |loc, i| try w.positions.put(w.a, loc, @intCast(i));
         try w.ty(types, f.result);
         try w.write(@as(u32, @intCast(f.values.len)));
         for (f.values) |t| try w.ty(types, t);
@@ -45,7 +58,7 @@ pub const Writer = struct {
     // Encode fields in declaration order, without padding or slice pointers.
     pub fn write(w: *Writer, x: anytype) A.Error!void {
         const T = @TypeOf(x);
-        if (T == m.Loc) return w.write(w.positions.get(.{ x.line, x.column }).?);
+        if (T == m.Loc) return w.write(w.positions.get(x).?);
         if (T == m.Target) {
             try w.write(std.meta.activeTag(x));
             return switch (x) {
