@@ -479,11 +479,26 @@ fn set_at(pairs: List(#(k, v)), wanted: k, value: v, prefix: List(#(k, v))) -> L
 // iterates in tail position and takes the left item on ties for stability.
 pub fn sort(items: List(a), @noescape by compare: fn(a, a) -> order.Order) -> List(a) {
   case items {
-    [] -> []
-    [x] -> [x]
+    [] | [_] -> items
+    _ -> sort_prefix(items, length(items), compare).0
+  }
+}
+
+// Consume exactly n items and return the untouched suffix for the next half.
+// This avoids copying each left half and measuring every sublist. Adapted
+// from Cohen & Sakaguchi (arXiv:2403.08173), keeping both halves ascending
+// so the comparator still sees the same arguments in the same order.
+fn sort_prefix(items: List(a), n: Int, @noescape compare: fn(a, a) -> order.Order) -> #(List(a), List(a)) {
+  case n {
+    1 -> {
+      let assert [x, ..rest] = items
+      #([x], rest)
+    }
     _ -> {
-      let #(left, right) = split(items, length(items) / 2)
-      merge(sort(left, compare), sort(right, compare), compare, [])
+      let half = n / 2
+      let #(left, middle) = sort_prefix(items, half, compare)
+      let #(right, rest) = sort_prefix(middle, n - half, compare)
+      #(merge(left, right, compare, []), rest)
     }
   }
 }

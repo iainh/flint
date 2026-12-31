@@ -43,7 +43,7 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 // Both alphabets encode whole bytes. A partial final byte is zero-filled
 // first, independently of whether the caller wants '=' in the output.
 @no_suspend pub fn base16_encode(input: BitArray) -> String {
-  writer.finish(encode(pad_to_bytes(input), from_string("0123456789ABCDEF"), 4, writer.new()))
+  writer.finish(encode(pad_to_bytes(input), from_string("0123456789ABCDEF"), 4))
 }
 
 @no_suspend pub fn base64_encode(input: BitArray, padding: Bool) -> String {
@@ -63,20 +63,35 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
     2 -> #(2, "=")
     _ -> #(0, "")
   }
-  let out = encode(push_int(bytes, 0, extra, 1), from_string(alphabet), 6, writer.new())
+  let out = encode(push_int(bytes, 0, extra, 1), from_string(alphabet), 6)
   writer.finish(case padding { True -> writer.write(out, suffix) False -> out })
 }
 
-// The alphabet contains one ASCII byte per digit. Index it directly rather
-// than importing string (which itself depends on this module).
-@no_suspend fn encode(bits: BitArray, alphabet: BitArray, width: Int, out: writer.Writer) -> writer.Writer {
-  case bits {
-    <<index:size(width), rest:bits>> -> {
-      let assert Ok(digit) = slice(alphabet, index, 1)
-      let assert Ok(text) = to_string(digit)
-      encode(rest, alphabet, width, writer.write(out, text))
+// Like Zig's Base64Encoder and Muła & Lemire (arXiv:1704.00605 §2.2),
+// index a byte alphabet in groups. Both callers supply complete digits.
+// Eight ASCII bytes fit in a signed Int because the first high bit is zero.
+@no_suspend fn encode(bits: BitArray, alphabet: BitArray, width: Int) -> writer.Writer {
+  encode_digits(bits, alphabet, width, 0, bit_size(bits), 0, 0, writer.new())
+}
+
+@no_suspend fn encode_digits(
+  bits: BitArray, alphabet: BitArray, width: Int, offset: Int, end: Int,
+  packed: Int, used: Int, out: writer.Writer,
+) -> writer.Writer {
+  case offset == end {
+    True -> out
+    False -> {
+      let index = int_at(bits, offset, width, 1)
+      let value = packed * 256 + int_at(alphabet, index * 8, 8, 1)
+      let next = offset + width
+      case used == 56 || next == end {
+        True -> {
+          let assert Ok(text) = to_string(<<value:size(used + 8)>>)
+          encode_digits(bits, alphabet, width, next, end, 0, 0, writer.write(out, text))
+        }
+        False -> encode_digits(bits, alphabet, width, next, end, value, used + 8, out)
+      }
     }
-    _ -> out
   }
 }
 
@@ -221,7 +236,7 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 @no_suspend fn push_bits(acc: BitArray, value: BitArray, size: Int, flags: Int) -> BitArray {}
 @no_suspend fn push_string(acc: BitArray, value: String, size: Int, flags: Int) -> BitArray {}
 @no_suspend fn push_codepoint(acc: BitArray, value: UtfCodepoint, size: Int, flags: Int) -> BitArray {}
-// Only generated after a length guard. Offsets and widths are in bits.
+// Callers must check the available length. Offsets and widths are in bits.
 @no_suspend fn int_at(input: BitArray, offset: Int, width: Int, flags: Int) -> Int {}
 @no_suspend fn tail_at(input: BitArray, offset: Int) -> BitArray {}
 @no_suspend fn read_int(input: BitArray, size: Int, flags: Int) -> Result(#(Int, BitArray), Nil) {}
