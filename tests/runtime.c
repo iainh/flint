@@ -148,6 +148,9 @@ static void check_arrays(void) {
 }
 
 static void check_decimal(void) {
+    assert(fl_str_eq(fl_to_string(0), TEXT("0")));
+    assert(fl_str_eq(fl_to_string(INT64_MIN), TEXT("-9223372036854775808")));
+    assert(fl_str_eq(fl_int_format_base(100020003, 10), TEXT("100020003")));
     const Word values[] = {INT64_MIN, INT64_MAX, -199, 0, 200};
     for (size_t i = 0; i < sizeof values / sizeof *values; i++) {
         Word result = fl_parse(fl_to_string(values[i]));
@@ -158,7 +161,7 @@ static void check_decimal(void) {
     assert(fl_tag(result) == 0 && fl_field(result, 0) == 2);
     fl_drop(result);
     Word bad[] = {TEXT(""), TEXT("-"), TEXT("+"), TEXT(" 1"), TEXT("2 "), TEXT("1\0x"),
-                  TEXT("9223372036854775808"), TEXT("-9223372036854775809")};
+                  TEXT("9223372036854775808"), TEXT("-9223372036854775809"), TEXT("-92233720368547758080")};
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
         result = fl_parse(bad[i]);
         assert(fl_tag(result) == 1 && fl_field(result, 0) == 0);
@@ -169,6 +172,14 @@ static void check_decimal(void) {
 }
 
 static void check_lines(void) {
+    unsigned char bytes[48];
+    for (size_t i = 16; i < 32; i++) {
+        memset(bytes, 'a', sizeof bytes);
+        bytes[i] = 0xc2;
+        assert(!fl_valid_utf8(bytes, sizeof bytes));
+        bytes[i + 1] = 0x80;
+        assert(fl_valid_utf8(bytes, sizeof bytes));
+    }
     const char input[] = "\n\xc2\x80\0\xe0\xa0\x80\xf4\x8f\xbf\xbf\r\n"
                          "\xc0\x80\n\xe0\x80\x80\n\xed\xa0\x80\n\xf0\x80\x80\x80\n"
                          "\xf4\x90\x80\x80\n\xc2\n\xe1x\x80\nlast";

@@ -440,7 +440,17 @@ static Word error_result(const char *message) {
 // RFC 3629 §4 restricts the second byte for four lead bytes, excluding
 // overlong encodings, UTF-16 surrogates and values above U+10FFFF.
 int fl_valid_utf8(const unsigned char *p, uint64_t len) {
-    for (size_t i = 0; i < len;) {
+    // Keiser and Lemire, arXiv:2010.03090 §4 (branchy-ascii). Check two
+    // words as in Rust core::str, but only on the prefix as in Zig unicode:
+    // probing again at every isolated ASCII byte penalizes mixed scripts.
+    size_t i = 0;
+    while (len - i >= 16) {
+        uint64_t words[2];
+        memcpy(words, p + i, sizeof words);
+        if ((words[0] | words[1]) & UINT64_C(0x8080808080808080)) break;
+        i += 16;
+    }
+    while (i < len) {
         unsigned lead = p[i++];
         if (lead < 0x80) continue;
         if (lead < 0xc2 || lead > 0xf4) return 0;
@@ -483,8 +493,9 @@ Word fl_int_base_parse(Word string, Word base) {
     int negative = s->len && s->bytes[0] == '-';
     size_t i = negative || (s->len && s->bytes[0] == '+');
     if (i == s->len || base < 2 || base > 36) goto invalid;
-    // Accumulate below zero so the minimum Int never needs a positive magnitude.
-    Word limit = negative ? INT64_MIN : -INT64_MAX;
+    // As in Rust core::num and Zig fmt.parseIntWithSign, check the multiply
+    // and digit step directly instead of dividing by a dynamic base per byte.
+    // Stay negative until the end so INT64_MIN is representable throughout.
     Word value = 0;
     for (; i < s->len; i++) {
         int c = s->bytes[i];
@@ -493,9 +504,10 @@ Word fl_int_base_parse(Word string, Word base) {
         else if (c >= 'a' && c <= 'z') digit = c - 'a' + 10;
         else if (c >= 'A' && c <= 'Z') digit = c - 'A' + 10;
         else goto invalid;
-        if (digit >= base || value < (limit + digit) / base) goto invalid;
-        value = value * base - digit;
+        if (digit >= base || __builtin_mul_overflow(value, base, &value) ||
+            __builtin_sub_overflow(value, digit, &value)) goto invalid;
     }
+    if (!negative && value == INT64_MIN) goto invalid;
     fl_drop(string);
     if (!negative) value = -value;
     return fl_make(0, 1, 0, &value);
@@ -506,6 +518,7 @@ invalid:
 
 // format_base is private to flint/int; the wrapper checks dynamic bases.
 Word fl_int_format_base(Word value, Word base) {
+    if (base == 10) return fl_to_string(value);
     char buf[65]; // minus sign and up to 64 binary digits
     char *p = buf + sizeof buf;
     uint64_t n = value < 0 ? -(uint64_t)value : (uint64_t)value;
@@ -701,9 +714,29 @@ Word fl_int_random(Word limit) {
 }
 
 Word fl_to_string(Word number) {
-    char buf[21]; // sign, 19 decimal digits and terminator
-    int len = snprintf(buf, sizeof buf, "%" PRId64, number);
-    return fl_literal(buf, len);
+    // Emit pairs backwards, as in Zig std.fmt.digits2 and Rust core::fmt::num.
+    // See the scalar table approach discussed in arXiv:2604.26019. Only the
+    // leading group can omit a zero. Unsigned negation covers INT64_MIN.
+    static const char pairs[] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    char buf[20], *p = buf + sizeof buf;
+    uint64_t n = number < 0 ? -(uint64_t)number : (uint64_t)number;
+    while (n >= 100) {
+        p -= 2;
+        memcpy(p, pairs + 2 * (n % 100), 2);
+        n /= 100;
+    }
+    if (n < 10) *--p = '0' + n;
+    else {
+        p -= 2;
+        memcpy(p, pairs + 2 * n, 2);
+    }
+    if (number < 0) *--p = '-';
+    return fl_literal(p, buf + sizeof buf - p);
 }
 
 static Word output(FILE *stream, Word string, int newline) {
