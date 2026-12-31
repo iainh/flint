@@ -83,9 +83,9 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
         items = fl_take_field(items, 1);
     }
     if (map.count) {
-        // pool.h: join can skip queued runners. Track ownership per slot,
-        // not per claim. Scalar maps need only the in-place word buffer.
-        if (input_managed || output_managed) {
+        // Join can skip runners. Track slots only when ownership can change:
+        // a different output layout, or a managed input consumed by Error.
+        if (input_managed != output_managed || (fallible && input_managed)) {
             map.owned = malloc(map.count);
             if (!map.owned) goto fail;
             memset(map.owned, input_managed, map.count);
@@ -114,7 +114,7 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
     return fl_make(0, 1, 1, &items);
 
 fail:
-    // Before the ownership buffer exists, all extracted slots are inputs.
+    // Without flags, slots still have their original ownership status.
     if (map.owned || input_managed)
         for (size_t i = 0; i < map.count; i++)
             if (!map.owned || map.owned[i]) fl_drop(map.items[i]);

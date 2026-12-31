@@ -2,6 +2,7 @@
 #include "pool.h"
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -11,7 +12,8 @@
 typedef struct Job Job;
 struct FlGroup {
     Job *parent, *children;
-    int closed, cancelled;
+    int closed;
+    atomic_int cancelled;
 };
 
 struct Job {
@@ -31,11 +33,12 @@ static int width, active, outstanding;
 static unsigned long returning, turn;
 enum { MaxWorkers = 256, MaxJobs = 65536 };
 
-// All scheduler state below is protected by lock. Cancellation closes
-// descendant admission even if their owners haven't polled yet.
-static int cancelled(FlGroup *g) {
+// Parent and group links are immutable and live through the nested join.
+// Poll without taking the queue lock on every map item. Writers still hold
+// the lock to serialize cancellation with admission and wake waiters.
+int fl_group_cancelled(FlGroup *g) {
     for (;;) {
-        if (g->cancelled) return 1;
+        if (atomic_load(&g->cancelled)) return 1;
         if (!g->parent) return 0;
         g = g->parent->group;
     }
@@ -46,7 +49,7 @@ static void execute(Job *job) {
     if (job->next) job->next->prev = job->prev;
     else tail = job->prev;
 
-    if (!cancelled(job->group)) {
+    if (!fl_group_cancelled(job->group)) {
         Job *saved = current;
         current = job;
         pthread_mutex_unlock(&lock);
@@ -124,17 +127,20 @@ FlGroup *fl_group_new(void) {
     pthread_once(&once, init);
     if (!width) return NULL;
     FlGroup *g = calloc(1, sizeof *g);
-    if (g) g->parent = current;
+    if (g) {
+        g->parent = current;
+        atomic_init(&g->cancelled, 0);
+    }
     return g;
 }
 
 int fl_group_start(FlGroup *g, void (*run)(void *), void *ctx) {
     pthread_mutex_lock(&lock);
     Job *job = NULL;
-    if (!g->closed && !cancelled(g) && outstanding < MaxJobs)
+    if (!g->closed && !fl_group_cancelled(g) && outstanding < MaxJobs)
         job = malloc(sizeof *job);
     if (!job) {
-        g->cancelled = 1;
+        atomic_store(&g->cancelled, 1);
     } else {
         *job = (Job){ .group = g, .run = run, .ctx = ctx, .prev = tail,
                       .sibling = g->children, .link = &g->children };
@@ -152,16 +158,9 @@ int fl_group_start(FlGroup *g, void (*run)(void *), void *ctx) {
 
 void fl_group_cancel(FlGroup *g) {
     pthread_mutex_lock(&lock);
-    g->cancelled = 1;
+    atomic_store(&g->cancelled, 1);
     pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&lock);
-}
-
-int fl_group_cancelled(FlGroup *g) {
-    pthread_mutex_lock(&lock);
-    int result = cancelled(g);
-    pthread_mutex_unlock(&lock);
-    return result;
 }
 
 // DESIGN §18, “A join should run the work it needs”. A single-child wait
@@ -226,7 +225,7 @@ int fl_group_join(FlGroup *g) {
     pthread_mutex_lock(&lock);
     g->closed = 1;
     drain(g, 0, NULL);
-    int success = !cancelled(g);
+    int success = !fl_group_cancelled(g);
     pthread_mutex_unlock(&lock);
     free(g);
     return success;

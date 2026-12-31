@@ -103,6 +103,24 @@ static Word boxed_list(Word callback, const Word *values, int n) {
     return boxes;
 }
 
+static Word cancel_first(Word callback, Word item) {
+    assert(fl_field(item, 0) == 17 && !calls);
+    calls++;
+    fl_group_cancel((FlGroup *)fl_field(callback, 0));
+    fl_drop(item);
+    return box(callback, 42);
+}
+
+static void interrupted(void *ctx) {
+    // Cancellation leaves one new box and three untouched inputs, including
+    // the second item in the runner's first claim. Join must drop all four.
+    Word callback = fl_make1(0, 0, (Word)ctx);
+    Word boxes = boxed_list(callback, (Word[]){17, 18, 19, 20}, 4);
+    Word result = fl_task_map_run(boxes, callback, 1, cancel_first, 0, 1, 1, 0);
+    assert(fl_tag(result) == 1 && fl_tag(fl_field_borrow(result, 0)) == 1);
+    fl_drop(result);
+}
+
 static void refused(void *ctx) {
     // pool.h: a cancelled ancestor prevents even the first runner starting.
     Word callback = fl_make(0, 0, 0, NULL);
@@ -191,5 +209,8 @@ int main(void) {
     FlGroup *parent = fl_group_new();
     assert(parent && fl_group_start(parent, refused, parent));
     assert(!fl_group_join(parent) && !calls);
+    parent = fl_group_new();
+    assert(parent && fl_group_start(parent, interrupted, parent));
+    assert(!fl_group_join(parent) && calls == 1);
     return 0;
 }
