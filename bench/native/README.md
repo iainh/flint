@@ -1,18 +1,18 @@
 # Native release benchmarks
 
-**Both Flint compilers led the tax loop and collection workloads.** The tax loop took 14.69 ms for the bootstrap compiler and 14.62 ms for self-hosted Flint. For comparison, Zig took 20.50 ms, Blood 34.74 ms and Go 52.33 ms. The collection took 3.22 and 3.33 ms for Flint, 5.01 ms for Zig, 5.06 ms for Blood and 6.14 ms for Go.
+**Go processed access logs in 18.00 ms, compared with 51.91 ms for the Flint bootstrap compiler and 88.03 ms for self-hosted Flint.** The gap narrowed on the cache simulation: Go took 42.50 ms and Flint took 46.03 and 47.21 ms. Rust led that workload at 26.88 ms.
 
-Go built all five programs in 147–215 ms and used 61–62 MiB of compiler memory. Blood took 797–824 ms and 177–178 MiB. Blood produced smaller stripped executables (117–119 KiB versus 1,577–1,585 KiB for Go). Both Flint compilers produced executables around 14.2 KiB. Zig produced the smallest files and OCaml used the least compiler memory on every workload.
+Both Flint compilers led the tax loop (15.83–15.85 ms) and collection (3.47–3.55 ms). The programs used about 1.45 MiB of memory on both systems workloads. Building them costs more memory: across all seven programs, compiler peak RSS was 87–90 MiB for Flint and 61–62 MiB for Go. OCaml used the least compiler memory and Zig produced the smallest executables on every workload.
 
-Fibonacci remains a gap. C++, Zig and Rust took 27.88–28.39 ms, compared with 30.85 ms for self-hosted Flint and 33.28 ms for the bootstrap compiler. Their relative order can depend on code placement, as the [paired measurements](#three-follow-up-optimizations) show.
+The chart uses the standard release compilers. The [feasibility experiments](#compiler-experiments) measure proposed changes separately.
 
-![Clean build time, compiler peak RSS, stripped size, execution time and program peak RSS for nine compilers and five workloads](comparison.png)
+![Clean build time, compiler peak RSS, stripped size, execution time and program peak RSS for nine compilers and seven workloads](comparison.png)
 
 Read each column separately. Bars start at zero and use the largest value in that column for that metric. The [summary](summary.csv) includes the middle 50% of timing samples and both original and stripped sizes. The [raw data](samples.csv) includes round zero, which the [plot script](plot.py) excludes.
 
 ## What each program does
 
-All programs read a decimal integer from standard input at runtime and print one result. The [driver](../native.py) reuses the [earlier comparison](../compare/method.md) for the first three workloads and adds C++, recursion and collections. It checks stdout and exit status before accepting a measurement.
+All programs read standard input at runtime. The [driver](../native.py) checks stdout and exit status against a Python reference before accepting a measurement. Access logs arrive as records. The other programs read a decimal integer.
 
 | Workload | Input | Work |
 |---|---:|---|
@@ -21,8 +21,36 @@ All programs read a decimal integer from standard input at runtime and print one
 | Tax loop | 30,000,000 | Sum the tax on each index from 1 through the input, modulo 10,000 before calculating tax. The reference uses complete periods and a remainder. |
 | Fibonacci | 35 | Evaluate both recursive branches without memoization. The reference uses an iterative recurrence. |
 | Collection | 500,000 | Generate `i % 1009` for zero-based indices, then fold in order using `(acc * 31 + x) % 1000003` from zero. |
+| [Access logs](../compare/logs.py) | 250,000 records | Parse service names, HTTP statuses and response sizes. Count errors (400 and above), sum bytes and compute an order-sensitive checksum. |
+| [LRU cache](../compare/cache_sim.py) | 2,000,000 accesses | Update a two-way write-back cache with 256 sets. Count hits, misses, evictions and dirty writebacks. |
+
+The log input contains 4,346,955 bytes of well-formed ASCII, including statuses 399 and 400, empty responses and byte counts above 32 bits. The driver generates it outside the timer. Timing includes pipe transfer and parsing. Blood and Roc buffer the whole stream. The others process lines. The reference splits fields and converts them to integers independently. The checksum includes service name length, which distinguishes the six services.
+
+The cache trace mixes three accesses to a hot region of 384 lines with one access across 8,192 lines. Each program generates the same trace, promotes hits and replaces the least recently used line on a full-set miss. It counts dirty evictions without flushing at exit. The reference tracks full addresses in ordered dictionaries rather than packed tags. This measures indexed updates and branch behaviour, not hardware cache latency.
 
 The collection benchmark compares representations as well as compilers. The Flint and OCaml sources prepend in descending order to build linked lists. Both Flint compilers now eliminate this particular list. Rust, Blood and C++ use vectors, Go fills a slice, Zig uses a single allocation and Roc appends to a `List`. The reference generates the sequence during the fold. All integer results fit the participating types. These are small native applications, not a measure of compiler throughput on large codebases.
+
+## Compiler experiments
+
+**A standalone LLVM helper beat Go on compiler memory for all seven programs.** Selective library loading also reduced self-hosted build time. Both prototypes produced byte-identical stripped executables on these workloads. Neither changes the compiler used for the chart.
+
+| Compiler and configuration | Build time (ms) | Peak compiler RSS (MiB) |
+|---|---:|---:|
+| Bootstrap with Clang | 79.45 | 88.3–89.9 |
+| Bootstrap with LLVM helper | 66.77 | 37.6–38.8 |
+| Self-hosted with Clang | 154.67 | 87.1–88.8 |
+| Self-hosted with LLVM helper | 125.77 | 37.8–39.1 |
+| Self-hosted with selective loading | 101.29 | 87.1–88.7 |
+| Self-hosted with both | 64.00 | 37.6–38.8 |
+
+Build time is the median of seven workload medians. RSS is the range of workload medians. Go used 60.5–62.2 MiB in the separate nine-compiler run. This measures the largest process, including external tools, rather than total simultaneous memory. The comparison does not establish a memory bound for large projects or ThinLTO.
+
+1. **Compiler memory.** A fresh x86-64 helper linked statically to LLVM 19 read the same IR, ran `default<O2>` through `LLVMRunPasses` and emitted a PIC object. The bootstrap kept its linker and the self-hosted prototype used `cc` for the final link. Median build time fell 10–22% across all 14 pairs. The helper adds 38.5 MiB to the toolchain. Linking the same helper dynamically reduced it to 14.3 KiB but raised peak RSS to 63.8–65.7 MiB in five measured builds per cell, above Go. See [Lattner and Adve, *LLVM*](https://doi.org/10.1109/CGO.2004.1281665) and the [LLVM pass builder API](https://llvm.org/doxygen/group__LLVMCCoreNewPM.html).
+2. **Self-hosted build time.** A stage 2 prototype followed transitive standard library imports instead of loading all 26 source modules. It kept builtins, I/O and all project modules. This alone saved 17–49% per workload. Combined with the static helper it saved 35–67%. On the compiler itself, both front ends emitted the same 5,378,002 bytes of LLVM IR. A production change still needs to check implicit dependencies, diagnostic order and editor behaviour. Compare [Cariappa, *On-Demand Parsing in Clang*](https://compiler-research.org/assets/presentations/VipulCariappa-CRCon26-OnDemandParsingInClang.pdf), which defers individual definitions rather than modules.
+3. **Function alignment.** Asking LLVM to align every function to 32 bytes (`-mllvm -align-all-functions=5`) cut Fibonacci from 35.01 to 30.81 ms for the bootstrap compiler and 32.87 to 29.30 ms for self-hosted Flint. Bootstrap cache simulation rose from 46.30 to 48.19 ms. Test selective alignment before changing defaults. [Curtsinger and Berger, *STABILIZER*](https://doi.org/10.1145/2451116.2451141) explain why a single layout can mislead. [Intel's branch alignment guidance](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/best-practices/mitigation-strategies-jcc-microcode.html) describes one possible mechanism, not a diagnosis of this CPU.
+4. **Executable size.** Switching the final link to LLD 19 (`-fuse-ld=lld`) reduced stripped size by 25–38%, to 9.1–11.9 KiB, with no change to application sources. Bootstrap build times rose 4–11%. Keep it optional. See [LLVM's ELF segment layout discussion](https://reviews.llvm.org/D67481) and [Fangrui Song's section layout examples](https://maskray.me/blog/exploring-the-section-layout-in-linker-output).
+
+The [experiment table](experiments.csv) records seven clean builds and 21 fresh executions per configuration after one warm-up each. We shuffled configurations within rounds with seed 30. Each build checked the full result. Warm-ups also checked both smaller inputs. `base` uses the current compiler, `direct` the static helper, `lazy` selective loading, `both` their combination, `align` 32-byte alignment and `lld` the alternative linker. `identical` compares the last stripped binary with its matching baseline. Timing differences between identical binaries reflect measurement variation.
 
 ## Three follow-up optimizations
 
@@ -102,7 +130,7 @@ On 31 December 2026, the Linux 6.1.190+ x86-64 host had two available Intel Xeon
 | [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) | `blood build --offline --release --opt 3`, bundled `std-store`, fresh `BLOOD_CACHE_DIR` per project |
 | Go 1.27.5 | `go build -buildvcs=false`, ten packages for the chain, no third-party dependencies |
 
-The driver shuffles all 45 combinations each round with seed 13 and runs them serially. Each clean build starts with fresh project files and no previous output. Each Go build gets a fresh copy of a cache seeded with `go build fmt`, so it compiles all application packages without rebuilding the standard library. Installed toolchains, global Zig toolchain caches and filesystem pages may be warm. Build time includes compiler startup, native linking and exit, measured around GNU time. It excludes generating sources, preparing caches, installing tools, fetching packages and stripping. These commands use their normal release safety settings, including checked Flint integers and unchecked Zig ReleaseFast arithmetic.
+The driver shuffles all 63 combinations each round with seed 13 and runs them serially. Each clean build starts with fresh project files and no previous output. Each Go build gets a fresh copy of a cache seeded with `go build fmt bufio os`, so it compiles all application packages without rebuilding the standard library. Installed toolchains, global Zig toolchain caches and filesystem pages may be warm. Build time includes compiler startup, native linking and exit, measured around GNU time. It excludes generating sources, preparing caches, installing tools, fetching packages and stripping. These commands use their normal release safety settings, including checked Flint integers and unchecked Zig ReleaseFast arithmetic.
 
 GNU time `%M` measures the largest individual process peak, not the simultaneous sum of compiler and linker memory. Program RSS comes from a separate full-input run per build. All sizes count the executable alone. GNU strip 2.44 removes symbols uniformly before execution. Roc includes its static platform; shared libraries used by other executables do not count towards file size.
 

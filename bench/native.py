@@ -13,16 +13,20 @@ import tempfile
 import time
 from unittest.mock import patch
 
-from compare import blood, flint, ocaml, roc, rust, zig
+from compare import blood, cache_sim, flint, logs, ocaml, roc, rust, zig
 from seven import expected, timed
 
 
-INPUTS = {'receipt': 12345, 'chain': 12345, 'batch': 30_000_000, 'fib': 35, 'collection': 500_000}
+SYSTEMS = {'logs': logs, 'cache': cache_sim}
+INPUTS = {'receipt': 12345, 'chain': 12345, 'batch': 30_000_000, 'fib': 35, 'collection': 500_000,
+          **{case: module.SIZE for case, module in SYSTEMS.items()}}
 COMPILERS = ('flint-zig', 'flint-self', 'rust', 'zig', 'ocaml', 'roc', 'cpp', 'blood', 'go')
 
 
 @cache
 def answer(case, n):
+    if case in SYSTEMS:
+        return SYSTEMS[case].answer(n)
     if case == 'fib':
         a, b = 0, 1
         for _ in range(n):
@@ -205,18 +209,22 @@ main! = |_args| {
 
 def prepare(root, compiler, case):
     lang = compiler.split('-')[0]
-    if lang == 'blood':
+    if case in SYSTEMS:
+        SYSTEMS[case].write(root, lang)
+    elif lang == 'blood':
         blood.write(root, case, 'base')
-        return blood.build(root, 'opt'), './opt'
-    if lang == 'go':
+    elif lang == 'go':
         go(root, case)
-        return ['go', 'build', '-buildvcs=false', '-o', 'app', '.'], './app'
-    if lang == 'cpp':
+    elif lang == 'cpp':
         cpp(root, case)
     elif case in ('fib', 'collection'):
         kernel(root, lang, case)
     else:
         {'flint': flint, 'rust': rust, 'ocaml': ocaml, 'roc': roc, 'zig': zig}[lang].write(root, case, 'base')
+    if lang == 'blood':
+        return blood.build(root, 'opt'), './opt'
+    if lang == 'go':
+        return ['go', 'build', '-buildvcs=false', '-o', 'app', '.'], './app'
     if lang == 'roc':
         roc.prepare(root)
         return roc.build(root, 'opt'), './main'
@@ -236,6 +244,11 @@ def prepare(root, compiler, case):
     return ['clang++', '-std=c++20', '-O3', 'main.cpp', '-o', 'app'], './app'
 
 
+@cache
+def stdin(case, n):
+    return logs.data(n) if case == 'logs' else f'{n}\n'.encode()
+
+
 def measure(root, compiler, case):
     command, exe = prepare(root, compiler, case)
     build, peak, _ = timed(root, command)
@@ -244,7 +257,7 @@ def measure(root, compiler, case):
     stripped = (root / exe).stat().st_size
     n = INPUTS[case]
     for value in (1, 17 if case == 'fib' else 10007, n):
-        data = f'{value}\n'.encode()
+        data = stdin(case, value)
         want = answer(case, value)
         _, rss, out = timed(root, [exe], data)
         if out != want:
@@ -271,7 +284,7 @@ if __name__ == '__main__':
         # Seed only the standard library. A shared writable Go cache would
         # let later rounds skip compilation of identical application packages.
         os.environ['GOWORK'] = 'off'
-        subprocess.run(['go', 'build', 'fmt'], cwd=std, env={**os.environ, 'GOCACHE': std}, check=True)
+        subprocess.run(['go', 'build', 'fmt', 'bufio', 'os'], cwd=std, env={**os.environ, 'GOCACHE': std}, check=True)
         writer = csv.writer(stream, lineterminator='\n')
         writer.writerow(['round', 'compiler', 'case', 'build_ns', 'build_KiB', 'bytes', 'stripped_bytes',
                          'run_KiB', *(f'run{i}_ns' for i in range(1, 6))])
