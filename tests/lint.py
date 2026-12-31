@@ -223,15 +223,24 @@ pub fn main() -> Int {
         self.assertEqual(self.text_of(root, found[3]), 'import flint/result')
         # Removal skips the import whose line has a comment.
         before = (root / 'src/main.fl').read_text()
-        p = self.run_cli(FLINT, root, 'lint', '--fix', '--format', 'json', status=0)
-        self.assertEqual(p.stdout, 'src/main.fl\n')
-        after = (root / 'src/main.fl').read_text()
-        self.assertEqual(after, before.replace('import flint/list.{map}\n', '').replace('import flint/string\nimport flint/bool\n', ''))
-        self.assertEqual(self.codes(root), [('unused_import', 4, 1)])
-        p = self.run_cli(FLINT, root, 'lint', '--fix', status=0)
-        self.assertEqual(p.stdout, '')
-        self.assertEqual((root / 'src/main.fl').read_text(), after)
-        self.run_cli(FLINT, root, 'check', status=0)
+        expected = before.replace('import flint/list.{map}\n', '').replace('import flint/string\nimport flint/bool\n', '')
+        self.fixes(root, expected, [('unused_import', 4, 1)])
+
+    def fixes(self, root, expected, remaining, *args):
+        # Each compiler fixes its own copy; both must write the same source.
+        for name, compiler in compilers():
+            with self.subTest(compiler=name):
+                copy = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, copy)
+                shutil.copytree(root, copy, dirs_exist_ok=True)
+                p = self.run_cli(compiler, copy, 'lint', *args, '--fix', '--format', 'json', status=0)
+                self.assertEqual(p.stdout, 'src/main.fl\n')
+                self.assertEqual((copy / 'src/main.fl').read_text(), expected)
+                self.assertEqual(self.codes(copy, *args), remaining)
+                p = self.run_cli(compiler, copy, 'lint', *args, '--fix', status=0)
+                self.assertEqual(p.stdout, '')
+                self.assertEqual((copy / 'src/main.fl').read_text(), expected)
+                self.run_cli(compiler, copy, 'check', status=0)
 
     def test_wildcard_variant(self):
         main = '''import shapes
@@ -322,15 +331,10 @@ pub fn main() -> Int {
         self.assertEqual([(f['line'], f['column']) for f in found],
                          [(3, 4), (3, 8), (3, 11), (5, 4), (5, 9), (7, 4), (7, 9)])
         before = (root / 'src/main.fl').read_text()
-        p = self.run_cli(FLINT, root, 'lint', '--warn', 'missing_annotation', '--fix', status=0)
-        self.assertEqual(p.stdout, 'src/main.fl\n')
-        after = (root / 'src/main.fl').read_text()
-        self.assertIn('fn add(x: Int, y: Int) -> Int { x + y }', after)
-        self.assertIn('fn same(x: a) -> a { x }', after)
-        self.assertIn('fn wrap(s: shapes.Shape) -> List(shapes.Shape) {', after)
-        self.assertNotEqual(before, after)
-        self.assertEqual(self.codes(root, '--warn', 'missing_annotation'), [])
-        self.run_cli(FLINT, root, 'check', status=0)
+        expected = (before.replace('fn add(x, y) {', 'fn add(x: Int, y: Int) -> Int {')
+                    .replace('fn same(x) {', 'fn same(x: a) -> a {')
+                    .replace('fn wrap(s) {', 'fn wrap(s: shapes.Shape) -> List(shapes.Shape) {'))
+        self.fixes(root, expected, [], '--warn', 'missing_annotation')
 
     def test_unqualified_value_import(self):
         root = self.project('''import flint/list.{map}

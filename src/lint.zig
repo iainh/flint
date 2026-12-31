@@ -31,7 +31,7 @@ pub const rules = [_]Rule{
 pub const groups = [_]Str{ "correctness", "unused", "pedantic" };
 
 pub fn rule(id: Id) Rule {
-    return rules[@intFromEnum(id)];
+    return rules[@backingInt(id)];
 }
 
 pub fn parseLevel(text: Str) ?Level {
@@ -46,7 +46,7 @@ pub const Policy = struct {
     },
 
     pub fn level(p: Policy, id: Id) Level {
-        return p.levels[@intFromEnum(id)];
+        return p.levels[@backingInt(id)];
     }
 
     /// `warnings` changes every rule that currently warns, so
@@ -509,8 +509,7 @@ fn importRange(text: Str, loc: m.Loc) struct { loc: m.Loc, end: ?usize, fix: ?Ed
     return .{ .loc = start_loc, .end = end, .fix = fix };
 }
 
-/// Apply non-overlapping edits in order. Later edits that overlap an
-/// earlier one are skipped and returned in `skipped`.
+/// Apply edits in offset order, skipping any that overlap an earlier one.
 pub fn apply(a: A, text: Str, edits: []const Edit) !struct { text: Str, applied: usize } {
     const sorted = try a.dupe(Edit, edits);
     std.mem.sort(Edit, sorted, {}, struct {

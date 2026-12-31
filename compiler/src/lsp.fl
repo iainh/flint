@@ -16,6 +16,7 @@ import format
 import json
 import library
 import link
+import lint
 import lsp_query
 import navigation
 import refactor
@@ -188,26 +189,58 @@ fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
   } }
 }
 
+// src/lsp.zig: the same lint IDs and ranges as `front lint`, with the
+// unsaved manifest's [lint] policy. Invalid settings report on flint.toml.
+fn lint_items(root: String, docs: List(Doc), cache: editor.Cache) -> List(#(String, String)) {
+  let manifest = case find(docs, "flint.toml") {
+    Ok(Doc(_, _, _, text)) -> text
+    Error(_) -> case fs.read(path.join(root, "flint.toml")) { Ok(data) -> result.unwrap(bytes.to_string(data), "") Error(_) -> "" }
+  }
+  let #(policy, config) = case result.try(resolve.lint_settings(manifest), lint.from_manifest) {
+    Ok(p) -> #(p, [])
+    Error(raw) -> {
+      let #(_, line, col, text) = diagnostics.parse(raw)
+      let #(message, hint, _) = diagnostics.split_metadata(text, "flint.toml")
+      let entry = diagnostics.resolve_entry(diagnostics.Entry("invalid_lint_config", "", diagnostics.ErrorSeverity, "flint.toml", line, col, 0, message, hint, [], False))
+      #(lint.defaults(), [#("flint.toml", join(["{\"source\":\"flint\",\"severity\":1,\"code\":\"invalid_lint_config\",\"range\":", diagnostics.lsp_range(manifest, line, col, 0),
+        ",\"message\":", json.quote(diagnostics.lsp_message(entry)), "}"]))])
+    }
+  }
+  let modules = list.map(editor.checked_documents(cache), fn(d) { let editor.Document(_, _, m) = d m })
+  let files = editor.sources(cache)
+  let syntactic = lint.syntax_rules(modules, files)
+  let found = lint.finish(policy, list.append(syntactic, lint.typed_rules(modules, modules, editor.checked_core(cache), files, syntactic)))
+  list.append(config, list.filter_map(found, fn(f) {
+    use data <- result.map(lint.path_text(files, f.path))
+    let entry = diagnostics.Entry(f.id, "", diagnostics.WarningSeverity, f.path, f.line, f.column, 0, f.message, f.hint, [], False)
+    #(f.path, lint.lsp_diagnostic(f, data, json.quote(diagnostics.lsp_message(entry))))
+  }))
+}
+
 fn warnings(root: String, docs: List(Doc), cache: editor.Cache) -> List(String) {
   let files = editor.checked_documents(cache)
   let notices = navigation.deprecations(list.map(files, fn(f) { case f { editor.Document(_, _, m) -> m } }))
-  list.fold(files, [], fn(acc, f) { case f { editor.Document(file, text, m) -> case navigation.warnings(notices, m) {
-    [] -> acc
+  let notes = list.flat_map(files, fn(f) { case f { editor.Document(file, text, m) -> case navigation.warnings(notices, m) {
+    [] -> []
     items -> {
       let layout = spans.read(text)
-      let messages = list.map(items, fn(item) { case item {
+      list.map(items, fn(item) { case item {
         navigation.Warning(at, name, message) -> {
           let range = lsp_query.range(spans.name(layout, at, name))
           let deprecated = name != "todo"
           let diagnostics.Info(code, _, _) = diagnostics.classify(message, diagnostics.WarningSeverity, deprecated)
           let tags = case deprecated { False -> "" True -> "\"tags\":[2]," }
-          join(["{\"source\":\"flint\",\"severity\":2,\"code\":", json.quote(code), ",", tags, "\"range\":", range, ",\"message\":", json.quote(message), "}"])
+          #(file, join(["{\"source\":\"flint\",\"severity\":2,\"code\":", json.quote(code), ",", tags, "\"range\":", range, ",\"message\":", json.quote(message), "}"]))
         }
       } })
-      publish(root, docs, file, lsp_query.separated(messages, ","))
-      [file, ..acc]
     }
   } } })
+  let items = list.append(notes, lint_items(root, docs, cache))
+  let names = list.unique(list.map(items, fn(item) { let #(name, _) = item name }))
+  list.each(names, fn(name) {
+    publish(root, docs, name, lsp_query.separated(list.filter_map(items, fn(item) { let #(n, text) = item case n == name { True -> Ok(text) False -> Error(Nil) } }), ","))
+  })
+  names
 }
 
 fn finish(project: Project, changed: String, report: editor.Report, enabled: Bool) -> Project {
