@@ -610,7 +610,7 @@ fn loop(state: State, projects: List(Project), stdlib: List(syntax.Module), inpu
 }
 
 @native_only pub fn serve() -> Int {
-  case result.try(link.root(), fn(root) { library.load(root, []) }) {
+  case result.try(link.root(), fn(root) { library.load(root, [], []) }) {
     Ok(stdlib) -> loop(Fresh, [], stdlib, start_frame())
     Error(e) -> { io.println_error(e) 1 }
   }

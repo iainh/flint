@@ -625,6 +625,20 @@ pub fn main() {
                 self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
         self.invoke(project, FLINT, 'interpret')
 
+    def test_implicit_library_dependencies(self):
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/io
+pub fn main() {
+  let assert <<n, 9>> = <<7, 9>>
+  io.println_int(n)
+  io.println("a" <> "b")
+}''')
+        for compiler in (FLINT, FRONT):
+            self.build(compiler, project, 'probe', [(b'', 0, b'7\nab\n', b'')])
+        (project / 'src/main.fl').write_text('''fn keep(x: BitArray, y: UtfCodepoint) { #(x, y) }
+pub fn main() { Nil }''')
+        self.invoke(project, FRONT, '--check')
+
     def test_main_result(self):
         project = self.project()
         for source, status in [

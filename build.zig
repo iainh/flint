@@ -78,6 +78,13 @@ pub fn build(b: *std.Build) void {
     helper.addFileArg(b.path("compiler/thinlto.cpp"));
     const install_helper = b.addInstallBinFile(helper.addOutputFileArg("flint-thinlto"), "flint-thinlto");
     b.step("thinlto", "Install the optional native LLVM partition helper").dependOn(&install_helper.step);
+    const compile_emit =
+        \\exec "${CXX:-c++}" $(llvm-config --cxxflags) -O2 "$1" -o "$2" -Wl,--gc-sections -s $(llvm-config --link-static --ldflags --libs native passes irreader --system-libs)
+    ;
+    const emit = b.addSystemCommand(&.{ "sh", "-ec", compile_emit, "flint-llvm" });
+    emit.addFileArg(b.path("compiler/emit.cpp"));
+    const install_emit = b.addInstallBinFile(emit.addOutputFileArg("flint-llvm"), "flint-llvm");
+    b.step("llvm", "Install the optional static native LLVM object emitter").dependOn(&install_emit.step);
     b.installDirectory(.{
         .source_dir = b.path("src"),
         .install_dir = .lib,

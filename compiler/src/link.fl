@@ -79,7 +79,18 @@ fn compile(base: String, input: String, output: String, large: Bool) -> Result(N
   let flags = ["-O2", "-pthread", "-Wl,--gc-sections", "-Wno-override-module", "-o", output, input, ..inputs]
   // Missing or incompatible optional LLVM tools leave the original input
   // intact. Report the normal Clang diagnostic if that path fails too.
-  case large && partitioned(input, output, inputs) {
+  let optimized = case large, packaged {
+    True, _ -> partitioned(input, output, inputs)
+    False, True -> {
+      let object = input <> ".o"
+      let ok = succeeds("flint-llvm", [input, object])
+        && succeeds("cc", ["-pie", "-pthread", "-Wl,--gc-sections", "-o", output, object, ..inputs])
+      fs.remove(object)
+      ok
+    }
+    False, False -> False
+  }
+  case optimized {
     True -> Ok(Nil)
     False -> case process.run("clang", flags) {
       Error(e) -> Error(string.append("clang: ", e))

@@ -1,10 +1,12 @@
 # Native release benchmarks
 
-**Go processed access logs in 18.00 ms, compared with 51.91 ms for the Flint bootstrap compiler and 88.03 ms for self-hosted Flint.** The gap narrowed on the cache simulation: Go took 42.50 ms and Flint took 46.03 and 47.21 ms. Rust led that workload at 26.88 ms.
+**Both Flint compilers used less peak memory than Go on all seven builds.** Workload medians ranged from 36.1 to 37.2 MiB for Flint, 61.1 to 62.1 MiB for Go and 19.5 to 22.6 MiB for OCaml. Flint had the fastest clean build on every workload: the bootstrap compiler led six and self-hosted Flint led the ten-module chain.
 
-Both Flint compilers led the tax loop (15.83–15.85 ms) and collection (3.47–3.55 ms). The programs used about 1.45 MiB of memory on both systems workloads. Building them costs more memory: across all seven programs, compiler peak RSS was 87–90 MiB for Flint and 61–62 MiB for Go. OCaml used the least compiler memory and Zig produced the smallest executables on every workload.
+Compared with the previous nine-compiler run (`ba16bf1`), the median of the seven build medians fell from 84.61 to 69.53 ms for the bootstrap compiler and from 167.98 to 74.98 ms for self-hosted Flint. Every workload built faster. A separate comparison against the previous builds found all 14 stripped Flint executables byte-identical. Execution times still varied between runs, including bootstrap Fibonacci (34.74 to 37.03 ms).
 
-The chart uses the standard release compilers. The [feasibility experiments](#compiler-experiments) measure proposed changes separately.
+Go still processed access logs in 18.31 ms, compared with 51.79 ms for the Flint bootstrap compiler and 90.16 ms for self-hosted Flint. The gap narrowed on the cache simulation: Go took 43.32 ms and Flint took 48.34 and 47.97 ms.
+
+The chart uses the optional `flint-llvm` helper for both Flint compilers and selective library loading for self-hosted Flint. The [earlier experiments](#compiler-experiments) separate these effects and compare alternative linker settings.
 
 ![Clean build time, compiler peak RSS, stripped size, execution time and program peak RSS for nine compilers and seven workloads](comparison.png)
 
@@ -32,7 +34,7 @@ The collection benchmark compares representations as well as compilers. The Flin
 
 ## Compiler experiments
 
-**A standalone LLVM helper beat Go on compiler memory for all seven programs.** Selective library loading also reduced self-hosted build time. Both prototypes produced byte-identical stripped executables on these workloads. Neither changes the compiler used for the chart.
+These measurements predate the chart. We adopted the static helper and selective library loading, and left function alignment and the final linker unchanged.
 
 | Compiler and configuration | Build time (ms) | Peak compiler RSS (MiB) |
 |---|---:|---:|
@@ -46,11 +48,11 @@ The collection benchmark compares representations as well as compilers. The Flin
 Build time is the median of seven workload medians. RSS is the range of workload medians. Go used 60.5–62.2 MiB in the separate nine-compiler run. This measures the largest process, including external tools, rather than total simultaneous memory. The comparison does not establish a memory bound for large projects or ThinLTO.
 
 1. **Compiler memory.** A fresh x86-64 helper linked statically to LLVM 19 read the same IR, ran `default<O2>` through `LLVMRunPasses` and emitted a PIC object. The bootstrap kept its linker and the self-hosted prototype used `cc` for the final link. Median build time fell 10–22% across all 14 pairs. The helper adds 38.5 MiB to the toolchain. Linking the same helper dynamically reduced it to 14.3 KiB but raised peak RSS to 63.8–65.7 MiB in five measured builds per cell, above Go. See [Lattner and Adve, *LLVM*](https://doi.org/10.1109/CGO.2004.1281665) and the [LLVM pass builder API](https://llvm.org/doxygen/group__LLVMCCoreNewPM.html).
-2. **Self-hosted build time.** A stage 2 prototype followed transitive standard library imports instead of loading all 26 source modules. It kept builtins, I/O and all project modules. This alone saved 17–49% per workload. Combined with the static helper it saved 35–67%. On the compiler itself, both front ends emitted the same 5,378,002 bytes of LLVM IR. A production change still needs to check implicit dependencies, diagnostic order and editor behaviour. Compare [Cariappa, *On-Demand Parsing in Clang*](https://compiler-research.org/assets/presentations/VipulCariappa-CRCon26-OnDemandParsingInClang.pdf), which defers individual definitions rather than modules.
+2. **Self-hosted build time.** A stage 2 prototype followed transitive standard library imports instead of loading all 26 source modules. It kept builtins, I/O and all project modules. This alone saved 17–49% per workload. Combined with the static helper it saved 35–67%. The integrated loader also checks for implicit bit-array dependencies, restores declaration order and keeps the editor’s full index. The previous and current compilers emitted identical LLVM IR for the updated compiler sources. Compare [Cariappa, *On-Demand Parsing in Clang*](https://compiler-research.org/assets/presentations/VipulCariappa-CRCon26-OnDemandParsingInClang.pdf), which defers individual definitions rather than modules.
 3. **Function alignment.** Asking LLVM to align every function to 32 bytes (`-mllvm -align-all-functions=5`) cut Fibonacci from 35.01 to 30.81 ms for the bootstrap compiler and 32.87 to 29.30 ms for self-hosted Flint. Bootstrap cache simulation rose from 46.30 to 48.19 ms. Test selective alignment before changing defaults. [Curtsinger and Berger, *STABILIZER*](https://doi.org/10.1145/2451116.2451141) explain why a single layout can mislead. [Intel's branch alignment guidance](https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/best-practices/mitigation-strategies-jcc-microcode.html) describes one possible mechanism, not a diagnosis of this CPU.
 4. **Executable size.** Switching the final link to LLD 19 (`-fuse-ld=lld`) reduced stripped size by 25–38%, to 9.1–11.9 KiB, with no change to application sources. Bootstrap build times rose 4–11%. Keep it optional. See [LLVM's ELF segment layout discussion](https://reviews.llvm.org/D67481) and [Fangrui Song's section layout examples](https://maskray.me/blog/exploring-the-section-layout-in-linker-output).
 
-The [experiment table](experiments.csv) records seven clean builds and 21 fresh executions per configuration after one warm-up each. We shuffled configurations within rounds with seed 30. Each build checked the full result. Warm-ups also checked both smaller inputs. `base` uses the current compiler, `direct` the static helper, `lazy` selective loading, `both` their combination, `align` 32-byte alignment and `lld` the alternative linker. `identical` compares the last stripped binary with its matching baseline. Timing differences between identical binaries reflect measurement variation.
+The [experiment table](experiments.csv) records seven clean builds and 21 fresh executions per configuration after one warm-up each. We shuffled configurations within rounds with seed 30. Each build checked the full result. Warm-ups also checked both smaller inputs. `base` uses Clang and eager loading, `direct` the static helper, `lazy` selective loading, `both` their combination, `align` 32-byte alignment and `lld` the alternative linker. `identical` compares the last stripped binary with its matching baseline. Timing differences between identical binaries reflect measurement variation.
 
 ## Three follow-up optimizations
 
@@ -116,7 +118,7 @@ We shuffled the four executables each round and took medians over 21 rounds afte
 
 ## How the measurements work
 
-On 31 December 2026, the Linux 6.1.190+ x86-64 host had two available Intel Xeon CPUs at 2.60 GHz and glibc 2.41. The baseline for the collection changes was `391693e`. Both Flint compilers took the same `.fl` inputs and used Clang 19.1.7 at `-O2`. The projects fall below Flint’s 4 MiB ThinLTO threshold.
+On 31 December 2026, the Linux 6.1.190+ x86-64 host had two available Intel Xeon CPUs at 2.60 GHz and glibc 2.41. The baseline for the collection changes was `391693e`. Both Flint compilers took the same `.fl` inputs and used `flint-llvm` with LLVM 19.1.7 at `-O2`. The projects fall below Flint’s 4 MiB ThinLTO threshold.
 
 | Tool | Release command or settings |
 |---|---|
@@ -142,6 +144,7 @@ Install the tools above, Python 3, GNU time, GNU binutils and [Roc 0.1.0](https:
 
 ```sh
 zig build -Doptimize=ReleaseFast
+zig build llvm  # Requires llvm-config, static LLVM development libraries and a C++ compiler.
 export PATH="$PWD/zig-out/bin:$PWD/compiler/build:$PATH"
 sh compiler/build-runtime.sh
 (cd compiler && flint build --release && ./build/front --build)

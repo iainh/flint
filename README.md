@@ -170,7 +170,9 @@ If you only need a total, calculate each value inside the fold. The [sales repor
 
 `flint build --release`, `flint run --release` and the self-hosted compiler’s `--build` use LLVM. For native builds with at least 4 MiB of LLVM IR, Flint can optimize four partitions with two concurrent ThinLTO jobs. Install LLD for Clang and use matching LLVM versions.
 
-For [faster partition preparation](bench/bootstrap.md), run `zig build thinlto` from the source root and put `zig-out/bin` on `PATH`. Building the optional `flint-thinlto` helper requires a C++ compiler (`CXX` or `c++`), `llvm-config` and LLVM development headers and libraries. We tested LLVM 19. Both compilers look for the helper on `PATH`. If it’s absent or fails, they try `llvm-extract`, `llvm-split` and `opt` instead. Smaller builds, cross-compilation and systems without compatible tools use whole-module Clang `-O2`.
+For [lower peak compiler memory](bench/native/README.md) on native builds below 4 MiB of IR, run `zig build llvm` and put `zig-out/bin` on `PATH`. Both compilers can then use `flint-llvm` to optimize the module at `-O2` and emit a position-independent object. The self-hosted compiler needs the packaged runtime (`sh compiler/build-runtime.sh`) and `cc` for this path. The helper links LLVM statically and adds about 39 MiB to the toolchain, not to each program.
+
+For [faster partition preparation](bench/bootstrap.md), run `zig build thinlto`. If `flint-thinlto` is absent from `PATH` or fails, both compilers try `llvm-extract`, `llvm-split` and `opt` instead. Building either optional helper requires a C++ compiler (`CXX` or `c++`), `llvm-config` and LLVM development headers and libraries. We tested LLVM 19. Cross-compilation and builds without compatible tools use whole-module Clang `-O2`.
 
 ThinLTO reuses optimized partitions in `build/.flint-cache` when their code and dependencies still match. LLD periodically prunes its entries to a 256 MiB target. Both compilers rebuild constant data and run a full link even on a cache hit. `flint clean` clears both development and release caches.
 
@@ -472,7 +474,7 @@ Install Clang 15 or later and the libc development files. Keep `front` alongside
 echo 200 | examples/receipt/build/receipt
 ```
 
-Expect `tax=26 total=226`. Neither build calls Zig or `flint`. `front` reads the project's `flint.toml` and `src/`, checks types and contracts, specializes reachable functions and verifies [typed Core](compiler/src/core.fl). It tracks last uses while emitting LLVM, then invokes Clang to compile the IR and link the C runtime. A successful build replaces `build/<project name>`.
+Expect `tax=26 total=226`. Neither build calls Zig or `flint`. `front` reads the project's `flint.toml` and `src/`, checks types and contracts, specializes reachable functions and verifies [typed Core](compiler/src/core.fl). It checks every project module but loads only the standard library modules needed by imports and language syntax, including their dependencies. The editor still indexes the full library. `front` tracks last uses while emitting LLVM, then compiles the IR and links the C runtime. A successful build replaces `build/<project name>`.
 
 Use `front --build --timings` to print phase times in nanoseconds to standard error after a successful build. See the [matched build and program benchmarks](bench/bootstrap.md) for what each phase measures and why `flint` remains the default.
 

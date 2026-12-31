@@ -81,13 +81,13 @@ fn elapsed(key: String, start: Int, end: Int) -> Nil {
 
 // The bootstrap compiler accepts application projects only. Reject C
 // manifests before checking so an unused import cannot look supported.
-fn compile(config: resolve.Manifest, modules: List(syntax.Module), mode: String, start: Int) -> Result(String, String) {
+fn compile(config: resolve.Manifest, modules: List(syntax.Module), files: List(source.Source), mode: String, start: Int) -> Result(String, String) {
   case config {
     resolve.Manifest(name, []) -> {
       let timed = mode == "--timings"
       let parsed = stamp(timed)
       use root <- result.try(link.root())
-      use all <- result.try(library.load(root, modules))
+      use all <- result.try(library.load(root, modules, files))
       let loaded = stamp(timed)
       use declarations <- result.try(headers.build(all))
       use solved <- result.try(check.bodies(declarations, all, dict.new(), False))
@@ -147,11 +147,7 @@ fn project(files: List(source.Source), manifest: String, mode: String, start: In
       Error(e) -> Error(e)
       Ok(Project(config, modules)) -> case mode {
         "--tree" -> Ok(writer.finish(dump.trees(writer.new(), modules)))
-        "--check" -> compile(config, modules, mode, start)
-        "--core" -> compile(config, modules, mode, start)
-        "--llvm" -> compile(config, modules, mode, start)
-        "--build" -> compile(config, modules, mode, start)
-        "--timings" -> compile(config, modules, mode, start)
+        "--check" | "--core" | "--llvm" | "--build" | "--timings" -> compile(config, modules, files, mode, start)
         _ -> {
           let count = list.fold(modules, 0, fn(n, _) { n + 1 })
           Ok(string.append("ok=", string.append(int.to_string(count), "\n")))

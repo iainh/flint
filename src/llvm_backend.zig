@@ -62,6 +62,10 @@ pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Ta
     // compilation independent of the host linker's target support.
     if (target == Target.host and out.logicalPos() >= 4 * 1024 * 1024) {
         if (partitioned(a, io, path)) |object| return object else |_| {}
+    } else if (target == Target.host) {
+        if (std.process.run(a, io, .{ .argv = &.{ "flint-llvm", path, "-" } })) |run| {
+            if (run.term.success() and std.mem.startsWith(u8, run.stdout, "\x7fELF")) return run.stdout;
+        } else |_| {}
     }
     const loc = m.Loc{ .path = "llvm", .line = 1, .column = 1 };
     const run = std.process.run(a, io, .{ .argv = &.{ "clang", target.clangArg(), "-x", "ir", "-O2", "-fPIC", "-c", path, "-o", "-" } }) catch |err|

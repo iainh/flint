@@ -1,10 +1,12 @@
 import flint/bytes
+import flint/dict
 import flint/fs
 import flint/list
 import flint/path
 import flint/result
 import flint/string
 import parser
+import source
 import syntax
 
 // src/sema.zig supplies io without a source file. Parsing its
@@ -41,7 +43,7 @@ fn builtins() -> Result(syntax.Module, String) {
   }
 }
 
-@native_only pub fn load(root: String, modules: List(syntax.Module)) -> Result(List(syntax.Module), String) {
+@native_only pub fn load(root: String, modules: List(syntax.Module), files: List(source.Source)) -> Result(List(syntax.Module), String) {
   use data <- result.try(builtins())
   use output <- result.try(declarations("io", "pub fn read_line() -> Result(String, String) {}
     pub fn print(text: String) -> Nil {}
@@ -49,21 +51,54 @@ fn builtins() -> Result(syntax.Module, String) {
     pub fn print_error(text: String) -> Nil {}
     pub fn println_error(text: String) -> Nil {}
     pub fn println_int(value: Int) -> Nil {}"))
-  read(path.join(root, "src"), ["args", "array", "bit_array", "bool", "bytes", "bytes_tree", "dict", "dynamic", "dynamic/decode",
-    "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "set", "string", "string_tree", "task", "uri", "writer"], [data, output, ..modules])
+  let names = ["args", "array", "bit_array", "bool", "bytes", "bytes_tree", "dict", "dynamic", "dynamic/decode",
+    "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "set", "string", "string_tree", "task", "uri", "writer"]
+  // The editor indexes the whole library before it opens any project.
+  // CLI builds defer parsing at module granularity (compare Cariappa,
+  // On-Demand Parsing in Clang, CRCon 2026). Keep declaration order stable
+  // regardless of import order, including mutually importing modules.
+  let roots = case modules {
+    [] -> names
+    _ -> list.fold(modules, list.fold(files, [], implicit), dependencies)
+  }
+  use loaded <- result.try(read(path.join(root, "src"), names, roots, dict.new()))
+  Ok(list.fold(names, [data, output, ..modules], fn(acc, name) {
+    case dict.get(loaded, name) { Ok(tree) -> [tree, ..acc] Error(_) -> acc }
+  }))
 }
 
-fn read(dir: String, names: List(String), modules: List(syntax.Module)) -> Result(List(syntax.Module), String) {
-  case names {
-    [] -> Ok(modules)
-    [name, ..rest] -> {
-      let file = path.join(dir, string.append(name, ".fl"))
-      case fs.read(file) {
-        Error(e) -> Error(file |> string.append(": ") |> string.append(e))
-        Ok(data) -> case parser.library(name, data) {
-          Error(e) -> Error(e)
-          Ok(tree) -> read(dir, rest, [tree, ..modules])
-        }
+// Bit patterns and built-in type names can refer to declarations without
+// an import. Scan the same snapshot as the parser. A match in a comment
+// only loads an extra module; it never exposes new names in the scope.
+fn implicit(acc: List(String), file: source.Source) -> List(String) {
+  let source.Source(_, data) = file
+  case bytes.to_string(data) {
+    Ok(text) -> case string.contains(text, "<<") || string.contains(text, "BitArray") || string.contains(text, "UtfCodepoint") {
+      True -> ["bit_array", ..acc]
+      False -> acc
+    }
+    Error(_) -> ["bit_array", ..acc]
+  }
+}
+
+fn dependencies(acc: List(String), tree: syntax.Module) -> List(String) {
+  let syntax.Module(_, imports, _, _, _) = tree
+  list.fold(imports, acc, fn(rest, item) {
+    case item { syntax.Import(_, "flint/" <> name, _, _) -> [name, ..rest] _ -> rest }
+  })
+}
+
+fn read(dir: String, names: List(String), pending: List(String), loaded: Dict(String, syntax.Module)) -> Result(Dict(String, syntax.Module), String) {
+  case pending {
+    [] -> Ok(loaded)
+    [name, ..rest] -> case dict.has_key(loaded, name) || !list.contains(names, name) {
+      True -> read(dir, names, rest, loaded)
+      False -> {
+        let file = path.join(dir, name <> ".fl")
+        use data <- result.try(result.map_error(fs.read(file), fn(e) { file <> ": " <> e }))
+        use tree <- result.try(parser.library(name, data))
+        let next = dependencies(implicit(rest, source.Source(name, data)), tree)
+        read(dir, names, next, dict.insert(loaded, name, tree))
       }
     }
   }
