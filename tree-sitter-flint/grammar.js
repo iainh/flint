@@ -40,7 +40,8 @@ module.exports = grammar({
 
     deprecated: $ => seq('@', 'deprecated', '(', $.string, ')'),
     internal: _ => seq('@', 'internal'),
-    type_declaration: $ => seq(repeat(choice($.internal, $.deprecated)), optional('pub'), optional('opaque'), 'type', field('name', $.identifier),
+    scoped: _ => seq('@', 'scoped'),
+    type_declaration: $ => seq(repeat(choice($.internal, $.deprecated, $.scoped)), optional('pub'), optional('opaque'), 'type', field('name', $.identifier),
       optional(seq('(', series($.type_parameter), ')')),
       choice(seq('{', repeat1($.variant), '}'), seq('=', field('alias', $._type)))),
     constant_declaration: $ => seq(repeat(choice($.internal, $.deprecated)), optional('pub'), 'const', field('name', $.identifier),
