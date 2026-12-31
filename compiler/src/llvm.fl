@@ -231,13 +231,13 @@ fn arithmetic(op: syntax.Op) -> String {
 // src/llvm_backend.zig: split the block at each check so the optimizer
 // can keep the test in a register and the trap out of the loop.
 fn check(g: Gen, s: Scope, loc: syntax.Loc, bad: String, reason: String) -> Gen {
-  case s { Scope(_, _, path, _) -> case loc { syntax.Loc(l, c) -> case fresh(g, "trap") {
+  case s { Scope(_, _, path, _) -> case fresh(g, "trap") {
     Value(out, trap) -> case fresh(out, "ok") {
       Value(end, ok) -> line(end, join(["br i1 ", bad, ", label %", trap, ", label %", ok, "\n", trap,
-        ":\ncall void @fl_trap(ptr ", path, ", i64 ", num(l), ", i64 ", num(c), ", ptr ", reason,
+        ":\ncall void @fl_trap(ptr ", path, ", i64 ", num(syntax.line(loc)), ", i64 ", num(syntax.column(loc)), ", ptr ", reason,
         ")\nunreachable\n", ok, ":"]))
     }
-  } } }
+  } }
 }
 
 fn overflow(g: Gen, s: Scope, loc: syntax.Loc, op: String, a: String, b: String) -> Value {
@@ -344,7 +344,7 @@ fn outer_test(g: Gen, p: core.Pat, x: String, seen: Dict(String, String), shared
     core.Alias(inner, _) -> outer_test(g, inner, x, seen, shared)
     core.Tag(_, _) -> case dict.get(seen, "tag") {
       Ok(v) -> Tested(g, v, seen)
-      Error(_) -> case call(g, "@fl_tag", [x]) {
+      Error(_) -> case call(g, "@fl_tag.inline", [x]) {
         Value(out, v) -> Tested(out, v, dict.insert(seen, "tag", v))
       }
     }
@@ -393,7 +393,7 @@ fn projections(g: Gen, fields: List(core.Pat), x: String, miss: String, acc: Lis
   case fields {
     [] -> Bindings(g, acc)
     [core.Bind("_", _), ..rest] -> projections(g, rest, x, miss, acc, i + 1)
-    [p, ..rest] -> case call(g, "@fl_field_borrow", [x, num(i)]) {
+    [p, ..rest] -> case call(g, "@fl_field_borrow.inline", [x, num(i)]) {
       Value(out, v) -> case outer_test(out, p, v, dict.new(), False) {
         Tested(next, tested, _) -> case pattern(next, p, v, tested, miss, acc) {
           Bindings(end, more) -> projections(end, rest, x, miss, more, i + 1)
@@ -696,7 +696,7 @@ fn inputs(params: List(core.Param), i: Int) -> List(Local) {
 // carries the borrow bit. C task invocations pass an untagged owner.
 fn invoke(callee: Value, s: Scope, f: core.Expr, args: List(core.Expr)) -> Value {
   case callee { Value(g, closure) -> case arguments(g, s, args) {
-    Args(out, vs) -> case call(out, "@fl_field_borrow", [closure, "0"]) {
+    Args(out, vs) -> case call(out, "@fl_field_borrow.inline", [closure, "0"]) {
       Value(next, raw) -> case assign(next, join(["inttoptr i64 ", raw, " to ptr"])) {
         Value(end, ptr) -> case f {
           core.Expr(_, _, core.Borrow(_)) -> case assign(end, join(["or i64 ", closure, ", 1"])) {
@@ -794,10 +794,11 @@ pub fn emit(functions: List(core.Fun)) -> Result(String, String) {
     "declare i64 @fl_concat_many(i64, ptr nocapture readonly)",
     "declare i64 @fl_make1(i64, i64, i64)", "declare i64 @fl_make2(i64, i64, i64, i64)",
     "declare i64 @fl_make3(i64, i64, i64, i64, i64)", "declare i64 @fl_make4(i64, i64, i64, i64, i64, i64)",
-    // src/runtime.c asserts the tag offset and three-word box header.
-    "define internal i64 @fl_tag(i64 %x) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%q = getelementptr i64, ptr %p, i64 2\n%t = load i32, ptr %q\n%r = zext i32 %t to i64\nret i64 %r\n}",
+    // llvm-split promotes local symbols. Keep these names distinct from
+    // the public functions in src/runtime.c, which asserts both offsets.
+    "define internal i64 @fl_tag.inline(i64 %x) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%q = getelementptr i64, ptr %p, i64 2\n%t = load i32, ptr %q\n%r = zext i32 %t to i64\nret i64 %r\n}",
     "declare i64 @fl_field(i64, i64)",
-    "define internal i64 @fl_field_borrow(i64 %x, i64 %i) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%j = add i64 %i, 3\n%q = getelementptr i64, ptr %p, i64 %j\n%r = load i64, ptr %q\nret i64 %r\n}",
+    "define internal i64 @fl_field_borrow.inline(i64 %x, i64 %i) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%j = add i64 %i, 3\n%q = getelementptr i64, ptr %p, i64 %j\n%r = load i64, ptr %q\nret i64 %r\n}",
     "declare i32 @memcmp(ptr, ptr, i64)", "declare i64 @fl_str_eq(i64, i64)",
     "declare i64 @fl_str_eq_borrow(i64, i64)", "declare i64 @fl_prefix_borrow(i64, i64)",
     string_test("fl_str_eq_borrow.match", "eq"), string_test("fl_prefix_borrow.match", "uge"), "declare i64 @fl_suffix(i64, i64)",

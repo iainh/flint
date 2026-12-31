@@ -131,21 +131,25 @@ fn spelling(s: bytes.Bytes, i: Int, stop: Int) -> String {
   }
 }
 
-// Zig std.ascii.isWhitespace accepts space and bytes 9 through 13. Only
-// LF ends a comment or resets the column (src/parser.zig, Lexer.skip).
-fn start(s: bytes.Bytes, i: Int, l: Int, c: Int, comment: Bool, newline: Bool, projection: Bool) -> Cursor {
-  // Direct get_or reads can borrow s. No byte can equal -1, even NUL.
+// Compare Alexandru Bolfa, Beyond Traditional Lexing: Exploiting SIMD
+// Instructions for Tokenizing C (2024), §§5.2, 5.4, 5.7:
+// https://repository.tudelft.nl/file/File_0dd21f86-ee80-49e2-b4d1-bdb56f84f265
+// Instead of SIMD masks, scan scalar ASCII runs in the current lexer state.
+// Each byte advances one column. Stop before LF and decode non-ASCII below.
+fn start(s: bytes.Bytes, offset: Int, l: Int, col: Int, comment: Bool, newline: Bool, projection: Bool) -> Cursor {
+  let i = case comment {
+    True -> bytes.skip_ascii_line(s, offset)
+    False -> bytes.skip_spaces(s, offset)
+  }
+  let c = col + (i - offset)
   let b = bytes.get_or(s, i, -1)
   case b {
     -1 -> Stopped(Token("eof", "", l, c, newline))
     10 -> start(s, i + 1, l + 1, 1, False, True, projection)
     _ -> case comment {
-      True -> case b < 128 {
-        True -> start(s, i + 1, l, c + 1, True, newline, projection)
-        False -> case bytes.decode(s, i) {
-          Ok(bytes.Rune(_, end)) -> start(s, end, l, c + 1, True, newline, projection)
-          Error(_) -> bad("source is not valid UTF-8", l, c, newline)
-        }
+      True -> case bytes.decode(s, i) {
+        Ok(bytes.Rune(_, end)) -> start(s, end, l, c + 1, True, newline, projection)
+        Error(_) -> bad("source is not valid UTF-8", l, c, newline)
       }
       False -> case b {
         47 -> case bytes.get_or(s, i + 1, -1) {
@@ -153,7 +157,6 @@ fn start(s: bytes.Bytes, i: Int, l: Int, c: Int, comment: Bool, newline: Bool, p
           46 -> symbol(s, i, l, c, newline, "/.")
           _ -> symbol(s, i, l, c, newline, "/")
         }
-        32 -> start(s, i + 1, l, c + 1, False, newline, projection)
         _ -> case between(b, 9, 13) {
           True -> start(s, i + 1, l, c + 1, False, newline, projection)
           False -> token(s, b, i, l, c, newline, projection)
@@ -200,15 +203,10 @@ fn bad(reason: String, l: Int, c: Int, newline: Bool) -> Cursor {
 
 // Identifiers and decimal digits are ASCII. The byte distance is also
 // the column advance, so the scan needs only one running position.
-fn word(s: bytes.Bytes, begin: Int, i: Int, l: Int, col: Int, newline: Bool) -> Cursor {
-  let b = bytes.get_or(s, i, -1)
-  case between(b, 48, 57) || letter(b) {
-    True -> word(s, begin, i + 1, l, col, newline)
-    False -> {
-      let raw = spelling(s, begin, i)
-      Cursor(Token(word_kind(raw), raw, l, col, newline), s, i, l, col + (i - begin))
-    }
-  }
+fn word(s: bytes.Bytes, begin: Int, l: Int, col: Int, newline: Bool) -> Cursor {
+  let end = word_end(s, begin + 1)
+  let raw = spelling(s, begin, end)
+  Cursor(Token(word_kind(raw), raw, l, col, newline), s, end, l, col + (end - begin))
 }
 
 pub fn radix(s: bytes.Bytes, i: Int) -> Int {
@@ -263,10 +261,7 @@ fn digits(s: bytes.Bytes, begin: Int, i: Int, l: Int, col: Int, newline: Bool, b
 
 // Completion can start in the middle of an identifier, even before a digit.
 pub fn word_end(s: bytes.Bytes, i: Int) -> Int {
-  case word(s, i, i, 1, 1, False) {
-    Cursor(_, _, end, _, _) -> end
-    _ -> i
-  }
+  bytes.skip_ascii_word(s, i)
 }
 
 // Validate escapes here but leave both quotes and backslashes in the
@@ -322,7 +317,7 @@ fn quoted(s: bytes.Bytes, i: Int, l: Int, c: Int, begin: Int, row: Int, column: 
 
 fn token(s: bytes.Bytes, b: Int, i: Int, l: Int, c: Int, newline: Bool, projection: Bool) -> Cursor {
   case letter(b) {
-    True -> word(s, i, i + 1, l, c, newline)
+    True -> word(s, i, l, c, newline)
     False -> case between(b, 48, 57) {
       True -> {
         let base = radix(s, i)

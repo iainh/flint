@@ -59,15 +59,15 @@ fn visit(roots: List(syntax.Module), stack: List(Frame), index: Dict(String, Sta
         _ -> visit(rest, [Frame(name, imports)], dict.insert(index, name, Visiting))
       }
     }
-    [Frame(owner, [syntax.Import(syntax.Loc(line, col), name, _, _), ..tail]), ..parents] -> {
+    [Frame(owner, [syntax.Import(at, name, _, _), ..tail]), ..parents] -> {
       let resume = [Frame(owner, tail), ..parents]
       case dict.get(index, name) {
-        Error(_) -> Error(source_error(owner, line, col, "unknown module '" |> string.append(name) |> string.append("'")))
+        Error(_) -> Error(source_error(owner, syntax.line(at), syntax.column(at), "unknown module '" |> string.append(name) |> string.append("'")))
         Ok(Visiting) -> {
           let path = list.fold(stack, name, fn(suffix, frame) {
             case frame { Frame(part, _) -> part |> string.append(" -> ") |> string.append(suffix) }
           })
-          Error(source_error(owner, line, col, string.append("import cycle: ", path)))
+          Error(source_error(owner, syntax.line(at), syntax.column(at), string.append("import cycle: ", path)))
         }
         Ok(Done) -> visit(roots, resume, index)
         Ok(Pending(imports)) -> visit(roots, [Frame(name, imports), ..resume], dict.insert(index, name, Visiting))

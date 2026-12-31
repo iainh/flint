@@ -11,7 +11,7 @@ pub type Span { Span(Int, Int, Int, Int) }
 pub type Layout { Layout(Dict(Int, String), Dict(Int, syntax.Loc), Dict(Int, Span), List(Span)) }
 
 pub fn key_at(at: syntax.Loc) -> Int {
-  case at { syntax.Loc(l, c) -> l * 4294967296 + c }
+  at
 }
 
 fn units(data: bytes.Bytes, i: Int, left: Int, count: Int) -> Int {
@@ -25,13 +25,13 @@ fn units(data: bytes.Bytes, i: Int, left: Int, count: Int) -> Int {
 }
 
 fn point(rows: Dict(Int, String), at: syntax.Loc, width: Int) -> Span {
-  case at { syntax.Loc(l, c) -> {
-    let start = case dict.get(rows, l) {
-      Ok(row) -> units(bytes.from_string(row), 0, c - 1, 0)
-      _ -> c - 1
-    }
-    Span(l - 1, start, l - 1, start + width)
-  } }
+  let l = syntax.line(at)
+  let c = syntax.column(at)
+  let start = case dict.get(rows, l) {
+    Ok(row) -> units(bytes.from_string(row), 0, c - 1, 0)
+    _ -> c - 1
+  }
+  Span(l - 1, start, l - 1, start + width)
 }
 
 pub fn name(layout: Layout, at: syntax.Loc, text: String) -> Span {
@@ -96,5 +96,5 @@ fn lines(xs: List(String), n: Int, rows: Dict(Int, String)) -> Dict(Int, String)
 
 pub fn read(text: String) -> Layout {
   let rows = lines(string.split(text, "\n"), 1, dict.new())
-  scan(lexer.scan(bytes.from_string(text)), Layout(rows, dict.new(), dict.new(), []), [], 0, syntax.Loc(1, 1))
+  scan(lexer.scan(bytes.from_string(text)), Layout(rows, dict.new(), dict.new(), []), [], 0, syntax.position(1, 1))
 }

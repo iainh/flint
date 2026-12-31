@@ -81,14 +81,29 @@ pub const Lexer = struct {
         l.rest = l.rest[width..];
     }
 
+    fn asciiRun(l: *Lexer, n: usize) void {
+        l.loc.column += @intCast(n);
+        l.rest = l.rest[n..];
+    }
+
     pub fn next(l: *Lexer) Error!Token {
         const previous_line = l.loc.line;
         const before = l.rest;
         l.trivia = "";
         while (l.rest.len != 0) {
             if (std.mem.startsWith(u8, l.rest, "//")) {
-                while (l.rest.len != 0 and l.rest[0] != '\n') try l.skip();
+                // As in compiler/src/lexer.fl, only ASCII runs can advance
+                // byte offset and scalar column by the same amount.
+                while (l.rest.len != 0 and l.rest[0] != '\n') {
+                    var n: usize = 0;
+                    while (n < l.rest.len and l.rest[n] < 128 and l.rest[n] != '\n') n += 1;
+                    if (n == 0) try l.skip() else l.asciiRun(n);
+                }
                 l.trivia = before[0 .. before.len - l.rest.len];
+            } else if (l.rest[0] == ' ') {
+                var n: usize = 1;
+                while (n < l.rest.len and l.rest[n] == ' ') n += 1;
+                l.asciiRun(n);
             } else if (std.ascii.isWhitespace(l.rest[0])) try l.skip() else break;
         }
         const start = l.rest;
@@ -100,7 +115,9 @@ pub const Lexer = struct {
         try l.skip();
         switch (start[0]) {
             'a'...'z', 'A'...'Z', '_' => {
-                while (l.rest.len != 0 and (std.ascii.isAlphanumeric(l.rest[0]) or l.rest[0] == '_')) try l.skip();
+                var n: usize = 0;
+                while (n < l.rest.len and (std.ascii.isAlphanumeric(l.rest[n]) or l.rest[n] == '_')) n += 1;
+                l.asciiRun(n);
                 t.kind = .name;
                 inline for (.{ "import", "pub", "opaque", "type", "const", "fn", "case", "let", "assert", "use", "unsafe", "panic", "todo", "if", "as", "echo", "auto", "delegate", "derive", "else", "implement", "macro", "test" }) |word| {
                     if (eql(u8, start[0 .. start.len - l.rest.len], word)) t.kind = .symbol;

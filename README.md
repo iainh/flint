@@ -166,7 +166,9 @@ Use `[first, ..rest]` to prepend an item or match a non-empty list. The new list
 
 If you only need a total, calculate each value inside the fold. The [sales report](examples/sales/src/main.fl) uses `list.fold(rows, 0, fn(total, amount) { total + amount * 13 / 100 })` to avoid a temporary list of taxes. Keep `map` and `fold` separate when every transformation must finish before the first fold step runs.
 
-`flint build --release` and `flint run --release` send the whole module to Clang at `-O2` and run a full link. Release builds can reuse checked Core, but always regenerate machine code. They leave development code in the cache for the next ordinary build.
+`flint build --release`, `flint run --release` and the self-hosted compiler’s `--build` use LLVM. For native builds with at least 4 MiB of LLVM IR, Flint can optimize four partitions with two concurrent ThinLTO jobs. Put `llvm-split` and `opt` on `PATH` and install LLD for Clang. Use matching LLVM versions. Smaller builds, cross-compilation and systems without compatible tools use whole-module Clang `-O2`.
+
+Release builds can reuse checked Core, but always regenerate machine code and run a full link. They leave development code in the cache for the next ordinary build.
 
 Flint drops an arithmetic check only when it can prove the operation safe. For example, in a countdown from a nonnegative `i`, `(i % 10000) * 13` fits in `Int`, but adding it to an unknown total still needs an overflow check. Eligible countdowns test the sign once and keep the signed path for negative inputs. See the [countdown measurements](bench/ranges.md).
 

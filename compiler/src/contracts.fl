@@ -51,7 +51,7 @@ fn exports(jobs: List(Job), library: Bool, found: Bool) -> Result(Bool, String) 
       let reason = case library { False -> "C exports require the Zig compiler" True -> "C exports must be public" }
       case both(library, public) {
         True -> exports(rest, library, True)
-        False -> case at { syntax.Loc(l, c) -> Error(syntax.diagnostic("src/" |> string.append(owner) |> string.append(".fl"), syntax.Problem(l, c, reason))) }
+        False -> Error(syntax.diagnostic("src/" |> string.append(owner) |> string.append(".fl"), syntax.problem_at(at, reason)))
       }
     }
     [_, ..rest] -> exports(rest, library, found)
@@ -275,7 +275,7 @@ fn output(t: syntax.Annotation) -> syntax.Annotation {
 fn first(ts: List(syntax.Ref)) -> syntax.Annotation { case ts { [t, .._] -> syntax.Explicit(t) [] -> syntax.Inferred } }
 fn rest(ts: List(syntax.Ref)) -> List(syntax.Ref) { case ts { [_, ..tail] -> tail [] -> [] } }
 fn prefer(t: syntax.Annotation, fallback: syntax.Annotation) -> syntax.Annotation { case t { syntax.Inferred -> fallback _ -> t } }
-fn ref(t: syntax.Annotation) -> syntax.Ref { case t { syntax.Explicit(r) -> r _ -> syntax.Named(syntax.Loc(0, 0), "", []) } }
+fn ref(t: syntax.Annotation) -> syntax.Ref { case t { syntax.Explicit(r) -> r _ -> syntax.Named(syntax.position(0, 0), "", []) } }
 fn arguments(ps: List(syntax.Param), ts: List(syntax.Ref)) -> List(syntax.Ref) {
   case ps {
     [] -> []
@@ -283,7 +283,7 @@ fn arguments(ps: List(syntax.Param), ts: List(syntax.Ref)) -> List(syntax.Ref) {
   }
 }
 fn signature(ps: List(syntax.Param), ts: List(syntax.Ref), ret: syntax.Annotation) -> syntax.Annotation {
-  syntax.Explicit(syntax.Callback(syntax.Loc(0, 0), False, False, arguments(ps, ts), ref(ret)))
+  syntax.Explicit(syntax.Callback(syntax.position(0, 0), False, False, arguments(ps, ts), ref(ret)))
 }
 fn compare(x: syntax.Annotation, y: syntax.Annotation) -> String {
   case either(callback(x), callback(y)) {
@@ -311,7 +311,7 @@ fn merge(x: syntax.Annotation, y: syntax.Annotation, wider: Bool) -> syntax.Anno
       let n = case wider { True -> either(a, c) False -> both(a, c) }
       let s = case wider { True -> either(b, d) False -> both(b, d) }
       let args = merge_inputs(inputs(x), inputs(y), wider == False)
-      syntax.Explicit(syntax.Callback(syntax.Loc(0, 0), n, s == False, args, ref(merge(output(x), output(y), wider))))
+      syntax.Explicit(syntax.Callback(syntax.position(0, 0), n, s == False, args, ref(merge(output(x), output(y), wider))))
     } } }
   }
 }
@@ -336,9 +336,9 @@ type State { State(Effects, List(Capture), List(String)) }
 type Eval { Eval(Value, State) }
 fn quote(name: String) -> String { "'" |> string.append(name) |> string.append("'") }
 fn diagnostic(env: Env, at: syntax.Loc, message: String) -> String {
-  case env { Env(_, owner, _, _, _) -> case at { syntax.Loc(l, c) ->
-    syntax.diagnostic("src/" |> string.append(owner) |> string.append(".fl"), syntax.Problem(l, c, message))
-  } }
+  case env { Env(_, owner, _, _, _) ->
+    syntax.diagnostic("src/" |> string.append(owner) |> string.append(".fl"), syntax.problem_at(at, message))
+  }
 }
 fn witness(a: String, b: String) -> String { case a { "" -> b _ -> a } }
 fn plain(e: Effects, safe: Transfer) -> Value { Value(e, syntax.Inferred, Indirect, "", safe, [], "") }
@@ -561,7 +561,7 @@ pub fn transferable(modules: Dict(String, syntax.Module), t: core.Ty) -> Bool {
   case t {
     core.Con(name, args) -> {
       let safe = case string.split(name, ".") {
-        [owner, id] -> shareable(modules, [Item(owner, [], [], syntax.Named(syntax.Loc(0, 0), id, []))], set.new())
+        [owner, id] -> shareable(modules, [Item(owner, [], [], syntax.Named(syntax.position(0, 0), id, []))], set.new())
         _ -> True
       }
       list.fold(args, safe, fn(ok, a) { both(ok, transferable(modules, a)) })
@@ -750,16 +750,16 @@ fn close(cs: List(Capture), depth: Int, v: Value, state: State) -> Eval {
     } }
   }
 }
-fn block(env: Env, stmts: List(syntax.Stmt), expected: syntax.Annotation, state: State) -> Result(Eval, String) {
+fn block(env: Env, stmts: syntax.Stmts, expected: syntax.Annotation, state: State) -> Result(Eval, String) {
   case stmts {
-    [] -> Ok(Eval(scalar(), state))
-    [syntax.Evaluate(_, e)] -> expr(env, e, expected, state)
-    [syntax.Evaluate(_, e), ..tail] -> case expr(env, e, syntax.Inferred, state) {
+    syntax.End -> Ok(Eval(scalar(), state))
+    syntax.Evaluate(_, e, syntax.End) -> expr(env, e, expected, state)
+    syntax.Evaluate(_, e, tail) -> case expr(env, e, syntax.Inferred, state) {
       Error(msg) -> Error(msg)
       Ok(Eval(_, next)) -> block(env, tail, expected, next)
     }
-    [syntax.Bind(_, _, t, e)] -> expr(env, e, prefer(contract(home(env), t), expected), state)
-    [syntax.Bind(_, name, t, e), ..tail] -> case expr(env, e, contract(home(env), t), state) {
+    syntax.Bind(_, _, t, e, syntax.End) -> expr(env, e, prefer(contract(home(env), t), expected), state)
+    syntax.Bind(_, name, t, e, tail) -> case expr(env, e, contract(home(env), t), state) {
       Error(msg) -> Error(msg)
       Ok(Eval(v, next)) -> block(bind(env, name, v), tail, expected, next)
     }

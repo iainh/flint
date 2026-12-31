@@ -274,15 +274,15 @@ fn binary(env: Env, state: State, at: syntax.Loc, op: syntax.Op, x: core.Expr, y
 
 // Collect the bindings before nesting them. A frame per statement would
 // overflow the stack on a long generated function.
-fn block(env: Env, state: State, at: syntax.Loc, items: List(syntax.Stmt), steps: List(core.Step)) -> Result(Checked(core.Expr), String) {
+fn block(env: Env, state: State, at: syntax.Loc, items: syntax.Stmts, steps: List(core.Step)) -> Result(Checked(core.Expr), String) {
   case items {
-    [] -> Ok(Checked(core.sequence(steps, core.Expr(at, core.Con("Nil", []), core.Number(0))), state))
-    [syntax.Evaluate(_, x)] -> case expr(env, state, x) {
+    syntax.End -> Ok(Checked(core.sequence(steps, core.Expr(at, core.Con("Nil", []), core.Number(0))), state))
+    syntax.Evaluate(_, x, syntax.End) -> case expr(env, state, x) {
       Error(e) -> Error(e)
       Ok(Checked(last, next)) -> Ok(Checked(core.sequence(steps, last), next))
     }
-    [syntax.Evaluate(loc, x), ..rest] -> block(env, state, at, [syntax.Bind(loc, "_", syntax.Inferred, x), ..rest], steps)
-    [syntax.Bind(loc, name, hint, x), ..rest] -> case expr(env, state, x) {
+    syntax.Evaluate(loc, x, rest) -> block(env, state, at, syntax.Bind(loc, "_", syntax.Inferred, x, rest), steps)
+    syntax.Bind(loc, name, hint, x, rest) -> case expr(env, state, x) {
       Error(e) -> Error(e)
       Ok(Checked(value, next)) -> {
         let checked = case name, hint {
@@ -296,7 +296,7 @@ fn block(env: Env, state: State, at: syntax.Loc, items: List(syntax.Stmt), steps
         case checked {
           Error(e) -> Error(e)
           Ok(solved) -> case rest {
-            [] -> Ok(Checked(core.sequence(steps, value), solved))
+            syntax.End -> Ok(Checked(core.sequence(steps, value), solved))
             _ -> case bind(env, loc, name, core.ty(value), []) {
               Error(e) -> Error(e)
               Ok(bindings) -> case env { Env(index, scope, locals, Group(_, done) as group, tags) -> {
@@ -516,13 +516,13 @@ fn valid_guard(env: Env, e: syntax.Expr, constant: Bool) -> Bool {
       // Nested data literals use the constant grammar, not arbitrary guards.
       allowed && list.all(args, fn(arg) { valid_guard(env, arg, constant || name != "concat$") })
     }
-    syntax.Neg(syntax.Loc(l, c), syntax.Integer(syntax.Loc(row, col), _))
-    | syntax.Neg(syntax.Loc(l, c), syntax.Floating(syntax.Loc(row, col), _)) -> l == row && c + 1 == col
+    syntax.Neg(at, syntax.Integer(number, _))
+    | syntax.Neg(at, syntax.Floating(number, _)) -> at + 1 == number
     syntax.Binary(_, _, x, y) -> !constant && valid_guard(env, x, False) && valid_guard(env, y, False)
-    syntax.Block(_, [syntax.Evaluate(_, x)]) -> !constant && valid_guard(env, x, False)
+    syntax.Block(_, syntax.Evaluate(_, x, syntax.End)) -> !constant && valid_guard(env, x, False)
     // Logical operators introduce a match at the operator's location.
-    syntax.Match(syntax.Loc(l, c), x, [syntax.Arm(syntax.PName(syntax.Loc(row, col), "True"), y, _), syntax.Arm(_, z, _)]) ->
-      !constant && l == row && c == col && valid_guard(env, x, False) && valid_guard(env, y, False) && valid_guard(env, z, False)
+    syntax.Match(at, x, [syntax.Arm(syntax.PName(pattern_at, "True"), y, _), syntax.Arm(_, z, _)]) ->
+      !constant && at == pattern_at && valid_guard(env, x, False) && valid_guard(env, y, False) && valid_guard(env, z, False)
     _ -> False
   }
 }
@@ -672,7 +672,7 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
             }
             False -> {
               let valid = case body {
-                syntax.Block(_, [syntax.Bind(_, "guard$", _, condition), ..]) -> valid_guard(extend(env, bindings), condition, False)
+                syntax.Block(_, syntax.Bind(_, "guard$", _, condition, _)) -> valid_guard(extend(env, bindings), condition, False)
                 _ -> True
               }
               case valid {
@@ -788,7 +788,7 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
       call(env, at, "<>", args, Global(headers.Function("flint/string.append")), core.Fn([t, t], t), state)
     }
     syntax.Call(at, name, args) -> case selection(env, at, name) {
-      Ok(x) -> expr(env, state, syntax.Block(at, [syntax.Bind(at, "0field", syntax.Inferred, x), syntax.Evaluate(at, syntax.Call(at, "0field", args))]))
+      Ok(x) -> expr(env, state, syntax.Block(at, syntax.Bind(at, "0field", syntax.Inferred, x, syntax.Evaluate(at, syntax.Call(at, "0field", args), syntax.End))))
       Error(_) -> case lookup(env, state, at, name) {
         Error(error) -> Error(error)
         Ok(Use(Global(headers.Scalar(_)), _, _, _)) -> Error(uncallable(env, at, name))
@@ -908,7 +908,7 @@ fn functions(index: headers.Index, scope: headers.Scope, group: Group, items: Li
         })
         use bindings <- result.try(params(env, ps, ts, []))
         case body {
-          syntax.Block(_, []) -> case string.starts_with(id, "flint/") {
+          syntax.Block(_, syntax.End) -> case string.starts_with(id, "flint/") {
             True -> functions(index, scope, group, rest, state, acc)
             False -> Error(problem(env, at, "expected a final expression"))
           }

@@ -63,9 +63,18 @@ pub fn tuple(ts: lexer.Cursor, parsed: Many(a), make: fn(Loc, String, List(a)) -
   } }
 }
 
+// Singhal et al., Marmoset (https://arxiv.org/abs/2405.17590), motivates
+// packing fields traversed together. Store the same two u32 coordinates as
+// src/model.zig in one word. Mask after the arithmetic shift to recover
+// even rows with the high bit set. Synthetic nodes use (0, 0).
+pub type Loc = Int
+pub fn position(row: Int, col: Int) -> Loc { int.bitwise_shift_left(row, 32) + col }
+pub fn line(at: Loc) -> Int { int.bitwise_and(int.bitwise_shift_right(at, 32), 0xffffffff) }
+pub fn column(at: Loc) -> Int { int.bitwise_and(at, 0xffffffff) }
+pub fn problem_at(at: Loc, message: String) -> Problem { Problem(line(at), column(at), message) }
+
 // Like src/model.zig, keep imports, data and functions in separate source
 // order. A location is relative to its module, so no node owns a path.
-pub type Loc { Loc(line: Int, column: Int) }
 pub type Module { Module(String, List(Import), List(Data), List(Function), docs: String) }
 pub type Import { Import(Loc, path: String, alias: String, members: List(Member)) }
 pub type Member { Member(Loc, is_type: Bool, name: String, alias: String) }
@@ -134,18 +143,29 @@ pub type Expr {
   Unsafe(Loc, Expr)
   Binary(Loc, Op, Expr, Expr)
   Lambda(Loc, List(Param), Annotation, Expr)
-  Block(Loc, List(Stmt))
+  Block(Loc, Stmts)
   Match(Loc, Expr, List(Arm))
 }
-pub type Stmt { Evaluate(Loc, Expr) Bind(Loc, String, Annotation, Expr) }
+// Following Marmoset's traversal-directed layout principle, pack each
+// statement into its sequence cell. Every pass needs the expression and
+// successor together. No separate list box or position object is needed.
+pub type Stmts { End Evaluate(Loc, Expr, Stmts) Bind(Loc, String, Annotation, Expr, Stmts) }
+
+pub fn fold_stmts(items: Stmts, acc: a, step: fn(a, Stmts) -> a) -> a {
+  case items {
+    End -> acc
+    Evaluate(_, _, rest) | Bind(_, _, _, _, rest) -> fold_stmts(rest, step(acc, items), step)
+  }
+}
+
 pub type Arm { Arm(Pattern, Expr, alternative: Bool) }
 
 pub type Parsed(a) { Parsed(a, lexer.Cursor) }
 pub type Many(a) { Many(List(a), lexer.Cursor) }
 pub fn loc(ts: lexer.Cursor) -> Loc {
   case ts {
-    lexer.Cursor(lexer.Token(_, _, l, c, _), _, _, _, _) -> Loc(l, c)
-    lexer.Stopped(lexer.Token(_, _, l, c, _)) -> Loc(l, c)
+    lexer.Cursor(lexer.Token(_, _, l, c, _), _, _, _, _) -> position(l, c)
+    lexer.Stopped(lexer.Token(_, _, l, c, _)) -> position(l, c)
   }
 }
 
@@ -170,9 +190,9 @@ pub fn apply_pipe(input: Expr, callee: Expr) -> Expr {
   let at = expr_loc(callee)
   case callee {
     Lambda(_, [Param(loc, name, False, False, Inferred, "")], Inferred, body) ->
-      Block(at, [Bind(loc, name, Inferred, input), Evaluate(at, body)])
-    _ -> Block(at, [Bind(at, "0input", Inferred, input), Bind(at, "0callee", Inferred, callee),
-      Evaluate(at, Call(at, "0callee", [Name(at, "0input")]))])
+      Block(at, Bind(loc, name, Inferred, input, Evaluate(at, body, End)))
+    _ -> Block(at, Bind(at, "0input", Inferred, input, Bind(at, "0callee", Inferred, callee,
+      Evaluate(at, Call(at, "0callee", [Name(at, "0input")]), End))))
   }
 }
 

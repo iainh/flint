@@ -27,6 +27,18 @@ pub fn get(bytes: Bytes, index: Int) -> Result(Int, Nil) {}
 @no_suspend
 pub fn get_or(bytes: Bytes, index: Int, fallback: Int) -> Int {}
 
+// Return the first offset not in the run, or start unchanged if out of
+// bounds. These scans stop before any non-ASCII byte without decoding it.
+// Word bytes are A-Z, a-z, 0-9 and underscore, including at start.
+@no_suspend
+pub fn skip_ascii_word(bytes: Bytes, start: Int) -> Int {}
+// Skip ASCII up to but not including LF. CR and NUL are ordinary bytes.
+@no_suspend
+pub fn skip_ascii_line(bytes: Bytes, start: Int) -> Int {}
+// Skip spaces (0x20) only.
+@no_suspend
+pub fn skip_spaces(bytes: Bytes, start: Int) -> Int {}
+
 // A slice can split a UTF-8 sequence. An empty slice at the end is valid.
 @no_suspend
 pub fn slice(bytes: Bytes, start: Int, length: Int) -> Result(Bytes, Nil) {}

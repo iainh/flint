@@ -76,7 +76,7 @@ pub fn original(cache: Cache, file: String, line: Int, col: Int, reason: String)
         }
       }
       case first {
-        Original(syntax.Loc(l, c), _) -> case l == line { True -> case c == col { True -> None False -> first } False -> first }
+        Original(at, _) -> case at == syntax.position(line, col) { True -> None False -> first }
         None -> None
       }
     }

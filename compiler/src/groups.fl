@@ -20,11 +20,11 @@ fn pattern(scope: #(Set(String), List(String)), p: syntax.Pattern) -> #(Set(Stri
   } }
 }
 
-fn block(names: Set(String), xs: List(syntax.Stmt), acc: List(String)) -> List(String) {
+fn block(names: Set(String), xs: syntax.Stmts, acc: List(String)) -> List(String) {
   case xs {
-    [] -> acc
-    [syntax.Bind(_, n, _, x), ..rest] -> block(set.delete(names, n), rest, edges(names, x, acc))
-    [syntax.Evaluate(_, x), ..rest] -> block(names, rest, edges(names, x, acc))
+    syntax.End -> acc
+    syntax.Bind(_, n, _, x, rest) -> block(set.delete(names, n), rest, edges(names, x, acc))
+    syntax.Evaluate(_, x, rest) -> block(names, rest, edges(names, x, acc))
   }
 }
 

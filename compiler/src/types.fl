@@ -125,13 +125,13 @@ type Label { Label(syntax.Loc, String) }
 fn validate(xs: List(a), read: fn(a) -> Label, seen: List(String)) -> Result(Nil, syntax.Problem) {
   case xs {
     [] -> Ok(Nil)
-    [x, ..rest] -> case read(x) { Label(syntax.Loc(l, c), label) -> case label {
+    [x, ..rest] -> case read(x) { Label(at, label) -> case label {
       "" -> case seen {
         [] -> validate(rest, read, [])
-        _ -> Error(syntax.Problem(l, c, "positional field after labelled field"))
+        _ -> Error(syntax.problem_at(at, "positional field after labelled field"))
       }
       _ -> case list.find(seen, fn(name) { name == label }) {
-        Ok(_) -> Error(syntax.Problem(l, c, "duplicate label '" |> string.append(label) |> string.append("'")))
+        Ok(_) -> Error(syntax.problem_at(at, "duplicate label '" |> string.append(label) |> string.append("'")))
         Error(_) -> validate(rest, read, [label, ..seen])
       }
     } }
@@ -265,7 +265,7 @@ pub fn declaration(ts: lexer.Cursor, info: syntax.TypeInfo, docs: lexer.Docs) ->
             True -> Error(syntax.problem(ts, "type aliases cannot be opaque"))
             False -> {
               use parsed <- result.try(ref(syntax.rest(open), 0))
-              case parsed { syntax.Parsed(t, rest) -> Ok(syntax.Parsed(syntax.Data(syntax.Loc(l, c), name, info, names, [], syntax.Explicit(t)), rest)) }
+              case parsed { syntax.Parsed(t, rest) -> Ok(syntax.Parsed(syntax.Data(syntax.position(l, c), name, info, names, [], syntax.Explicit(t)), rest)) }
             }
           }
           _ -> {
@@ -274,7 +274,7 @@ pub fn declaration(ts: lexer.Cursor, info: syntax.TypeInfo, docs: lexer.Docs) ->
               "}" -> Error(syntax.problem(start, "expected a variant"))
               _ -> case variants(start, [], docs) {
                 Error(e) -> Error(e)
-                Ok(syntax.Many(tags, rest)) -> Ok(syntax.Parsed(syntax.Data(syntax.Loc(l, c), name, info, names, tags, syntax.Inferred), rest))
+                Ok(syntax.Many(tags, rest)) -> Ok(syntax.Parsed(syntax.Data(syntax.position(l, c), name, info, names, tags, syntax.Inferred), rest))
               }
             }
           }
@@ -346,7 +346,7 @@ fn variant(ts: lexer.Cursor, acc: List(syntax.Variant), status: syntax.Metadata,
         } }, []))
         let ts = list.map(fields, fn(f) { case f { Field(_, t) -> t } })
         let labels = list.map(fields, fn(f) { case f { Field(label, _) -> label } })
-        variants(tail, [syntax.Variant(syntax.Loc(l, c), name, ts, labels, status), ..acc], docs)
+        variants(tail, [syntax.Variant(syntax.position(l, c), name, ts, labels, status), ..acc], docs)
       }
     }
     _ -> Error(syntax.problem(ts, "expected a name"))

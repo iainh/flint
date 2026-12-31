@@ -1,5 +1,38 @@
 # Flint compiler comparison
 
+## Partitioned builds, ASCII scanning and compact syntax
+
+Clean compiler builds took 28% less time with self-built `front` and 19% less with Zig `flint`. Both used less peak memory. The generated compilers took about the same time to check their sources across runs. The main cost was disk space, especially the relocatable object that Zig keeps for reuse.
+
+| Median, before → after | Self-built `front --build` | Zig `flint build --release` |
+|---|---:|---:|
+| Clean build, s | 9.71 → 6.95 | 10.97 → 8.94 |
+| Peak build RSS, KiB | 193,008 → 147,626 | 212,304 → 188,802 |
+| Generated compiler `--check`, ms | 962 → 924 | 914 → 919 |
+| Executable, bytes | 1,258,752 → 1,319,824 | 1,917,048 → 1,936,248 |
+| Retained `program.o`, bytes | None | 3,093,608 → 4,983,448 |
+
+We ran four alternating pairs with [bootstrap.py’s `sample`](bootstrap.py) on two x86-64 Linux CPUs, LLVM 19.1.7 and `FLINT_WORKERS=2`. Both toolchains built the same 46 compiler files from `5a0a750` (598,137 bytes). Each build started without `build/`. GNU time reports the largest process RSS, not the sum of concurrent processes.
+
+Both [Zig](../src/llvm_backend.zig) and [Flint](../compiler/src/link.fl) use [ThinLTO](https://doi.org/10.1109/CGO.2017.7863733) for native modules of at least 4 MiB when compatible tools are available. Four partitions share summaries and run up to two backend jobs. These are local tuning choices. The final link discards unreachable sections without removing exports from `program.o`. Smaller modules, cross builds and failed partition attempts use whole-module Clang. Neither path caches optimized partitions.
+
+### Serial parsing used 20% less peak memory on compiler sources
+
+These [frontend](frontend.py) measurements compare the two self-built tools directly, with ten alternating pairs after one warm-up pair. Token dumps include formatting and writing to `/dev/null`. The combined results include code generation differences as well as scanning and layout changes.
+
+| Input and mode | Median ms, before → after | Peak RSS, KiB, before → after |
+|---|---:|---:|
+| Compiler, `--tokens` | 78.08 → 74.06 | 5,710 → 6,030 |
+| Compiler, `--serial` | 116.69 → 106.02 | 15,446 → 12,284 |
+| Compiler, `--check` | 962.89 → 938.39 | 46,126 → 42,192 |
+| 257 generated files, `--serial` | 176.33 → 161.04 | 28,152 → 20,944 |
+| 100,000 statements in one block, `--serial` | 127.81 → 111.65 | 25,718 → 13,524 |
+| Long comments and identifiers, `--serial` | 44.72 → 20.63 | 5,924 → 5,164 |
+
+The [lexers](../compiler/src/lexer.fl) scan runs of ASCII identifiers, spaces and comments. Following [Bolfa, §§5.2, 5.4 and 5.7](https://repository.tudelft.nl/file/File_0dd21f86-ee80-49e2-b4d1-bdb56f84f265), the lexer state determines which bytes can be skipped together. Flint uses scalar loops and resumes UTF-8 decoding at non-ASCII comment bytes. The last row stresses this path: 4,000 functions, each with 40 leading spaces before a comment of 120 `x` characters and `π`, then a function name containing 60 `z` characters and its index.
+
+[Marmoset](https://arxiv.org/abs/2405.17590) chooses layouts from traversal patterns. Flint applies this idea manually in [its syntax tree](../compiler/src/syntax.fl): one word holds the line and column, and each statement holds its successor. Subtrees can still be shared. In a separate [allocation profile](frontend_alloc.py) on the updated 601,166-byte compiler sources, requests fell from 1,361,243 to 1,265,127 (7.1%) and cumulative requested bytes from 65,711,082 to 61,943,434 (5.7%). The dense block needed 1,400,481 requests instead of 1,700,483.
+
 ## Shared string length checks
 
 Both LLVM backends share length checks across neighbouring literals or prefixes of the same byte length. A four-byte miss took 57% less time with `flint build --release` and 51% less with self-built `front`. The first arm barely changed. Median probe builds stayed within 2 ms of the baseline.

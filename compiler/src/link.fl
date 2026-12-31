@@ -22,7 +22,26 @@ import flint/string
   }
 }
 
-fn compile(base: String, input: String, output: String) -> Result(Nil, String) {
+fn succeeds(tool: String, args: List(String)) -> Bool {
+  case process.run(tool, args) { Ok(process.Output(0, _, _)) -> True _ -> False }
+}
+
+// Johnson, Amini and Li, ThinLTO (CGO 2017), doi:10.1109/CGO.2017.7863733.
+// Give the target-independent IR a host data layout before splitting.
+// Only build summaries here: the linker optimizes after importing callees.
+fn partitioned(input: String, output: String, inputs: List(String)) -> Bool {
+  let bc = input <> ".bc"
+  let parts = list.map(["0", "1", "2", "3"], fn(n) { bc <> n })
+  let objects = list.map(parts, fn(p) { p <> ".o" })
+  let ok = succeeds("clang", ["-Wno-override-module", "-emit-llvm", "-c", "-Xclang", "-disable-llvm-passes", "-O2", input, "-o", bc])
+    && succeeds("llvm-split", ["-j=4", bc, "-o", bc])
+    && list.all(parts, fn(p) { succeeds("opt", ["-module-summary", p, "-o", p <> ".o"]) })
+    && succeeds("clang", ["-fuse-ld=lld", "-Wl,--thinlto-jobs=2,--gc-sections", "-O2", "-pthread", "-o", output, ..list.append(objects, inputs)])
+  list.each([bc, ..list.append(parts, objects)], fs.remove)
+  ok
+}
+
+fn compile(base: String, input: String, output: String, large: Bool) -> Result(Nil, String) {
   // compiler/build-runtime.sh packages one relocatable object. As in
   // src/compiler.zig, link it from the toolchain, never from the project.
   let dir = path.join(base, "build")
@@ -40,12 +59,17 @@ fn compile(base: String, input: String, output: String) -> Result(Nil, String) {
     }
   }
   let flags = ["-O2", "-pthread", "-Wno-override-module", "-o", output, input, ..inputs]
-  case process.run("clang", flags) {
-    Error(e) -> Error(string.append("clang: ", e))
-    Ok(process.Output(0, _, _)) -> Ok(Nil)
-    Ok(process.Output(code, _, stderr)) -> {
-      let reason = case bytes.to_string(stderr) { Ok(s) -> s Error(_) -> "invalid UTF-8 in diagnostics" }
-      Error("clang exited with " |> string.append(int.to_string(code)) |> string.append(": ") |> string.append(reason))
+  // Missing or incompatible optional LLVM tools leave the original input
+  // intact. Report the normal Clang diagnostic if that path fails too.
+  case large && partitioned(input, output, inputs) {
+    True -> Ok(Nil)
+    False -> case process.run("clang", flags) {
+      Error(e) -> Error(string.append("clang: ", e))
+      Ok(process.Output(0, _, _)) -> Ok(Nil)
+      Ok(process.Output(code, _, stderr)) -> {
+        let reason = case bytes.to_string(stderr) { Ok(s) -> s Error(_) -> "invalid UTF-8 in diagnostics" }
+        Error("clang exited with " |> string.append(int.to_string(code)) |> string.append(": ") |> string.append(reason))
+      }
     }
   }
 }
@@ -64,7 +88,7 @@ fn compile(base: String, input: String, output: String) -> Result(Nil, String) {
       let output = path.join(dir, "program")
       let status = case fs.write(input, bytes.from_string(ir)) {
         Error(e) -> Error(e)
-        Ok(_) -> case compile(base, input, output) {
+        Ok(_) -> case compile(base, input, output, string.byte_length(ir) >= 4 * 1024 * 1024) {
           Error(e) -> Error(e)
           Ok(_) -> fs.rename(output, path.join("build", name))
         }

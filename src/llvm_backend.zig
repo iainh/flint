@@ -22,11 +22,50 @@ pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Ta
     var e = Emitter{ .a = a, .w = &out.interface, .p = p };
     e.module(target) catch |err| return out.err orelse err;
     try out.flush();
+    // The extra tool invocations don't pay for small programs. Keep cross
+    // compilation independent of the host linker's target support.
+    if (target == Target.host and out.logicalPos() >= 4 * 1024 * 1024) {
+        if (partitioned(a, io, path)) |object| return object else |_| {}
+    }
     const loc = m.Loc{ .path = "llvm", .line = 1, .column = 1 };
     const run = std.process.run(a, io, .{ .argv = &.{ "clang", target.clangArg(), "-x", "ir", "-O2", "-fPIC", "-c", path, "-o", "-" } }) catch |err|
         return d.fail(loc, "cannot run clang: {s}", .{@errorName(err)});
     if (!run.term.success()) return d.fail(loc, "clang failed ({any}): {s}", .{ run.term, run.stderr });
     return run.stdout;
+}
+
+fn tool(a: Allocator, io: std.Io, argv: []const Str) !void {
+    const run = try std.process.run(a, io, .{ .argv = argv });
+    if (!run.term.success()) return error.ToolFailed;
+}
+
+// Johnson, Amini and Li, ThinLTO (CGO 2017), doi:10.1109/CGO.2017.7863733.
+// Split before optimization. Summaries let LLVM import callees across the
+// four partitions while bounding concurrent code generation to two jobs.
+fn partitioned(a: Allocator, io: std.Io, path: Str) !Str {
+    const cwd = std.Io.Dir.cwd();
+    const dir = try std.mem.concat(a, u8, &.{ path, ".parts" });
+    try cwd.createDir(io, dir, .default_dir);
+    defer cwd.deleteTree(io, dir) catch {};
+    const prefix = try std.fs.path.join(a, &.{ dir, "part" });
+    try tool(a, io, &.{ "llvm-split", "-j=4", path, "-o", prefix });
+    var units: [4]Str = undefined;
+    for (&units, 0..) |*unit, i| {
+        const input = try std.fmt.allocPrint(a, "{s}{d}", .{ prefix, i });
+        unit.* = try std.mem.concat(a, u8, &.{ input, ".o" });
+        try tool(a, io, &.{ "opt", "-module-summary", input, "-o", unit.* });
+    }
+    // LLD -r forces static relocations. Request PIC code with a shared
+    // link, then combine the saved native objects, not the temporary DSO.
+    const obj = try std.fs.path.join(a, &.{ dir, "native" });
+    const flags = try std.mem.concat(a, u8, &.{ "-Wl,--thinlto-jobs=2,--lto-obj-path=", obj });
+    try tool(a, io, &.{ "clang", "-fuse-ld=lld", "-nostdlib", "-shared", flags, units[0], units[1], units[2], units[3], "-o", "/dev/null" });
+    const output = try std.fs.path.join(a, &.{ dir, "program.o" });
+    var args: std.ArrayList(Str) = .empty;
+    try args.appendSlice(a, &.{ "ld", "-r", "-o", output, obj });
+    for (1..5) |i| try args.append(a, try std.fmt.allocPrint(a, "{s}{d}", .{ obj, i }));
+    try tool(a, io, args.items);
+    return cwd.readFileAlloc(io, output, a, .unlimited);
 }
 
 const Emitter = struct {

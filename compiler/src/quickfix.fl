@@ -113,11 +113,11 @@ fn scan(ctx: Context, ts: lexer.Cursor, state: Scan) -> Scan {
 
 fn unused(ctx: Context, used: Set(String), a: Int, b: Int, acc: List(String)) -> List(String) {
   case ctx { Context(uri, text, syntax.Module(_, imports, _, _, _), _, _) ->
-    list.fold(imports, acc, fn(items, item) { case item { syntax.Import(syntax.Loc(line, _), target, alias, _) -> {
+    list.fold(imports, acc, fn(items, item) { case item { syntax.Import(at, target, alias, _) -> {
       // Require an exact import prefix: never delete comments, another
       // declaration on the same line, or a multi-line module path.
       let prefix = string.append("import ", target)
-      let start = actions.offset(text, line - 1, 0)
+      let start = actions.offset(text, syntax.line(at) - 1, 0)
       let size = string.byte_length(prefix)
       let remove = case set.contains(used, alias) { True -> False False -> overlaps(a, b, start, start + size) }
       case remove {
@@ -328,12 +328,11 @@ fn function(q: Query, acc: List(String), ps: List(syntax.Param), ret: syntax.Ann
   visit(q, next, body, result)
 }
 
-fn block(q: Query, acc: List(String), stmts: List(syntax.Stmt), result: String) -> List(String) {
+fn block(q: Query, acc: List(String), stmts: syntax.Stmts, result: String) -> List(String) {
   case stmts {
-    [] -> acc
-    [s, ..rest] -> {
-      let x = case s { syntax.Bind(_, _, _, value) -> value syntax.Evaluate(_, value) -> value }
-      block(q, visit(q, acc, x, case rest { [] -> result _ -> "" }), rest, result)
+    syntax.End -> acc
+    syntax.Bind(_, _, _, x, rest) | syntax.Evaluate(_, x, rest) -> {
+      block(q, visit(q, acc, x, case rest { syntax.End -> result _ -> "" }), rest, result)
     }
   }
 }

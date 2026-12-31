@@ -151,7 +151,8 @@ fn run(path) {
         self.compare(self.project, '--tree')
 
     def test_errors(self):
-        for data in [b'// \xc0\x80', b'fn f(){"\xf0\x9f"}', b'"unterminated', b'"\\z"', b'&', b'123x',
+        for data in [b'// \xc0\x80', b'// ' + b'a' * 257 + '🙂'.encode() + b'b\0\xff',
+                     b'fn f(){"\xf0\x9f"}', b'"unterminated', b'"\\z"', b'&', b'123x',
                      '"é🙂"name'.encode() + b'\xff', '"é🙂'.encode() + b'\\']:
             with self.subTest(data=data):
                 (self.src / 'main.fl').write_bytes(data)
@@ -255,6 +256,13 @@ fn run(path) {
         self.compare(self.project, '--tree', False)
         (self.src / 'shared.fl').write_text('!')
         self.compare(self.project, '--tree', False)
+
+    def test_long_block(self):
+        # Verify source order and coordinates across both kinds of statement,
+        # including a column beyond 16 bits and the final use continuation.
+        (self.src / 'main.fl').write_text('fn run() {\n' + ' ' * 65536 +
+            'let first = 1\n' + 'first\n' * 4096 + 'let last = 2\nuse x <- f(last)\nx\n}')
+        self.compare(self.project, '--tree')
 
     def test_order(self):
         # The later path fails immediately. Sorting just directory names

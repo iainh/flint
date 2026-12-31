@@ -123,7 +123,7 @@ pub fn convert(uri: String, text: String, selection: spans.Span, start: Int, end
   case valid {
     False -> acc
     True -> case expr.block(lexer.scan(bytes.from_string(actions.join(["{(", input, ")}"]))), 0, [syntax.Import(syntax.loc(ts), "flint/task", "task", [])], False) {
-      Ok(syntax.Parsed(syntax.Block(_, [syntax.Evaluate(_, syntax.Call(_, _, _))]), lexer.Stopped(_))) -> case chain(text, ts, end, "") {
+      Ok(syntax.Parsed(syntax.Block(_, syntax.Evaluate(_, syntax.Call(_, _, _), syntax.End)), lexer.Stopped(_))) -> case chain(text, ts, end, "") {
         Skip -> acc
         Change(previous, replacement) -> {
           let next = actions.join([slice(text, 0, start), replacement, slice(text, end, string.byte_length(text))])

@@ -84,10 +84,24 @@ int main(void) {
     }
     bytes = ok(fl_bytes_from_list(list));
     assert(fl_bytes_length(fl_copy(bytes)) == 256);
+    for (size_t i = 0; i < sizeof outside / sizeof outside[0]; i++) {
+        Word start = outside[i];
+        assert(fl_bytes_skip_spaces(fl_copy(bytes), start) == start);
+        assert(fl_bytes_skip_ascii_word(fl_copy(bytes), start) == start);
+        assert(fl_bytes_skip_ascii_line(fl_copy(bytes), start) == start);
+    }
     for (Word i = 0; i < 256; i++) {
         assert(ok(fl_bytes_get(fl_copy(bytes), i)) == i);
         assert(fl_bytes_get_or_borrow(bytes, i, -1) == i);
         assert(fl_bytes_get_or(fl_copy(bytes), i, -1) == i);
+        Word end = i;
+        if (i >= 'A' && i <= 'Z') end = 'Z' + 1;
+        if (i >= 'a' && i <= 'z') end = 'z' + 1;
+        if (i >= '0' && i <= '9') end = '9' + 1;
+        if (i == '_') end++;
+        assert(fl_bytes_skip_ascii_word(fl_copy(bytes), i) == end);
+        assert(fl_bytes_skip_spaces(fl_copy(bytes), i) == i + (i == ' '));
+        assert(fl_bytes_skip_ascii_line(fl_copy(bytes), i) == (i <= 10 ? 10 : i < 128 ? 128 : i));
     }
     assert(fl_bytes_get_or_borrow(bytes, INT64_MIN, 42) == 42);
     assert(fl_bytes_get_or_borrow(bytes, 256, INT64_MIN) == INT64_MIN);

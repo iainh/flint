@@ -159,7 +159,7 @@ fn help(modules: List(syntax.Module), scope: headers.Scope, call: Frame) -> Stri
   case call {
     Frame(_, "Ok", i, _) -> signature("Ok", ["a"], " -> Result(a, e)", i)
     Frame(_, "Error", i, _) -> signature("Error", ["e"], " -> Result(a, e)", i)
-    Frame(_, name, index, label) -> case headers.resolve(scope, syntax.Loc(1, 1), name) {
+    Frame(_, name, index, label) -> case headers.resolve(scope, syntax.position(1, 1), name) {
     Error(_) -> "null"
     Ok(id) -> list.fold(modules, "null", fn(acc, m) { case m { syntax.Module(owner, _, _, _, _) -> {
       let local = case scope { headers.Scope(current, _) -> owner == current }

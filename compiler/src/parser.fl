@@ -125,7 +125,7 @@ fn constant(ts: lexer.Cursor, tasks: List(syntax.Import), public: Bool, status: 
         use rhs <- result.try(syntax.expect(equal, "="))
         use parsed <- result.try(expr.expression(rhs, 0, tasks))
         case parsed { syntax.Parsed(body, tail) -> case depth(body, 0) {
-          TooDeep(syntax.Loc(l, c)) -> Error(syntax.Problem(l, c, "nesting too deep"))
+          TooDeep(at) -> Error(syntax.problem_at(at, "nesting too deep"))
           WithinLimit -> {
             let attrs = syntax.Attributes(False, True, syntax.Constant, status)
             Ok(syntax.Parsed(Function(syntax.Function(syntax.loc(ts), name, public, attrs, [], t, body)), tail))
@@ -233,9 +233,9 @@ fn finish(start: lexer.Cursor, tasks: List(syntax.Import), public: Bool, attrs: 
     // Let parse_items handle a lexical error after a complete function so
     // recovery keeps that function. Lexical errors still precede depth errors.
     Ok(syntax.Parsed(block, tail)) -> case depth(block, 0) {
-      TooDeep(syntax.Loc(l, c)) -> case syntax.peek(tail) {
+      TooDeep(at) -> case syntax.peek(tail) {
         lexer.Token("error", reason, row, column, _) -> Error(syntax.Problem(row, column, reason))
-        _ -> Error(syntax.Problem(l, c, "nesting too deep"))
+        _ -> Error(syntax.problem_at(at, "nesting too deep"))
       }
       WithinLimit -> Ok(syntax.Parsed(syntax.Function(syntax.loc(start), syntax.text(start), public, attrs, params, annotation, block), tail))
     }
@@ -283,11 +283,10 @@ fn arguments(args: List(syntax.Expr), level: Int) -> Depth {
   }
 }
 
-fn statements(stmts: List(syntax.Stmt), level: Int) -> Depth {
+fn statements(stmts: syntax.Stmts, level: Int) -> Depth {
   case stmts {
-    [] -> WithinLimit
-    [stmt, ..rest] -> {
-      let value = case stmt { syntax.Evaluate(_, e) -> e syntax.Bind(_, _, _, e) -> e }
+    syntax.End -> WithinLimit
+    syntax.Evaluate(_, value, rest) | syntax.Bind(_, _, _, value, rest) -> {
       case depth(value, level) {
         WithinLimit -> statements(rest, level)
         problem -> problem

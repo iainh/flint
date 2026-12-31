@@ -236,7 +236,7 @@ fn location_text(ctx: Context, loc: syntax.Loc) -> core.Expr {
     Context(_, _, [Frame(owner, _), .._]) -> case string.split(owner, ".") { [m, .._] -> m _ -> owner }
     _ -> ""
   }
-  let line = case loc { syntax.Loc(l, _) -> int.to_string(l) }
+  let line = int.to_string(syntax.line(loc))
   let location = "src/" |> string.append(path) |> string.append(".fl:") |> string.append(line)
   core.Expr(loc, core.Con("String", []), core.Text(location))
 }
@@ -342,7 +342,7 @@ fn located(ctx: Context, loc: syntax.Loc, reason: String) -> String {
     Context(program, sub, [Frame(owner, call), ..rest]) -> case string.starts_with(owner, "flint/") && rest != [] {
       True -> located(Context(program, sub, rest), call, reason)
       False -> case string.split(owner, ".") {
-        [m, _] -> case loc { syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.append(m) |> string.append(".fl"), syntax.Problem(l, c, reason)) }
+        [m, _] -> syntax.diagnostic("src/" |> string.append(m) |> string.append(".fl"), syntax.problem_at(loc, reason))
         _ -> reason
       }
     }
@@ -604,7 +604,7 @@ fn unreachable(program: Program, functions: List(core.Fun), work: Work, rev: Lis
         True -> unreachable(program, rest, work, rev)
         False -> {
           let sig = subst(verify.signature(ps, t), dict.new())
-          case request(Context(program, dict.new(), []), work, syntax.Loc(0, 0), name, sig) {
+          case request(Context(program, dict.new(), []), work, syntax.position(0, 0), name, sig) {
             Error(why) -> Error(why)
             Ok(Step(_, queued)) -> case emit(program, queued, rev) {
               Error(why) -> Error(why)
@@ -625,7 +625,7 @@ fn start(program: Program, library: Bool, initial: Work) -> Result(Step(List(cor
       Ok(core.Fun(_, ps, t, _)) -> {
         // A process supplies no result constraint, even for a generic empty list.
         let sig = subst(verify.signature(ps, t), dict.new())
-        use root <- result.try(request(Context(program, dict.new(), []), initial, syntax.Loc(0, 0), "main.main", sig))
+        use root <- result.try(request(Context(program, dict.new(), []), initial, syntax.position(0, 0), "main.main", sig))
         case root { Step(_, work) -> emit(program, work, []) }
       }
     } }

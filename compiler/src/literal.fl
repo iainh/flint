@@ -180,7 +180,7 @@ fn valid_width(x: syntax.Expr, depth: Int) -> Bool {
     False -> case x {
       syntax.Integer(_, _) | syntax.Name(_, _) -> True
       syntax.Binary(_, op, a, b) -> syntax.result_type(op) == "Int" && valid_width(a, depth + 1) && valid_width(b, depth + 1)
-      syntax.Block(_, [syntax.Evaluate(_, y)]) -> valid_width(y, depth + 1)
+      syntax.Block(_, syntax.Evaluate(_, y, syntax.End)) -> valid_width(y, depth + 1)
       _ -> False
     }
   }
@@ -222,7 +222,7 @@ pub fn bit_options(start: lexer.Cursor, ts: lexer.Cursor, depth: Int, parse: Par
           }
           Ok(x) -> {
             let at = syntax.expr_loc(x)
-            let issue = fn(message) { Error(syntax.Problem(at.line, at.column, message)) }
+            let issue = fn(message) { Error(syntax.problem_at(at, message)) }
             case matching && !valid_width(x, depth) {
               True -> issue("expected an integer size expression in bit array pattern")
               False -> case x {
@@ -317,7 +317,7 @@ fn atom(ts: lexer.Cursor, depth: Int, parse: ParseSize) -> Result(syntax.Parsed(
       lexer.Token("string", _, l, c, _) -> case string_value(ts) {
         Error(e) -> Error(e)
         Ok(syntax.Parsed(s, tail)) -> {
-          let at = syntax.Loc(l, c)
+          let at = syntax.position(l, c)
           let literal = syntax.PString(at, s)
           let alias = syntax.rest(tail)
           let named = syntax.text(tail) == "as" && syntax.text(syntax.rest(alias)) == "<>"

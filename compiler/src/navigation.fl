@@ -243,9 +243,10 @@ fn visit(ctx: Context, scope: Scope, e: syntax.Expr) -> List(Site) {
       branches(ctx, names, visit(ctx, scope, x), arms, checked)
     }
     syntax.Block(_, stmts) -> {
-      let end = list.fold(stmts, scope, fn(env, stmt) { case env { Scope(locals, _) -> case stmt {
-        syntax.Evaluate(_, x) -> Scope(locals, visit(ctx, env, x))
-        syntax.Bind(at, name, hint, x) -> {
+      let end = syntax.fold_stmts(stmts, scope, fn(env, stmt) { case env { Scope(locals, _) -> case stmt {
+        syntax.End -> env
+        syntax.Evaluate(_, x, _) -> Scope(locals, visit(ctx, env, x))
+        syntax.Bind(at, name, hint, x, _) -> {
           let t = case typed(ctx, at) { Ok(core.Expr(_, _, core.Let(_, v, _))) -> core.ty(v) _ -> unknown() }
           let next = Scope(locals, annotation(ctx, visit(ctx, env, x), hint))
           case name { "subject$" -> next _ -> bind(ctx, next, at, name, t, case hint { syntax.Inferred -> True _ -> False }) }

@@ -90,6 +90,34 @@ Word fl_bytes_get_or(Word bytes, Word index, Word fallback) {
     return value;
 }
 
+Word fl_bytes_skip_ascii_word(Word bytes, Word start) {
+    const unsigned char *p = (const unsigned char *)fl_bytes(bytes);
+    Word len = fl_length(bytes);
+    while (start >= 0 && start < len) {
+        unsigned c = p[start];
+        if ((c | 32) - 'a' >= 26 && c - '0' >= 10 && c != '_') break;
+        start++;
+    }
+    fl_drop(bytes);
+    return start;
+}
+
+Word fl_bytes_skip_ascii_line(Word bytes, Word start) {
+    const unsigned char *p = (const unsigned char *)fl_bytes(bytes);
+    Word len = fl_length(bytes);
+    while (start >= 0 && start < len && p[start] < 128 && p[start] != '\n') start++;
+    fl_drop(bytes);
+    return start;
+}
+
+Word fl_bytes_skip_spaces(Word bytes, Word start) {
+    const char *p = fl_bytes(bytes);
+    Word len = fl_length(bytes);
+    while (start >= 0 && start < len && p[start] == ' ') start++;
+    fl_drop(bytes);
+    return start;
+}
+
 static const char *slice_data(Word bytes, Word start, Word length) {
     Word len = fl_length(bytes);
     if (start < 0 || start > len || length < 0 || length > len - start)

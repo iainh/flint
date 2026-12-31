@@ -80,6 +80,23 @@ pub fn main() -> Nil {
 ''')
         self.compare('169\n0\n512\n-7\né\0\n\n\nsplit\n')
 
+    def test_ascii_runs(self):
+        shutil.copy(ROOT / 'compiler/src/lexer.fl', self.src)
+        self.main.write_text(r'''import flint/bytes
+import lexer
+pub fn main() -> Nil {
+  let data = bytes.from_string("// abc🙂def\r\n   \t  _aZ09   //é tail")
+  let first = lexer.scan(data)
+  let assert lexer.Cursor(lexer.Token("name", "_aZ09", 2, 7, True), _, _, 2, 12) = first
+  let assert lexer.Stopped(lexer.Token("eof", "", 2, 23, False)) = lexer.next(first)
+  assert lexer.word_end(bytes.from_string("a9_Z"), 1) == 4
+  let assert Ok(bad) = bytes.from_list([10, 32, 32, 47, 47, 97, 195, 169, 98, 0, 255])
+  let assert lexer.Stopped(lexer.Token("error", "source is not valid UTF-8", 2, 9, True)) = lexer.scan(bad)
+  Nil
+}
+''')
+        self.compare('')
+
     def test_receipt(self):
         receipt = ROOT / 'examples/receipt'
         shutil.copy(receipt / 'flint.toml', self.project)

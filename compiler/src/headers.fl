@@ -25,9 +25,9 @@ pub fn qualify(owner: String, name: String) -> String {
 }
 
 pub fn issue(scope: Scope, at: syntax.Loc, message: String) -> String {
-  case scope { Scope(path, _) -> case at {
-    syntax.Loc(l, c) -> syntax.diagnostic("src/" |> string.append(path) |> string.append(".fl"), syntax.Problem(l, c, message))
-  } }
+  case scope { Scope(path, _) ->
+    syntax.diagnostic("src/" |> string.append(path) |> string.append(".fl"), syntax.problem_at(at, message))
+  }
 }
 
 // Module qualifiers, values and types have independent namespaces.
@@ -167,7 +167,7 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
         [] -> case bound {
           Free -> case string.starts_with(name, "_") {
             False -> Ok(core.Var(name))
-            True -> case at { syntax.Loc(l, c) -> Ok(core.Var("?hole:" |> string.append(int.to_string(l)) |> string.append(":") |> string.append(int.to_string(c)))) }
+            True -> Ok(core.Var("?hole:" |> string.append(int.to_string(syntax.line(at))) |> string.append(":") |> string.append(int.to_string(syntax.column(at)))))
           }
           Bound(names, ts, _) -> case syntax.type_argument(names, ts, name) {
             Ok(t) -> Ok(t)
@@ -369,7 +369,7 @@ fn declarations(index: Index, scope: Scope, types: List(syntax.Data), functions:
           True -> Error(issue(scope, at, "function names cannot start with an uppercase letter"))
           False -> {
             let id = qualify(owner, name)
-            let required = case body { syntax.Block(_, []) -> True _ -> False }
+            let required = case body { syntax.Block(_, syntax.End) -> True _ -> False }
             use t <- result.try(signature(index, scope, at, "?" |> string.append(id) |> string.append(":"), required, ps, ret))
             let target = case attrs { syntax.Attributes(_, _, syntax.Constant, _) -> Constant(id) _ -> Function(id) }
             use next <- result.try(declare(index, scope, at, name, Value(public, target, t, syntax.labels(ps))))

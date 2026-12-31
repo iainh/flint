@@ -216,7 +216,7 @@ pub const Session = struct {
         // cache keys deliberately ignore the bodies of their callees.
         const object = if (self.release) blk: {
             const bytes = try llvm.emit(a, io, d, owned, target);
-            for (owned.functions) |f| self.cache.generated(f.symbol, "whole-module LLVM optimization");
+            for (owned.functions) |f| self.cache.generated(f.symbol, "LLVM release optimization");
             break :blk bytes;
         } else try native.emitCached(a, owned, &self.cache);
         timer.next(&report.publish_ns);
@@ -237,7 +237,7 @@ pub const Session = struct {
         }
         const outputs = [_]m.Str{ try std.fs.path.join(a, &.{ "build", name }), "build/program.o" };
         const link = if (eligible) Link.init(a, &self.cache, snapshot, &.{object}, &outputs, false) catch null else null;
-        const result = try publish(a, io, snapshot, name, object, bindings, target, link, &report.link_ns);
+        const result = try publish(a, io, snapshot, name, object, bindings, target, self.release, link, &report.link_ns);
         defer result.pin.close(io);
         report.bytes_written = result.size;
         if (cmd == .run) {
@@ -254,7 +254,7 @@ pub const Session = struct {
 };
 
 const Publication = struct { pin: std.Io.File, size: u64 };
-fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings, target: Target, link: ?@import("link_cache.zig").Link, link_ns: *i96) !Publication {
+fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings, target: Target, release: bool, link: ?@import("link_cache.zig").Link, link_ns: *i96) !Publication {
     if (link) |l| if (l.reuse(snapshot, false) catch null) |pin| return .{ .pin = pin, .size = 0 };
     const cwd = std.Io.Dir.cwd();
     // DESIGN §§13–14: keep the object, runtime and linker on the same ABI.
@@ -294,6 +294,8 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
             try argv.appendSlice(a, &.{ "-static", "-std=c17" });
         },
     }
+    // Drop unused partition exports only at the final executable link.
+    if (release and target == Target.host) try argv.append(a, "-Wl,--gc-sections");
     try argv.appendSlice(a, &.{ obj, runtime, "-o", exe });
     const tasks: m.Str = if (!bindings.tasks) "" else switch (target) {
         .x86_64_linux_gnu, .aarch64_linux_gnu => @embedFile("runtime-tasks.o"),
