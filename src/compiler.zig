@@ -3,6 +3,7 @@ const m = @import("model.zig");
 const project = @import("project.zig");
 const foreign = @import("foreign.zig");
 const cimport = @import("cimport.zig");
+pub const c_recipe = @import("c_recipe.zig");
 const specialize = @import("specialize.zig");
 const sema = @import("sema.zig");
 const ir = @import("ir.zig");
@@ -33,7 +34,6 @@ pub const Diagnostic = m.Diagnostic;
 pub const Warning = m.Warning;
 pub const headerStart = exports.header_start;
 pub const cacheMagic = @import("cache.zig").magic;
-pub const headerRevision = cimport.revision;
 pub const Overlay = project.Overlay;
 pub const Action = enum { build, run, interpret, core, owned, check };
 pub const Report = struct {
@@ -102,6 +102,14 @@ pub const Session = struct {
     run_args: []const m.Str = &.{},
     // `run` replaces this process and never returns a report on success.
     on_warning: ?struct { context: *anyopaque, emit: *const fn (*anyopaque, Warning, Snapshot) void } = null,
+    c_options: c_recipe.Options = .{},
+    verbose: bool = false,
+    // The environment's toolchain is read once per session.
+    c_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    c_toolchain: ?c_recipe.Toolchain = null,
+    // Headers each C source read in its last compile, for watch revisions.
+    c_deps_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    c_deps: std.StringHashMapUnmanaged([]const m.Str) = .empty,
 
     pub fn init(io: std.Io, editor: bool) Session {
         var cache = Cache.init(io, !editor);
@@ -109,10 +117,103 @@ pub const Session = struct {
         return .{ .io = io, .editor = editor, .cache = cache };
     }
     pub fn deinit(self: *Session) void {
+        self.c_deps_arena.deinit();
+        self.c_state.deinit();
         self.frontend.clear();
         self.embedded.arena.deinit();
         self.syntax.deinit();
         self.cache.deinit();
+    }
+
+    /// Cross builds and C libraries keep their fixed commands; only native
+    /// executables and checks read CLANG, CC, CPPFLAGS, CFLAGS, LDFLAGS and
+    /// PKG_CONFIG.
+    pub fn toolchain(self: *Session, d: *m.Diagnostic) !c_recipe.Toolchain {
+        if (self.library or self.cache.target != Target.host) return .{ .verbose = self.verbose };
+        if (self.c_toolchain == null) self.c_toolchain = try c_recipe.Toolchain.fromEnv(self.c_state.allocator(), d);
+        var t = self.c_toolchain.?;
+        t.verbose = self.verbose;
+        return t;
+    }
+
+    /// Select and resolve one recipe per [c.name] section. Modes without
+    /// export or target rules for C recipes reject them before discovery.
+    pub fn recipes(self: *Session, a: Allocator, d: *m.Diagnostic, sections: []const project.CSection) ![]c_recipe.Recipe {
+        const target = self.cache.target;
+        if (self.library or target != Target.host) for (sections) |s| if (s.recipeField()) |f| {
+            if (self.library) return d.fail(f.loc, "[c.{s}] {s} is not supported with --lib", .{ s.name, f.name });
+            return d.fail(f.loc, "[c.{s}] {s} is not supported for {s}", .{ s.name, f.name, target.name() });
+        };
+        return c_recipe.resolve(a, self.io, d, sections, try self.toolchain(d), self.c_options);
+    }
+
+    /// Import every section's declarations with its selected recipe.
+    pub fn loadC(self: *Session, a: Allocator, d: *m.Diagnostic, sections: []const project.CSection) ![]const cimport.Library {
+        const t = try self.toolchain(d);
+        const selected = try self.recipes(a, d, sections);
+        if (selected.len != 0 and t.declarationsOverridden()) try c_recipe.checkAbi(a, self.io, d, t, self.cache.target);
+        return cimport.load(a, d, selected, t, &self.cache);
+    }
+
+    fn depsKey(a: Allocator, path: m.Str, args: []const m.Str) !m.Str {
+        var h = std.crypto.hash.Blake3.init(.{});
+        for (args) |arg| {
+            h.update(arg);
+            h.update("\x00");
+        }
+        var key: [32]u8 = undefined;
+        h.final(&key);
+        return std.fmt.allocPrint(a, "{s}\x00{x}", .{ path, &key });
+    }
+
+    fn rememberDeps(self: *Session, key: m.Str, deps: []const m.Str) !void {
+        if (self.c_deps.count() >= 1024) {
+            self.c_deps = .empty;
+            _ = self.c_deps_arena.reset(.free_all);
+        }
+        const keep = self.c_deps_arena.allocator();
+        const copy = try keep.alloc(m.Str, deps.len);
+        for (copy, deps) |*out, dep| out.* = try keep.dupe(u8, dep);
+        const entry = try self.c_deps.getOrPut(keep, key);
+        if (!entry.found_existing) entry.key_ptr.* = try keep.dupe(u8, key);
+        entry.value_ptr.* = copy;
+    }
+
+    // A source compiled by the last build reuses that compile's dependency
+    // list. Otherwise ask Clang, treating missing headers as dependencies.
+    fn unitDigest(self: *Session, a: Allocator, t: c_recipe.Toolchain, recipe: *const c_recipe.Recipe, path: m.Str) ![32]u8 {
+        const args = try t.compile(a, self.cache.target, recipe);
+        const key = try depsKey(a, path, args);
+        const deps = self.c_deps.get(key) orelse blk: {
+            const run = try std.process.run(a, self.io, .{ .argv = try std.mem.concat(a, m.Str, &.{ args, &.{ "-M", "-MG", "-MT", "flint", path } }) });
+            const deps = if (run.term.success()) try c_recipe.parseDeps(a, run.stdout) else try a.dupe(m.Str, &.{path});
+            try self.rememberDeps(key, deps);
+            break :blk deps;
+        };
+        return c_recipe.inputsDigest(a, self.io, deps, try c_recipe.searchDirs(a, args));
+    }
+
+    /// Everything outside the .fl snapshot that a C dependency reads:
+    /// discovery results, header search transcripts and selected sources
+    /// with their headers. Projects without C sections run no probes.
+    pub fn cRevision(self: *Session, a: Allocator, manifest: m.Str) ![32]u8 {
+        var d = m.Diagnostic{ .allocator = a };
+        const sections = (try project.parseManifest(&d, manifest)).libraries;
+        var h = std.crypto.hash.Blake3.init(.{});
+        if (sections.len != 0) {
+            const verbose = self.verbose;
+            self.verbose = false;
+            defer self.verbose = verbose;
+            const t = try self.toolchain(&d);
+            for (try self.recipes(a, &d, sections)) |*r| {
+                r.hash(&h);
+                h.update(&try cimport.dependencyKey(a, self.io, &d, self.cache.target, t, r.*));
+                for (r.sources) |source| h.update(&try self.unitDigest(a, t, r, source.path));
+            }
+        }
+        var key: [32]u8 = undefined;
+        h.final(&key);
+        return key;
     }
 
     fn checkpoint(self: *Session) !void {
@@ -175,7 +276,9 @@ pub const Session = struct {
         const sources = try snapshot.resolve(a, io, d, &self.syntax, manifest.libraries);
         try self.checkpoint();
         timer.next(&report.import_ns);
-        const libs = try cimport.load(a, d, manifest.libraries, &self.cache);
+        const tools = try self.toolchain(d);
+        tools.describe();
+        const libs = try self.loadC(a, d, manifest.libraries);
         var bindings = try foreign.resolve(a, d, sources, libs, &self.embedded);
         bindings.modules = try @import("declarations.zig").resolve(a, d, bindings.modules);
         if (self.on_warning) |cb| for (d.warnings.items) |warning| cb.emit(cb.context, warning, snapshot);
@@ -230,7 +333,7 @@ pub const Session = struct {
         // the Flint call graph. Only standalone executables are closed here.
         const object = if (self.release) blk: {
             const live = if (self.library or bindings.imports.len != 0) null else try llvm.reachable(a, owned);
-            const bytes = try llvm.emit(a, io, d, owned, target, live);
+            const bytes = try llvm.emit(a, io, d, owned, target, live, tools.clang[0]);
             for (owned.functions, 0..) |f, i| {
                 if (live) |set| if (!set.contains(i)) continue;
                 self.cache.generated(f.symbol, "LLVM release optimization");
@@ -238,9 +341,14 @@ pub const Session = struct {
             break :blk bytes;
         } else try native.emitCached(a, owned, &self.cache);
         timer.next(&report.publish_ns);
-        errdefer report.retry = true;
+        // A C compile error, the only diagnostic past this point, needs an
+        // edit rather than another attempt.
+        errdefer if (d.message.len == 0) {
+            report.retry = true;
+        };
         const Link = @import("link_cache.zig").Link;
-        const eligible = !self.release and bindings.imports.len == 0 and !bindings.sqlite and !bindings.raylib;
+        // The link cache models only the system driver's own inputs.
+        const eligible = !self.release and bindings.imports.len == 0 and !bindings.sqlite and !bindings.raylib and !tools.customized();
         if (api) |generated| {
             // Without --header, publication depends on whether another build
             // installed a generated header. Keep that decision under the lock.
@@ -255,7 +363,7 @@ pub const Session = struct {
         }
         const outputs = [_]m.Str{ try std.fs.path.join(a, &.{ "build", name }), "build/program.o" };
         const link = if (eligible) Link.init(a, &self.cache, snapshot, &.{object}, &outputs, false) catch null else null;
-        const result = try publish(a, io, snapshot, name, object, bindings, target, self.release, link, &report.link_ns);
+        const result = try publish(a, io, d, self, snapshot, name, object, bindings, target, self.release, link, &report.link_ns);
         defer result.pin.close(io);
         report.bytes_written = result.size;
         if (cmd == .run) {
@@ -272,7 +380,78 @@ pub const Session = struct {
 };
 
 const Publication = struct { pin: std.Io.File, size: u64 };
-fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings, target: Target, release: bool, link: ?@import("link_cache.zig").Link, link_ns: *i96) !Publication {
+
+// One compiled C source and everything it read, rechecked before publication.
+const Unit = struct { deps: []const m.Str, dirs: []const m.Str, digest: [32]u8 };
+
+// Compile each selected C file separately in the private stage. Objects
+// are named by section and position, so equal basenames never collide.
+fn compileSources(a: Allocator, io: std.Io, d: *m.Diagnostic, session: *Session, stage: m.Str, bindings: foreign.Bindings, target: Target, argv: *std.ArrayList(m.Str), link_ns: *i96) ![]const Unit {
+    var units: std.ArrayList(Unit) = .empty;
+    for (bindings.imports, 0..) |imp, i| {
+        const recipe = &imp.lib.recipe;
+        if (recipe.legacy) continue;
+        const t = imp.lib.toolchain;
+        const base = try t.compile(a, target, recipe);
+        for (recipe.sources, 0..) |source, j| {
+            const stem = std.fs.path.stem(source.path);
+            const object = try std.fmt.allocPrint(a, "{s}/s{d}-{d}-{s}.o", .{ stage, i, j, stem });
+            const depfile = try std.fmt.allocPrint(a, "{s}/s{d}-{d}.d", .{ stage, i, j });
+            const command = try std.mem.concat(a, m.Str, &.{ base, &.{ "-MD", "-MF", depfile, "-MT", "flint", "-c", source.path, "-o", object } });
+            // Take the filesystem's own clock: an input modified at or after
+            // this point may have been read either before or after the edit.
+            const stamp = try std.fmt.allocPrint(a, "{s}/s{d}-{d}.stamp", .{ stage, i, j });
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = stamp, .data = "" });
+            const started = (try std.Io.Dir.cwd().statFile(io, stamp, .{})).mtime.nanoseconds;
+            t.log(command);
+            const start = now(io);
+            const run = std.process.run(a, io, .{ .argv = command }) catch |err| return d.fail(source.loc, "cannot run {s}: {s}", .{ command[0], @errorName(err) });
+            link_ns.* += now(io) - start;
+            if (!run.term.success()) return d.fail(source.loc, "cannot compile {s} for [c.{s}]:\n{s}", .{ source.path, recipe.name, std.mem.trimEnd(u8, run.stderr, "\r\n") });
+            if (run.stderr.len != 0) std.debug.print("{s}", .{run.stderr});
+            const deps = try c_recipe.parseDeps(a, try std.Io.Dir.cwd().readFileAlloc(io, depfile, a, .limited(16 * 1024 * 1024)));
+            for (deps) |dep| {
+                const changed = (std.Io.Dir.cwd().statFile(io, dep, .{}) catch return error.SourcesChangedDuringBuild).mtime.nanoseconds;
+                if (changed >= started) return error.SourcesChangedDuringBuild;
+            }
+            const dirs = try c_recipe.searchDirs(a, base);
+            try session.rememberDeps(try Session.depsKey(a, source.path, base), deps);
+            try units.append(a, .{ .deps = deps, .dirs = dirs, .digest = try c_recipe.inputsDigest(a, io, deps, dirs) });
+            try argv.append(a, object);
+        }
+    }
+    return units.items;
+}
+
+// Discovery and C inputs can change without touching the snapshot: a new
+// .pc file, an edited header or a header that appeared earlier in a search.
+fn validateC(a: Allocator, io: std.Io, session: *Session, manifest: m.Str, bindings: foreign.Bindings, units: []const Unit) !void {
+    for (units) |unit| {
+        if (!std.mem.eql(u8, &unit.digest, &try c_recipe.inputsDigest(a, io, unit.deps, unit.dirs))) return error.SourcesChangedDuringBuild;
+    }
+    for (bindings.imports) |imp| {
+        if (imp.lib.recipe.legacy) continue;
+        var d = m.Diagnostic{ .allocator = a };
+        const verbose = session.verbose;
+        session.verbose = false;
+        defer session.verbose = verbose;
+        const fresh = session.recipes(a, &d, (project.parseManifest(&d, manifest) catch return error.SourcesChangedDuringBuild).libraries) catch return error.SourcesChangedDuringBuild;
+        for (bindings.imports, fresh) |old, new| {
+            var x = std.crypto.hash.Blake3.init(.{});
+            var y = std.crypto.hash.Blake3.init(.{});
+            old.lib.recipe.hash(&x);
+            new.hash(&y);
+            var before: [32]u8 = undefined;
+            var after: [32]u8 = undefined;
+            x.final(&before);
+            y.final(&after);
+            if (!std.mem.eql(u8, &before, &after)) return error.SourcesChangedDuringBuild;
+        }
+        return;
+    }
+}
+
+fn publish(a: Allocator, io: std.Io, d: *m.Diagnostic, session: *Session, snapshot: project.Snapshot, name: m.Str, object: m.Str, bindings: foreign.Bindings, target: Target, release: bool, link: ?@import("link_cache.zig").Link, link_ns: *i96) !Publication {
     if (link) |l| if (l.reuse(snapshot, false) catch null) |pin| return .{ .pin = pin, .size = 0 };
     const cwd = std.Io.Dir.cwd();
     // DESIGN §§13–14: keep the object, runtime and linker on the same ABI.
@@ -303,8 +482,13 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     try cwd.writeFile(io, .{ .sub_path = obj, .data = object });
     try cwd.writeFile(io, .{ .sub_path = runtime, .data = runtime_bytes });
     var argv: std.ArrayList(m.Str) = .empty;
+    const tools = try session.toolchain(d);
     switch (target) {
-        .x86_64_linux_gnu, .aarch64_linux_gnu => try argv.appendSlice(a, &.{ if (bindings.imports.len == 0) "cc" else "clang", "-pie" }),
+        .x86_64_linux_gnu, .aarch64_linux_gnu => {
+            try argv.appendSlice(a, try tools.linker(a, if (bindings.imports.len == 0) "cc" else "clang"));
+            try argv.append(a, "-pie");
+            try argv.appendSlice(a, tools.ldflags);
+        },
         // Zig supplies musl startup files and libc. A static link needs no
         // target loader or sysroot on the machine running QEMU.
         .aarch64_linux_musl => {
@@ -329,9 +513,11 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
         .aarch64_linux_musl => &(@import("target.zig").musl_cc ++ [_]m.Str{"-std=c17"}),
     };
     const modules_size = try bindings.sources(a, io, stage, &argv, target, cc, link_ns);
+    const units = try compileSources(a, io, d, session, stage, bindings, target, &argv, link_ns);
     try bindings.libraries(a, &argv);
     const deps = try std.fs.path.join(a, &.{ stage, "link.d" });
     if (link != null) try argv.append(a, try std.fmt.allocPrint(a, "-Wl,--dependency-file,{s}", .{deps}));
+    tools.log(argv.items);
     try exports.runLinkTool(io, argv.items, link_ns);
 
     // DESIGN §13: only serialize the final revision check and publication.
@@ -341,6 +527,7 @@ fn publish(a: Allocator, io: std.Io, snapshot: project.Snapshot, name: m.Str, ob
     defer lock.close(io);
     for (bindings.imports) |imp| try imp.lib.validate(a, io);
     if (!snapshot.same(try project.Snapshot.read(a, io))) return error.SourcesChangedDuringBuild;
+    try validateC(a, io, session, snapshot.manifest, bindings, units);
     const pin = try cwd.openFile(io, exe, .{});
     errdefer pin.close(io);
     const size = (try pin.stat(io)).size;
@@ -356,6 +543,7 @@ test {
     _ = @import("task_rights.zig");
     _ = @import("specialize.zig");
     _ = cimport;
+    _ = c_recipe;
     _ = Cache;
     _ = project;
     _ = @import("parser.zig");

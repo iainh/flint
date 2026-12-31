@@ -158,9 +158,15 @@ pub const Bindings = struct {
     tasks: bool,
     lookup: bool,
 
-    // cc compiles each adapter, the only C that may read project headers.
-    // In the final command, -I. would also let ./string.h replace libc's
-    // for sqlite.c, raylib.c and owner.c.
+    fn recipe(self: Bindings, name: Str) ?*const c.Library {
+        for (self.imports) |*imp| if (eq(u8, imp.lib.name, name)) return &imp.lib;
+        return null;
+    }
+
+    // cc compiles each legacy adapter, the only C that may read project
+    // headers. In the final command, -I. would also let ./string.h replace
+    // libc's for sqlite.c, raylib.c and owner.c. A C recipe compiles its
+    // adapter and built-in consumers with its own arguments instead.
     pub fn sources(self: Bindings, a: A, io: std.Io, stage: Str, argv: *std.ArrayList(Str), target: @import("target.zig").Target, cc: []const Str, link_ns: *i96) !u64 {
         const cwd = std.Io.Dir.cwd();
         var runtime_bytes: u64 = 0;
@@ -175,12 +181,24 @@ pub const Bindings = struct {
                 break;
             }
         }
-        inline for (.{ .{ "sqlite.c", self.sqlite }, .{ "sqlite_rt.h", self.sqlite }, .{ "raylib.c", self.raylib }, .{ "rt.h", self.sqlite or self.raylib }, .{ "owner.c", self.lookup }, .{ "owner.h", self.lookup }, .{ "lookup.o", self.lookup } }) |source| {
+        const run = @import("exports.zig").runLinkTool;
+        const builtins = .{ .{ "sqlite.c", self.sqlite, "sqlite" }, .{ "sqlite_rt.h", self.sqlite, "" }, .{ "raylib.c", self.raylib, "raylib" }, .{ "rt.h", self.sqlite or self.raylib, "" }, .{ "owner.c", self.lookup, "sqlite" }, .{ "owner.h", self.lookup, "" }, .{ "lookup.o", self.lookup, "" } };
+        // Stage every header before compiling a consumer that includes it.
+        inline for (builtins) |source| if (source[1]) {
+            try cwd.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ stage, source[0] }), .data = @embedFile(source[0]) });
+        };
+        inline for (builtins) |source| {
             const file = source[0];
-            if (source[1]) {
+            if (source[1] and comptime !std.mem.endsWith(u8, file, ".h")) {
                 const path = try std.fs.path.join(a, &.{ stage, file });
-                try cwd.writeFile(io, .{ .sub_path = path, .data = @embedFile(file) });
-                if (comptime !std.mem.endsWith(u8, file, ".h")) try argv.append(a, path);
+                const owner = if (comptime std.mem.endsWith(u8, file, ".c")) self.recipe(source[2]) else null;
+                if (owner != null and !owner.?.recipe.legacy) {
+                    const object = try std.fmt.allocPrint(a, "{s}.o", .{path});
+                    const compile = try std.mem.concat(a, Str, &.{ try owner.?.toolchain.compile(a, target, &owner.?.recipe), &.{ "-c", path, "-o", object } });
+                    owner.?.toolchain.log(compile);
+                    try run(io, compile, link_ns);
+                    try argv.append(a, object);
+                } else try argv.append(a, path);
             }
         }
         for (self.imports, 0..) |*imp, i| {
@@ -188,15 +206,26 @@ pub const Bindings = struct {
             const path = try std.fmt.allocPrint(a, "{s}/c{d}.c", .{ stage, i });
             const object = try std.fmt.allocPrint(a, "{s}/c{d}.o", .{ stage, i });
             try cwd.writeFile(io, .{ .sub_path = path, .data = imp.adapters.written() });
-            const compile = try std.mem.concat(a, Str, &.{ cc, &.{ "-I.", "-c", path, "-o", object } });
-            try @import("exports.zig").runLinkTool(io, compile, link_ns);
+            const t = imp.lib.toolchain;
+            const prefix = if (!imp.lib.recipe.legacy)
+                try t.compile(a, target, &imp.lib.recipe)
+            else if (target == .aarch64_linux_musl)
+                try std.mem.concat(a, Str, &.{ cc, &.{"-I."} })
+            else
+                try std.mem.concat(a, Str, &.{ t.clang, cc[1..], try t.userFlags(a), &.{"-I."} });
+            const compile = try std.mem.concat(a, Str, &.{ prefix, &.{ "-c", path, "-o", object } });
+            t.log(compile);
+            try run(io, compile, link_ns);
             try argv.append(a, object);
         }
         return runtime_bytes;
     }
 
     pub fn libraries(self: Bindings, a: A, argv: *std.ArrayList(Str)) !void {
-        for (self.imports) |imp| for (imp.lib.link) |lib| try argv.append(a, try std.fmt.allocPrint(a, "-l{s}", .{lib}));
+        for (self.imports) |imp| {
+            try argv.appendSlice(a, imp.lib.recipe.libs);
+            if (imp.lib.recipe.pthread) try argv.append(a, "-pthread");
+        }
     }
 };
 
@@ -227,7 +256,9 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
     const imports = try a.alloc(Import, libs.len);
     for (imports, libs) |*imp, lib| {
         imp.* = .{ .lib = lib, .adapters = .init(a) };
-        for (lib.headers) |header| try imp.adapters.writer.print("#include <{s}>\n", .{header});
+        if (lib.recipe.legacy) {
+            for (lib.recipe.headers) |header| try imp.adapters.writer.print("#include <{s}>\n", .{header});
+        } else try imp.adapters.writer.writeAll(lib.recipe.preamble);
     }
     var modules: std.ArrayList(m.Module) = .empty;
     var sqlite = false;
@@ -254,9 +285,9 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
                         if (eq(u8, f.name, "sqlite3_open")) break;
                     } else return d.fail(imp.loc, "[c.sqlite] must import sqlite3.h", .{});
                     if (lookup) {
-                        for (lib.link) |link| {
-                            if (eq(u8, link, "sqlite3")) break;
-                        } else return d.fail(imp.loc, "flint/lookup requires sqlite3 in [c.sqlite] link", .{});
+                        // The owner opens real connections. Require definitions from
+                        // sources or link inputs; the final link resolves the symbols.
+                        if (!lib.recipe.implemented()) return d.fail(imp.loc, "flint/lookup requires an SQLite implementation in [c.sqlite]: sources, pkg_config or link", .{});
                     } else sqlite = true;
                     break;
                 } else if (lookup) return d.fail(imp.loc, "flint/lookup requires [c.sqlite]", .{});

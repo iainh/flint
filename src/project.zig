@@ -253,30 +253,163 @@ fn visit(d: *m.Diagnostic, modules: []const m.Module, ids: *const std.StringHash
     states[i] = .done;
 }
 
-pub const CSection = struct { name: Str, loc: m.Loc, headers: []const Str = &.{}, link: []const Str = &.{} };
+pub const Provider = enum { system, bundled };
+
+// Field locations let resolution and discovery report errors at the key.
+pub const Fields = struct {
+    headers: ?m.Loc = null,
+    sources: ?m.Loc = null,
+    include_dirs: ?m.Loc = null,
+    defines: ?m.Loc = null,
+    link: ?m.Loc = null,
+    pkg_config: ?m.Loc = null,
+    min_version: ?m.Loc = null,
+    provider: ?m.Loc = null,
+};
+
+// [c.name.bundled] replaces the parent's full recipe. Only the module name
+// and headers are shared.
+pub const Bundle = struct {
+    loc: m.Loc,
+    sources: []const Str = &.{},
+    include_dirs: []const Str = &.{},
+    defines: []const Str = &.{},
+    link: []const Str = &.{},
+    fields: Fields = .{},
+};
+
+pub const CSection = struct {
+    name: Str,
+    loc: m.Loc,
+    headers: []const Str = &.{},
+    link: []const Str = &.{},
+    sources: []const Str = &.{},
+    include_dirs: []const Str = &.{},
+    defines: []const Str = &.{},
+    pkg_config: ?Str = null,
+    min_version: ?Str = null,
+    provider: ?Provider = null,
+    bundled: ?Bundle = null,
+    fields: Fields = .{},
+
+    // Manifests that predate C recipes keep their original header lookup,
+    // cross-compilation and library support.
+    pub fn legacy(s: CSection) bool {
+        return s.sources.len == 0 and s.include_dirs.len == 0 and s.defines.len == 0 and s.pkg_config == null and s.min_version == null and s.provider == null and s.bundled == null;
+    }
+
+    // The first field that only a C recipe can use, for diagnostics in modes
+    // that support legacy manifests only.
+    pub fn recipeField(s: CSection) ?struct { name: Str, loc: m.Loc } {
+        inline for (.{ "sources", "include_dirs", "defines", "pkg_config", "min_version", "provider" }) |key| {
+            if (@field(s.fields, key)) |loc| return .{ .name = key, .loc = loc };
+        }
+        if (s.bundled) |b| return .{ .name = "[c.name.bundled]", .loc = b.loc };
+        return null;
+    }
+};
 const Manifest = struct { name: Str, libraries: []const CSection };
 
-// DESIGN §3 uses single-line arrays of literal header and library names.
-// These values become compiler arguments, never driver flags or response files.
-fn strings(d: *m.Diagnostic, loc: m.Loc, input: Str, link: bool) ![]const Str {
-    if (input.len == 0 or input[0] != '[') return d.fail(loc, "expected array of strings", .{});
-    var rest = std.mem.trimStart(u8, input[1..], " \t");
-    var values: std.ArrayList(Str) = .empty;
-    while (rest.len != 0 and rest[0] != ']') {
-        if (rest[0] != '"' and rest[0] != '\'') return d.fail(loc, "expected quoted string", .{});
-        const end = std.mem.findScalarPos(u8, rest, 1, rest[0]) orelse return d.fail(loc, "unterminated string", .{});
-        const value = rest[1..end];
-        if (value.len == 0 or value[0] == '-' or value[0] == '@') return d.fail(loc, "invalid C dependency", .{});
-        for (value) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, if (link) "_+.-" else "_+.-/ ", c) == null) return d.fail(loc, "invalid C dependency '{s}'", .{value});
-        try values.append(d.allocator, value);
-        rest = std.mem.trimStart(u8, rest[end + 1 ..], " \t");
-        if (rest.len == 0 or rest[0] != ',') break;
-        rest = std.mem.trimStart(u8, rest[1..], " \t");
+const Kind = enum { header, link, source, dir, define };
+
+// These values become individual compiler arguments, never driver flags,
+// response files or shell words.
+fn validValue(d: *m.Diagnostic, loc: m.Loc, kind: Kind, value: Str) !void {
+    if (value.len == 0 or value[0] == '-' or value[0] == '@') return d.fail(loc, "invalid C dependency", .{});
+    switch (kind) {
+        .header, .link => for (value) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, if (kind == .link) "_+.-" else "_+.-/ ", c) == null) return d.fail(loc, "invalid C dependency '{s}'", .{value}),
+        .source, .dir => {
+            for (value) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "_+.-/ ", c) == null) return d.fail(loc, "invalid C path '{s}'", .{value});
+            if (value[0] == '/') return d.fail(loc, "C path '{s}' must be relative to flint.toml", .{value});
+            var parts = std.mem.splitScalar(u8, value, '/');
+            while (parts.next()) |part| {
+                if (part.len == 0) return d.fail(loc, "invalid C path '{s}'", .{value});
+                if (eql(u8, part, "..")) return d.fail(loc, "C path '{s}' leaves the project", .{value});
+            }
+            if (kind == .source and (!std.mem.endsWith(u8, value, ".c") or eql(u8, std.fs.path.basename(value), ".c"))) return d.fail(loc, "C source '{s}' must name a .c file", .{value});
+        },
+        .define => {
+            const name = value[0 .. std.mem.findScalar(u8, value, '=') orelse value.len];
+            if (!validIdentifier(name)) return d.fail(loc, "invalid C macro name in '{s}'", .{value});
+            for (value) |c| if (c < 0x20 or c > 0x7e) return d.fail(loc, "invalid C macro definition '{s}'", .{value});
+        },
     }
-    if (rest.len == 0 or rest[0] != ']') return d.fail(loc, "expected ',' or ']'", .{});
-    const tail = std.mem.trimStart(u8, rest[1..], " \t");
-    if (tail.len != 0 and tail[0] != '#') return d.fail(loc, "unexpected text after array", .{});
+}
+
+pub fn validIdentifier(name: Str) bool {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    for (name) |c| if (c != '_' and !std.ascii.isAlphanumeric(c)) return false;
+    return true;
+}
+
+// Compare manifest paths without touching the filesystem: "./a.c" and
+// "a.c" name the same file. Resolution also compares real paths.
+pub fn normalPath(a: Allocator, path: Str) !Str {
+    var parts: std.ArrayList(Str) = .empty;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| if (!eql(u8, part, ".")) try parts.append(a, part);
+    return if (parts.items.len == 0) "." else std.mem.join(a, "/", parts.items);
+}
+
+fn quoted(d: *m.Diagnostic, loc: m.Loc, rest: Str) !struct { value: Str, rest: Str } {
+    if (rest.len < 2 or (rest[0] != '"' and rest[0] != '\'')) return d.fail(loc, "expected quoted string", .{});
+    const end = std.mem.findScalarPos(u8, rest, 1, rest[0]) orelse return d.fail(loc, "unterminated string", .{});
+    return .{ .value = rest[1..end], .rest = rest[end + 1 ..] };
+}
+
+fn scalarValue(d: *m.Diagnostic, loc: m.Loc, rest: Str) !Str {
+    const q = try quoted(d, loc, rest);
+    const tail = std.mem.trimStart(u8, q.rest, " \t");
+    if (tail.len != 0 and tail[0] != '#') return d.fail(loc, "unexpected text after value", .{});
+    return q.value;
+}
+
+// Arrays may span lines, contain comments and end with a trailing comma.
+// Strings stay literal: neither quote style processes escapes.
+fn strings(d: *m.Diagnostic, loc: *m.Loc, input: Str, lines: *std.mem.SplitIterator(u8, .scalar), kind: Kind) ![]const Str {
+    if (input.len == 0 or input[0] != '[') return d.fail(loc.*, "expected array of strings", .{});
+    const start = loc.*;
+    var rest = input[1..];
+    var values: std.ArrayList(Str) = .empty;
+    var expect_value = true;
+    while (true) {
+        rest = std.mem.trimStart(u8, rest, " \t\r");
+        if (rest.len == 0 or rest[0] == '#') {
+            rest = lines.next() orelse return d.fail(start, "unterminated array", .{});
+            loc.line += 1;
+            continue;
+        }
+        switch (rest[0]) {
+            ']' => break,
+            ',' => {
+                if (expect_value) return d.fail(loc.*, "expected quoted string", .{});
+                expect_value = true;
+                rest = rest[1..];
+            },
+            '"', '\'' => {
+                if (!expect_value) return d.fail(loc.*, "expected ',' or ']'", .{});
+                const q = try quoted(d, loc.*, rest);
+                try validValue(d, loc.*, kind, q.value);
+                try values.append(d.allocator, q.value);
+                expect_value = false;
+                rest = q.rest;
+            },
+            else => return if (expect_value) d.fail(loc.*, "expected quoted string", .{}) else d.fail(loc.*, "expected ',' or ']'", .{}),
+        }
+    }
+    const tail = std.mem.trim(u8, rest[1..], " \t\r");
+    if (tail.len != 0 and tail[0] != '#') return d.fail(loc.*, "unexpected text after array", .{});
     return values.items;
+}
+
+fn checkRecipe(d: *m.Diagnostic, fields: Fields, sources: []const Str, defines: []const Str) !void {
+    for (sources, 0..) |source, i| for (sources[0..i]) |earlier| {
+        if (eql(u8, try normalPath(d.allocator, source), try normalPath(d.allocator, earlier))) return d.fail(fields.sources.?, "duplicate C source '{s}'", .{source});
+    };
+    for (defines, 0..) |define, i| for (defines[0..i]) |earlier| {
+        const name = define[0 .. std.mem.findScalar(u8, define, '=') orelse define.len];
+        if (eql(u8, name, earlier[0 .. std.mem.findScalar(u8, earlier, '=') orelse earlier.len])) return d.fail(fields.defines.?, "duplicate C macro '{s}'", .{name});
+    };
 }
 
 pub fn validProjectName(value: Str) bool {
@@ -289,7 +422,9 @@ pub fn parseManifest(d: *m.Diagnostic, text: Str) !Manifest {
     var name: ?Str = null;
     var version = false;
     var libs: std.ArrayList(CSection) = .empty;
-    var linked = false;
+    // Keys after [c.name.bundled] belong to the bundle until the next section.
+    var current: ?usize = null;
+    var in_bundle = false;
     var lines = std.mem.splitScalar(u8, text, '\n');
     var loc = m.Loc{ .path = "flint.toml", .line = 1, .column = 1 };
     while (lines.next()) |raw| : (loc.line += 1) {
@@ -299,32 +434,70 @@ pub fn parseManifest(d: *m.Diagnostic, text: Str) !Manifest {
             const end = std.mem.findScalar(u8, line, ']') orelse return d.fail(loc, "unterminated section", .{});
             const tail = std.mem.trimStart(u8, line[end + 1 ..], " \t");
             if (!std.mem.startsWith(u8, line, "[c.") or end <= 3 or (tail.len != 0 and tail[0] != '#')) return d.fail(loc, "expected [c.name]", .{});
-            const id = line[3..end];
+            const full = line[3..end];
+            const bundle = std.mem.endsWith(u8, full, ".bundled");
+            const id = if (bundle) full[0 .. full.len - ".bundled".len] else full;
+            if (id.len == 0) return d.fail(loc, "expected [c.name]", .{});
             for (id, 0..) |c, i| if (c != '_' and !std.ascii.isAlphabetic(c) and !(i > 0 and std.ascii.isDigit(c))) return d.fail(loc, "invalid C module name", .{});
+            if (bundle) {
+                const index = for (libs.items, 0..) |lib, i| {
+                    if (eql(u8, lib.name, id)) break i;
+                } else return d.fail(loc, "[c.{s}.bundled] requires a preceding [c.{s}]", .{ id, id });
+                if (libs.items[index].bundled != null) return d.fail(loc, "duplicate [c.{s}.bundled]", .{id});
+                libs.items[index].bundled = .{ .loc = loc };
+                current = index;
+                in_bundle = true;
+                continue;
+            }
             for (libs.items) |lib| if (eql(u8, lib.name, id)) return d.fail(loc, "duplicate [c.{s}]", .{id});
+            current = libs.items.len;
             try libs.append(d.allocator, .{ .name = id, .loc = loc });
-            linked = false;
+            in_bundle = false;
             continue;
         }
         const eq = std.mem.findScalar(u8, line, '=') orelse return d.fail(loc, "expected key = \"value\"", .{});
         const key = std.mem.trim(u8, line[0..eq], " \t");
         const rest = std.mem.trimStart(u8, line[eq + 1 ..], " \t");
-        if (libs.items.len != 0) {
-            const lib = &libs.items[libs.items.len - 1];
-            if (eql(u8, key, "headers") and lib.headers.len == 0) {
-                lib.headers = try strings(d, loc, rest, false);
-                if (lib.headers.len == 0) return d.fail(loc, "expected at least one C header", .{});
-            } else if (eql(u8, key, "link") and !linked) {
-                lib.link = try strings(d, loc, rest, true);
-                linked = true;
+        if (current) |index| {
+            const lib = &libs.items[index];
+            const key_loc = loc;
+            if (in_bundle) {
+                const b = &lib.bundled.?;
+                inline for (.{ .{ "sources", Kind.source }, .{ "include_dirs", Kind.dir }, .{ "defines", Kind.define }, .{ "link", Kind.link } }) |field| {
+                    if (eql(u8, key, field[0]) and @field(b.fields, field[0]) == null) {
+                        @field(b.fields, field[0]) = key_loc;
+                        @field(b, field[0]) = try strings(d, &loc, rest, &lines, field[1]);
+                        break;
+                    }
+                } else return d.fail(loc, "unknown or duplicate key '{s}'", .{key});
+                continue;
+            }
+            inline for (.{ .{ "headers", Kind.header }, .{ "sources", Kind.source }, .{ "include_dirs", Kind.dir }, .{ "defines", Kind.define }, .{ "link", Kind.link } }) |field| {
+                if (eql(u8, key, field[0]) and @field(lib.fields, field[0]) == null) {
+                    @field(lib.fields, field[0]) = key_loc;
+                    @field(lib, field[0]) = try strings(d, &loc, rest, &lines, field[1]);
+                    if (field[1] == .header and lib.headers.len == 0) return d.fail(key_loc, "expected at least one C header", .{});
+                    break;
+                }
+            } else if (eql(u8, key, "pkg_config") and lib.fields.pkg_config == null) {
+                lib.fields.pkg_config = loc;
+                const value = try scalarValue(d, loc, rest);
+                try validValue(d, loc, .link, value);
+                lib.pkg_config = value;
+            } else if (eql(u8, key, "min_version") and lib.fields.min_version == null) {
+                lib.fields.min_version = loc;
+                const value = try scalarValue(d, loc, rest);
+                if (value.len == 0 or !std.ascii.isAlphanumeric(value[0])) return d.fail(loc, "invalid min_version '{s}'", .{value});
+                for (value) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "._+~-", c) == null) return d.fail(loc, "invalid min_version '{s}'", .{value});
+                lib.min_version = value;
+            } else if (eql(u8, key, "provider") and lib.fields.provider == null) {
+                lib.fields.provider = loc;
+                const value = try scalarValue(d, loc, rest);
+                lib.provider = std.meta.stringToEnum(Provider, value) orelse return d.fail(loc, "provider must be \"system\" or \"bundled\"", .{});
             } else return d.fail(loc, "unknown or duplicate key '{s}'", .{key});
             continue;
         }
-        if (rest.len < 2 or (rest[0] != '"' and rest[0] != '\'')) return d.fail(loc, "expected quoted string", .{});
-        const end = std.mem.findScalarPos(u8, rest, 1, rest[0]) orelse return d.fail(loc, "unterminated string", .{});
-        const tail = std.mem.trimStart(u8, rest[end + 1 ..], " \t");
-        if (tail.len != 0 and tail[0] != '#') return d.fail(loc, "unexpected text after value", .{});
-        const value = rest[1..end];
+        const value = try scalarValue(d, loc, rest);
         if (eql(u8, key, "name") and name == null) {
             if (!validProjectName(value)) return d.fail(loc, "invalid project name", .{});
             name = value;
@@ -332,7 +505,19 @@ pub fn parseManifest(d: *m.Diagnostic, text: Str) !Manifest {
             version = true;
         } else return d.fail(loc, "unknown or duplicate key '{s}'", .{key});
     }
-    for (libs.items) |lib| if (lib.headers.len == 0) return d.fail(lib.loc, "missing headers for [c.{s}]", .{lib.name});
+    for (libs.items) |lib| {
+        if (lib.headers.len == 0) return d.fail(lib.loc, "missing headers for [c.{s}]", .{lib.name});
+        if (lib.min_version != null and lib.pkg_config == null) return d.fail(lib.fields.min_version.?, "min_version requires pkg_config in [c.{s}]", .{lib.name});
+        try checkRecipe(d, lib.fields, lib.sources, lib.defines);
+        const b = lib.bundled orelse {
+            if (lib.provider != null) return d.fail(lib.fields.provider.?, "provider requires [c.{s}.bundled]", .{lib.name});
+            continue;
+        };
+        if (lib.fields.sources) |at| return d.fail(at, "sources belong in [c.{s}.bundled] for a replaceable module", .{lib.name});
+        if (lib.fields.include_dirs) |at| return d.fail(at, "include_dirs belong in [c.{s}.bundled] for a replaceable module", .{lib.name});
+        if (b.sources.len == 0 and b.include_dirs.len == 0) return d.fail(b.loc, "[c.{s}.bundled] requires sources or include_dirs", .{lib.name});
+        try checkRecipe(d, b.fields, b.sources, b.defines);
+    }
     return .{ .name = name orelse return d.fail(loc, "missing project name", .{}), .libraries = libs.items };
 }
 
@@ -399,4 +584,39 @@ test "an overlay can supply a missing module without changing the disk revision"
         }
         try std.testing.expectEqual(count, syntax.parsed);
     }
+}
+
+test "C recipes span lines and keep order, repetitions and their bundle" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var d = m.Diagnostic{ .allocator = arena.allocator() };
+    const manifest = try parseManifest(&d,
+        \\name = "demo"
+        \\[c.codec]
+        \\headers = ["codec.h"]
+        \\sources = [
+        \\    "native/encode.c", # comment with ] and "quotes"
+        \\    'native/decode.c',
+        \\]
+        \\link = ["m", "z", "m"]
+        \\[c.sqlite]
+        \\headers = ["sqlite3.h"]
+        \\pkg_config = "sqlite3"
+        \\min_version = "3.35.0"
+        \\provider = "bundled"
+        \\[c.sqlite.bundled]
+        \\sources = ["vendor/sqlite3.c"]
+        \\defines = ["SQLITE_THREADSAFE=1", "SQLITE_OMIT_LOAD_EXTENSION"]
+        \\[c.legacy]
+        \\headers = ["math.h"]
+    );
+    const libs = manifest.libraries;
+    try std.testing.expectEqual(3, libs.len);
+    try std.testing.expectEqualStrings("native/decode.c", libs[0].sources[1]);
+    try std.testing.expectEqualStrings("m", libs[0].link[2]);
+    try std.testing.expectEqual(8, libs[0].fields.link.?.line);
+    try std.testing.expectEqual(Provider.bundled, libs[1].provider.?);
+    try std.testing.expectEqualStrings("SQLITE_OMIT_LOAD_EXTENSION", libs[1].bundled.?.defines[1]);
+    try std.testing.expectEqual(15, libs[1].bundled.?.fields.sources.?.line);
+    try std.testing.expect(!libs[0].legacy() and !libs[1].legacy() and libs[2].legacy());
 }

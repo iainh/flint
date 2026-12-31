@@ -203,6 +203,29 @@ Import `flint/dict` or `flint/set` and start with `dict.new()` or `set.new()`. E
 
 Declare headers and libraries in `[c.name]` sections as in the [directory manifest](examples/directory/flint.toml). Import `sqlite` for scoped access or `c/sqlite` for raw calls such as `unsafe { sqlite.sqlite3_libversion_number() }`. Raw calls make their caller native-only. Flint infers this for private helpers. Public callers must declare `@native_only`.
 
+A section can also compile C files and discover installed libraries ([C dependencies](proposals/c-dependencies.md)). Paths are relative to `flint.toml` and must stay inside the project. Arrays may span lines and end with a comma:
+
+```toml
+[c.transport]
+headers = ["native/transport.h"]
+sources = ["native/transport.c"]
+include_dirs = ["native/include"]
+defines = ["WIRE_V2", "BUFFER=4096"]
+
+[c.sqlite]
+headers = ["sqlite3.h"]
+pkg_config = "sqlite3"
+min_version = "3.35.0"
+provider = "bundled"
+
+[c.sqlite.bundled]
+sources = ["vendor/sqlite/sqlite3.c"]
+include_dirs = ["vendor/sqlite"]
+link = ["m", "pthread"]
+```
+
+`include_dirs` and `defines` apply to that section's header import and C files only. `pkg_config` runs `PKG_CONFIG` (default `pkg-config`) and appends `link` names after its libraries. A section with a `[c.name.bundled]` child uses the installed library by default. `provider = "bundled"`, `--c-provider sqlite=bundled` and `--system-libs` choose a recipe for `build`, `run`, `check` and `watch`. Flint never falls back to the other recipe. `CLANG`, `CC`, `CPPFLAGS`, `CFLAGS` and `LDFLAGS` apply to native builds, except options that change the target ABI or output. `--verbose` prints the selected tools, providers, module versions and commands. `--lib` and `--target aarch64-linux-musl` accept only `headers` and `link`.
+
 Clang checks header dependencies on each build. Raw calls support signed integers up to 64 bits, unsigned integers up to 32 bits, booleans and `void` results. Narrowing uses C conversions. Pointers, floating-point values, variadic calls and retained callbacks are outside this interface. Use `flint run` for foreign calls; the Core interpreter cannot execute them.
 
 To call Flint from C, put a declaration such as `@export(c, "negative") pub fn below(n: Int) -> Bool { n < 0 }` in `src/api.fl`. Run `flint build --lib --header`. For a project named `probe`, this produces `build/probe.h`, `build/libprobe.a` and `build/libprobe.so`. No `main` is required. The [C caller test](tests/exports.py) shows how to link both forms. Parameters accept `Int` and `Bool` (`int64_t` and `_Bool`); a `Nil` result maps to `void`. Each library defines only its exported names, so one program can link several Flint libraries. An export can't reuse the name of a C function that the library calls itself, such as an imported function or `mkostemp` in the SQLite support code.

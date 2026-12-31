@@ -527,7 +527,8 @@ pub fn serve(io: std.Io) !u8 {
             try wire.send(a, w, .{ .jsonrpc = "2.0", .id = "watch", .method = "client/registerCapability", .params = .{ .registrations = .{.{
                 .id = "flint-project",
                 .method = "workspace/didChangeWatchedFiles",
-                .registerOptions = .{ .watchers = .{ .{ .globPattern = "**/flint.toml" }, .{ .globPattern = "**/src/**/*.fl" }, .{ .globPattern = "**/*.h" } } },
+                // check validates C recipe sources, so their creation and removal matter.
+                .registerOptions = .{ .watchers = .{ .{ .globPattern = "**/flint.toml" }, .{ .globPattern = "**/src/**/*.fl" }, .{ .globPattern = "**/*.h" }, .{ .globPattern = "**/*.c" } } },
             }} } });
         } else if (eql(u8, method, "workspace/didChangeWatchedFiles")) {
             var it = projects.iterator();

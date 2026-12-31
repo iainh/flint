@@ -43,7 +43,8 @@ pub fn reachable(a: Allocator, p: m.Program) !Live {
     return live;
 }
 
-pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Target, live: ?Live) !Str {
+// `clang` names the driver only (CLANG's first word): C flags never reach IR.
+pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Target, live: ?Live, clang: Str) !Str {
     std.debug.assert(p.stage == .owned);
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, "build");
@@ -61,15 +62,15 @@ pub fn emit(a: Allocator, io: std.Io, d: *m.Diagnostic, p: m.Program, target: Ta
     // The extra tool invocations don't pay for small programs. Keep cross
     // compilation independent of the host linker's target support.
     if (target == Target.host and out.logicalPos() >= 4 * 1024 * 1024) {
-        if (partitioned(a, io, path)) |object| return object else |_| {}
+        if (partitioned(a, io, path, clang)) |object| return object else |_| {}
     } else if (target == Target.host) {
         if (std.process.run(a, io, .{ .argv = &.{ "flint-llvm", path, "-" } })) |run| {
             if (run.term.success() and std.mem.startsWith(u8, run.stdout, "\x7fELF")) return run.stdout;
         } else |_| {}
     }
     const loc = m.Loc{ .path = "llvm", .line = 1, .column = 1 };
-    const run = std.process.run(a, io, .{ .argv = &.{ "clang", target.clangArg(), "-x", "ir", "-O2", "-fPIC", "-c", path, "-o", "-" } }) catch |err|
-        return d.fail(loc, "cannot run clang: {s}", .{@errorName(err)});
+    const run = std.process.run(a, io, .{ .argv = &.{ clang, target.clangArg(), "-x", "ir", "-O2", "-fPIC", "-c", path, "-o", "-" } }) catch |err|
+        return d.fail(loc, "cannot run {s}: {s}", .{ clang, @errorName(err) });
     if (!run.term.success()) return d.fail(loc, "clang failed ({any}): {s}", .{ run.term, run.stderr });
     return run.stdout;
 }
@@ -84,7 +85,7 @@ fn tool(a: Allocator, io: std.Io, argv: []const Str) !void {
 // computeLTOCacheKey). Importing a single literal from each other partition
 // made every edit invalidate all four. Link data separately, expand required
 // helpers before splitting by symbol name and leave optional inlining local.
-fn partitioned(a: Allocator, io: std.Io, path: Str) !Str {
+fn partitioned(a: Allocator, io: std.Io, path: Str, clang: Str) !Str {
     const cwd = std.Io.Dir.cwd();
     const dir = try std.mem.concat(a, u8, &.{ path, ".parts" });
     try cwd.createDir(io, dir, .default_dir);
@@ -108,13 +109,13 @@ fn partitioned(a: Allocator, io: std.Io, path: Str) !Str {
             try tool(a, io, &.{ "opt", "-passes=strip-dead-prototypes", "-module-summary", "-module-hash", input, "-o", unit });
         }
     };
-    try tool(a, io, &.{ "clang", "-fPIC", "-c", data, "-o", globals });
+    try tool(a, io, &.{ clang, "-fPIC", "-c", data, "-o", globals });
     // LLD's --lto-obj-path omits cached objects. Use the relocatable link
     // itself and request PIC explicitly for downstream PIE and shared links.
     const output = try std.fs.path.join(a, &.{ dir, "program.o" });
     const pic = "-Wl,-mllvm=-relocation-model=pic,-mllvm=-import-instr-limit=0";
     const cache = "-Wl,--thinlto-jobs=2,--thinlto-cache-dir=build/.flint-cache,--thinlto-cache-policy=cache_size_bytes=256m";
-    try tool(a, io, &.{ "clang", "-fuse-ld=lld", "-nostdlib", "-r", pic, cache, units[0], units[1], units[2], units[3], globals, "-o", output });
+    try tool(a, io, &.{ clang, "-fuse-ld=lld", "-nostdlib", "-r", pic, cache, units[0], units[1], units[2], units[3], globals, "-o", output });
     return cwd.readFileAlloc(io, output, a, .unlimited);
 }
 
@@ -798,7 +799,7 @@ test "only a copied apply borrows the environment; the final call takes its capt
     try std.testing.expect(std.mem.find(u8, ir, "load i32, ptr %slot") != null);
     // One borrowed Pair and its two scalar projections across both calls.
     try std.testing.expectEqual(3, std.mem.count(u8, ir, "load i64, ptr %slot"));
-    const run = try runObject(a, try emit(a, std.testing.io, &d, e.p, Target.host, try reachable(a, e.p)));
+    const run = try runObject(a, try emit(a, std.testing.io, &d, e.p, Target.host, try reachable(a, e.p), "clang"));
     try std.testing.expect(run.term.success());
 }
 
@@ -862,8 +863,8 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
     const mod = try @import("parser.zig").parse(a, &d, "main", "a\"b.fl", source);
     const core = try @import("sema.zig").lower(a, &d, &.{mod});
     const owned = try @import("ir.zig").own(a, core);
-    const object = try emit(a, t.io, &d, owned, .x86_64_linux_gnu, null);
-    const arm = try emit(a, t.io, &d, owned, .aarch64_linux_musl, null);
+    const object = try emit(a, t.io, &d, owned, .x86_64_linux_gnu, null, "clang");
+    const arm = try emit(a, t.io, &d, owned, .aarch64_linux_musl, null, "clang");
     var x86_reader = std.Io.Reader.fixed(object);
     var arm_reader = std.Io.Reader.fixed(arm);
     try t.expectEqual(std.elf.EM.X86_64, (try std.elf.Header.read(&x86_reader)).machine);
@@ -879,7 +880,7 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
         }
         try t.expect(std.mem.find(u8, elf, "fl_literal") == null);
     }
-    const host = if (Target.host == .x86_64_linux_gnu) object else try emit(a, t.io, &d, owned, Target.host, null);
+    const host = if (Target.host == .x86_64_linux_gnu) object else try emit(a, t.io, &d, owned, Target.host, null, "clang");
     const run = try runObject(a, host);
     try t.expectEqualStrings("7\n0\n-1\na\x00é\nagain\nagain\n", run.stdout);
     try t.expectEqualStrings("a\"b.fl:14:25: integer overflow\n", run.stderr);

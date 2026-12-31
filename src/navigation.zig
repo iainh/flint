@@ -660,7 +660,9 @@ pub fn build(a: A, scratch: A, session: *@import("compiler.zig").Session, manife
         } else continue;
         break true;
     } else false;
-    const libs: []const c.Library = if (!needs_c) &.{} else if (project.parseManifest(&d, manifest_text)) |manifest| c.load(scratch, &d, manifest.libraries, &session.cache) catch &.{} else |_| &.{};
+    // Resolve recipes exactly as check and watch do: same provider, flags
+    // and header preamble, so definitions match the declarations checked.
+    const libs: []const c.Library = if (!needs_c) &.{} else if (project.parseManifest(&d, manifest_text)) |manifest| session.loadC(scratch, &d, manifest.libraries) catch &.{} else |_| &.{};
     const modules = if (foreign.resolve(scratch, &d, sources.items, libs, &session.embedded)) |bindings| bindings.modules else |_| sources.items;
     if (scope == .typed or scope == .actions or scope == .workspace or (implicit and scope != .direct and scope != .search)) {
         _ = specialize.analyze(scratch, &d, modules, &idx.inferred, focus) catch |err| if (err != error.InvalidProgram) return err;
@@ -810,4 +812,36 @@ test "C definitions read headers without retaining them in the index arena" {
     try t.expectEqualStrings("fn convert(Int) -> Int", s.detail);
     try t.expectEqual(1, s.location.range.start.line);
     try t.expect(storage.queryCapacity() < padding / 4);
+}
+
+test "C definitions use the section's recipe, including its definitions" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try dir.dir.createDir(t.io, "include", .default_dir);
+    try dir.dir.writeFile(t.io, .{ .sub_path = "include/api.h", .data = "#if MODE == 2\nint convert(int);\n#endif\n" });
+    const root = try dir.dir.realPathFileAlloc(t.io, ".", scratch);
+    const previous = try std.process.currentPathAlloc(t.io, scratch);
+    // Recipe paths are relative to the manifest, as in the language server.
+    try std.process.setCurrentPath(t.io, root);
+    defer std.process.setCurrentPath(t.io, previous) catch {};
+    const manifest = "name='probe'\n[c.api]\nheaders=['api.h']\ninclude_dirs=['include']\ndefines=['MODE=2']\n";
+    var session = @import("compiler.zig").Session.init(t.io, true);
+    defer session.deinit();
+    const snapshot = project.Snapshot{ .manifest = manifest, .files = &.{.{ .path = "src/main.fl", .text = "import c/api\n@native_only @no_suspend\npub fn main() -> Int { unsafe { api.convert(42) } }\n" }} };
+    try snapshot.parse(scratch, t.io, &session.syntax);
+    const Uri = struct {
+        fn make(a: A, path: Str) !Str {
+            return std.mem.concat(a, u8, &.{ "file://", path });
+        }
+    };
+    var storage = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer storage.deinit();
+    const idx = try build(storage.allocator(), scratch, &session, manifest, root, "main", .direct, Uri.make);
+    const s = idx.files.get("c/api").?.values.get("convert").?;
+    try t.expectEqualStrings("fn convert(Int) -> Int", s.detail);
+    try t.expect(std.mem.endsWith(u8, s.location.uri, "/include/api.h"));
 }

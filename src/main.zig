@@ -54,10 +54,11 @@ fn help(command: Str) Str {
     if (eql(u8, command, "new")) return "usage: flint new <path>" ++ options;
     if (eql(u8, command, "init")) return "usage: flint init [path]" ++ options;
     if (eql(u8, command, "fmt")) return "usage: flint fmt [--check]" ++ diag_opts ++ "\n";
-    if (eql(u8, command, "build")) return comptime "usage: flint build [--release] [--target " ++ flint.Target.host.name() ++ "|aarch64-linux-musl] [--lib [--header]] [--timings]" ++ diag_opts ++ "\n";
-    if (eql(u8, command, "run")) return "usage: flint run [--release]" ++ diag_opts ++ " [-- args...]\n";
-    if (eql(u8, command, "watch")) return "usage: flint watch [--stdio] [--lib [--header]]" ++ diag_opts ++ "\n";
-    if (eql(u8, command, "check")) return "usage: flint check [--lib]" ++ diag_opts ++ "\n";
+    const c = " [--verbose] [--system-libs] [--c-provider <name>=system|bundled]...";
+    if (eql(u8, command, "build")) return comptime "usage: flint build [--release] [--target " ++ flint.Target.host.name() ++ "|aarch64-linux-musl] [--lib [--header]] [--timings]" ++ c ++ diag_opts ++ "\n";
+    if (eql(u8, command, "run")) return "usage: flint run [--release]" ++ c ++ diag_opts ++ " [-- args...]\n";
+    if (eql(u8, command, "watch")) return "usage: flint watch [--stdio] [--lib [--header]]" ++ c ++ diag_opts ++ "\n";
+    if (eql(u8, command, "check")) return "usage: flint check [--lib]" ++ c ++ diag_opts ++ "\n";
     if (eql(u8, command, "editor")) return "usage: flint editor [--lib]\n";
     inline for (.{ "clean", "interpret", "core", "owned" }) |name| if (eql(u8, command, name)) return "usage: flint " ++ name ++ diag_opts ++ "\n";
     if (eql(u8, command, "lsp")) return "usage: flint lsp\n";
@@ -177,6 +178,27 @@ fn parseDiagFlag(args: []const Str, i: *usize, format: *?diag.Format, color: *?d
     return .none;
 }
 
+// C provider and diagnostic options shared by build, run, check and watch.
+// Returns false for an argument these options do not own.
+fn cOption(a: std.mem.Allocator, session: *flint.Session, providers: *std.ArrayList(flint.c_recipe.Override), args: []const Str, i: *usize) !bool {
+    const arg = args[i.*];
+    if (eql(u8, arg, "--verbose") and !session.verbose) {
+        session.verbose = true;
+    } else if (eql(u8, arg, "--system-libs") and !session.c_options.system_libs) {
+        session.c_options.system_libs = true;
+    } else if (eql(u8, arg, "--c-provider")) {
+        i.* += 1;
+        if (i.* == args.len) return error.Usage;
+        const value = args[i.*];
+        const sep = std.mem.findScalar(u8, value, '=') orelse return error.Usage;
+        const provider = std.meta.stringToEnum(flint.c_recipe.Override.Provider, value[sep + 1 ..]) orelse return error.Usage;
+        if (sep == 0) return error.Usage;
+        try providers.append(a, .{ .name = value[0..sep], .provider = provider });
+        session.c_options.providers = providers.items;
+    } else return false;
+    return true;
+}
+
 fn dispatch(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = try init.minimal.args.toSlice(a);
@@ -269,6 +291,7 @@ fn dispatch(init: std.process.Init) !u8 {
     const check = eql(u8, command, "check");
     var session = flint.Session.init(init.io, editor or check);
     defer session.deinit();
+    var providers: std.ArrayList(flint.c_recipe.Override) = .empty;
     // Unlike the editor, a one-shot check has no next request to reuse typed bodies.
     session.cache_checks = !check;
     if (editor or eql(u8, command, "watch")) {
@@ -280,6 +303,7 @@ fn dispatch(init: std.process.Init) !u8 {
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
+            if (!editor and (cOption(a, &session, &providers, args, &i) catch return usage(command))) continue;
             if (eql(u8, arg, "--stdio") and !stdio) {
                 stdio = true;
             } else if (eql(u8, arg, "--lib") and !session.library) {
@@ -324,6 +348,7 @@ fn dispatch(init: std.process.Init) !u8 {
             session.library = true;
             continue;
         }
+        if ((cmd == .build or cmd == .run or cmd == .check) and (cOption(a, &session, &providers, args, &i) catch return usage(command))) continue;
         if (cmd != .build) return unexpected(command, arg);
         if (eql(u8, arg, "--target") and target == null) {
             i += 1;
@@ -464,7 +489,8 @@ fn watch(session: *flint.Session, out: *Output) !void {
             if (polls < 10) continue;
         }
         polls = 0;
-        const current = flint.headerRevision(revision.allocator(), session.io, disk.manifest) catch null;
+        // Includes pkg-config results and selected C sources with their headers.
+        const current = session.cRevision(revision.allocator(), disk.manifest) catch null;
         if (unchanged and !retry and std.meta.eql(headers, current)) continue;
         headers = current;
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
