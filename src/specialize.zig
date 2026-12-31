@@ -119,6 +119,7 @@ const Plan = struct {
     demands: []const Demand,
     events: []const Event,
     output: []const m.FnDecl,
+    types: []const m.TypeDecl,
 
     fn emit(plan: Plan, c: *Check, mod: usize) !void {
         for (plan.events) |event| switch (event) {
@@ -133,6 +134,7 @@ const Plan = struct {
             },
         };
         try c.scopes[mod].output.appendSlice(c.a, plan.output);
+        try c.scopes[mod].types.appendSlice(c.a, plan.types);
     }
 };
 
@@ -388,7 +390,10 @@ const Check = struct {
         const k = t.args[0];
         if (eq(name, "Cons")) return c.ty("fn", &.{ k, t, t });
         if (eq(name, "DictRoot")) return c.ty("fn", &.{ try c.ty("Trie", t.args), t });
-        if (eq(name, "Branch")) return c.ty("fn", &.{ t, t, t });
+        if (eq(name, "Branch")) {
+            const bitmap = try c.atom("Int");
+            return c.ty("fn", &.{ bitmap, bitmap, bitmap, t });
+        }
         if (eq(name, "Entry")) return c.ty("fn", &.{ try c.atom("Int"), k, t.args[1], t, t });
         if (eq(name, "SetRoot")) return c.ty("fn", &.{ try c.ty("Dict", &.{ k, try c.atom("Bool") }), t });
         return c.ty("fn", &.{t}); // Nil, Empty or the opaque array box.
@@ -465,7 +470,8 @@ const Check = struct {
             const path = c.mods[f.mod].path;
             const name = f.decl.name;
             const external = eq(path, "<clang>") or eq(path, "<flint/task>") or
-                (eq(path, "<flint/dict>") and eq(name, "hash")) or
+                (eq(path, "<flint/list>") and (eq(name, "restore") or eq(name, "list_push"))) or
+                (eq(path, "<flint/dict>") and (eq(name, "hash") or std.mem.startsWith(u8, name, "champ_"))) or
                 (eq(path, "<flint/lookup>") and eq(name, "exchange")) or
                 m.runtimeModule(path) != null or
                 (eq(path, "<sqlite>") and std.mem.startsWith(u8, name, "sql_")) or
@@ -1686,7 +1692,29 @@ const Instance = struct {
             .{ .pattern = .{ .loc = loc, .data = .{ .name = "_" } }, .body = acc },
         }) } });
         try c.scopes[inst.f.mod].output.append(c.a, .{ .loc = loc, .name = name, .public = false, .params = loop.params.items, .result = result, .body = body });
+        if (args.len == 3 and items == args[0] and scalar(list.args[0])) {
+            if (try inst.countdownFold(c, items, list.args[0], name, loop, step)) |fast| return fast;
+        }
         return try c.node(loc, .{ .call = .{ .name = name, .args = loop.initial.items } });
+    }
+
+    fn countdownFold(inst: *Instance, c: *Check, items: Expr, element: Ty, name: Str, loop: Fold, step: Expr) Error!?Expr {
+        const fusion = @import("list_fusion.zig");
+        if (items.data != .call or items.data.call.args.len != 2) return null;
+        const use = inst.f.uses.get(items) orelse return null;
+        const f = use.target orelse return null;
+        // Keep all references in their lexical module. The fallback already
+        // requested the original instance and checked its complete body.
+        if (f.mod != inst.f.mod or f.decl.constant or use.returned_pipe != null or f.decl.params.len != 2) return null;
+        const shape = fusion.recognize(f.decl, items, element.name) orelse return null;
+        const recur = f.uses.get(shape.recur) orelse return null;
+        if (recur.target != f or recur.returned_pipe != null) return null;
+        const sig = try c.substitute(use.sig, &inst.sub, true);
+        const gen = try fmt(c.a, "0gen_{s}", .{name});
+        var producer = Instance{ .f = f, .sig = sig, .name = gen, .caller = items.loc };
+        try f.sig.bind(c.a, &producer.sub, sig);
+        const scope = &c.scopes[f.mod];
+        return try fusion.emit(c.a, &scope.output, &scope.types, shape, try producer.expr(c, shape.head), gen, name, loop.params.items, loop.initial.items, step);
     }
 
     // Keep the constraints on both Result fields even when fusion removes
@@ -2069,12 +2097,14 @@ fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, 
             var events: List(Event) = .empty;
             const output = &c.scopes[f.mod].output;
             const start = output.items.len;
+            const types = &c.scopes[f.mod].types;
+            const type_start = types.items.len;
             if (f.save != null) c.events = &events;
             defer c.events = null;
             try inst.emit(&c);
             if (f.save) |slot| {
                 if (editor.?.arena.queryCapacity() > Editor.max_bytes) continue;
-                const plan = Plan{ .demands = f.demands.items, .events = events.items, .output = output.items[start..] };
+                const plan = Plan{ .demands = f.demands.items, .events = events.items, .output = output.items[start..], .types = types.items[type_start..] };
                 slot.* = try own(editor.?.arena.allocator(), plan);
             }
         }
@@ -2417,6 +2447,45 @@ test "list patterns specialize per element type without changing cached syntax" 
     try std.testing.expectEqual(0, cache.checks.items.len);
 }
 
+test "countdown folds stream only proven heads and pack only private lists" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = m.Diagnostic{ .allocator = a };
+    const parse = @import("parser.zig").parse;
+    const list = try parse(a, &d, "flint/list", "<flint/list>",
+        \\pub fn fold(xs: List(a), seed: b, step: fn(b, a) -> b) -> b {
+        \\  case xs { [] -> seed [x, ..tail] -> fold(tail, step(seed, x), step) }
+        \\}
+    );
+    const main = try parse(a, &d, "main", "main.fl",
+        \\import flint/list
+        \\fn safe(xs, i) { case i { 0 -> xs _ -> safe([(i - 1) % 7, ..xs], i - 1) } }
+        \\fn checked(i, xs) { case i { 0 -> xs _ -> checked(i - 1, [(i + 1) % 7, ..xs]) } }
+        \\fn step(a, x) { a + x }
+        \\fn stream(n) { list.fold(safe([], n), 0, step) }
+        \\fn packed(n) { list.fold(checked(n, []), 0, step) }
+        \\fn shared(n) { let xs = safe([], n) list.fold(xs, 0, step) }
+        \\fn nonempty(n) { list.fold(safe([1], n), 0, step) }
+        \\fn shadow(n) { let safe = fn(xs, i) { [i, ..xs] } list.fold(safe([], n), 0, step) }
+        \\pub fn main() { stream(19) + packed(19) + shared(19) + nonempty(19) + shadow(19) }
+    );
+    const out = try lower(a, &d, &.{ main, list });
+    _ = try @import("sema.zig").lower(a, &d, out);
+    var workers: usize = 0;
+    for (out[0].functions) |f| {
+        if (!std.mem.startsWith(u8, f.name, "0consume_")) continue;
+        workers += 1;
+        if (std.mem.endsWith(u8, f.name, "_stream")) {
+            try std.testing.expectEqualStrings("Int", f.params[0].ty.?.name);
+        } else {
+            try std.testing.expect(std.mem.endsWith(u8, f.name, "_packed"));
+            try std.testing.expectEqualStrings(out[0].types[0].name, f.params[0].ty.?.name);
+        }
+    }
+    try std.testing.expectEqual(2, workers);
+}
+
 test "list constraints, element visibility and nested coverage" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2451,11 +2520,11 @@ test "collection helpers specialize nested trie patterns and structural hashes" 
     const dict = try parse(a, &d, "flint/dict", "<flint/dict>",
         \\@no_suspend fn hash(item: k) -> Int {}
         \\pub fn single(x: k, y: v) -> Dict(k, v) {
-        \\  DictRoot(Branch(Entry(hash(x), x, y, Empty), Empty))
+        \\  DictRoot(Entry(hash(x), x, y, Empty))
         \\}
         \\pub fn first(d: Dict(k, v), fallback: v) -> v {
         \\  case d {
-        \\    DictRoot(Branch(Entry(_, _, value, Empty), Empty)) -> value
+        \\    DictRoot(Entry(_, _, value, Empty)) -> value
         \\    _ -> fallback
         \\  }
         \\}

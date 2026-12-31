@@ -1,6 +1,8 @@
 import core
 import flint/dict
+import flint/int
 import flint/list
+import flint/result
 import live
 import syntax
 
@@ -110,9 +112,88 @@ fn walk(loop: Loop, state: Scan, e: core.Expr, tail: Bool) -> Scan {
   }
 }
 
+// The countdown walk has already bounded the entire call tree. Replay
+// only straight-line Int operations, proving [0, high] at *every* node,
+// including unused initializers and arguments. Keep one SSA definition
+// per operation so that multiple uses of a binding don't duplicate work.
+const max = 9223372036854775807
+pub type Reduction { Ordinary Periodic(Int, Int, List(String), String) }
+type Bound { Bound(Int, String) }
+type Term { Term(Int, List(String), Bound) }
+
+fn operation(op: syntax.Op, a: Int, b: Int, rhs: core.Expr) -> Result(#(String, Int), Nil) {
+  case op, rhs {
+    syntax.Add, _ -> case a <= max - b { True -> Ok(#("add nuw nsw", a + b)) False -> Error(Nil) }
+    syntax.Mul, _ -> case b == 0 || a <= max / b { True -> Ok(#("mul nuw nsw", a * b)) False -> Error(Nil) }
+    syntax.Div, core.Expr(_, _, core.Number(n)) if n > 0 -> Ok(#("udiv", a / n))
+    syntax.Rem, core.Expr(_, _, core.Number(n)) if n > 0 -> Ok(#("urem", n - 1))
+    _, _ -> Error(Nil)
+  }
+}
+
+fn term(functions: Dict(String, core.Fun), env: Dict(String, Bound), counter: String, period: Int, code: List(String), e: core.Expr) -> Result(Term, Nil) {
+  case e {
+    core.Expr(_, core.Con("Int", []), node) -> case node {
+      core.Number(n) if n >= 0 -> Ok(Term(period, code, Bound(n, int.to_string(n))))
+      core.Local(name) -> {
+        use value <- result.try(dict.get(env, name))
+        Ok(Term(period, code, value))
+      }
+      core.Binary(syntax.Rem, core.Expr(_, _, core.Local(name)), core.Expr(_, _, core.Number(n))) if name == counter ->
+        case n > 0 && (period == 0 || period == n) {
+          True -> Ok(Term(n, code, Bound(n - 1, "%residue")))
+          False -> Error(Nil)
+        }
+      core.Binary(op, a, b) -> {
+        use Term(p, first, Bound(x, l)) <- result.try(term(functions, env, counter, period, code, a))
+        use Term(q, second, Bound(y, r)) <- result.try(term(functions, env, counter, p, first, b))
+        use #(instruction, high) <- result.try(operation(op, x, y, b))
+        let id = "%term" <> int.to_string(list.length(second))
+        let line = id <> " = " <> instruction <> " i64 " <> l <> ", " <> r
+        Ok(Term(q, [line, ..second], Bound(high, id)))
+      }
+      core.Let(name, value, body) if name != counter && name != "guard$" -> {
+        use Term(p, next, bound) <- result.try(term(functions, env, counter, period, code, value))
+        term(functions, dict.insert(env, name, bound), counter, p, next, body)
+      }
+      core.Direct(name, [arg]) -> case dict.get(functions, name) {
+        Ok(core.Fun(_, [core.Param(param, core.Con("Int", []))], core.Con("Int", []), body)) -> {
+          use Term(p, next, bound) <- result.try(term(functions, env, counter, period, code, arg))
+          term(functions, dict.insert(dict.new(), param, bound), "", p, next, body)
+        }
+        _ -> Error(Nil)
+      }
+      _ -> Error(Nil)
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn reduction(loop: Loop, params: List(core.Param), base: core.Node, other: String, body: core.Expr) -> Reduction {
+  case loop, params, base, body {
+    Loop(functions, self, counter, slot), [core.Param(a, core.Con("Int", [])), core.Param(b, core.Con("Int", []))],
+    core.Local(seed), core.Expr(_, _, core.Direct(target, [x, y])) if self == target -> {
+      let #(acc, update) = case slot { 0 -> #(b, y) _ -> #(a, x) }
+      case update {
+        core.Expr(_, _, core.Binary(syntax.Add, core.Expr(_, _, core.Local(name)), value)) |
+        core.Expr(_, _, core.Binary(syntax.Add, value, core.Expr(_, _, core.Local(name)))) if name == acc && seed == acc && other != acc && acc != counter ->
+          case term(functions, dict.new(), counter, 0, [], value) {
+            Ok(Term(period, code, Bound(high, operand))) if period > 0 -> {
+              let limit = case high { 0 -> max _ -> max / high }
+              Periodic(period, limit, list.reverse(code), operand)
+            }
+            _ -> Ordinary
+          }
+        _ -> Ordinary
+      }
+    }
+    _, _, _, _ -> Ordinary
+  }
+}
+
 // Prove the recurrence before live.fl inserts Copy and Drop. Only clone
 // when the precondition buys an unsigned division or remainder.
-pub fn countdown(functions: Dict(String, core.Fun), f: core.Fun) -> Result(#(String, Int), Nil) {
+pub fn countdown(functions: Dict(String, core.Fun), f: core.Fun) -> Result(#(String, Int, Reduction), Nil) {
   case f {
     core.Fun(self, params, _, core.Expr(_, _, core.Match(core.Expr(_, core.Con("Int", []), core.Local(n)), [
       core.Arm(core.Exact(0), core.Expr(_, _, base)), core.Arm(core.Bind(other, _), body)
@@ -122,9 +203,12 @@ pub fn countdown(functions: Dict(String, core.Fun), f: core.Fun) -> Result(#(Str
       let scalar = list.all(params, fn(p) { case p { core.Param(_, t) -> !live.managed(t) } })
       case leaf && scalar && n != other && slot >= 0 {
         False -> Error(Nil)
-        True -> case walk(Loop(functions, self, n, slot), Scan(64, False), body, True) {
-          Scan(_, True) -> Ok(#(n, slot))
-          _ -> Error(Nil)
+        True -> {
+          let loop = Loop(functions, self, n, slot)
+          case walk(loop, Scan(64, False), body, True) {
+            Scan(_, True) -> Ok(#(n, slot, reduction(loop, params, base, other, body)))
+            _ -> Error(Nil)
+          }
         }
       }
     }

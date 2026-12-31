@@ -1,10 +1,11 @@
+import flint/int
 import flint/list
 import flint/option
 
-// DESIGN §24 and Steindorfer & Vinju, https://ir.cwi.nl/pub/24029/24029B.pdf
-// Use one hash bit per branch instead of packed arrays. Every Entry chain
-// holds one full hash and at most one binding per equal key. Only the path
-// to an edit and the affected bucket prefix need new nodes.
+// DESIGN §24: CHAMP, Steindorfer & Vinju, doi:10.1145/2814270.2814312.
+// Branch exposes only its bitmaps. The runtime packs inline bindings and
+// child pointers after them, using the ordinary box ownership mask. An
+// Entry chain represents a full-hash collision or a detached binding.
 @no_suspend
 pub fn new() -> Dict(k, v) {
   DictRoot(Empty)
@@ -12,6 +13,10 @@ pub fn new() -> Dict(k, v) {
 
 @no_suspend
 fn hash(item: k) -> Int {}
+
+@no_suspend fn champ_slot(hash: Int, shift: Int) -> Int {}
+@no_suspend fn champ_at(node: Trie(k, v), slot: Int) -> Trie(k, v) {}
+@no_suspend fn champ_put(node: Trie(k, v), slot: Int, child: Trie(k, v)) -> Trie(k, v) {}
 
 pub fn from_list(items: List(#(k, v))) -> Dict(k, v) {
   list.fold(items, new(), fn(d, pair) {
@@ -25,15 +30,25 @@ pub fn to_list(dict: Dict(k, v)) -> List(#(k, v)) {
 }
 
 pub fn fold(over dict: Dict(k, v), from initial: a, @noescape with step: fn(a, k, v) -> a) -> a {
-  case dict { DictRoot(root) -> walk(root, initial, step) }
+  case dict { DictRoot(root) -> walk(root, -1, initial, step) }
 }
 
-// Only branches recurse off the tail, at most once per hash bit.
-fn walk(node: Trie(k, v), acc: a, @noescape step: fn(a, k, v) -> a) -> a {
+// At most 16 levels. Interleave bindings and children in slot order so
+// a split does not reorder unrelated keys.
+fn walk(node: Trie(k, v), pending: Int, acc: a, @noescape step: fn(a, k, v) -> a) -> a {
   case node {
     Empty -> acc
-    Branch(low, high) -> walk(high, walk(low, acc, step), step)
-    Entry(_, key, value, rest) -> walk(rest, step(acc, key, value), step)
+    Branch(data, nodes, _) -> {
+      let remaining = case pending { -1 -> data + nodes _ -> pending }
+      case remaining {
+        0 -> acc
+        _ -> {
+          let slot = int.bitwise_and(remaining, 0 - remaining)
+          walk(node, remaining - slot, walk(champ_at(node, slot), -1, acc, step), step)
+        }
+      }
+    }
+    Entry(_, key, value, rest) -> walk(rest, -1, step(acc, key, value), step)
   }
 }
 
@@ -105,46 +120,22 @@ pub fn group(key: fn(v) -> k, items: List(v)) -> Dict(k, List(v)) {
   })
 }
 
-// Read low bits first. Division truncates towards zero (DESIGN §14), so
-// complement negative hashes before dividing and invert the selected bit.
-// -1 - hash fits even for minInt. Zero denotes the sign bit, since 2^63
-// cannot be represented and distinct hashes must diverge by that point.
-fn right(hash: Int, bit: Int) -> Bool {
-  case bit {
-    0 -> hash < 0
-    _ -> case hash < 0 {
-      True -> (-1 - hash) / bit % 2 == 0
-      False -> hash / bit % 2 != 0
-    }
-  }
-}
-
-fn next(bit: Int) -> Int {
-  case bit {
-    4611686018427387904 -> 0
-    _ -> bit * 2
-  }
-}
-
 @no_suspend
 pub fn get(d: Dict(k, v), item: k) -> Result(v, Nil) {
   case d {
-    DictRoot(root) -> lookup(root, item, hash(item), 1)
+    DictRoot(root) -> lookup(root, item, hash(item), 0)
   }
 }
 
-fn lookup(node: Trie(k, v), item: k, hash: Int, bit: Int) -> Result(v, Nil) {
+fn lookup(node: Trie(k, v), item: k, hash: Int, shift: Int) -> Result(v, Nil) {
   case node {
     Empty -> Error(Nil)
-    Branch(low, high) -> case right(hash, bit) {
-      False -> lookup(low, item, hash, next(bit))
-      True -> lookup(high, item, hash, next(bit))
-    }
+    Branch(_, _, _) -> lookup(champ_at(node, champ_slot(hash, shift)), item, hash, shift + 4)
     Entry(h, key, value, rest) -> case h == hash {
       False -> Error(Nil)
       True -> case key == item {
         True -> Ok(value)
-        False -> lookup(rest, item, hash, bit)
+        False -> lookup(rest, item, hash, shift)
       }
     }
   }
@@ -162,56 +153,37 @@ pub fn delete(from d: Dict(k, v), delete item: k) -> Dict(k, v) {
 
 fn update(d: Dict(k, v), item: k, change: Result(v, Nil)) -> Dict(k, v) {
   case d {
-    DictRoot(root) -> DictRoot(edit(root, item, hash(item), 1, change))
+    DictRoot(root) -> DictRoot(edit(root, item, hash(item), 0, change))
   }
 }
 
-fn edit(node: Trie(k, v), item: k, hash: Int, bit: Int, change: Result(v, Nil)) -> Trie(k, v) {
+fn edit(node: Trie(k, v), item: k, hash: Int, shift: Int, change: Result(v, Nil)) -> Trie(k, v) {
   case node {
     Empty -> case change {
       Ok(value) -> Entry(hash, item, value, Empty)
       Error(_) -> Empty
     }
-    Branch(low, high) -> case right(hash, bit) {
-      False -> branch(edit(low, item, hash, next(bit), change), high)
-      True -> branch(low, edit(high, item, hash, next(bit), change))
+    Branch(_, _, _) -> {
+      let slot = champ_slot(hash, shift)
+      champ_put(node, slot, edit(champ_at(node, slot), item, hash, shift + 4, change))
     }
     Entry(h, _, _, _) -> case h == hash {
       True -> bucket(node, item, hash, change, position(node, item, 0), Empty)
       False -> case change {
         Error(_) -> node
-        Ok(value) -> split(node, h, Entry(hash, item, value, Empty), hash, bit)
+        Ok(value) -> split(node, h, Entry(hash, item, value, Empty), hash, shift)
       }
     }
   }
 }
 
-// A bucket can move up because it retains the full hash. Promoting a
-// branch would change which bit it tests and strand its descendants.
-fn branch(low: Trie(k, v), high: Trie(k, v)) -> Trie(k, v) {
-  case low {
-    Empty -> case high {
-      Branch(_, _) -> Branch(low, high)
-      _ -> high
-    }
-    Entry(_, _, _, _) -> case high {
-      Empty -> low
-      _ -> Branch(low, high)
-    }
-    Branch(_, _) -> Branch(low, high)
-  }
-}
-
-fn split(a: Trie(k, v), ha: Int, b: Trie(k, v), hb: Int, bit: Int) -> Trie(k, v) {
-  case right(ha, bit) {
-    False -> case right(hb, bit) {
-      True -> Branch(a, b)
-      False -> Branch(split(a, ha, b, hb, next(bit)), Empty)
-    }
-    True -> case right(hb, bit) {
-      False -> Branch(b, a)
-      True -> Branch(Empty, split(a, ha, b, hb, next(bit)))
-    }
+// Only distinct hashes reach split, so some fragment must differ.
+fn split(a: Trie(k, v), ha: Int, b: Trie(k, v), hb: Int, shift: Int) -> Trie(k, v) {
+  let x = champ_slot(ha, shift)
+  let y = champ_slot(hb, shift)
+  case x == y {
+    True -> champ_put(Branch(0, 0, 0), x, split(a, ha, b, hb, shift + 4))
+    False -> champ_put(champ_put(Branch(0, 0, 0), x, a), y, b)
   }
 }
 

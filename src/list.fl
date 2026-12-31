@@ -3,7 +3,7 @@ import flint/dict
 import flint/int
 import flint/order
 
-// DESIGN §11: keep input cells immutable, even when the head appears unique.
+// DESIGN §11: an exclusive head can still have a shared tail.
 // The tail call transfers the remaining list, accumulator and callback to
 // the next iteration. No traversal needs a stack frame per element.
 pub fn fold(over items: List(a), from initial: b, @noescape with step: fn(b, a) -> b) -> b {
@@ -40,7 +40,7 @@ pub fn map_reduce(items: List(a), initial: c, @noescape transform: fn(a) -> b, @
 
 @no_suspend
 pub fn reverse(items: List(a)) -> List(a) {
-  fold(items, [], fn(acc, item) { [item, ..acc] })
+  restore(items, [])
 }
 
 pub fn find(in items: List(a), @noescape one_that keep: fn(a) -> Bool) -> Result(a, Nil) {
@@ -65,14 +65,23 @@ pub fn find(in items: List(a), @noescape one_that keep: fn(a) -> Bool) -> Result
 }
 
 pub fn filter(items: List(a), @noescape keeping keep: fn(a) -> Bool) -> List(a) {
-  filter_loop(items, keep, [])
+  filter_loop(items, keep, Start)
 }
 
-fn filter_loop(items: List(a), @noescape keep: fn(a) -> Bool, acc: List(a)) -> List(a) {
+fn filter_loop(items: List(a), @noescape keep: fn(a) -> Bool, out: Destination(a)) -> List(a) {
   case items {
-    [] -> reverse(acc)
+    [] -> finish(out)
+    // Retain one tail per group. Evaluate each predicate in source order
+    // before transferring the prefix, with the first decision in bit 0.
+    [w, x, y, z, ..rest] -> {
+      let a = case keep(w) { True -> 1 False -> 0 }
+      let b = case keep(x) { True -> 2 False -> 0 }
+      let c = case keep(y) { True -> 4 False -> 0 }
+      let d = case keep(z) { True -> 8 False -> 0 }
+      filter_loop(rest, keep, list_push(out, items, a + b + c + d))
+    }
     [item, ..rest] -> {
-      let next = case keep(item) { True -> [item, ..acc] False -> acc }
+      let next = case keep(item) { True -> list_push(out, items, 1) False -> out }
       filter_loop(rest, keep, next)
     }
   }
@@ -82,31 +91,27 @@ pub fn fold_right(over items: List(a), from initial: b, @noescape with step: fn(
   fold(reverse(items), initial, step)
 }
 
-// Keep values in source order within each block. Only the blocks are reversed.
-type Blocks(a) { NoBlocks Block(a, a, a, a, Blocks(a)) }
+// Destination passing (Allain et al., doi:10.1145/3704915). Only the
+// loop owns the unfinished output. Never pass it to the callback or keep
+// a previous cursor. The first field owns the chain; the second points
+// to its last cell and is discarded before publishing the list.
+type Destination(a) { Start EndAt(List(a), Int) }
+
+// Each set bit transfers one cell. The caller owns the remaining suffix.
+@no_suspend fn list_push(out: Destination(a), items: List(a), mask: Int) -> Destination(a) {}
+
+fn finish(out: Destination(a)) -> List(a) {
+  case out { Start -> [] EndAt(items, _) -> items }
+}
 
 pub fn map(items: List(a), @noescape with transform: fn(a) -> b) -> List(b) {
-  map_blocks(items, transform, NoBlocks)
+  map_into(items, transform, Start)
 }
 
-// Transform left to right, then use the final short group as the output tail.
-fn map_blocks(items: List(a), @noescape transform: fn(a) -> b, blocks: Blocks(b)) -> List(b) {
+fn map_into(items: List(a), @noescape transform: fn(a) -> b, out: Destination(b)) -> List(b) {
   case items {
-    [w, x, y, z, ..rest] -> {
-      let block = Block(transform(w), transform(x), transform(y), transform(z), blocks)
-      map_blocks(rest, transform, block)
-    }
-    [x, y, z] -> unpack(blocks, [transform(x), transform(y), transform(z)])
-    [x, y] -> unpack(blocks, [transform(x), transform(y)])
-    [x] -> unpack(blocks, [transform(x)])
-    [] -> unpack(blocks, [])
-  }
-}
-
-fn unpack(blocks: Blocks(a), tail: List(a)) -> List(a) {
-  case blocks {
-    NoBlocks -> tail
-    Block(w, x, y, z, rest) -> unpack(rest, [w, x, y, z, ..tail])
+    [] -> finish(out)
+    [x, ..xs] -> map_into(xs, transform, list_push(out, [transform(x)], 1))
   }
 }
 
@@ -147,9 +152,7 @@ fn unpack(blocks: Blocks(a), tail: List(a)) -> List(a) {
 
 // Restore a reversed prefix directly onto an untouched suffix. This also
 // lets flatten accumulate all the inner lists without recopying earlier ones.
-fn restore(prefix: List(a), suffix: List(a)) -> List(a) {
-  fold(prefix, suffix, fn(acc, x) { [x, ..acc] })
-}
+@no_suspend fn restore(prefix: List(a), suffix: List(a)) -> List(a) {}
 
 pub fn append(left: List(a), right: List(a)) -> List(a) {
   restore(reverse(left), right)

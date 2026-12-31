@@ -12,7 +12,10 @@ Blood shares objects across projects and keys workspace stores by checkout."""
 
 
 def write(root, workload, edit):
-    if workload not in ('receipt', 'batch', 'chain') or edit not in ('base', 'private', 'public'):
+    if workload in ('fib', 'collection'):
+        if edit != 'base':
+            raise ValueError((workload, edit))
+    elif workload not in ('receipt', 'batch', 'chain') or edit not in ('base', 'private', 'public'):
         raise ValueError((workload, edit))
 
     sources = {'package.blood': '''Package {
@@ -25,8 +28,22 @@ def write(root, workload, edit):
     arg = ', 3' if edit == 'public' else ''
     add = ' + extra' if edit == 'public' else ''
 
-    # Blood resolves qualified names across package files without import declarations.
-    if workload == 'chain':
+    functions = ''
+    if workload == 'fib':
+        functions = '''priv fn fib(n: u64) -> u64 {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+'''
+        body = 'let result = fib(n)'
+        output = '$result'
+    elif workload == 'collection':
+        body = '''let xs = Vec.with_capacity<u64>(n)
+    for i in 0..n { xs.push(i % 1009) }
+    let result: u64 = 0
+    for x in xs { result = (result * 31 + x) % 1000003 }'''
+        output = '$result'
+    elif workload == 'chain':
+        # Blood resolves qualified names across package files without imports.
         for i in range(9):
             caller_arg = arg if i == 8 else ''
             sources[f'm{i}.blood'] = f'''namespace m{i}
@@ -72,7 +89,7 @@ pub fn calculate_tax(n: u64{param}) -> u64 {{
             output = '$result'
 
     sources['main.blood'] = f'''namespace bench
-
+{functions}
 pub fn main() needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{
     let input = std.sys.Stdio.read_all_bytes(32)?
     let at: u64 = 0

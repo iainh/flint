@@ -82,7 +82,11 @@ fn call(g: Gen, callee: String, args: List(String)) -> Value {
 }
 
 fn drop(g: Gen, t: core.Ty, v: String) -> Gen {
-  case live.managed(t) { False -> g True -> line(g, join(["call void @fl_drop(i64 ", v, ")"])) }
+  drop_owned(g, live.managed(t), v)
+}
+
+fn drop_owned(g: Gen, owned: Bool, v: String) -> Gen {
+  case owned { False -> g True -> line(g, join(["call void @fl_drop(i64 ", v, ")"])) }
 }
 
 fn copy(g: Gen, t: core.Ty, v: String) -> Value {
@@ -288,7 +292,7 @@ fn borrowable(e: core.Expr) -> Bool {
   }
 }
 
-fn string_operand(g: Gen, s: Scope, e: core.Expr, borrow: Bool) -> Value {
+fn read_operand(g: Gen, s: Scope, e: core.Expr, borrow: Bool) -> Value {
   case e {
     core.Expr(_, _, core.Copy(name)) -> case borrow {
       True -> operand(g, s, name)
@@ -449,7 +453,7 @@ fn transfer(fields: List(core.Pat), i: Int, slot: Int) -> Int {
   }
 }
 
-fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, t: core.Ty, miss: String, tail: Bool) -> Value {
+fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, owned: Bool, miss: String, tail: Bool) -> Value {
   case a {
     core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, tested, miss, []) {
       Bindings(out, pending) -> case body {
@@ -463,17 +467,17 @@ fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, t: core.Ty, 
                   let failed = guard(marked, cond, "0", yes)
                   let clean = list.fold(bindings, failed, fn(state, b) { case b { Local(_, kind, v) -> drop(state, kind, v) } })
                   let ok = line(clean, join(["br label %", miss, "\n", yes, ":"]))
-                  expr(release(release(drop(ok, t, x), s, unused), scope, extra), scope, success, tail)
+                  expr(release(release(drop_owned(ok, owned, x), s, unused), scope, extra), scope, success, tail)
                 }
               }
             }
           }
         }
         _ -> {
-          let slot = case p { core.Tag(_, fields) -> transfer(fields, 0, -1) _ -> -1 }
+          let slot = case owned, p { True, core.Tag(_, fields) -> transfer(fields, 0, -1) _, _ -> -1 }
           case prepare(out, pending, slot, []) { Bindings(ready, bindings) -> {
             let released = case slot {
-              -1 -> drop(ready, t, x)
+              -1 -> drop_owned(ready, owned, x)
               _ -> case call(ready, "@fl_take_field", [x, num(slot)]) { Value(next, _) -> next }
             }
             // Look up unused names in s: the pattern may bind the same name.
@@ -501,7 +505,7 @@ fn shares_length(p: core.Pat, next: core.Pat) -> Bool {
 
 // A non-tail match needs one join slot. Tail arms return directly so a
 // recursive call remains adjacent to its ret, even inside nested cases.
-fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, seen: Dict(String, String), t: core.Ty, slot: String, done: String, previous: Bool) -> Value {
+fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, seen: Dict(String, String), owned: Bool, slot: String, done: String, previous: Bool) -> Value {
   case items {
     [] -> case slot {
       "" -> Value(line(g, "unreachable"), "")
@@ -511,13 +515,13 @@ fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, seen: Dict(Strin
       let following = case rest { [core.Arm(q, _), ..] -> shares_length(p, q) [] -> False }
       let Tested(start, tested, more) = outer_test(g, p, x, seen, previous || following)
       case fresh(start, "miss") {
-        Value(out, miss) -> case branch(out, s, a, x, tested, t, miss, slot == "") {
+        Value(out, miss) -> case branch(out, s, a, x, tested, owned, miss, slot == "") {
           Value(end, v) -> {
             let next = case slot {
               "" -> end
               _ -> line(end, join(["store i64 ", v, ", ptr ", slot, "\nbr label %", done]))
             }
-            branches(line(next, string.append(miss, ":")), s, rest, x, more, t, slot, done, following)
+            branches(line(next, string.append(miss, ":")), s, rest, x, more, owned, slot, done, following)
           }
         }
       }
@@ -638,8 +642,8 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         core.Con("String", _) -> {
           let borrow = case borrowable(a) { True -> borrowable(b) False -> False }
           let callee = case borrow { True -> "@fl_str_eq_borrow" False -> "@fl_str_eq" }
-          case string_operand(g, s, a, borrow) {
-            Value(out, x) -> case string_operand(out, s, b, borrow) {
+          case read_operand(g, s, a, borrow) {
+            Value(out, x) -> case read_operand(out, s, b, borrow) {
               Value(next, y) -> case call(next, callee, [x, y]) {
                 Value(end, v) -> case op { syntax.Ne -> assign(end, join(["xor i64 ", v, ", 1"])) _ -> Value(end, v) }
               }
@@ -683,12 +687,19 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         _ -> expr(out, extend(s, Local(name, core.ty(value), v)), body, tail)
       }
     }
-    core.Expr(_, _, core.Match(value, items)) -> case expr(g, s, value, False) {
-      Value(out, x) -> case tail {
-        True -> branches(out, s, items, x, dict.new(), core.ty(value), "", "", False)
-        False -> case assign(out, "alloca i64") {
-          Value(next, slot) -> case fresh(next, "done") {
-            Value(end, done) -> branches(end, s, items, x, dict.new(), core.ty(value), slot, done, False)
+    core.Expr(_, _, core.Match(value, items)) -> {
+      // Ullrich & de Moura, doi:10.1145/3412932.3412935. A Copy's
+      // original owner survives every test, including failed guards.
+      // Retain escaping bindings before the arm can drop that owner.
+      let borrow = borrowable(value)
+      let owned = !borrow && live.managed(core.ty(value))
+      case read_operand(g, s, value, borrow) {
+        Value(out, x) -> case tail {
+          True -> branches(out, s, items, x, dict.new(), owned, "", "", False)
+          False -> case assign(out, "alloca i64") {
+            Value(next, slot) -> case fresh(next, "done") {
+              Value(end, done) -> branches(end, s, items, x, dict.new(), owned, slot, done, False)
+            }
           }
         }
       }
@@ -774,20 +785,54 @@ fn function(g: Gen, names: Dict(String, core.Fun), self: String, job: Job, count
   }
 }
 
+// Sheldon et al., doi:10.1007/3-540-35767-X_17; doi:10.1145/3652561.3652573.
+// A run visits left % period down to zero, except the last partial
+// run stops at one (the base case does not contribute). Thus every
+// live residue is in [0, period); -1 never takes the back edge.
+fn periodic(g: Gen, fast: String, args: String, count: String, period: String, code: List(String), operand: String) -> Gen {
+  let start = once(g, "llvm.assume", "declare void @llvm.assume(i1)")
+  let inner = line(start, join(["define internal i64 ", fast, "(", args, ") {\nentry:\n",
+    "%empty = icmp eq i64 ", count, ", 0\nbr i1 %empty, label %zero, label %outer\nzero:\nret i64 0\nouter:\n",
+    "%left = phi i64 [", count, ", %entry], [%rem, %end]\n",
+    "%subtotal = phi i64 [0, %entry], [%next, %end]\n",
+    "%r = urem i64 %left, ", period, "\n%len = add nuw nsw i64 %r, 1\n",
+    "%final = icmp ult i64 %left, ", period, "\n%take = select i1 %final, i64 %left, i64 %len\n",
+    "br label %loop\nloop:\n%count = phi i64 [%take, %outer], [%dec, %loop]\n",
+    "%total = phi i64 [%subtotal, %outer], [%next, %loop]\n",
+    "%residue = phi i64 [%r, %outer], [%minus, %loop]\n",
+    "%range = icmp ult i64 %residue, ", period, "\ncall void @llvm.assume(i1 %range)"]))
+  line(list.fold(code, inner, line), join(["%next = add nuw nsw i64 %total, ", operand, "\n",
+    "%minus = sub nsw i64 %residue, 1\n%dec = sub nuw nsw i64 %count, 1\n",
+    "%last = icmp eq i64 %dec, 0\nbr i1 %last, label %end, label %loop\nend:\n",
+    "%rem = sub nuw nsw i64 %left, %take\n%finish = icmp eq i64 %rem, 0\n",
+    "br i1 %finish, label %done, label %outer\ndone:\nret i64 %next\n}"]))
+}
+
 // Ghodrat et al., doi:10.1007/s10617-009-9043-5. Dispatch once, outside
 // both loops. Calls through the original symbol still take this guard.
 fn version(g: Gen, names: Dict(String, core.Fun), f: core.Fun, path: String) -> Gen {
   case live.function(f) { core.Fun(name, params, _, body) -> case ranges.countdown(names, f) {
     Error(_) -> function(g, names, name, Job(symbol(name), path, [], params, body), "")
-    Ok(#(counter, slot)) -> {
+    Ok(#(counter, slot, reduction)) -> {
       let args = comma(inputs(params, 0), fn(w, item) { case item { Local(_, _, v) -> word(w, v) } })
       let fast = symbol(name <> ".fast")
       let slow = symbol(name <> ".slow")
+      let count = "%a" <> num(slot)
+      let check = case reduction {
+        ranges.Ordinary -> "%ok = icmp sge i64 " <> count <> ", 0"
+        // Unsigned comparison excludes negative counts too. From zero,
+        // every prefix sum is bounded by count * the proven term bound.
+        ranges.Periodic(_, limit, _, _) -> join(["%fits = icmp ule i64 ", count, ", ", num(limit),
+          "\n%zero = icmp eq i64 %a", num(1 - slot), ", 0\n%ok = and i1 %fits, %zero"])
+      }
       let guard = line(g, join(["define internal i64 ", symbol(name), "(", args, ") {\n",
-        "%ok = icmp sge i64 %a", num(slot), ", 0\nbr i1 %ok, label %fast, label %slow\n",
+        check, "\nbr i1 %ok, label %fast, label %slow\n",
         "fast:\n%quick = musttail call i64 ", fast, "(", args, ")\nret i64 %quick\n",
         "slow:\n%orig = musttail call i64 ", slow, "(", args, ")\nret i64 %orig\n}"]))
-      let next = function(guard, names, name, Job(fast, path, [], params, body), counter)
+      let next = case reduction {
+        ranges.Ordinary -> function(guard, names, name, Job(fast, path, [], params, body), counter)
+        ranges.Periodic(p, _, code, value) -> periodic(guard, fast, args, count, num(p), code, value)
+      }
       function(next, names, name, Job(slow, path, [], params, body), "")
     }
   } }

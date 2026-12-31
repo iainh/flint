@@ -623,6 +623,70 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
     return result;
 }
 
+// LLVM can omit a projection's retain and all matching releases together.
+// See Ullrich and de Moura (doi:10.1145/3412932.3412935) and Lorenzen and
+// Leijen (doi:10.1145/3547634). Unlike local Owned loans, these can follow
+// a match across guards. Never change the verified graph or move a load.
+pub fn projectionLoans(a: Allocator, f: m.Function, ids: []const usize) !Set {
+    const incoming = try a.alloc(usize, f.blocks.len);
+    @memset(incoming, 0);
+    for (f.blocks) |b| for (edges(b.term)) |maybe| if (maybe) |e| {
+        incoming[e.block] += 1;
+    };
+
+    // Only a single incoming edge preserves identity. A join, copy or
+    // consuming use on *either* arm vetoes the original loan everywhere.
+    const source = try a.alloc(V, f.values.len);
+    for (source, 0..) |*v, i| v.* = @intCast(i);
+    const root = try a.dupe(V, source);
+    const live = try a.alloc(usize, f.values.len);
+    @memset(live, f.blocks.len);
+    var loans = try Set.initEmpty(a, f.values.len);
+    for (ids) |id| {
+        const b = f.blocks[id];
+        for (b.params) |v| live[source[v]] = id;
+        for (b.insts) |inst| {
+            if (inst.out) |v| live[v] = id;
+            switch (inst.op) {
+                .field => |x| {
+                    const v = inst.out.?;
+                    if (x.borrowed) {
+                        // A local loan cannot itself guarantee a lifetime.
+                        live[v] = f.blocks.len;
+                    } else if (m.managed(f.values[v])) {
+                        root[v] = root[source[x.base]];
+                        loans.set(v);
+                    }
+                },
+                .drop => |v| {
+                    // Owned discharges every counted reference on every
+                    // path. Require its outermost box to be present through
+                    // this discharge, including failure-edge cleanup blocks.
+                    const s = source[v];
+                    if (live[root[s]] != id) loans.unset(s);
+                    live[s] = f.blocks.len;
+                },
+                .copy => |v| loans.unset(source[v]),
+                inline .call, .make => |x| for (x.args) |v| {
+                    loans.unset(source[v]);
+                    live[source[v]] = f.blocks.len;
+                },
+                else => {},
+            }
+        }
+        if (b.term == .ret) loans.unset(source[b.term.ret]);
+        for (edges(b.term)) |maybe| if (maybe) |e| {
+            for (e.args, f.blocks[e.block].params) |arg, param| {
+                if (incoming[e.block] == 1) source[param] = source[arg] else loans.unset(source[arg]);
+            }
+        };
+    }
+    for (source, 0..) |s, v| if (loans.isSet(s)) {
+        loans.set(v);
+    };
+    return loans;
+}
+
 // A field followed by a local drop has no consuming use. Look only through
 // observations, never through a transfer or a call that could release its
 // parent. Keep loan chains out of the verifier by stopping at the next field.
@@ -829,6 +893,54 @@ fn operands(w: *std.Io.Writer, args: []const V, types: ?[]const Ty) !void {
 
 const loc0 = m.Loc{ .path = "test", .line = 1, .column = 1 };
 const types0 = [_]m.Type{ .{ .name = "Int" }, .{ .name = "Bool" }, .{ .name = "Nil" }, .{ .name = "String" }, .{ .name = "Float" }, .{ .name = "Result", .variants = &.{ &.{m.int}, &.{m.string} } } };
+
+test "projection loans require a live owner on both edges and retain escaping leaves" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const types = types0 ++ [_]m.Type{.{ .name = "Node", .variants = &.{&.{6}} }};
+    var miss = [_]m.Inst{ drop(loc0, 7), drop(loc0, 6) };
+    var blocks = [_]m.Block{
+        .{ .loc = loc0, .params = &.{ 0, 1 }, .insts = &.{
+            .{ .loc = loc0, .out = 2, .op = .{ .field = .{ .base = 0, .tag = 0, .index = 0 } } },
+        }, .term = .{ .branch = .{ .cond = 1, .yes = .{ .block = 1, .args = &.{ 0, 2 } }, .no = .{ .block = 2, .args = &.{ 0, 2 } } } } },
+        .{ .loc = loc0, .params = &.{ 3, 4 }, .insts = &.{
+            .{ .loc = loc0, .out = 5, .op = .{ .field = .{ .base = 4, .tag = 0, .index = 0 } } },
+            drop(loc0, 4),
+            drop(loc0, 3),
+        }, .term = .{ .ret = 5 } },
+        .{ .loc = loc0, .params = &.{ 6, 7 }, .insts = &miss, .term = .unreachable_case },
+    };
+    const f = m.Function{ .symbol = "nested", .result = 6, .values = &.{ 6, m.boolean, 6, 6, 6, 6, 6, 6 }, .blocks = &blocks };
+    const p = m.Program{ .stage = .owned, .types = &types, .functions = &.{f} };
+    const ids = try order(a, f);
+    try verify(a, p);
+    const loans = try projectionLoans(a, f, ids);
+    try std.testing.expectEqual(3, loans.count());
+    for ([_]V{ 2, 4, 7 }) |v| try std.testing.expect(loans.isSet(v));
+
+    // Releasing the root first, or returning the child on the miss alone,
+    // must also disable the loan on the successful arm.
+    std.mem.swap(m.Inst, &miss[0], &miss[1]);
+    try verify(a, p);
+    try std.testing.expectEqual(0, (try projectionLoans(a, f, ids)).count());
+    blocks[2].insts = miss[0..1];
+    blocks[2].term = .{ .ret = 7 };
+    try verify(a, p);
+    try std.testing.expectEqual(0, (try projectionLoans(a, f, ids)).count());
+
+    // The success and miss parameters have different SSA names but refer
+    // to the same projection. Reject a retained alias on just one edge.
+    blocks[2].insts = &.{drop(loc0, 7)};
+    blocks[2].term = .{ .ret = 6 };
+    blocks[1].insts = &.{
+        .{ .loc = loc0, .out = 5, .op = .{ .copy = 4 } },
+        drop(loc0, 4),
+        drop(loc0, 3),
+    };
+    try verify(a, p);
+    try std.testing.expectEqual(0, (try projectionLoans(a, f, ids)).count());
+}
 
 test "a borrowed string needs its box until the last read and cannot be transferred" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

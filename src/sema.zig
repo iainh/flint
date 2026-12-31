@@ -814,11 +814,11 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // rt.h and the C shims own these spellings. LLVM LangRef §Identifiers:
     // paths are arbitrary bytes, but we emit unquoted names and C identifiers.
     if (eq(mod, "flint/task") and std.mem.startsWith(u8, name, "invoke_")) return std.fmt.allocPrint(a, "fl_{s}", .{name});
-    inline for (m.runtime_modules ++ .{ "args", "float", "writer" }) |reserved| {
+    inline for (m.runtime_modules ++ .{ "args", "float", "list", "writer" }) |reserved| {
         if (eq(mod, reserved)) return std.fmt.allocPrint(a, "fl_0{x}_{s}", .{ mod, name });
     }
     const runtime = eq(mod, "task") or eq(mod, "invoke") or eq(mod, "group") or eq(mod, "array") or eq(mod, "ray") or eq(mod, "sql") or eq(mod, "c") or (eq(mod, "valid") and eq(name, "utf8")) or
-        eq(mod, "host") or eq(mod, "lookup") or eq(mod, "owner") or eq(mod, "loop") or eq(mod, "frame") or
+        eq(mod, "host") or eq(mod, "lookup") or eq(mod, "owner") or eq(mod, "loop") or eq(mod, "frame") or eq(mod, "champ") or
         (eq(mod, "bit") and std.mem.startsWith(u8, name, "array_")) or
         (eq(mod, "read") and eq(name, "line")) or (eq(mod, "to") and eq(name, "string")) or
         (eq(mod, "str") and (eq(name, "eq") or eq(name, "eq_borrow"))) or (eq(mod, "field") and eq(name, "borrow")) or
@@ -1110,7 +1110,13 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     const name = f.name[std.mem.find(u8, f.name, "array_").?..];
                     if (eq(name, "array_new") and m.managed(sig.params[1])) break :blk_array "fl_array_new_managed";
                     break :blk_array try std.fmt.allocPrint(a, "fl_{s}", .{name});
-                } else if (eq(mod.path, "<flint/task>"))
+                } else if (eq(mod.path, "<flint/list>")) blk_list: {
+                    if (std.mem.endsWith(u8, f.name, "_restore")) break :blk_list "fl_list_restore";
+                    if (!std.mem.endsWith(u8, f.name, "_list_push")) return d.fail(f.loc, "unknown list primitive", .{});
+                    break :blk_list "fl_list_push";
+                } else if (eq(mod.path, "<flint/dict>"))
+                    try std.fmt.allocPrint(a, "fl_{s}", .{f.name[std.mem.find(u8, f.name, "champ_").?..]})
+                else if (eq(mod.path, "<flint/task>"))
                     try std.fmt.allocPrint(a, "fl_task_{s}", .{f.name})
                 else if (eq(mod.path, "<flint/lookup>") and eq(f.name, "exchange"))
                     "fl_lookup_exchange"

@@ -171,6 +171,45 @@ pub fn main() {
                 self.assertEqual(p.stdout, b'7\n7\n2\n3\n745\n312\na!?b!?\n'
                                  b'1\n2\n21\n22\n5\n11\n12\n28\n1\n11\n2\n12\n28\n401\n')
 
+    def test_producer_order_and_shared_tails(self):
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/io
+import flint/int
+import flint/list
+fn trace(x: Int) { io.println_int(x) x }
+fn noisy(n: Int, xs: List(Int)) -> List(Int) {
+  case n { 0 -> xs _ -> noisy(n - 1, [trace(n), ..xs]) }
+}
+fn quiet(n: Int, xs: List(Int)) -> List(Int) {
+  case n { 0 -> xs _ -> quiet(n - 1, [(n - 1) % 7, ..xs]) }
+}
+pub fn main() {
+  let assert Ok(line) = io.read_line()
+  let assert Ok(n) = int.parse(line)
+  io.println_int(list.fold(quiet(n, []), 3, fn(a, x) { (a * 13 + x + n) % 997 }))
+  io.println_int(list.fold(noisy(n, []), trace(0), fn(a, x) { a + trace(x) }))
+  let tail = list.map([1, 2, 3], fn(i) { line <> int.to_string(trace(i)) })
+  assert list.reverse([line, ..tail]) == [line <> "3", line <> "2", line <> "1", line]
+  let kept = list.filter([line, ..tail], fn(x) { x != line <> "2" })
+  assert kept == [line, line <> "1", line <> "3"]
+  assert list.filter(kept, fn(x) { x == "" }) == []
+  assert tail == [line <> "1", line <> "2", line <> "3"]
+}
+''')
+        cases = []
+        for n in (0, 1, 15, 16, 17, 511, 512, 513):
+            a = 3
+            for i in range(n):
+                a = (a * 13 + i % 7 + n) % 997
+            trace = [a, *range(n, 0, -1), 0, *range(1, n + 1), n * (n + 1) // 2, 1, 2, 3]
+            cases.append((f'{n}\n'.encode(), 0, b''.join(b'%d\n' % x for x in trace), b''))
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.build(compiler, project, 'probe', cases)
+                p = self.invoke(project, project / 'build/probe', stdin=b'-9223372036854775808\n', status=70)
+                self.assertEqual(p.stdout, b'')
+                self.assertTrue(p.stderr.endswith(b': integer overflow\n'), p.stderr)
+
     def test_variant_chains(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):
@@ -241,8 +280,19 @@ fn nested(item: Item) {
 }
 fn keep(p: Pair) { p }
 fn stop() -> String { panic as "unused field" }
+fn suffix(xs: List(String)) {
+  case xs {
+    [_, a, _, ..rest] if a == "never" -> rest
+    [_, _, ..rest] as all -> #(all, rest).1
+    _ -> []
+  }
+}
 pub fn main() {
   let assert Ok(s) = io.read_line()
+  let xs = [s, s <> "!", s <> "?"]
+  let tail = suffix(xs)
+  assert xs == [s, s <> "!", s <> "?"]
+  assert tail == [s <> "?"]
   let #(s, old, _) = #(trace("new"), trace(s), trace("discard"))
   let p = Pair(trace(old <> "!"), trace(s))
   let read = fn() { p.left }
@@ -635,10 +685,22 @@ pub fn main() -> Nil {
   assert a != dict.insert(b, x, 2)
   assert a != dict.delete(b, y)
   assert dict.get(dict.insert(dict.new(), a, 42), b) == Ok(42)
+  // Demote a collision chain into a child, then promote it on deletion.
+  let z = #(0, 1)
+  let mixed = dict.insert(a, z, 3)
+  assert dict.delete(mixed, z) == b
+  assert dict.delete(mixed, x) == dict.from_list([#(z, 3), #(y, 2)])
+  assert dict.get(mixed, x) == Ok(1)
   let left: Members(#(Int, Int)) = set.new() |> set.insert(x) |> set.insert(y)
   let right: set.Set(#(Int, Int)) = set.new() |> set.insert(y) |> set.insert(x)
   assert left == right
   assert set.contains(set.insert(set.new(), left), right)
+  // Interleaved children and inline keys retain low-bit-first fold order.
+  let full = set.from_list([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+  let split = full |> set.insert(16) |> set.insert(17)
+  assert set.to_list(split) == [15, 7, 11, 3, 13, 5, 9, 17, 1, 14, 6, 10, 2, 12, 4, 8, 16, 0]
+  assert set.delete(set.delete(split, 17), 16) == full
+  assert dict.get(dict.insert(dict.new(), split, 42), set.from_list(set.to_list(split))) == Ok(42)
   let t = Node(dict.from_list([#(1, Leaf("a")), #(2, Leaf("b"))]))
   let u = Node(dict.from_list([#(2, Leaf("b")), #(1, Leaf("a"))]))
   assert t == u
@@ -1128,6 +1190,45 @@ pub fn main() -> Nil { io.println(pick(True, 5)) io.println(pick(False, 5)) }
                 self.invoke(project, FRONT, '--core')
                 self.invoke(project, FRONT, '--build')
                 self.invoke(project, project / 'build/probe', status=status)
+
+    def test_periodic_sum(self):
+        for compiler in (FLINT, FRONT):
+            project = self.project()
+            source = '''import flint/args
+import flint/int
+import flint/io
+fn scale(x: Int) { (x * 17 + 2) / 5 }
+fn term(x: Int) { scale(x) }
+fn sum(n: Int, acc: Int) -> Int {
+  case n { 0 -> acc _ -> sum(n - 1, acc + term(n % 23)) }
+}
+fn trap(x: Int) { let _ = x + 9223372036854775807 x }
+fn other(n: Int, acc: Int) -> Int {
+  case n { 0 -> acc _ -> other(n - 1, acc + trap(n % 23)) }
+}
+@native_only pub fn main() {
+  let assert Ok([a, b]) = args.all()
+  let assert Ok(n) = int.parse(a)
+  let assert Ok(seed) = int.parse(b)
+  io.println_int(case n { 42 -> other(n, seed) _ -> sum(n, seed) })
+}
+'''
+            (project / 'src/main.fl').write_text(source)
+            flags = ('build', '--release') if compiler == FLINT else ('--build',)
+            self.invoke(project, compiler, *flags)
+            for n, seed in [(0, 0), (1, 0), (22, 0), (23, 0), (24, 0), (46, 0),
+                            (4721, 0), (47, -13), (1, 2**63 - 1), (-2**63, 0), (42, 0)]:
+                with self.subTest(compiler=compiler, n=n, seed=seed):
+                    fails = n < 0 or seed == 2**63 - 1 or n == 42
+                    p = self.invoke(project, project / 'build/probe', str(n), str(seed),
+                                    status=70 if fails else 0)
+                    if fails:
+                        line = 9 if n == 42 else 7
+                        col = source.splitlines()[line - 1].index(' - ' if n < 0 else ' + ') + 2
+                        self.assertEqual(p.stderr, f'src/main.fl:{line}:{col}: integer overflow\n'.encode())
+                    else:
+                        expected = seed + sum((i % 23 * 17 + 2) // 5 for i in range(1, n + 1))
+                        self.assertEqual(p.stdout, b'%d\n' % expected)
 
     def test_arithmetic(self):
         # LLVM LangRef, sdiv and srem: try both sides of each

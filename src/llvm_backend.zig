@@ -3,6 +3,7 @@
 const std = @import("std");
 const Target = @import("target.zig").Target;
 const m = @import("model.zig");
+const countdown = @import("countdown.zig");
 const ranges = @import("ranges.zig");
 const recursion = @import("recursion.zig");
 const Allocator = std.mem.Allocator;
@@ -169,6 +170,7 @@ const Emitter = struct {
             \\declare {i64,i1} @llvm.sadd.with.overflow.i64(i64,i64)
             \\declare {i64,i1} @llvm.ssub.with.overflow.i64(i64,i64)
             \\declare {i64,i1} @llvm.smul.with.overflow.i64(i64,i64)
+            \\declare void @llvm.assume(i1)
             \\declare void @fl_trap(ptr,i64,i64,ptr) cold noreturn
             \\declare i64 @fl_make(i64,i64,i64,ptr nocapture readonly)
             \\declare i64 @fl_concat_many(i64,ptr nocapture readonly)
@@ -199,7 +201,7 @@ const Emitter = struct {
             for (e.names, 0..) |*name, i| name.* = @intCast(i);
             const general = try ranges.analyze(scratch.allocator(), f, null);
             if (e.borrow_apply.isSet(id)) try e.function(scratch.allocator(), f, id, general, ".borrow");
-            if (@import("countdown.zig").counter(e.p, id)) |counter| {
+            if (countdown.counter(e.p, id)) |counter| {
                 const fast = try ranges.analyze(scratch.allocator(), f, counter);
                 // A safe decrement alone rarely pays for a second body.
                 // Require a division or remainder that loses its sign work.
@@ -215,14 +217,24 @@ const Emitter = struct {
                 const params = f.blocks[0].params;
                 try w.print("define {s}i64 @{s}(", .{ e.linkage(f), f.symbol });
                 try e.arguments(params);
-                try w.print(") {{\n%ok = icmp sge i64 %v{d}, 0\nbr i1 %ok, label %fast, label %slow\n", .{counter});
+                const reduction = countdown.periodic(e.p, id, counter);
+                if (reduction) |plan| {
+                    // Unsigned <= rejects negative counts too. With zero seed
+                    // every prefix is bounded by count * upper, even for a
+                    // term that is identically zero.
+                    const bound = @divTrunc(std.math.maxInt(i64), @max(plan.upper, 1));
+                    try w.print(") {{\n%fits = icmp ule i64 %v{d}, {d}\n%zero = icmp eq i64 %v{d}, 0\n%ok = and i1 %fits, %zero\n", .{ counter, bound, plan.seed });
+                } else try w.print(") {{\n%ok = icmp sge i64 %v{d}, 0\n", .{counter});
+                try w.writeAll("br i1 %ok, label %fast, label %slow\n");
                 inline for (.{ "fast", "slow" }) |path| {
                     try w.print(path ++ ":\n%result." ++ path ++ " = musttail call i64 @{s}." ++ path ++ "(", .{f.symbol});
                     try e.arguments(params);
                     try w.writeAll(")\nret i64 %result." ++ path ++ "\n");
                 }
                 try w.writeAll("}\n");
-                try e.function(scratch.allocator(), f, id, fast, ".fast");
+                if (reduction) |plan| {
+                    try e.periodic(f, counter, plan);
+                } else try e.function(scratch.allocator(), f, id, fast, ".fast");
                 try e.function(scratch.allocator(), f, id, general, ".slow");
             } else try e.function(scratch.allocator(), f, id, general, "");
         }
@@ -286,6 +298,62 @@ const Emitter = struct {
         for (e.tags.keys()) |tag| {
             try w.print("@.box{0d} = private constant [3 x i64] [i64 -1, i64 0, i64 {0d}], align 8\n", .{tag});
         }
+    }
+
+    // Split at modulo discontinuities (Sheldon et al., doi:10.1007/3-540-35767-X_17;
+    // see also doi:10.1145/3652561.3652573). Each run visits r down to 0,
+    // except the final partial run, which ends at 1. Thus 1 <= take <= left
+    // and 0 <= x < modulus. Only the unused last decrement can produce -1.
+    fn periodic(e: *Emitter, f: m.Function, counter: m.Value, plan: countdown.Periodic) !void {
+        const w = e.w;
+        try w.print("define internal i64 @{s}.fast(", .{f.symbol});
+        try e.arguments(f.blocks[0].params);
+        try w.print(
+            \\) {{
+            \\start:
+            \\%empty = icmp eq i64 %v{0d}, 0
+            \\br i1 %empty, label %done, label %outer
+            \\outer:
+            \\%left = phi i64 [%v{0d}, %start], [%rem, %end]
+            \\%subtotal = phi i64 [0, %start], [%next, %end]
+            \\%r = urem i64 %left, {1d}
+            \\%len = add nuw nsw i64 %r, 1
+            \\%final = icmp ult i64 %left, {1d}
+            \\%take = select i1 %final, i64 %left, i64 %len
+            \\br label %loop
+            \\loop:
+            \\%count = phi i64 [%take, %outer], [%dec, %loop]
+            \\%total = phi i64 [%subtotal, %outer], [%next, %loop]
+            \\%x0 = phi i64 [%r, %outer], [%newx, %loop]
+            \\%range = icmp ult i64 %x0, {1d}
+            \\call void @llvm.assume(i1 %range)
+            \\
+        , .{ counter, plan.modulus });
+        for (plan.steps[0..plan.len], 0..) |step, i| {
+            const op: Str = switch (step.op) {
+                .add => "add nuw nsw",
+                .mul => "mul nuw nsw",
+                .div => "udiv",
+                else => unreachable,
+            };
+            try w.print("%x{d} = {s} i64 %x{d}, {d}\n", .{ i + 1, op, i, step.literal });
+        }
+        try w.print(
+            \\%next = add nuw nsw i64 %total, %x{d}
+            \\%newx = sub nsw i64 %x0, 1
+            \\%dec = sub nuw nsw i64 %count, 1
+            \\%last = icmp eq i64 %dec, 0
+            \\br i1 %last, label %end, label %loop
+            \\end:
+            \\%rem = sub nuw nsw i64 %left, %take
+            \\%finish = icmp eq i64 %rem, 0
+            \\br i1 %finish, label %done, label %outer
+            \\done:
+            \\%answer = phi i64 [0, %start], [%next, %end]
+            \\ret i64 %answer
+            \\}}
+            \\
+        , .{plan.len});
     }
 
     // LLVM LangRef §String Constants: two hex digits encode one byte, even
@@ -486,7 +554,8 @@ const Emitter = struct {
     fn body(e: *Emitter, a: Allocator, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str, next_level: ?Str) !void {
         e.proofs = proofs;
         const loan: ?m.Ty = if (std.mem.eql(u8, suffix, ".borrow")) f.values[f.blocks[0].params[0]] else null;
-        var borrowed = try std.DynamicBitSetUnmanaged.initEmpty(a, f.values.len);
+        const ids = try @import("ir.zig").order(a, f);
+        var borrowed = try @import("ir.zig").projectionLoans(a, f, ids);
         const w = e.w;
         try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) e.linkage(f) else "internal ", f.symbol, suffix });
         try e.arguments(f.blocks[0].params);
@@ -522,7 +591,7 @@ const Emitter = struct {
         // return contributes neither a phi input nor an orphaned join.
         const incoming = try a.alloc(std.ArrayList(Incoming), f.blocks.len);
         @memset(incoming, .empty);
-        blocks: for (try @import("ir.zig").order(a, f)) |i| {
+        blocks: for (ids) |i| {
             const b = f.blocks[i];
             if (i != 0) {
                 const preds = incoming[i].items;
@@ -546,9 +615,12 @@ const Emitter = struct {
             const start = e.checks;
             var pos: usize = 0;
             while (pos < b.insts.len) : (pos += 1) {
-                const inst = b.insts[pos];
-                if (inst.op == .drop and f.values[inst.op.drop] == loan) continue;
-                if (inst.op == .field and inst.op.field.borrowed) borrowed.set(inst.out.?);
+                var inst = b.insts[pos];
+                if (inst.op == .drop and (f.values[inst.op.drop] == loan or borrowed.isSet(inst.op.drop))) continue;
+                if (inst.op == .field) {
+                    if (inst.op.field.borrowed) borrowed.set(inst.out.?);
+                    inst.op.field.borrowed = borrowed.isSet(inst.out.?);
+                }
                 if (copiedCall(b.insts[pos..])) |callee| {
                     if (e.borrow_apply.isSet(callee) and !borrowed.isSet(inst.op.copy)) {
                         // The caller still owns the source throughout this
@@ -564,7 +636,7 @@ const Emitter = struct {
                 if (inst.op == .field and pos + 1 < b.insts.len) {
                     const x = inst.op.field;
                     const next = b.insts[pos + 1].op;
-                    if (!x.borrowed and m.managed(f.values[inst.out.?]) and f.values[x.base] != loan and next == .drop and next.drop == x.base) {
+                    if (!x.borrowed and m.managed(f.values[inst.out.?]) and f.values[x.base] != loan and !borrowed.isSet(x.base) and next == .drop and next.drop == x.base) {
                         try w.print("%v{d} = call i64 @fl_take_field(i64 %v{d}, i64 {d})\n", .{ inst.out.?, e.names[x.base], x.index });
                         pos += 1;
                         continue;
@@ -673,7 +745,9 @@ test "only a proved countdown earns unsigned remainder and a signed fallback" {
     try std.testing.expectEqual(1, std.mem.count(u8, ir, "urem i64"));
     try std.testing.expectEqual(2, std.mem.count(u8, ir, "srem i64"));
     try std.testing.expectEqual(2, std.mem.count(u8, ir, "udiv i64"));
-    try std.testing.expectEqual(2, std.mem.count(u8, ir, "call {i64,i1} @llvm.sadd.with.overflow"));
+    try std.testing.expectEqual(1, std.mem.count(u8, ir, "call {i64,i1} @llvm.sadd.with.overflow"));
+    try std.testing.expectEqual(1, std.mem.count(u8, ir, "call void @llvm.assume(i1 %range)"));
+    try std.testing.expect(std.mem.find(u8, ir, "%next = add nuw nsw i64 %total, %x2") != null);
     try std.testing.expectEqual(2, std.mem.count(u8, ir, "define internal i64 @fl_main_count."));
     try std.testing.expect(std.mem.find(u8, ir, "define internal i64 @fl_main_plain(") != null);
     try std.testing.expect(std.mem.find(u8, ir, "define i64 @fl_main(") != null);

@@ -20,7 +20,7 @@ fn builtins() -> Result(syntax.Module, String) {
   let text = "pub type Result(a, e) { Ok(a) Error(e) }
     pub type List(a) { Nil Cons(a, List(a)) }
     pub type Dict(k, v) { DictRoot(Trie(k, v)) }
-    pub type Trie(k, v) { Empty Branch(Trie(k, v), Trie(k, v)) Entry(Int, k, v, Trie(k, v)) }
+    pub type Trie(k, v) { Empty Branch(Int, Int, Int) Entry(Int, k, v, Trie(k, v)) }
     pub type Set(k) { SetRoot(Dict(k, Bool)) }"
   use tree <- result.try(declarations("builtin", text))
   case tree {

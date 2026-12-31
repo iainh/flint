@@ -574,7 +574,8 @@ const Parser = struct {
             .params = params,
             .result = if (try p.take("->")) try p.typeRef() else null,
             .body = try p.block(eql(u8, name.loc.path, "<flint/task>") or eql(u8, name.loc.path, "<flint/lookup>") or attrs.no_suspend and ((!public and attrs.native_only) or
-                (!public and eql(u8, name.loc.path, "<flint/dict>") and eql(u8, name.text, "hash")) or
+                (!public and eql(u8, name.loc.path, "<flint/list>") and (eql(u8, name.text, "restore") or eql(u8, name.text, "list_push"))) or
+                (!public and eql(u8, name.loc.path, "<flint/dict>") and (eql(u8, name.text, "hash") or std.mem.startsWith(u8, name.text, "champ_"))) or
                 model.runtimeModule(name.loc.path) != null or eql(u8, name.loc.path, "<flint/array>") or eql(u8, name.loc.path, "<raylib>"))),
             .native_only = attrs.native_only,
             .no_suspend = attrs.no_suspend,

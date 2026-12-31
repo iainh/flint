@@ -682,7 +682,7 @@ fn expectContract(source: Str, diagnostic: ?Str) !void {
     const modules = [_]m.Module{
         try parse(a, &d, "main", "main.fl", source),
         try parse(a, &d, "sqlite", "sqlite.fl", @embedFile("sqlite.fl")),
-        try parse(a, &d, "flint/list", "list.fl", @embedFile("list.fl")),
+        try parse(a, &d, "flint/list", "<flint/list>", @embedFile("list.fl")),
         try parse(a, &d, "flint/result", "result.fl", @embedFile("result.fl")),
         try parse(a, &d, "flint/task", "<flint/task>", @embedFile("task.fl")),
     };

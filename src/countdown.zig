@@ -88,19 +88,120 @@ fn paths(f: m.Function, id: usize, block: u32, slot: ?usize, seen: *[limit]bool)
     };
 }
 
+// A monotone chain on [0, modulus) lets us check every intermediate at
+// the upper endpoint. Flatten only whole, straight-line unary helpers: a
+// backwards slice from the return could silently drop a dead trapping op.
+pub const Periodic = struct {
+    seed: m.Value,
+    modulus: i64,
+    upper: i64,
+    steps: [limit]struct { op: m.Binary, literal: i64 } = undefined,
+    len: usize = 0,
+
+    fn chain(plan: *Periodic, p: m.Program, insts: []const m.Inst, input: m.Value) ?m.Value {
+        var rest = insts;
+        var value = input;
+        while (rest.len != 0) {
+            const first = rest[0];
+            rest = rest[1..];
+            if (first.op == .call) {
+                const call = first.op.call;
+                if (call.args.len != 1 or call.args[0] != value) return null;
+                const helper = p.functions[call.target.function];
+                if (helper.blocks.len != 1 or helper.result != m.int) return null;
+                const body = helper.blocks[0];
+                if (body.term != .ret or helper.values[body.params[0]] != m.int) return null;
+                const result = plan.chain(p, body.insts, body.params[0]) orelse return null;
+                if (body.term.ret != result) return null;
+                value = first.out.?;
+                continue;
+            }
+            if (first.op != .constant or rest.len == 0 or rest[0].op != .binary) return null;
+            const k = first.op.constant;
+            const b = rest[0].op.binary;
+            if (k < 0 or b.lhs != value or b.rhs != first.out) return null;
+            plan.upper = switch (b.op) {
+                .add => std.math.add(i64, plan.upper, k) catch return null,
+                .mul => std.math.mul(i64, plan.upper, k) catch return null,
+                .div => if (k > 0) @divTrunc(plan.upper, k) else return null,
+                else => return null,
+            };
+            plan.steps[plan.len] = .{ .op = b.op, .literal = k };
+            plan.len += 1;
+            value = rest[0].out.?;
+            rest = rest[1..];
+        }
+        return value;
+    }
+};
+
+/// Requires counter()'s proof for this function, including scalar's budget
+/// across every helper call and the exact unit decrement in the same slot.
+pub fn periodic(p: m.Program, id: usize, n: m.Value) ?Periodic {
+    const f = p.functions[id];
+    const entry = f.blocks[0];
+    if (entry.params.len != 2 or f.result != m.int or f.blocks.len != 4 or entry.insts.len != 2) return null;
+    const slot: usize = @intFromBool(entry.params[1] == n);
+    const seed = entry.params[1 - slot];
+    if (f.values[seed] != m.int) return null;
+    const br = entry.term.branch;
+    const base = f.blocks[br.yes.block];
+    const recur = f.blocks[br.no.block];
+    if (base.insts.len != 0 or base.term != .jump or recur.term != .jump) return null;
+    const exit = base.term.jump;
+    if (exit.block != recur.term.jump.block or exit.args.len != 1 or exit.args[0] != seed) return null;
+    const join = f.blocks[exit.block];
+    if (join.insts.len != 0 or join.term != .ret or join.term.ret != join.params[0]) return null;
+
+    // Call arguments are evaluated in order. Account for the two step
+    // instructions on either side of the sum, then consume the entire sum.
+    const body = recur.insts;
+    if (body.len < 6) return null;
+    const last = body[body.len - 1];
+    if (last.op != .call or last.op.call.target.function != id) return null;
+    const args = last.op.call.args;
+    const step = if (slot == 0) body[0..2] else body[body.len - 3 ..][0..2];
+    if (step[1].out != args[slot] or step[1].op != .binary or step[1].op.binary.rhs != step[0].out) return null;
+    const sum = if (slot == 0) body[2 .. body.len - 1] else body[0 .. body.len - 3];
+    if (sum[0].op != .constant or sum[1].op != .binary) return null;
+    const modulus = sum[0].op.constant;
+    const rem = sum[1].op.binary;
+    if (modulus <= 0 or rem.op != .rem or rem.lhs != n or rem.rhs != sum[0].out) return null;
+    const add = sum[sum.len - 1];
+    if (add.out != args[1 - slot] or add.op != .binary or add.op.binary.op != .add) return null;
+    var plan = Periodic{ .seed = seed, .modulus = modulus, .upper = modulus - 1 };
+    const term = plan.chain(p, sum[2 .. sum.len - 1], sum[1].out.?) orelse return null;
+    const b = add.op.binary;
+    if (!(b.lhs == seed and b.rhs == term) and !(b.rhs == seed and b.lhs == term)) return null;
+    return plan;
+}
+
 test "batch pricing helpers and both recursive arms preserve the counter slot" {
-    try expectCounter(0,
+    try expectCounter(0, 1299,
         \\fn sum(i: Int, total: Int) -> Int {
         \\  case i { 0 -> total _ -> sum(i - 1, total + calculate_tax(i % 10000)) }
         \\}
         \\fn calculate_tax(n: Int) -> Int { tax(n) }
         \\fn tax(n: Int) -> Int { n * 13 / 100 }
     );
-    try expectCounter(1,
+    try expectCounter(1, null,
         \\fn sum(t: Int, i: Int) -> Int {
         \\  case i { 0 -> t _ -> case t { 1 -> sum(2, i - 1) _ -> sum(t + i, i - 1) } }
         \\}
     );
+}
+
+test "periodic sums require the whole body and safe intermediates" {
+    try expectCounter(1, 14, "fn f(t: Int, i: Int) -> Int { case i { 0 -> t _ -> f(t + (i % 12 + 3), i - 1) } }");
+    try expectCounter(0, 0, "fn f(i: Int, t: Int) -> Int { case i { 0 -> t _ -> f(i - 1, t + i % 1) } }");
+    for ([_]m.Str{
+        "fn f(i: Int, t: Int) -> Int { case i { 0 -> i _ -> f(i - 1, t + i % 3) } }",
+        "fn f(i: Int, t: Int) -> Int { case i { 0 -> t _ -> f(i - 1, t + i % 0) } }",
+        "fn f(i: Int, t: Int) -> Int { case i { 0 -> t _ -> f(i - 1, t + (i % 3) * 9223372036854775807 / 2) } }",
+        "fn f(i: Int, t: Int) -> Int { case i { 0 -> t _ -> f(i - 1, t + g(i % 3)) } } fn g(x: Int) -> Int { x + 9223372036854775807 x }",
+        "fn f(i: Int, t: Int) -> Int { case i { 0 -> { t + 1 t } _ -> f(i - 1, t + i % 3) } }",
+        "fn f(i: Int, t: Int) -> Int { case i { 0 -> t _ -> { t + 1 f(i - 1, t + i % 3) } } }",
+    }) |src| try expectCounter(0, null, src);
 }
 
 test "reject uncertain exits, steps, non-tail calls and hidden effects" {
@@ -114,10 +215,10 @@ test "reject uncertain exits, steps, non-tail calls and hidden effects" {
         "fn f(i: Int, s: String) -> Int { case i { 0 -> i _ -> f(i - 1, s) } }",
         "fn f(i: Int) -> Int { case i { 0 -> g(i) _ -> f(i - 1) } } fn g(i: Int) -> Int { f(i) }",
         "fn f(i: Int) -> Int { case i { 0 -> g(i) _ -> f(i - 1) } } fn g(i: Int) -> Int { io.println_int(i) i }",
-    }) |src| try expectCounter(null, src);
+    }) |src| try expectCounter(null, null, src);
 }
 
-fn expectCounter(expected: ?m.Value, src: m.Str) !void {
+fn expectCounter(expected: ?m.Value, upper: ?i64, src: m.Str) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -129,4 +230,5 @@ fn expectCounter(expected: ?m.Value, src: m.Str) !void {
     const owned = try ir.own(a, core);
     try ir.verify(a, owned);
     try std.testing.expectEqual(expected, counter(owned, 0));
+    if (expected) |n| try std.testing.expectEqual(upper, if (periodic(owned, 0, n)) |plan| plan.upper else null);
 }

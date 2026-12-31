@@ -10,7 +10,7 @@ from matplotlib.patches import Rectangle
 
 
 NAMES = {'flint-zig': 'Flint · Zig', 'flint-self': 'Flint · self', 'rust': 'Rust',
-         'zig': 'Zig', 'ocaml': 'OCaml', 'roc': 'Roc', 'cpp': 'C++'}
+         'zig': 'Zig', 'ocaml': 'OCaml', 'roc': 'Roc', 'cpp': 'C++', 'blood': 'Blood', 'go': 'Go'}
 CASES = {'receipt': 'Receipt', 'chain': '10 modules', 'batch': 'Tax loop',
          'fib': 'Fibonacci', 'collection': 'Collection'}
 METRICS = [('build_ms', 'Clean build', 'ms'), ('build_MiB', 'Compiler peak RSS', 'MiB'),
@@ -54,19 +54,21 @@ def summarize(folder):
 def plot(folder, rounds, results):
     ink, muted = '#142c3e', '#455e72'
     colours = {'flint-zig': '#06776e', 'flint-self': '#5147ae'}
-    fig = plt.figure(figsize=(12, 16), dpi=150)
-    ax = fig.add_axes([0, 0, 1, 1], xlim=(0, 1200), ylim=(1600, 0))
+    section = 63 + 31 * len(NAMES)
+    height = 200 + section * len(METRICS)
+    fig = plt.figure(figsize=(12, height / 100), dpi=150)
+    ax = fig.add_axes([0, 0, 1, 1], xlim=(0, 1200), ylim=(height, 0))
     ax.axis('off')
 
     def label(x, y, text, size=11, colour=ink, bold=False, align='left'):
         ax.text(x, y, text, va='center', ha=align, fontsize=size, color=colour,
                 fontweight='bold' if bold else 'normal')
 
-    label(35, 40, 'Seven native compilers, five workloads', 22, bold=True)
+    label(35, 40, 'Nine native compilers, five workloads', 22, bold=True)
     label(35, 81, f'Linux x86-64    /    Medians of {rounds} builds and {rounds*5} runs per cell    /    Lower is better', 12, muted)
     label(35, 111, 'Compare bars within each column and metric. Each scale starts at zero and ends at the largest value.', 11, muted)
     for j, (field, title, unit) in enumerate(METRICS):
-        top = 152 + j * 280
+        top = 152 + j * section
         ax.add_patch(Rectangle((24, top - 17), 1152, 36, color='#edf2f6'))
         label(35, top, title, 11, bold=True)
         label(35, top + 32, unit, 10, muted)
@@ -86,8 +88,8 @@ def plot(folder, rounds, results):
                 ax.plot(x + width, y, marker='|', markersize=9, color=colour)
                 digits = 2 if value < 10 else 1 if value < 1000 else 0
                 label(x + 169, y, f'{value:,.{digits}f}', align='right', bold=value == min(values))
-    label(35, 1555, 'Flint · Zig = bootstrap compiler     /     Flint · self = self-hosted compiler     /     Bold numbers mark column minima.', 11, muted)
-    label(35, 1581, 'Build RSS is the largest individual process. Execution includes startup, input, output and exit. Sizes exclude shared libraries.', 10, muted)
+    label(35, height - 45, 'Flint · Zig = bootstrap compiler     /     Flint · self = self-hosted compiler     /     Bold numbers mark column minima.', 11, muted)
+    label(35, height - 19, 'Build RSS is the largest individual process. Execution includes startup, input, output and exit. Sizes exclude shared libraries.', 10, muted)
     fig.savefig(folder / 'comparison.png')
 
 

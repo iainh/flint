@@ -176,6 +176,150 @@ Word fl_take_field(Word box, Word index) {
     return value;
 }
 
+// Perceus (doi:10.1145/3453483.3454032): transfer both links of each
+// exclusive Cons without touching its head. A shared suffix may have
+// refcount-one children. Keep its root alive and copy the entire suffix.
+Word fl_list_restore(Word prefix, Word suffix) {
+    Box *cell = (Box *)prefix;
+    while (cell->header.tag && atomic_load_explicit(&cell->header.refs, memory_order_acquire) == 1) {
+        Word next = cell->fields[1];
+        cell->fields[1] = suffix;
+        suffix = (Word)cell;
+        cell = (Box *)next;
+    }
+    Word shared = (Word)cell;
+    while (cell->header.tag) {
+        suffix = fl_make2(1, cell->header.mask, fl_field((Word)cell, 0), suffix);
+        cell = (Box *)cell->fields[1];
+    }
+    fl_drop(shared);
+    return suffix;
+}
+
+// list.fl's private EndAt owns the head and borrows the last cell.
+// Each step replaces an immortal Nil, so even during a callback the
+// partial chain is a valid list that ordinary fl_drop can reclaim.
+Word fl_list_push(Word out, Word items, Word mask) {
+    static const Box nil = {.header = {.refs = UINT64_MAX}};
+    for (; mask; mask >>= 1) {
+        if (!(mask & 1)) {
+            items = fl_take_field(items, 1);
+            continue;
+        }
+        Box *input = (Box *)items;
+        Word cell = items;
+        if (atomic_load_explicit(&input->header.refs, memory_order_acquire) == 1) {
+            items = input->fields[1];
+            input->fields[1] = (Word)&nil;
+        } else {
+            cell = fl_make2(1, input->header.mask, fl_field(items, 0), (Word)&nil);
+            items = fl_take_field(items, 1);
+        }
+        Box *dest = (Box *)out;
+        if (!dest->header.tag) {
+            fl_drop(out);
+            out = fl_make2(1, 1, cell, cell);
+        } else {
+            Box *last = (Box *)dest->fields[1];
+            last->fields[1] = cell;
+            dest->fields[1] = cell;
+        }
+    }
+    fl_drop(items);
+    return out;
+}
+
+// CHAMP (doi:10.1145/2814270.2814312). A nibble gives 16 slots and
+// keeps even a full branch within the 64-bit ownership mask. Fields:
+// data map, child map, explicit-value map, then dense hashes, keys,
+// explicit values and children. Scalar 1 is implicit (all Set payloads).
+// Reverse the nibble to retain the old low-bit-first depth-first order.
+Word fl_champ_slot(Word hash, Word shift) {
+    static const unsigned reverse[] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
+    return 1 << reverse[((uint64_t)hash >> shift) & 15];
+}
+
+static unsigned rank_before(unsigned map, unsigned slot) {
+    return __builtin_popcount(map & (slot - 1));
+}
+
+Word fl_champ_at(Word node, Word slot) {
+    static Box empty = { .header = { .refs = UINT64_MAX } };
+    Box *box = (Box *)node;
+    unsigned data = box->fields[0], nodes = box->fields[1], values = box->fields[2];
+    unsigned count = __builtin_popcount(data), base = 3 + 2 * count;
+    Word result = (Word)&empty;
+    if (nodes & slot) {
+        result = fl_field(node, base + __builtin_popcount(values) + rank_before(nodes, slot));
+    } else if (data & slot) {
+        unsigned h = 3 + rank_before(data, slot), k = h + count;
+        unsigned v = base + rank_before(values, slot);
+        uint64_t mask = 8 | ((box->header.mask >> k & 1) << 1);
+        if (values & slot) mask |= (box->header.mask >> v & 1) << 2;
+        result = fl_make4(2, mask, box->fields[h], fl_field(node, k),
+                          values & slot ? fl_field(node, v) : 1, result);
+    }
+    fl_drop(node);
+    return result;
+}
+
+Word fl_champ_put(Word node, Word slot, Word child) {
+    Box *old = (Box *)node;
+    unsigned data = old->fields[0], nodes = old->fields[1], values = old->fields[2];
+    unsigned occupied = data | nodes, others = occupied & ~slot;
+    // A chain retains its full hash and can move up. A branch must stay at
+    // its original shift. The first put into an empty split is provisional.
+    if (occupied && !others && fl_tag(child) != 1) {
+        fl_drop(node);
+        return child;
+    }
+    if (!fl_tag(child)) {
+        fl_drop(child);
+        if (!(occupied & slot)) return node;
+        if (__builtin_popcount(others) == 1) {
+            Word only = fl_champ_at(fl_copy(node), others);
+            if (fl_tag(only) == 2) {
+                fl_drop(node);
+                return only;
+            }
+            fl_drop(only);
+        }
+        child = 0;
+    }
+    unsigned inline_bit = child && fl_tag(child) == 2 && !fl_tag(fl_field_borrow(child, 3)) ? slot : 0;
+    unsigned explicit_bit = inline_bit && fl_field_borrow(child, 2) != 1 ? slot : 0;
+    unsigned child_bit = child && !inline_bit ? slot : 0;
+    // Splice one slot into each dense column. Retain only the fields that
+    // survive the edit, moving each ownership bit with its corresponding word.
+    unsigned maps[] = {data, data, values, nodes};
+    unsigned add[] = {inline_bit, inline_bit, explicit_bit, child_bit};
+    Word fields[3 + 3 * 16] = {(data & others) | inline_bit, (nodes & others) | child_bit,
+                               (values & others) | explicit_bit};
+    uint64_t mask = 0;
+    unsigned src = 3, dst = 3;
+    for (unsigned col = 0; col < 4; col++) {
+        unsigned at = rank_before(maps[col], slot), count = __builtin_popcount(maps[col]);
+        for (unsigned i = 0; i <= count; i++) {
+            if (i == at && add[col]) {
+                if (col == 3) {
+                    mask |= UINT64_C(1) << dst;
+                    fields[dst++] = child;
+                } else {
+                    mask |= (((Box *)child)->header.mask >> col & 1) << dst;
+                    fields[dst++] = fl_field(child, col);
+                }
+            }
+            if (i == count || (i == at && (maps[col] & slot))) continue;
+            mask |= (old->header.mask >> (src + i) & 1) << dst;
+            fields[dst++] = fl_field(node, src + i);
+        }
+        src += count;
+    }
+    if (inline_bit) fl_drop(child);
+    fl_drop(node);
+    return fl_make(1, dst, mask, fields);
+}
+
 static Array *allocate_array(Word len, _Bool managed) {
     if (len < 0) len = 0;
     if ((uint64_t)len > (SIZE_MAX - sizeof(Array)) / sizeof(Word))
@@ -926,7 +1070,7 @@ static Word structural(Word a, Word b, Word schema, const char *layout, int hash
         }
         if (*p == 'M' || *p == 'U') {
             // DictRoot(Trie), SetRoot(DictRoot(Trie)). Branches are canonical
-            // by hash bit; only entries with the same full hash can permute.
+            // by hash fragment; only full-hash collisions can permute.
             if (!pair.trie) {
                 for (int i = *p == 'U' ? 2 : 1; i; i--) {
                     x = fl_field_borrow(x, 0);
@@ -937,12 +1081,27 @@ static Word structural(Word a, Word b, Word schema, const char *layout, int hash
             if (!hashing && tag != fl_tag(y)) { equal = 0; break; }
             if (hashing) hash = (hash ^ tag) * UINT64_C(1099511628211);
             if (tag == 0) continue;
+            const char *key = p + 1, *value = *p == 'M' ? skip_layout(key) : NULL;
             if (tag == 1) {
-                for (int i = 1; i >= 0; i--)
-                    push_pair(&stack, fl_field_borrow(x, i), hashing ? 0 : fl_field_borrow(y, i), p, 1);
+                const Word *left = ((Box *)x)->fields, *right = hashing ? NULL : ((Box *)y)->fields;
+                unsigned data = __builtin_popcount(left[0]), nodes = __builtin_popcount(left[1]);
+                unsigned values = __builtin_popcount(left[2]);
+                // Maps and cached hashes are scalar. Compare keys even if
+                // their hashes match. No temporary Entry boxes are needed.
+                for (unsigned i = 0; i < 3 + data; i++) {
+                    if (hashing) hash = (hash ^ left[i]) * UINT64_C(1099511628211);
+                    else if (left[i] != right[i]) { equal = 0; break; }
+                }
+                if (!equal) break;
+                unsigned base = 3 + 2 * data;
+                for (unsigned i = base + values + nodes; i-- > base + values;)
+                    push_pair(&stack, left[i], hashing ? 0 : right[i], p, 1);
+                if (value) for (unsigned i = base + values; i-- > base;)
+                    push_pair(&stack, left[i], hashing ? 0 : right[i], value, 0);
+                if (!hashing) for (unsigned i = base; i-- > 3 + data;)
+                    push_pair(&stack, left[i], right[i], key, 0);
                 continue;
             }
-            const char *key = p + 1, *value = *p == 'M' ? skip_layout(key) : NULL;
             Word h = fl_field_borrow(x, 0);
             if (!hashing && h != fl_field_borrow(y, 0)) { equal = 0; break; }
             if (!fl_tag(fl_field_borrow(x, 3)) && (hashing || !fl_tag(fl_field_borrow(y, 3)))) {

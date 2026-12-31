@@ -1,5 +1,6 @@
 import aggregate
 import core
+import flint/dict
 import flint/int
 import flint/list
 import flint/result
@@ -9,7 +10,8 @@ import syntax
 
 // Run only on verified, monomorphic Core. In particular, even calls that
 // disappear through fusion have already gone through specialization.
-type Work { Work(String, Int, List(core.Fun), Bool) }
+type Producer { Producer(core.Param, core.Expr) }
+type Work { Work(String, Int, List(core.Fun), Bool, Dict(String, Producer)) }
 type Callback { Absent Known(String, core.Ty, List(core.Param), List(core.Fun)) }
 
 fn scalar(t: core.Ty) -> Bool {
@@ -26,12 +28,14 @@ fn inert(e: core.Expr) -> Bool {
 // The verifier checked operand and result types. A positive literal also
 // excludes the signed min / -1 trap. No other arithmetic may move across
 // the reducer: even an addition can fail on a later element.
-fn total(e: core.Expr) -> Bool {
+fn total(e: core.Expr, counter: String) -> Bool {
   case e {
     core.Expr(_, _, core.Binary(op, x, y)) -> case op {
-      syntax.Eq | syntax.Ne | syntax.Lt | syntax.Le | syntax.Gt | syntax.Ge -> total(x) && total(y)
+      syntax.Eq | syntax.Ne | syntax.Lt | syntax.Le | syntax.Gt | syntax.Ge -> total(x, counter) && total(y, counter)
+      // Only a recognized producer runs with 1 <= counter <= MAX.
+      syntax.Sub -> counter != "" && decrement(e, counter)
       syntax.Div | syntax.Rem -> case y {
-        core.Expr(_, core.Con("Int", []), core.Number(n)) -> n > 0 && total(x)
+        core.Expr(_, core.Con("Int", []), core.Number(n)) -> n > 0 && total(x, counter)
         _ -> False
       }
       _ -> False
@@ -77,7 +81,7 @@ fn callback(e: core.Expr, symbol: String, once: Bool) -> Result(Callback, Nil) {
 fn stage(e: core.Expr, prefix: String, symbol: String) -> #(core.Expr, Callback) {
   case e {
     core.Expr(_, _, core.Direct(name, [xs, core.Expr(_, core.Fn([t], _), core.Lambda(_, body)) as f])) ->
-      case string.starts_with(name, prefix) && scalar(t) && total(body) {
+      case string.starts_with(name, prefix) && scalar(t) && total(body, "") {
         True -> case callback(f, symbol, False) { Ok(c) -> #(xs, c) Error(_) -> #(e, Absent) }
         False -> #(e, Absent)
       }
@@ -101,7 +105,7 @@ fn invoke(at: syntax.Loc, cb: Callback, first: core.Expr, rest: List(core.Expr))
 // the same accumulator and reducer trace as the original eager stages.
 fn worker(work: Work, at: syntax.Loc, name: String, input: core.Expr, initial: core.Expr, mapper: Callback, keep: Callback, step: Callback) -> Result(#(Work, core.Expr), Nil) {
   case work, core.ty(input) {
-    Work(owner, id, fs, boxes), core.Con("List", [item]) as items -> {
+    Work(owner, id, fs, boxes, producers), core.Con("List", [item]) as items -> {
       let out = core.ty(initial)
       let stages = [mapper, keep, step]
       // All three expressions occur in the same lexical scope, so a
@@ -127,7 +131,7 @@ fn worker(work: Work, at: syntax.Loc, name: String, input: core.Expr, initial: c
       ]))
       let loop = core.Fun(name, [core.Param("items$", items), core.Param("acc$", out), ..ps], out, body)
       let more = list.fold(stages, [loop, ..fs], fn(rest, c) { case c { Absent -> rest Known(_, _, _, lifted) -> list.append(lifted, rest) } })
-      Ok(#(Work(owner, id + 1, more, boxes), core.Expr(at, out, core.Direct(name, [input, initial, ..args]))))
+      Ok(#(Work(owner, id + 1, more, boxes, producers), core.Expr(at, out, core.Direct(name, [input, initial, ..args]))))
     }
     _, _ -> Error(Nil)
   }
@@ -135,7 +139,139 @@ fn worker(work: Work, at: syntax.Loc, name: String, input: core.Expr, initial: c
 
 // The emitter uses the module prefix for the source path in traps.
 fn worker_name(work: Work) -> String {
-  case work { Work(owner, id, _, _) -> owner |> string.append("$fold$") |> string.append(int.to_string(id)) }
+  case work { Work(owner, id, _, _, _) -> owner |> string.append("$fold$") |> string.append(int.to_string(id)) }
+}
+
+fn decrement(e: core.Expr, counter: String) -> Bool {
+  case e {
+    core.Expr(_, _, core.Binary(syntax.Sub, core.Expr(_, _, core.Local(n)), core.Expr(_, _, core.Number(1)))) -> n == counter
+    _ -> False
+  }
+}
+
+// Only the wildcard arm can recur; a binder or guard could change the
+// counter or hide the accumulator. Lift the head with just its counter:
+// no free name (in particular no escaping tail) may remain, even inside
+// a nested closure. The original producer stays available to other uses.
+fn producer(index: Dict(String, Producer), f: core.Fun) -> Dict(String, Producer) {
+  case f {
+    core.Fun(name, [core.Param(n, core.Con("Int", []) as t) as p, core.Param(xs, _)], core.Con("List", [item]),
+      core.Expr(at, _, core.Match(core.Expr(_, _, core.Local(subject)), [
+        core.Arm(core.Exact(0), core.Expr(_, _, core.Local(base))),
+        core.Arm(core.Bind("_", _), core.Expr(_, _, core.Direct(target, [next,
+          core.Expr(_, _, core.Make(1, [head, core.Expr(_, _, core.Local(tail))])),
+        ]))),
+      ]))) if name == target && subject == n && base == xs && tail == xs -> {
+        case scalar(item) && decrement(next, n) {
+          False -> index
+          True -> {
+            let gen = core.Expr(at, core.Fn([t], item), core.Lambda([p], head))
+            case callback(gen, "", False) {
+              Ok(Known(_, _, [], _)) -> dict.insert(index, name, Producer(p, head))
+              _ -> index
+            }
+          }
+        }
+      }
+    _ -> index
+  }
+}
+
+fn choose(at: syntax.Loc, op: syntax.Op, x: core.Expr, y: core.Expr, yes: core.Expr, no: core.Expr) -> core.Expr {
+  let condition = core.Expr(at, core.Con("Bool", []), core.Binary(op, x, y))
+  core.Expr(at, core.ty(yes), core.Match(condition, [core.Arm(core.Exact(1), yes), core.Arm(core.Exact(0), no)]))
+}
+
+// Shao, Reppy & Appel, Unrolling Lists,
+// https://www.cs.princeton.edu/~appel/papers/unrolling-lists.pdf
+// Keep a spine of packed blocks, not one link per Int. Bound each request
+// to a page of words: a huge count must not require a huge reservation
+// before the first effect or trap. Fill the last block first, descending
+// through its slots, then prepend it. Only the first block can be short.
+fn pack(at: syntax.Loc, name: String, gen: String, count: core.Expr, array: core.Ty) -> #(List(core.Fun), core.Expr) {
+  let t = core.ty(count)
+  let blocks = core.Con("List", [array])
+  let number = fn(i) { core.Expr(at, t, core.Number(i)) }
+  let sub = fn(a, b) { core.Expr(at, t, core.Binary(syntax.Sub, a, b)) }
+  let end = core.Param("end$", t)
+  let size = core.Param("size$", t)
+  let buf = core.Param("buf$", array)
+  let rest = core.Param("rest$", blocks)
+  let n = local(at, end)
+  let len = local(at, size)
+  let a = local(at, buf)
+  let xs = local(at, rest)
+  let value = core.Expr(at, t, core.Direct(gen, [n]))
+  let slot = sub(len, number(1))
+  let set = core.Expr(at, array, core.Direct("flint/array.array_set_or_keep", [a, slot, value]))
+  let more = core.Expr(at, array, core.Direct(name <> "$fill", [sub(n, number(1)), slot, set]))
+  let fill = core.Fun(name <> "$fill", [end, size, buf], array, choose(at, syntax.Eq, len, number(0), a, more))
+  let empty = core.Expr(at, array, core.Direct("flint/array.array_new", [len, number(0)]))
+  let block = core.Expr(at, array, core.Direct(name <> "$fill", [n, len, empty]))
+  let cons = core.Expr(at, blocks, core.Make(1, [block, xs]))
+  let recur = core.Expr(at, blocks, core.Direct(name, [sub(n, len), cons]))
+  let width = number(512)
+  let chunk = core.Expr(at, blocks, core.Let("size$", choose(at, syntax.Lt, n, width, n, width), recur))
+  let loop = core.Fun(name, [end, rest], blocks, choose(at, syntax.Eq, n, number(0), xs, chunk))
+  #([fill, loop], core.Expr(at, blocks, core.Direct(name, [count, core.Expr(at, blocks, core.Make(0, []))])))
+}
+
+// Lumberhack, https://arxiv.org/abs/2410.02232 §2.3: changing the
+// evaluation order requires more than matching constructors. Only total
+// heads can move past the seed and reducer. Otherwise finish packing
+// before evaluating the seed and run the same ascending loop per block.
+fn countdown(work: Work, at: syntax.Loc, name: String, input: core.Expr, initial: core.Expr, step: Callback) -> Result(#(Work, core.Expr), Nil) {
+  case work, input, step {
+    Work(_, _, _, _, producers), core.Expr(loc, items, core.Direct(target, [start, core.Expr(_, _, core.Make(0, [])) as nil])), Known(_, out, ps, _) -> {
+      use Producer(core.Param(counter, t) as param, head) <- result.try(dict.get(producers, target))
+      let stream = total(head, counter)
+      use _ <- result.try(case stream, core.ty(head) { False, core.Con("Bool", []) -> Error(Nil) _, _ -> Ok(Nil) })
+      let zero = core.Expr(at, t, core.Number(0))
+      let count = core.Expr(at, t, core.Local("count$"))
+      let original = core.Expr(loc, items, core.Direct(target, [count, nil]))
+      use #(slow, fallback) <- result.try(worker(work, at, name, original, initial, Absent, Absent, step))
+      // Keep the producer's module prefix for trap locations and its
+      // parameter in a separate scope from any same-named step capture.
+      let gen = target <> "$head$" <> name
+      let generator = core.Fun(gen, [param], core.ty(head), head)
+      let array = core.Con("Array", [t])
+      let buf = core.Param("buf$", array)
+      let a = local(at, buf)
+      let acc = core.Param("acc$", out)
+      let index = core.Param("index$", t)
+      let end = core.Param("end$", t)
+      let i = local(at, index)
+      let n = local(at, end)
+      // The branch below proves i < n, even when n == MAX.
+      let next = core.Expr(at, t, core.Binary(syntax.Add, i, core.Expr(at, t, core.Number(1))))
+      let value = case stream {
+        True -> core.Expr(at, core.ty(head), core.Direct(gen, [next]))
+        False -> core.Expr(at, t, core.Direct("array_get_scalar$", [a, i]))
+      }
+      let reduced = invoke(at, step, local(at, acc), [value])
+      let params = case stream { True -> ps False -> [buf, ..ps] }
+      let args = list.map(params, fn(p) { local(at, p) })
+      let walk = name <> "$walk"
+      let recur = core.Expr(at, out, core.Direct(walk, [next, n, reduced, ..args]))
+      let loop = core.Fun(walk, [index, end, acc, ..params], out, choose(at, syntax.Eq, i, n, local(at, acc), recur))
+      use #(after, fast) <- result.try(case stream {
+        True -> Ok(#(slow, core.Expr(at, out, core.Direct(walk, [zero, count, initial, ..args]))))
+        False -> {
+          let #(fs, packed) = pack(at, name <> "$pack", gen, count, array)
+          let len = core.Expr(at, t, core.Direct("flint/array.array_length", [a]))
+          let run = core.Expr(at, out, core.Direct(walk, [zero, len, local(at, acc), ..args]))
+          let block = core.Fun(name <> "$block", [acc, buf, ..ps], out, run)
+          let consume = Known(name <> "$block", out, ps, [block, ..fs])
+          worker(slow, at, name <> "$blocks", packed, initial, Absent, Absent, consume)
+        }
+      })
+      let branch = choose(at, syntax.Lt, count, zero, fallback, fast)
+      case after { Work(owner, id, fs, boxes, index_by_name) ->
+        Ok(#(Work(owner, id, [generator, loop, ..fs], boxes, index_by_name), core.Expr(at, out, core.Let("count$", start, branch))))
+      }
+    }
+    _, _, _ -> Error(Nil)
+  }
 }
 
 fn lower_call(work: Work, at: syntax.Loc, target: String, args: List(core.Expr)) -> Result(#(Work, core.Expr), Nil) {
@@ -145,9 +281,10 @@ fn lower_call(work: Work, at: syntax.Loc, target: String, args: List(core.Expr))
       True -> {
         let name = worker_name(work)
         use step <- result.try(callback(reducer, string.append(name, "$step"), False))
-        case inert(initial) {
-          False -> worker(work, at, name, input, initial, Absent, Absent, step)
-          True -> {
+        case countdown(work, at, name, input, initial, step), inert(initial) {
+          Ok(pair), _ -> Ok(pair)
+          Error(_), False -> worker(work, at, name, input, initial, Absent, Absent, step)
+          Error(_), True -> {
             let #(xs, keep) = stage(input, "flint/list.filter$", string.append(name, "$keep"))
             let #(source, mapper) = stage(xs, "flint/list.map$", string.append(name, "$map"))
             worker(work, at, name, source, initial, mapper, keep, step)
@@ -193,9 +330,9 @@ fn apply_once(work: Work, f: core.Expr, args: List(core.Expr)) -> Result(#(Work,
   let #(next, g) = expr(work, f)
   use cb <- result.try(callback(g, worker_name(next), True))
   case next, g, cb {
-    Work(owner, id, fs, boxes), core.Expr(at, _, _), Known(name, out, ps, lifted) -> {
+    Work(owner, id, fs, boxes, producers), core.Expr(at, _, _), Known(name, out, ps, lifted) -> {
       let xs = list.append(args, list.map(ps, fn(p) { local(at, p) }))
-      Ok(#(Work(owner, id + 1, list.append(lifted, fs), boxes), core.Expr(at, out, core.Direct(name, xs))))
+      Ok(#(Work(owner, id + 1, list.append(lifted, fs), boxes, producers), core.Expr(at, out, core.Direct(name, xs))))
     }
     _, _, _ -> Error(Nil)
   }
@@ -287,7 +424,7 @@ fn block(work: Work, e: core.Expr, steps: List(core.Step)) -> #(Work, core.Expr)
     core.Expr(at, _, core.Let(name, value, body)) -> {
       let #(next, x) = expr(work, value)
       let state = case next, x {
-        Work(owner, id, fs, False), core.Expr(_, _, core.Make(_, [_, ..])) -> Work(owner, id, fs, True)
+        Work(owner, id, fs, False, producers), core.Expr(_, _, core.Make(_, [_, ..])) -> Work(owner, id, fs, True, producers)
         _, _ -> next
       }
       block(state, body, [core.Step(at, name, x), ..steps])
@@ -410,11 +547,12 @@ fn expr(work: Work, e: core.Expr) -> #(Work, core.Expr) {
 }
 
 pub fn lower(functions: List(core.Fun)) -> List(core.Fun) {
+  let producers = list.fold(functions, dict.new(), producer)
   let #(workers, rewritten) = list.map_fold(functions, [], fn(fs, f) { case f { core.Fun(name, ps, t, body) ->
     case string.starts_with(name, "flint/") {
       True -> #(fs, f)
-      False -> case expr(Work(name, 0, [], False), body) {
-        #(Work(_, _, next, boxes), x) -> {
+      False -> case expr(Work(name, 0, [], False, producers), body) {
+        #(Work(_, _, next, boxes, _), x) -> {
           let rewritten = core.Fun(name, ps, t, x)
           case boxes {
             True -> #(list.append(list.map(next, aggregate.locals), fs), aggregate.locals(rewritten))

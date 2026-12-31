@@ -20,6 +20,10 @@ pub fn build(b: *std.Build) void {
                 .pic = true,
                 .link_libc = true,
             }) });
+            // Give the release linker's --gc-sections a unit smaller than
+            // runtime.c. See De Sutter et al., doi:10.1145/1086642.1086645.
+            runtime.link_function_sections = true;
+            runtime.link_data_sections = true;
             runtime.root_module.addCSourceFile(.{ .file = b.path("src/" ++ part ++ ".c") });
             compiler.addAnonymousImport(object ++ ".o", .{ .root_source_file = runtime.getEmittedBin() });
         }

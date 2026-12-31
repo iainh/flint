@@ -7,6 +7,9 @@
 // The length excludes the terminator. The executable or library owns
 // these objects until unload.
 typedef int64_t Word;
+Word fl_champ_slot(Word hash, Word shift);
+Word fl_champ_at(Word node, Word slot);
+Word fl_champ_put(Word node, Word slot, Word child);
 // Non-positive lengths produce empty arrays. Use new_managed for owned slots.
 Word fl_array_new(Word len, Word initial);
 Word fl_array_new_managed(Word len, Word initial);
@@ -49,6 +52,8 @@ Word fl_field(Word box, Word index);
 Word fl_take_field(Word box, Word index);
 Word fl_copy(Word owner);
 void fl_drop(Word owner);
+Word fl_list_restore(Word prefix, Word suffix);
+Word fl_list_push(Word out, Word items, Word mask);
 // Bit arrays own one immutable byte buffer. Slices borrow the same storage
 // through a new owner and retain their exact bit offset and length.
 typedef struct { const unsigned char *data; Word start, len; } FlBits;
