@@ -129,7 +129,9 @@ FLINT_WORKERS=1 flint run --release -- --self-test
 
 Both commands print `ok=9 cancelled=1 live_statements=0`. The first `--` ends Flint's options. The [driver](examples/lookup/src/main.fl) uses `args.matches` to check for exactly one program argument.
 
-The [lookup prototype](examples/lookup/src/lookup.fl) drives a local C shim ([examples/lookup/c/lookup_shim.c](examples/lookup/c/lookup_shim.c)) that opens a temporary TCP listener on loopback. Each of two owner threads creates its own in-memory SQLite fixture with IDs 1–10. A timer requests cancellation while one query waits inside SQLite. The other nine clients must receive the right names before the driver releases that query. The owner finalizes its statement before reporting cancellation.
+The [lookup example](examples/lookup/src/lookup.fl) starts two `actor.start_native_with_wake` owners inside a task scope. Each opens, uses and closes its own [SQLite connection](examples/lookup/c/connection.c) on one thread. Both notify the same [loopback TCP driver](examples/lookup/c/lookup_shim.c) when results arrive. SQLite is a dependency of the example alone.
+
+A timer requests cancellation while one query waits inside SQLite. The other nine clients must receive the right names before the driver releases that query. The owner finalizes its statement before reporting cancellation. If the driver fails, scope shutdown interrupts the blocked query and joins both owners.
 
 `lookup.exchange` accepts 1–64 integer keys, a zero-based cancellation index and a batch converter that maps keys on `flint/task`. It returns replies in input order, the live statement count, the number of full-queue retries and the time from cancellation to observed finalization in nanoseconds. Invalid indices, missing rows and runtime failures return `Error(Nil)`. This is a test fixture, not a general database server.
 

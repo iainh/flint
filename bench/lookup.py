@@ -27,7 +27,7 @@ def measure(case, project, result):
                parsed=int(fields['parsed']), checked=len(fields['checked']),
                generated=len(fields['generated']), bytes_written=int(fields['bytes_written']))
     if case == 'editor':
-        if (fields['ok'] or 'type mismatch: expected Int, got Bool' not in fields['diagnostic']
+        if (fields['ok'] or "return value of 'bench_error': expected Int, got Bool" not in fields['diagnostic']
                 or row['generated'] or row['link_ms'] or row['bytes_written']):
             raise RuntimeError(f'unexpected diagnostic or publication: {fields}')
         return row

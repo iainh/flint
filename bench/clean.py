@@ -30,6 +30,8 @@ def prepare(project, name):
     if name not in ('hello', 'chain'):
         shutil.copy(EXAMPLES / name / 'flint.toml', project)
         shutil.copytree(EXAMPLES / name / 'src', project / 'src')
+        if (EXAMPLES / name / 'c').is_dir():
+            shutil.copytree(EXAMPLES / name / 'c', project / 'c')
         return
 
     (project / 'flint.toml').write_text(f'name = "{name}"\nversion = "0.1.0"\n')

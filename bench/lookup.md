@@ -1,6 +1,6 @@
 # Concurrent SQLite lookups
 
-With one CPU permit, the [self-test](../examples/lookup/src/main.fl) completed nine lookups while the tenth waited inside SQLite. With the two connections on `flint/actor` native owners, the median time from requesting cancellation to observing the finalized statement was 0.582 ms (p95 0.700 ms) over 20 runs on 1 January 2027. That interval includes the other nine replies. It excludes the initial 1 ms timer, the cancelled reply's trip over TCP and connection shutdown. The process times below include all three.
+With one CPU permit, the [self-test](../examples/lookup/src/main.fl) completed nine lookups while the tenth waited inside SQLite. With the two connections on `flint/actor` native owners, the median time from requesting cancellation to observing the finalized statement was 0.724 ms (p95 0.860 ms) over 20 runs on 1 January 2027. That interval includes the other nine replies. It excludes the initial 1 ms timer, the cancelled reply's trip over TCP and connection shutdown. The process times below include all three.
 
 ## The queue filled without losing a result
 
@@ -16,18 +16,18 @@ Median / p95 in milliseconds, using the development backend. The resident edit a
 
 | Case | Wall | Link | Checked / generated functions | Bytes written | Process through exit |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Empty cache | 225.689 / 233.387 | 90.921 / 99.536 | 23 / 23 | 364,604 | 5.215 / 6.100 |
-| Disk restart | 152.793 / 179.073 | 92.739 / 115.098 | 0 / 0 | 301,147 | 5.042 / 5.677 |
-| Resident edit | 151.214 / 156.372 | 92.350 / 96.125 | 0 / 0 | 301,147 | 5.369 / 5.648 |
-| Editor diagnostic | 28.221 / 33.585 | 0 / 0 | 0 / 0 | 0 | No executable |
+| Empty cache | 458.382 / 493.104 | 232.444 / 258.628 | 651 / 652 | 3,845,721 | 5.793 / 6.650 |
+| Disk restart | 358.645 / 381.622 | 232.283 / 248.871 | 0 / 0 | 2,917,546 | 5.707 / 6.382 |
+| Resident edit | 351.658 / 376.340 | 239.046 / 259.643 | 0 / 0 | 2,917,546 | 5.672 / 6.092 |
+| Editor diagnostic | 39.352 / 45.698 | 0 / 0 | 0 / 0 | 0 | No executable |
 
-Each case parsed one source file. Executables measured 148,552 bytes. GNU time reported peak RSS of 100,114 / 100,140 KiB for clean builds and 100,066 / 100,124 KiB for restarts. The resident sessions peaked at 100,132 KiB for watch and 86,884 KiB for editor, including warm-up.
+Fresh processes parsed two files and resident sessions parsed one. Executables measured 1,177,424 bytes on clean builds and 1,177,408 bytes on rebuilds. GNU time reported peak RSS of 101,644 / 101,684 KiB for clean builds and 101,622 / 101,672 KiB for restarts. The resident sessions peaked at 101,724 KiB for watch and 85,900 KiB for editor, including warm-up.
 
 ## Reproduce the timings
 
 ```sh
 zig build -Doptimize=fast
-python3 bench/lookup.py zig-out/bin/flint --samples 10
+python3 bench/lookup.py zig-out/bin/flint --samples 20
 ```
 
-On 29 December 2026 the orb had two available 2.60 GHz Intel Xeon CPUs, x86-64 Linux 6.1.190+, glibc 2.41, Zig 0.17.1, GCC 14.2, Clang 19.1.7, GNU ld 2.44 and SQLite 3.46.1. The [harness](lookup.py) uses warm filesystem caches, shuffles the four build cases with seed 13 and discards one warm-up per case. A separate copy prints cancellation counters. With ten samples, nearest-rank p95 is the maximum.
+On 1 January 2027 the orb had four available 2.60 GHz Intel Xeon CPUs, x86-64 Linux 6.1.190+, glibc 2.41, Zig 0.17.1, GCC 14.2, Clang 19.1.7, GNU ld 2.44 and SQLite 3.46.1. The [harness](lookup.py) uses warm filesystem caches, shuffles the four build cases with seed 13 and discards one warm-up per case. A separate copy prints cancellation counters. With 20 samples, nearest-rank p95 is the second-highest value.
