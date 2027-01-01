@@ -104,6 +104,7 @@ jobs:
             task_map = @("tests/task_map.c", "src/task_map.c", "src/task_scope.c", "src/pool.c", "src/runtime.c")
             task_scope = @("tests/task_scope.c", "src/task_scope.c", "src/task_race.c", "src/reactor.c", "src/timer_service.c", "src/pool.c", "src/runtime.c")
             actor = @("tests/actor.c", "src/actor.c", "src/channel.c", "src/task_scope.c", "src/pool.c", "src/runtime.c", "src/reactor.c", "src/timer_service.c")
+            native_owner = @("tests/native_owner.c", "src/native_owner.c", "src/actor.c", "src/channel.c", "src/task_scope.c", "src/pool.c", "src/runtime.c", "src/reactor.c", "src/timer_service.c")
             reactor = @("tests/reactor.c", "src/reactor.c")
             timer_service = @("tests/timer_service.c", "src/timer_service.c", "src/reactor.c")
             blocking_pool = @("tests/blocking_pool.c", "src/blocking_pool.c", "src/pool.c", "src/task_scope.c", "src/runtime.c")
@@ -204,13 +205,13 @@ jobs:
       - name: Gleam compatibility
         run: python tests/gleam.py compiler/build/front.exe --front
 
-      - name: Lookup reactor, owner and shim tests
+      - name: Lookup connection and shim tests
         run: |
           # The example declares the runtime's shared poller, src/reactor.c.
           $n = "examples/lookup/c"
           New-Item -ItemType Directory -Force build/c-tests | Out-Null
           clang --target=x86_64-pc-windows-msvc -std=c11 -Wall -Wextra $env:CPPFLAGS "-I$n" `
-            "$n/owner.c" "$n/loopback.c" src/reactor.c "$n/lookup_shim.c" tests/lookup_shim_test.c `
+            "$n/connection.c" "$n/loopback.c" src/reactor.c "$n/lookup_shim.c" tests/lookup_shim_test.c `
             $env:LDFLAGS -lsqlite3 -o build/c-tests/lookup_shim.exe
           if ($LASTEXITCODE) { throw "compile lookup_shim_test" }
           ./build/c-tests/lookup_shim.exe

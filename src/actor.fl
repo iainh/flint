@@ -518,3 +518,511 @@ fn actor_request(box: Mailbox(m), ms: Int, immediate: Bool, item: Option(q)) -> 
 fn actor_post(box: Mailbox(m), reply: channel.Reply(r), item: Option(q)) -> Result(Nil, SubmitError(q)) {}
 @no_suspend
 fn actor_take(wait: channel.Awaiter(r)) -> Result(r, TicketTryError) {}
+
+// ---- Native owners -------------------------------------------------------
+//
+// A native owner is a dedicated OS thread for thread-affine C state, such
+// as a SQLite connection. Its `setup` callback opens the resources, then
+// enters `dispatch_loop`, which answers requests one at a time in arrival
+// order. The first dispatch entry makes the owner live and hands its join
+// to the scope. When the scope body returns, the scope stops admission,
+// marks pending requests cancelled, calls any registered interrupt and
+// joins the thread before it drops unread completions.
+
+/// A shareable handle to a live owner. Submitting, collecting and
+/// cancelling never wait. Once the scope has joined the owner they return
+/// `NativeOwnerStopped`, `TryReceiveClosed` or do nothing.
+pub opaque type NativeOwner(req, rep, err) { RawNativeOwner(Int) }
+
+/// The owner thread's request loop, lent to `setup` as its second argument.
+/// It cannot be returned, stored, sent or captured by another thread.
+@scoped
+pub opaque type NativeLoop(req, rep, err) { RawNativeLoop(Int) }
+
+/// The current request's cancellation flag, lent to the dispatch handler.
+@scoped
+pub opaque type RequestCancel { RawRequestCancel(Int) }
+
+/// One request of one owner. Ids from another owner never match.
+pub opaque type RequestId { RequestId(Int, Int) }
+
+/// A borrowed wake descriptor that `with_wake` lends to its body. Owners
+/// started with it signal the descriptor after each completion.
+@scoped
+pub opaque type WakeTarget { RawWakeTarget(Int) }
+
+/// A reviewed, thread-safe C function `void (*)(void *)` and its context,
+/// lent by `with_interrupt`. Shutdown may call it once from another thread.
+@scoped
+pub opaque type NativeInterrupt { RawNativeInterrupt(Int, Int) }
+
+/// How `setup` ended. Before the first dispatch entry, `NativeSetupFailed(e)`
+/// and `NativeTeardownFailed(.., Some(e))` become `InitFailed(e)`; the other
+/// exits become `SetupDidNotDispatch`. Every report reaches the scope.
+pub type NativeExit(err) {
+  NativeExitedOk
+  NativeSetupFailed(err)
+  NativeTeardownFailed(
+    first_report: task.TeardownReport,
+    more_reports: List(task.TeardownReport),
+    cause: Option(err),
+  )
+}
+
+/// What the dispatch handler did with one request. `DispatchInterrupted`
+/// means it observed cancellation or shutdown and produced no reply.
+pub type DispatchOutcome(rep, err) {
+  DispatchCompleted(rep)
+  DispatchInterrupted
+  DispatchFailed(err)
+}
+
+/// One collected reply, tagged with the id `try_submit_native` returned.
+pub type Completion(rep, err) {
+  Completion(id: RequestId, outcome: DispatchOutcome(rep, err))
+}
+
+/// A rejected submission returns ownership of the request.
+pub type NativeSubmitError(req) {
+  NativeQueueFull(req)
+  NativeOwnerStopped(req)
+}
+
+type NativeStart(a, q, p, e) { NativeStart(a, NativeLoop(q, p, e)) }
+type NativeJob(q) { NativeJob(Int, q) }
+
+/// Start an owner thread in the current `task.scope` and wait until `setup`
+/// enters `dispatch_loop`. `capacity` bounds queued, active and unread
+/// requests together: a completion keeps its slot until `take_completed`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn double(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) {
+///   actor.DispatchCompleted(n * 2)
+/// }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, double)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Int, Nil)) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// let assert Ok(actor.DispatchCompleted(42)) = task.scope(fn(s) {
+///   let assert Ok(owner) = actor.start_native(Nil, capacity: 1, setup: setup, in: s)
+///   let assert Ok(_) = actor.try_submit_native(to: owner, request: 21)
+///   wait(owner)
+/// })
+/// ```
+pub fn start_native(
+  init_arg: a,
+  capacity capacity: Int,
+  setup setup: @native_only @no_suspend fn(a, NativeLoop(q, p, e)) -> NativeExit(e),
+  in scope: task.Scope,
+) -> Result(NativeOwner(q, p, e), StartError(e)) {
+  native_launch(scope, fn(start: NativeStart(a, q, p, e)) {
+    let NativeStart(arg, loop) = start
+    setup(arg, loop)
+  }, Some(init_arg), capacity, -1)
+}
+
+/// Like `start_native`, but each completion also signals the borrowed
+/// wake descriptor, so an event loop can collect replies without polling.
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn same(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) { actor.DispatchCompleted(n) }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, same)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Int, Nil)) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// let assert Ok(actor.DispatchCompleted(7)) = actor.with_wake(-1, fn(wake) {
+///   task.scope(fn(s) {
+///     let assert Ok(owner) = actor.start_native_with_wake(Nil, capacity: 1, wake: wake, setup: setup, in: s)
+///     let assert Ok(_) = actor.try_submit_native(to: owner, request: 7)
+///     wait(owner)
+///   })
+/// })
+/// ```
+pub fn start_native_with_wake(
+  init_arg: a,
+  capacity capacity: Int,
+  @borrow wake wake: WakeTarget,
+  setup setup: @native_only @no_suspend fn(a, NativeLoop(q, p, e)) -> NativeExit(e),
+  in scope: task.Scope,
+) -> Result(NativeOwner(q, p, e), StartError(e)) {
+  native_launch(scope, fn(start: NativeStart(a, q, p, e)) {
+    let NativeStart(arg, loop) = start
+    setup(arg, loop)
+  }, Some(init_arg), capacity, wake_descriptor(wake))
+}
+
+/// Lend a wake descriptor, such as an event loop's eventfd, to `body`. The
+/// descriptor must stay open until `body` returns; any scope inside `body`
+/// joins its owners first.
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn same(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) { actor.DispatchCompleted(n) }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, same)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Int, Nil)) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// let assert Ok(actor.DispatchCompleted(7)) = actor.with_wake(-1, fn(wake) {
+///   task.scope(fn(s) {
+///     let assert Ok(owner) = actor.start_native_with_wake(Nil, capacity: 1, wake: wake, setup: setup, in: s)
+///     let assert Ok(_) = actor.try_submit_native(to: owner, request: 7)
+///     wait(owner)
+///   })
+/// })
+/// ```
+@native_only
+pub fn with_wake(descriptor: Int, @noescape body: @native_only fn(WakeTarget) -> a) -> a {
+  body(RawWakeTarget(descriptor))
+}
+
+/// Lend a reviewed C interrupt to `body`. `function` is the address of a
+/// thread-safe `void (*)(void *)` that makes active C work return, such as
+/// opening a gate; `context` must outlive `body`. Zero means no interrupt.
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn same(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) { actor.DispatchCompleted(n) }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   // Zero registers no interrupt; real code passes a C function and context.
+///   use interrupt <- actor.with_interrupt(0, 0)
+///   actor.dispatch_loop_with_interrupt(loop, interrupt, same)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Int, Nil)) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// let assert Ok(actor.DispatchCompleted(7)) = task.scope(fn(s) {
+///   let assert Ok(owner) = actor.start_native(Nil, capacity: 1, setup: setup, in: s)
+///   let assert Ok(_) = actor.try_submit_native(to: owner, request: 7)
+///   wait(owner)
+/// })
+/// ```
+@native_only @no_suspend
+pub fn with_interrupt(function: Int, context: Int, @noescape body: @native_only @no_suspend fn(NativeInterrupt) -> a) -> a {
+  body(RawNativeInterrupt(function, context))
+}
+
+/// Serve requests until the scope stops the owner. Only the first call on
+/// a loop dispatches; a repeated call returns at once.
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn same(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) { actor.DispatchCompleted(n) }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, same)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Int, Nil)) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// let assert Ok(actor.DispatchCompleted(7)) = task.scope(fn(s) {
+///   let assert Ok(owner) = actor.start_native(Nil, capacity: 1, setup: setup, in: s)
+///   let assert Ok(_) = actor.try_submit_native(to: owner, request: 7)
+///   wait(owner)
+/// })
+/// ```
+@native_only @no_suspend
+pub fn dispatch_loop(
+  @borrow loop: NativeLoop(q, p, e),
+  @noescape handler: @native_only @no_suspend fn(q, RequestCancel) -> DispatchOutcome(p, e),
+) -> Nil {
+  case native_enter(loop, 0, 0) {
+    True -> serve_native(loop, handler)
+    False -> Nil
+  }
+}
+
+/// Like `dispatch_loop`, but register `interrupt` before the owner becomes
+/// live. Shutdown calls it at most once; cancelling one request never does.
+/// This returns only after any interrupt call in progress has returned.
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn same(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) { actor.DispatchCompleted(n) }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   // Zero registers no interrupt; real code passes a C function and context.
+///   use interrupt <- actor.with_interrupt(0, 0)
+///   actor.dispatch_loop_with_interrupt(loop, interrupt, same)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Int, Nil)) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// let assert Ok(actor.DispatchCompleted(7)) = task.scope(fn(s) {
+///   let assert Ok(owner) = actor.start_native(Nil, capacity: 1, setup: setup, in: s)
+///   let assert Ok(_) = actor.try_submit_native(to: owner, request: 7)
+///   wait(owner)
+/// })
+/// ```
+@native_only @no_suspend
+pub fn dispatch_loop_with_interrupt(
+  @borrow loop: NativeLoop(q, p, e),
+  @borrow interrupt: NativeInterrupt,
+  @noescape handler: @native_only @no_suspend fn(q, RequestCancel) -> DispatchOutcome(p, e),
+) -> Nil {
+  case native_enter(loop, interrupt_function(interrupt), interrupt_context(interrupt)) {
+    True -> serve_native(loop, handler)
+    False -> Nil
+  }
+}
+
+@native_only @no_suspend
+fn serve_native(
+  @borrow loop: NativeLoop(q, p, e),
+  @noescape handler: @native_only @no_suspend fn(q, RequestCancel) -> DispatchOutcome(p, e),
+) -> Nil {
+  case native_next(loop) {
+    Some(NativeJob(flag, req)) -> {
+      native_complete(loop, handler(req, RawRequestCancel(flag)))
+      serve_native(loop, handler)
+    }
+    None -> native_leave(loop)
+  }
+}
+
+/// Queue a request. The returned id names it in its `Completion`.
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn same(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) { actor.DispatchCompleted(n) }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, same)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Int, Nil)) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// // The unread completion still holds the only slot.
+/// let assert Ok(True) = task.scope(fn(s) {
+///   let assert Ok(owner) = actor.start_native(Nil, capacity: 1, setup: setup, in: s)
+///   let assert Ok(_) = actor.try_submit_native(to: owner, request: 1)
+///   let assert actor.DispatchCompleted(1) = wait(owner)
+///   let assert Ok(_) = actor.try_submit_native(to: owner, request: 2)
+///   let full = case actor.try_submit_native(to: owner, request: 3) {
+///     Error(actor.NativeQueueFull(3)) -> True
+///     _ -> False
+///   }
+///   full && wait(owner) == actor.DispatchCompleted(2)
+/// })
+/// ```
+@no_suspend
+pub fn try_submit_native(to owner: NativeOwner(q, p, e), request req: q) -> Result(RequestId, NativeSubmitError(q)) {
+  native_submit(owner, Some(req))
+}
+
+/// Take the oldest completion. Taking it frees its capacity slot.
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn same(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) { actor.DispatchCompleted(n) }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, same)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Int, Nil)) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// let assert Ok(actor.DispatchCompleted(7)) = task.scope(fn(s) {
+///   let assert Ok(owner) = actor.start_native(Nil, capacity: 1, setup: setup, in: s)
+///   let assert Ok(_) = actor.try_submit_native(to: owner, request: 7)
+///   wait(owner)
+/// })
+/// ```
+@no_suspend
+pub fn take_completed(from owner: NativeOwner(q, p, e)) -> Result(Completion(p, e), channel.TryReceiveError) {
+  native_take(owner)
+}
+
+/// Mark a queued or active request cancelled. A queued one completes as
+/// `DispatchInterrupted` without running; an active handler can poll
+/// `is_request_cancelled`. A finished request or a foreign id is ignored.
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn spin(n: Int, @borrow cancel: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.is_request_cancelled(cancel) {
+///     True -> actor.DispatchInterrupted
+///     False -> spin(n, cancel)
+///   }
+/// }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, spin)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Int, Nil)) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// let assert Ok(actor.DispatchInterrupted) = task.scope(fn(s) {
+///   let assert Ok(owner) = actor.start_native(Nil, capacity: 1, setup: setup, in: s)
+///   let assert Ok(id) = actor.try_submit_native(to: owner, request: 1)
+///   actor.cancel_native_request(on: owner, id: id)
+///   wait(owner)
+/// })
+/// ```
+@no_suspend
+pub fn cancel_native_request(on owner: NativeOwner(q, p, e), id id: RequestId) -> Nil {
+  native_cancel(owner, id)
+}
+
+/// Whether the caller cancelled the current request or the scope is
+/// stopping the owner. Poll it between slices of long C work.
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn spin(n: Int, @borrow cancel: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.is_request_cancelled(cancel) {
+///     True -> actor.DispatchInterrupted
+///     False -> spin(n, cancel)
+///   }
+/// }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, spin)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Int, Nil)) -> actor.DispatchOutcome(Int, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// let assert Ok(actor.DispatchInterrupted) = task.scope(fn(s) {
+///   let assert Ok(owner) = actor.start_native(Nil, capacity: 1, setup: setup, in: s)
+///   let assert Ok(id) = actor.try_submit_native(to: owner, request: 1)
+///   actor.cancel_native_request(on: owner, id: id)
+///   wait(owner)
+/// })
+/// ```
+@native_only @no_suspend
+pub fn is_request_cancelled(@borrow cancel: RequestCancel) -> Bool {
+  native_cancelled(cancel)
+}
+
+/// The address of the request's atomic `int` flag, for C code such as a
+/// `sqlite3_progress_handler` to poll while the handler runs.
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn flagged(_: Int, cancel: actor.RequestCancel) -> actor.DispatchOutcome(Bool, Nil) {
+///   actor.DispatchCompleted(actor.request_cancel_address(cancel) != 0)
+/// }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Bool, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, flagged)
+///   actor.NativeExitedOk
+/// }
+/// @native_only @no_suspend
+/// fn wait(owner: actor.NativeOwner(Int, Bool, Nil)) -> actor.DispatchOutcome(Bool, Nil) {
+///   case actor.take_completed(from: owner) {
+///     Ok(actor.Completion(_, outcome)) -> outcome
+///     Error(_) -> wait(owner)
+///   }
+/// }
+/// let assert Ok(actor.DispatchCompleted(True)) = task.scope(fn(s) {
+///   let assert Ok(owner) = actor.start_native(Nil, capacity: 1, setup: setup, in: s)
+///   let assert Ok(_) = actor.try_submit_native(to: owner, request: 0)
+///   wait(owner)
+/// })
+/// ```
+@native_only @no_suspend
+pub fn request_cancel_address(@borrow cancel: RequestCancel) -> Int {
+  let RawRequestCancel(address) = cancel
+  address
+}
+
+// A scalar result copies the bits out of a loan.
+@no_suspend
+fn wake_descriptor(@borrow wake: WakeTarget) -> Int { let RawWakeTarget(descriptor) = wake descriptor }
+@native_only @no_suspend
+fn interrupt_function(@borrow interrupt: NativeInterrupt) -> Int { let RawNativeInterrupt(function, _) = interrupt function }
+@native_only @no_suspend
+fn interrupt_context(@borrow interrupt: NativeInterrupt) -> Int { let RawNativeInterrupt(_, context) = interrupt context }
+
+// The loan parameters below are @borrow for the checker only; as for any
+// call, the runtime receives and releases its own references.
+fn native_launch(owner: task.Scope, run: @native_only @no_suspend fn(NativeStart(a, q, p, e)) -> NativeExit(e), init: Option(a), capacity: Int, wake: Int) -> Result(NativeOwner(q, p, e), StartError(e)) {}
+@native_only @no_suspend
+fn native_enter(@borrow loop: NativeLoop(q, p, e), interrupt: Int, context: Int) -> Bool {}
+@native_only @no_suspend
+fn native_next(@borrow loop: NativeLoop(q, p, e)) -> Option(NativeJob(q)) {}
+@native_only @no_suspend
+fn native_complete(@borrow loop: NativeLoop(q, p, e), outcome: DispatchOutcome(p, e)) -> Nil {}
+@native_only @no_suspend
+fn native_leave(@borrow loop: NativeLoop(q, p, e)) -> Nil {}
+@no_suspend
+fn native_submit(owner: NativeOwner(q, p, e), item: Option(q)) -> Result(RequestId, NativeSubmitError(q)) {}
+@no_suspend
+fn native_take(owner: NativeOwner(q, p, e)) -> Result(Completion(p, e), channel.TryReceiveError) {}
+@no_suspend
+fn native_cancel(owner: NativeOwner(q, p, e), id: RequestId) -> Nil {}
+@native_only @no_suspend
+fn native_cancelled(@borrow cancel: RequestCancel) -> Bool {}

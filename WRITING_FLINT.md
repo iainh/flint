@@ -1834,6 +1834,16 @@ fn read_total(total: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) {
 
 `call` uses one millisecond deadline for queue admission and the reply. A timeout does not retract an admitted request or undo its effects. `try_call` checks queue space once but can still suspend waiting for the reply. For a callback marked `@no_suspend`, use `actor.submit(to: till, request: Nil)`: success returns a `Ticket` without waiting. Outside that callback, use `actor.await_ticket(ticket, within: 1000)` or probe with `actor.try_take(ticket)`. A pending probe leaves the claim available. All ticket aliases share one claim: taking the reply consumes it, and a wait timeout or `cancel_ticket` retires it for every alias without cancelling the request. Ticket waits return `channel.ReplyError`, not `actor.CallError`.
 
+### Keep a C connection on its own thread
+
+Some C libraries, such as SQLite, expect one thread to open, use and close each connection. A native owner gives that connection a dedicated OS thread inside the scope. `actor.start_native(path, capacity: 1, setup: connection, in: s)` starts the thread and runs `connection(path, loop)` there. The setup callback opens the connection, calls `actor.dispatch_loop(loop, handler)` and closes the connection after the loop returns. Both callbacks are `@native_only @no_suspend`: they may block in C but never suspend a Flint task.
+
+The owner becomes live when setup first enters the loop. If setup returns before then, `start_native` returns `Error(actor.InitFailed(e))` or another `StartError`. After that, the scope reports a failed setup or close at join. Return `actor.NativeTeardownFailed(report, [], None)` when a close fails so the scope records the library's numeric code.
+
+Submitting, collecting and cancelling never wait. `actor.try_submit_native(to: owner, request: q)` returns a `RequestId` or gives the request back with `NativeQueueFull` or `NativeOwnerStopped`. The capacity includes completions you have not collected with `actor.take_completed`, so read replies before submitting more. `actor.cancel_native_request` sets a flag that the handler reads through its `RequestCancel`. A cancelled request that is still queued completes as `DispatchInterrupted` without running.
+
+Cancellation can’t make C return from a blocking call. For that, register a reviewed interrupt with `actor.with_interrupt(function, context, fn(i) { actor.dispatch_loop_with_interrupt(loop, i, handler) })`. The scope calls it at most once, from another thread, when it stops the owner. To collect replies from an event loop, lend its wake descriptor with `actor.with_wake(fd, fn(wake) { ... })` and start owners with `actor.start_native_with_wake`. The loop, cancellation flag, wake target and interrupt are loans: Flint rejects code that returns, stores or sends them, or captures them in another thread. [examples/lookup](examples/lookup/src/lookup.fl) runs two SQLite owners this way.
+
 ## C interoperability
 
 The cinema charges $8 for films that start before 5 p.m. and $12 for later shows. The ticket desk already has a C function that picks the price. Let’s call it from Flint.

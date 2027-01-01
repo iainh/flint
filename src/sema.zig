@@ -1010,7 +1010,7 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // Every fl_<word>_ prefix that a runtime object or generated adapter
     // defines. The test below checks this list against the C sources.
     var runtime = false;
-    inline for (m.runtime_modules ++ .{ "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "exit", "external", "field", "float", "frame", "group", "host", "int", "invoke", "list", "lookup", "loop", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "take", "task", "to", "valid", "writer" }) |reserved| {
+    inline for (m.runtime_modules ++ .{ "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "exit", "external", "field", "float", "frame", "group", "host", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "take", "task", "to", "valid", "writer" }) |reserved| {
         if (eq(mod, reserved)) runtime = true;
     }
     // Reserve the leading 0 for hex paths and the first underscore for the
@@ -1303,6 +1303,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     if (eq(name, "array_new") and m.managed(sig.params[1])) break :blk_array "fl_array_new_managed";
                     break :blk_array try std.fmt.allocPrint(a, "fl_{s}", .{name});
                 } else if (eq(mod.path, "<flint/actor>")) blk_actor: {
+                    // Hex instance prefixes never spell native_ (n, t, i and v aren't hex digits).
+                    if (std.mem.find(u8, f.name, "native_")) |at| break :blk_actor try std.fmt.allocPrint(a, "fl_{s}", .{f.name[at..]});
                     if (std.mem.endsWith(u8, f.name, "_actor_launch") or std.mem.endsWith(u8, f.name, "_actor_serve")) break :blk_actor "fl_actor_launch";
                     if (std.mem.endsWith(u8, f.name, "_actor_request")) break :blk_actor "fl_actor_request";
                     if (std.mem.endsWith(u8, f.name, "_actor_post")) break :blk_actor "fl_actor_post";
@@ -1580,7 +1582,7 @@ test "user modules never take a runtime symbol" {
     defer arena.deinit();
     const a = arena.allocator();
     // src/int.fl defining random must not become rt.h's fl_int_random.
-    inline for (.{ "rt.h", "host.h", "pool.h", "task_failure.h", "runtime.c", "bytes.c", "bit_array.c", "string.c", "fs_posix.c", "fs_win.c", "path.c", "process_posix.c", "process_win.c", "batch.c", "pool.c", "task_map.c", "task_scope.c", "actor.c", "actor.h", "channel.c", "channel.h", "reactor.h", "reactor.c", "timer_service.h", "timer_service.c", "task_race.c", "blocking_pool.h", "blocking_pool.c", "host.c", "pal_thread.h", "win_text.h" }) |file| {
+    inline for (.{ "rt.h", "host.h", "pool.h", "task_failure.h", "runtime.c", "bytes.c", "bit_array.c", "string.c", "fs_posix.c", "fs_win.c", "path.c", "process_posix.c", "process_win.c", "batch.c", "pool.c", "task_map.c", "task_scope.c", "actor.c", "actor.h", "native_owner.c", "native_owner.h", "channel.c", "channel.h", "reactor.h", "reactor.c", "timer_service.h", "timer_service.c", "task_race.c", "blocking_pool.h", "blocking_pool.c", "host.c", "pal_thread.h", "win_text.h" }) |file| {
         const text: Str = @embedFile(file);
         var i: usize = 0;
         while (std.mem.findPos(u8, text, i, "fl_")) |start| {

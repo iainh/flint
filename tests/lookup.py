@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 compiler = Path(sys.argv[1]).resolve()
 example = Path(__file__).resolve().parents[1] / 'examples/lookup'
@@ -67,6 +68,37 @@ import lookup
   }
 }''')
             run('run', *flags)
+        # The held owner is parked inside gate() in both cases below. Leaving
+        # the scope must interrupt it and join both owners well inside the
+        # driver's 10 s stall guard, with every statement finalized.
+        main.write_text('''import flint/option.{None}
+import flint/task
+import lookup
+@native_only pub fn main() {
+  let calls = task.map([0], fn(x) { x })
+  assert case calls, lookup.exchange([0, 1, 2], 0, fn(keys) {
+    case keys {
+      [_] -> task.map(keys, fn(x) { x + 1 })
+      _ -> Error(task.TaskFailure(None, []))
+    }
+  }) {
+    Ok(_), Error(_) -> True
+    _, _ -> False
+  }
+}''')
+        run('build', *flags)
+        for env in ({}, {'LOOKUP_INJECT': 'gate'}):
+            start = time.monotonic()
+            result = subprocess.run([project / 'build/lookup'], cwd=project, text=True, capture_output=True,
+                                    env=dict(os.environ, FLINT_WORKERS='1', **env), timeout=30)
+            assert result.returncode == 0, result
+            assert time.monotonic() - start < 5, (env, time.monotonic() - start)
+        main.write_text(original)
+        run('build', *flags)
+        result = subprocess.run([project / 'build/lookup', '--self-test'], cwd=project, text=True,
+                                capture_output=True, env=dict(os.environ, FLINT_WORKERS='1', LOOKUP_INJECT='gate'),
+                                timeout=30)
+        assert result.returncode == 1 and 'lookup failed' in result.stderr, result
     for before, after, message in (
         ('@native_only\npub fn main', 'pub fn main', '@native_only'),
         ('@no_suspend\nfn user_id', 'pub fn user_id', 'may suspend'),

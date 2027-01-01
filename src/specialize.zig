@@ -2361,7 +2361,16 @@ const Instance = struct {
         // DESIGN §18: a channel, reply, select or mailbox payload crosses threads.
         const channel = eq(path, "<flint/channel>") or eq(path, "<flint/select>");
         const channel_value = channel and std.mem.startsWith(u8, target.decl.name, "chan_") and std.mem.endsWith(u8, target.decl.name, "_value");
-        if (channel_value or (m.actorPrimitive(path, target.decl.name) and !launch and !eq(target.decl.name, "actor_take"))) {
+        // DESIGN §18: an owner thread receives init and exchanges q, p and e.
+        // Only native_launch introduces them; the other primitives reuse them.
+        if (actor and eq(target.decl.name, "native_launch")) {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(c.a);
+            try c.transferable(inst.caller, sig.args[2], &seen);
+            try c.transferable(inst.caller, sig.result(), &seen);
+        }
+        const mailbox = std.mem.startsWith(u8, target.decl.name, "actor_") and !eq(target.decl.name, "actor_take");
+        if (channel_value or (m.actorPrimitive(path, target.decl.name) and !launch and mailbox)) {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(c.a);
             // Report the user's call of the public wrapper, not its body.

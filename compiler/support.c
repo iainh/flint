@@ -17,6 +17,11 @@ Word fl_actor_launch_run(Word owner, Word run, Word initial, Word capacity, Word
     return fl_actor_launch(owner, run, initial, capacity, max_waiters, invoke);
 }
 
+Word fl_native_launch(Word scope, Word run, Word init, Word capacity, Word wake, Word (*apply)(Word, Word));
+Word fl_native_launch_run(Word scope, Word run, Word init, Word capacity, Word wake) {
+    return fl_native_launch(scope, run, init, capacity, wake, invoke);
+}
+
 Word fl_task_map_run(Word items, Word callback, Word limit, Word (*apply)(Word, Word),
                      Word fallible, Word input_managed, Word output_managed, Word error_managed);
 

@@ -440,6 +440,178 @@ fn bad_reply(n: Int, req: Int) -> a.CallNext(Int, fn(Int) -> Int, Nil) { a.Reply
 ''')
                 self.compare(reject=reason)
 
+    def test_native_owner(self):
+        # Hold parks its handler until its own request is cancelled, so
+        # active, queued and shutdown cancellation are deterministic.
+        self.main.write_text('''import flint/actor as a
+import flint/channel
+import flint/io
+import flint/int
+import flint/option.{None, Some}
+import flint/task
+
+// Requests: Hold waits until its own cancellation flag is set.
+type Req { Double(Int) Hold Fail }
+
+@native_only @no_suspend
+fn hold(cancel: a.RequestCancel) -> Nil {
+  case a.is_request_cancelled(cancel) { True -> Nil False -> hold(cancel) }
+}
+
+@native_only @no_suspend
+fn serve(entered: channel.Sender(Int), req: Req, cancel: a.RequestCancel) -> a.DispatchOutcome(String, String) {
+  case req {
+    Double(n) -> a.DispatchCompleted(int.to_string(n * 2))
+    Fail -> a.DispatchFailed("fail")
+    Hold -> {
+      let _ = channel.try_send(entered, 1)
+      hold(cancel)
+      a.DispatchCompleted("observed")
+    }
+  }
+}
+
+@native_only @no_suspend
+fn setup(entered: channel.Sender(Int), loop: a.NativeLoop(Req, String, String)) -> a.NativeExit(String) {
+  use interrupt <- a.with_interrupt(0, 0)
+  a.dispatch_loop_with_interrupt(loop, interrupt, fn(req, cancel) { serve(entered, req, cancel) })
+  // A second entry on the same loop does nothing.
+  a.dispatch_loop(loop, fn(req, cancel) { serve(entered, req, cancel) })
+  a.NativeExitedOk
+}
+
+@native_only @no_suspend
+fn next(owner: a.NativeOwner(Req, String, String)) -> a.Completion(String, String) {
+  case a.take_completed(from: owner) {
+    Ok(done) -> done
+    Error(channel.TryReceiveEmpty) -> next(owner)
+    Error(channel.TryReceiveClosed) -> panic as "closed"
+  }
+}
+
+fn show(c: a.Completion(String, String)) -> String {
+  let a.Completion(_, outcome) = c
+  case outcome {
+    a.DispatchCompleted(text) -> text
+    a.DispatchInterrupted -> "interrupted"
+    a.DispatchFailed(e) -> "failed " <> e
+  }
+}
+
+@native_only @no_suspend
+fn early(kind: Int, loop: a.NativeLoop(Int, Int, String)) -> a.NativeExit(String) {
+  case kind {
+    0 -> a.NativeSetupFailed("no db")
+    1 -> a.NativeExitedOk
+    _ -> {
+      a.dispatch_loop(loop, fn(n, _) { a.DispatchCompleted(n) })
+      a.NativeTeardownFailed(task.TeardownReport(99, "db", "close", "sqlite", 5), [task.TeardownReport(99, "db", "close", "sqlite", 5)], None)
+    }
+  }
+}
+
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 4)
+  let result = task.scope(fn(s) {
+    let assert Error(a.InvalidMailboxConfig(0, 0)) = a.start_native(tx, capacity: 0, setup: setup, in: s)
+    let assert Ok(owner) = a.start_native(tx, capacity: 2, setup: setup, in: s)
+    let assert Ok(first) = a.try_submit_native(to: owner, request: Double(21))
+    let done = next(owner)
+    let a.Completion(id, _) = done
+    assert id == first
+    io.println(show(done))
+    let assert Ok(held) = a.try_submit_native(to: owner, request: Hold)
+    let assert Ok(1) = channel.receive(rx)
+    let assert Ok(queued) = a.try_submit_native(to: owner, request: Double(1))
+    assert a.try_submit_native(to: owner, request: Fail) == Error(a.NativeQueueFull(Fail))
+    a.cancel_native_request(on: owner, id: first)
+    a.cancel_native_request(on: owner, id: queued)
+    a.cancel_native_request(on: owner, id: held)
+    let c1 = next(owner)
+    let c2 = next(owner)
+    let a.Completion(id1, _) = c1
+    let a.Completion(id2, _) = c2
+    assert id1 == held
+    assert id2 == queued
+    io.println(show(c1) <> " " <> show(c2))
+    let assert Ok(_) = a.try_submit_native(to: owner, request: Fail)
+    io.println(show(next(owner)))
+    // Shutdown cancels the active handler and drops the queued request.
+    let assert Ok(_) = a.try_submit_native(to: owner, request: Hold)
+    let assert Ok(1) = channel.receive(rx)
+    let assert Ok(_) = a.try_submit_native(to: owner, request: Double(3))
+    owner
+  })
+  let assert Ok(owner) = result
+  assert a.try_submit_native(to: owner, request: Fail) == Error(a.NativeOwnerStopped(Fail))
+  assert a.take_completed(from: owner) == Error(channel.TryReceiveClosed)
+  let early = task.scope(fn(s) {
+    let assert Error(a.InitFailed("no db")) = a.start_native(0, capacity: 1, setup: early, in: s)
+    let assert Error(a.SetupDidNotDispatch) = a.start_native(1, capacity: 1, setup: early, in: s)
+    let assert Ok(_) = a.start_native(2, capacity: 1, setup: early, in: s)
+    Nil
+  })
+  // A borrowed wake target reaches owners only inside its provider.
+  let woken = a.with_wake(-1, fn(w) {
+    task.scope(fn(s) {
+      let assert Ok(owner) = a.start_native_with_wake(tx, capacity: 1, wake: w, setup: setup, in: s)
+      let assert Ok(_) = a.try_submit_native(to: owner, request: Double(4))
+      show(next(owner))
+    })
+  })
+  assert woken == Ok("8")
+  case early {
+    Error(task.TaskFailure(None, [task.TeardownReport(i, r, op, d, code), task.TeardownReport(j, _, _, _, _)])) ->
+      io.println("teardown " <> int.to_string(i) <> " " <> int.to_string(j) <> " " <> r <> "." <> op <> " " <> d <> " " <> int.to_string(code))
+    _ -> io.println("unexpected")
+  }
+}
+''')
+        self.compare('42\nobserved interrupted\nfailed fail\nteardown 2 2 db.close sqlite 5\n')
+
+    def test_native_owner_contracts(self):
+        for extra, statement, reason in [
+            ('', 'let launch = a.start_native let _ = launch(1, 1, setup, s)', 'direct|scope'),
+            ('', 'let other = s let _ = a.start_native(1, capacity: 1, setup: setup, in: other)', 'escape|alias|right|scope'),
+            ('', 'let _ = task.scope(fn(inner) { a.start_native(1, capacity: 1, setup: setup, in: s) })', 'capture|scope'),
+            ('', 'let _ = a.with_wake(3, fn(w) { a.start_native_with_wake(1, capacity: 1, wake: w, setup: setup, in: s) })', 'capture|scope'),
+            ('', 'let _ = a.start_native(1, capacity: 1, setup: fn(n, loop) { let _ = sel a.dispatch_loop(loop, fn(x, _) { a.DispatchCompleted(x + n) }) a.NativeExitedOk }, in: s)', 'shareable|capture'),
+            ('@native_only fn sus(n: Int, loop: a.NativeLoop(Int, Int, Nil)) -> a.NativeExit(Nil) { task.yield() a.NativeExitedOk }', 'let _ = a.start_native(1, capacity: 1, setup: sus, in: s)', 'suspend'),
+            ('@native_only @no_suspend fn hsus(n: Int, loop: a.NativeLoop(Int, Int, Nil)) -> a.NativeExit(Nil) { a.dispatch_loop(loop, fn(x, _) { task.yield() a.DispatchCompleted(x) }) a.NativeExitedOk }', 'let _ = a.start_native(1, capacity: 1, setup: hsus, in: s)', 'suspend'),
+            ('', 'let _ = a.start_native(sel, capacity: 1, setup: fn(_, loop) { a.dispatch_loop(loop, fn(x, _) { a.DispatchCompleted(x) }) a.NativeExitedOk }, in: s)', 'shareable|transfer'),
+            ('@native_only @no_suspend fn fsetup(n: Int, loop: a.NativeLoop(fn(Int) -> Int, Int, Nil)) -> a.NativeExit(Nil) { a.NativeExitedOk }', 'let _ = a.start_native(1, capacity: 1, setup: fsetup, in: s)', 'shareable|transfer'),
+            ('fn leak(loop: a.NativeLoop(Int, Int, Nil)) -> a.NativeLoop(Int, Int, Nil) { loop }', '', 'escape'),
+            ('@native_only @no_suspend fn send_loop(tx: channel.Sender(a.NativeLoop(Int, Int, Nil)), loop: a.NativeLoop(Int, Int, Nil)) -> a.NativeExit(Nil) { let _ = channel.try_send(tx, loop) a.NativeExitedOk }', 'let assert Ok(#(tx, _)) = channel.bounded(capacity: 1) let _ = a.start_native(tx, capacity: 1, setup: send_loop, in: s)', 'escape|shareable'),
+            ('@native_only @no_suspend fn keep(x: Int, c: a.RequestCancel) -> a.DispatchOutcome(a.RequestCancel, Nil) { a.DispatchCompleted(c) }', '', 'escape'),
+            ('@native_only fn later(c: a.RequestCancel) -> @native_only fn() -> Bool { fn() { a.is_request_cancelled(c) } }', '', 'escape'),
+            ('', 'let _ = a.with_wake(3, fn(w) { w })', 'escape'),
+            ('', 'let _ = a.with_wake(3, fn(w) { task.scope(fn(inner) { a.start_native_with_wake(1, capacity: 1, wake: w, setup: fn(n, loop) { let _ = w a.NativeExitedOk }, in: inner) }) })', 'shareable|capture|escape'),
+            ('', 'let _ = a.with_wake(3, fn(w) { task.scope(fn(inner) { a.start_native(w, capacity: 1, setup: fn(_, loop) { a.NativeExitedOk }, in: inner) }) })', 'escape|shareable'),
+            ('', 'let _ = a.with_wake(3, fn(w) { task.scope(fn(inner) { let h = task.start(inner, fn() { let _ = w 1 }) task.await(h) }) })', 'shareable|capture'),
+            ('@native_only @no_suspend fn irq() -> a.NativeInterrupt { a.with_interrupt(0, 0, fn(i) { i }) }', '', 'escape'),
+        ]:
+            with self.subTest(statement=extra or statement):
+                self.main.write_text('''import flint/actor as a
+import flint/channel
+import flint/select
+import flint/task
+@native_only @no_suspend
+fn setup(n: Int, loop: a.NativeLoop(Int, Int, Nil)) -> a.NativeExit(Nil) {
+  a.dispatch_loop(loop, fn(x, _) { a.DispatchCompleted(x + n) })
+  a.NativeExitedOk
+}
+''' + extra + '''
+@native_only pub fn main() -> Nil {
+  let _ = task.scope(fn(s) {
+    let sel = select.new() |> select.select(select.after(1))
+    ''' + statement + '''
+    Nil
+  })
+  Nil
+}
+''')
+                self.compare(reject=reason)
+
     def test_receiver_contracts(self):
         for statement, reason in [
             ('let launch = a.start let _ = launch(builder, s)', 'direct|right|scope'),
