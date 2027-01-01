@@ -1,5 +1,12 @@
-"""ROADMAP 0.18.0: python3 tests/bootstrap.py /path/to/flint [packaged-front]"""
+"""ROADMAP 0.18.0: python3 tests/bootstrap.py /path/to/flint [packaged-front]
 
+ROADMAP 0.22.0: python tests/bootstrap.py --windows path/to/front.exe runs
+the conformance suite natively on Windows. The workflow has already built
+and compared stages 1 to 3, and without Zig one self-hosted front serves as
+both the `flint` subcommand CLI and the `--mode` CLI.
+"""
+
+import os
 from pathlib import Path
 import re
 import shutil
@@ -10,6 +17,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+EXE = '.exe' if os.name == 'nt' else ''
 RECEIPT = (
     (b'200\n', 0, b'tax=26 total=226\n', b''),
     (b'-199\n', 0, b'tax=-25 total=-224\n', b''),
@@ -57,6 +65,13 @@ class Bootstrap(unittest.TestCase):
         return root
 
     def invoke(self, project, *command, stdin=b'', status=0):
+        # Windows resolves a relative program against this process's
+        # directory, not cwd, and published programs end in .exe.
+        program = Path(command[0])
+        if not program.is_absolute() and program.parts[0] == 'build':
+            program = project / program
+        if program.is_absolute() and program.is_relative_to(project):
+            command = (program.with_name(program.name + EXE), *command[1:])
         p = subprocess.run(command, cwd=project, input=stdin, capture_output=True, timeout=120)
         self.assertEqual(p.returncode, status, (command, p.stderr))
         return p
@@ -69,7 +84,7 @@ class Bootstrap(unittest.TestCase):
             self.invoke(project, compiler, '--check')
             ir = self.invoke(project, compiler, '--llvm').stdout
             self.assertRegex(ir, rb'(?m)^define ')
-            self.invoke(project, 'clang', '-x', 'ir', '-c', '-', '-o', '/dev/null', stdin=ir)
+            self.invoke(project, 'clang', '-x', 'ir', '-c', '-', '-o', os.devnull, stdin=ir)
             self.invoke(project, compiler, '--build')
         for stdin, status, stdout, stderr in cases:
             with self.subTest(stdin=stdin):
@@ -91,7 +106,7 @@ class Bootstrap(unittest.TestCase):
     def test_standalone_interpreter(self):
         project = self.project('examples/receipt')
         for stdin, status, stdout, stderr in RECEIPT:
-            p = subprocess.run([FRONT, 'interpret'], cwd=project, env={'PATH': ''},
+            p = subprocess.run([FRONT, 'interpret'], cwd=project, env=bare(''),
                                input=stdin, capture_output=True, timeout=15)
             self.assertEqual((p.returncode, p.stdout, p.stderr), (status, stdout, stderr))
         self.assertFalse((project / 'build').exists())
@@ -111,6 +126,8 @@ class Bootstrap(unittest.TestCase):
         # Zig prints a CFG in execution order. Flint prints expression trees
         # in preorder. Compare the typed arithmetic in pricing, independent
         # of temporary IDs, block layout and unrelated library functions.
+        if str(FLINT) == str(FRONT):
+            self.skipTest('--windows has no Zig compiler to compare with')
         project = self.project('examples/receipt')
         zig = self.invoke(project, FLINT, 'core').stdout
         front = self.invoke(project, FRONT, '--core').stdout
@@ -1579,23 +1596,31 @@ fn pass(cb: fn(a) -> b) -> Result(a, String) { Error("none") }
         self.assertTrue(all(int(value) >= 0 for value in phases.values()))
         self.assertGreater(int(phases['publish_ns']), 0)
         self.assertEqual(sum(map(int, phases.values())), total)
-        self.assertTrue((project / 'build/receipt').is_file())
+        self.assertTrue((project / ('build/receipt' + EXE)).is_file())
 
     def test_failed_link_preserves_output(self):
         project = self.project('examples/receipt')
         build = project / 'build'
         build.mkdir()
-        binary = build / 'receipt'
+        binary = build / ('receipt' + EXE)
         binary.write_bytes(b'previous executable')
         # Remove Clang from PATH after checking has succeeded. No shell or
         # compiler installed on the host should mask this failure.
         self.invoke(project, FRONT, '--check')
-        p = subprocess.run([FRONT, '--build'], cwd=project, env={'PATH': str(build)},
+        p = subprocess.run([FRONT, '--build'], cwd=project, env=bare(str(build)),
                            capture_output=True, timeout=30)
         self.assertEqual(p.returncode, 1)
         self.assertIn(b'clang', p.stderr)
         self.assertEqual(binary.read_bytes(), b'previous executable')
         self.assertEqual(list(build.iterdir()), [binary])
+
+
+def bare(path):
+    # Windows processes need SYSTEMROOT to load system DLLs such as bcrypt.
+    env = {'PATH': path}
+    if 'SYSTEMROOT' in os.environ:
+        env['SYSTEMROOT'] = os.environ['SYSTEMROOT']
+    return env
 
 
 def stages(root, flint):
@@ -1652,6 +1677,12 @@ def conformance(flint, fronts):
 
 
 if __name__ == '__main__':
+    if sys.argv[1] == '--windows':
+        front = Path(sys.argv[2]).resolve()
+        # A str FLINT never equals the Path FRONT, so Bootstrap.build still
+        # drives both the subcommand and the --mode paths of the one binary.
+        conformance(str(front), [front])
+        sys.exit(0)
     flint = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         fronts = stages(Path(tmp), flint)

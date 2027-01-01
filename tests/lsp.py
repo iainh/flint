@@ -3,11 +3,12 @@
 import json
 import os
 from pathlib import Path
-import select
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from urllib.parse import unquote, urlsplit
@@ -51,6 +52,10 @@ class LanguageServer(unittest.TestCase):
         self.addCleanup(self.server.wait, timeout=10)
         self.addCleanup(self.server.kill)
         self.buffer = b''
+        # select() only accepts sockets on Windows. A reader thread works on
+        # both; it queues b'' at EOF.
+        self.chunks = queue.Queue()
+        threading.Thread(target=self.read, daemon=True).start()
         self.send('initialize', {'processId': None, 'rootUri': self.root.as_uri(),
                                  'capabilities': {
                                      'general': {'positionEncodings': ['utf-16']},
@@ -87,6 +92,17 @@ class LanguageServer(unittest.TestCase):
         self.assertFalse((self.project / 'build').exists())
         self.assertFalse((self.root / 'build').exists())
 
+    def read(self):
+        stdout = self.server.stdout
+        while True:
+            try:
+                chunk = stdout.read1(65536)
+            except (OSError, ValueError):
+                chunk = b''
+            self.chunks.put(chunk)
+            if not chunk:
+                return
+
     def frame(self, method, params, request_id=None):
         message = {'jsonrpc': '2.0', 'method': method, 'params': params}
         if request_id is not None:
@@ -113,9 +129,10 @@ class LanguageServer(unittest.TestCase):
                     self.assertEqual(last['jsonrpc'], '2.0')
                     yield last
                     continue
-            if not select.select([self.server.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+            try:
+                chunk = self.chunks.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
                 break
-            chunk = os.read(self.server.stdout.fileno(), 65536)
             self.assertTrue(chunk, f'EOF waiting for {expected}; last message: {last}')
             self.buffer += chunk
         self.fail(f'timed out waiting for {expected}; last message: {last}')

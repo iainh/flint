@@ -3,12 +3,14 @@
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
 TOUR = Path(__file__).with_name('tour')
+EXE = '.exe' if os.name == 'nt' else ''
 
 
 # Keep each example independent. A parser error must not hide later cases.
@@ -107,7 +109,7 @@ def check(args, name, source, value):
                                 capture_output=True, timeout=30)
         if result.returncode == 0:
             if not args.tour:
-                run = subprocess.run([root / 'build/probe'], cwd=root, text=True,
+                run = subprocess.run([root / ('build/probe' + EXE)], cwd=root, text=True,
                                      capture_output=True, timeout=10)
                 expected = f'{value}\n'
                 if run.returncode or run.stdout != expected or run.stderr:
@@ -175,7 +177,7 @@ def run_lesson(args, name, expected):
         normalize = dictionary_order if name == '53_dict_module' else str
         allowed = {normalize(text) for text in outputs}
         for _ in range(10 if len(outputs) > 1 else 1):
-            run = subprocess.run([root / 'build/probe'], cwd=root, capture_output=True, text=True, timeout=10)
+            run = subprocess.run([root / ('build/probe' + EXE)], cwd=root, capture_output=True, text=True, timeout=10)
             if (run.returncode != expected.get('status', 0) or run.stdout != expected['stdout']
                     or normalize(run.stderr) not in allowed):
                 return 'FAIL', f'exit {run.returncode}, stdout {run.stdout!r}, stderr {run.stderr!r}'
