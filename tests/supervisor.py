@@ -93,7 +93,7 @@ class Supervisor(unittest.TestCase):
         self.main = self.project / 'src/main.fl'
         self.main.parent.mkdir()
 
-    def compare(self, expected='', *, reject=None, limit=20):
+    def compare(self, expected='', *, reject=None, limit=20, refuse_handler=False):
         for flags in ([], ['--release']):
             with self.subTest(flags=flags):
                 extra = ['--format', 'compact'] if reject is not None else []
@@ -104,6 +104,23 @@ class Supervisor(unittest.TestCase):
                     self.assertRegex(p.stderr, rf'(?i)main\.fl:\d+:\d+: .*({reject})')
                     continue
                 self.assertEqual(p.returncode, 0, p.stderr)
+                if refuse_handler:
+                    # The generated dispatcher never refuses entry. Relink the
+                    # same program object with a test-only callback instead.
+                    build = self.project / 'build'
+                    obj = build / ('program.obj' if os.name == 'nt' else 'program.o')
+                    platform = 'win' if os.name == 'nt' else 'posix'
+                    flags_cc = (['--target=x86_64-pc-windows-msvc', '-fuse-ld=lld', '-Wl,/STACK:8388608',
+                                 '-lbcrypt', '-lshell32', '-lws2_32'] if os.name == 'nt' else ['-pthread', '-lm'])
+                    subprocess.run([
+                        'clang', '-std=c17', '-O1', '-Isrc', obj, 'tests/supervisor_refusal.c',
+                        'src/bytes.c', 'src/string.c', 'src/bit_array.c', 'src/path.c',
+                        f'src/fs_{platform}.c', f'src/process_{platform}.c',
+                        'compiler/support.c', 'src/runtime.c', 'src/pool.c', 'src/task_map.c',
+                        'src/task_scope.c', 'src/native_owner.c', 'src/supervisor.c', 'src/channel.c',
+                        'src/batch.c', 'src/reactor.c', 'src/timer_service.c', 'src/task_race.c',
+                        'src/blocking_pool.c', *flags_cc, '-o', build / PROBE,
+                    ], cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
                 for workers in ('1', '2', '4'):
                     with self.subTest(workers=workers):
                         start = time.monotonic()
@@ -125,6 +142,38 @@ class Supervisor(unittest.TestCase):
             p = subprocess.run([self.project / 'build' / PROBE], cwd=self.project, capture_output=True, text=True, timeout=60,
                                env=dict(os.environ, FLINT_WORKERS=workers, LD_PRELOAD=lsan, ASAN_OPTIONS='detect_leaks=1'))
             self.assertEqual((p.returncode, p.stdout, p.stderr), (0, expected, ''))
+
+    def test_checked_refusal_restarts_transient_after_cleanup(self):
+        self.main.write_text(PRELUDE + '''
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(tokens, supply)) = channel.bounded(capacity: 1)
+  fill(tokens, [1])
+  let name = supervisor.new_name("worker")
+  let result = task.scope(fn(s) {
+    let spec = supervisor.named_worker(name, fn(child) {
+      // Only cleanup can supply the replacement's token. Starting too
+      // early fails immediately rather than waiting for the old child.
+      let assert Ok(n) = channel.try_receive(supply)
+      actor.server(n, on_message: ignore, on_call: serve)
+      |> actor.server_on_stop(fn(last) {
+        let next = case last { None -> 2 Some(2) -> 3 _ -> panic as "unexpected state" }
+        let assert Ok(Nil) = channel.try_send(tokens, next)
+        Nil
+      })
+      |> supervisor.start_child_server(in: child)
+    })
+    let assert Ok(Nil) = supervisor.new(supervisor.OneForOne)
+      |> supervisor.add(spec |> supervisor.restart(supervisor.Transient))
+      |> supervisor.start(in: s)
+    let addr = supervisor.address(name)
+    assert actor.call(to: addr, request: Gen, within: 5000) == Error(actor.CallStopped)
+    assert gen(addr) == 2
+  })
+  assert result == Ok(Nil)
+  assert channel.try_receive(supply) == Ok(3)
+}
+''')
+        self.compare(refuse_handler=True)
 
     def test_one_for_one_restarts_and_retries_failed_replacements(self):
         # Generation 3 has no token the first time, so the replacement fails
@@ -742,17 +791,30 @@ fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner
         # owner (an error exit); even codes exit normally. A Permanent child
         # restarts after both, a Transient one only after the error.
         self.main.write_text(PRELUDE + '''
+pub type Job { Value(Int) Finish(channel.Receiver(Nil)) Queued(channel.Sender(Nil)) }
+
 @native_only @no_suspend
-fn handle(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, String) {
-  case n {
-    0 -> actor.DispatchFailedAndStop("bye")
-    -1 -> actor.DispatchCompletedAndStop(-1)
-    _ -> actor.DispatchCompleted(n * 2)
+fn finish(gate: channel.Receiver(Nil)) -> actor.DispatchOutcome(Int, String) {
+  case channel.try_receive(gate) {
+    Ok(Nil) -> actor.DispatchCompletedAndStop(-1)
+    Error(channel.TryReceiveEmpty) -> finish(gate)
+    Error(_) -> panic as "gate closed"
   }
 }
 
 @native_only @no_suspend
-fn connect(code: Int, loop: actor.NativeLoop(Int, Int, String)) -> actor.NativeExit(String) {
+fn handle(job: Job, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, String) {
+  case job {
+    Value(0) -> actor.DispatchFailedAndStop("bye")
+    Value(-1) -> actor.DispatchCompletedAndStop(-1)
+    Value(n) -> actor.DispatchCompleted(n * 2)
+    Finish(gate) -> finish(gate)
+    Queued(_) -> panic as "dispatched after stop"
+  }
+}
+
+@native_only @no_suspend
+fn connect(code: Int, loop: actor.NativeLoop(Job, Int, String)) -> actor.NativeExit(String) {
   actor.dispatch_loop(loop, handle)
   case code % 2 {
     1 -> actor.NativeSetupFailed("closed")
@@ -761,7 +823,7 @@ fn connect(code: Int, loop: actor.NativeLoop(Int, Int, String)) -> actor.NativeE
 }
 
 @native_only @no_suspend
-fn wait(owner: actor.NativeOwner(Int, Int, String)) -> actor.DispatchOutcome(Int, String) {
+fn wait(owner: actor.NativeOwner(Job, Int, String)) -> actor.DispatchOutcome(Int, String) {
   case actor.take_completed(from: owner) {
     Ok(actor.Completion(_, outcome)) -> outcome
     Error(channel.TryReceiveEmpty) -> wait(owner)
@@ -769,10 +831,10 @@ fn wait(owner: actor.NativeOwner(Int, Int, String)) -> actor.DispatchOutcome(Int
   }
 }
 
-fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner(Int, Int, String))) -> supervisor.ChildSpec(String) {
+fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner(Job, Int, String))) -> supervisor.ChildSpec(String) {
   supervisor.worker(fn(scope) {
     let assert Ok(code) = channel.try_receive(codes)
-    case supervisor.start_child_native(code, capacity: 1, setup: connect, in: scope) {
+    case supervisor.start_child_native(code, capacity: 2, setup: connect, in: scope) {
       Ok(#(owner, handle)) -> {
         let assert Ok(Nil) = channel.try_send(owners, owner)
         Ok(handle)
@@ -782,8 +844,8 @@ fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner
   })
 }
 
-fn ask(owner: actor.NativeOwner(Int, Int, String), n: Int) -> actor.DispatchOutcome(Int, String) {
-  let assert Ok(_) = actor.try_submit_native(to: owner, request: n)
+fn ask(owner: actor.NativeOwner(Job, Int, String), n: Int) -> actor.DispatchOutcome(Int, String) {
+  let assert Ok(_) = actor.try_submit_native(to: owner, request: Value(n))
   wait(owner)
 }
 
@@ -805,16 +867,30 @@ fn ask(owner: actor.NativeOwner(Int, Int, String), n: Int) -> actor.DispatchOutc
     Nil
   })
   assert result == Ok(Nil)
-  fill(supply, [6])
+  fill(supply, [6, 8])
   let transient = task.scope(fn(s) {
+    let sibling = supervisor.new_name("sibling")
     let assert Ok(Nil) = supervisor.new(supervisor.OneForOne)
       |> supervisor.add(native(codes, sink) |> supervisor.restart(supervisor.Transient))
+      |> supervisor.add(supervisor.named_worker(sibling, fn(scope) {
+        actor.server(0, on_message: ignore, on_call: serve) |> supervisor.start_child_server(in: scope)
+      }))
       |> supervisor.start(in: s)
     let assert Ok(first) = channel.receive(owners)
-    assert ask(first, -1) == actor.DispatchCompletedAndStop(-1)
-    // No code is left: a restart here would fail its let assert.
-    pause()
-    pause()
+    // Only the supervisor's join drops the queued request's last sender.
+    let assert Ok(#(release, gate)) = channel.bounded(capacity: 1)
+    let assert Ok(#(marker, retired)) = channel.bounded(capacity: 1)
+    let assert Ok(_) = actor.try_submit_native(to: first, request: Finish(gate))
+    let assert Ok(_) = actor.try_submit_native(to: first, request: Queued(marker))
+    assert channel.try_send(release, Nil) == Ok(Nil)
+    assert wait(first) == actor.DispatchCompletedAndStop(-1)
+    assert channel.receive(retired) == Error(channel.ReceiveClosed)
+    // Join precedes the policy decision. Wait for the same engine to process
+    // a later exit before checking that the spare start token is untouched.
+    let addr = supervisor.address(sibling)
+    assert actor.call(to: addr, request: Crash, within: 5000) == Error(actor.CallStopped)
+    assert gen(addr) == 0
+    assert channel.try_receive(codes) == Ok(8)
     Nil
   })
   assert transient == Ok(Nil)
