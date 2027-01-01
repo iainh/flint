@@ -796,6 +796,51 @@ fn builtin(scope: Scope, name: String) -> Bool {
   }
 }
 
+fn try_resolve(scope: Scope, name: String) -> Result(String, Nil) {
+  case scope { Scope(owner, names) -> case string.split(name, ".") {
+    [_] -> case dict.get(names, member_key(False, name)) {
+      Ok(id) -> Ok(id)
+      Error(_) -> Ok(qualify(owner, name))
+    }
+    ["bits$", member] -> Ok(qualify("flint/bit_array", member))
+    [alias, member] -> case dict.get(names, alias) {
+      Ok("flint/builtin") -> Error(Nil)
+      Ok(path) -> Ok(member_id(path, member, False))
+      Error(_) -> Error(Nil)
+    }
+    _ -> Error(Nil)
+  } }
+}
+
+pub fn try_lookup(index: Index, scope: Scope, name: String) -> Result(Value, Nil) {
+  case name {
+    "True" -> Ok(Value(True, Scalar(1), core.Fn([], core.Con("Bool", [])), []))
+    "False" -> Ok(Value(True, Scalar(0), core.Fn([], core.Con("Bool", [])), []))
+    "Nil" -> Ok(Value(True, Scalar(0), core.Fn([], core.Con("Nil", [])), []))
+    _ -> case index { Index(_, values) -> {
+      let resolved = case builtin(scope, name) {
+        True -> case dict.get(values, name) {
+          Ok(_) -> Ok(name)
+          Error(_) -> try_resolve(scope, name)
+        }
+        False -> try_resolve(scope, name)
+      }
+      use id <- result.try(resolved)
+      use Value(public, target, t, labels) <- result.try(dict.get(values, id))
+      let allowed = case id {
+        "flint/bytes.RawBytes" -> False "flint/writer.RawWriter" -> False
+        "flint/bit_array.RawBits" -> False
+        "flint/task.RawScope" -> False "flint/task.RawHandle" -> False
+        _ -> visible(scope, id, public) || string.starts_with(name, "bits$.")
+      }
+      case allowed {
+        True -> Ok(Value(public, target, t, labels))
+        False -> Error(Nil)
+      }
+    } }
+  }
+}
+
 pub fn lookup(index: Index, scope: Scope, at: syntax.Loc, name: String) -> Result(Value, String) {
   lookup_with_locals(index, scope, at, name, [])
 }

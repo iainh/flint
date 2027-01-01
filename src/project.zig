@@ -29,12 +29,13 @@ pub const Parsed = struct {
     location: ?m.Loc = null,
     original: ?m.Loc = null,
     original_message: Str = "",
+    issues: []const m.Issue = &.{},
 
     fn parse(self: *Parsed, input: Source) void {
         self.arena.deinit();
         self.* = .{};
         const a = self.arena.allocator();
-        var d = m.Diagnostic{ .allocator = a };
+        var d = m.Diagnostic{ .allocator = a, .max_errors = 64 };
         self.module = self.parseOwned(a, &d, input);
         self.message = d.message;
         self.code = d.code;
@@ -43,6 +44,7 @@ pub const Parsed = struct {
         self.location = d.location;
         self.original = d.original;
         self.original_message = d.original_message;
+        self.issues = d.issues.items;
     }
 
     fn parseOwned(self: *Parsed, a: Allocator, d: *m.Diagnostic, input: Source) !m.Module {
@@ -184,20 +186,30 @@ pub const Snapshot = struct {
         try s.parse(a, io, syntax);
         const modules = try a.alloc(m.Module, s.files.len);
         var ids = std.StringHashMap(usize).init(a);
+        var first_err: ?anyerror = null;
         for (syntax.files, 0..) |slot, i| {
             modules[i] = slot.module catch |err| {
-                d.message = try a.dupe(u8, slot.message);
-                d.code = if (slot.code.len != 0) try a.dupe(u8, slot.code) else "";
-                d.reason = if (slot.reason.len != 0) try a.dupe(u8, slot.reason) else "";
-                d.hint = if (slot.hint.len != 0) try a.dupe(u8, slot.hint) else "";
-                d.location = slot.location;
-                if (d.location) |*loc| loc.path = d.message[0..loc.path.len];
-                d.original = slot.original;
-                if (d.original) |*loc| loc.path = try a.dupe(u8, loc.path);
-                d.original_message = if (slot.original_message.len != 0) try a.dupe(u8, slot.original_message) else "";
-                return err;
+                if (first_err == null) first_err = err;
+                if (slot.issues.len != 0) {
+                    for (slot.issues) |issue| try d.recordIssue(try m.Diagnostic.cloneIssue(a, issue));
+                } else if (slot.message.len != 0) {
+                    try d.recordIssue(try m.Diagnostic.cloneIssue(a, .{
+                        .message = slot.message,
+                        .code = slot.code,
+                        .reason = slot.reason,
+                        .hint = slot.hint,
+                        .location = slot.location,
+                        .original = slot.original,
+                        .original_message = slot.original_message,
+                    }));
+                }
+                continue;
             };
             try ids.put(modules[i].name, i);
+        }
+        if (first_err) |err| {
+            if (d.hasIssues()) return d.finishIssues();
+            return err;
         }
         // External modules have no source edges. The compiler adds their
         // declarations after resolving the project's own modules.

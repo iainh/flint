@@ -230,22 +230,39 @@ pub const Lexer = struct {
 };
 
 pub fn parse(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: Str, source: Str) !model.Module {
-    return parseModule(a, d, name, path, source, false);
+    return parseModuleInternal(a, d, name, path, source, false, true);
 }
 
 pub fn parseModule(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: Str, source: Str, recover: bool) !model.Module {
+    return parseModuleInternal(a, d, name, path, source, recover, false);
+}
+
+fn parseModuleInternal(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, path: Str, source: Str, recover: bool, collect: bool) !model.Module {
+    if (collect) {
+        d.issues.clearRetainingCapacity();
+        d.resetCurrent();
+    }
     const start = Loc{ .path = path, .line = 1, .column = 1 };
     var p = Parser{ .a = a, .lexer = .{ .rest = source, .loc = start, .d = d }, .tok = undefined, .recover = recover };
-    try p.advance();
+    p.advance() catch |err| {
+        if (!collect or err != error.InvalidProgram) return err;
+        try d.recordCurrent();
+        try p.resyncAfterInitial();
+    };
     var decls: Declarations = .{};
     while (p.tok.kind != .eof) {
         const first = p.tok.loc;
         decls.parseOne(&p) catch |err| {
-            if (!recover or err != error.InvalidProgram) return err;
-            if (p.tok.loc.line == first.line and p.tok.loc.column == first.column) try p.advance();
-            while (p.tok.kind != .eof and !p.at("import") and !p.at("pub") and !p.at("type") and !p.at("const") and !p.at("fn") and !p.at("@")) try p.advance();
+            if (err != error.InvalidProgram or (!recover and !collect)) return err;
+            if (collect) try d.recordCurrent();
+            p.depth = 0;
+            p.frame_len = 0;
+            p.in_attributes = false;
+            p.docs.clearRetainingCapacity();
+            try p.resync(first, collect);
         };
     }
+    if (collect and d.hasIssues()) return d.finishIssues();
     return .{ .name = name, .path = path, .docs = try std.mem.join(a, "\n", p.module_docs.items), .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args, .needs_bits = p.needs_bits, .todos = p.todos.items };
 }
 
@@ -446,6 +463,47 @@ const Parser = struct {
 
     fn isClosingDelim(tok: Token) bool {
         return tok.kind == .eof or eql(u8, tok.text, "}") or eql(u8, tok.text, ")") or eql(u8, tok.text, "]") or eql(u8, tok.text, ">>");
+    }
+
+    fn atDeclSync(p: *Parser) bool {
+        if (p.at("import") or p.at("pub") or p.at("opaque") or p.at("type") or p.at("const")) return true;
+        if (p.at("fn")) {
+            var copy = p.lexer;
+            var dummy = model.Diagnostic{ .allocator = p.a };
+            copy.d = &dummy;
+            const next_tok = copy.next() catch return false;
+            return next_tok.kind == .name;
+        }
+        if (p.at("@")) {
+            var copy = p.lexer;
+            var dummy = model.Diagnostic{ .allocator = p.a };
+            copy.d = &dummy;
+            const next_tok = copy.next() catch return false;
+            return next_tok.kind == .name and !eql(u8, next_tok.text, "borrow") and !eql(u8, next_tok.text, "noescape");
+        }
+        return false;
+    }
+
+    fn advanceSync(p: *Parser, silent: bool) Error!void {
+        if (!silent) {
+            try p.advance();
+            return;
+        }
+        const saved = p.lexer.d;
+        var dummy = model.Diagnostic{ .allocator = p.a };
+        p.lexer.d = &dummy;
+        defer p.lexer.d = saved;
+        p.tok = try p.lexer.nextRecovering();
+    }
+
+    fn resyncAfterInitial(p: *Parser) Error!void {
+        try p.advanceSync(true);
+        while (p.tok.kind != .eof and !p.atDeclSync()) try p.advanceSync(true);
+    }
+
+    fn resync(p: *Parser, first: Loc, silent: bool) Error!void {
+        if (p.tok.loc.line == first.line and p.tok.loc.column == first.column) try p.advanceSync(silent);
+        while (p.tok.kind != .eof and !p.atDeclSync()) try p.advanceSync(silent);
     }
 
     fn isDeclStart(tok: Token) bool {

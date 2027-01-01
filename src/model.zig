@@ -55,10 +55,9 @@ pub fn nativeHandle(path: Str, name: Str) bool {
 }
 
 pub const Loc = struct { path: Str, line: u32, column: u32 };
+pub const SecondaryLabel = struct { loc: Loc, message: Str };
 pub const Warning = struct { loc: Loc, width: usize, message: Str, deprecated: bool = false };
-pub const Diagnostic = struct {
-    allocator: std.mem.Allocator,
-    warnings: std.ArrayList(Warning) = .empty,
+pub const Issue = struct {
     message: Str = "",
     code: Str = "",
     reason: Str = "",
@@ -66,6 +65,21 @@ pub const Diagnostic = struct {
     location: ?Loc = null,
     original: ?Loc = null,
     original_message: Str = "",
+    labels: []const SecondaryLabel = &.{},
+};
+pub const Diagnostic = struct {
+    allocator: std.mem.Allocator,
+    warnings: std.ArrayList(Warning) = .empty,
+    issues: std.ArrayList(Issue) = .empty,
+    max_errors: usize = 10,
+    message: Str = "",
+    code: Str = "",
+    reason: Str = "",
+    hint: Str = "",
+    location: ?Loc = null,
+    original: ?Loc = null,
+    original_message: Str = "",
+    labels: []const SecondaryLabel = &.{},
     pub fn fail(d: *Diagnostic, loc: Loc, comptime fmt: Str, args: anytype) error{ InvalidProgram, OutOfMemory } {
         return d.failWith(loc, "", "", fmt, args);
     }
@@ -75,9 +89,143 @@ pub const Diagnostic = struct {
         d.message = std.fmt.allocPrint(d.allocator, "{s}{s}", .{ prefix, body }) catch return error.OutOfMemory;
         d.reason = d.message[prefix.len..];
         d.code = code;
-        d.hint = hint;
+        d.hint = if (hint.len != 0) (d.allocator.dupe(u8, hint) catch return error.OutOfMemory) else "";
         d.location = loc;
         d.location.?.path = d.message[0..loc.path.len];
+        return error.InvalidProgram;
+    }
+    pub fn setLabels(d: *Diagnostic, items: []const SecondaryLabel) error{OutOfMemory}!void {
+        if (items.len == 0) {
+            d.labels = &.{};
+            return;
+        }
+        const out = try d.allocator.alloc(SecondaryLabel, items.len);
+        for (items, out) |item, *dst| {
+            dst.* = .{
+                .loc = .{
+                    .path = if (item.loc.path.len != 0) try d.allocator.dupe(u8, item.loc.path) else "",
+                    .line = item.loc.line,
+                    .column = item.loc.column,
+                },
+                .message = try d.allocator.dupe(u8, item.message),
+            };
+        }
+        d.labels = out;
+    }
+    pub fn currentIssue(d: *const Diagnostic) Issue {
+        return .{
+            .message = d.message,
+            .code = d.code,
+            .reason = d.reason,
+            .hint = d.hint,
+            .location = d.location,
+            .original = d.original,
+            .original_message = d.original_message,
+            .labels = d.labels,
+        };
+    }
+    pub fn resetCurrent(d: *Diagnostic) void {
+        d.message = "";
+        d.code = "";
+        d.reason = "";
+        d.hint = "";
+        d.location = null;
+        d.original = null;
+        d.original_message = "";
+        d.labels = &.{};
+    }
+    pub fn cloneIssue(a: std.mem.Allocator, item: Issue) error{OutOfMemory}!Issue {
+        const message = if (item.message.len != 0) try a.dupe(u8, item.message) else "";
+        const code = if (item.code.len != 0) try a.dupe(u8, item.code) else "";
+        const reason = if (item.reason.len != 0) try a.dupe(u8, item.reason) else "";
+        const hint = if (item.hint.len != 0) try a.dupe(u8, item.hint) else "";
+        var location = item.location;
+        if (location) |*loc| {
+            loc.path = if (loc.path.len != 0) try a.dupe(u8, loc.path) else "";
+        }
+        var original = item.original;
+        if (original) |*loc| {
+            loc.path = if (loc.path.len != 0) try a.dupe(u8, loc.path) else "";
+        }
+        const original_message = if (item.original_message.len != 0) try a.dupe(u8, item.original_message) else "";
+        var labels: []const SecondaryLabel = &.{};
+        if (item.labels.len != 0) {
+            const out = try a.alloc(SecondaryLabel, item.labels.len);
+            for (item.labels, out) |lbl, *dst| {
+                dst.* = .{
+                    .loc = .{
+                        .path = if (lbl.loc.path.len != 0) try a.dupe(u8, lbl.loc.path) else "",
+                        .line = lbl.loc.line,
+                        .column = lbl.loc.column,
+                    },
+                    .message = try a.dupe(u8, lbl.message),
+                };
+            }
+            labels = out;
+        }
+        return .{
+            .message = message,
+            .code = code,
+            .reason = reason,
+            .hint = hint,
+            .location = location,
+            .original = original,
+            .original_message = original_message,
+            .labels = labels,
+        };
+    }
+    pub fn recordIssue(d: *Diagnostic, item: Issue) error{OutOfMemory}!void {
+        if (item.message.len == 0) return;
+        for (d.issues.items) |existing| {
+            if (std.mem.eql(u8, existing.message, item.message)) return;
+        }
+        const internal_limit: usize = if (d.max_errors == 0) std.math.maxInt(usize) else @max(d.max_errors * 8, 64);
+        if (d.issues.items.len >= internal_limit) return;
+        try d.issues.append(d.allocator, item);
+    }
+    pub fn recordCurrent(d: *Diagnostic) error{OutOfMemory}!void {
+        if (d.message.len == 0) {
+            d.resetCurrent();
+            return;
+        }
+        const item = d.currentIssue();
+        d.resetCurrent();
+        try d.recordIssue(item);
+    }
+    pub fn hasIssues(d: *const Diagnostic) bool {
+        return d.issues.items.len != 0;
+    }
+    fn issueLess(_: void, a: Issue, b: Issue) bool {
+        const ap = if (a.location) |loc| loc.path else "";
+        const bp = if (b.location) |loc| loc.path else "";
+        const ord = std.mem.order(u8, ap, bp);
+        if (ord != .eq) return ord == .lt;
+        const al = if (a.location) |loc| loc.line else 0;
+        const bl = if (b.location) |loc| loc.line else 0;
+        if (al != bl) return al < bl;
+        const ac = if (a.location) |loc| loc.column else 0;
+        const bc = if (b.location) |loc| loc.column else 0;
+        return ac < bc;
+    }
+    pub fn finishIssues(d: *Diagnostic) error{InvalidProgram} {
+        if (d.message.len != 0) d.recordCurrent() catch {};
+        if (d.issues.items.len > 1) {
+            std.sort.insertion(Issue, d.issues.items, {}, issueLess);
+        }
+        if (d.max_errors > 0 and d.issues.items.len > d.max_errors) {
+            d.issues.shrinkRetainingCapacity(d.max_errors);
+        }
+        if (d.issues.items.len != 0) {
+            const first = d.issues.items[0];
+            d.message = first.message;
+            d.code = first.code;
+            d.reason = first.reason;
+            d.hint = first.hint;
+            d.location = first.location;
+            d.original = first.original;
+            d.original_message = first.original_message;
+            d.labels = first.labels;
+        }
         return error.InvalidProgram;
     }
 };

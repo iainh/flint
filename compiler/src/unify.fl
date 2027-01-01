@@ -89,30 +89,54 @@ fn list_len(xs: List(core.Ty), acc: Int) -> Int {
   }
 }
 
+pub fn poison() -> core.Ty {
+  core.Con("<error>", [])
+}
+
+pub fn is_poison(t: core.Ty) -> Bool {
+  case t {
+    core.Con("<error>", []) -> True
+    _ -> False
+  }
+}
+
+pub fn poison_if_var(s: Solution, t: core.Ty) -> Solution {
+  case root(s, t) {
+    core.Var(n) -> case string.starts_with(n, "?") {
+      True -> case s { Solution(links) -> Solution(dict.insert(links, n, poison())) }
+      False -> s
+    }
+    _ -> s
+  }
+}
+
 pub fn try_same(s: Solution, expected: core.Ty, actual: core.Ty) -> Result(Solution, Failure) {
   let x = root(s, expected)
   let y = root(s, actual)
-  case x {
-    core.Var(n) -> case y {
-      core.Var(m) -> case n == m { True -> Ok(s) False -> variables(s, x, y) }
-      _ -> variables(s, x, y)
-    }
-    core.Con(n, args) -> case y {
-      core.Con(m, fields) -> case n == m && same_length(args, fields) {
-        True -> pairs(s, args, fields)
-        False -> Error(Failure(s, Mismatch))
+  case is_poison(x) || is_poison(y) {
+    True -> Ok(s)
+    False -> case x {
+      core.Var(n) -> case y {
+        core.Var(m) -> case n == m { True -> Ok(s) False -> variables(s, x, y) }
+        _ -> variables(s, x, y)
       }
-      _ -> variables(s, x, y)
-    }
-    core.Fn(args, ret) -> case y {
-      core.Fn(fields, out) -> case same_length(args, fields) {
-        False -> Error(Failure(s, Arity))
-        True -> {
-          use next <- result.try(pairs(s, args, fields))
-          try_same(next, ret, out)
+      core.Con(n, args) -> case y {
+        core.Con(m, fields) -> case n == m && same_length(args, fields) {
+          True -> pairs(s, args, fields)
+          False -> Error(Failure(s, Mismatch))
         }
+        _ -> variables(s, x, y)
       }
-      _ -> variables(s, x, y)
+      core.Fn(args, ret) -> case y {
+        core.Fn(fields, out) -> case same_length(args, fields) {
+          False -> Error(Failure(s, Arity))
+          True -> {
+            use next <- result.try(pairs(s, args, fields))
+            try_same(next, ret, out)
+          }
+        }
+        _ -> variables(s, x, y)
+      }
     }
   }
 }
@@ -220,6 +244,7 @@ fn format_type(s: Solution, t: core.Ty, st: FormatState) -> #(String, FormatStat
       let #(ret_str, st2) = format_type(s, ret, st1)
       #("fn(" <> params_str <> ") -> " <> ret_str, st2)
     }
+    core.Con("<error>", _) -> #("_", st)
     core.Con(name, args) -> case string.starts_with(name, "Tuple$") {
       True -> {
         let #(elems_str, st1) = format_list(s, args, st, [])

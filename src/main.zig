@@ -51,7 +51,7 @@ const overview =
 
 fn help(command: Str) Str {
     const options = " [--bin|--lib] [--name <name>] [--vcs git|none]\n";
-    const diag_opts = " [--format human|compact|json] [--color auto|always|never]";
+    const diag_opts = " [--format human|compact|json] [--color auto|always|never] [--max-errors <n>]";
     if (eql(u8, command, "new")) return "usage: flint new <path>" ++ options;
     if (eql(u8, command, "init")) return "usage: flint init [path]" ++ options;
     if (eql(u8, command, "fmt")) return "usage: flint fmt [--check]" ++ diag_opts ++ "\n";
@@ -98,14 +98,46 @@ const Output = struct {
         std.debug.print("{s}", .{text});
     }
 
-    fn renderDiagnostic(self: Output, a: std.mem.Allocator, d: *const flint.Diagnostic, fallback: Str, snapshot: ?flint.Snapshot) void {
-        var labels_buf: [1]diag.Label = undefined;
-        var labels: []const diag.Label = &.{};
-        if (d.original) |orig| {
-            const msg = if (d.original_message.len != 0) d.original_message else "first declared here";
-            labels_buf[0] = .{ .path = orig.path, .line = orig.line, .column = orig.column, .message = msg };
-            labels = &labels_buf;
+    fn collectLabels(a: std.mem.Allocator, original: ?flint.Loc, original_message: Str, extra: []const flint.SecondaryLabel) []const diag.Label {
+        const count = extra.len + @intFromBool(original != null);
+        if (count == 0) return &.{};
+        const out = a.alloc(diag.Label, count) catch return &.{};
+        var idx: usize = 0;
+        if (original) |orig| {
+            const msg = if (original_message.len != 0) original_message else "first declared here";
+            out[idx] = .{ .path = orig.path, .line = orig.line, .column = orig.column, .message = msg };
+            idx += 1;
         }
+        for (extra) |lbl| {
+            out[idx] = .{ .path = lbl.loc.path, .line = lbl.loc.line, .column = lbl.loc.column, .message = lbl.message };
+            idx += 1;
+        }
+        return out;
+    }
+
+    fn renderIssue(self: Output, a: std.mem.Allocator, issue: flint.Issue, snapshot: ?flint.Snapshot) void {
+        const labels = collectLabels(a, issue.original, issue.original_message, issue.labels);
+        const reason = if (issue.reason.len > 0) issue.reason else issue.message;
+        self.renderEntry(a, .{
+            .code = issue.code,
+            .path = if (issue.location) |loc| loc.path else "",
+            .line = if (issue.location) |loc| loc.line else 0,
+            .column = if (issue.location) |loc| loc.column else 0,
+            .message = reason,
+            .hint = issue.hint,
+            .labels = labels,
+        }, snapshot);
+    }
+
+    fn renderDiagnostic(self: Output, a: std.mem.Allocator, d: *const flint.Diagnostic, fallback: Str, snapshot: ?flint.Snapshot) void {
+        if (d.issues.items.len != 0) {
+            for (d.issues.items, 0..) |issue, idx| {
+                if (idx > 0 and self.format == .human) std.debug.print("\n", .{});
+                self.renderIssue(a, issue, snapshot);
+            }
+            return;
+        }
+        const labels = collectLabels(a, d.original, d.original_message, d.labels);
         const reason = if (d.reason.len > 0) d.reason else if (d.message.len > 0) d.message else fallback;
         self.renderEntry(a, .{
             .code = d.code,
@@ -119,13 +151,14 @@ const Output = struct {
     }
 
     fn renderReport(self: Output, a: std.mem.Allocator, result: flint.Report, snapshot: flint.Snapshot) void {
-        var labels_buf: [1]diag.Label = undefined;
-        var labels: []const diag.Label = &.{};
-        if (result.original) |orig| {
-            const msg = if (result.original_message.len != 0) result.original_message else "first declared here";
-            labels_buf[0] = .{ .path = orig.path, .line = orig.line, .column = orig.column, .message = msg };
-            labels = &labels_buf;
+        if (result.issues.len != 0) {
+            for (result.issues, 0..) |issue, idx| {
+                if (idx > 0 and self.format == .human) std.debug.print("\n", .{});
+                self.renderIssue(a, issue, snapshot);
+            }
+            return;
         }
+        const labels = collectLabels(a, result.original, result.original_message, result.labels);
         self.renderEntry(a, .{
             .code = result.code,
             .path = if (result.location) |loc| loc.path else "",
@@ -153,7 +186,7 @@ const Output = struct {
     }
 };
 
-fn parseDiagFlag(args: []const Str, i: *usize, format: *?diag.Format, color: *?diag.Color) enum { none, ok, invalid } {
+fn parseDiagFlag(args: []const Str, i: *usize, format: *?diag.Format, color: *?diag.Color, max_errors: *?usize) enum { none, ok, invalid } {
     const arg = args[i.*];
     if (eql(u8, arg, "--format")) {
         if (format.* != null or i.* + 1 >= args.len) return .invalid;
@@ -175,6 +208,17 @@ fn parseDiagFlag(args: []const Str, i: *usize, format: *?diag.Format, color: *?d
     if (std.mem.startsWith(u8, arg, "--color=")) {
         if (color.* != null) return .invalid;
         color.* = diag.parseColor(arg["--color=".len..]) orelse return .invalid;
+        return .ok;
+    }
+    if (eql(u8, arg, "--max-errors")) {
+        if (max_errors.* != null or i.* + 1 >= args.len) return .invalid;
+        i.* += 1;
+        max_errors.* = std.fmt.parseUnsigned(usize, args[i.*], 10) catch return .invalid;
+        return .ok;
+    }
+    if (std.mem.startsWith(u8, arg, "--max-errors=")) {
+        if (max_errors.* != null) return .invalid;
+        max_errors.* = std.fmt.parseUnsigned(usize, arg["--max-errors=".len..], 10) catch return .invalid;
         return .ok;
     }
     return .none;
@@ -256,11 +300,12 @@ fn dispatch(init: std.process.Init) !u8 {
         var check_only = false;
         var format_opt: ?diag.Format = null;
         var color_opt: ?diag.Color = null;
+        var max_errors_opt: ?usize = null;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             if (eql(u8, args[i], "--check") and !check_only) {
                 check_only = true;
-            } else switch (parseDiagFlag(args, &i, &format_opt, &color_opt)) {
+            } else switch (parseDiagFlag(args, &i, &format_opt, &color_opt, &max_errors_opt)) {
                 .ok => {},
                 .invalid, .none => return usage(command),
             }
@@ -271,9 +316,10 @@ fn dispatch(init: std.process.Init) !u8 {
     if (eql(u8, command, "clean")) {
         var format_opt: ?diag.Format = null;
         var color_opt: ?diag.Color = null;
+        var max_errors_opt: ?usize = null;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
-            switch (parseDiagFlag(args, &i, &format_opt, &color_opt)) {
+            switch (parseDiagFlag(args, &i, &format_opt, &color_opt, &max_errors_opt)) {
                 .ok => {},
                 .invalid, .none => return usage(command),
             }
@@ -281,7 +327,7 @@ fn dispatch(init: std.process.Init) !u8 {
         const out = Output{ .format = format_opt orelse .human, .use_color = diag.shouldColor(color_opt orelse .auto) };
         // Cleaning must still work when src/ is missing or cannot parse.
         const text = try flint.readManifest(a, init.io);
-        var d = flint.Diagnostic{ .allocator = a };
+        var d = flint.Diagnostic{ .allocator = a, .max_errors = max_errors_opt orelse 10 };
         const manifest = flint.parseManifest(&d, text) catch |err| {
             out.renderDiagnostic(a, &d, diagnostic(err), .{ .manifest = text, .files = &.{} });
             return 1;
@@ -302,6 +348,7 @@ fn dispatch(init: std.process.Init) !u8 {
         var overrides: std.ArrayList(LintOverride) = .empty;
         var format_opt: ?diag.Format = null;
         var color_opt: ?diag.Color = null;
+        var max_errors_opt: ?usize = null;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
@@ -319,12 +366,13 @@ fn dispatch(init: std.process.Init) !u8 {
                     return 2;
                 }
                 try overrides.append(a, .{ .name = args[i], .level = flint.lint.parseLevel(arg[2..]).? });
-            } else switch (parseDiagFlag(args, &i, &format_opt, &color_opt)) {
+            } else switch (parseDiagFlag(args, &i, &format_opt, &color_opt, &max_errors_opt)) {
                 .ok => {},
                 .invalid => return usage(command),
                 .none => return unexpected(command, arg),
             }
         }
+        session.max_errors = max_errors_opt orelse 10;
         const out = Output{ .format = format_opt orelse .human, .use_color = diag.shouldColor(color_opt orelse .auto) };
         return lintProject(a, &session, out, overrides.items, fix);
     }
@@ -334,6 +382,7 @@ fn dispatch(init: std.process.Init) !u8 {
         var stdio = editor;
         var format_opt: ?diag.Format = null;
         var color_opt: ?diag.Color = null;
+        var max_errors_opt: ?usize = null;
         var i: usize = 2;
         while (i < args.len) : (i += 1) {
             const arg = args[i];
@@ -345,7 +394,7 @@ fn dispatch(init: std.process.Init) !u8 {
             } else if (eql(u8, arg, "--header") and !editor and !session.header) {
                 session.header = true;
             } else if (!editor) {
-                switch (parseDiagFlag(args, &i, &format_opt, &color_opt)) {
+                switch (parseDiagFlag(args, &i, &format_opt, &color_opt, &max_errors_opt)) {
                     .ok => {},
                     .invalid => return usage(command),
                     .none => return unexpected(command, arg),
@@ -353,6 +402,7 @@ fn dispatch(init: std.process.Init) !u8 {
             } else return unexpected(command, arg);
         }
         if (session.header and !session.library) return usage(command);
+        session.max_errors = max_errors_opt orelse 10;
         var out = Output{ .format = format_opt orelse .human, .use_color = diag.shouldColor(color_opt orelse .auto) };
         if (stdio) try serve(&session) else try watch(&session, &out);
         return 0;
@@ -362,6 +412,7 @@ fn dispatch(init: std.process.Init) !u8 {
     var target: ?flint.Target = null;
     var format_opt: ?diag.Format = null;
     var color_opt: ?diag.Color = null;
+    var max_errors_opt: ?usize = null;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -369,7 +420,7 @@ fn dispatch(init: std.process.Init) !u8 {
             session.run_args = args[i + 1 ..];
             break;
         }
-        switch (parseDiagFlag(args, &i, &format_opt, &color_opt)) {
+        switch (parseDiagFlag(args, &i, &format_opt, &color_opt, &max_errors_opt)) {
             .ok => continue,
             .invalid => return usage(command),
             .none => {},
@@ -408,6 +459,7 @@ fn dispatch(init: std.process.Init) !u8 {
         }
         session.cache.target = selected;
     }
+    session.max_errors = max_errors_opt orelse 10;
     var out = Output{ .format = format_opt orelse .human, .use_color = diag.shouldColor(color_opt orelse .auto) };
     session.on_warning = .{ .context = @ptrCast(&out), .emit = Output.emitWarning };
     const snapshot = try flint.Snapshot.read(a, init.io);

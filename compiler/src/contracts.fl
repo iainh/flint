@@ -1,4 +1,5 @@
 import core
+import diagnostics
 import flint/bytes
 import flint/dict
 import flint/int
@@ -107,8 +108,8 @@ pub fn extend(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Re
         let target = Target(owner, name, ps, ret, forward(owner, ps))
         // Reads share the declared signature across callers and solver rounds.
         let v = case symbol {
-          syntax.Constant -> Value(effects(ret), ret, Indirect, "", Shareable, [], "", False)
-          _ -> Value(Effects(native, suspends), signature(ps, [], ret), target, "", Shareable, [], "", accepts(owner, ps))
+          syntax.Constant -> Value(effects(ret), ret, Indirect, NoLoan, Shareable, [], "", False)
+          _ -> Value(Effects(native, suspends), signature(ps, [], ret), target, NoLoan, Shareable, [], "", accepts(owner, ps))
         }
         dict.insert(acc, qualified(owner, name), v)
       }
@@ -207,9 +208,9 @@ fn solve(work: Work, world: World, users: Dict(String, List(Reader))) -> Result(
 
 fn check_job(job: Job, world: World) -> Result(Checked, String) {
   case job {
-    Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol, _), ps, ret, body)) -> {
+    Job(owner, imports, syntax.Function(at, name, public, syntax.Attributes(native, sync, symbol, _), ps, ret, body) as decl) -> {
       let id = qualified(owner, name)
-      let env = Env(world, owner, imports, 0, [])
+      let env = Env(world, owner, imports, 0, [], decl)
       let private = case symbol { syntax.PrivateSymbol -> public == False _ -> False }
       let bound = Effects(either(native, private), both(sync == False, case symbol { syntax.PrivateSymbol -> True _ -> False }))
       case world { World(globals, modules, permits, proven) -> case dict.get(globals, id) {
@@ -228,7 +229,7 @@ fn check_job(job: Job, world: World) -> Result(Checked, String) {
             Ok(State(actual, _, refs)) -> case either(forwards, conflict(actual, old) == "") {
               True -> Ok(Checked(refs, Stable))
               False -> {
-                let next = Value(join(old, actual), sig, Target(m, f, params, result_type, forwards), "", Shareable, [], "", borrowing)
+                let next = Value(join(old, actual), sig, Target(m, f, params, result_type, forwards), NoLoan, Shareable, [], "", borrowing)
                 Ok(Checked(refs, Grew(id, World(dict.insert(globals, id, next), modules, permits, proven))))
               }
             }
@@ -244,13 +245,16 @@ fn check_rows(rows: List(Effects), env: Env, at: syntax.Loc, name: String, ps: L
   case rows {
     [] -> Ok(State(pure(), [], []))
     [row, ..tail] -> {
-      let owner = case env { Env(_, owner, _, _, _) -> owner }
+      let owner = case env { Env(_, owner, _, _, _, _) -> owner }
       let frame = parameters(env, ps, [], forwards, row, owner)
       case check_body(frame, body, ret, []) {
         Error(e) -> Error(e)
         Ok(State(actual, _, refs)) -> case conflict(actual, row) {
           "" -> case tail { [] -> Ok(State(actual, [], refs)) _ -> check_rows(tail, env, at, name, ps, ret, body, forwards) }
-          reason -> Error(diagnostic(env, at, quote(name) |> string.append(reason)))
+          reason -> {
+            let notes = causal_notes_for(env, conflict_kind(actual, row), Error(Nil), False)
+            Error(diagnostic(env, at, quote(name) |> string.append(reason) |> string.append(notes)))
+          }
         }
       }
     }
@@ -349,23 +353,31 @@ fn merge_inputs(xs: List(syntax.Ref), ys: List(syntax.Ref), wider: Bool) -> List
 // A capture crosses every intervening lambda up to its binding depth.
 type Transfer { Shareable Unknown NativeCapture }
 fn combine(x: Transfer, y: Transfer) -> Transfer { case x { Shareable -> y _ -> x } }
+type Loan { NoLoan Loan(String, syntax.Loc, syntax.Loc, Bool) }
+fn loan_witness(a: Loan, b: Loan) -> Loan { case a { NoLoan -> b _ -> a } }
+fn loan_capture(loan: Loan, at: syntax.Loc) -> Loan {
+  case loan {
+    NoLoan -> NoLoan
+    Loan(n, d, c, ne) -> Loan(n, d, case syntax.line(c) == 0 { True -> at False -> c }, ne)
+  }
+}
 type Field { Field(String, Value) }
 // The last field says that invoking the callback cannot retain the loan
 // it receives as its first argument (src/contracts.zig: accepts_loan).
-type Value { Value(Effects, syntax.Annotation, Target, String, Transfer, List(Field), String, Bool) }
+type Value { Value(Effects, syntax.Annotation, Target, Loan, Transfer, List(Field), String, Bool) }
 type Binding { Binding(String, Int, Value) }
-type Env { Env(World, String, List(syntax.Import), Int, List(Binding)) }
-type Capture { Capture(Int, String, Transfer) }
+type Env { Env(World, String, List(syntax.Import), Int, List(Binding), syntax.Function) }
+type Capture { Capture(Int, Loan, Transfer) }
 type State { State(Effects, List(Capture), List(String)) }
 type Eval { Eval(Value, State) }
 fn quote(name: String) -> String { "'" |> string.append(name) |> string.append("'") }
 fn diagnostic(env: Env, at: syntax.Loc, message: String) -> String {
-  case env { Env(_, owner, _, _, _) ->
+  case env { Env(_, owner, _, _, _, _) ->
     syntax.diagnostic("src/" |> string.append(owner) |> string.append(".fl"), syntax.problem_at(at, message))
   }
 }
 fn witness(a: String, b: String) -> String { case a { "" -> b _ -> a } }
-fn plain(e: Effects, safe: Transfer) -> Value { Value(e, syntax.Inferred, Indirect, "", safe, [], "", False) }
+fn plain(e: Effects, safe: Transfer) -> Value { Value(e, syntax.Inferred, Indirect, NoLoan, safe, [], "", False) }
 fn scalar() -> Value { plain(pure(), Shareable) }
 fn include(state: State, e: Effects) -> State {
   case e {
@@ -376,7 +388,7 @@ fn include(state: State, e: Effects) -> State {
 fn bind(env: Env, name: String, v: Value) -> Env {
   case name {
     "_" -> env
-    _ -> case env { Env(w, m, imports, depth, locals) -> Env(w, m, imports, depth, [Binding(name, depth, v), ..locals]) }
+    _ -> case env { Env(w, m, imports, depth, locals, owner_fn) -> Env(w, m, imports, depth, [Binding(name, depth, v), ..locals], owner_fn) }
   }
 }
 fn imported(imports: List(syntax.Import), alias: String) -> String {
@@ -410,7 +422,7 @@ fn uppercase(f: String) -> Bool {
 // Record a read after local shadowing and import resolution, even if the
 // function is only named here and invoked later through a callback alias.
 fn global(env: Env, name: String, state: State) -> Eval {
-  case env { Env(World(globals, _, permits, _), owner, imports, _, _) -> case member(owner, imports, name, False) {
+  case env { Env(World(globals, _, permits, _), owner, imports, _, _, _) -> case member(owner, imports, name, False) {
     Member("flint/io", _) -> Eval(plain(Effects(permits, False), Unknown), state)
     Member(m, f) -> {
       let key_id = qualified(m, f)
@@ -437,25 +449,25 @@ fn field_at(fields: List(Field), i: Int, fallback: Value) -> Value {
   }
 }
 
-fn resolve(env: Env, locals: List(Binding), depth: Int, name: String, state: State) -> Eval {
+fn resolve(env: Env, locals: List(Binding), depth: Int, at: syntax.Loc, name: String, state: State) -> Eval {
   case string.split(name, ".") {
     [id, label] -> case local(locals, id) {
-      True -> case binding(env, locals, depth, id, state) { Eval(v, next) -> Eval(project(v, label), next) }
+      True -> case binding(env, locals, depth, at, id, state) { Eval(v, next) -> Eval(project(v, label), next) }
       False -> global(env, name, state)
     }
-    _ -> binding(env, locals, depth, name, state)
+    _ -> binding(env, locals, depth, at, name, state)
   }
 }
 
-fn binding(env: Env, locals: List(Binding), depth: Int, name: String, state: State) -> Eval {
+fn binding(env: Env, locals: List(Binding), depth: Int, at: syntax.Loc, name: String, state: State) -> Eval {
   case locals {
     [] -> global(env, name, state)
     [Binding(id, level, v), ..tail] -> case id == name {
-      False -> binding(env, tail, depth, name, state)
+      False -> binding(env, tail, depth, at, name, state)
       True -> case level == depth {
         True -> Eval(v, state)
         False -> case v { Value(Effects(native, _), _, _, loan, safe, _, _, _) -> case state {
-          State(e, cs, refs) -> Eval(v, State(e, [Capture(level, loan, case native { True -> NativeCapture False -> safe }), ..cs], refs))
+          State(e, cs, refs) -> Eval(v, State(e, [Capture(level, loan_capture(loan, at), case native { True -> NativeCapture False -> safe }), ..cs], refs))
         } }
       }
     }
@@ -515,7 +527,7 @@ fn accepts(owner: String, ps: List(syntax.Param)) -> Bool {
 type Home { Home(Dict(String, syntax.Module), String, List(syntax.Import)) }
 
 fn home(env: Env) -> Home {
-  case env { Env(World(_, modules, _, _), owner, imports, _, _) -> Home(modules, owner, imports) }
+  case env { Env(World(_, modules, _, _), owner, imports, _, _, _) -> Home(modules, owner, imports) }
 }
 
 fn parameters_in(scope: Home, ps: List(syntax.Param)) -> List(syntax.Param) {
@@ -632,8 +644,8 @@ pub fn transferable(modules: Dict(String, syntax.Module), t: core.Ty) -> Bool {
   }
 }
 
-fn declared(env: Env, t: syntax.Annotation, e: Effects, loan: String) -> Value {
-  case env { Env(World(_, modules, _, proven), owner, imports, _, _) -> {
+fn declared(env: Env, t: syntax.Annotation, e: Effects, loan: Loan) -> Value {
+  case env { Env(World(_, modules, _, proven), owner, imports, _, _, _) -> {
     let safe = case t {
       syntax.Explicit(syntax.Named(_, "task$item", _)) -> True
       syntax.Explicit(r) -> shareable(modules, [Item(owner, imports, [], r)], proven)
@@ -647,20 +659,61 @@ fn declared(env: Env, t: syntax.Annotation, e: Effects, loan: String) -> Value {
 fn parameters(env: Env, ps: List(syntax.Param), ts: List(syntax.Ref), forwards: Bool, row: Effects, trusted: String) -> Env {
   case ps {
     [] -> env
-    [syntax.Param(_, name, borrowed, noescape, hint, _), ..tail] -> {
+    [syntax.Param(pat, name, borrowed, noescape, hint, _), ..tail] -> {
       let t = prefer(hint, first(ts))
       let e = case both(forwards, noescape) { True -> row False -> effects(t) }
-      let loan = case either(either(borrowed, noescape), holds(ref(t), trusted)) { True -> name False -> "" }
+      let loan = case either(either(borrowed, noescape), holds(ref(t), trusted)) {
+        True -> Loan(name, pat, syntax.position(0, 0), noescape)
+        False -> NoLoan
+      }
       parameters(bind(env, name, declared(env, t, e, loan)), tail, rest(ts), forwards, row, trusted)
     }
   }
 }
 
-fn escape(loan: String, dest: String) -> String {
+fn final_stmt_loc(stmts: syntax.Stmts, fallback: syntax.Loc) -> syntax.Loc {
+  case stmts {
+    syntax.End -> fallback
+    syntax.Evaluate(_, e, syntax.End) -> final_expr_loc(e)
+    syntax.Evaluate(_, _, tail) -> final_stmt_loc(tail, fallback)
+    syntax.Bind(_, _, _, e, syntax.End) -> final_expr_loc(e)
+    syntax.Bind(_, _, _, _, tail) -> final_stmt_loc(tail, fallback)
+  }
+}
+
+fn final_expr_loc(e: syntax.Expr) -> syntax.Loc {
+  case e {
+    syntax.Block(at, stmts) -> final_stmt_loc(stmts, at)
+    _ -> syntax.expr_loc(e)
+  }
+}
+
+fn escape(loan: Loan, dest: String, esc_loc: syntax.Loc, ret_expr: Result(syntax.Expr, Nil)) -> String {
   case loan {
-    "" -> ""
-    _ -> "borrowed or @noescape value " |> string.append(quote(loan)) |> string.append(" escapes through ")
-      |> string.append(dest) |> string.append(" (possibly captured by a closure)")
+    NoLoan -> ""
+    Loan(name, decl_loc, cap_loc, noesc) -> {
+      let decl_note = case syntax.line(decl_loc) > 0 {
+        True -> diagnostics.format_note("", decl_loc, "'" <> name <> case noesc { True -> "' is declared @noescape here" False -> "' is borrowed here" })
+        False -> ""
+      }
+      let cap_note = case syntax.line(cap_loc) > 0 {
+        True -> diagnostics.format_note("", cap_loc, "'" <> name <> "' is captured by this closure")
+        False -> ""
+      }
+      let ret_note = case ret_expr {
+        Error(_) -> ""
+        Ok(re) -> {
+          let rloc = final_expr_loc(re)
+          case rloc != esc_loc && syntax.line(rloc) > 0 {
+            True -> diagnostics.format_note("", rloc, "'" <> name <> "' escapes through this return value")
+            False -> ""
+          }
+        }
+      }
+      "borrowed or @noescape value " |> string.append(quote(name)) |> string.append(" escapes through ")
+        |> string.append(dest) |> string.append(" (possibly captured by a closure)")
+        |> string.append(decl_note) |> string.append(cap_note) |> string.append(ret_note)
+    }
   }
 }
 fn nested_error(reason: String) -> String { case reason { "" -> "" _ -> string.append("'nested callback'", reason) } }
@@ -671,21 +724,22 @@ fn check_body(env: Env, body: syntax.Expr, ret: syntax.Annotation, refs: List(St
   case expr(env, body, ret, State(pure(), [], refs)) {
     Error(e) -> Error(e)
     Ok(Eval(v, state)) -> case v { Value(Effects(native, _), _, _, loan, _, _, _, _) -> {
+      let body_loc = syntax.expr_loc(body)
       // DESIGN §§14–15: a known scalar return copies bits out of its owner.
       let issue = case ret {
         syntax.Explicit(syntax.Named(_, "Int", _)) -> ""
         syntax.Explicit(syntax.Named(_, "Float", _)) -> ""
         syntax.Explicit(syntax.Named(_, "Bool", _)) -> ""
-        _ -> escape(loan, "return")
+        _ -> escape(loan, "return", body_loc, Ok(body))
       }
       let lost = case callback(ret) {
         True -> ""
         False -> case native {
-          True -> "returning a native-only callback requires an explicit @native_only function type"
+          True -> "returning a native-only callback requires an explicit @native_only function type" <> causal_notes_for(env, Placement, Ok(body), False)
           False -> erased(v)
         }
       }
-      case witness(issue, lost) { "" -> Ok(state) reason -> Error(diagnostic(env, syntax.expr_loc(body), reason)) }
+      case witness(issue, lost) { "" -> Ok(state) reason -> Error(diagnostic(env, body_loc, reason)) }
     } }
   }
 }
@@ -703,7 +757,10 @@ fn expr(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
           }
           bad -> Error(diagnostic(env, syntax.expr_loc(e), nested_error(bad)))
         }
-        bad -> Error(diagnostic(env, syntax.expr_loc(e), string.append("'callback'", bad)))
+        bad -> {
+          let notes = causal_notes_for(env, conflict_kind(actual, effects(expected)), Ok(e), False)
+          Error(diagnostic(env, syntax.expr_loc(e), string.append("'callback'", bad) |> string.append(notes)))
+        }
       }
     }
   }
@@ -713,8 +770,8 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     syntax.Integer(_, _) -> Ok(Eval(scalar(), state))
     syntax.Floating(_, _) -> Ok(Eval(scalar(), state))
     syntax.Text(_, _) -> Ok(Eval(scalar(), state))
-    syntax.Name(at, name) -> case env { Env(_, _, _, depth, locals) -> {
-      let found = resolve(env, locals, depth, name, state)
+    syntax.Name(at, name) -> case env { Env(_, _, _, depth, locals, _) -> {
+      let found = resolve(env, locals, depth, at, name, state)
       case found { Eval(Value(_, _, target, _, _, _, _, _), _) -> case restricted(target) {
         True -> Error(diagnostic(env, at, string.append(name, " must be called directly")))
         False -> Ok(found)
@@ -737,17 +794,17 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
       Error(msg) -> Error(msg)
       Ok(Eval(v, next)) -> branches(env, at, v, arms, expected, next, Error(Nil))
     }
-    syntax.Lambda(_, params, ret, body) -> case env { Env(w, m, imports, depth, locals) -> {
+    syntax.Lambda(_, params, ret, body) -> case env { Env(w, m, imports, depth, locals, owner_fn) -> {
       let ts = inputs(expected)
       let ps = parameters_in(home(env), params)
       let result_type = prefer(contract(home(env), ret), output(expected))
-      let child = parameters(Env(w, m, imports, depth + 1, locals), ps, ts, False, pure(), "")
+      let child = parameters(Env(w, m, imports, depth + 1, locals, owner_fn), ps, ts, False, pure(), "")
       case state { State(outer, captures, refs) -> case check_body(child, body, result_type, refs) {
         Error(msg) -> Error(msg)
         Ok(State(run, cs, all_refs)) -> {
           let sig = signature(ps, ts, result_type)
           let borrowing = case ps { [syntax.Param(_, _, b, _, hint, _), .._] -> either(b, holds(ref(prefer(hint, first(ts))), "")) [] -> False }
-          Ok(close(cs, depth, Value(run, sig, Indirect, "", Shareable, [], "", borrowing), State(outer, captures, all_refs)))
+          Ok(close(cs, depth, Value(run, sig, Indirect, NoLoan, Shareable, [], "", borrowing), State(outer, captures, all_refs)))
         }
       } }
     } }
@@ -761,7 +818,7 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     }
     syntax.Call(_, "echo$", [x, ..messages]) -> {
       // Like io.println_error, synchronous output cannot occupy a CPU permit.
-      let start = case env { Env(World(_, _, permits, _), _, _, _, _) -> include(state, Effects(permits, False)) }
+      let start = case env { Env(World(_, _, permits, _), _, _, _, _, _) -> include(state, Effects(permits, False)) }
       use checked <- result.try(eval(env, x, expected, start))
       case checked { Eval(v, next) -> case messages {
         [] -> Ok(checked)
@@ -773,7 +830,7 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     }
     syntax.Call(at, name, [syntax.Call(_, "pipe$", [input]), ..args]) | syntax.Call(at, name, [syntax.Call(_, "implicit$", [input]), ..args]) -> {
       // Match check.invocation before checking effects and borrowed slots.
-      let full = case env { Env(_, _, _, depth, locals) -> case resolve(env, locals, depth, name, state) {
+      let full = case env { Env(_, _, _, depth, locals, _) -> case resolve(env, locals, depth, at, name, state) {
         Eval(Value(_, t, _, _, _, _, _, _), _) -> callback(t) && list.length(inputs(t)) == list.length(args)
       } }
       let applied = case full {
@@ -782,8 +839,8 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
       }
       eval(env, applied, expected, state)
     }
-    syntax.Call(_, name, args) -> case env { Env(_, _, _, depth, locals) -> {
-      case resolve(env, locals, depth, name, state) { Eval(callee, next) -> case callee {
+    syntax.Call(at, name, args) -> case env { Env(_, _, _, depth, locals, _) -> {
+      case resolve(env, locals, depth, at, name, state) { Eval(callee, next) -> case callee {
         Value(run, t, target, _, _, _, _, _) -> case is_constructor(locals, name) {
           True -> constructor_args(env, name, args, next)
           False -> {
@@ -814,7 +871,7 @@ fn close(cs: List(Capture), depth: Int, v: Value, state: State) -> Eval {
         False -> state
         True -> case state { State(run, outer, refs) -> State(run, [Capture(level, loan, safe), ..outer], refs) }
       }
-      close(tail, depth, Value(e, t, Indirect, witness(old, loan), combine(ok, safe), [], "", borrowing), next)
+      close(tail, depth, Value(e, t, Indirect, loan_witness(old, loan), combine(ok, safe), [], "", borrowing), next)
     } }
   }
 }
@@ -878,7 +935,7 @@ fn branches(env: Env, at: syntax.Loc, subject: Value, arms: List(syntax.Arm), ex
         Error(_) -> branches(env, at, subject, tail, expected, next, Ok(v))
         Ok(Value(a, x, f, loan, safe, _, bad, l)) -> case v { Value(b, y, g, other, ok, _, issue, r) -> case witness(bad, issue) {
           "" -> {
-            let joined = Value(join(a, b), merge(x, y, True), common(f, g), witness(loan, other), combine(safe, ok), [], "", both(l, r))
+            let joined = Value(join(a, b), merge(x, y, True), common(f, g), loan_witness(loan, other), combine(safe, ok), [], "", both(l, r))
             branches(env, at, subject, tail, expected, next, Ok(joined))
           }
           reason -> Error(diagnostic(env, at, nested_error(reason)))
@@ -889,7 +946,7 @@ fn branches(env: Env, at: syntax.Loc, subject: Value, arms: List(syntax.Arm), ex
 }
 
 fn field_names(env: Env, name: String) -> List(String) {
-  case env { Env(World(_, modules, _, _), owner, imports, _, _) -> case member(owner, imports, name, False) {
+  case env { Env(World(_, modules, _, _), owner, imports, _, _, _) -> case member(owner, imports, name, False) {
     Member(m, id) -> case dict.get(modules, m) {
       Error(_) -> []
       Ok(syntax.Module(_, _, data, _, _)) -> list.fold(data, [], fn(acc, d) { case d {
@@ -903,7 +960,7 @@ fn field_names(env: Env, name: String) -> List(String) {
 
 // Even its provider can't hand a @scoped handle to a worker.
 fn scoped_constructor(env: Env, name: String) -> Bool {
-  case env { Env(World(_, modules, _, _), owner, imports, _, _) -> case member(owner, imports, name, False) {
+  case env { Env(World(_, modules, _, _), owner, imports, _, _, _) -> case member(owner, imports, name, False) {
     Member(m, id) -> case dict.get(modules, m) {
       Error(_) -> False
       Ok(syntax.Module(_, _, data, _, _)) -> list.any(data, fn(d) { case d {
@@ -947,7 +1004,7 @@ fn construct(env: Env, args: List(syntax.Expr), names: List(String), state: Stat
         let lost = witness(bad, witness(issue, nested(t, syntax.Inferred)))
         let label = case names { [] -> "" [n, ..] -> n }
         let remaining = case names { [] -> [] [_, ..rest] -> rest }
-        let value = Value(join(run, e), syntax.Inferred, Indirect, witness(loan, other), combine(safe, ok), [Field(label, v), ..vs], lost, False)
+        let value = Value(join(run, e), syntax.Inferred, Indirect, loan_witness(loan, other), combine(safe, ok), [Field(label, v), ..vs], lost, False)
         construct(env, tail, remaining, next, value, base, i + 1)
       } }
     }
@@ -995,12 +1052,12 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
           // Unqualified result types refer to the callee's declarations.
           let owner = case target {
             Indirect -> env
-            Target(m, _, _, _, _) -> case env { Env(w, _, _, _, _) -> case w { World(_, modules, _, _) -> case dict.get(modules, m) {
-              Ok(syntax.Module(_, imports, _, _, _)) -> Env(w, m, imports, 0, [])
+            Target(m, _, _, _, _) -> case env { Env(w, _, _, _, _, owner_fn) -> case w { World(_, modules, _, _) -> case dict.get(modules, m) {
+              Ok(syntax.Module(_, imports, _, _, _)) -> Env(w, m, imports, 0, [], owner_fn)
               _ -> env
             } } }
           }
-          Ok(Eval(declared(owner, ret, effects(ret), ""), state))
+          Ok(Eval(declared(owner, ret, effects(ret), NoLoan), state))
         }
       }
     }
@@ -1016,10 +1073,11 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
       case expr(env, arg, slot, state) {
         Error(msg) -> Error(msg)
         Ok(Eval(v, next)) -> case v { Value(e, _, _, loan, safe, _, _, _) -> {
+          let arg_loc = syntax.expr_loc(arg)
           let transfer = case worker {
             True -> case safe {
               Shareable -> ""
-              NativeCapture -> "'captured callback' requires @native_only placement; expected shareable captures"
+              NativeCapture -> "'captured callback' requires @native_only placement; expected shareable captures" <> causal_notes_for(env, Placement, Ok(arg), True)
               Unknown -> string.append(name, " requires a callback with proven shareable captures")
             }
             False -> ""
@@ -1027,21 +1085,522 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
           let lost = case callback(slot) {
             True -> ""
             False -> case both(forwards == False, conflict(e, Effects(False, True)) != "") {
-              True -> string.append("cannot erase @native_only placement through ", quote(name))
+              True -> string.append("cannot erase @native_only placement through ", quote(name)) <> causal_notes_for(env, Placement, Ok(arg), False)
               False -> erased(v)
             }
           }
-          let leak = case either(lends, either(scope, worker)) { True -> "" False -> escape(loan, name) }
+          let leak = case either(lends, either(scope, worker)) { True -> "" False -> escape(loan, name, arg_loc, Error(Nil)) }
           case witness(transfer, witness(lost, leak)) {
             "" -> {
               let after = case either(forwards, scope) { True -> include(next, e) False -> next }
               let more = case ps { [] -> [] [_, ..remaining] -> remaining }
               call(env, name, tail, target, more, rest(ts), ret, after, e, safe)
             }
-            reason -> Error(diagnostic(env, syntax.expr_loc(arg), reason))
+            reason -> Error(diagnostic(env, arg_loc, reason))
           }
         } }
       }
     }
   }
+}
+
+// Error-path-only shortest-path BFS over the checked call graph to explain
+// transitive @native_only and @no_suspend conflicts without adding happy-path cost.
+type ChainKind { Placement Suspension }
+type ChainEdge {
+  ChainEdge(
+    path: String,
+    loc: syntax.Loc,
+    caller: String,
+    callee: String,
+    target_mod: String,
+    target_fn: String,
+    goal_reason: String,
+    direct_decl: Bool,
+    is_echo: Bool,
+    is_capture: Bool,
+  )
+}
+type Alias { Alias(String, syntax.Expr) }
+type ScanCtx { ScanCtx(World, String, List(syntax.Import), List(syntax.Param), String, ChainKind, Bool) }
+type BfsNode { BfsNode(String, String, List(ChainEdge)) }
+
+fn conflict_kind(x: Effects, bound: Effects) -> ChainKind {
+  case x, bound {
+    Effects(True, _), Effects(False, _) -> Placement
+    _, _ -> Suspension
+  }
+}
+
+fn goal_suffix(kind: ChainKind) -> String {
+  case kind {
+    Placement -> ", which is @native_only"
+    Suspension -> ", which may suspend"
+  }
+}
+
+fn is_goal_fn(decl: syntax.Function, kind: ChainKind) -> Bool {
+  case decl {
+    syntax.Function(_, _, public, syntax.Attributes(native, sync, symbol, _), _, _, _) -> case kind {
+      Placement -> native
+      Suspension -> case symbol { syntax.PrivateSymbol -> both(public, sync == False) _ -> False }
+    }
+  }
+}
+
+fn is_private_fn(decl: syntax.Function) -> Bool {
+  case decl {
+    syntax.Function(_, _, public, syntax.Attributes(_, _, symbol, _), _, _, _) ->
+      case symbol { syntax.PrivateSymbol -> public == False _ -> False }
+  }
+}
+
+fn module_path(name: String) -> String {
+  "src/" |> string.append(name) |> string.append(".fl")
+}
+
+fn lookup_fn_decl(modules: Dict(String, syntax.Module), mod_name: String, fn_name: String) -> Result(#(syntax.Module, syntax.Function), Nil) {
+  case dict.get(modules, mod_name) {
+    Error(_) -> Error(Nil)
+    Ok(syntax.Module(_, _, _, fs, _) as m) -> case list.find(fs, fn(f) { case f { syntax.Function(_, n, _, _, _, _, _) -> n == fn_name } }) {
+      Ok(decl) -> Ok(#(m, decl))
+      Error(_) -> Error(Nil)
+    }
+  }
+}
+
+fn lookup_alias(aliases: List(Alias), name: String) -> Result(syntax.Expr, Nil) {
+  case aliases {
+    [] -> Error(Nil)
+    [Alias(n, e), ..rest] -> case n == name { True -> Ok(e) False -> lookup_alias(rest, name) }
+  }
+}
+
+fn lookup_param(ps: List(syntax.Param), name: String) -> Result(syntax.Param, Nil) {
+  case ps {
+    [] -> Error(Nil)
+    [syntax.Param(_, n, _, _, _, _) as p, ..rest] -> case n == name { True -> Ok(p) False -> lookup_param(rest, name) }
+  }
+}
+
+fn param_matches_kind(p: syntax.Param, kind: ChainKind) -> Bool {
+  case p {
+    syntax.Param(_, _, _, _, syntax.Explicit(syntax.Callback(_, n, s, _, _)), _) -> case kind {
+      Placement -> n
+      Suspension -> s == False
+    }
+    _ -> False
+  }
+}
+
+fn collect_enclosing_stmts(stmts: syntax.Stmts, target_loc: syntax.Loc, aliases: List(Alias)) -> #(Bool, List(Alias)) {
+  case stmts {
+    syntax.End -> #(False, aliases)
+    syntax.Evaluate(_, e, tail) -> {
+      let #(found, next) = collect_enclosing_aliases(e, target_loc, aliases)
+      case found {
+        True -> #(True, next)
+        False -> collect_enclosing_stmts(tail, target_loc, aliases)
+      }
+    }
+    syntax.Bind(_, name, _, e, tail) -> {
+      let #(found, next) = collect_enclosing_aliases(e, target_loc, aliases)
+      case found {
+        True -> #(True, next)
+        False -> {
+          let updated = case name == "_" { True -> aliases False -> [Alias(name, e), ..aliases] }
+          collect_enclosing_stmts(tail, target_loc, updated)
+        }
+      }
+    }
+  }
+}
+
+fn collect_enclosing_list(xs: List(syntax.Expr), target_loc: syntax.Loc, aliases: List(Alias)) -> #(Bool, List(Alias)) {
+  case xs {
+    [] -> #(False, aliases)
+    [x, ..rest] -> {
+      let #(found, next) = collect_enclosing_aliases(x, target_loc, aliases)
+      case found { True -> #(True, next) False -> collect_enclosing_list(rest, target_loc, aliases) }
+    }
+  }
+}
+
+fn collect_enclosing_arms(arms: List(syntax.Arm), target_loc: syntax.Loc, aliases: List(Alias)) -> #(Bool, List(Alias)) {
+  case arms {
+    [] -> #(False, aliases)
+    [syntax.Arm(_, body, _), ..rest] -> {
+      let #(found, next) = collect_enclosing_aliases(body, target_loc, aliases)
+      case found { True -> #(True, next) False -> collect_enclosing_arms(rest, target_loc, aliases) }
+    }
+  }
+}
+
+fn collect_enclosing_aliases(e: syntax.Expr, target_loc: syntax.Loc, aliases: List(Alias)) -> #(Bool, List(Alias)) {
+  case syntax.expr_loc(e) == target_loc {
+    True -> #(True, aliases)
+    False -> case e {
+      syntax.Block(_, stmts) -> collect_enclosing_stmts(stmts, target_loc, aliases)
+      syntax.Call(_, _, args) -> collect_enclosing_list(args, target_loc, aliases)
+      syntax.Lambda(_, _, _, body) -> collect_enclosing_aliases(body, target_loc, aliases)
+      syntax.Match(_, subject, arms) -> {
+        let #(found, next) = collect_enclosing_aliases(subject, target_loc, aliases)
+        case found { True -> #(True, next) False -> collect_enclosing_arms(arms, target_loc, aliases) }
+      }
+      syntax.Binary(_, _, x, y) -> collect_enclosing_list([x, y], target_loc, aliases)
+      syntax.Neg(_, inner) | syntax.Unsafe(_, inner) -> collect_enclosing_aliases(inner, target_loc, aliases)
+      _ -> #(False, aliases)
+    }
+  }
+}
+
+fn bind_pattern_aliases(p: syntax.Pattern, subject: syntax.Expr, aliases: List(Alias)) -> List(Alias) {
+  case p {
+    syntax.PName(_, n) -> case n == "_" || constructor(n) { True -> aliases False -> [Alias(n, subject), ..aliases] }
+    syntax.Constructor(_, _, ps) -> list.fold(ps, aliases, fn(acc, sub) { bind_pattern_aliases(sub, subject, acc) })
+    _ -> aliases
+  }
+}
+
+fn record_call_target(ctx: ScanCtx, aliases: List(Alias), at: syntax.Loc, display: String, target_name: String, is_capture: Bool, depth: Int, acc: List(ChainEdge)) -> List(ChainEdge) {
+  case depth > 8 {
+    True -> acc
+    False -> {
+      let ScanCtx(World(_, modules, permits, _), owner, imports, params, caller, kind, _) = ctx
+      case lookup_alias(aliases, target_name) {
+        Ok(syntax.Name(_, n)) if n != target_name -> record_call_target(ctx, aliases, at, n, n, is_capture, depth + 1, acc)
+        Ok(syntax.Lambda(_, _, _, body)) -> scan_expr(ctx, aliases, body, depth + 1, acc)
+        Ok(syntax.Call(_, _, args)) -> list.fold(args, acc, fn(a, arg) { record_callable(ctx, aliases, arg, at, is_capture, depth + 1, a) })
+        Ok(_) -> acc
+        Error(_) -> case lookup_param(params, target_name) {
+          Ok(syntax.Param(_, pname, _, _, _, _) as p) -> case param_matches_kind(p, kind) {
+            True -> [ChainEdge(module_path(owner), at, caller, pname, "", "", goal_suffix(kind), False, False, is_capture), ..acc]
+            False -> acc
+          }
+          Error(_) -> case member(owner, imports, target_name, False) {
+            Member("flint/io", _) -> case kind, permits {
+              Placement, True -> [ChainEdge(module_path(owner), at, caller, display, "", "", ", which is @native_only", False, False, is_capture), ..acc]
+              _, _ -> acc
+            }
+            Member(m, f) -> case kind, string.starts_with(m, "c/") {
+              Placement, True -> [ChainEdge(module_path(owner), at, caller, display, "", "", ", which is @native_only", False, False, is_capture), ..acc]
+              _, _ -> case lookup_fn_decl(modules, m, f) {
+                Error(_) -> acc
+                Ok(#(_, decl)) -> case is_goal_fn(decl, kind) {
+                  True -> [ChainEdge(module_path(owner), at, caller, display, "", "", goal_suffix(kind), False, False, is_capture), ..acc]
+                  False -> case is_private_fn(decl) && !string.starts_with(m, "flint/") {
+                    True -> [ChainEdge(module_path(owner), at, caller, display, m, f, "", False, False, is_capture), ..acc]
+                    False -> acc
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn record_callable_stmts(ctx: ScanCtx, aliases: List(Alias), stmts: syntax.Stmts, fallback: syntax.Loc, is_capture: Bool, depth: Int, acc: List(ChainEdge)) -> List(ChainEdge) {
+  case stmts {
+    syntax.End -> acc
+    syntax.Evaluate(_, e, syntax.End) -> record_callable(ctx, aliases, e, fallback, is_capture, depth + 1, acc)
+    syntax.Evaluate(_, e, tail) -> record_callable_stmts(ctx, aliases, tail, fallback, is_capture, depth, scan_expr(ctx, aliases, e, depth + 1, acc))
+    syntax.Bind(_, _, _, e, syntax.End) -> record_callable(ctx, aliases, e, fallback, is_capture, depth + 1, acc)
+    syntax.Bind(_, name, _, e, tail) -> {
+      let next = scan_expr(ctx, aliases, e, depth + 1, acc)
+      let updated = case name == "_" { True -> aliases False -> [Alias(name, e), ..aliases] }
+      record_callable_stmts(ctx, updated, tail, fallback, is_capture, depth, next)
+    }
+  }
+}
+
+fn record_callable(ctx: ScanCtx, aliases: List(Alias), e: syntax.Expr, fallback: syntax.Loc, is_capture: Bool, depth: Int, acc: List(ChainEdge)) -> List(ChainEdge) {
+  case depth > 8 {
+    True -> acc
+    False -> case e {
+      syntax.Lambda(_, _, _, body) -> scan_expr(ctx, aliases, body, depth + 1, acc)
+      syntax.Name(at, n) -> {
+        let loc = case syntax.line(at) > 0 { True -> at False -> fallback }
+        record_call_target(ctx, aliases, loc, n, n, is_capture, depth + 1, acc)
+      }
+      syntax.Block(_, stmts) -> record_callable_stmts(ctx, aliases, stmts, fallback, is_capture, depth, acc)
+      syntax.Match(_, subj, arms) -> {
+        let next = scan_expr(ctx, aliases, subj, depth + 1, acc)
+        list.fold(arms, next, fn(a, arm) { case arm { syntax.Arm(_, body, _) -> record_callable(ctx, aliases, body, fallback, is_capture, depth + 1, a) } })
+      }
+      syntax.Call(_, _, args) -> list.fold(args, acc, fn(a, arg) { record_callable(ctx, aliases, arg, fallback, is_capture, depth + 1, a) })
+      _ -> acc
+    }
+  }
+}
+
+fn scan_stmts(ctx: ScanCtx, aliases: List(Alias), stmts: syntax.Stmts, depth: Int, acc: List(ChainEdge)) -> List(ChainEdge) {
+  case stmts {
+    syntax.End -> acc
+    syntax.Evaluate(_, e, tail) -> scan_stmts(ctx, aliases, tail, depth, scan_expr(ctx, aliases, e, depth + 1, acc))
+    syntax.Bind(_, name, _, e, tail) -> {
+      let next = scan_expr(ctx, aliases, e, depth + 1, acc)
+      let updated = case name == "_" { True -> aliases False -> [Alias(name, e), ..aliases] }
+      scan_stmts(ctx, updated, tail, depth, next)
+    }
+  }
+}
+
+fn scan_forward_args(ctx: ScanCtx, aliases: List(Alias), args: List(syntax.Expr), ps: List(syntax.Param), is_scope: Bool, depth: Int, acc: List(ChainEdge)) -> List(ChainEdge) {
+  case args {
+    [] -> acc
+    [arg, ..rest] -> {
+      let #(is_cb, more_ps) = case is_scope, ps {
+        True, _ -> #(True, [])
+        False, [syntax.Param(_, _, _, n, _, _), ..tail] -> #(n, tail)
+        False, [] -> #(False, [])
+      }
+      let next = case is_cb {
+        True -> record_callable(ctx, aliases, arg, syntax.expr_loc(arg), False, depth + 1, acc)
+        False -> scan_expr(ctx, aliases, arg, depth + 1, acc)
+      }
+      scan_forward_args(ctx, aliases, rest, more_ps, is_scope, depth, next)
+    }
+  }
+}
+
+fn scan_expr(ctx: ScanCtx, aliases: List(Alias), e: syntax.Expr, depth: Int, acc: List(ChainEdge)) -> List(ChainEdge) {
+  case depth > 16 {
+    True -> acc
+    False -> {
+      let ScanCtx(World(_, modules, permits, _), owner, imports, params, caller, kind, include_captures) = ctx
+      case e {
+        syntax.Integer(_, _) | syntax.Floating(_, _) | syntax.Text(_, _) | syntax.Lambda(_, _, _, _) -> acc
+        syntax.Name(at, name) -> case include_captures {
+          False -> acc
+          True -> case lookup_alias(aliases, name) {
+            Ok(_) -> record_call_target(ctx, aliases, at, name, name, True, depth + 1, acc)
+            Error(_) -> acc
+          }
+        }
+        syntax.Neg(_, inner) | syntax.Unsafe(_, inner) -> scan_expr(ctx, aliases, inner, depth + 1, acc)
+        syntax.Binary(_, _, x, y) -> scan_expr(ctx, aliases, y, depth + 1, scan_expr(ctx, aliases, x, depth + 1, acc))
+        syntax.Block(_, stmts) -> scan_stmts(ctx, aliases, stmts, depth, acc)
+        syntax.Match(_, subj, arms) -> {
+          let next = scan_expr(ctx, aliases, subj, depth + 1, acc)
+          list.fold(arms, next, fn(a, arm) { case arm {
+            syntax.Arm(p, body, _) -> scan_expr(ctx, bind_pattern_aliases(p, subj, aliases), body, depth + 1, a)
+          } })
+        }
+        syntax.Call(at, "echo$", args) -> {
+          let with_echo = case kind, permits {
+            Placement, True -> [ChainEdge(module_path(owner), at, caller, "echo", "", "", ", which is @native_only", False, True, False), ..acc]
+            _, _ -> acc
+          }
+          list.fold(args, with_echo, fn(a, arg) { scan_expr(ctx, aliases, arg, depth + 1, a) })
+        }
+        syntax.Call(_, "assert$", [_, msg]) | syntax.Call(_, "panic$", [_, msg]) -> scan_expr(ctx, aliases, msg, depth + 1, acc)
+        syntax.Call(_, "field$", [x, _]) -> scan_expr(ctx, aliases, x, depth + 1, acc)
+        syntax.Call(at, name, [syntax.Call(_, "pipe$", [input]), ..args]) | syntax.Call(at, name, [syntax.Call(_, "implicit$", [input]), ..args]) ->
+          scan_expr(ctx, aliases, syntax.Call(at, name, [input, ..args]), depth + 1, acc)
+        syntax.Call(at, name, args) -> {
+          let direct = case lookup_alias(aliases, name), lookup_param(params, name) {
+            Error(_), Error(_) -> case member(owner, imports, name, False) {
+              Member(m, f) -> lookup_fn_decl(modules, m, f) |> result.map(fn(pair) { #(m, f, pair.1) })
+            }
+            _, _ -> Error(Nil)
+          }
+          case direct {
+            Ok(#(m, f, syntax.Function(_, _, _, _, ps, _, _) as decl)) -> {
+              let is_scope = m == "flint/task" && f == "scope"
+              let is_fwd = forward(m, ps)
+              let is_launch = restricted(Target(m, f, ps, syntax.Inferred, False))
+              case is_fwd || is_scope {
+                True -> {
+                  let ordered = case labels.labelled(args) {
+                    False -> args
+                    True -> result.unwrap(labels.arguments(args, syntax.labels(ps)), args)
+                  }
+                  scan_forward_args(ctx, aliases, ordered, ps, is_scope, depth, acc)
+                }
+                False -> case is_launch {
+                  True -> {
+                    let with_launch = case kind, is_goal_fn(decl, Suspension) {
+                      Suspension, True -> [ChainEdge(module_path(owner), at, caller, name, "", "", ", which may suspend", False, False, False), ..acc]
+                      _, _ -> acc
+                    }
+                    list.fold(args, with_launch, fn(a, arg) { scan_expr(ctx, aliases, arg, depth + 1, a) })
+                  }
+                  False -> {
+                    let with_call = case constructor(name) {
+                      True -> acc
+                      False -> record_call_target(ctx, aliases, at, name, name, False, depth + 1, acc)
+                    }
+                    list.fold(args, with_call, fn(a, arg) { scan_expr(ctx, aliases, arg, depth + 1, a) })
+                  }
+                }
+              }
+            }
+            Error(_) -> {
+              let with_call = case constructor(name) {
+                True -> acc
+                False -> record_call_target(ctx, aliases, at, name, name, False, depth + 1, acc)
+              }
+              list.fold(args, with_call, fn(a, arg) { scan_expr(ctx, aliases, arg, depth + 1, a) })
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn unwrap_alias(aliases: List(Alias), name: String, expr: syntax.Expr, hops: Int) -> #(String, syntax.Expr) {
+  case hops >= 8 {
+    True -> #(name, expr)
+    False -> case lookup_alias(aliases, name) {
+      Error(_) -> #(name, expr)
+      Ok(syntax.Name(_, next) as e) if next != name -> unwrap_alias(aliases, next, e, hops + 1)
+      Ok(e) -> #(name, e)
+    }
+  }
+}
+
+fn first_goal(edges: List(ChainEdge)) -> Result(ChainEdge, Nil) {
+  list.find(edges, fn(e) { case e { ChainEdge(_, _, _, _, _, _, reason, _, _, _) -> reason != "" } })
+}
+
+fn enqueue_edges(edges: List(ChainEdge), prefix: List(ChainEdge), visited: Set(String), queue: List(BfsNode)) -> #(Set(String), List(BfsNode)) {
+  case edges {
+    [] -> #(visited, queue)
+    [ChainEdge(_, _, _, _, tm, tf, _, _, _, _) as edge, ..rest] -> case tm == "" || tf == "" {
+      True -> enqueue_edges(rest, prefix, visited, queue)
+      False -> {
+        let key = qualified(tm, tf)
+        case set.contains(visited, key) {
+          True -> enqueue_edges(rest, prefix, visited, queue)
+          False -> enqueue_edges(rest, prefix, set.insert(visited, key), list.append(queue, [BfsNode(tm, tf, list.append(prefix, [edge]))]))
+        }
+      }
+    }
+  }
+}
+
+fn run_bfs(world: World, kind: ChainKind, queue: List(BfsNode), visited: Set(String), steps: Int) -> List(ChainEdge) {
+  case steps >= 256, queue {
+    True, _ | _, [] -> []
+    False, [BfsNode(mod_name, fn_name, path_so_far), ..rest] -> {
+      let World(_, modules, _, _) = world
+      case lookup_fn_decl(modules, mod_name, fn_name) {
+        Error(_) -> run_bfs(world, kind, rest, visited, steps + 1)
+        Ok(#(syntax.Module(_, imports, _, _, _), syntax.Function(_, name, _, _, ps, _, body))) -> {
+          let ctx = ScanCtx(world, mod_name, imports, ps, name, kind, False)
+          let edges = list.reverse(scan_expr(ctx, [], body, 0, []))
+          case first_goal(edges) {
+            Ok(goal) -> list.append(path_so_far, [goal])
+            Error(_) -> {
+              let #(next_visited, next_queue) = enqueue_edges(edges, path_so_far, visited, rest)
+              run_bfs(world, kind, next_queue, next_visited, steps + 1)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn format_chain_edge(e: ChainEdge, kind: ChainKind) -> String {
+  let ChainEdge(_, _, caller, callee, _, _, reason, direct_decl, is_echo, is_capture) = e
+  case direct_decl {
+    True -> case kind {
+      Placement -> "'" <> callee <> "' is marked @native_only"
+      Suspension -> "'" <> callee <> "' may suspend"
+    }
+    False -> case is_echo {
+      True -> case caller == "" {
+        True -> "uses 'echo', which is @native_only"
+        False -> "'" <> caller <> "' uses 'echo', which is @native_only"
+      }
+      False -> case is_capture {
+        True -> case caller == "" {
+          True -> "captures '" <> callee <> "'" <> reason
+          False -> "'" <> caller <> "' captures '" <> callee <> "'" <> reason
+        }
+        False -> case caller == "" {
+          True -> "calls '" <> callee <> "'" <> reason
+          False -> "'" <> caller <> "' calls '" <> callee <> "'" <> reason
+        }
+      }
+    }
+  }
+}
+
+fn cap_chain(chain: List(ChainEdge)) -> List(ChainEdge) {
+  case chain {
+    [] | [_] | [_, _] | [_, _, _] | [_, _, _, _] -> chain
+    [first, second, ..rest] -> case list.reverse(rest) {
+      [last, prev, ..] -> [first, second, prev, last]
+      [last] -> [first, second, last]
+      [] -> [first, second]
+    }
+  }
+}
+
+fn render_chain_notes(chain: List(ChainEdge), kind: ChainKind) -> String {
+  list.fold(cap_chain(chain), "", fn(acc, edge) {
+    let ChainEdge(path, loc, _, _, _, _, _, _, _, _) = edge
+    case syntax.line(loc) > 0 && path != "" && !string.starts_with(path, "<") {
+      True -> acc <> diagnostics.format_note(path, loc, format_chain_edge(edge, kind))
+      False -> acc
+    }
+  })
+}
+
+fn causal_notes_for(env: Env, kind: ChainKind, start_expr: Result(syntax.Expr, Nil), include_captures: Bool) -> String {
+  let Env(world, owner, imports, _, _, syntax.Function(_, fn_name, _, _, fn_params, _, fn_body)) = env
+  let World(_, modules, _, _) = world
+  let #(edges, visited) = case start_expr {
+    Error(_) -> {
+      let ctx = ScanCtx(world, owner, imports, fn_params, fn_name, kind, False)
+      #(list.reverse(scan_expr(ctx, [], fn_body, 0, [])), set.insert(set.new(), qualified(owner, fn_name)))
+    }
+    Ok(se) -> {
+      let #(_, aliases) = collect_enclosing_aliases(fn_body, syntax.expr_loc(se), [])
+      let ctx = ScanCtx(world, owner, imports, fn_params, "", kind, include_captures)
+      case se {
+        syntax.Lambda(_, _, _, body) -> #(list.reverse(scan_expr(ctx, aliases, body, 0, [])), set.new())
+        syntax.Name(at, n) -> {
+          let #(rname, rexpr) = unwrap_alias(aliases, n, se, 0)
+          case rexpr {
+            syntax.Lambda(_, _, _, body) -> #(list.reverse(scan_expr(ctx, aliases, body, 0, [])), set.new())
+            _ -> case member(owner, imports, rname, False) {
+              Member(m, f) -> case lookup_fn_decl(modules, m, f) {
+                Ok(#(syntax.Module(_, fimps, _, _, _), syntax.Function(floc, fname, _, _, fps, _, fbody) as fdecl)) ->
+                  case is_goal_fn(fdecl, kind) {
+                    True -> case !string.starts_with(m, "flint/") {
+                      True -> #([ChainEdge(module_path(m), floc, "", rname, "", "", goal_suffix(kind), True, False, False)], set.new())
+                      False -> #([], set.new())
+                    }
+                    False -> case is_private_fn(fdecl) && !string.starts_with(m, "flint/") {
+                      True -> {
+                        let fctx = ScanCtx(world, m, fimps, fps, fname, kind, False)
+                        #(list.reverse(scan_expr(fctx, [], fbody, 0, [])), set.insert(set.new(), qualified(m, fname)))
+                      }
+                      False -> #([], set.new())
+                    }
+                  }
+                Error(_) -> #(list.reverse(record_call_target(ctx, aliases, at, rname, rname, False, 0, [])), set.new())
+              }
+            }
+          }
+        }
+        _ -> #(list.reverse(record_callable(ctx, aliases, se, syntax.expr_loc(se), include_captures, 0, [])), set.new())
+      }
+    }
+  }
+  let chain = case first_goal(edges) {
+    Ok(goal) -> [goal]
+    Error(_) -> {
+      let #(next_visited, queue) = enqueue_edges(edges, [], visited, [])
+      run_bfs(world, kind, queue, next_visited, 0)
+    }
+  }
+  render_chain_notes(chain, kind)
 }

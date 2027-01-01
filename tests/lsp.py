@@ -172,13 +172,14 @@ class LanguageServer(unittest.TestCase):
             if report['uri'] != path.as_uri() or report.get('version') != version:
                 continue
             items = report['diagnostics']
-            self.assertLessEqual(len(items), 1, report)
             if not items:
                 if error is None:
                     return
-            elif error and error in items[0]['message']:
-                self.assertEqual(items[0]['severity'], severity)
-                return items[0] if full else items[0]['range']
+            elif error:
+                for item in items:
+                    if error in item['message']:
+                        self.assertEqual(item['severity'], severity)
+                        return item if full else item['range']
 
     def request(self, method, **params):
         self.send(method, params, 3)
@@ -1545,6 +1546,163 @@ class LanguageServer(unittest.TestCase):
         box_hover = self.at('hover', main, token(main_src, 'Box', 4))
         self.assertIn('Box', box_hover['contents']['value'])
         self.assertNotIn('String', box_hover['contents']['value'].split('(')[0])
+
+    def test_causal_chain_related_information(self):
+        dep = self.src / 'dep.fl'
+        main = self.src / 'main.fl'
+        dep.write_text('pub fn wait(x: Int) -> Int { x }\n')
+        self.open(dep, 1, 'pub fn wait(x: Int) -> Int { x }\n')
+        self.diagnostics(dep, 1)
+
+        # Cross-file @no_suspend causal chain
+        self.open(
+            main,
+            1,
+            'import dep\n'
+            'fn first(x: Int) -> Int { second(x) }\n'
+            'fn second(x: Int) -> Int { dep.wait(x) }\n'
+            '@no_suspend pub fn run(x: Int) -> Int { first(x) }\n'
+            'pub fn main() -> Nil { Nil }\n',
+        )
+        item = self.diagnostics(main, 1, 'may suspend', full=True)
+        self.assertEqual(item['code'], 'suspend_in_no_suspend')
+        related = item.get('relatedInformation', [])
+        self.assertEqual(len(related), 3)
+        self.assertIn("'run' calls 'first'", related[0]['message'])
+        self.assertIn("'first' calls 'second'", related[1]['message'])
+        self.assertIn("'second' calls 'dep.wait', which may suspend", related[2]['message'])
+        self.assertEqual(related[0]['location']['uri'], main.as_uri())
+
+        # @borrow capture escape: declaration + capture in relatedInformation
+        self.change(
+            main,
+            2,
+            'fn store(f) { f }\n'
+            'fn bad(@borrow x: Int) -> Int {\n'
+            '  let _ = store(fn() { x + 1 })\n'
+            '  0\n'
+            '}\n'
+            'pub fn main() -> Nil { Nil }\n',
+        )
+        item = self.diagnostics(main, 2, 'escapes through store', full=True)
+        self.assertEqual(item['code'], 'borrowed_escape')
+        related = item.get('relatedInformation', [])
+        self.assertEqual(len(related), 2)
+        self.assertIn("'x' is borrowed here", related[0]['message'])
+        self.assertEqual(related[0]['location']['range']['start']['line'], 1)
+        self.assertIn("'x' is captured by this closure", related[1]['message'])
+        self.assertEqual(related[1]['location']['range']['start']['line'], 2)
+
+        # task_rights double consume: task.start + prior consumption
+        self.change(
+            main,
+            3,
+            'import flint/task\n'
+            'pub fn main() -> Nil {\n'
+            '  let _ = task.scope(fn(s) {\n'
+            '    let h = task.start(s, fn() { 1 })\n'
+            '    task.discard(h)\n'
+            '    task.await(h)\n'
+            '  })\n'
+            '  Nil\n'
+            '}\n',
+        )
+        item = self.diagnostics(main, 3, 'already consumed', full=True)
+        self.assertEqual(item['code'], 'task_right_error')
+        related = item.get('relatedInformation', [])
+        self.assertEqual(len(related), 2)
+        self.assertIn("task handle 'h' was started here", related[0]['message'])
+        self.assertEqual(related[0]['location']['range']['start']['line'], 3)
+        self.assertIn("'h' was already consumed here", related[1]['message'])
+        self.assertEqual(related[1]['location']['range']['start']['line'], 4)
+
+        # Prover range narrowing: derived fact in message + narrowing site in relatedInformation
+        self.change(
+            main,
+            4,
+            'fn probe(n: Int) {\n'
+            '  assert n >= 0\n'
+            '  assert n < 0\n'
+            '}\n'
+            'pub fn main() -> Nil { Nil }\n',
+        )
+        item = self.diagnostics(main, 4, 'assertion is always false', full=True)
+        self.assertEqual(item['code'], 'false_assertion')
+        self.assertIn("The prover knows 'n' is >= 0 at this point.", item['message'])
+        related = item.get('relatedInformation', [])
+        self.assertEqual(len(related), 1)
+        self.assertIn("'n' was narrowed to >= 0 here", related[0]['message'])
+        self.assertEqual(related[0]['location']['range']['start']['line'], 1)
+
+        # Cross-file direct @native_only reference resolves URI and range in dep.fl
+        self.change(dep, 2, 'pub fn wait(x: Int) -> Int { x }\n@native_only pub fn blocked(x: Int) -> Int { x }\n')
+        self.diagnostics(dep, 2)
+        self.change(
+            main,
+            5,
+            'import dep\n'
+            'import flint/task\n'
+            'pub fn main() -> Nil {\n'
+            '  let _ = task.map([1], dep.blocked)\n'
+            '  Nil\n'
+            '}\n',
+        )
+        item = self.diagnostics(main, 5, 'requires @native_only placement', full=True)
+        self.assertEqual(item['code'], 'native_only_in_worker')
+        related = item.get('relatedInformation', [])
+        self.assertEqual(len(related), 1)
+        self.assertEqual(related[0]['location']['uri'], dep.as_uri())
+        self.assertEqual(related[0]['location']['range']['start']['line'], 1)
+        self.assertIn("'dep.blocked' is marked @native_only", related[0]['message'])
+
+    def all_diagnostics(self, path, version, min_count=1):
+        expected = f'{path.name} v{version}: >={min_count} diagnostics'
+        for message in self.messages(expected):
+            if message.get('method') != 'textDocument/publishDiagnostics':
+                continue
+            report = message['params']
+            if report['uri'] != path.as_uri() or report.get('version') != version:
+                continue
+            items = report['diagnostics']
+            if len(items) >= min_count:
+                return items
+
+    def test_phase6_multi_error_diagnostics(self):
+        dep = self.src / 'dep.fl'
+        main = self.src / 'main.fl'
+        dep.write_text('pub fn helper() -> Int { 1 }\n')
+        main.write_text('pub fn main() -> Int { 0 }\n')
+
+        # Multiple independent errors in one file are published together in source order.
+        self.open(
+            main,
+            1,
+            'fn first() -> Int { "one" }\n'
+            'fn second() -> String { 2 }\n'
+            'pub fn main() -> Int { 0 }\n',
+        )
+        items = self.all_diagnostics(main, 1, min_count=2)
+        self.assertEqual(len(items), 2, items)
+        self.assertEqual([it['range']['start']['line'] for it in items], [0, 1])
+
+        # Multi-file independent errors publish diagnostics to both files and clear independently.
+        self.open(dep, 1, 'pub fn helper() -> Int { "bad_dep" }\n')
+        self.change(
+            main,
+            2,
+            'import dep\n'
+            'pub fn main() -> String { dep.helper() }\n',
+        )
+        dep_items = self.all_diagnostics(dep, 1, min_count=1)
+        self.assertIn('type mismatch', dep_items[0]['message'])
+        main_items = self.all_diagnostics(main, 2, min_count=1)
+        self.assertIn('type mismatch', main_items[0]['message'])
+
+        # Fixing dep clears dep's diagnostic while keeping main's.
+        self.change(dep, 2, 'pub fn helper() -> Int { 1 }\n')
+        self.diagnostics(dep, 2)
+        self.change(main, 3, 'import dep\npub fn main() -> Int { dep.helper() }\n')
+        self.diagnostics(main, 3)
 
     def test_library(self):
         api = self.src / 'api.fl'

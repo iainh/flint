@@ -41,19 +41,22 @@ import syntax
 
 // task.map keeps each parse error as a value. try_map would race to report
 // the fastest failure rather than the first path, unlike project.Snapshot.
-fn ordered(rows: List(Result(syntax.Module, String)), acc: List(syntax.Module)) -> Result(List(syntax.Module), String) {
+fn ordered(rows: List(Result(syntax.Module, String)), acc: List(syntax.Module), errs: List(String)) -> Result(List(syntax.Module), String) {
   case rows {
-    [] -> Ok(list.reverse(acc))
-    [Error(e), .._] -> Error(e)
-    [Ok(tree), ..tail] -> ordered(tail, [tree, ..acc])
+    [] -> case errs {
+      [] -> Ok(list.reverse(acc))
+      _ -> Error(diagnostics.encode_multi(list.reverse(errs)))
+    }
+    [Error(e), ..tail] -> ordered(tail, acc, [e, ..errs])
+    [Ok(tree), ..tail] -> ordered(tail, [tree, ..acc], errs)
   }
 }
 
 fn parse(files: List(source.Source), serial: Bool) -> Result(List(syntax.Module), String) {
   case serial {
-    True -> ordered(list.map(files, parser.parse), [])
+    True -> ordered(list.map(files, parser.parse), [], [])
     False -> case task.map(files, parser.parse) {
-      Ok(rows) -> ordered(rows, [])
+      Ok(rows) -> ordered(rows, [], [])
       Error(_) -> Error("could not start parser workers")
     }
   }
@@ -274,7 +277,7 @@ fn manifest_for_warning(revision: Revision) -> String {
   manifest
 }
 
-@native_only fn print_error(raw: String, modules: List(syntax.Module), files: List(source.Source), manifest: String, options: cli.Options) -> Nil {
+@native_only fn print_single_error(raw: String, modules: List(syntax.Module), files: List(source.Source), manifest: String, options: cli.Options, use_color: Bool) -> Nil {
   let #(file, line, col, raw_message) = diagnostics.parse(raw)
   let #(message, hint, note_labels) = diagnostics.split_metadata(raw_message, file)
   let labels = case note_labels {
@@ -282,7 +285,26 @@ fn manifest_for_warning(revision: Revision) -> String {
     _ -> note_labels
   }
   let entry = diagnostics.Entry("", "", diagnostics.ErrorSeverity, file, line, col, 0, message, hint, labels, False)
-  io.print_error(diagnostics.render(entry, files, manifest, options.format, diagnostics.should_color(options.color)))
+  io.print_error(diagnostics.render(entry, files, manifest, options.format, use_color))
+}
+
+@native_only fn print_error(raw: String, modules: List(syntax.Module), files: List(source.Source), manifest: String, options: cli.Options) -> Nil {
+  let use_color = diagnostics.should_color(options.color)
+  let items = diagnostics.take_errors(diagnostics.split_multi(raw), options.max_errors)
+  case items {
+    [] -> print_single_error(raw, modules, files, manifest, options, use_color)
+    _ -> {
+      let _ = list.fold(items, 0, fn(idx, item) {
+        case idx > 0, options.format {
+          True, diagnostics.Human -> io.print_error("\n")
+          _, _ -> Nil
+        }
+        print_single_error(item, modules, files, manifest, options, use_color)
+        idx + 1
+      })
+      Nil
+    }
+  }
 }
 
 fn project(files: List(source.Source), manifest: String, mode: String, start: Int, options: cli.Options, argv: List(String)) -> Result(String, #(List(syntax.Module), String)) {
