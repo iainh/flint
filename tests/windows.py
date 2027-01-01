@@ -32,6 +32,12 @@ BATCH = (
 )
 
 
+def host_output(command):
+    # C hosts print through the Microsoft C runtime's text-mode stdout,
+    # which writes CR LF. Flint programs switch stdio to binary at startup.
+    return subprocess.check_output(command, timeout=30).replace(b'\r\n', b'\n')
+
+
 def lines(stream, out):
     # select() only works on sockets on Windows. Read pipes on a thread.
     for line in iter(stream.readline, ''):
@@ -131,7 +137,7 @@ import flint/list
                                         'int main(void) { printf("%lld\\n", (long long)flint_add(2, 40)); return 0; }\n')
         subprocess.run(['clang', '--target=x86_64-pc-windows-msvc', '-Ibuild', 'host.c', 'build/adder.dll.lib',
                         '-o', 'build/host.exe'], cwd=project, check=True, timeout=60)
-        self.assertEqual(subprocess.check_output([build / 'host.exe'], timeout=30), b'42\n')
+        self.assertEqual(host_output([build / 'host.exe']), b'42\n')
         # Rebuild while a host maps the DLL: publication moves it aside.
         with subprocess.Popen([build / 'host.exe'], cwd=build) as host:
             self.front(project, 'build', '--lib', '--header')
@@ -224,7 +230,7 @@ class Examples(unittest.TestCase):
         for flags in ([], ['--release']):
             self.front(project, 'build', '--lib', '--header', *flags)
             subprocess.run(['pwsh', '-NoProfile', '-File', 'build.ps1'], cwd=project, check=True, timeout=120)
-            self.assertEqual(subprocess.check_output([project / 'build/host.exe'], timeout=30), b'hours=9,17,17 destroyed=3\n')
+            self.assertEqual(host_output([project / 'build/host.exe']), b'hours=9,17,17 destroyed=3\n')
             # SQLITE_ABORT on refused entry, wrong threads and runtimes.
             cc = ['clang', '--target=x86_64-pc-windows-msvc', '-std=c11', '-Ibuild', '-I.', f'-I{ROOT / "src"}',
                   *os.environ.get('CPPFLAGS', '').split(), str(ROOT / 'tests/clock.c'), 'build/clock.dll.lib',
