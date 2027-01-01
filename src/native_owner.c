@@ -153,6 +153,19 @@ static void join_owner(FlActorLink *link) {
     if (exit) fl_drop(exit);
 }
 
+// A failed handler can bypass both native_complete and native_leave.
+// No completion can arrive once dispatch has unwound. Close admission
+// and drain any external interrupt before publishing that exit.
+static void leave_locked(Owner *o) {
+    if (o->state == LIVE) {
+        o->state = STOPPING;
+        cancel_pending(o);
+    }
+    o->active = 0;
+    o->registered = 0;
+    while (o->in_flight) pal_cond_wait(&o->changed, &o->lock);
+}
+
 // Setup's reports go straight to the scope's sink, on both normal and
 // abnormal returns. The trampoline never joins or frees the owner.
 static PAL_THREAD_FN(trampoline) {
@@ -164,6 +177,7 @@ static PAL_THREAD_FN(trampoline) {
     FlInvokeStatus status = fl_task_enter2(o->invoke, o->run, start, 1, &exit);
     fl_task_bind_reports(saved);
     pal_mutex_lock(&o->lock);
+    leave_locked(o);
     o->status = status;
     o->exit = status == FL_OK ? exit : 0;
     o->exited = 1;
@@ -179,6 +193,10 @@ static Word refuse(Word scope, Word run, Word init, Word error) {
     fl_drop(scope);
     fl_drop(run);
     fl_drop(init);
+    if (cancelled(fl_group_current_deadline())) {
+        fl_drop(error);
+        return fl_task_abandon();
+    }
     return fl_task_call_ok(fl_task_error(error), 1);
 }
 
@@ -189,8 +207,9 @@ Word fl_native_launch(Word scope, Word run, Word init, Word capacity, Word wake,
     if (!parked) return refuse(scope, run, init, fl_make(WAIT_CAPACITY_FULL, 0, 0, NULL));
     Owner *o = calloc(1, sizeof *o);
     Slot *slots = o ? calloc((size_t)capacity, sizeof *slots) : NULL;
-    if (!slots || pal_mutex_init(&o->lock) || cond_init_monotonic(&o->changed)) {
-        if (o && slots) pal_mutex_destroy(&o->lock);
+    int locked_initialized = slots && !pal_mutex_init(&o->lock);
+    if (!locked_initialized || cond_init_monotonic(&o->changed)) {
+        if (locked_initialized) pal_mutex_destroy(&o->lock);
         free(slots);
         free(o);
         if (parked == 2) fl_group_park_end();
@@ -338,12 +357,7 @@ Word fl_native_complete(Word loop, Word outcome) {
 Word fl_native_leave(Word loop) {
     Owner *o = from_loop(loop);
     pal_mutex_lock(&o->lock);
-    if (o->state == LIVE) {
-        o->state = STOPPING;
-        cancel_pending(o);
-    }
-    o->registered = 0;
-    while (o->in_flight) pal_cond_wait(&o->changed, &o->lock);
+    leave_locked(o);
     pal_mutex_unlock(&o->lock);
     return 0;
 }

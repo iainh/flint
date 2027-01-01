@@ -30,6 +30,7 @@ enum Setup {
     LATE_FAILED,      // dispatch, then NativeSetupFailed
     LATE_TEARDOWN,    // dispatch, then two identical reports
     LATE_ABORT,       // dispatch, C binding reports a close, then FL_ABNORMAL
+    ABORT_ACTIVE,     // handler never returns to complete or leave dispatch
     WAIT_THEN_SERVE,  // block before dispatch until the scope is cancelled
 };
 
@@ -114,6 +115,10 @@ static Word setup(Word run, Word start) {
         break;
     case ABORT_EARLY:
         fl_drop(loop);
+        return fl_task_abandon();
+    case ABORT_ACTIVE:
+        assert(fl_native_enter(fl_copy(loop), (Word)interrupt, (Word)&gate_open));
+        fl_drop(fl_native_next(loop));
         return fl_task_abandon();
     case TWICE:
         serve(loop, 0);
@@ -265,6 +270,12 @@ static Word late(Word kind, Word scope) {
     assert(tag == 0);
     Word id = submit(owner, 1, -1), done;
     Word outcome = take_wait(owner, &done);
+    if (kind == ABORT_ACTIVE) {
+        assert(outcome == (Word)-2);
+        submit(owner, 2, 1);
+        fl_drop(id);
+        return fl_task_call_ok(owner, 1);
+    }
     fl_drop(outcome);
     fl_drop(done);
     fl_drop(id);
@@ -448,6 +459,14 @@ int main(void) {
     result = run_scope(late, LATE_ABORT, 1);
     assert(reports(result, &cause) == 1 && fl_tag(cause) == 0);
     assert(fl_tag(fl_field_borrow(cause, 0)) == 5);
+    fl_drop(result);
+
+    // An independent exit must close admission before scope shutdown.
+    // No caller should wait for a completion or interrupt a dead owner.
+    reset();
+    result = run_scope(late, ABORT_ACTIVE, 1);
+    assert(reports(result, &cause) == 0 && fl_tag(cause) == 0);
+    assert(!atomic_load(&interrupts));
     fl_drop(result);
 
     // Cancellation before the first dispatch entry, then after publication.
