@@ -1201,8 +1201,12 @@ class LanguageServer(unittest.TestCase):
         copy = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, copy)
         shutil.copytree(self.project, copy, dirs_exist_ok=True)
+        subprocess.run([FLINT, 'lint', '--fix'], cwd=copy, check=True, capture_output=True)
+        default_fixed = (copy / 'src/main.fl').read_text()
+        (copy / 'src/main.fl').write_text(source)
         subprocess.run([FLINT, 'lint', '--warn', 'missing_annotation', '--fix'], cwd=copy, check=True, capture_output=True)
         expected = (copy / 'src/main.fl').read_text()
+        self.assertNotEqual(default_fixed, expected)
         self.assertNotEqual(expected, source)
         # A didChange queued behind didOpen cancels the first check: its
         # findings and fixes for the older text must never appear.
@@ -1253,11 +1257,33 @@ class LanguageServer(unittest.TestCase):
             prefix = '\n'.join(lines[:p['line']]) + ('\n' if p['line'] else '')
             units = lines[p['line']].encode('utf-16-le')[:2 * p['character']].decode('utf-16-le')
             return len(prefix) + len(units)
-        unique = {(offset(e['range']['start']), offset(e['range']['end']), e['newText']) for e in edits}
-        fixed = source
-        for start, end, text in sorted(unique, reverse=True):
-            fixed = fixed[:start] + text + fixed[end:]
+        def apply(edits):
+            unique = {(offset(e['range']['start']), offset(e['range']['end']), e['newText']) for e in edits}
+            out = source
+            for start, end, text in sorted(unique, reverse=True):
+                out = out[:start] + text + out[end:]
+            return out
+        fixed = apply(edits)
         self.assertEqual(fixed, expected)
+
+        # Fix all applies what the policy enables, as `lint --fix` does.
+        def fix_all(kind='source.fixAll'):
+            result = self.request('textDocument/codeAction', textDocument={'uri': main.as_uri()},
+                                  range={'start': at(source, 'fn add'), 'end': at(source, 'fn add')},
+                                  context={'diagnostics': [], 'only': [kind]})
+            self.assertEqual([(a['title'], a['kind']) for a in result], [('Apply safe lint fixes', 'source.fixAll.flint')])
+            edit = result[0]['edit']
+            self.assertEqual(edit['documentChanges'][0]['textDocument']['version'], 2)
+            return apply(edit['changes'][main.as_uri()])
+        self.assertIn('source.fixAll.flint', self.caps['codeActionProvider']['codeActionKinds'])
+        self.assertEqual(fix_all(), default_fixed)
+        manifest = self.project / 'flint.toml'
+        self.open(manifest, 1, 'name = "probe"\n[lint]\nmissing_annotation = "warn"\n')
+        self.assertIn('missing_annotation', [d['code'] for d in self.lint_report(main, 2)])
+        self.assertEqual(fix_all('source.fixAll.flint'), expected)
+        self.send('textDocument/didClose', {'textDocument': {'uri': manifest.as_uri()}})
+        self.assertNotIn('missing_annotation', [d['code'] for d in self.lint_report(main, 2)])
+        self.assertEqual(fix_all(), default_fixed)
         # A second pass finds nothing to fix.
         self.change(main, 3, fixed)
         self.assertEqual(self.lint_report(main, 3), [])

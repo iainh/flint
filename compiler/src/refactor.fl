@@ -2,6 +2,7 @@ import actions
 import editor
 import extract
 import flint/bytes
+import flint/int
 import flint/list
 import flint/result
 import flint/string
@@ -27,7 +28,9 @@ fn wants(only: json.Value, kind: String) -> Bool {
   }
 }
 
-pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, file: String, text: String, params: json.Value, stdlib: List(syntax.Module), fixes: #(Int, List(lint.Finding))) -> String {
+pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, file: String, text: String, params: json.Value, stdlib: List(syntax.Module), lints: #(Int, List(lint.Finding), List(lint.Finding))) -> String {
+  let #(version, found, enabled) = lints
+  let fixes = #(version, found)
   let range = json.get(params, "range")
   let from = json.get(range, "start")
   let to = json.get(range, "end")
@@ -54,9 +57,10 @@ pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, f
           False -> lint_actions(fixes, uri, text, start, end, "missing_annotation", pipeline.convert(uri, text, selection, start, end, quick))
         }
       }
+      let all = case wants(only, "source.fixAll.flint") { True -> fix_all(version, enabled, uri, text, rewrites) False -> rewrites }
       case case start < end { True -> wants(only, "refactor.extract") False -> False } {
-        False -> lsp_query.array(rewrites)
-        True -> lsp_query.array(list.fold(extract.collect(files, uri, file, text, selection), rewrites, fn(xs, x) { [x, ..xs] }))
+        False -> lsp_query.array(all)
+        True -> lsp_query.array(list.fold(extract.collect(files, uri, file, text, selection), all, fn(xs, x) { [x, ..xs] }))
       }
     }
   }
@@ -85,6 +89,26 @@ fn lint_actions(fixes: #(Int, List(lint.Finding)), uri: String, text: String, st
     }
     lint.NoFix -> xs
   } })
+}
+
+// Every enabled fix in the file at once, as `front lint --fix` applies
+// them: in order, skipping any edit that overlaps an earlier one.
+fn fix_all(version: Int, enabled: List(lint.Finding), uri: String, text: String, acc: List(String)) -> List(String) {
+  let edits = list.filter_map(enabled, fn(f) { case f.fix { lint.Edit(a, b, t) -> Ok(#(a, b, t)) lint.NoFix -> Error(Nil) } })
+  let sorted = list.sort(edits, fn(x, y) {
+    let #(a, b, _) = x
+    let #(c, d, _) = y
+    case a == c { True -> int.compare(b, d) False -> int.compare(a, c) }
+  })
+  let #(_, chosen) = list.fold(sorted, #(0, []), fn(state, e) {
+    let #(pos, kept) = state
+    let #(a, b, t) = e
+    case a < pos { True -> state False -> #(b, [actions.Edit(actions.span(text, a, b), t), ..kept]) }
+  })
+  case chosen {
+    [] -> acc
+    _ -> [actions.make_versioned("Apply safe lint fixes", "source.fixAll.flint", uri, version, list.reverse(chosen)), ..acc]
+  }
 }
 
 fn import_name(line: String) -> String {

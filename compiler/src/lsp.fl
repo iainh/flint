@@ -190,9 +190,8 @@ fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
   } }
 }
 
-// src/lsp.zig: the same lint IDs and ranges as `front lint`, with the
-// unsaved manifest's [lint] policy. Invalid settings report on flint.toml.
-fn lint_items(root: String, docs: List(Doc), cache: editor.Cache, memo: lint.Memo, checked: Bool) -> #(lint.Memo, List(#(String, String))) {
+// The unsaved manifest, its lint policy and any settings error.
+fn lint_policy(root: String, docs: List(Doc)) -> #(String, lint.Policy, List(#(String, String))) {
   let manifest = case find(docs, "flint.toml") {
     Ok(Doc(_, _, _, text)) -> text
     Error(_) -> case fs.read(path.join(root, "flint.toml")) { Ok(data) -> result.unwrap(bytes.to_string(data), "") Error(_) -> "" }
@@ -207,6 +206,13 @@ fn lint_items(root: String, docs: List(Doc), cache: editor.Cache, memo: lint.Mem
         ",\"message\":", json.quote(diagnostics.lsp_message(entry)), "}"]))])
     }
   }
+  #(manifest, policy, config)
+}
+
+// src/lsp.zig: the same lint IDs and ranges as `front lint`, with the
+// unsaved manifest's [lint] policy. Invalid settings report on flint.toml.
+fn lint_items(root: String, docs: List(Doc), cache: editor.Cache, memo: lint.Memo, checked: Bool) -> #(lint.Memo, List(#(String, String))) {
+  let #(manifest, policy, config) = lint_policy(root, docs)
   let modules = list.map(editor.checked_documents(cache), fn(d) { let editor.Document(_, _, m) = d m })
   let files = editor.sources(cache)
   // Like the CLI, run syntax rules after type errors, but only on a resolved project.
@@ -471,16 +477,19 @@ fn buffer(projects: List(Project), params: json.Value, missing: String, answer: 
   }
 }
 
-// The buffer's version and its lint fixes. Typed fixes need the last
-// completed check to have succeeded, because only that updates them.
-fn lint_fixes(projects: List(Project), params: json.Value) -> #(Int, List(lint.Finding)) {
+// The buffer's version, its lint fixes and those the policy enables.
+// Typed fixes need the last completed check to have succeeded, because
+// only that updates them.
+fn lint_fixes(projects: List(Project), params: json.Value) -> #(Int, List(lint.Finding), List(lint.Finding)) {
   case editor_path.decode(document_uri(params)) {
-    Error(_) -> #(0, [])
-    Ok(target) -> list.fold(projects, #(0, []), fn(previous, p) { case p { Project(root, docs, cache, _, memo) ->
+    Error(_) -> #(0, [], [])
+    Ok(target) -> list.fold(projects, #(0, [], []), fn(previous, p) { case p { Project(root, docs, cache, _, memo) ->
       list.fold(docs, previous, fn(acc, d) { case d { Doc(file, _, version, text) -> case path.join(root, file) == target {
         True -> {
           let editor.Stats(_, ok, _, _, _) = editor.stats(cache)
-          #(version, lint.memo_fixes(memo, file, bytes.from_string(text), ok))
+          let fixes = lint.memo_fixes(memo, file, bytes.from_string(text), ok)
+          let #(_, policy, _) = lint_policy(root, docs)
+          #(version, fixes, lint.finish(policy, fixes))
         }
         False -> acc
       } } })
@@ -604,7 +613,7 @@ fn request(state: State, method: String, params: json.Value, id: String, project
           "\"inlayHintProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"type\",\"enumMember\",\"function\",\"variable\"],\"tokenModifiers\":[\"declaration\"]},\"full\":true},",
           "\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"workspaceSymbolProvider\":true,",
           "\"completionProvider\":{\"triggerCharacters\":[\".\",\"/\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},",
-          "\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"refactor.extract\",\"refactor.rewrite\"]},",
+          "\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\",\"refactor.extract\",\"refactor.rewrite\",\"source.fixAll.flint\"]},",
           "\"callHierarchyProvider\":true,\"foldingRangeProvider\":true}}"]))
         let watch = json.get(params, "capabilities") |> json.get("workspace") |> json.get("didChangeWatchedFiles")
         let diag = json.get(params, "capabilities") |> json.get("textDocument") |> json.get("publishDiagnostics")
