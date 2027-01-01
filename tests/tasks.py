@@ -254,7 +254,26 @@ fn pair(a: Int, b: Int) -> Int { a * 100 + b }
   })
 }
 
+type Row { Row(a: Int, b: String) }
+fn sub(from x: Int, minus y: Int) -> Int { x - y }
+
+// Labelled arguments, a record update and an unsafe block may await too.
+@native_only fn shapes() -> Result(Int, task.RuntimeFailure) {
+  task.scope(fn(s) {
+    let a = task.start(s, fn() { 10 })
+    let b = task.start(s, fn() { 3 })
+    let c = task.start(s, fn() { 40 })
+    let d = task.start(s, fn() { 500 })
+    let r = Row(..Row(a: 1, b: "kept"), a: task.await(c))
+    sub(minus: task.await(b), from: task.await(a)) + r.a + string.length(r.b) + unsafe { task.await(d) }
+  })
+}
+
 @native_only pub fn main() -> Nil {
+  case shapes() {
+    Ok(n) -> io.println_int(n)
+    Error(_) -> io.println("failed")
+  }
   case positions(True) {
     Ok(#(y, z, label)) -> { io.println_int(y) io.println_int(z) io.println(label) }
     Error(_) -> io.println("failed")
@@ -270,7 +289,7 @@ fn pair(a: Int, b: Int) -> Int { a * 100 + b }
   }
 }
 ''')
-        self.compare('before\n106\n306\nabcd!\nbefore\n1\n42\n')
+        self.compare('551\nbefore\n106\n306\nabcd!\nbefore\n1\n42\n')
 
     def test_outer_cancellation(self):
         # DESIGN §17: cancellation from an enclosing group is not a local

@@ -257,7 +257,12 @@ const Rewrite = struct {
         const loc = e.loc;
         switch (e.data) {
             .int, .float, .string, .name, .lambda => unreachable,
-            .unsafe_block => return r.d.fail(loc, "task.await cannot appear inside an unsafe block; bind its result with let first", .{}),
+            // foreign.zig usually strips unsafe blocks first. Where one
+            // remains, the rewritten inner expression stays inside it.
+            .unsafe_block => |x| {
+                const n, const h = try r.hole(loc);
+                return r.cps(x, .{ .expr = try r.apply(k, try r.node(loc, .{ .unsafe_block = h })), .hole = n, .closed = false }, fail);
+            },
             .neg => |x| {
                 const n, const h = try r.hole(loc);
                 return r.cps(x, .{ .expr = try r.apply(k, try r.node(loc, .{ .neg = h })), .hole = n, .closed = false }, fail);
@@ -289,10 +294,9 @@ const Rewrite = struct {
                     const status = try r.call(loc, "0:flint/task.await_status", c.args);
                     return r.branch(loc, status, t, try r.apply(k, try r.ref(loc, t)), fail);
                 }
-                // src/parser.zig evaluates labelled arguments in declaration
-                // order. Keep that order explicit instead of guessing it here.
-                if (c.labels.len != 0)
-                    return r.d.fail(loc, "task.await cannot appear in a labelled argument list; bind its result with let first", .{});
+                // declarations.zig has already put labelled arguments in
+                // declaration order. Only a record update keeps its ".."
+                // label; its inherit$ placeholders are names and stay put.
                 return r.arguments(e, c, 0, &.{}, k, fail);
             },
             .block => |stmts| {
