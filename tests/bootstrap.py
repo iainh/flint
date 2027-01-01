@@ -1315,7 +1315,10 @@ pub fn main() -> Nil { io.println(pick(True, 5)) io.println(pick(False, 5)) }
         many = 'pub fn main() -> Int { ' + '1 ' * 100_000 + '0 }\n'
         live = 'import flint/process pub fn main() {\n' + ''.join(f'let a{i} = {i}\n' for i in range(500))
         live += ''.join(f'let b{i} = a{i} + 1\n' for i in range(500)) + 'process.set_exit_status(b499 % 7) }\n'
-        for source, status in [(many, 0), (live, 500 % 7)]:
+        awaited = ('import flint/task pub fn main() -> Nil { let result = task.scope(fn(s) { '
+                   'let h = task.start(s, fn() { 42 }) ' + '1 ' * 20_000 +
+                   'task.await(h) }) assert result == Ok(42) }\n')
+        for source, status in [(many, 0), (live, 500 % 7), (awaited, 0)]:
             with self.subTest(source=source[:40]):
                 project = self.project()
                 (project / 'src/main.fl').write_text(source)

@@ -146,7 +146,6 @@ fn children(node: core.Node) -> List(core.Expr) {
     core.Apply(f, args) -> [f, ..args]
     core.Binary(_, x, y) -> [x, y]
     core.Neg(x) -> [x]
-    core.Let(_, v, b) -> [v, b]
     core.Match(s, arms) -> [s, ..list.map(arms, fn(arm) { let core.Arm(_, b) = arm b })]
     _ -> []
   }
@@ -154,8 +153,7 @@ fn children(node: core.Node) -> List(core.Expr) {
 
 // Whether this body, outside nested lambdas, can leave abnormally.
 fn leaves_in(s: Set(String), ts: List(core.Ty), e: core.Expr) -> Bool {
-  let core.Expr(_, _, node) = e
-  leaving(s, ts, node) || list.any(children(node), fn(x) { leaves_in(s, ts, x) })
+  has(Ctx("", Calls(s, ts)), e)
 }
 
 // All closures of one arrow share the same indirect ABI. Include runtime
@@ -177,6 +175,7 @@ fn types_in(s: Set(String), ts: List(core.Ty), e: core.Expr, acc: List(core.Ty))
   let core.Expr(_, t, node) = e
   let add = fn(acc) { case list.contains(acc, t) { True -> acc False -> [t, ..acc] } }
   case node {
+    core.Let(_, v, b) -> types_in(s, ts, b, types_in(s, ts, v, acc))
     core.Lambda(_, body) -> {
       let acc = types_in(s, ts, body, acc)
       case leaves_in(s, ts, body) { True -> add(acc) False -> acc }
@@ -210,6 +209,7 @@ fn scopes(e: core.Expr) -> Bool {
   case node {
     core.Direct("flint/task.scope", _) -> True
     core.Lambda(_, b) -> scopes(b)
+    core.Let(_, v, b) -> case scopes(v) { True -> True False -> scopes(b) }
     _ -> list.any(children(node), scopes)
   }
 }
@@ -220,7 +220,22 @@ fn has(ctx: Ctx, e: core.Expr) -> Bool {
     Ctx(_, Awaits) -> case node { core.Direct("flint/task.await", _) -> True _ -> False }
     Ctx(_, Calls(s, ts)) -> leaving(s, ts, node)
   }
-  here || list.any(children(node), fn(x) { has(ctx, x) })
+  case node {
+    core.Let(_, v, b) -> case has(ctx, v) { True -> True False -> has(ctx, b) }
+    _ -> here || list.any(children(node), fn(x) { has(ctx, x) })
+  }
+}
+
+// A block nests one Let per statement. Walk its spine in tail position,
+// then put the bindings back around the rewritten final expression.
+fn block(ctx: Ctx, e: core.Expr, n: Int, step: fn(Ctx, core.Expr, Int) -> Result(#(core.Expr, Int), String), steps: List(core.Step)) -> Result(#(core.Expr, Int), String) {
+  case e {
+    core.Expr(at, _, core.Let(name, v, b)) -> case step(ctx, v, n) {
+      Error(why) -> Error(why)
+      Ok(#(v, n)) -> block(ctx, b, n, step, [core.Step(at, name, v), ..steps])
+    }
+    _ -> result.map(step(ctx, e, n), fn(r) { #(core.sequence(steps, r.0), r.1) })
+  }
 }
 
 fn walk_all(ctx: Ctx, es: List(core.Expr), n: Int, step: fn(Ctx, core.Expr, Int) -> Result(#(core.Expr, Int), String)) -> Result(#(List(core.Expr), Int), String) {
@@ -241,7 +256,6 @@ fn rebuild(e: core.Expr, xs: List(core.Expr)) -> core.Expr {
     core.Apply(_, _), [f, ..args] -> core.Apply(f, args)
     core.Binary(op, _, _), [x, y] -> core.Binary(op, x, y)
     core.Neg(_), [x] -> core.Neg(x)
-    core.Let(name, _, _), [v, b] -> core.Let(name, v, b)
     core.Match(_, arms), [s, ..bodies] -> core.Match(s, list.map(list.zip(arms, bodies), fn(pair) {
       let #(core.Arm(p, _), b) = pair
       core.Arm(p, b)
@@ -265,6 +279,7 @@ fn walk(ctx: Ctx, e: core.Expr, n: Int) -> Result(#(core.Expr, Int), String) {
       #(core.Expr(at, t, core.Direct("flint/task.scope", [core.Expr(lat, lt, core.Lambda(params, body))])), n)
     }
     core.Lambda(params, b) -> result.map(walk(ctx, b, n), fn(r) { #(core.Expr(at, t, core.Lambda(params, r.0)), r.1) })
+    core.Let(_, _, _) -> block(ctx, e, n, walk, [])
     _ -> result.map(walk_all(ctx, children(node), n, walk), fn(r) { #(rebuild(e, r.0), r.1) })
   }
 }
@@ -292,6 +307,7 @@ fn lambdas(ctx: Ctx, e: core.Expr, n: Int) -> Result(#(core.Expr, Int), String) 
       })
       #(core.Expr(at, t, core.Lambda(params, b)), n)
     }
+    core.Let(_, _, _) -> block(ctx, e, n, lambdas, [])
     _ -> result.map(walk_all(ctx, children(node), n, lambdas), fn(r) { #(rebuild(e, r.0), r.1) })
   }
 }
@@ -354,6 +370,18 @@ fn check(call: core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr, Int),
   }
 }
 
+// Skip ordinary bindings once instead of searching the whole suffix for
+// the same checked call after every statement.
+fn prefix(ctx: Ctx, e: core.Expr, steps: List(core.Step)) -> #(List(core.Step), core.Expr) {
+  case e {
+    core.Expr(at, _, core.Let(name, v, b)) -> case has(ctx, v) {
+      False -> prefix(ctx, b, [core.Step(at, name, v), ..steps])
+      True -> #(steps, e)
+    }
+    _ -> #(steps, e)
+  }
+}
+
 fn cps(ctx: Ctx, e: core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr, Int), String) {
   let core.Expr(at, t, node) = e
   let K(_, closed, kt, _) = k
@@ -377,8 +405,9 @@ fn cps(ctx: Ctx, e: core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr, 
         False -> wrap(ctx, e, k, fail, n)
         True -> case has(ctx, v) {
           False -> {
-            use #(b, n) <- result.map(cps(ctx, b, k, fail, n))
-            #(core.Expr(at, kt, core.Let(name, v, b)), n)
+            let #(steps, tail) = prefix(ctx, b, [core.Step(at, name, v)])
+            use #(out, n) <- result.map(cps(ctx, tail, k, fail, n))
+            #(core.sequence(steps, out), n)
           }
           True -> cps(ctx, v, K(fn(x, n) {
             use #(b, n) <- result.map(cps(ctx, b, k, fail, n))

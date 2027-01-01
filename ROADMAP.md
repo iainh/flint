@@ -548,10 +548,11 @@ The release requires heterogeneous groups, timeouts, races, selection, scoped ac
 - [x] Migrate [lookup.exchange](examples/lookup/src/lookup.fl) from handwritten C owner loops to two `actor.start_native_with_wake` owners with interrupt hooks. Keep the loopback driver in the example, borrow its loop and wake both request paths on conversion failure.
 - [x] Run [lookup](tests/lookup.py) on both compilers. Require `retries > 0`, `ok=9 cancelled=1 live_statements=0`, gated callback cancellation and clean shutdown after an injected driver failure. [Measure cancellation-to-finalization latency](bench/lookup.md).
 
-## 0.23.1 · Preserve supervisor failures on Windows
+## 0.23.1 · Fix Windows supervision and long task blocks
 
 - [x] Keep the full child index or managed supervisor label in the [task scope](src/task_scope.c). On 64-bit Windows, a C `long` loses the upper 32 bits of the label pointer. The [restart intensity test](tests/supervisor.py) reads the label after the children stop.
 - [x] Run the [task suite](tests/tasks.py) in [Windows CI](.github/workflows/windows.yml) alongside the supervisor and channel tests. Cover checked callback returns, cancellation, actor shutdown, native owners and teardown reports in development and release builds.
+- [x] Walk long blocks in the [self-hosted task passes](compiler/src/task_await.fl) without growing the stack or scanning the same prefix repeatedly. [Compile and run](tests/bootstrap.py) 100,000 statements and a scope with 20,000 statements before `task.await`.
 
 ## 0.24.0 · Integrate and validate compiler performance improvements
 
