@@ -909,3 +909,108 @@ pub fn lsp_diagnostic(f: Finding, data: bytes.Bytes, message: String) -> String 
 }
 
 pub fn path_text(files: List(source.Source), path: String) -> Result(bytes.Bytes, Nil) { text_of(files, path) }
+
+// Editors: findings before policy, per module. Syntax findings depend only
+// on the module's text. Typed findings also depend on the modules it
+// imports, so they are replaced only after a successful check, for the
+// modules whose text or project imports changed since the last one.
+type Saved { Saved(bytes.Bytes, List(Finding)) }
+pub type Memo { Memo(String, Dict(String, Saved), Dict(String, Saved)) }
+
+pub fn memo() -> Memo { Memo("", dict.new(), dict.new()) }
+
+fn saved_findings(d: Dict(String, Saved), path: String, data: bytes.Bytes) -> Result(List(Finding), Nil) {
+  case dict.get(d, path) {
+    Ok(Saved(text, found)) if text == data -> Ok(found)
+    _ -> Error(Nil)
+  }
+}
+
+fn by_path(found: List(Finding)) -> Dict(String, List(Finding)) {
+  list.fold(list.reverse(found), dict.new(), fn(acc, f) { dict.insert(acc, f.path, [f, ..result.unwrap(dict.get(acc, f.path), [])]) })
+}
+
+fn module_text(texts: Dict(String, bytes.Bytes), m: syntax.Module) -> Result(#(String, bytes.Bytes), Nil) {
+  let syntax.Module(name, _, _, _, _) = m
+  let path = path_of(name)
+  result.map(dict.get(texts, path), fn(data) { #(path, data) })
+}
+
+/// Every finding for the project's modules, rerunning rules only where the
+/// memo is out of date. With checked False, only syntax rules run and the
+/// typed memo is kept for the next successful check.
+/// generic returns the checked Core for function IDs, and is called only
+/// for modules that need typed rules again.
+pub fn incremental(saved: Memo, manifest: String, modules: List(syntax.Module), generic: fn(List(String)) -> List(core.Fun), files: List(source.Source), checked: Bool) -> #(Memo, List(Finding)) {
+  let Memo(_, syn, typ) = case saved { Memo(m, _, _) if m == manifest -> saved _ -> memo() }
+  let by_name = list.fold(files, dict.new(), fn(acc, f) { let source.Source(path, data) = f dict.insert(acc, path, data) })
+  let texts = list.filter_map(modules, fn(m) { result.map(module_text(by_name, m), fn(t) { #(m, t) }) })
+  // Syntax findings for changed modules only.
+  let fresh = by_path(syntax_rules(list.filter_map(texts, fn(item) {
+    let #(m, #(path, data)) = item
+    case saved_findings(syn, path, data) { Ok(_) -> Error(Nil) Error(_) -> Ok(m) }
+  }), files))
+  let next_syn = list.fold(texts, dict.new(), fn(acc, item) {
+    let #(_, #(path, data)) = item
+    let found = case saved_findings(syn, path, data) { Ok(found) -> found Error(_) -> result.unwrap(dict.get(fresh, path), []) }
+    dict.insert(acc, path, Saved(data, found))
+  })
+  let syntactic = list.flat_map(texts, fn(item) { let #(_, #(path, _)) = item case dict.get(next_syn, path) { Ok(Saved(_, f)) -> f Error(_) -> [] } })
+  case checked {
+    False -> #(Memo(manifest, next_syn, typ), syntactic)
+    True -> {
+      // A module is out of date when its text changed or it imports one that is.
+      let changed = list.fold(texts, set.new(), fn(acc, item) {
+        let #(syntax.Module(name, _, _, _, _), #(path, data)) = item
+        case saved_findings(typ, path, data) { Ok(_) -> acc Error(_) -> set.insert(acc, name) }
+      })
+      let importers = list.fold(modules, dict.new(), fn(acc, m) {
+        let syntax.Module(name, imports, _, _, _) = m
+        list.fold(imports, acc, fn(d, imp) { let syntax.Import(_, target, _, _) = imp dict.insert(d, target, [name, ..result.unwrap(dict.get(d, target), [])]) })
+      })
+      let dirty = spread(set.to_list(changed), importers, changed)
+      let stale = list.filter(texts, fn(item) { let #(syntax.Module(name, _, _, _, _), _) = item set.contains(dirty, name) })
+      let stale_syntax = list.flat_map(stale, fn(item) { let #(_, #(path, _)) = item case dict.get(next_syn, path) { Ok(Saved(_, f)) -> f Error(_) -> [] } })
+      // Index only the stale modules' functions; most edits change one.
+      let stale_modules = list.map(stale, fn(item) { let #(m, _) = item m })
+      let typed = case stale_modules {
+        [] -> dict.new()
+        _ -> {
+          let ids = list.flat_map(stale_modules, fn(m) {
+            let syntax.Module(name, _, _, functions, _) = m
+            list.map(functions, fn(f) { let syntax.Function(_, fname, _, _, _, _, _) = f name <> "." <> fname })
+          })
+          by_path(typed_rules(stale_modules, modules, generic(ids), files, stale_syntax))
+        }
+      }
+      let next_typ = list.fold(texts, dict.new(), fn(acc, item) {
+        let #(syntax.Module(name, _, _, _, _), #(path, data)) = item
+        case set.contains(dirty, name), dict.get(typ, path) {
+          False, Ok(kept) -> dict.insert(acc, path, kept)
+          _, _ -> dict.insert(acc, path, Saved(data, result.unwrap(dict.get(typed, path), [])))
+        }
+      })
+      let all_typed = list.flat_map(texts, fn(item) { let #(_, #(path, _)) = item case dict.get(next_typ, path) { Ok(Saved(_, f)) -> f Error(_) -> [] } })
+      #(Memo(manifest, next_syn, next_typ), list.append(syntactic, all_typed))
+    }
+  }
+}
+
+fn spread(work: List(String), importers: Dict(String, List(String)), seen: Set(String)) -> Set(String) {
+  case work {
+    [] -> seen
+    [name, ..rest] -> {
+      let more = list.filter(result.unwrap(dict.get(importers, name), []), fn(n) { !set.contains(seen, n) })
+      spread(list.append(more, rest), importers, list.fold(more, seen, set.insert))
+    }
+  }
+}
+
+/// Fixable findings for one file from a memo, only while its saved text is
+/// the buffer's text. Typed fixes need the memo's last check to be current.
+pub fn memo_fixes(saved: Memo, path: String, data: bytes.Bytes, checked: Bool) -> List(Finding) {
+  let Memo(_, syn, typ) = saved
+  let found = list.append(result.unwrap(saved_findings(syn, path, data), []), case checked { True -> result.unwrap(saved_findings(typ, path, data), []) False -> [] })
+  // typed_rules replaces each annotated syntax finding with its fix.
+  list.filter(found, fn(f) { case f.fix { NoFix -> False Edit(_, _, _) -> True } })
+}

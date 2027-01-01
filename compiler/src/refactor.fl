@@ -1,12 +1,12 @@
 import actions
-import core
 import editor
 import extract
 import flint/bytes
 import flint/list
+import flint/result
 import flint/string
 import json
-import lexer
+import lint
 import lsp_query
 import navigation
 import pipeline
@@ -27,7 +27,7 @@ fn wants(only: json.Value, kind: String) -> Bool {
   }
 }
 
-pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, file: String, text: String, params: json.Value, stdlib: List(syntax.Module)) -> String {
+pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, file: String, text: String, params: json.Value, stdlib: List(syntax.Module), fixes: #(Int, List(lint.Finding))) -> String {
   let range = json.get(params, "range")
   let from = json.get(range, "start")
   let to = json.get(range, "end")
@@ -43,15 +43,15 @@ pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, f
     True -> {
       let selection = spans.Span(a, b, c, d)
       let only = json.get(json.get(params, "context"), "only")
-      let fixes = case wants(only, "quickfix") {
-        True -> quickfix.collect(files, cache, uri, file, text, selection, stdlib)
+      let quick = case wants(only, "quickfix") {
+        True -> lint_actions(fixes, uri, text, start, end, "unused_import", quickfix.collect(files, cache, uri, file, text, selection, stdlib))
         False -> []
       }
       let rewrites = case wants(only, "refactor.rewrite") {
-        False -> fixes
+        False -> quick
         True -> case start == end {
-          True -> annotation(files, uri, text, a, b, fixes)
-          False -> annotation(files, uri, text, a, b, pipeline.convert(uri, text, selection, start, end, fixes))
+          True -> lint_actions(fixes, uri, text, start, end, "missing_annotation", quick)
+          False -> lint_actions(fixes, uri, text, start, end, "missing_annotation", pipeline.convert(uri, text, selection, start, end, quick))
         }
       }
       case case start < end { True -> wants(only, "refactor.extract") False -> False } {
@@ -62,84 +62,32 @@ pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, f
   }
 }
 
-// Only print concrete types that need no new imports or callback contracts.
-fn concrete(t: core.Ty) -> String {
-  case t {
-    core.Con(name, args) -> case string.find(name, ".") {
-      Ok(_) -> ""
-      Error(_) -> case args {
-        [] -> name
-        _ -> {
-          let parts = list.map(args, concrete)
-          case list.fold(parts, False, fn(bad, x) { case x { "" -> True _ -> bad } }) {
-            True -> ""
-            False -> actions.join([name, "(", lsp_query.separated(parts, ", "), ")"])
-          }
-        }
+// The same edits as `front lint --fix`, from the memo of the last check
+// while it still matches this buffer. A cursor touching either end of a
+// finding selects it; a cursor gets the first inferred annotation.
+fn lint_actions(fixes: #(Int, List(lint.Finding)), uri: String, text: String, start: Int, end: Int, id: String, acc: List(String)) -> List(String) {
+  let #(version, found) = fixes
+  let data = bytes.from_string(text)
+  let hits = list.filter(found, fn(f) {
+    let from = lint.offset_of(data, f.line, f.column)
+    let to = lint.offset_of(data, f.end_line, f.end_column)
+    f.id == id && case start == end { True -> from <= start && start <= to False -> start < to && from < end }
+  })
+  let chosen = case id { "missing_annotation" -> list.take(hits, 1) _ -> hits }
+  list.fold(chosen, acc, fn(xs, f) { case f.fix {
+    lint.Edit(a, b, replacement) -> {
+      let title = case id {
+        "unused_import" -> "Remove unused import " <> import_name(string.trim(result.unwrap(string.byte_slice(text, a, b - a), "")))
+        _ -> "Add inferred type annotation"
       }
+      let kind = case id { "unused_import" -> "quickfix" _ -> "refactor.rewrite" }
+      [actions.make_versioned(title, kind, uri, version, [actions.Edit(actions.span(text, a, b), replacement)]), ..xs]
     }
-    _ -> ""
-  }
+    lint.NoFix -> xs
+  } })
 }
 
-fn annotation(files: List(navigation.File), uri: String, text: String, line: Int, col: Int, edits: List(String)) -> List(String) {
-  list.fold(files, edits, fn(acc, f) { case f { navigation.File(path, _, sites, _, _) -> case path == uri {
-    False -> acc
-    True -> list.fold(sites, acc, fn(xs, site) { case site {
-      navigation.Site(_, spans.Span(l, a, _, b), navigation.Definition(_, kind, _, _, inferred), t, _) -> {
-        let hit = case line == l { False -> False True -> case col >= a { False -> False True -> col < b } }
-        case hit {
-          False -> xs
-          True -> {
-            let end = spans.offset(text, l, b)
-            let info = case kind {
-              12 -> case t { core.Fn(_, ret) -> concrete(ret) _ -> "" }
-              13 -> case inferred { True -> concrete(t) False -> "" }
-              _ -> ""
-            }
-            case info {
-              "" -> xs
-              _ -> {
-                let at = signature(lexer.scan(bytes.from_string(text)), end, kind, 0, 0, -1)
-                case at < 0 {
-                  True -> xs
-                  False -> {
-                    let value = string.append(case kind { 12 -> " -> " _ -> ": " }, info)
-                    [actions.make("Add inferred type annotation", "refactor.rewrite", uri, [actions.Edit(actions.span(text, at, at), value)]), ..xs]
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-      _ -> xs
-    } })
-  } } })
-}
-
-// Let bindings and pattern variables have hints but no annotation syntax.
-fn signature(ts: lexer.Cursor, end: Int, kind: Int, braces: Int, depth: Int, close: Int) -> Int {
-  case ts {
-    lexer.Stopped(_) -> -1
-    lexer.Cursor(lexer.Token(_, word, _, _, _), _, i, _, _) -> case i <= end {
-      True -> {
-        let level = case word { "{" -> braces + 1 "}" -> braces - 1 _ -> braces }
-        signature(lexer.next(ts), end, kind, level, 0, -1)
-      }
-      False -> case braces {
-        0 -> case kind {
-          13 -> end
-          _ -> case close >= 0 {
-            True -> case word { "{" -> close _ -> -1 }
-            False -> {
-              let n = case word { "(" -> depth + 1 ")" -> depth - 1 _ -> depth }
-              signature(lexer.next(ts), end, kind, 0, n, case n { 0 -> i _ -> -1 })
-            }
-          }
-        }
-        _ -> -1
-      }
-    }
-  }
+fn import_name(line: String) -> String {
+  let rest = string.trim(string.drop_start(line, string.byte_length("import")))
+  case string.split(rest, " ") { [first, ..] -> case string.split(first, ".{") { [name, ..] -> name [] -> first } [] -> rest }
 }
