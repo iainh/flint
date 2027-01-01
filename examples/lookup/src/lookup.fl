@@ -1,5 +1,7 @@
 import c/lookup as shim
+import flint/actor
 import flint/bytes
+import flint/option.{None, Some}
 import flint/task
 
 // DESIGN §§17–18: only owned text crosses back from a connection owner.
@@ -7,6 +9,11 @@ import flint/task
 // cancellation request through observation of the finalized statement.
 pub type Reply { Found(String) Cancelled }
 pub type Report { Report(List(Reply), Int, Int, Int) }
+
+// One lookup for the client that sent request `index`. A held lookup
+// enters the fixture's gate() inside sqlite3_step.
+type Query { Query(index: Int, id: Int, hold: Int) }
+type Owner = actor.NativeOwner(Query, #(Int, String), String)
 
 // The driver waits on native sockets. The caller supplies the worker batch
 // mapper (typically `task.map`) so Flint can verify closure captures directly.
@@ -23,12 +30,17 @@ pub fn exchange(
   }
 }
 
+// Runs after the scope has joined both owners, so freeing the loop and
+// gates cannot race a completion's wake or an open gate.
 @native_only
 fn finish_with(h: Int, outcome: Result(Report, Nil)) -> Result(Report, Nil) {
   unsafe { shim.lookup_free(h) }
   outcome
 }
 
+// The loop and its wake descriptor outlive the scope. Leaving the scope,
+// whether the driver succeeded or failed, stops admission, interrupts any
+// gate() and joins both owners before their connections close.
 @native_only
 fn run(
   h: Int,
@@ -36,32 +48,223 @@ fn run(
   cancel_index: Int,
   convert: fn(List(Int)) -> Result(List(Int), task.RuntimeFailure),
 ) -> Result(Report, Nil) {
-  case push_keys(h, requests, 0) {
-    Error(_) -> Error(Nil)
-    Ok(count) -> case unsafe { shim.lookup_receive_all(h) } {
-      False -> Error(Nil)
-      True -> {
-        let held_key = unsafe { shim.lookup_key(h, cancel_index) }
-        case convert([held_key]) {
-          Ok([held_id]) -> case unsafe { shim.lookup_submit_held_and_cancel(h, held_id) } {
-            False -> Error(Nil)
-            True -> {
-              let #(remaining_indices, remaining_keys) = collect_remaining(h, count - 1, cancel_index, [], [])
-              case convert(remaining_keys) {
-                Ok(converted_ids) -> case set_ids(h, remaining_indices, converted_ids) {
-                  False -> Error(Nil)
-                  True -> case unsafe { shim.lookup_finish(h) } {
-                    False -> Error(Nil)
-                    True -> read_report(h)
-                  }
-                }
-                Error(_) -> Error(Nil)
+  case push_keys(h, requests, 0), unsafe { shim.lookup_open(h) } {
+    Ok(count), True -> {
+      use wake <- actor.with_wake(unsafe { shim.lookup_wake(h) })
+      let held_gate = unsafe { shim.lookup_gate(h, 0) }
+      let regular_gate = unsafe { shim.lookup_gate(h, 1) }
+      let outcome = task.scope(fn(s) {
+        let held = actor.start_native_with_wake(held_gate, capacity: 1, wake: wake, setup: connection, in: s)
+        let regular = actor.start_native_with_wake(regular_gate, capacity: 1, wake: wake, setup: connection, in: s)
+        case held, regular {
+          Ok(a), Ok(b) -> drive(h, a, b, count, cancel_index, convert)
+          _, _ -> Error(Nil)
+        }
+      })
+      // Startup, driver and teardown failures all fail the exchange.
+      case outcome {
+        Ok(Ok(report)) -> Ok(report)
+        _ -> Error(Nil)
+      }
+    }
+    _, _ -> Error(Nil)
+  }
+}
+
+// ---- Connection owners. Everything below runs on an owner thread.
+
+// sqlite3_close stays in the example: a failed close becomes a numeric
+// TeardownReport before the caller sees any text, and the setup error, if
+// any, travels with it.
+@native_only @no_suspend
+fn with_connection(gate: Int, @noescape body: @native_only @no_suspend fn(Int) -> Result(Nil, String)) -> actor.NativeExit(String) {
+  let db = unsafe { shim.lookup_db_open(gate) }
+  case db == 0 {
+    True -> actor.NativeSetupFailed("open")
+    False -> {
+      let outcome = body(db)
+      let rc = unsafe { shim.lookup_db_close(db) }
+      case rc, outcome {
+        0, Ok(_) -> actor.NativeExitedOk
+        0, Error(e) -> actor.NativeSetupFailed(e)
+        _, Ok(_) -> actor.NativeTeardownFailed(task.TeardownReport(0, "sqlite.connection", "close", "sqlite", rc), [], None)
+        _, Error(e) -> actor.NativeTeardownFailed(task.TeardownReport(0, "sqlite.connection", "close", "sqlite", rc), [], Some(e))
+      }
+    }
+  }
+}
+
+// The gate's interrupt only runs when the scope stops this owner. It lets
+// an active gate() return; cancelling a request never does.
+@native_only @no_suspend
+fn connection(gate: Int, loop: actor.NativeLoop(Query, #(Int, String), String)) -> actor.NativeExit(String) {
+  use db <- with_connection(gate)
+  use interrupt <- actor.with_interrupt(unsafe { shim.lookup_gate_interrupt() }, gate)
+  actor.dispatch_loop_with_interrupt(loop, interrupt, fn(q, cancel) { lookup(db, q, cancel) })
+  Ok(Nil)
+}
+
+@native_only @no_suspend
+fn lookup(db: Int, q: Query, cancel: actor.RequestCancel) -> actor.DispatchOutcome(#(Int, String), String) {
+  let Query(index, id, hold) = q
+  case unsafe { shim.lookup_db_query(db, id, hold, actor.request_cancel_address(cancel)) } {
+    0 -> case read_text(db, unsafe { shim.lookup_db_text_len(db) } - 1, []) {
+      Ok(text) -> actor.DispatchCompleted(#(index, text))
+      Error(_) -> actor.DispatchFailed("text")
+    }
+    1 -> actor.DispatchInterrupted
+    _ -> actor.DispatchFailed("no row")
+  }
+}
+
+@native_only @no_suspend
+fn read_text(db: Int, offset: Int, acc: List(Int)) -> Result(String, Nil) {
+  case offset < 0 {
+    True -> case bytes.from_list(acc) {
+      Ok(data) -> bytes.to_string(data)
+      Error(_) -> Error(Nil)
+    }
+    False -> {
+      let b = unsafe { shim.lookup_db_text_byte(db, offset) }
+      case b < 0 {
+        True -> Error(Nil)
+        False -> read_text(db, offset - 1, [b, ..acc])
+      }
+    }
+  }
+}
+
+// ---- The driver. Everything below runs in the scope body.
+
+@native_only
+fn drive(
+  h: Int,
+  held: Owner,
+  regular: Owner,
+  count: Int,
+  cancel_index: Int,
+  convert: fn(List(Int)) -> Result(List(Int), task.RuntimeFailure),
+) -> Result(Report, Nil) {
+  case unsafe { shim.lookup_receive_all(h) } {
+    False -> Error(Nil)
+    True -> case convert([unsafe { shim.lookup_key(h, cancel_index) }]) {
+      Ok([held_id]) -> case actor.try_submit_native(to: held, request: Query(cancel_index, held_id, 1)) {
+        Ok(request) -> case await_gate(h, held) && unsafe { shim.lookup_cancelled(h) } {
+          False -> Error(Nil)
+          True -> {
+            // The owner thread now sits inside sqlite3_step. Every remaining
+            // conversion runs on Flint's own workers while it stays there.
+            actor.cancel_native_request(on: held, id: request)
+            let #(indices, keys) = collect_remaining(h, count - 1, cancel_index, [], [])
+            case convert(keys) {
+              Ok(ids) -> case set_ids(h, indices, ids) && burst(h, held, regular, False) && unsafe { shim.lookup_finish(h) } {
+                True -> read_report(h)
+                False -> Error(Nil)
               }
+              Error(_) -> Error(Nil)
             }
           }
-          _ -> Error(Nil)
         }
+        Error(_) -> Error(Nil)
       }
+      _ -> Error(Nil)
+    }
+  }
+}
+
+// Fails at once when the held lookup completes without entering gate(),
+// such as a missing row, instead of waiting for a timer that never starts.
+@native_only
+fn await_gate(h: Int, held: Owner) -> Bool {
+  case actor.take_completed(from: held) {
+    Ok(_) -> False
+    Error(_) -> case unsafe { shim.lookup_drive_held(h) } {
+      0 -> await_gate(h, held)
+      1 -> True
+      _ -> False
+    }
+  }
+}
+
+// Answer the held client once its statement is finalized, keep the regular
+// owner's single slot busy, then handle one event until every client has
+// its reply.
+@native_only
+fn burst(h: Int, held: Owner, regular: Owner, held_done: Bool) -> Bool {
+  let held_reply = case held_done {
+    True -> Ok(True)
+    False -> case actor.take_completed(from: held) {
+      Ok(actor.Completion(_, actor.DispatchInterrupted)) -> case unsafe { shim.lookup_reply_cancelled(h) } {
+        True -> Ok(True)
+        False -> Error(Nil)
+      }
+      Ok(_) -> Error(Nil)
+      Error(_) -> Ok(False)
+    }
+  }
+  case held_reply {
+    Error(_) -> False
+    Ok(done) -> case advance(h, regular) && unsafe { shim.lookup_release_when_ready(h) } {
+      False -> False
+      True -> case unsafe { shim.lookup_done(h) } {
+        1 -> True
+        0 -> case unsafe { shim.lookup_drive(h) } {
+          True -> burst(h, held, regular, done)
+          False -> False
+        }
+        _ -> False
+      }
+    }
+  }
+}
+
+@native_only
+fn advance(h: Int, regular: Owner) -> Bool {
+  case submit(h, regular) {
+    False -> False
+    True -> case actor.take_completed(from: regular) {
+      Ok(actor.Completion(_, actor.DispatchCompleted(#(index, name)))) -> case send(h, index, name) {
+        True -> advance(h, regular)
+        False -> False
+      }
+      Ok(_) -> False
+      Error(_) -> True
+    }
+  }
+}
+
+@native_only
+fn submit(h: Int, regular: Owner) -> Bool {
+  let index = unsafe { shim.lookup_next(h) }
+  case index < 0 {
+    True -> index == -1
+    False -> case actor.try_submit_native(to: regular, request: Query(index, unsafe { shim.lookup_id(h, index) }, 0)) {
+      Ok(_) -> case unsafe { shim.lookup_submitted(h) } {
+        True -> submit(h, regular)
+        False -> False
+      }
+      Error(actor.NativeQueueFull(_)) -> {
+        unsafe { shim.lookup_defer(h) }
+        True
+      }
+      Error(actor.NativeOwnerStopped(_)) -> False
+    }
+  }
+}
+
+@native_only
+fn send(h: Int, index: Int, name: String) -> Bool {
+  let data = bytes.from_string(name)
+  unsafe { shim.lookup_reply_begin(h, index) } && push_bytes(h, data, 0, bytes.length(data)) && unsafe { shim.lookup_reply_end(h) }
+}
+
+@native_only
+fn push_bytes(h: Int, data: bytes.Bytes, i: Int, n: Int) -> Bool {
+  case i < n {
+    False -> True
+    True -> case unsafe { shim.lookup_reply_push(h, bytes.get_or(data, i, -1)) } {
+      True -> push_bytes(h, data, i + 1, n)
+      False -> False
     }
   }
 }

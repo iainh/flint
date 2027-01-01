@@ -205,13 +205,13 @@ jobs:
       - name: Gleam compatibility
         run: python tests/gleam.py compiler/build/front.exe --front
 
-      - name: Lookup reactor, owner and shim tests
+      - name: Lookup connection and shim tests
         run: |
           # The example declares the runtime's shared poller, src/reactor.c.
           $n = "examples/lookup/c"
           New-Item -ItemType Directory -Force build/c-tests | Out-Null
           clang --target=x86_64-pc-windows-msvc -std=c11 -Wall -Wextra $env:CPPFLAGS "-I$n" `
-            "$n/owner.c" "$n/loopback.c" src/reactor.c "$n/lookup_shim.c" tests/lookup_shim_test.c `
+            "$n/connection.c" "$n/loopback.c" src/reactor.c "$n/lookup_shim.c" tests/lookup_shim_test.c `
             $env:LDFLAGS -lsqlite3 -o build/c-tests/lookup_shim.exe
           if ($LASTEXITCODE) { throw "compile lookup_shim_test" }
           ./build/c-tests/lookup_shim.exe

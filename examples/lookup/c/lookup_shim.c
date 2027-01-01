@@ -1,7 +1,8 @@
 #define _GNU_SOURCE
 #include "lookup_shim.h"
+#include "connection.h"
+#include "gate.h"
 #include "loopback.h"
-#include "owner.h"
 #include "reactor.h"
 #include <errno.h>
 #include <stdlib.h>
@@ -12,7 +13,9 @@
 
 // DESIGN §18: progress lives in operation records, not one native stack per
 // socket. Only the driver touches descriptors and advances protocol state.
-// The driver runs only inside a step call; Flint converts keys in between.
+// The driver runs only inside a step call. Between steps Flint converts
+// keys and exchanges requests with two flint/actor native owners, one per
+// SQLite connection, which signal the loop's wake descriptor.
 enum { Limit = 64, Listener = Limit * 2, Timeout, Cancel, Slots };
 typedef struct {
     FlSocket fd;
@@ -28,35 +31,42 @@ typedef struct {
 
 typedef struct {
     FlLoop *loop;
-    FlOwner *held, *regular;
+    LookupGate *gates[2]; // held, regular
     Peer peers[Listener + 1];
     Request requests[Limit];
     unsigned count, accepted, received, finished, next;
-    int held_index, timer_set, released;
+    int held_index, timer_set, released, bursting, inject_gate;
     int64_t cancelled_at, elapsed, deferred, live;
-    enum { Collecting, Received, Held, Finished, Failed } stage;
+    Peer *reply; // the frame lookup_reply_push is filling
+    enum { Collecting, Opened, Received, Held, Finished, Failed } stage;
 } Exchange;
 
-// Owners write to the loop's wake descriptor until joined, so free them
-// first. Freeing an owner opens gate() and joins its SQLite thread. Client
-// frames stay intact: finished replies are read from them afterwards.
-static void teardown(Exchange *x) {
-    if (x->held) fl_owner_free(x->held);
-    if (x->regular) fl_owner_free(x->regular);
-    if (x->loop) fl_loop_free(x->loop);
-    x->held = x->regular = NULL;
-    x->loop = NULL;
+// Owners signal the wake descriptor and wait on the gates until their
+// scope joins them, so a failed step only closes sockets. The loop and
+// gates go with the session in lookup_free. Client frames stay intact:
+// finished replies are read from them afterwards.
+static void close_sockets(Exchange *x) {
     for (unsigned i = 0; i <= Listener; i++) {
         if (x->peers[i].fd != FL_NO_SOCKET) fl_close_socket(x->peers[i].fd);
         x->peers[i].fd = FL_NO_SOCKET;
     }
 }
 
+static void teardown(Exchange *x) {
+    close_sockets(x);
+    if (x->loop) fl_loop_free(x->loop);
+    x->loop = NULL;
+    for (int i = 0; i < 2; i++) lookup_gate_free(x->gates[i]);
+    x->gates[0] = x->gates[1] = NULL;
+}
+
 static _Bool fail(Exchange *x) {
-    teardown(x);
+    close_sockets(x);
     x->stage = Failed;
     return 0;
 }
+
+static int64_t held_gate(Exchange *x) { return (int64_t)(intptr_t)x->gates[0]; }
 
 static int receive_request(Exchange *x, unsigned slot) {
     Peer *p = &x->peers[slot];
@@ -123,27 +133,6 @@ static int socket_ready(Exchange *x, unsigned slot) {
     return 0;
 }
 
-static int reply(Exchange *x, FlReply result, int held) {
-    if (result.token >= x->count || result.status != held ||
-        (held && (!x->released || fl_owner_live(x->held))) || (!held && !result.text)) {
-        free(result.text);
-        return -1;
-    }
-    if (held) x->elapsed = fl_now_ns() - x->cancelled_at;
-    unsigned slot = x->requests[result.token].server;
-    Peer *p = &x->peers[slot];
-    size_t len = held ? 0 : strlen(result.text);
-    if (p->state != Waiting || len >= sizeof p->frame.data) {
-        free(result.text);
-        return -1;
-    }
-    p->frame = (FlFrame){.len = len + 1};
-    p->frame.data[0] = held;
-    if (!held) memcpy(p->frame.data + 1, result.text, len);
-    free(result.text);
-    p->state = Replying;
-    return socket_ready(x, slot);
-}
 
 // Block for one event. Every timer other than Cancel is the 10 s stall
 // guard armed by receive_all. Returns 1 when Cancel fired.
@@ -152,39 +141,6 @@ static int drive(Exchange *x) {
     if (fl_loop_wait(x->loop, &event)) return -1;
     if (event.events == FL_TIMER) return event.slot == Cancel ? 1 : -1;
     if (event.events != FL_WAKE && socket_ready(x, event.slot)) return -1;
-    return 0;
-}
-
-// Runs after cancellation and once every remaining id is present.
-static int advance(Exchange *x) {
-    FlReply result;
-    if (fl_owner_take(x->held, &result) && reply(x, result, 1)) return -1;
-
-    // DESIGN §18: the queue includes completions. On refusal keep the
-    // request here, collect a reserved reply, then retry without blocking.
-    // Even a very fast database must encounter backpressure: the first
-    // unread completion still owns the only slot.
-    for (;;) {
-        while (x->next < x->count) {
-            unsigned i = x->next;
-            if ((int)i != x->held_index) {
-                Request *r = &x->requests[i];
-                int rc = fl_owner_submit(x->regular, i, r->id, 0);
-                if (rc < 0) return -1;
-                if (!rc) { x->deferred++; break; }
-            }
-            x->next++;
-        }
-        if (!fl_owner_take(x->regular, &result)) break;
-        if (reply(x, result, 0)) return -1;
-    }
-    // A cancellation request is not a completion. Keep the first statement
-    // live until the other clients have actually received their replies.
-    if (!x->released && x->finished == x->count - 1) {
-        if (fl_owner_live(x->held) != 1) return -1;
-        x->released = 1;
-        fl_owner_release(x->held);
-    }
     return 0;
 }
 
@@ -201,8 +157,8 @@ static void destroy(Exchange *x) {
     free(x);
 }
 
-// An abandoned session can leave an owner thread inside gate(). Tear down
-// every idle session at exit; a busy one belongs to its running step.
+// Sessions still open at exit lost their owners with their scopes. Tear
+// down every idle one; a busy one belongs to its running step.
 static void reap(void) {
     Exchange *dead[Sessions];
     unsigned n = 0;
@@ -245,6 +201,7 @@ static _Bool release(int index, _Bool ok) {
     return ok && !x;
 }
 
+
 int64_t lookup_begin(int64_t cancel_index) {
     if (cancel_index < 0 || cancel_index >= Limit) return 0;
     fl_call_once(&reaper_once, register_reaper);
@@ -254,6 +211,9 @@ int64_t lookup_begin(int64_t cancel_index) {
     for (unsigned i = 0; i <= Listener; i++) x->peers[i].fd = FL_NO_SOCKET;
     x->held_index = (int)cancel_index;
     x->stage = Collecting;
+    // tests/lookup.py: fail the driver right after the held lookup enters gate().
+    const char *inject = getenv("LOOKUP_INJECT");
+    x->inject_gate = inject && !strcmp(inject, "gate");
     int64_t handle = 0;
     fl_mutex_lock(&table_lock);
     for (unsigned i = 0; i < Sessions; i++) {
@@ -279,14 +239,44 @@ _Bool lookup_push_key(int64_t handle, int64_t key) {
     return release(i, ok);
 }
 
-static _Bool receive_all(Exchange *x) {
+static _Bool open_loop(Exchange *x) {
     if (x->stage != Collecting || (unsigned)x->held_index >= x->count) return fail(x);
     x->loop = fl_loop_new(Slots);
     if (!x->loop) return fail(x);
-    FlSocket wake = fl_loop_wake_fd(x->loop);
-    x->held = fl_owner_new(wake, 1);
-    x->regular = fl_owner_new(wake, 1);
-    if (!x->held || !x->regular) return fail(x);
+    for (int i = 0; i < 2; i++)
+        if (!(x->gates[i] = lookup_gate_new(fl_loop_wake_fd(x->loop)))) return fail(x);
+    x->stage = Opened;
+    return 1;
+}
+
+_Bool lookup_open(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    return x ? release(i, open_loop(x)) : 0;
+}
+
+// The descriptor and gates stay valid until lookup_free, which Flint
+// calls only after the scope has joined both owners.
+int64_t lookup_wake(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    if (!x) return -1;
+    int64_t fd = x->stage == Opened ? (int64_t)fl_loop_wake_fd(x->loop) : -1;
+    release(i, 1);
+    return fd;
+}
+
+int64_t lookup_gate(int64_t handle, int64_t which) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    if (!x) return 0;
+    int64_t gate = x->stage == Opened && (which == 0 || which == 1) ? (int64_t)(intptr_t)x->gates[which] : 0;
+    release(i, 1);
+    return gate;
+}
+
+static _Bool receive_all(Exchange *x) {
+    if (x->stage != Opened) return fail(x);
     uint16_t port;
     FlSocket fd = x->peers[Listener].fd = fl_listen(&port);
     if (fd == FL_NO_SOCKET || fl_loop_arm(x->loop, Listener, fd, FL_IN) || fl_loop_timer(x->loop, Timeout, 10000))
@@ -315,54 +305,52 @@ int64_t lookup_key(int64_t handle, int64_t index) {
     fl_mutex_lock(&table_lock);
     int i = find(handle);
     Exchange *x = i >= 0 ? table[i].x : NULL;
-    int64_t key = x && x->stage != Collecting && x->stage != Failed && index >= 0 && index < x->count ?
+    int64_t key = x && x->stage >= Received && x->stage != Failed && index >= 0 && index < x->count ?
         x->requests[index].key : 0;
     fl_mutex_unlock(&table_lock);
     return key;
 }
 
-static _Bool submit_held(Exchange *x, int64_t id) {
-    if (x->stage != Received) return fail(x);
-    Request *first = &x->requests[x->held_index];
-    first->id = id;
-    first->ready = 1;
-    if (fl_owner_submit(x->held, x->held_index, id, 1) != 1) return fail(x);
-    for (;;) {
-        if (!x->timer_set && fl_owner_entered(x->held)) {
-            x->timer_set = 1;
-            if (fl_loop_timer(x->loop, Cancel, 1)) return fail(x);
-        }
-        // A missing row or failed prepare may finish without entering
-        // gate(). Before release any held reply is a failure: report it now
-        // instead of waiting for a timer that cannot be armed.
-        FlReply result;
-        if (fl_owner_take(x->held, &result)) {
-            free(result.text);
-            return fail(x);
-        }
-        int rc = drive(x);
-        if (rc < 0) return fail(x);
-        if (rc) break;
+// Arm the 1 ms Cancel timer once the owner sits inside gate(). Flint checks
+// for an early held completion, such as a missing row, between calls.
+static int64_t drive_held(Exchange *x) {
+    if (x->stage != Received) return (fail(x), -1);
+    if (!x->timer_set && lookup_gate_entered(held_gate(x))) {
+        x->timer_set = 1;
+        if (x->inject_gate || fl_loop_timer(x->loop, Cancel, 1)) return (fail(x), -1);
     }
-    // The owner thread now sits inside sqlite3_step. Every remaining
-    // conversion starts after this returns, on Flint's own workers.
-    x->cancelled_at = fl_now_ns();
-    fl_owner_cancel(x->held, x->held_index);
-    x->stage = Held;
-    return 1;
+    int rc = drive(x);
+    return rc < 0 ? (fail(x), -1) : rc;
 }
 
-_Bool lookup_submit_held_and_cancel(int64_t handle, int64_t converted_held_id) {
+int64_t lookup_drive_held(int64_t handle) {
     int i;
     Exchange *x = acquire(handle, &i);
-    return x ? release(i, submit_held(x, converted_held_id)) : 0;
+    if (!x) return -1;
+    int64_t rc = drive_held(x);
+    return release(i, rc >= 0) ? rc : -1;
+}
+
+// The owner thread now sits inside sqlite3_step. Every remaining
+// conversion starts after this returns, on Flint's own workers.
+_Bool lookup_cancelled(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    if (!x) return 0;
+    _Bool ok = x->stage == Received && x->timer_set;
+    if (ok) {
+        x->cancelled_at = fl_now_ns();
+        x->requests[x->held_index].ready = 1;
+        x->stage = Held;
+    } else fail(x);
+    return release(i, ok);
 }
 
 _Bool lookup_set_converted_id(int64_t handle, int64_t index, int64_t id) {
     int i;
     Exchange *x = acquire(handle, &i);
     if (!x) return 0;
-    _Bool ok = x->stage == Held && index >= 0 && index < x->count &&
+    _Bool ok = x->stage == Held && !x->bursting && index >= 0 && index < x->count &&
         index != x->held_index && !x->requests[index].ready;
     if (ok) {
         x->requests[index].id = id;
@@ -371,18 +359,158 @@ _Bool lookup_set_converted_id(int64_t handle, int64_t index, int64_t id) {
     return release(i, ok);
 }
 
-static _Bool finish(Exchange *x) {
-    if (x->stage != Held) return fail(x);
-    // Start the burst together, once every converted id is present.
-    for (unsigned i = 0; i < x->count; i++)
-        if (!x->requests[i].ready) return fail(x);
-    for (;;) {
-        if (advance(x)) return fail(x);
-        if (x->finished == x->count) break;
-        if (drive(x)) return fail(x); // Cancel already fired: any timer fails
+// DESIGN §18: the owner's capacity includes unread completions. On
+// refusal Flint keeps the request, counts a deferral, collects a reserved
+// reply and retries. Even a very fast database meets backpressure: the
+// first unread completion still owns the only slot. -1 when none is left.
+static int64_t next_request(Exchange *x) {
+    if (x->stage != Held) return (fail(x), -2);
+    if (!x->bursting) {
+        // Start the burst together, once every converted id is present.
+        for (unsigned i = 0; i < x->count; i++)
+            if (!x->requests[i].ready) return (fail(x), -2);
+        x->bursting = 1;
     }
-    x->live = fl_owner_live(x->held) + fl_owner_live(x->regular);
-    teardown(x);
+    while (x->next < x->count && (int)x->next == x->held_index) x->next++;
+    return x->next < x->count ? (int64_t)x->next : -1;
+}
+
+int64_t lookup_next(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    if (!x) return -2;
+    int64_t next = next_request(x);
+    return release(i, next > -2) ? next : -2;
+}
+
+int64_t lookup_id(int64_t handle, int64_t index) {
+    fl_mutex_lock(&table_lock);
+    int i = find(handle);
+    Exchange *x = i >= 0 ? table[i].x : NULL;
+    int64_t id = x && x->stage == Held && index >= 0 && index < x->count ? x->requests[index].id : 0;
+    fl_mutex_unlock(&table_lock);
+    return id;
+}
+
+_Bool lookup_submitted(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    if (!x) return 0;
+    _Bool ok = x->stage == Held && x->bursting && x->next < x->count;
+    if (ok) x->next++;
+    else fail(x);
+    return release(i, ok);
+}
+
+void lookup_defer(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    if (!x) return;
+    x->deferred++;
+    release(i, 1);
+}
+
+// A cancellation request is not a completion. The held client gets its
+// reply only after the gate opened and its statement was finalized.
+static _Bool reply_cancelled(Exchange *x) {
+    if (x->stage != Held || !x->released || lookup_gate_live(held_gate(x))) return fail(x);
+    x->elapsed = fl_now_ns() - x->cancelled_at;
+    unsigned slot = x->requests[x->held_index].server;
+    Peer *p = &x->peers[slot];
+    if (p->state != Waiting) return fail(x);
+    p->frame = (FlFrame){.len = 1};
+    p->frame.data[0] = 1;
+    p->state = Replying;
+    return socket_ready(x, slot) ? fail(x) : 1;
+}
+
+_Bool lookup_reply_cancelled(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    return x ? release(i, reply_cancelled(x)) : 0;
+}
+
+static _Bool reply_begin(Exchange *x, int64_t index) {
+    if (x->stage != Held || index < 0 || index >= x->count || index == x->held_index) return fail(x);
+    Peer *p = &x->peers[x->requests[index].server];
+    if (p->state != Waiting) return fail(x);
+    p->frame = (FlFrame){.len = 1};
+    x->reply = p;
+    return 1;
+}
+
+_Bool lookup_reply_begin(int64_t handle, int64_t index) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    return x ? release(i, reply_begin(x, index)) : 0;
+}
+
+_Bool lookup_reply_push(int64_t handle, int64_t byte) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    if (!x) return 0;
+    Peer *p = x->reply;
+    _Bool ok = p && byte >= 0 && byte < 256 && p->frame.len < sizeof p->frame.data;
+    if (ok) p->frame.data[p->frame.len++] = (unsigned char)byte;
+    else fail(x);
+    return release(i, ok);
+}
+
+static _Bool reply_end(Exchange *x) {
+    Peer *p = x->reply;
+    x->reply = NULL;
+    if (!p || p->frame.len < 2) return fail(x);
+    p->state = Replying;
+    return socket_ready(x, (unsigned)(p - x->peers)) ? fail(x) : 1;
+}
+
+_Bool lookup_reply_end(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    return x ? release(i, reply_end(x)) : 0;
+}
+
+// Keep the held statement live until the other clients have actually
+// received their replies, then let gate() return.
+static _Bool release_when_ready(Exchange *x) {
+    if (x->stage != Held) return fail(x);
+    if (!x->released && x->finished == x->count - 1) {
+        if (lookup_gate_live(held_gate(x)) != 1) return fail(x);
+        x->released = 1;
+        lookup_gate_release(held_gate(x));
+    }
+    return 1;
+}
+
+_Bool lookup_release_when_ready(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    return x ? release(i, release_when_ready(x)) : 0;
+}
+
+int64_t lookup_done(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    if (!x) return -1;
+    int64_t done = x->stage == Held ? x->finished == x->count : -1;
+    release(i, 1);
+    return done;
+}
+
+// After Cancel has fired, any timer is the stall guard and fails.
+_Bool lookup_drive(int64_t handle) {
+    int i;
+    Exchange *x = acquire(handle, &i);
+    if (!x) return 0;
+    _Bool ok = x->stage == Held && drive(x) == 0;
+    if (!ok) fail(x);
+    return release(i, ok);
+}
+
+static _Bool finish(Exchange *x) {
+    if (x->stage != Held || x->finished != x->count) return fail(x);
+    x->live = lookup_gate_live((int64_t)(intptr_t)x->gates[0]) + lookup_gate_live((int64_t)(intptr_t)x->gates[1]);
+    close_sockets(x);
     x->stage = Finished;
     return 1;
 }

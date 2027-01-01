@@ -540,10 +540,10 @@ The release requires heterogeneous groups, timeouts, races, selection, scoped ac
 
 ### 5. Validate native ownership with the SQLite lookup example
 
-- [x] Check thread ownership in the [SQLite test shim](tests/sqlite.c). [Exercise concurrent owners](tests/owner.c) with an injected close failure on one connection and a genuine `SQLITE_BUSY` on the other. Use the live statement, finalize it and retry the close successfully.
-- [ ] Keep `sqlite3` in the [example manifest](examples/lookup/flint.toml). Add an example-local connection provider that retains ownership on `SQLITE_BUSY` and records numeric close failures on normal and abnormal exits.
-- [ ] Migrate [lookup.exchange](examples/lookup/src/lookup.fl) from [handwritten C owner loops](examples/lookup/c/owner.c) to two `actor.start_native_with_wake` owners with interrupt hooks. Keep the loopback driver in the example, borrow its loop and wake both request paths on conversion failure.
-- [ ] Run [lookup](tests/lookup.py) on both compilers. Require `retries > 0`, `ok=9 cancelled=1 live_statements=0`, gated callback cancellation and clean shutdown after an injected driver failure. Measure cancellation-to-finalization latency.
+- [x] Check thread ownership in the [SQLite test shim](tests/sqlite.c). [Exercise concurrent connections](tests/owner.c) with an injected close failure on one connection and a genuine `SQLITE_BUSY` on the other. Use the live statement, finalize it and retry the close successfully.
+- [x] Keep `sqlite3` in the [example manifest](examples/lookup/flint.toml). Add an [example-local connection provider](examples/lookup/c/connection.c) that retains ownership on `SQLITE_BUSY` and records numeric close failures on normal and abnormal exits.
+- [x] Migrate [lookup.exchange](examples/lookup/src/lookup.fl) from handwritten C owner loops to two `actor.start_native_with_wake` owners with interrupt hooks. Keep the loopback driver in the example, borrow its loop and wake both request paths on conversion failure.
+- [x] Run [lookup](tests/lookup.py) on both compilers. Require `retries > 0`, `ok=9 cancelled=1 live_statements=0`, gated callback cancellation and clean shutdown after an injected driver failure. [Measure cancellation-to-finalization latency](bench/lookup.md).
 
 ## 0.24.0 · Integrate and validate compiler performance improvements
 

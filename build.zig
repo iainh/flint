@@ -167,8 +167,8 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }) });
         suite.root_module.addIncludePath(b.path("examples/lookup/c"));
-        const dir = if (comptime std.mem.eql(u8, name, "reactor")) "src/" else "examples/lookup/c/";
-        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", dir ++ name ++ ".c" } });
+        const source = if (comptime std.mem.eql(u8, name, "reactor")) "src/reactor.c" else if (comptime std.mem.eql(u8, name, "owner")) "examples/lookup/c/connection.c" else "examples/lookup/c/" ++ name ++ ".c";
+        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", source } });
         if (comptime std.mem.eql(u8, name, "owner")) {
             suite.root_module.addCSourceFiles(.{ .files = &.{ "src/reactor.c", "examples/directory/c/sqlite_shim.c" } });
             suite.root_module.addCSourceFiles(.{ .files = &.{"tests/sqlite.c"}, .flags = &.{"-DFLINT_SQL_OWNER"} });
@@ -193,7 +193,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     }) });
     lookup_shim_tests.root_module.addIncludePath(b.path("examples/lookup/c"));
-    lookup_shim_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/lookup_shim_test.c", "examples/lookup/c/lookup_shim.c", "examples/lookup/c/owner.c", "examples/lookup/c/loopback.c", "src/reactor.c" } });
+    lookup_shim_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/lookup_shim_test.c", "examples/lookup/c/lookup_shim.c", "examples/lookup/c/connection.c", "examples/lookup/c/loopback.c", "src/reactor.c" } });
     lookup_shim_tests.root_module.linkSystemLibrary("sqlite3", .{});
     tests.dependOn(&b.addRunArtifact(lookup_shim_tests).step);
     for ([_][]const u8{

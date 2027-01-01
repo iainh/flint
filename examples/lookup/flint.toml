@@ -2,6 +2,6 @@ name = "lookup"
 version = "0.8.0"
 
 [c.lookup]
-headers = ["c/lookup_shim.h"]
-sources = ["c/owner.c", "c/loopback.c", "c/lookup_shim.c"]
+headers = ["c/lookup_shim.h", "c/connection.h"]
+sources = ["c/connection.c", "c/loopback.c", "c/lookup_shim.c"]
 pkg_config = "sqlite3"

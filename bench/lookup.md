@@ -1,10 +1,10 @@
 # Concurrent SQLite lookups
 
-With one CPU permit, the [self-test](../examples/lookup/src/main.fl) completed nine lookups while the tenth waited inside SQLite. The median time from requesting cancellation to observing the finalized statement was 0.689 ms (p95 0.770 ms). That interval includes the other nine replies. It excludes the initial 1 ms timer, the cancelled reply's trip over TCP and connection shutdown. The process times below include all three.
+With one CPU permit, the [self-test](../examples/lookup/src/main.fl) completed nine lookups while the tenth waited inside SQLite. With the two connections on `flint/actor` native owners, the median time from requesting cancellation to observing the finalized statement was 0.582 ms (p95 0.700 ms) over 20 runs on 1 January 2027. That interval includes the other nine replies. It excludes the initial 1 ms timer, the cancelled reply's trip over TCP and connection shutdown. The process times below include all three.
 
 ## The queue filled without losing a result
 
-The regular connection refused admission 23 times at the median (p95 24). These are retries, not distinct requests. The [owner](../src/owner.c) reserves a reply slot before accepting a request and keeps it until the driver takes the reply. Even a finished query can therefore fill the one-slot queue. The driver retries after processing events instead of sleeping on the queue.
+The regular connection refused admission 23 times at the median (p95 23). These are retries, not distinct requests. The [native owner](../src/native_owner.c) counts each unread completion against its capacity of one until the driver takes the reply. Even a finished query can therefore fill the one-slot queue. The driver retries after processing events instead of sleeping on the queue.
 
 In a separate 100-exchange run with one CPU permit, Linux `/proc/<pid>/task/*/wchan` showed the driver waiting in `ep_poll` and four threads waiting on futexes. Two threads own SQLite connections. The CPU pool keeps one worker and one spare across exchanges. Wrapping `pthread_create` and querying `pthread_getattr_np` showed 8 MiB per new stack, or 32 MiB of concurrent stack reservations beyond the main thread. This measures virtual space, not resident pages. The run included 1, 10 and 64 requests.
 
