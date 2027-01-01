@@ -478,7 +478,7 @@ The release target is bootstrapping `flint.exe` from Linux-emitted `front.ll` on
 
 ### 1. Build the Win32 C runtime PAL and bootstrap stage 1 without Zig
 
-The [native Windows run](https://github.com/iainh/flint/actions/runs/53072057198) passed the runtime, bootstrap, command and language server checks, plus `directory` and `lookup`. The `clock` reload and `tiles` window checks failed in that run. It predates the 0.21 lint integration.
+The [native Windows run](https://github.com/iainh/flint/actions/runs/53073051966) passed all workflow checks on the Windows port before integration with 0.21. Repeat the workflow on the combined sources before tagging 0.22.0.
 
 - [x] Share the C17 runtime and use [Windows thread primitives](src/pal_thread.h), UTF-8 arguments, binary stdio, system randomness and non-blocking pipe reads. Exercise these paths in the [Win32 runtime tests](tests/windows.c).
 - [x] Separate the [Windows filesystem](src/fs_win.c) and [process](src/process_win.c) implementations from [POSIX file operations](src/fs_posix.c) and [process launch](src/process_posix.c). Test long Unicode paths, drive and UNC roots, argument quoting, handle inheritance, environment access and stable `FileNotFound` errors.
@@ -488,13 +488,15 @@ The [native Windows run](https://github.com/iainh/flint/actions/runs/53072057198
 ### 2. Support Windows LSP, editors and `watch`
 
 - [x] Normalize `file:///c%3A/...` and `file:///C:/...` to the same drive path in [editor_path.fl](compiler/src/editor_path.fl). [Test](tests/bootstrap.py) drive and UNC paths, escaped separators, Unicode and Linux paths independently of the host OS.
-- [ ] Update [lsp.fl](compiler/src/lsp.fl) to stop project root discovery at `path.dirname(dir) == dir` and handle drive-root prefixes cleanly, and update `watch` in [main.fl](compiler/src/main.fl) for `.exe`, `.dll` and `.dll.lib` outputs. Verify `tests/lsp.py`, `flint watch`, and live diagnostics, hover, completion, formatting and cross-file rename in VS Code ([editors/vscode](editors/vscode)) and Zed ([editors/zed](editors/zed)) on Windows.
+- [x] Stop [project discovery](compiler/src/lsp.fl) at drive roots, recognize `.exe`, `.dll` and `.dll.lib` outputs in [watch mode](compiler/src/main.fl) and run [language server](tests/lsp.py) and [watch](tests/windows.py) checks on Windows.
+- [ ] Verify live diagnostics, hover, completion, formatting and cross-file rename in [VS Code](editors/vscode) and [Zed](editors/zed) on Windows.
 
 ### 3. Export Windows DLLs, port example networking and add Windows CI
 
-- [ ] Replace the POSIX shell publication script and `ld -r` + `objcopy -L` steps in [link.fl](compiler/src/link.fl) on Windows with direct `flint/fs` publication, `llvm-nm` symbol inspection on `build/front-library.lib`, and `lld-link /DLL /DEF:... /IMPLIB:...` emitting `<name>.dll` and `<name>.dll.lib`. Add a Windows build recipe alongside [examples/clock/Makefile](examples/clock/Makefile) and verify DLL unload/reload and `SQLITE_ABORT` behaviour on Windows.
-- [ ] Port [examples/lookup/c/reactor.h](examples/lookup/c/reactor.h), [reactor.c](examples/lookup/c/reactor.c), [loopback.c](examples/lookup/c/loopback.c), [owner.c](examples/lookup/c/owner.c) and [lookup_shim.c](examples/lookup/c/lookup_shim.c) to Winsock2 (`ws2_32.lib`, `select()` with raised `FD_SETSIZE`, loopback wake socket, `pal_thread.h`, portable endian helpers) and verify `examples/lookup` (`ok=9 cancelled=1 live_statements=0`) and `examples/tiles` natively on Windows.
-- [ ] Update [compiler/emit.cpp](compiler/emit.cpp) (`_setmode(_fileno(stdout), _O_BINARY)` and `LLVMRelocDefault` on `_WIN32`) for optional `flint-llvm.exe`, adapt [tests/](tests) for `.exe` and PE/COFF outputs, and add a `windows-latest` CI workflow running the C runtime tests, stage 1–3 bootstrap, `tests/bootstrap.py`, `tests/lsp.py`, `tests/gleam.py` and examples.
+- [x] Inspect symbols with `llvm-nm`, [link and publish](compiler/src/link.fl) the DLL and import library without a POSIX shell. Build the [clock host](examples/clock/build.ps1) and verify DLL unload, reload and `SQLITE_ABORT` behaviour.
+- [x] Port [lookup](examples/lookup/c) to Winsock2. Verify `ok=9 cancelled=1 live_statements=0` and run [tiles](examples/tiles) with software OpenGL on Windows.
+- [x] Run C runtime tests, three bootstrap stages, conformance, LSP, Gleam compatibility and examples in the [Windows workflow](.github/workflows/windows.yml). Check `.exe` and PE/COFF outputs.
+- [ ] Verify binary stdout and `LLVMRelocDefault` in the optional [flint-llvm.exe helper](compiler/emit.cpp) on Windows. The bootstrap workflow uses Clang directly.
 
 ## 0.23.0 · Add channels, actors and supervision inside task scopes
 
@@ -522,6 +524,18 @@ The release target is migrating [lookup](examples/lookup/src/main.fl)’s SQLite
 
 - [ ] Implement `flint/supervisor` with supervisor-owned single-primary `ChildScope` generations (`start_child_receiver`/`start_child_server`/`start_child_native` returning paired `ChildHandle(err)` and `actor.StartError(err)`), `OneForOne`/`RestForOne`/`OneForAll` batch restart and collateral `Temporary` exclusion, startup rollback, `started_replacements` reverse-order partial-restart rollback across all three strategies, non-recursive teardown-report recording during intentional stop/rollback/shutdown, intensity escalation, cancellable backoff, typed `Factory` `spawn_child`/`stop_child` (with factory-scoped `FactoryChildId`), and explicit `named_worker` bindings over `slot_lock -> mailbox_lock` generation-revalidated `Name` slots. Restart only independent recoverable exits, independent post-readiness native-owner teardown errors and verified-cleanup stack refusals; keep guard faults and native memory corruption process-fatal.
 - [ ] Test concurrent `actor.call` traffic across child restarts and reverse-order scope shutdown with zero stale-generation commits. Benchmark [pool.c](src/pool.c) on eligible unstarted CPU jobs (keeping pinned continuations non-stealable) before deciding whether to adopt per-worker Chase–Lev work-stealing deques.
+
+## 0.24.0 · Integrate and validate compiler performance improvements
+
+Reuse the changes from the separate performance checkout, including its `bench/bootstrap.py` harness, `bench/llvm-pipeline.md` measurements and regression tests. Compare the integrated compiler with its immediate predecessor on the same sources and hardware.
+
+- [ ] Integrate numeric and length lowering, LLVM attributes and metadata in both backends. Check boundary values, overflow and generated code with both compilers.
+- [ ] Remove redundant reference-count updates for borrowed reads, dictionary lookups, automatic list traversal and moves from uniquely owned fields. Check ownership with shared snapshots, final releases and cancellation paths.
+- [ ] Integrate faster diagnostics, contract imports and recursive type comparisons. Compare clean and incremental results after edits, errors and reversions.
+- [ ] Install and discover the optional ThinLTO helper and stream LLVM output from the self-hosted compiler. Verify fallback without the helper, small builds that bypass ThinLTO and byte-identical LLVM across all three bootstrap stages. Keep release ThinLTO at `-O2`.
+- [ ] Repeat clean build time, peak RSS, reference-count and application runtime measurements. Use the same fixed input with the helper and streaming each on and off. Publish the results with the bitwise, floating-point and immutable-data workloads.
+
+The original Linux x86-64 experiments reduced self-compilation reference-count updates from about 123.6 million to 73.6 million. In a separate comparison, the helper and streaming together reduced median clean self-build time from 11.431 s to 9.272 s with identical IR and executables. `-O1` saved 6.9% on clean self-builds but slowed the forced-ThinLTO floating-point workload by 38%. These are reference measurements, not release results.
 
 ## What measurements can change
 
