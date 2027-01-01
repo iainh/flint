@@ -432,7 +432,7 @@ To repeat the reads, set `src` to each release’s `src` directory and run these
 
 ```sh
 dir=$(mktemp -d)
-clang -O2 -DFLINT_NO_MAIN -I"$src" bench/read.c "$src/runtime.c" "$src/fs.c" "$src/process.c" -o "$dir/read"
+clang -O2 -DFLINT_NO_MAIN -I"$src" bench/read.c "$src/runtime.c" "$src/fs_posix.c" "$src/process_posix.c" -o "$dir/read"
 python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)) * 131072)' > "$dir/data"
 (cd "$dir" && /usr/bin/time -f '%e %M' ./read file && /usr/bin/time -f '%e %M' ./read pipe)
 ```

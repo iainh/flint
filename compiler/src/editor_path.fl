@@ -1,6 +1,7 @@
 import flint/bytes
 import flint/int
 import flint/list
+import flint/process
 import flint/result
 import flint/string
 import flint/writer
@@ -23,22 +24,55 @@ fn prefix(data: bytes.Bytes, expected: bytes.Bytes, i: Int) -> Bool {
   }
 }
 
+fn windows() -> Bool { string.ends_with(process.host_target(), "-windows-msvc") }
+
+pub fn decode(uri: String) -> Result(String, Nil) { decode_on(windows(), uri) }
+
+pub fn encode(path: String) -> String { encode_on(windows(), path) }
+
 // Only an empty authority or localhost names a local file. Keep the
 // leading slash and decode before resolving even escaped dot segments.
-pub fn decode(uri: String) -> Result(String, Nil) {
+// On Windows, file:///c%3A/x and file:///C:/x both name C:/x, and any
+// other authority names a UNC share: file://server/share/x is
+// //server/share/x. Paths keep forward slashes, which Win32 accepts.
+pub fn decode_on(windows: Bool, uri: String) -> Result(String, Nil) {
   let data = bytes.from_string(uri)
   case prefix(data, bytes.from_string("file:/"), 0) {
     False -> Error(Nil)
     True -> case bytes.get_or(data, 6, -1) {
       47 -> case bytes.get_or(data, 7, -1) {
-        47 -> unescape(data, 7, [])
-        _ -> case prefix(data, bytes.from_string("file://localhost/"), 7) {
-          True -> unescape(data, 16, [])
-          False -> Error(Nil)
+        47 -> result.map(unescape(data, 7, []), fn(p) { local(windows, p) })
+        _ -> case prefix(data, bytes.from_string("file://localhost/"), 7), windows {
+          True, _ -> result.map(unescape(data, 16, []), fn(p) { local(windows, p) })
+          False, True -> result.try(unescape(data, 5, []), share)
+          False, False -> Error(Nil)
         }
       }
-      _ -> unescape(data, 5, [])
+      _ -> result.map(unescape(data, 5, []), fn(p) { local(windows, p) })
     }
+  }
+}
+
+fn letter(b: Int) -> Bool { between(lower(b), 97, 122) }
+
+// "/c:/x" becomes "C:/x". One drive spelling keeps one workspace entry.
+fn local(windows: Bool, path: String) -> String {
+  let data = bytes.from_string(path)
+  case windows && letter(bytes.get_or(data, 1, -1)) && bytes.get_or(data, 2, -1) == 58 {
+    True -> {
+      let rest = result.unwrap(string.byte_slice(path, 3, string.byte_length(path) - 3), "")
+      string.uppercase(result.unwrap(string.byte_slice(path, 1, 1), "")) <> ":" <> normalize(rest)
+    }
+    False -> normalize(path)
+  }
+}
+
+// "//server/share/rest": dot segments never climb above the share.
+fn share(path: String) -> Result(String, Nil) {
+  case string.split(path, "/") {
+    ["", "", server, name, ..rest] if server != "" && name != "" ->
+      Ok("//" <> server <> "/" <> name <> normalize("/" <> string.join(rest, "/")))
+    _ -> Error(Nil)
   }
 }
 
@@ -53,8 +87,7 @@ fn unescape(data: bytes.Bytes, i: Int, acc: List(Int)) -> Result(String, Nil) {
   case bytes.get_or(data, i, -1) {
     -1 -> {
       use raw <- result.try(bytes.from_list(list.reverse(acc)))
-      use path <- result.try(bytes.to_string(raw))
-      Ok(normalize(path))
+      bytes.to_string(raw)
     }
     0 -> Error(Nil)
     35 -> Error(Nil)
@@ -110,10 +143,23 @@ fn hex(n: Int) -> String {
 }
 
 // Encode each UTF-8 byte exactly once. Invalid paths have no file URI.
-pub fn encode(path: String) -> String {
-  case string.starts_with(path, "/") {
-    False -> ""
-    True -> escape(path, bytes.from_string(path), 0, writer.write(writer.new(), "file://"))
+// Windows drive paths keep the colon unescaped, as RFC 8089 writes them.
+pub fn encode_on(windows: Bool, path: String) -> String {
+  let data = bytes.from_string(path)
+  case windows && letter(bytes.get_or(data, 0, -1)) && bytes.get_or(data, 1, -1) == 58 && bytes.get_or(data, 2, -1) == 47 {
+    True -> {
+      let drive = string.uppercase(result.unwrap(string.byte_slice(path, 0, 1), ""))
+      let rest = result.unwrap(string.byte_slice(path, 2, string.byte_length(path) - 2), "")
+      escape(rest, bytes.from_string(rest), 0, writer.write(writer.new(), "file:///" <> drive <> ":"))
+    }
+    False -> case string.starts_with(path, "/") {
+      False -> ""
+      // "//server/share/x" becomes file://server/share/x.
+      True -> case windows && string.starts_with(path, "//") {
+        True -> escape(path, data, 0, writer.write(writer.new(), "file:"))
+        False -> escape(path, data, 0, writer.write(writer.new(), "file://"))
+      }
+    }
   }
 }
 

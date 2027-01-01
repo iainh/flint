@@ -29,8 +29,14 @@ fn number(v: json.Value, key: String, default: Int) -> Int {
 fn children(v: json.Value) -> List(json.Value) {
   case json.get(v, "inner") { json.Items(items) -> items _ -> [] }
 }
+// Windows x64 is LLP64: long and unsigned long stay 32 bits wide.
+fn windows() -> Bool { string.ends_with(process.host_target(), "-windows-msvc") }
+
 fn scalar(aliases: Dict(String, String), name: String) -> String {
+  let llp64 = windows()
   case string.trim(name) {
+    "long" if llp64 -> "i32"
+    "unsigned long" if llp64 -> "u32"
     "const " <> rest | "volatile " <> rest -> scalar(aliases, rest)
     "void" -> "void" "_Bool" | "bool" -> "boolean"
     "signed char" -> "i8" "unsigned char" -> "u8"
@@ -41,8 +47,17 @@ fn scalar(aliases: Dict(String, String), name: String) -> String {
     s -> case string.ends_with(s, "*") { True -> "pointer" False -> result.unwrap(dict.get(aliases, s), "unsupported") }
   }
 }
+// Windows SDK headers spell calling conventions, which Clang prints after
+// the parameter list. x64 has one convention, so drop them before the
+// nested-parenthesis check rejects the prototype.
+fn convention(t: String) -> String {
+  list.fold([" __attribute__((cdecl))", " __attribute__((stdcall))"], t, fn(s, suffix) {
+    case string.ends_with(s, suffix) { True -> string.drop_end(s, string.length(suffix)) False -> s }
+  })
+}
+
 fn signature(t: json.Value) -> String {
-  case text(t, "desugaredQualType") { "" -> text(t, "qualType") s -> s }
+  convention(case text(t, "desugaredQualType") { "" -> text(t, "qualType") s -> s })
 }
 fn canonical(aliases: Dict(String, String), v: json.Value) -> String {
   scalar(aliases, signature(json.get(v, "type")))
@@ -92,31 +107,10 @@ pub type Unit { Unit(name: String, legacy: Bool, includes: List(String), sources
 // compiled with its owning section's arguments.
 pub type Native { Native(String, String, List(String)) }
 
-// /usr/bin/env -0 separates entries with NUL, so a value containing a
-// newline cannot forge another variable.
 @native_only fn environment() -> List(#(String, String)) {
-  case process.run("/usr/bin/env", ["-0"]) {
-    Ok(process.Output(0, data, _)) -> entries(data, 0, 0, [])
-    _ -> []
-  }
-}
-
-fn entries(data: bytes.Bytes, start: Int, i: Int, acc: List(#(String, String))) -> List(#(String, String)) {
-  case bytes.get_or(data, i, -1) {
-    -1 -> list.reverse(acc)
-    0 -> {
-      let item = result.try(bytes.slice(data, start, i - start), bytes.to_string)
-      let next = case result.try(item, fn(text) { string.split_once(text, "=") }) {
-        Ok(#(key, value)) -> case key {
-          "CLANG" | "CC" | "CPPFLAGS" | "CFLAGS" | "LDFLAGS" | "PKG_CONFIG" -> [#(key, value), ..acc]
-          _ -> acc
-        }
-        Error(_) -> acc
-      }
-      entries(data, i + 1, i + 1, next)
-    }
-    _ -> entries(data, start, i + 1, acc)
-  }
+  list.filter_map(["CLANG", "CC", "CPPFLAGS", "CFLAGS", "LDFLAGS", "PKG_CONFIG"], fn(key) {
+    result.map(process.env(key), fn(value) { #(key, value) })
+  })
 }
 
 @native_only pub fn toolchain(verbose: Bool) -> Toolchain {
@@ -264,19 +258,24 @@ fn output_text(output: Result(process.Output, String)) -> Result(String, String)
   }
 }
 
-// The importer assumes LP64 Linux with the host's plain char. Check the
-// effective driver once when CLANG, CPPFLAGS or CFLAGS could change that.
+// The importer assumes LP64 Linux or LLP64 Windows x64 with the host's
+// plain char. Check the effective driver once when CLANG, CPPFLAGS or
+// CFLAGS could change that. Standard input is empty, so "-" reads nothing.
 @native_only fn abi(tools: Toolchain, flags: List(String)) -> Result(Nil, String) {
   case tools.custom {
     False -> Ok(Nil)
     True -> {
-      use text <- result.try(result.map_error(output_text(command(tools, tools.clang, list.append(flags, ["-dM", "-E", "-x", "c", "/dev/null"]))),
+      use text <- result.try(result.map_error(output_text(command(tools, tools.clang, list.append(flags, ["-dM", "-E", "-x", "c", "-"]))),
         fn(e) { "flint.toml:1:1: cannot query " <> tools.clang <> " macros: " <> e }))
       let lines = string.split(text, "\n")
       let host = process.host_target()
       let arm = string.starts_with(host, "aarch64")
-      let required = ["#define __SIZEOF_POINTER__ 8", "#define __SIZEOF_LONG__ 8", "#define __SIZEOF_INT__ 4", "#define __SIZEOF_SHORT__ 2",
-        "#define __SIZEOF_LONG_LONG__ 8", "#define __linux__ 1", case arm { True -> "#define __aarch64__ 1" False -> "#define __x86_64__ 1" }]
+      let os = case windows() {
+        True -> ["#define __SIZEOF_LONG__ 4", "#define _WIN64 1"]
+        False -> ["#define __SIZEOF_LONG__ 8", "#define __linux__ 1"]
+      }
+      let required = ["#define __SIZEOF_POINTER__ 8", "#define __SIZEOF_INT__ 4", "#define __SIZEOF_SHORT__ 2",
+        "#define __SIZEOF_LONG_LONG__ 8", case arm { True -> "#define __aarch64__ 1" False -> "#define __x86_64__ 1" }, ..os]
       let missing = list.find(required, fn(line) { !list.contains(lines, line) })
       let unsigned = list.contains(lines, "#define __CHAR_UNSIGNED__ 1")
       let problem = case missing, unsigned == arm {
@@ -460,15 +459,18 @@ pub fn fingerprint(units: List(Unit)) -> String {
 fn clang(root: String, unit: Unit, tools: Toolchain, cross: Bool, flags: List(String)) -> Result(bytes.Bytes, String) {
   let env = case cross { True -> [] False -> result.unwrap(compile_flags(tools), []) }
   let includes = list.flat_map(unit.includes, fn(h) { ["-include", h] })
+  // process.run gives Clang empty standard input, which Windows lacks a
+  // /dev/null path for. The zig cc cross toolchain keeps reading /dev/null.
+  let empty = case cross { True -> "/dev/null" False -> "-" }
   let args = case unit.legacy {
     True -> {
       let search = case root { "" -> [] _ -> ["-working-directory", root] }
-      list.flatten([search, includes, ["-I.", "-std=c17"], env, ["-x", "c"], flags, ["/dev/null"]])
+      list.flatten([search, includes, ["-I.", "-std=c17"], env, ["-x", "c"], flags, [empty]])
     }
     // -include searches the working directory first. Use / so only the
     // recipe's search path and the system directories supply headers, as
     // for the angle includes in the adapter.
-    False -> list.flatten([["-working-directory", "/"], includes, ["-std=c17"], unit.compile, env, ["-x", "c"], flags, ["/dev/null"]])
+    False -> list.flatten([["-working-directory", "/"], includes, ["-std=c17"], unit.compile, env, ["-x", "c"], flags, [empty]])
   }
   let error = "flint.toml:1:1: clang failed importing c/" <> unit.name <> ": "
   let output = case cross {
@@ -644,7 +646,8 @@ fn require(lib: String, fs: Dict(String, Prototype), used: Used, call: Call) -> 
         }))
         let Used(done, code, sites) = used
         let m = syntax.Module("c/" <> u.name, [], [], dict.values(done), "")
-        let includes = list.map(u.includes, fn(h) { case string.starts_with(h, "/") { True -> "#include \"" <> h <> "\"\n" False -> "#include <" <> h <> ">\n" } })
+        // path.join keeps an absolute right operand, including C:/ paths.
+        let includes = list.map(u.includes, fn(h) { case path.join(".", h) == h { True -> "#include \"" <> h <> "\"\n" False -> "#include <" <> h <> ">\n" } })
         let flags = unit_flags(u, tools, cross)
         let adapter = case code { [] -> [] _ -> [Native(string.join(list.append(includes, code), ""), "", flags)] }
         let objects = list.flatten([natives, adapter, list.map(u.sources, fn(file) { Native("", file, flags) })])

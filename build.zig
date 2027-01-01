@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
             // runtime.c. See De Sutter et al., doi:10.1145/1086642.1086645.
             runtime.link_function_sections = true;
             runtime.link_data_sections = true;
-            runtime.root_module.addCSourceFile(.{ .file = b.path("src/" ++ part ++ ".c") });
+            runtime.root_module.addCSourceFile(.{ .file = b.path(runtimeSource(part)) });
             compiler.addAnonymousImport(object ++ ".o", .{ .root_source_file = runtime.getEmittedBin() });
         }
         // DESIGN §18: serial programs don't link a scheduler or need any
@@ -105,7 +105,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
         }) });
-        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "src/" ++ name ++ ".c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", runtimeSource(name), "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
         if (comptime std.mem.eql(u8, name, "fs")) suite.root_module.addCSourceFile(.{ .file = b.path("src/path.c") });
         tests.dependOn(&b.addRunArtifact(suite).step);
     }
@@ -203,4 +203,11 @@ pub fn build(b: *std.Build) void {
     const tiles = b.addSystemCommand(&.{ "xvfb-run", "-a", "python3", "tests/tiles.py" });
     tiles.addArtifactArg(exe);
     b.step("test-tiles", "Exercise the native raylib window on Xvfb").dependOn(&tiles.step);
+}
+
+// The Zig compiler targets Linux only. fs_win.c and process_win.c serve the
+// self-hosted compiler on Windows (compiler/build-runtime.ps1).
+fn runtimeSource(comptime part: []const u8) []const u8 {
+    if (comptime std.mem.eql(u8, part, "fs") or std.mem.eql(u8, part, "process")) return "src/" ++ part ++ "_posix.c";
+    return "src/" ++ part ++ ".c";
 }

@@ -1,22 +1,23 @@
 // cc -std=c11 -pthread tests/pool.c src/pool.c -o test-pool
+// clang --target=x86_64-pc-windows-msvc tests/pool.c src/pool.c -o test-pool.exe
 #define _POSIX_C_SOURCE 200809L
 #include "../src/pool.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <assert.h>
-#include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#ifndef _WIN32
 #include <sys/wait.h>
-#include <unistd.h>
+#endif
+#include "compat.h"
 
 static void increment(void *ctx) {
     ++*(int *)ctx;
 }
 
-static pthread_barrier_t barrier;
+static compat_barrier barrier;
 static _Thread_local int in_parent;
 
 // DESIGN §18: every permit is occupied. Neither the older sibling nor an
@@ -24,7 +25,7 @@ static _Thread_local int in_parent;
 static void parent(void *ctx) {
     assert(!in_parent);
     in_parent = 1;
-    pthread_barrier_wait(&barrier);
+    compat_barrier_wait(&barrier);
     FlGroup *g = fl_group_new();
     int first = 0, second = 0, third = 0;
     assert(g && fl_group_start(g, increment, &first));
@@ -34,7 +35,7 @@ static void parent(void *ctx) {
     assert(fl_group_start(g, increment, &third));
     assert(fl_group_join(g));
     assert(first == 1 && third == 1);
-    pthread_barrier_wait(&barrier);
+    compat_barrier_wait(&barrier);
     in_parent = 0;
     increment(ctx);
 }
@@ -91,7 +92,7 @@ static void borrow(void *ctx) {
     Borrow *b = ctx;
     FlGroup *nested = fl_group_new();
     assert(nested);
-    pthread_barrier_wait(&barrier);
+    compat_barrier_wait(&barrier);
     while (!fl_group_cancelled(nested)) sched_yield();
     assert(!fl_group_join(nested));
     b->cleanup += *b->input;
@@ -105,12 +106,12 @@ static void refusal(int n) {
     *input = 19;
     Borrow b[2];
     FlGroup *g = fl_group_new();
-    assert(g && !pthread_barrier_init(&barrier, NULL, n + 1));
+    assert(g && !compat_barrier_init(&barrier, n + 1));
     for (int i = 0; i < n; i++) {
         b[i] = (Borrow){ .input = input };
         assert(fl_group_start(g, borrow, &b[i]));
     }
-    pthread_barrier_wait(&barrier);
+    compat_barrier_wait(&barrier);
     static char contexts[65537];
     size_t i = 0;
     while (i < sizeof contexts && fl_group_start(g, skipped, &contexts[i])) i++;
@@ -119,20 +120,20 @@ static void refusal(int n) {
     assert(!fl_group_join(g));
     free(input);
     for (int j = 0; j < n; j++) assert(b[j].cleanup == 19);
-    assert(!pthread_barrier_destroy(&barrier));
+    compat_barrier_destroy(&barrier);
 }
 
 static void test(int n) {
     alarm(30);
     assert(!setenv("FLINT_WORKERS", n == 1 ? "1" : "2", 1));
     assert(fl_workers() == n);
-    assert(!pthread_barrier_init(&barrier, NULL, n));
+    assert(!compat_barrier_init(&barrier, n));
     FlGroup *g = fl_group_new();
     int results[512] = {0};
     for (int i = 0; i < 512; i++) assert(g && fl_group_start(g, parent, &results[i]));
     assert(fl_group_join(g));
     for (int i = 0; i < 512; i++) assert(results[i] == 1);
-    assert(!pthread_barrier_destroy(&barrier));
+    compat_barrier_destroy(&barrier);
     if (n == 2) {
         g = fl_group_new();
         int a = 0, b = 0;
@@ -145,9 +146,17 @@ static void test(int n) {
     refusal(n);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     // Configure the process-wide pool independently before creating threads.
+    // Windows has no fork, so it reruns this executable for each width.
+    if (argc == 2) {
+        test(atoi(argv[1]));
+        return 0;
+    }
     for (int n = 1; n <= 2; n++) {
+#ifdef _WIN32
+        assert(_spawnl(_P_WAIT, argv[0], argv[0], n == 1 ? "1" : "2", NULL) == 0);
+#else
         pid_t pid = fork();
         assert(pid >= 0);
         if (!pid) {
@@ -156,6 +165,7 @@ int main(void) {
         }
         int status;
         assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+#endif
     }
     return 0;
 }

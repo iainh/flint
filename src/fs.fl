@@ -302,22 +302,6 @@ pub fn close(fd: Int) -> Result(Nil, String) {}
 @native_only @no_suspend
 pub fn absolute_dir(fd: Int) -> Result(String, String) {}
 
-/// Returns a `/proc/self/fd/<n>` path that a child process can use while the
-/// parent holds `fd` open.
-///
-/// ```flint
-/// import flint/fs
-/// import flint/string
-///
-/// let assert Ok(dir) = fs.temp_dir("/tmp/flint-doc-")
-/// let assert Ok(fd) = fs.open_dir_at(-100, dir, True)
-/// assert string.starts_with(fs.descriptor_path(fd), "/proc/")
-/// let _ = fs.close(fd)
-/// let _ = fs.remove(dir)
-/// ```
-@native_only @no_suspend
-pub fn descriptor_path(fd: Int) -> String {}
-
 /// Creates a directory `path` relative to open directory descriptor `parent`.
 ///
 /// ```flint

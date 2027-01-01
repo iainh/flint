@@ -307,7 +307,8 @@ fn discover(dir: String, projects: List(Project)) -> Result(String, Nil) {
     False -> case fs.read_limit(path.join(dir, "flint.toml"), 1048576) {
       Ok(_) -> Ok(dir)
       Error("StreamTooLong") -> Ok(dir)
-      Error(_) -> case dir { "/" -> Error(Nil) _ -> discover(path.dirname(dir), projects) }
+      // A root ("/", "C:/" or "//server/share/") is its own dirname.
+      Error(_) -> case path.dirname(dir) == dir { True -> Error(Nil) False -> discover(path.dirname(dir), projects) }
     }
   }
 }
@@ -375,7 +376,8 @@ fn update(method: String, params: json.Value, projects: List(Project), stdlib: L
   let uri = document_uri(params)
   use absolute <- result.try(editor_path.decode(uri))
   use root <- result.try(discover(path.dirname(absolute), projects))
-  let start = case root { "/" -> 1 _ -> string.byte_length(root) + 1 }
+  // A root already ends with a separator, as in "/" or "C:/".
+  let start = case string.ends_with(root, "/") { True -> string.byte_length(root) False -> string.byte_length(root) + 1 }
   use file <- result.try(string.byte_slice(absolute, start, string.byte_length(absolute) - start))
   use _ <- result.try(case file {
     "flint.toml" -> Ok(Nil)

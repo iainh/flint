@@ -15,6 +15,10 @@ import source
 // This record holds no executable code. A miss always takes the cold path.
 pub type Recipe { Disabled Recipe(String, String, List(String)) }
 
+// Stamps and the toolchain probe use POSIX coreutils. Windows builds skip
+// both caches until file stamping moves into flint/fs.
+fn windows() -> Bool { string.ends_with(process.host_target(), "-windows-msvc") }
+
 fn capture(command: String, args: List(String)) -> Result(String, Nil) {
   case process.run(command, args) {
     Ok(process.Output(0, data, _)) -> bytes.to_string(data)
@@ -39,6 +43,7 @@ case $(readlink -f $(command -v cc)) in /usr/bin/*-gcc-*) ;; *) exit 1;; esac
 printf '%s\\n' \"$PATH\"
 command -v flint-llvm || :"
   let inputs = {
+    use _ <- result.try(case windows() { True -> Error(Nil) False -> Ok(Nil) })
     use tools <- result.try(capture("/bin/sh", ["-c", probe]))
     use compiler <- result.try(result.map_error(fs.executable(), fn(_) { Nil }))
     use stdlib <- result.try(result.map_error(source.read(base, dict.new()), fn(_) { Nil }))
@@ -120,7 +125,10 @@ fn store(dir: String, id: String, entry: String) -> Result(Nil, Nil) {
   fs.close(build)
   use cache <- result.try(result.map_error(opened, fn(_) { Nil }))
   let tmp = dir <> "/record"
-  let outcome = result.try(fs.write(tmp, bytes.from_string(entry)), fn(_) { fs.rename(tmp, fs.descriptor_path(cache) <> "/" <> id) })
+  let outcome = result.try(fs.write(tmp, bytes.from_string(entry)), fn(_) {
+    use dest <- result.try(fs.absolute_dir(cache))
+    fs.rename(tmp, path.join(dest, id))
+  })
   fs.remove(tmp)
   fs.close(cache)
   result.map_error(outcome, fn(_) { Nil })
@@ -130,6 +138,7 @@ fn store(dir: String, id: String, entry: String) -> Result(Nil, Nil) {
 // and library identity separate from the link recipe and project sources.
 @native_only pub fn identity(root: String) -> String {
   let key = {
+    use _ <- result.try(case windows() { True -> Error(Nil) False -> Ok(Nil) })
     use compiler <- result.try(result.map_error(fs.executable(), fn(_) { Nil }))
     use files <- result.try(result.map_error(source.read(root, dict.new()), fn(_) { Nil }))
     stamp([compiler, ..list.map(files, fn(s) { let source.Source(file, _) = s path.join(root, file) })])
