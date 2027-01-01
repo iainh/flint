@@ -35,7 +35,10 @@ jobs:
       - name: Compare binary stdout with file output and link the result
         shell: pwsh
         run: |
-          clang++ -std=c++17 -O2 -Ibuild/include compiler/emit.cpp build/lib/LLVM-C.lib -o build/bin/flint-llvm.exe
+          # Use the compiler that ships with the runner's C++ standard library.
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cl.exe /std:c++17 /O2 /Ibuild/include compiler/emit.cpp build/lib/LLVM-C.lib /Fe:build/bin/flint-llvm.exe
           if ($LASTEXITCODE) { throw 'flint-llvm build failed' }
           python tests/llvm_emit.py build/bin/flint-llvm.exe
 
@@ -159,6 +162,16 @@ jobs:
 
       - name: Language server
         run: python tests/lsp.py compiler/build/front.exe --lsp
+
+      - name: VS Code extension host
+        run: |
+          npm ci --prefix editors/vscode --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { throw 'Extension dependencies failed' }
+          $zip = "$env:RUNNER_TEMP/code.zip"
+          curl.exe -fsSL --retry 3 https://update.code.visualstudio.com/1.151.1/win32-x64-archive/stable -o $zip
+          if ($LASTEXITCODE) { throw 'VS Code download failed' }
+          Expand-Archive $zip "$env:RUNNER_TEMP/code"
+          python tests/vscode.py "$env:RUNNER_TEMP/code/Code.exe" compiler/build/front.exe
 
       - name: Gleam compatibility
         run: python tests/gleam.py compiler/build/front.exe --front

@@ -38,3 +38,5 @@ Run **Flint: Restart Language Server** after changes. Clear or update the path w
 3. Replace `13` with `"13"` in `pricing.fl`. Check **Problems** for a type error. Undo that edit and check that the error clears.
 4. Hover over `new_tax` to see its signature. Retype `pricing.` and choose `new_tax` from the completions. Remove the spaces around `=` in `let tax = pricing.new_tax(amount)` and run **Format Document**. Expect the spaces to return.
 5. Run `flint build` in the receipt folder. It reads the original files on disk. Close both files without saving to discard the rename.
+
+To test the extension automatically, run `npm ci --prefix editors/vscode` from the repository root, then `python tests/vscode.py "C:/path/to/Code.exe" compiler/build/front.exe`. Pass the editor executable rather than the `code` shell launcher. The test opens a temporary copy of receipt with an isolated profile and checks live diagnostics, hover, completion, cross-file rename and formatting without saving either source file.
