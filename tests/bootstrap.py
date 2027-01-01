@@ -1011,7 +1011,7 @@ pub fn price(base: Int, add extra: Int, times count: Int) { base * count + extra
 pub const sample = Item(value: 5, name: "tea")
 pub const original = Item(..sample, value: 7)
 ''')
-                (project / 'src/main.fl').write_text('''import shop.{Item, price as total}
+                (project / 'src/main.fl').write_text('''import shop.{Item, price as total, sample as example}
 import flint/io
 type Choice { Fixed(name: String, cost: Int) Free(name: String) }
 fn mark(n) { io.println_int(n) n }
@@ -1032,9 +1032,10 @@ pub fn main() {
   let Item(n, name: text) = Item(11, name: "milk")
   io.println(text)
   io.println_int(n)
+  io.println_int(example.value)
 }
 ''')
-                expected = b'1\n2\n9\n20\nbase\n8\ntea\n8\n7\nmilk\n11\n'
+                expected = b'1\n2\n9\n20\nbase\n8\ntea\n8\n7\nmilk\n11\n5\n'
                 self.build(compiler, project, 'probe', [(b'', 0, expected, b'src/main.fl:17\nItem(name: "tea", value: 7)\n')])
 
     def test_imports_aliases_and_constants(self):

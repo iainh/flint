@@ -15,8 +15,9 @@ import syntax
 // promises, even for empty bodies.
 type Effects { Effects(Bool, Bool) }
 type Target { Target(String, String, List(syntax.Param), syntax.Annotation, Bool) Indirect }
-type World { World(Dict(String, Value), Dict(String, syntax.Module), Bool, Set(String)) }
-type Job { Job(String, List(syntax.Import), syntax.Function) }
+pub type Module { Module(Imports, List(syntax.Data), List(syntax.Function)) }
+type World { World(Dict(String, Value), Dict(String, Module), Bool, Set(String)) }
+type Job { Job(String, Imports, syntax.Function) }
 
 fn either(x: Bool, y: Bool) -> Bool { case x { True -> True False -> y } }
 fn both(x: Bool, y: Bool) -> Bool { case x { True -> y False -> False } }
@@ -77,7 +78,7 @@ pub fn empty(permits: Bool) -> Snapshot {
   Snapshot(World(dict.new(), dict.new(), permits, set.new()), False)
 }
 
-pub fn finish(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Result(Dict(String, syntax.Module), String) {
+pub fn finish(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Result(Dict(String, Module), String) {
   use complete <- result.try(extend(base, modules, library))
   case complete { Snapshot(World(_, index, _, _), found) -> case library == found {
     True -> Ok(index)
@@ -87,11 +88,14 @@ pub fn finish(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Re
 
 pub fn extend(base: Snapshot, modules: List(syntax.Module), library: Bool) -> Result(Snapshot, String) {
   let previous = case base { Snapshot(World(_, index, _, _), _) -> index }
-  let index = list.fold(modules, previous, fn(acc, m) {
-    case m { syntax.Module(owner, _, _, _, _) -> dict.insert(acc, owner, m) }
+  let prepared = list.map(modules, fn(m) { case m {
+    syntax.Module(owner, uses, data, fs, _) -> #(owner, Module(index_imports(uses), data, fs))
+  } })
+  let index = list.fold(prepared, previous, fn(acc, m) {
+    case m { #(owner, info) -> dict.insert(acc, owner, info) }
   })
-  let jobs = list.fold(modules, [], fn(acc, m) {
-    case m { syntax.Module(owner, imports, _, fs, _) -> list.fold(fs, acc, fn(tail, f) { case f {
+  let jobs = list.fold(prepared, [], fn(acc, m) {
+    case m { #(owner, Module(imports, _, fs)) -> list.fold(fs, acc, fn(tail, f) { case f {
       syntax.Function(at, name, public, attrs, ps, ret, body) -> {
         let home = Home(index, owner, imports)
         let decl = syntax.Function(at, name, public, attrs, parameters_in(home, ps), contract(home, ret), body)
@@ -366,7 +370,7 @@ type Field { Field(String, Value) }
 // it receives as its first argument (src/contracts.zig: accepts_loan).
 type Value { Value(Effects, syntax.Annotation, Target, Loan, Transfer, List(Field), String, Bool) }
 type Binding { Binding(String, Int, Value) }
-type Env { Env(World, String, List(syntax.Import), Int, List(Binding), syntax.Function) }
+type Env { Env(World, String, Imports, Int, List(Binding), syntax.Function) }
 type Capture { Capture(Int, Loan, Transfer) }
 type State { State(Effects, List(Capture), List(String)) }
 type Eval { Eval(Value, State) }
@@ -391,25 +395,35 @@ fn bind(env: Env, name: String, v: Value) -> Env {
     _ -> case env { Env(w, m, imports, depth, locals, owner_fn) -> Env(w, m, imports, depth, [Binding(name, depth, v), ..locals], owner_fn) }
   }
 }
-fn imported(imports: List(syntax.Import), alias: String) -> String {
-  case imports {
-    [] -> alias
-    [syntax.Import(_, path, short, _), ..tail] -> case short == alias {
-      True -> path
-      False -> imported(tail, alias)
-    }
-  }
-}
 type Member { Member(String, String) }
-fn member(m: String, imports: List(syntax.Import), name: String, is_type: Bool) -> Member {
+type Imports { Imports(Dict(String, String), Dict(String, Member), Dict(String, Member)) }
+
+// Keep qualifiers, types and values separate. A module shares these tables
+// across declarations, solver rounds and cross-module type walks.
+fn index_imports(items: List(syntax.Import)) -> Imports {
+  list.fold(items, Imports(dict.new(), dict.new(), dict.new()), fn(acc, i) {
+    let Imports(paths, types, values) = acc
+    let syntax.Import(_, path, short, members) = i
+    let aliases = case dict.has_key(paths, short) { True -> paths False -> dict.insert(paths, short, path) }
+    list.fold(members, Imports(aliases, types, values), fn(table, item) {
+      let Imports(ms, ts, vs) = table
+      case item {
+        syntax.Member(_, True, n, alias) -> Imports(ms, dict.insert(ts, alias, Member(path, n)), vs)
+        syntax.Member(_, False, n, alias) -> Imports(ms, ts, dict.insert(vs, alias, Member(path, n)))
+      }
+    })
+  })
+}
+
+fn member(m: String, imports: Imports, name: String, is_type: Bool) -> Member {
+  let Imports(paths, types, values) = imports
   case string.split(name, ".") {
     ["bits$", f] -> Member("flint/bit_array", f)
-    [alias, f] -> Member(imported(imports, alias), f)
-    _ -> list.fold(imports, Member(m, name), fn(acc, i) { case i {
-      syntax.Import(_, path, _, members) -> list.fold(members, acc, fn(found, item) { case item {
-        syntax.Member(_, ty, n, alias) -> case ty == is_type && name == alias { True -> Member(path, n) False -> found }
-      } })
-    } })
+    [alias, f] -> Member(result.unwrap(dict.get(paths, alias), alias), f)
+    _ -> case dict.get(case is_type { True -> types False -> values }, name) {
+      Ok(found) -> found
+      Error(_) -> Member(m, name)
+    }
   }
 }
 fn constructor(name: String) -> Bool {
@@ -476,8 +490,8 @@ fn binding(env: Env, locals: List(Binding), depth: Int, at: syntax.Loc, name: St
 
 // DESIGN §§16–18: prove that every reachable field is shareable. Visit
 // recursive definitions once, but inspect actual type arguments at each use.
-type Item { Item(String, List(syntax.Import), List(String), syntax.Ref) }
-fn fields(owner: String, imports: List(syntax.Import), vars: List(String), ts: List(syntax.Ref), work: List(Item)) -> List(Item) {
+type Item { Item(String, Imports, List(String), syntax.Ref) }
+fn fields(owner: String, imports: Imports, vars: List(String), ts: List(syntax.Ref), work: List(Item)) -> List(Item) {
   list.fold(ts, work, fn(acc, t) { [Item(owner, imports, vars, t), ..acc] })
 }
 fn definition(ds: List(syntax.Data), name: String) -> Result(syntax.Data, Nil) {
@@ -524,7 +538,7 @@ fn accepts(owner: String, ps: List(syntax.Param)) -> Bool {
 
 // Core erases callback attributes. Follow already checked aliases here
 // to recover those promises, retaining nominal names for the proof below.
-type Home { Home(Dict(String, syntax.Module), String, List(syntax.Import)) }
+type Home { Home(Dict(String, Module), String, Imports) }
 
 fn home(env: Env) -> Home {
   case env { Env(World(_, modules, _, _), owner, imports, _, _, _) -> Home(modules, owner, imports) }
@@ -552,7 +566,7 @@ fn expand(scope: Home, t: syntax.Ref, vars: List(String), args: List(syntax.Ref)
         Ok(actual) -> actual
         Error(_) -> case member(owner, imports, name, True) {
           Member(m, id) -> case dict.get(modules, m) {
-          Ok(syntax.Module(_, uses, ds, _, _)) -> case definition(ds, id) {
+          Ok(Module(uses, ds, _)) -> case definition(ds, id) {
             Ok(syntax.Data(_, _, syntax.TypeInfo(_, _, _, True), _, _, _)) -> syntax.Named(at, scoped_name(m, id), list.map(fields, child))
             Ok(syntax.Data(_, _, _, params, _, syntax.Explicit(rhs))) -> {
               let resolved = expand(Home(modules, m, uses), rhs, params, list.map(fields, child))
@@ -573,10 +587,10 @@ fn expand(scope: Home, t: syntax.Ref, vars: List(String), args: List(syntax.Ref)
   }
 }
 
-fn shareable(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(String)) -> Bool {
+fn shareable(modules: Dict(String, Module), work: List(Item), seen: Set(String)) -> Bool {
   case prove(modules, work, seen) { Ok(_) -> True Error(_) -> False }
 }
-fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(String)) -> Result(Set(String), Nil) {
+fn prove(modules: Dict(String, Module), work: List(Item), seen: Set(String)) -> Result(Set(String), Nil) {
   case work {
     [] -> Ok(seen)
     [Item(_, _, _, syntax.Callback(_, _, _, _, _)), .._] -> Error(Nil)
@@ -618,7 +632,7 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
               True -> prove(modules, next, seen)
               False -> case dict.get(modules, m) {
                 Error(_) -> Error(Nil)
-                Ok(syntax.Module(_, uses, ds, _, _)) -> case definition(ds, id) {
+                Ok(Module(uses, ds, _)) -> case definition(ds, id) {
                   Error(_) -> case name {
                     "BitArray" | "UtfCodepoint" -> prove(modules, next, seen)
                     _ -> Error(Nil)
@@ -642,11 +656,11 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
 // src/specialize.zig: check concrete arguments at every use, even when a
 // declaration was seen earlier. A generic Box can contain a callback in
 // just one instantiation. Reuse the capture walk for nominal fields.
-pub fn transferable(modules: Dict(String, syntax.Module), t: core.Ty) -> Bool {
+pub fn transferable(modules: Dict(String, Module), t: core.Ty) -> Bool {
   case t {
     core.Con(name, args) -> {
       let safe = case string.split(name, ".") {
-        [owner, id] -> shareable(modules, [Item(owner, [], [], syntax.Named(syntax.position(0, 0), id, []))], set.new())
+        [owner, id] -> shareable(modules, [Item(owner, index_imports([]), [], syntax.Named(syntax.position(0, 0), id, []))], set.new())
         _ -> True
       }
       list.fold(args, safe, fn(ok, a) { both(ok, transferable(modules, a)) })
@@ -960,7 +974,7 @@ fn field_names(env: Env, name: String) -> List(String) {
   case env { Env(World(_, modules, _, _), owner, imports, _, _, _) -> case member(owner, imports, name, False) {
     Member(m, id) -> case dict.get(modules, m) {
       Error(_) -> []
-      Ok(syntax.Module(_, _, data, _, _)) -> list.fold(data, [], fn(acc, d) { case d {
+      Ok(Module(_, data, _)) -> list.fold(data, [], fn(acc, d) { case d {
         syntax.Data(_, _, _, _, tags, _) -> list.fold(tags, acc, fn(old, v) { case v {
           syntax.Variant(_, n, _, names, _) -> case n == id { True -> names False -> old }
         } })
@@ -974,7 +988,7 @@ fn scoped_constructor(env: Env, name: String) -> Bool {
   case env { Env(World(_, modules, _, _), owner, imports, _, _, _) -> case member(owner, imports, name, False) {
     Member(m, id) -> case dict.get(modules, m) {
       Error(_) -> False
-      Ok(syntax.Module(_, _, data, _, _)) -> list.any(data, fn(d) { case d {
+      Ok(Module(_, data, _)) -> list.any(data, fn(d) { case d {
         syntax.Data(_, _, syntax.TypeInfo(_, _, _, True), _, tags, _) -> list.any(tags, fn(v) { case v { syntax.Variant(_, n, _, _, _) -> n == id } })
         _ -> False
       } })
@@ -1087,7 +1101,7 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
           let owner = case target {
             Indirect -> env
             Target(m, _, _, _, _) -> case env { Env(w, _, _, _, _, owner_fn) -> case w { World(_, modules, _, _) -> case dict.get(modules, m) {
-              Ok(syntax.Module(_, imports, _, _, _)) -> Env(w, m, imports, 0, [], owner_fn)
+              Ok(Module(imports, _, _)) -> Env(w, m, imports, 0, [], owner_fn)
               _ -> env
             } } }
           }
@@ -1160,7 +1174,7 @@ type ChainEdge {
   )
 }
 type Alias { Alias(String, syntax.Expr) }
-type ScanCtx { ScanCtx(World, String, List(syntax.Import), List(syntax.Param), String, ChainKind, Bool) }
+type ScanCtx { ScanCtx(World, String, Imports, List(syntax.Param), String, ChainKind, Bool) }
 type BfsNode { BfsNode(String, String, List(ChainEdge)) }
 
 fn conflict_kind(x: Effects, bound: Effects) -> ChainKind {
@@ -1197,10 +1211,10 @@ fn module_path(name: String) -> String {
   "src/" |> string.append(name) |> string.append(".fl")
 }
 
-fn lookup_fn_decl(modules: Dict(String, syntax.Module), mod_name: String, fn_name: String) -> Result(#(syntax.Module, syntax.Function), Nil) {
+fn lookup_fn_decl(modules: Dict(String, Module), mod_name: String, fn_name: String) -> Result(#(Module, syntax.Function), Nil) {
   case dict.get(modules, mod_name) {
     Error(_) -> Error(Nil)
-    Ok(syntax.Module(_, _, _, fs, _) as m) -> case list.find(fs, fn(f) { case f { syntax.Function(_, n, _, _, _, _, _) -> n == fn_name } }) {
+    Ok(Module(_, _, fs) as m) -> case list.find(fs, fn(f) { case f { syntax.Function(_, n, _, _, _, _, _) -> n == fn_name } }) {
       Ok(decl) -> Ok(#(m, decl))
       Error(_) -> Error(Nil)
     }
@@ -1528,7 +1542,7 @@ fn run_bfs(world: World, kind: ChainKind, queue: List(BfsNode), visited: Set(Str
       let World(_, modules, _, _) = world
       case lookup_fn_decl(modules, mod_name, fn_name) {
         Error(_) -> run_bfs(world, kind, rest, visited, steps + 1)
-        Ok(#(syntax.Module(_, imports, _, _, _), syntax.Function(_, name, _, _, ps, _, body))) -> {
+        Ok(#(Module(imports, _, _), syntax.Function(_, name, _, _, ps, _, body))) -> {
           let ctx = ScanCtx(world, mod_name, imports, ps, name, kind, False)
           let edges = list.reverse(scan_expr(ctx, [], body, 0, []))
           case first_goal(edges) {
@@ -1610,7 +1624,7 @@ fn causal_notes_for(env: Env, kind: ChainKind, start_expr: Result(syntax.Expr, N
             syntax.Lambda(_, _, _, body) -> #(list.reverse(scan_expr(ctx, aliases, body, 0, [])), set.new())
             _ -> case member(owner, imports, rname, False) {
               Member(m, f) -> case lookup_fn_decl(modules, m, f) {
-                Ok(#(syntax.Module(_, fimps, _, _, _), syntax.Function(floc, fname, _, _, fps, _, fbody) as fdecl)) ->
+                Ok(#(Module(fimps, _, _), syntax.Function(floc, fname, _, _, fps, _, fbody) as fdecl)) ->
                   case is_goal_fn(fdecl, kind) {
                     True -> case !string.starts_with(m, "flint/") {
                       True -> #([ChainEdge(module_path(m), floc, "", rname, "", "", goal_suffix(kind), True, False, False)], set.new())

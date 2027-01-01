@@ -5,30 +5,10 @@ import flint/result
 import flint/string
 import syntax
 
-// src/specialize.zig: Type.same. Compare the entire arrow, including its
-// result: two calls with no arguments can still require different code.
+// Structural equality borrows the entire tree from these two roots,
+// including function results even when both argument lists are empty.
 pub fn same(x: core.Ty, y: core.Ty) -> Bool {
-  case x {
-    core.Var(a) -> case y { core.Var(b) -> a == b _ -> False }
-    core.Con(a, xs) -> case y {
-      core.Con(b, ys) -> case a == b { True -> same_args(xs, ys) False -> False }
-      _ -> False
-    }
-    core.Fn(xs, a) -> case y {
-      core.Fn(ys, b) -> case same(a, b) { True -> same_args(xs, ys) False -> False }
-      _ -> False
-    }
-  }
-}
-
-fn same_args(xs: List(core.Ty), ys: List(core.Ty)) -> Bool {
-  case xs {
-    [] -> case ys { [] -> True _ -> False }
-    [x, ..tail] -> case ys {
-      [] -> False
-      [y, ..rest] -> case same(x, y) { True -> same_args(tail, rest) False -> False }
-    }
-  }
+  x == y
 }
 
 pub fn signature(ps: List(core.Param), t: core.Ty) -> core.Ty {
@@ -258,7 +238,7 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
       core.Global(n) -> case t { core.Fn(_, _) -> target(fs, n, t) _ -> Error("non-function global") }
       core.Direct("assert$", xs) | core.Direct("panic$", xs) -> {
         let text = core.Con("String", [])
-        use _ <- result.try(require(same_args([text, text, text], list.map(xs, core.ty)), "wrong failure signature"))
+        use _ <- result.try(require([text, text, text] == list.map(xs, core.ty), "wrong failure signature"))
         arguments(scope, xs)
       }
       core.Direct("inspect$", xs) -> {
@@ -277,7 +257,7 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
       }
       core.Direct("echo$", xs) -> {
         let text = core.Con("String", [])
-        use _ <- result.try(require(same_args([t, text, text, text], list.map(xs, core.ty)), "wrong echo signature"))
+        use _ <- result.try(require([t, text, text, text] == list.map(xs, core.ty), "wrong echo signature"))
         arguments(scope, xs)
       }
       core.Direct("equal$", xs) -> {
@@ -300,7 +280,7 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
       core.Make(tag, xs) -> {
         use args <- result.try(fields(t, tag))
         use _ <- result.try(case args {
-          Known(ts) -> require(same_args(ts, list.map(xs, core.ty)), "wrong constructor fields")
+          Known(ts) -> require(ts == list.map(xs, core.ty), "wrong constructor fields")
           Nominal -> Ok(Nil)
         })
         arguments(scope, xs)
