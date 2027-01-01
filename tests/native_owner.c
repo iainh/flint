@@ -202,9 +202,12 @@ static Word basic(Word unused, Word scope) {
     assert(tag == 1 && fl_tag(bad) == 4 && fl_field_borrow(bad, 0) == 0);
     fl_drop(bad);
     Word owner = result_of(launch(scope, SERVE, 2), &tag);
-    assert(tag == 0 && atomic_load(&enter_result) == 1);
+    assert(tag == 0);
     Word a = submit(owner, 3, -1), b = submit(owner, GATE, -1);
     while (!atomic_load(&entered)) pal_yield();
+    // Readiness is published inside fl_native_enter, before serve can
+    // store its return value. Handler entry orders that store before us.
+    assert(atomic_load(&enter_result) == 1);
     // The unread completion and the active request hold both credits.
     submit(owner, 9, 0);
     Word id, outcome = take_wait(owner, &id);

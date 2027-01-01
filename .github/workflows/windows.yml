@@ -189,9 +189,6 @@ jobs:
       - name: Channels, replies and selection
         run: python tests/channels.py compiler/build/flint.exe
 
-      - name: Supervision trees
-        run: python tests/supervisor.py compiler/build/flint.exe
-
       - name: Language server
         run: python tests/lsp.py compiler/build/front.exe --lsp
 

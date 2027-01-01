@@ -666,6 +666,7 @@ pub type DispatchOutcome(rep, err) {
   DispatchCompleted(rep)
   DispatchInterrupted
   DispatchFailed(err)
+  DispatchFailedAndStop(err)
 }
 
 pub type Completion(rep, err) {

@@ -12,7 +12,7 @@
 
 FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word managed, Word *out);
 
-enum { PUBLISH, REQUEUE, ACTIVE, SELF_STOP, ABORT_HANDLER, REFUSE_STOP, ABORT_STOP };
+enum { PUBLISH, REQUEUE, ACTIVE, SELF_STOP, ABORT_HANDLER, REFUSE_HANDLER, REFUSE_STOP, ABORT_STOP };
 static int scenario, handled, cleaned;
 static atomic_int paused, disposed, filled, finished;
 static pal_thread sender, waiting[2];
@@ -37,7 +37,7 @@ static Word dispatch(Word run, Word event) {
         assert(!fl_group_current_cancelled());
         assert(!cleaned++);
         Word last = fl_field_borrow(event, 0);
-        assert(fl_tag(last) == (scenario == ABORT_HANDLER));
+        assert(fl_tag(last) == (scenario == ABORT_HANDLER || scenario == REFUSE_HANDLER));
         if (scenario == PUBLISH || scenario == REQUEUE || scenario == ACTIVE) assert(atomic_load(&disposed));
         if (scenario == REFUSE_STOP) return fl_make(FL_CALL_REFUSED, 0, 0, NULL);
         fl_drop(event);
@@ -47,6 +47,8 @@ static Word dispatch(Word run, Word event) {
         return fl_task_call_ok(fl_make(1, 0, 0, NULL), 1);
     }
     assert(fl_field_borrow(event, 1) == handled++);
+    // A checked stack refusal leaves both arguments with the entry shim.
+    if (scenario == REFUSE_HANDLER) return fl_make(FL_CALL_REFUSED, 0, 0, NULL);
     fl_drop(run);
     if (scenario == ABORT_HANDLER) {
         fl_drop(event);
@@ -154,9 +156,10 @@ static Word body(Word state, Word owner) {
         }
         offer(fl_copy(box), fl_make1(0, 1, fl_external_new(99, dispose, NULL)));
         atomic_store(&filled, 1);
-    } else if (scenario == SELF_STOP || scenario == ABORT_HANDLER) {
+    } else if (scenario == SELF_STOP || scenario == ABORT_HANDLER || scenario == REFUSE_HANDLER) {
         offer(fl_copy(box), fl_make1(0, 0, 0));
         while (!atomic_load(&finished)) pal_yield();
+        if (scenario != SELF_STOP) assert(fl_actor_link(box)->exit == FL_EXIT_ABNORMAL);
     }
     if (scenario <= ACTIVE) while (!atomic_load(&paused)) pal_yield();
     return fl_task_call_ok(box, 1);
@@ -241,7 +244,7 @@ int main(void) {
             assert(full == 1 && stopped == 1);
         }
         assert(cleaned == 1);
-        assert(handled == (scenario == REQUEUE ? 32 : scenario >= ACTIVE && scenario <= ABORT_HANDLER));
+        assert(handled == (scenario == REQUEUE ? 32 : scenario >= ACTIVE && scenario <= REFUSE_HANDLER));
         if (scenario < ABORT_HANDLER) {
             assert(fl_tag(result) == 0);
             Word late = fl_actor_offer(fl_field(result, 0), fl_make1(0, 1, fl_copy(state)));
@@ -250,8 +253,8 @@ int main(void) {
         } else {
             assert(fl_tag(result) == 1);
             Word failure = fl_field_borrow(result, 0);
-            assert(fl_tag(fl_field_borrow(failure, 0)) == (scenario != ABORT_HANDLER));
-            assert(fl_tag(fl_field_borrow(failure, 1)) == (scenario != ABORT_HANDLER));
+            assert(fl_tag(fl_field_borrow(failure, 0)) == (scenario >= REFUSE_STOP));
+            assert(fl_tag(fl_field_borrow(failure, 1)) == (scenario >= REFUSE_STOP));
         }
         fl_drop(result);
         assert(fl_array_set_or_keep(state, 0, 7) == state);

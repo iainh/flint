@@ -295,17 +295,16 @@ Word fl_sup_escalate(Word rt, Word label) {
 
 Word fl_sup_now(void) { return fl_loop_now() / 1000000; }
 
-// Backoff. Returns 1 as soon as the supervisor's scope cancels it. A
-// worker that cannot park without a replacement restarts without delay.
+// Backoff. If no replacement is available, help ready work instead of
+// parking a CPU permit or silently skipping the configured delay.
 Word fl_sup_sleep(Word ms) {
     if (ms <= 0) return fl_group_current_cancelled();
     int64_t deadline = fl_task_timer_deadline(ms);
     int64_t outer = fl_group_current_deadline();
     int parked = fl_group_park_begin();
-    if (!parked) return fl_group_current_cancelled();
     pal_mutex lock;
     pal_cond wake;
-    int ready = !pal_mutex_init(&lock);
+    int ready = parked && !pal_mutex_init(&lock);
     if (ready && cond_init_monotonic(&wake)) pal_mutex_destroy(&lock), ready = 0;
     int stop = 0;
     if (ready) {
@@ -315,6 +314,10 @@ Word fl_sup_sleep(Word ms) {
         pal_mutex_unlock(&lock);
         pal_cond_destroy(&wake);
         pal_mutex_destroy(&lock);
+    } else {
+        if (parked == 2) fl_group_park_end();
+        while (!cancelled(outer) && fl_loop_now() < deadline) fl_group_yield();
+        return fl_group_current_cancelled();
     }
     if (parked == 2) fl_group_park_end();
     return stop || fl_group_current_cancelled();

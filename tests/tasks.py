@@ -495,6 +495,7 @@ fn show(c: a.Completion(String, String)) -> String {
     a.DispatchCompleted(text) -> text
     a.DispatchInterrupted -> "interrupted"
     a.DispatchFailed(e) -> "failed " <> e
+    a.DispatchFailedAndStop(e) -> "stopped " <> e
   }
 }
 

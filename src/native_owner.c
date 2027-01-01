@@ -356,6 +356,13 @@ Word fl_native_complete(Word loop, Word outcome) {
     slot(o, o->done)->item = outcome;
     o->done++;
     o->active = 0;
+    // DispatchFailedAndStop closes admission in the same critical section
+    // as the final completion. The next native_next returns None, then
+    // native_leave drains interrupts before setup closes its resources.
+    if (fl_tag(outcome) == 3 && o->state == LIVE) {
+        o->state = STOPPING;
+        cancel_pending(o);
+    }
     FlSocket wake = o->wake;
     pal_mutex_unlock(&o->lock);
     // The provider outlives the scope, so the borrowed descriptor is open.

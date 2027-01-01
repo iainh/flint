@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -115,8 +116,10 @@ class Supervisor(unittest.TestCase):
             self.leak_check(expected)
 
     def leak_check(self, expected):
+        if not sys.platform.startswith('linux') or not shutil.which('gcc'):
+            return
         lsan = subprocess.run(['gcc', '-print-file-name=libasan.so'], capture_output=True, text=True).stdout.strip()
-        if os.name == 'nt' or not os.path.isabs(lsan):
+        if not os.path.isabs(lsan):
             return
         for workers in ('1', '4'):
             p = subprocess.run([self.project / 'build' / PROBE], cwd=self.project, capture_output=True, text=True, timeout=60,
@@ -596,12 +599,16 @@ fn keep(state: List(Link), msg: Link) -> actor.Next(List(Link), String) { actor.
 
     def test_native_children_restart_as_collateral_and_report_teardown(self):
         # Each owner generation fails to close its connection with its own
-        # code. The collateral restart and the final shutdown both record
-        # their report, and neither starts another generation: a third
+        # code. Only an independent failure triggers a restart. A fourth
         # start would find no code and fail its let assert.
         self.main.write_text(PRELUDE.replace('import flint/io\n', 'import flint/int\nimport flint/io\n') + '''
 @native_only @no_suspend
-fn double(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, String) { actor.DispatchCompleted(n * 2) }
+fn double(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, String) {
+  case n {
+    0 -> actor.DispatchFailedAndStop("lost connection")
+    _ -> actor.DispatchCompleted(n * 2)
+  }
+}
 
 @native_only @no_suspend
 fn connect(code: Int, loop: actor.NativeLoop(Int, Int, String)) -> actor.NativeExit(String) {
@@ -639,7 +646,7 @@ fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner
 @native_only pub fn main() -> Nil {
   let assert Ok(#(sink, owners)) = channel.bounded(capacity: 4)
   let assert Ok(#(supply, codes)) = channel.bounded(capacity: 4)
-  fill(supply, [5, 6])
+  fill(supply, [5, 6, 7])
   let crashy = supervisor.new_name("crashy")
   let early = supervisor.new_name("early")
   let result = task.scope(fn(s) {
@@ -672,7 +679,7 @@ fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner
       |> supervisor.add(supervisor.named_worker(crashy, fn(scope) {
         actor.server(0, on_message: ignore, on_call: serve) |> supervisor.start_child_server(in: scope)
       }))
-      |> supervisor.add(native(codes, sink))
+      |> supervisor.add(native(codes, sink) |> supervisor.restart(supervisor.Transient))
       |> supervisor.start(in: s)
     let assert Ok(first) = channel.receive(owners)
     let assert Ok(_) = actor.try_submit_native(to: first, request: 1)
@@ -682,6 +689,13 @@ fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner
     let assert Error(actor.NativeOwnerStopped(1)) = actor.try_submit_native(to: first, request: 1)
     let assert Ok(_) = actor.try_submit_native(to: second, request: 21)
     assert wait(second) == actor.DispatchCompleted(42)
+    // The second owner exits independently. Its teardown failure must
+    // restart a Transient child even though no sibling failed this time.
+    let assert Ok(_) = actor.try_submit_native(to: second, request: 0)
+    let assert Ok(third) = channel.receive(owners)
+    let assert Error(actor.NativeOwnerStopped(2)) = actor.try_submit_native(to: second, request: 2)
+    let assert Ok(_) = actor.try_submit_native(to: third, request: 9)
+    assert wait(third) == actor.DispatchCompleted(18)
   })
   let assert Error(task.TaskFailure(None, reports)) = result
   io.println(string.join(list.map(reports, fn(r) {
@@ -690,7 +704,7 @@ fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner
   }), " "))
 }
 ''')
-        self.compare('db:close:sqlite:0 db:close:sqlite:5 db:close:sqlite:6\n')
+        self.compare('db:close:sqlite:0 db:close:sqlite:5 db:close:sqlite:6 db:close:sqlite:7\n')
 
     def test_child_scope_rights(self):
         cases = [
