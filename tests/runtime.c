@@ -228,8 +228,32 @@ static void check_writer(void) {
     fl_drop(text);
 }
 
+// DESIGN §22: an external object runs its hook once, after the last
+// reference, including when it is a managed field of a released box or
+// is taken out of one. Field zero stays an ordinary scalar.
+static int hooks;
+static void hook(void *data) { hooks += *(int *)data; }
+
+static void check_external(void) {
+    int weight = 1;
+    Word e = fl_external_new(42, hook, &weight);
+    assert(fl_tag(e) == 0 && fl_field_borrow(e, 0) == 42 && fl_external_data(e) == &weight);
+    fl_drop(fl_copy(e));
+    assert(hooks == 0);
+    Word box = fl_make(3, 2, 2, (Word[]){7, e});
+    assert(fl_field_owned(box, 1) && !fl_field_owned(box, 0));
+    fl_drop(box);
+    assert(hooks == 1);
+    Word kept = fl_make(0, 1, 1, (Word[]){fl_external_new(9, hook, &weight)});
+    Word taken = fl_take_field(kept, 0);
+    assert(hooks == 1 && fl_field_borrow(taken, 0) == 9);
+    fl_drop(taken);
+    assert(hooks == 2);
+}
+
 int main(void) {
     check_borrows();
+    check_external();
     check_writer();
     check_release();
     check_lists();

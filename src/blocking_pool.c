@@ -81,11 +81,9 @@ int fl_task_blocking_submit(FlBlockingJob *job) {
 }
 
 void fl_task_blocking_wait(FlBlockingJob *job) {
-    fl_group_lend_permit();
     pal_mutex_lock(&lock);
     while (!job->done) pal_cond_wait(&finished, &lock);
     pal_mutex_unlock(&lock);
-    fl_group_reclaim_permit();
 }
 
 typedef struct {
@@ -111,15 +109,20 @@ Word fl_task_blocking_run(Word work, Word (*invoke)(Word), Word managed) {
     Call c = {.invoke = invoke, .work = work};
     pal_call_once(&once, init);
     FlBlockingJob job = {.run = call, .ctx = &c, .capture_bytes = fl_task_capture_bytes(work, max_bytes)};
-    if (!fl_task_blocking_submit(&job)) {
+    // After publication the native worker borrows our stack until done.
+    // Reserve the wait first: it must never fail after that point.
+    int parked = job.capture_bytes == SIZE_MAX ? 0 : fl_group_park_begin();
+    if (!parked || !fl_task_blocking_submit(&job)) {
+        if (parked == 2) fl_group_park_end();
         fl_drop(work);
         return fl_task_error(fl_task_failure(FL_TASK_WAIT_CAPACITY_FULL, 0));
     }
     fl_task_blocking_wait(&job);
-    if (c.status != FL_OK) return fl_task_error(fl_task_failure(FL_TASK_CHILD_RUNTIME_FAILED, 0));
+    if (parked == 2) fl_group_park_end();
     if (fl_group_current_cancelled()) {
-        if (managed) fl_drop(c.value);
+        if (c.status == FL_OK && managed) fl_drop(c.value);
         return fl_task_abandon();
     }
+    if (c.status != FL_OK) return fl_task_error(fl_task_failure(FL_TASK_CHILD_RUNTIME_FAILED, 0));
     return fl_make(0, 1, managed, &c.value);
 }

@@ -31,8 +31,10 @@ static void blocking_read(void *unused) {
 static void reader(void *unused) {
     (void)unused;
     FlBlockingJob job = {.run = blocking_read};
+    assert(fl_group_park_begin() == 2);
     assert(fl_task_blocking_submit(&job));
     fl_task_blocking_wait(&job);
+    fl_group_park_end();
 }
 
 static void writer(void *unused) {

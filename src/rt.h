@@ -58,11 +58,20 @@ Word fl_tag(Word box);
 // fl_take_field consumes the box and returns an owned field.
 Word fl_field_borrow(Word box, Word index);
 Word fl_field(Word box, Word index);
+// Whether the box owns field index (its mask bit).
+Word fl_field_owned(Word box, Word index);
 Word fl_take_field(Word box, Word index);
 Word fl_copy(Word owner);
 void fl_drop(Word owner);
 // Borrow the capture graph. SIZE_MAX means the admission budget was exceeded.
 size_t fl_task_capture_bytes(Word owner, size_t limit);
+// The byte after the array flag says how the last drop releases an object.
+// Emitted constants are always FL_KIND_BOX.
+enum { FL_KIND_BOX = 0, FL_KIND_EXTERNAL = 1 };
+// A box of one scalar field, id, whose last drop calls release(data)
+// instead of walking fields. Call fl_drop outside every runtime lock.
+Word fl_external_new(Word id, void (*release)(void *), void *data);
+void *fl_external_data(Word object);
 Word fl_list_restore(Word prefix, Word suffix);
 Word fl_list_push(Word out, Word items, Word mask);
 // Bit arrays own one immutable byte buffer. Slices borrow the same storage

@@ -20,8 +20,8 @@ struct FlBlockingJob {
 // owns ctx and releases it on its own thread.
 int fl_task_blocking_submit(FlBlockingJob *job);
 
-// Wait for an admitted job. A CPU worker lends its permit while waiting and
-// reclaims one before returning, so other Flint work can use it meanwhile.
+// Wait for an admitted job. CPU callers reserve parking before submission
+// and reclaim their permit after the wait or on submission failure.
 void fl_task_blocking_wait(FlBlockingJob *job);
 
 #endif

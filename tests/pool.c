@@ -177,6 +177,13 @@ static void sole_child(void) {
     assert(fl_group_join(outer) && seen[3] == 300);
 }
 
+// DESIGN §18: only a pool job lends a permit before parking elsewhere.
+static void park(void *ctx) {
+    int *result = ctx;
+    *result = fl_group_park_begin();
+    if (*result == 2) fl_group_park_end();
+}
+
 static void test(int n) {
     alarm(30);
     assert(!setenv("FLINT_WORKERS", n == 1 ? "1" : "2", 1));
@@ -197,6 +204,11 @@ static void test(int n) {
         while (!released) sched_yield();
         assert(fl_group_join(g) && a == 1 && b == 1);
     }
+    assert(fl_group_park_begin() == 1);
+    int parked = 0;
+    g = fl_group_new();
+    assert(g && fl_group_start(g, park, &parked));
+    assert(fl_group_join(g) && parked == 2);
     refusal(n);
     sole_child();
 }

@@ -32,17 +32,12 @@ void fl_group_yield(void);
 // ancestors; 0 means none.
 void fl_group_set_deadline(FlGroup *group, int64_t deadline_ns);
 int64_t fl_group_current_deadline(void);
+void fl_group_expire_deadlines(int64_t now);
 
 // Wait for one admitted child to finish or be skipped. Only children waited
 // on individually need unique ctx values. Admission stays open unless
 // cancelled. Check cancellation before reading a result slot.
 void fl_group_wait(FlGroup *group, void *ctx);
-
-// A worker about to wait passively outside the pool, as for a blocking job,
-// lends its CPU permit and reclaims one before running Flint again. Both do
-// nothing on a thread that isn't running a job.
-void fl_group_lend_permit(void);
-void fl_group_reclaim_permit(void);
 
 // Close admission, drain all children and free the group. 0 means cancelled.
 int fl_group_join(FlGroup *group);
@@ -51,5 +46,16 @@ int fl_group_join(FlGroup *group);
 // cancellation from an ancestor wins even when a local failure came first.
 enum { FL_GROUP_OK, FL_GROUP_CANCELLED, FL_GROUP_OUTER_CANCELLED };
 int fl_group_join_status(FlGroup *group);
+
+// DESIGN §18: call before a thread parks outside the pool, for example on
+// a channel. On a pool job, 2 lends this worker's CPU permit and keeps
+// width + 1 other threads able to run ready jobs, spawning up to
+// FLINT_MAX_WAIT_THREADS (default 64) replacements; 0 means
+// WaitCapacityFull and changes nothing. Any other thread gets 1: it holds
+// no permit and cannot be cancelled.
+int fl_group_park_begin(void);
+// After waking from a park_begin that returned 2: reacquire a permit in
+// the same ticket order as a returning join.
+void fl_group_park_end(void);
 
 #endif

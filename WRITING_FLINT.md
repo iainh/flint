@@ -1663,6 +1663,133 @@ With one callback at a time, the worker reaches `-1` first. With two, the group 
 
 For a batch that reads numbers from the terminal, see the [batch calculator](examples/batch/src/main.fl). Find where it reads the input, where it starts the work and where it prints the results. Which of those steps would you change to calculate ticket sales instead of tax?
 
+## Channels
+
+Two box-office desks sell tickets through the evening, and one till adds up the takings. The desks don't produce one result at the end. They hand over each sale as it happens. A **channel** carries values from one task to another in the order they were sent.
+
+Replace `src/main.fl` with this file:
+
+```flint
+import flint/channel
+import flint/io
+import flint/list
+import flint/task
+
+fn till(sales: channel.Receiver(Int), total: Int) -> Int {
+  case channel.receive(sales) {
+    Ok(cents) -> till(sales, total + cents)
+    Error(_) -> total
+  }
+}
+
+fn desk(sales: channel.Sender(Int), counts: List(Int)) -> Nil {
+  list.each(counts, fn(count) {
+    let _ = channel.send(sales, count * 1200)
+    Nil
+  })
+}
+
+@native_only
+pub fn main() -> Nil {
+  let assert Ok(#(sales, takings)) = channel.bounded(capacity: 2)
+  let total = task.scope(fn(s) {
+    let counter = task.start(s, fn() { till(takings, 0) })
+    let front = task.start(s, fn() { desk(sales, [3, 1]) })
+    let side = task.start(s, fn() { desk(sales, [4, 2]) })
+    task.await(front)
+    task.await(side)
+    channel.close_sender(sales)
+    task.await(counter)
+  })
+  case total {
+    Ok(cents) -> io.println_int(cents)
+    Error(_) -> io.println_error("Could not add up the takings")
+  }
+}
+```
+
+```console
+$ FLINT_WORKERS=1 flint run
+12000
+```
+
+`channel.bounded(capacity: 2)` returns two ends. Both desks share the `Sender`, and the till holds the `Receiver`. `channel.send` waits while two sales are already waiting, and `channel.receive` waits while there are none. A waiting task lends its worker to the others, so even one worker is enough here.
+
+Once both desks have finished, `channel.close_sender` tells the till that no more sales are coming. The till takes what is left in the channel. Then `receive` returns `Error(channel.ReceiveClosed)` and `till` returns its total.
+
+### What if nobody closes the channel?
+
+Delete the `channel.close_sender(sales)` line and run the program again. Do you still get `12000`?
+
+<details>
+<summary>Check your answer</summary>
+
+Yes. Flint releases a value after its last use. Once both desks finish, no task holds the `Sender` any more, and dropping its last copy closes the sending side. Closing it yourself makes the end of the sales explicit, which matters when a copy lives on somewhere else.
+
+</details>
+
+### Take whichever sale comes first
+
+The snack bar now sells popcorn on its own channel. The till should take the next sale from either channel, whichever is ready. `flint/select` waits on several channels at once and takes exactly one value. Add `import flint/select` and replace `till` and `main`:
+
+```flint
+type Sale {
+  Tickets(Int)
+  Snacks(Int)
+}
+
+fn till(next: select.Selector(Sale), tickets: Int, snacks: Int) -> #(Int, Int) {
+  case select.wait(next) {
+    Ok(Tickets(cents)) -> till(next, tickets + cents, snacks)
+    Ok(Snacks(cents)) -> till(next, tickets, snacks + cents)
+    Error(_) -> #(tickets, snacks)
+  }
+}
+
+@native_only
+pub fn main() -> Nil {
+  let assert Ok(#(sales, ticket_rx)) = channel.bounded(capacity: 2)
+  let assert Ok(#(popcorn, snack_rx)) = channel.bounded(capacity: 2)
+  let total = task.scope(fn(s) {
+    let counter = task.start(s, fn() {
+      let next = select.new()
+        |> select.select_map(select.on_receive(ticket_rx), Tickets)
+        |> select.select_map(select.on_receive(snack_rx), Snacks)
+      till(next, 0, 0)
+    })
+    let front = task.start(s, fn() { desk(sales, [3, 1]) })
+    let bar = task.start(s, fn() {
+      list.each([2, 1], fn(bags) {
+        let _ = channel.send(popcorn, bags * 500)
+        Nil
+      })
+    })
+    task.await(front)
+    task.await(bar)
+    task.await(counter)
+  })
+  case total {
+    Ok(#(tickets, snacks)) -> {
+      io.println_int(tickets)
+      io.println_int(snacks)
+    }
+    Error(_) -> io.println_error("Could not add up the takings")
+  }
+}
+```
+
+```console
+$ flint run
+4800
+1500
+```
+
+`select.select_map` adds one channel to the selector and says how to turn its value into a `Sale`. The constructors `Tickets` and `Snacks` are functions, so we can pass them directly. `select.wait` returns the first value that arrives on either channel. When both channels are closed and empty, it returns `Error(select.AllClosed)`, and the till stops.
+
+We build the selector inside the till's task. A selector holds functions such as `Tickets`, so Flint won't let a worker capture one from outside. The channel ends themselves can go anywhere.
+
+For a single answer instead of a stream, `channel.oneshot()` returns a `Reply` that one task answers with `channel.respond` and an `Awaiter` that another task reads with `channel.await_reply(wait, within: 1000)`.
+
 ## C interoperability
 
 The cinema charges $8 for films that start before 5 p.m. and $12 for later shows. The ticket desk already has a C function that picks the price. Let’s call it from Flint.

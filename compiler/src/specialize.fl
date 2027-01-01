@@ -279,6 +279,13 @@ fn worker(name: String) -> Bool {
   }
 }
 
+fn payload(name: String) -> Bool {
+  case name {
+    "flint/channel.chan_" <> op | "flint/select.chan_" <> op -> string.ends_with(op, "_value")
+    _ -> False
+  }
+}
+
 fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Result(Step(String), String) {
   case ctx { Context(Program(fs, Layout(modules, _)), _, path) -> case dict.get(fs, name) {
     // Only missing standard functions are intrinsics. Source functions
@@ -289,7 +296,14 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
         // Check the worker's input and output before erasing the payload
         // types to the managed/scalar bits in the runtime entry point.
         case worker(name) {
-          False -> Ok(Step(name, work))
+          // DESIGN §18: a channel, reply or select payload crosses threads.
+          False -> case payload(name), list.last(args) {
+            True, Ok(t) -> case contracts.transferable(modules, t) {
+              True -> Ok(Step(name, work))
+              False -> Error("worker data must be shareable: channel payload")
+            }
+            _, _ -> Ok(Step(name, work))
+          }
           True -> case args {
             [core.Fn(inputs, output), .._] | [_, core.Fn(inputs, output), .._] -> case list.all(inputs, fn(input) { contracts.transferable(modules, input) }) {
               True -> case contracts.transferable(modules, output) {

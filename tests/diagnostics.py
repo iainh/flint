@@ -184,6 +184,8 @@ class Diagnostics(unittest.TestCase):
             ('import helper\npub fn main() -> Int { helper.comput(1) }\n', 'unknown_name', "Did you mean 'helper.compute'?"),
             ('import flint/io\npub fn main() -> Nil { io.printl("hi") }\n', 'unknown_name', "Did you mean 'io.print'?"),
             ('pub fn main() -> Int { string.length("hi") }\n', 'unknown_module', "Add 'import flint/string' to use 'string'."),
+            ('pub fn main() -> Int { channel.oneshot() }\n', 'unknown_module', "Add 'import flint/channel' to use 'channel'."),
+            ('pub fn main() -> Int { select.after(1) }\n', 'unknown_module', "Add 'import flint/select' to use 'select'."),
             ('pub fn main() -> Int { helper.compute(1) }\n', 'unknown_module', "Add 'import helper' to use 'helper'."),
             ('import flint/string\npub fn main() -> Int { stirng.length("hi") }\n', 'unknown_module', "Did you mean 'string'?"),
             ('import helper\npub fn main() -> Int { compute(1) }\n', 'unknown_name', "Use 'helper.compute', or import it with 'import helper.{compute}'."),

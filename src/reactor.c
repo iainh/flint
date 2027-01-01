@@ -174,9 +174,8 @@ static int reregister(FlLoop *l, Slot *s, FlSocket fd, uint32_t events, uint64_t
 }
 
 int64_t fl_loop_now(void) {
-    static LARGE_INTEGER frequency;
-    LARGE_INTEGER now;
-    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&now);
     int64_t f = frequency.QuadPart, t = now.QuadPart;
     return t / f * 1000000000 + t % f * 1000000000 / f;

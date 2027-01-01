@@ -329,7 +329,7 @@ if __name__ == '__main__':
         # Stage 2 has both packaged runtime objects and no support.c. Use
         # the same CLI fixtures as the seed, including resident sessions,
         # cache restarts, C hosts and failures that preserve prior outputs.
-        for suite in ('projects', 'args', 'tasks', 'exports', 'integration', 'identities',
+        for suite in ('projects', 'args', 'tasks', 'channels', 'exports', 'integration', 'identities',
                       'incremental', 'relink'):
             flags = ['--front'] if suite == 'incremental' else []
             subprocess.run([sys.executable, ROOT / f'tests/{suite}.py', fronts[1], *flags],

@@ -200,7 +200,9 @@ Word fl_task_with_timeout_run(Word body, Word ms, Word (*invoke)(Word), Word man
         return fl_make(0, 1, 1, &completed);
     }
     release(&b, managed);
-    if (atomic_load(&d.expired)) {
+    // After admission only expiry can cancel this private group locally.
+    // A channel wait can observe that deadline before the poller does.
+    if (atomic_load(&d.expired) || (started && timed && status == FL_GROUP_CANCELLED)) {
         Word timed_out = fl_make(1, 0, 0, NULL);
         return fl_make(0, 1, 1, &timed_out);
     }
