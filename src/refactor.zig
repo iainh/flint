@@ -30,6 +30,8 @@ pub const LintFix = struct {
     edit: actions.Edit,
     // The removed import, for the action's title.
     name: Str = "",
+    // The project's lint policy enables the rule, so `--fix` applies it.
+    enabled: bool = false,
 };
 
 pub fn collect(a: A, idx: *nav.Index, file: *nav.File, range: nav.Range, only: ?[]const Str, fixes: []const LintFix) ![]const actions.Action {
@@ -46,7 +48,27 @@ pub fn collect(a: A, idx: *nav.Index, file: *nav.File, range: nav.Range, only: ?
         if (start < end) try pipeline(a, file, range, start, end, &out);
     }
     if (start < end and wants(only, "refactor.extract")) try @import("extract.zig").collect(a, idx, file, range, &out);
+    if (wants(only, "source.fixAll")) try fixAll(a, file, fixes, &out);
     return out.items;
+}
+
+// Every enabled fix in the file at once, as `flint lint --fix` applies
+// them: in order, skipping any edit that overlaps an earlier one.
+fn fixAll(a: A, file: *nav.File, fixes: []const LintFix, out: *List) !void {
+    var chosen: std.ArrayList(LintFix) = .empty;
+    for (fixes) |fix| if (fix.enabled) try chosen.append(a, fix);
+    std.mem.sort(LintFix, chosen.items, {}, struct {
+        fn less(_: void, x: LintFix, y: LintFix) bool {
+            return before(x.edit.range.start, y.edit.range.start) or (!before(y.edit.range.start, x.edit.range.start) and before(x.edit.range.end, y.edit.range.end));
+        }
+    }.less);
+    var edits: std.ArrayList(actions.Edit) = .empty;
+    for (chosen.items) |fix| {
+        if (edits.getLastOrNull()) |prev| if (before(fix.edit.range.start, prev.range.end)) continue;
+        try edits.append(a, fix.edit);
+    }
+    if (edits.items.len == 0) return;
+    try actions.addVersioned(a, out, "Apply safe lint fixes", "source.fixAll.flint", file.uri, chosen.items[0].version, edits.items);
 }
 
 fn before(x: nav.Position, y: nav.Position) bool {
