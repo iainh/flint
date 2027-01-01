@@ -526,7 +526,8 @@ The release target is migrating [lookup](examples/lookup/src/main.fl)’s SQLite
 ### 4. Add scoped supervision trees and benchmark work stealing
 
 - [ ] Implement `flint/supervisor` with supervisor-owned single-primary `ChildScope` generations (`start_child_receiver`/`start_child_server`/`start_child_native` returning paired `ChildHandle(err)` and `actor.StartError(err)`), `OneForOne`/`RestForOne`/`OneForAll` batch restart and collateral `Temporary` exclusion, startup rollback, `started_replacements` reverse-order partial-restart rollback across all three strategies, non-recursive teardown-report recording during intentional stop/rollback/shutdown, intensity escalation, cancellable backoff, typed `Factory` `spawn_child`/`stop_child` (with factory-scoped `FactoryChildId`), and explicit `named_worker` bindings over `slot_lock -> mailbox_lock` generation-revalidated `Name` slots. Restart only independent recoverable exits, independent post-readiness native-owner teardown errors and verified-cleanup stack refusals; keep guard faults and native memory corruption process-fatal.
-- [ ] Test concurrent `actor.call` traffic across child restarts and reverse-order scope shutdown with zero stale-generation commits. Benchmark [pool.c](src/pool.c) on eligible unstarted CPU jobs (keeping pinned continuations non-stealable) before deciding whether to adopt per-worker Chase–Lev work-stealing deques.
+- [ ] Test concurrent `actor.call` traffic across child restarts and reverse-order scope shutdown with zero stale-generation commits.
+- [x] [Benchmark the shared queue](bench/tasks.md#ready-cpu-jobs-and-external-submissions) on unstarted CPU jobs, excluding pinned continuations. Keep the current queue unless per-worker Chase–Lev deques improve throughput without increasing worker or external submission delays.
 
 ## 0.24.0 · Integrate and validate compiler performance improvements
 

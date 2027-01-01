@@ -39,3 +39,27 @@ The uneven case also saves one ownership byte per item. An infallible managed-to
 Build revision `085692f` and the changed tree with Zig 0.17.1 (`zig build -Doptimize=fast`). Run `python3 bench/tasks_pool.py OLD_FLINT NEW_FLINT` three times on Linux with GNU time. Each [batch](tasks-pool.csv) built fresh `--release` executables with Clang 19.1.7, discarded one shuffled warm-up round and timed 20 shuffled rounds on two logical Xeon CPUs at 2.60 GHz. The table pools 60 samples per cell and uses nearest-rank p95.
 
 Wall time includes GNU time, startup, creating 400,003 items, mapping, folding in order and cleanup. The cheap case uses the integer expression above. The uneven case returns the original box except on every 97th item, where it runs 1,024 modular arithmetic steps and returns a new box. All 480 measured runs matched the independent checksums. These timings don’t measure map alone or predict scaling beyond two workers.
+
+## Ready CPU jobs and external submissions
+
+The shared queue handled 393,979 uneven jobs per second with four workers. The median external p95 was 468 µs, compared with 427 µs for jobs submitted by a worker. With two workers, the gap widened to 387 µs. Keep the shared queue until a per-worker Chase–Lev implementation improves throughput without worsening external or worker delays on the same workload. These measurements establish a baseline, not a comparison with work stealing.
+
+| Work | Workers | Elapsed (ms) | Jobs/s | Worker p95 (µs) | External p95 (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cheap | 1 | 128.53 | 63,756 | 2,214 | 1,643 |
+| Cheap | 2 | 23.51 | 348,466 | 503 | 691 |
+| Cheap | 4 | 19.17 | 427,276 | 211 | 231 |
+| Uneven | 1 | 203.35 | 40,285 | 2,823 | 2,746 |
+| Uneven | 2 | 47.90 | 171,033 | 1,220 | 1,607 |
+| Uneven | 4 | 20.79 | 393,979 | 427 | 468 |
+
+The [driver](pool_queue.c) starts one worker callback and one external submitter together. Each submits 32 groups of 128 fresh CPU jobs, joining each group before starting the next. Cheap jobs run 64 xorshift steps. Every eighth uneven job runs 8,192 steps instead. No pinned continuations enter the ready queue. With one worker the parent can keep its permit while helping its own children, so these times include contention between the two submitters.
+
+Elapsed time starts before submitting the parent and ends after both submitters finish. Each delay starts before admission and ends on callback entry. The table reports medians of 40 rounds per cell, with nearest-rank p95 calculated separately for each submitter in each round. All 8,192 results per round matched the serial computation. The [raw samples](pool-queue.csv) include two batches in opposite worker-count orders. Each process discards one warm-up per workload.
+
+Run from the repository root. The baseline used `src/pool.c` at `48ae8f2`, Clang 19.1.7 and four logical Intel Xeon CPUs at 2.60 GHz on x86-64 Linux.
+
+```sh
+clang-19 -O2 -std=c11 -pthread -Isrc bench/pool_queue.c src/pool.c -o build/pool_queue
+for n in 1 2 4 4 2 1; do FLINT_WORKERS=$n build/pool_queue; done
+```
