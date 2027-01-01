@@ -550,6 +550,7 @@ pub const std_modules = [_]Str{
     "flint/set",
     "flint/string",
     "flint/string_tree",
+    "flint/supervisor",
     "flint/task",
     "flint/uri",
     "flint/writer",

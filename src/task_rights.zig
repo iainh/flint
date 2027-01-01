@@ -13,9 +13,9 @@ pub fn check(a: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module) 
     var c: Check = .{ .a = a, .d = d };
     defer c.rights.deinit(a);
     for (modules) |mod| {
-        // Only the embedded actor wrapper may forward a Scope to actor_launch.
-        if (eq(mod.name, "flint/task") or eq(mod.name, "flint/actor")) {
-            const path: Str = if (eq(mod.name, "flint/task")) "<flint/task>" else "<flint/actor>";
+        // Only the embedded wrappers may forward a Scope to actor_launch.
+        if (eq(mod.name, "flint/task") or eq(mod.name, "flint/actor") or eq(mod.name, "flint/supervisor")) {
+            const path: Str = if (eq(mod.name, "flint/task")) "<flint/task>" else if (eq(mod.name, "flint/actor")) "<flint/actor>" else "<flint/supervisor>";
             if (!eq(mod.path, path)) return d.fail(.{ .path = mod.path, .line = 1, .column = 1 }, "{s} is compiler-owned", .{mod.name});
             continue;
         }
@@ -36,7 +36,7 @@ pub fn check(a: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module) 
 const Right = struct {
     name: Str,
     loc: m.Loc,
-    state: enum { scope, live, taken },
+    state: enum { scope, child, live, taken },
     consumed_at: ?m.Loc = null,
 };
 
@@ -51,6 +51,8 @@ const Check = struct {
     fn originLabel(c: *Check, r: Right) Error!m.SecondaryLabel {
         const msg = if (r.state == .scope)
             try std.fmt.allocPrint(c.d.allocator, "task scope '{s}' was introduced here", .{r.name})
+        else if (r.state == .child)
+            try std.fmt.allocPrint(c.d.allocator, "child scope '{s}' was introduced here", .{r.name})
         else
             try std.fmt.allocPrint(c.d.allocator, "task handle '{s}' was started here", .{r.name});
         return .{ .loc = r.loc, .message = msg };
@@ -73,9 +75,15 @@ const Check = struct {
         return false;
     }
 
+    fn supervisor(c: *Check, name: Str, member: Str) bool {
+        return c.operation("flint/supervisor", name, member);
+    }
+
     fn annotation(c: *Check, ty: m.TypeRef) Error!void {
         if (c.task(ty.name, "Scope") or c.task(ty.name, "Handle"))
             return c.d.fail(ty.loc, "'{s}' is confined to the task.scope body", .{ty.name});
+        if (c.supervisor(ty.name, "ChildScope"))
+            return c.d.fail(ty.loc, "'{s}' is confined to its start callback", .{ty.name});
         for (ty.args) |arg| try c.annotation(arg);
     }
 
@@ -103,7 +111,10 @@ const Check = struct {
             return c.d.fail(loc, "opaque task constructor '{s}' is private", .{name});
         if (c.task(name, "scope") or c.task(name, "start") or c.task(name, "await") or c.task(name, "discard") or
             c.operation("flint/actor", name, "start") or c.operation("flint/actor", name, "start_server") or
-            c.nativeLauncher(name) != null)
+            c.nativeLauncher(name) != null or
+            c.supervisor(name, "start") or c.supervisor(name, "start_factory") or
+            c.supervisor(name, "start_child_receiver") or c.supervisor(name, "start_child_server") or
+            c.supervisor(name, "start_child_native"))
             return c.d.fail(loc, "'{s}' must be called directly", .{name});
         if (c.find(name)) |i| {
             try c.setOriginLabel(c.rights.items[i]);
@@ -127,7 +138,12 @@ const Check = struct {
         }
     }
 
-    fn callback(c: *Check, e: *const m.Expr, scope: bool) Error!void {
+    // A task.scope body receives a Scope. A supervisor start callback
+    // receives a ChildScope as its first parameter; a factory template
+    // also receives an ordinary argument.
+    const Owner = enum { none, scope, child };
+
+    fn callback(c: *Check, e: *const m.Expr, owner: Owner) Error!void {
         const prev = c.boundary;
         c.boundary = c.rights.items.len;
         defer {
@@ -135,18 +151,26 @@ const Check = struct {
             c.boundary = prev;
         }
         const l = e.data.lambda;
-        for (l.params) |p| {
+        for (l.params, 0..) |p, i| {
             try c.binding(p.loc, p.name);
+            const right = i == 0 and owner != .none;
             if (p.ty) |ty| {
-                if (!scope or !c.task(ty.name, "Scope") or ty.args.len != 0) try c.annotation(ty);
+                const allowed = right and ty.args.len == 0 and
+                    (if (owner == .scope) c.task(ty.name, "Scope") else c.supervisor(ty.name, "ChildScope"));
+                if (!allowed) try c.annotation(ty);
             }
-            if (scope and !eq(p.name, "_")) try c.rights.append(c.a, .{ .name = p.name, .loc = p.loc, .state = .scope });
+            if (right and !eq(p.name, "_"))
+                try c.rights.append(c.a, .{ .name = p.name, .loc = p.loc, .state = if (owner == .scope) .scope else .child });
         }
         if (l.result) |ty| try c.annotation(ty);
         try c.expr(l.body);
     }
 
     fn useRight(c: *Check, arg: *const m.Expr, launcher: ?Str) Error!void {
+        return c.useOwner(arg, launcher, .scope);
+    }
+
+    fn useOwner(c: *Check, arg: *const m.Expr, launcher: ?Str, want: @FieldType(Right, "state")) Error!void {
         if (arg.data == .name) {
             const name = arg.data.name;
             if (c.find(name)) |i| {
@@ -155,8 +179,8 @@ const Check = struct {
                     try c.setOriginLabel(r.*);
                     return c.d.fail(arg.loc, "cannot capture task right '{s}'", .{name});
                 }
-                if (launcher != null and r.state == .scope) return;
-                if (launcher == null and r.state != .scope) {
+                if (launcher != null and r.state == want) return;
+                if (launcher == null and r.state != .scope and r.state != .child) {
                     if (r.state == .taken) {
                         const first = try c.originLabel(r.*);
                         if (r.consumed_at) |prev| {
@@ -171,8 +195,18 @@ const Check = struct {
                 }
             }
         }
-        if (launcher) |name| return c.d.fail(arg.loc, "{s} requires the owning task.scope parameter", .{name});
+        if (launcher) |name| {
+            if (want == .child) return c.d.fail(arg.loc, "{s} requires the ChildScope parameter of its start callback", .{name});
+            return c.d.fail(arg.loc, "{s} requires the owning task.scope parameter", .{name});
+        }
         return c.d.fail(arg.loc, "expected a handle bound directly by let from task.start", .{});
+    }
+
+    // A direct start callback receives a ChildScope right. Any other
+    // argument is checked as an ordinary expression.
+    fn starter(c: *Check, arg: *const m.Expr, child: bool) Error!void {
+        if (child and arg.data == .lambda and arg.data.lambda.params.len >= 1) return c.callback(arg, .child);
+        return c.expr(arg);
     }
 
     fn block(c: *Check, stmts: []const m.Statement) Error!void {
@@ -187,7 +221,7 @@ const Check = struct {
                 if (s.binding == null or eq(s.binding.?, "_") or args.len != 2 or args[1].data != .lambda or args[1].data.lambda.params.len != 0)
                     return c.d.fail(e.loc, "expected let handle = task.start(scope, fn() {{ ... }})", .{});
                 try c.useRight(args[0], "task.start");
-                try c.callback(args[1], false);
+                try c.callback(args[1], .none);
                 try c.rights.append(c.a, .{ .name = s.binding.?, .loc = s.loc, .state = .live });
             } else try c.expr(e);
         }
@@ -212,14 +246,14 @@ const Check = struct {
                 try c.expr(b.lhs);
                 try c.expr(b.rhs);
             },
-            .lambda => try c.callback(e, false),
+            .lambda => try c.callback(e, .none),
             .block => |stmts| try c.block(stmts),
             .call => |call| {
                 const args = call.args;
                 if (c.task(call.name, "scope")) {
                     if (args.len != 1 or args[0].data != .lambda or args[0].data.lambda.params.len != 1)
                         return c.d.fail(e.loc, "task.scope requires a direct fn(scope) callback", .{});
-                    return c.callback(args[0], true);
+                    return c.callback(args[0], .scope);
                 }
                 if (c.task(call.name, "await") or c.task(call.name, "discard")) {
                     if (args.len != 1) return c.d.fail(e.loc, "'{s}' expects one task handle", .{call.name});
@@ -237,6 +271,29 @@ const Check = struct {
                     if (args.len != launcher.arity) return c.d.fail(e.loc, "expected {s}(..., in: scope)", .{launcher.name});
                     for (args[0 .. args.len - 1]) |arg| try c.expr(arg);
                     return c.useRight(args[args.len - 1], launcher.name);
+                }
+                if (c.supervisor(call.name, "start") or c.supervisor(call.name, "start_factory")) {
+                    const factory = c.supervisor(call.name, "start_factory");
+                    const launcher: Str = if (factory) "supervisor.start_factory" else "supervisor.start";
+                    if (args.len != @as(usize, if (factory) 3 else 2)) return c.d.fail(e.loc, "expected {s}(..., in: scope)", .{launcher});
+                    for (args[0 .. args.len - 1]) |arg| try c.starter(arg, factory);
+                    return c.useRight(args[args.len - 1], launcher);
+                }
+                const child_server = c.supervisor(call.name, "start_child_server");
+                if (child_server or c.supervisor(call.name, "start_child_receiver")) {
+                    const launcher: Str = if (child_server) "supervisor.start_child_server" else "supervisor.start_child_receiver";
+                    if (args.len != 2) return c.d.fail(e.loc, "expected {s}(builder, in: scope)", .{launcher});
+                    try c.expr(args[0]);
+                    return c.useOwner(args[1], launcher, .child);
+                }
+                if (c.supervisor(call.name, "start_child_native")) {
+                    if (args.len != 4) return c.d.fail(e.loc, "expected supervisor.start_child_native(..., in: scope)", .{});
+                    for (args[0..3]) |arg| try c.expr(arg);
+                    return c.useOwner(args[3], "supervisor.start_child_native", .child);
+                }
+                if (c.supervisor(call.name, "worker") or c.supervisor(call.name, "named_worker")) {
+                    for (args) |arg| try c.starter(arg, true);
+                    return;
                 }
                 if (c.task(call.name, "start")) return c.d.fail(e.loc, "bind task.start directly with let", .{});
                 try c.ordinary(e.loc, call.name);

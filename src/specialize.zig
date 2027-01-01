@@ -960,7 +960,7 @@ const Check = struct {
             const path = c.mods[f.mod].path;
             const name = f.decl.name;
             const external = eq(path, "<clang>") or eq(path, "<flint/task>") or
-            m.actorPrimitive(path, name) or
+            m.actorPrimitive(path, name) or m.supervisorPrimitive(path, name) or
             ((eq(path, "<flint/channel>") or eq(path, "<flint/select>")) and std.mem.startsWith(u8, name, "chan_")) or
             (eq(path, "<flint/list>") and (eq(name, "restore") or eq(name, "list_push"))) or
             (eq(path, "<flint/dict>") and (eq(name, "hash") or std.mem.startsWith(u8, name, "champ_"))) or
@@ -2369,7 +2369,8 @@ const Instance = struct {
             try c.transferable(inst.caller, sig.args[2], &seen);
             try c.transferable(inst.caller, sig.result(), &seen);
         }
-        const mailbox = std.mem.startsWith(u8, target.decl.name, "actor_") and !eq(target.decl.name, "actor_take");
+        const mailbox = std.mem.startsWith(u8, target.decl.name, "actor_") and !eq(target.decl.name, "actor_take") and
+            !eq(target.decl.name, "actor_name");
         if (channel_value or (m.actorPrimitive(path, target.decl.name) and !launch and mailbox)) {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(c.a);
@@ -3035,6 +3036,7 @@ fn run(a: A, d: *m.Diagnostic, source: []const m.Module, inferred: ?*Inferred, f
             // Nil instances would emit an unused dispatcher per operation.
             if (generic and eq(modules[f.mod].path, "<flint/task>")) continue;
             if (generic and m.actorPrimitive(modules[f.mod].path, f.decl.name)) continue;
+            if (generic and m.supervisorPrimitive(modules[f.mod].path, f.decl.name)) continue;
             if (generic and std.mem.startsWith(u8, f.decl.name, "chan_") and (eq(modules[f.mod].path, "<flint/channel>") or eq(modules[f.mod].path, "<flint/select>"))) continue;
             var sub: Sub = .empty;
             _ = try c.instance(f, try c.substitute(f.sig, &sub, true), f.decl.loc);

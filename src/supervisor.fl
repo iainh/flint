@@ -1,0 +1,874 @@
+//// Supervisors restart actors inside a `task.scope`. Each child runs in a
+//// `ChildScope` of its own, so a restart stops only the children its
+//// strategy names. When the enclosing scope ends, the supervisor stops its
+//// children in reverse order and waits for their cleanup. Supervision
+//// recovers typed exits and startup failures only. Crashes in native code
+//// still end the process.
+
+import flint/actor
+import flint/list
+import flint/task
+
+/// One generation of a supervised child. A `ChildScope` admits one actor,
+/// started with `start_child_receiver` or `start_child_server`, and cannot
+/// escape the callback that receives it.
+pub type ChildScope = task.Scope
+
+/// Proof that a start callback launched its generation's actor.
+pub opaque type ChildHandle(err) { ChildHandle(Int) }
+
+/// A stable address that follows restarts. See `actor.Name`.
+pub type Name(m, q, r) = actor.Name(m, q, r)
+
+/// Which children restart when one exits and may restart.
+pub type Strategy {
+  /// Restart only the child that exited.
+  OneForOne
+  /// Restart the child and every child added after it.
+  RestForOne
+  /// Restart every child.
+  OneForAll
+}
+
+/// Which exits restart a child.
+pub type RestartPolicy {
+  /// Restart after any exit, including `Stop`.
+  Permanent
+  /// Restart after `StopError`, `FailAndStop` or an abnormal exit.
+  Transient
+  /// Never restart. A strategy that stops it removes it from the tree.
+  Temporary
+}
+
+/// Why `start` or `start_factory` did not start. Child indexes count from
+/// zero in the order the children were added.
+pub type SupStartError(err) {
+  SupChildStartFailed(child_index: Int, cause: actor.StartError(err))
+  SupAdmissionFailed
+  SupWaitCapacityFull
+  SupInvalidConfig(String)
+  DuplicateName(String)
+}
+
+/// Why a factory could not spawn or stop a child.
+pub type FactoryError(err) {
+  FactoryFull
+  FactoryStopped
+  FactoryChildNotFound
+  FactoryChildStartFailed(actor.StartError(err))
+  FactoryAdmissionFailed
+  FactoryWaitCapacityFull
+}
+
+type Launch(err) { Launched(ChildHandle(err)) Refused(actor.StartError(err)) Taken(String) }
+
+/// A child's start callback and restart policy.
+pub opaque type ChildSpec(err) { ChildSpec(fn(task.Scope) -> Launch(err), RestartPolicy) }
+
+/// A supervisor's strategy, restart intensity, backoff and children.
+pub opaque type Builder(err) { Builder(Strategy, Int, Int, Int, Int, String, List(ChildSpec(err))) }
+
+/// A supervisor that starts children on request from one template.
+pub opaque type Factory(arg, m, q, r, err) {
+  Factory(Int, actor.Address(Int, FactoryRequest(arg), FactoryReply(m, q, r, err)))
+}
+
+/// A factory child. It is valid only with the factory that spawned it.
+pub opaque type FactoryChildId { FactoryChildId(Int, Int) }
+
+type FactoryRequest(arg) { Spawn(arg) Remove(Int, Int) }
+type FactoryReply(m, q, r, err) {
+  Spawned(Result(#(FactoryChildId, actor.Address(m, q, r)), FactoryError(err)))
+  Removed(Result(Nil, FactoryError(err)))
+}
+
+// The runtime's record of live generations and bound names.
+type Runtime { Runtime(Int) }
+
+/// Create a name. Bind it with `named_worker` or `named_receiver`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// let name: supervisor.Name(Int, Nil, Int) = supervisor.new_name("counter")
+/// assert actor.name_label(name) == "counter"
+/// ```
+@no_suspend
+pub fn new_name(label: String) -> Name(m, q, r) {
+  actor.new_name(label)
+}
+
+/// Call the name's current generation. Between generations a call
+/// returns `actor.CallRestarting`; before the first one, `CallStopped`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// let name: supervisor.Name(Nil, Nil, Int) = supervisor.new_name("till")
+/// assert actor.call(to: supervisor.address(name), request: Nil, within: 10) == Error(actor.CallStopped)
+/// ```
+@no_suspend
+pub fn address(name: Name(m, q, r)) -> actor.Address(m, q, r) {
+  actor.name_address(name)
+}
+
+/// Send to the name's current generation. A handler that sends to its
+/// own name and would have to wait gets `SendSelfDeadlock`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// let name: supervisor.Name(Int, Nil, Nil) = supervisor.new_name("totals")
+/// assert actor.try_send(to: supervisor.mailbox(name), message: 1) == Error(actor.TrySendStopped(1))
+/// ```
+@no_suspend
+pub fn mailbox(name: Name(m, q, r)) -> actor.Mailbox(m) {
+  actor.name_mailbox(name)
+}
+
+/// Start with a strategy, at most 3 restarts within 5000 ms and no backoff.
+///
+/// ```flint
+/// import flint/supervisor
+/// let tree: supervisor.Builder(Nil) = supervisor.new(supervisor.OneForOne)
+/// ```
+@no_suspend
+pub fn new(strategy: Strategy) -> Builder(err) {
+  Builder(strategy, 3, 5000, 0, 0, "supervisor", [])
+}
+
+/// Escalate when more than `count` restarts happen within `within_ms`.
+/// A batch restart from `RestForOne` or `OneForAll` counts once, and so
+/// does each failed attempt to restart it.
+///
+/// ```flint
+/// import flint/supervisor
+/// let tree: supervisor.Builder(Nil) = supervisor.new(supervisor.OneForAll)
+///   |> supervisor.max_restarts(count: 5, within_ms: 10000)
+/// ```
+@no_suspend
+pub fn max_restarts(builder: Builder(err), count count: Int, within_ms ms: Int) -> Builder(err) {
+  let Builder(strategy, _, _, initial, limit, label, children) = builder
+  Builder(strategy, count, ms, initial, limit, label, children)
+}
+
+/// Wait before each restart, doubling from `initial_ms` up to `max_ms` while
+/// restarts stay within the intensity window. Stopping the enclosing scope
+/// cancels the wait.
+///
+/// ```flint
+/// import flint/supervisor
+/// let tree: supervisor.Builder(Nil) = supervisor.new(supervisor.OneForOne)
+///   |> supervisor.backoff(initial_ms: 10, max_ms: 1000)
+/// ```
+@no_suspend
+pub fn backoff(builder: Builder(err), initial_ms initial: Int, max_ms limit: Int) -> Builder(err) {
+  let Builder(strategy, count, ms, _, _, label, children) = builder
+  Builder(strategy, count, ms, initial, limit, label, children)
+}
+
+/// Name the supervisor in `task.TaskSupervisorEscalated`. The default is "supervisor".
+///
+/// ```flint
+/// import flint/supervisor
+/// let tree: supervisor.Builder(Nil) = supervisor.new(supervisor.OneForOne) |> supervisor.label("billing")
+/// ```
+@no_suspend
+pub fn label(builder: Builder(err), label: String) -> Builder(err) {
+  let Builder(strategy, count, ms, initial, limit, _, children) = builder
+  Builder(strategy, count, ms, initial, limit, label, children)
+}
+
+/// A permanent child started by `start` in a fresh `ChildScope` each time.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let child = supervisor.worker(fn(scope) {
+///   supervisor.start_child_receiver(actor.receiver(0, on_message: add), in: scope)
+/// })
+/// ```
+@no_suspend
+pub fn worker(start: fn(ChildScope) -> Result(ChildHandle(err), actor.StartError(err))) -> ChildSpec(err) {
+  ChildSpec(fn(scope) {
+    case start(scope) {
+      Ok(handle) -> Launched(handle)
+      Error(cause) -> Refused(cause)
+    }
+  }, Permanent)
+}
+
+/// A permanent server child whose current generation `name` addresses.
+/// The start callback must return the address of the server it started
+/// in that `ChildScope`, not another name's address.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let name = supervisor.new_name("till")
+/// let assert Ok(Ok(7)) = task.scope(fn(s) {
+///   let assert Ok(Nil) = supervisor.new(supervisor.OneForOne)
+///     |> supervisor.add(supervisor.named_worker(name, fn(scope) {
+///       actor.server(0, on_message: add, on_call: read) |> supervisor.start_child_server(in: scope)
+///     }))
+///     |> supervisor.start(in: s)
+///   let assert Ok(Nil) = actor.send(to: supervisor.mailbox(name), message: 7)
+///   actor.call(to: supervisor.address(name), request: Nil, within: 1000)
+/// })
+/// ```
+@no_suspend
+pub fn named_worker(name: Name(m, q, r), start: fn(ChildScope) -> Result(#(actor.Address(m, q, r), ChildHandle(err)), actor.StartError(err))) -> ChildSpec(err) {
+  ChildSpec(fn(scope) {
+    case start(scope) {
+      Ok(#(addr, handle)) -> bind(scope, name, actor.mailbox_of(addr), True, handle)
+      Error(cause) -> Refused(cause)
+    }
+  }, Permanent)
+}
+
+/// A permanent receiver child whose current generation `name` addresses.
+/// Each generation starts from the builder's initial state.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let name = supervisor.new_name("totals")
+/// let child = supervisor.named_receiver(name, actor.receiver(0, on_message: add))
+/// ```
+@no_suspend
+pub fn named_receiver(name: Name(m, q, r), builder: actor.ReceiverBuilder(s, m, err)) -> ChildSpec(err) {
+  ChildSpec(fn(scope) {
+    case sup_claim(scope) {
+      False -> Refused(actor.AdmissionFailed)
+      True -> case actor.start(builder, in: scope) {
+        Ok(box) -> bind(scope, name, box, False, ChildHandle(sup_child_id(scope)))
+        Error(cause) -> Refused(cause)
+      }
+    }
+  }, Permanent)
+}
+
+fn bind(scope: task.Scope, name: Name(m, q, r), target: actor.Mailbox(m), server: Bool, handle: ChildHandle(err)) -> Launch(err) {
+  case sup_bind(scope, actor.name_mailbox(name), target, server) {
+    0 -> Launched(handle)
+    1 -> Taken(actor.name_label(name))
+    _ -> Refused(actor.AdmissionFailed)
+  }
+}
+
+/// Replace a child's restart policy. Children start `Permanent`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let once = supervisor.worker(fn(scope) {
+///   supervisor.start_child_receiver(actor.receiver(0, on_message: add), in: scope)
+/// }) |> supervisor.restart(supervisor.Temporary)
+/// ```
+@no_suspend
+pub fn restart(spec: ChildSpec(err), policy: RestartPolicy) -> ChildSpec(err) {
+  let ChildSpec(start, _) = spec
+  ChildSpec(start, policy)
+}
+
+/// Add a child after the ones already added. Children start in this
+/// order and stop in reverse.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let tree = supervisor.new(supervisor.RestForOne)
+///   |> supervisor.add(supervisor.named_receiver(supervisor.new_name("first"), actor.receiver(0, on_message: add)))
+///   |> supervisor.add(supervisor.named_receiver(supervisor.new_name("second"), actor.receiver(0, on_message: add)))
+/// ```
+@no_suspend
+pub fn add(builder: Builder(err), child: ChildSpec(err)) -> Builder(err) {
+  let Builder(strategy, count, ms, initial, limit, label, children) = builder
+  Builder(strategy, count, ms, initial, limit, label, [child, ..children])
+}
+
+/// Start the builder's actor as this generation's only child. A second
+/// start in the same `ChildScope` returns `AdmissionFailed`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let assert Ok(Ok(Nil)) = task.scope(fn(s) {
+///   supervisor.new(supervisor.OneForOne)
+///   |> supervisor.add(supervisor.worker(fn(scope) {
+///     supervisor.start_child_receiver(actor.receiver(0, on_message: add), in: scope)
+///   }))
+///   |> supervisor.start(in: s)
+/// })
+/// ```
+pub fn start_child_receiver(builder: actor.ReceiverBuilder(s, m, e), in scope: ChildScope) -> Result(ChildHandle(e), actor.StartError(e)) {
+  case sup_claim(scope) {
+    False -> Error(actor.AdmissionFailed)
+    True -> case actor.start(builder, in: scope) {
+      Ok(_) -> Ok(ChildHandle(sup_child_id(scope)))
+      Error(cause) -> Error(cause)
+    }
+  }
+}
+
+/// Start the builder's server as this generation's only child. The
+/// address reaches this generation only; use `named_worker` to follow restarts.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let assert Ok(Ok(Nil)) = task.scope(fn(s) {
+///   supervisor.new(supervisor.OneForOne)
+///   |> supervisor.add(supervisor.worker(fn(scope) {
+///     case actor.server(0, on_message: add, on_call: read) |> supervisor.start_child_server(in: scope) {
+///       Ok(#(_, handle)) -> Ok(handle)
+///       Error(cause) -> Error(cause)
+///     }
+///   }))
+///   |> supervisor.start(in: s)
+/// })
+/// ```
+pub fn start_child_server(builder: actor.ServerBuilder(s, m, q, r, e), in scope: ChildScope) -> Result(#(actor.Address(m, q, r), ChildHandle(e)), actor.StartError(e)) {
+  case sup_claim(scope) {
+    False -> Error(actor.AdmissionFailed)
+    True -> case actor.start_server(builder, in: scope) {
+      Ok(addr) -> Ok(#(addr, ChildHandle(sup_child_id(scope))))
+      Error(cause) -> Error(cause)
+    }
+  }
+}
+
+/// Start a native owner as this generation's only child. The owner
+/// handle reaches this generation only. A failed `setup` after the owner
+/// went live, a `NativeTeardownFailed` exit or an abnormal return counts
+/// as a failure; `NativeExitedOk` is a normal exit. Teardown reports from
+/// every generation reach the enclosing scope.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn double(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) { actor.DispatchCompleted(n * 2) }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, double)
+///   actor.NativeExitedOk
+/// }
+/// let assert Ok(Ok(Nil)) = task.scope(fn(s) {
+///   supervisor.new(supervisor.OneForOne)
+///   |> supervisor.add(supervisor.worker(fn(scope) {
+///     case supervisor.start_child_native(Nil, capacity: 1, setup: setup, in: scope) {
+///       Ok(#(_, handle)) -> Ok(handle)
+///       Error(cause) -> Error(cause)
+///     }
+///   }))
+///   |> supervisor.start(in: s)
+/// })
+/// ```
+pub fn start_child_native(
+  init_arg: a,
+  capacity capacity: Int,
+  setup setup: @native_only @no_suspend fn(a, actor.NativeLoop(q, p, e)) -> actor.NativeExit(e),
+  in scope: ChildScope,
+) -> Result(#(actor.NativeOwner(q, p, e), ChildHandle(e)), actor.StartError(e)) {
+  case sup_claim(scope) {
+    False -> Error(actor.AdmissionFailed)
+    True -> case actor.start_native(init_arg, capacity: capacity, setup: setup, in: scope) {
+      Ok(owner) -> Ok(#(owner, ChildHandle(sup_child_id(scope))))
+      Error(cause) -> Error(cause)
+    }
+  }
+}
+
+/// Start every child in order. If child k fails, stop children k-1 to 0
+/// in reverse order and return `SupChildStartFailed(k, cause)`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let name = supervisor.new_name("totals")
+/// let assert Ok(Ok(Nil)) = task.scope(fn(s) {
+///   let assert Ok(Nil) = supervisor.new(supervisor.OneForOne)
+///     |> supervisor.add(supervisor.named_receiver(name, actor.receiver(0, on_message: add)))
+///     |> supervisor.start(in: s)
+///   actor.send(to: supervisor.mailbox(name), message: 2)
+/// })
+/// ```
+pub fn start(builder: Builder(err), in scope: task.Scope) -> Result(Nil, SupStartError(err)) {
+  let Builder(strategy, count, ms, initial, limit, label, children) = builder
+  case invalid(count, ms, initial, limit) {
+    Error(reason) -> Error(SupInvalidConfig(reason))
+    Ok(Nil) -> {
+      let rt = sup_new(scope)
+      let specs = list.reverse(children)
+      case start_all(rt, specs, 0) {
+        Error(err) -> {
+          sup_shutdown(rt)
+          Error(err)
+        }
+        Ok(Nil) -> {
+          let config = Config(strategy, count, ms, initial, limit, label, specs)
+          let engine = actor.receiver(Engine(list.map(specs, fn(_) { True }), []), on_message: fn(state, _poke) { drain(config, rt, state) })
+            |> actor.receiver_mailbox(capacity: 1, max_waiters: 0)
+            |> actor.receiver_on_stop(fn(_) { sup_shutdown(rt) })
+          case actor.start(engine, in: scope) {
+            Ok(box) -> {
+              sup_engine(rt, box)
+              Ok(Nil)
+            }
+            Error(cause) -> {
+              sup_shutdown(rt)
+              Error(engine_error(cause))
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn invalid(count: Int, ms: Int, initial: Int, limit: Int) -> Result(Nil, String) {
+  case count < 0, ms < 1, initial < 0 || limit < initial {
+    True, _, _ -> Error("max_restarts count must be at least 0")
+    _, True, _ -> Error("max_restarts within_ms must be at least 1")
+    _, _, True -> Error("backoff needs 0 <= initial_ms <= max_ms")
+    _, _, _ -> Ok(Nil)
+  }
+}
+
+fn engine_error(cause: actor.StartError(a)) -> SupStartError(err) {
+  case cause {
+    actor.StartWaitCapacityFull -> SupWaitCapacityFull
+    _ -> SupAdmissionFailed
+  }
+}
+
+fn start_all(rt: Runtime, specs: List(ChildSpec(err)), index: Int) -> Result(Nil, SupStartError(err)) {
+  case specs {
+    [] -> Ok(Nil)
+    [spec, ..rest] -> case launch(rt, spec, index) {
+      Ok(Nil) -> start_all(rt, rest, index + 1)
+      Error(Taken(label)) -> Error(DuplicateName(label))
+      Error(Refused(cause)) -> Error(SupChildStartFailed(index, cause))
+      Error(Launched(_)) -> Error(SupChildStartFailed(index, actor.AdmissionFailed))
+    }
+  }
+}
+
+// Start one generation. A failed or mismatched start is torn down before
+// the caller sees it, so a failed generation never joins the tree.
+fn launch(rt: Runtime, spec: ChildSpec(err), index: Int) -> Result(Nil, Launch(err)) {
+  let ChildSpec(start, _) = spec
+  case start(sup_child(rt, index)) {
+    Launched(ChildHandle(id)) as launched -> case sup_verify(rt, index, id) {
+      True -> Ok(Nil)
+      False -> {
+        sup_stop(rt, index, False)
+        Error(launched)
+      }
+    }
+    refused -> {
+      sup_stop(rt, index, False)
+      Error(refused)
+    }
+  }
+}
+
+type Config(err) { Config(Strategy, Int, Int, Int, Int, String, List(ChildSpec(err))) }
+type Engine { Engine(List(Bool), List(Int)) }
+type Outcome { Running(Engine) Cancelled(Engine) Escalated(Engine) }
+
+// Each message only wakes the engine. It handles every exit queued so far.
+fn drain(config: Config(err), rt: Runtime, state: Engine) -> actor.Next(Engine, Nil) {
+  let event = sup_next(rt)
+  case event < 0 {
+    True -> actor.Continue(state)
+    False -> case exited(config, rt, state, event / 4, event % 4) {
+      Running(next) -> drain(config, rt, next)
+      Cancelled(next) -> actor.Stop(next)
+      Escalated(next) -> {
+        let Config(_, _, _, _, _, label, _) = config
+        sup_escalate(rt, label)
+        actor.StopError(next, Nil)
+      }
+    }
+  }
+}
+
+// FL_EXIT_NONE, NORMAL, ERROR and ABNORMAL in src/actor.h. An exit caused
+// by cancellation is collateral: the enclosing scope is stopping.
+fn eligible(policy: RestartPolicy, exit: Int) -> Bool {
+  case policy, exit {
+    Temporary, _ -> False
+    _, 0 -> False
+    Transient, 1 -> False
+    _, _ -> True
+  }
+}
+
+fn exited(config: Config(err), rt: Runtime, state: Engine, index: Int, exit: Int) -> Outcome {
+  let Config(strategy, _, _, _, _, _, specs) = config
+  let Engine(live, restarts) = state
+  let policies = list.map(specs, fn(spec) { let ChildSpec(_, policy) = spec policy })
+  // Join the generation that exited. Its names already refuse new work.
+  sup_stop(rt, index, False)
+  case eligible(at(policies, index, Temporary), exit) {
+    False -> {
+      sup_stop(rt, index, True)
+      Running(Engine(replace(live, index, False), restarts))
+    }
+    True -> {
+      let affected = case strategy {
+        OneForOne -> [index]
+        RestForOne -> range(index, list.length(of: specs))
+        OneForAll -> range(0, list.length(of: specs))
+      }
+      let siblings = list.filter(affected, fn(j) { j != index && at(live, j, False) })
+      // Stop in reverse start order. Stopped Temporary siblings leave the tree.
+      list.each(list.reverse(siblings), fn(j) {
+        sup_stop(rt, j, at(policies, j, Temporary) == Temporary)
+      })
+      let batch = list.filter(affected, fn(j) { j == index || (list.contains(siblings, any: j) && at(policies, j, Temporary) != Temporary) })
+      let live = list.index_map(live, fn(alive, j) {
+        case list.contains(affected, any: j) {
+          True -> list.contains(batch, any: j)
+          False -> alive
+        }
+      })
+      restart_batch(config, rt, Engine(live, restarts), batch)
+    }
+  }
+}
+
+fn restart_batch(config: Config(err), rt: Runtime, state: Engine, batch: List(Int)) -> Outcome {
+  let Config(_, count, ms, initial, limit, _, specs) = config
+  let Engine(live, restarts) = state
+  let now = sup_now()
+  let recent = [now, ..list.filter(restarts, fn(t) { now - t < ms })]
+  let state = Engine(live, recent)
+  case task.is_cancelled(), list.length(of: recent) > count {
+    True, _ -> Cancelled(state)
+    _, True -> Escalated(state)
+    _, _ -> case sup_sleep(delay(initial, limit, list.length(of: recent))) {
+      True -> Cancelled(state)
+      False -> case start_batch(rt, specs, batch, []) {
+        True -> Running(state)
+        False -> restart_batch(config, rt, state, batch)
+      }
+    }
+  }
+}
+
+// If one replacement fails, stop exactly the replacements started in
+// this attempt, newest first.
+fn start_batch(rt: Runtime, specs: List(ChildSpec(err)), batch: List(Int), started: List(Int)) -> Bool {
+  case batch {
+    [] -> True
+    [index, ..rest] -> case list.drop(specs, index) {
+      [spec, .._] -> case launch(rt, spec, index) {
+        Ok(Nil) -> start_batch(rt, specs, rest, [index, ..started])
+        Error(_) -> {
+          list.each(started, fn(j) { sup_stop(rt, j, False) })
+          False
+        }
+      }
+      [] -> False
+    }
+  }
+}
+
+fn delay(initial: Int, limit: Int, attempt: Int) -> Int {
+  case initial == 0 || attempt <= 1 {
+    True -> initial
+    False -> case initial * 2 >= limit {
+      True -> limit
+      False -> delay(initial * 2, limit, attempt - 1)
+    }
+  }
+}
+
+fn at(items: List(a), index: Int, default: a) -> a {
+  case list.drop(items, index) {
+    [item, .._] -> item
+    [] -> default
+  }
+}
+
+fn replace(items: List(a), index: Int, value: a) -> List(a) {
+  list.index_map(items, fn(item, i) { case i == index { True -> value False -> item } })
+}
+
+fn range(from: Int, to: Int) -> List(Int) {
+  case from >= to {
+    True -> []
+    False -> [from, ..range(from + 1, to)]
+  }
+}
+
+/// Start a factory. Its children restart after `StopError`, `FailAndStop`
+/// or an abnormal exit, at most 3 times within 5000 ms, with the argument
+/// they were spawned with. More restarts stop the factory and its scope
+/// reports `TaskSupervisorEscalated("factory")`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let assert Ok(Nil) = task.scope(fn(s) {
+///   let assert Ok(tills) = supervisor.start_factory(fn(scope, opening: Int) {
+///     actor.server(opening, on_message: add, on_call: read) |> supervisor.start_child_server(in: scope)
+///   }, max_children: 8, in: s)
+///   let assert Ok(#(_, till)) = supervisor.spawn_child(in: tills, arg: 100)
+///   assert actor.call(to: till, request: Nil, within: 1000) == Ok(100)
+/// })
+/// ```
+pub fn start_factory(template: fn(ChildScope, arg) -> Result(#(actor.Address(m, q, r), ChildHandle(e)), actor.StartError(e)), max_children max: Int, in scope: task.Scope) -> Result(Factory(arg, m, q, r, e), SupStartError(e)) {
+  case max < 1 {
+    True -> Error(SupInvalidConfig("max_children must be at least 1"))
+    False -> {
+      let rt = sup_new(scope)
+      let Runtime(id) = rt
+      let engine = actor.server(Kids([], [], 0, []),
+        on_message: fn(state, _poke) { factory_drain(template, rt, state) },
+        on_call: fn(state, request) {
+          case factory_exit(template, rt, state) {
+            Running2(next) -> factory_call(template, rt, id, max, next, request)
+            Cancelled2(next) -> actor.ReplyAndStop(next, case request {
+              Spawn(_) -> Spawned(Error(FactoryStopped))
+              Remove(_, _) -> Removed(Error(FactoryStopped))
+            })
+            Escalated2(next) -> {
+              sup_escalate(rt, "factory")
+              actor.FailAndStop(next, Nil)
+            }
+          }
+        })
+        |> actor.server_on_stop(fn(_) { sup_shutdown(rt) })
+      case actor.start_server(engine, in: scope) {
+        Ok(addr) -> {
+          sup_engine(rt, actor.mailbox_of(addr))
+          Ok(Factory(id, addr))
+        }
+        Error(cause) -> {
+          sup_shutdown(rt)
+          Error(engine_error(cause))
+        }
+      }
+    }
+  }
+}
+
+/// Start a child from the template. The address follows the child's
+/// restarts until `stop_child` or the factory stops. A full factory
+/// returns `FactoryFull`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let assert Ok(Nil) = task.scope(fn(s) {
+///   let assert Ok(tills) = supervisor.start_factory(fn(scope, opening: Int) {
+///     actor.server(opening, on_message: add, on_call: read) |> supervisor.start_child_server(in: scope)
+///   }, max_children: 1, in: s)
+///   let assert Ok(_) = supervisor.spawn_child(in: tills, arg: 100)
+///   let assert Error(supervisor.FactoryFull) = supervisor.spawn_child(in: tills, arg: 200)
+///   Nil
+/// })
+/// ```
+pub fn spawn_child(in factory: Factory(arg, m, q, r, e), arg arg: arg) -> Result(#(FactoryChildId, actor.Address(m, q, r)), FactoryError(e)) {
+  let Factory(_, addr) = factory
+  case actor.call(to: addr, request: Spawn(arg), within: forever) {
+    Ok(Spawned(result)) -> result
+    Ok(Removed(_)) -> Error(FactoryAdmissionFailed)
+    Error(cause) -> Error(factory_error(cause))
+  }
+}
+
+/// Stop a child without restarting it or using the restart budget.
+/// An ID from another factory returns `FactoryChildNotFound`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let assert Ok(Nil) = task.scope(fn(s) {
+///   let assert Ok(tills) = supervisor.start_factory(fn(scope, opening: Int) {
+///     actor.server(opening, on_message: add, on_call: read) |> supervisor.start_child_server(in: scope)
+///   }, max_children: 1, in: s)
+///   let assert Ok(#(id, till)) = supervisor.spawn_child(in: tills, arg: 100)
+///   assert supervisor.stop_child(in: tills, child: id) == Ok(Nil)
+///   assert actor.call(to: till, request: Nil, within: 1000) == Error(actor.CallStopped)
+/// })
+/// ```
+pub fn stop_child(in factory: Factory(arg, m, q, r, e), child id: FactoryChildId) -> Result(Nil, FactoryError(e)) {
+  let Factory(_, addr) = factory
+  let FactoryChildId(owner, serial) = id
+  case actor.call(to: addr, request: Remove(owner, serial), within: forever) {
+    Ok(Removed(result)) -> result
+    Ok(Spawned(_)) -> Error(FactoryAdmissionFailed)
+    Error(cause) -> Error(factory_error(cause))
+  }
+}
+
+const forever = 9223372036854775807
+
+fn factory_error(cause: actor.CallError) -> FactoryError(e) {
+  case cause {
+    actor.CallStopped | actor.CallRestarting -> FactoryStopped
+    actor.CallWaitCapacityFull -> FactoryWaitCapacityFull
+    _ -> FactoryAdmissionFailed
+  }
+}
+
+// Each child keeps its slot, serial, argument and name across restarts.
+type Kid(arg, m, q, r) { Kid(Int, Int, arg, actor.Name(m, q, r)) }
+type Kids(arg, m, q, r) { Kids(List(Kid(arg, m, q, r)), List(Int), Int, List(Int)) }
+
+fn factory_drain(template: fn(task.Scope, arg) -> Result(#(actor.Address(m, q, r), ChildHandle(e)), actor.StartError(e)), rt: Runtime, state: Kids(arg, m, q, r)) -> actor.Next(Kids(arg, m, q, r), Nil) {
+  case factory_exit(template, rt, state) {
+    Running2(next) -> actor.Continue(next)
+    Cancelled2(next) -> actor.Stop(next)
+    Escalated2(next) -> {
+      sup_escalate(rt, "factory")
+      actor.StopError(next, Nil)
+    }
+  }
+}
+
+type FactoryOutcome(arg, m, q, r) { Running2(Kids(arg, m, q, r)) Cancelled2(Kids(arg, m, q, r)) Escalated2(Kids(arg, m, q, r)) }
+
+fn factory_exit(template: fn(task.Scope, arg) -> Result(#(actor.Address(m, q, r), ChildHandle(e)), actor.StartError(e)), rt: Runtime, state: Kids(arg, m, q, r)) -> FactoryOutcome(arg, m, q, r) {
+  let event = sup_next(rt)
+  let Kids(kids, free, next, restarts) = state
+  case event < 0, list.find(kids, fn(kid) { let Kid(slot, _, _, _) = kid slot == event / 4 }) {
+    True, _ | _, Error(_) -> Running2(state)
+    False, Ok(Kid(slot, serial, arg, name) as kid) -> {
+      sup_stop(rt, slot, False)
+      case eligible(Transient, event % 4) {
+        False -> {
+          sup_stop(rt, slot, True)
+          factory_exit(template, rt, Kids(without(kids, serial), [slot, ..free], next, restarts))
+        }
+        True -> case factory_restart(template, rt, Kids(kids, free, next, restarts), kid) {
+          Running2(next) -> factory_exit(template, rt, next)
+          stopped -> stopped
+        }
+      }
+    }
+  }
+}
+
+fn factory_restart(template: fn(task.Scope, arg) -> Result(#(actor.Address(m, q, r), ChildHandle(e)), actor.StartError(e)), rt: Runtime, state: Kids(arg, m, q, r), kid: Kid(arg, m, q, r)) -> FactoryOutcome(arg, m, q, r) {
+  let Kids(kids, free, next, restarts) = state
+  let Kid(slot, _, arg, name) = kid
+  let now = sup_now()
+  let recent = [now, ..list.filter(restarts, fn(t) { now - t < 5000 })]
+  let state = Kids(kids, free, next, recent)
+  case task.is_cancelled(), list.length(of: recent) > 3 {
+    True, _ -> Cancelled2(state)
+    _, True -> Escalated2(state)
+    _, _ -> case spawn_one(template, rt, slot, arg, name) {
+      Ok(Nil) -> Running2(state)
+      Error(_) -> factory_restart(template, rt, state, kid)
+    }
+  }
+}
+
+fn factory_call(template: fn(task.Scope, arg) -> Result(#(actor.Address(m, q, r), ChildHandle(e)), actor.StartError(e)), rt: Runtime, id: Int, max: Int, state: Kids(arg, m, q, r), request: FactoryRequest(arg)) -> actor.CallNext(Kids(arg, m, q, r), FactoryReply(m, q, r, e), Nil) {
+  let Kids(kids, free, next, restarts) = state
+  case request {
+    Spawn(arg) -> case list.length(of: kids) >= max, next == forever {
+      True, _ -> actor.Reply(state, Spawned(Error(FactoryFull)))
+      _, True -> actor.Reply(state, Spawned(Error(FactoryAdmissionFailed)))
+      _, _ -> {
+        let #(slot, free) = case free {
+          [slot, ..rest] -> #(slot, rest)
+          [] -> #(list.length(of: kids), [])
+        }
+        let name = actor.new_name("factory child")
+        case spawn_one(template, rt, slot, arg, name) {
+          Ok(Nil) -> actor.Reply(Kids([Kid(slot, next + 1, arg, name), ..kids], free, next + 1, restarts),
+            Spawned(Ok(#(FactoryChildId(id, next + 1), actor.name_address(name)))))
+          Error(cause) -> actor.Reply(Kids(kids, [slot, ..free], next, restarts), Spawned(Error(FactoryChildStartFailed(cause))))
+        }
+      }
+    }
+    Remove(owner, serial) -> case owner == id, list.find(kids, fn(kid) { let Kid(_, s, _, _) = kid s == serial }) {
+      True, Ok(Kid(slot, _, _, _)) -> {
+        sup_stop(rt, slot, True)
+        actor.Reply(Kids(without(kids, serial), [slot, ..free], next, restarts), Removed(Ok(Nil)))
+      }
+      _, _ -> actor.Reply(state, Removed(Error(FactoryChildNotFound)))
+    }
+  }
+}
+
+fn without(kids: List(Kid(arg, m, q, r)), serial: Int) -> List(Kid(arg, m, q, r)) {
+  list.filter(kids, fn(kid) { let Kid(_, s, _, _) = kid s != serial })
+}
+
+fn spawn_one(template: fn(task.Scope, arg) -> Result(#(actor.Address(m, q, r), ChildHandle(e)), actor.StartError(e)), rt: Runtime, slot: Int, arg: arg, name: actor.Name(m, q, r)) -> Result(Nil, actor.StartError(e)) {
+  let scope = sup_child(rt, slot)
+  let launched = case template(scope, arg) {
+    Ok(#(addr, ChildHandle(id))) -> case sup_verify(rt, slot, id) && sup_bind(scope, actor.name_mailbox(name), actor.mailbox_of(addr), True) == 0 {
+      True -> Ok(Nil)
+      False -> Error(actor.AdmissionFailed)
+    }
+    Error(cause) -> Error(cause)
+  }
+  case launched {
+    Ok(Nil) -> Ok(Nil)
+    Error(cause) -> {
+      sup_stop(rt, slot, False)
+      Error(cause)
+    }
+  }
+}
+
+@no_suspend
+fn sup_new(owner: task.Scope) -> Runtime {}
+@no_suspend
+fn sup_child(rt: Runtime, index: Int) -> task.Scope {}
+@no_suspend
+fn sup_claim(scope: task.Scope) -> Bool {}
+@no_suspend
+fn sup_child_id(scope: task.Scope) -> Int {}
+@no_suspend
+fn sup_verify(rt: Runtime, index: Int, id: Int) -> Bool {}
+@no_suspend
+fn sup_bind(scope: task.Scope, name: actor.Mailbox(m), target: actor.Mailbox(m), server: Bool) -> Int {}
+@no_suspend
+fn sup_stop(rt: Runtime, index: Int, final: Bool) -> Nil {}
+@no_suspend
+fn sup_next(rt: Runtime) -> Int {}
+@no_suspend
+fn sup_engine(rt: Runtime, box: actor.Mailbox(Int)) -> Nil {}
+@no_suspend
+fn sup_shutdown(rt: Runtime) -> Nil {}
+@no_suspend
+fn sup_escalate(rt: Runtime, label: String) -> Nil {}
+@no_suspend
+fn sup_now() -> Int {}
+@no_suspend
+fn sup_sleep(ms: Int) -> Bool {}

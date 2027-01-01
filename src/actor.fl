@@ -1026,3 +1026,68 @@ fn native_take(owner: NativeOwner(q, p, e)) -> Result(Completion(p, e), channel.
 fn native_cancel(owner: NativeOwner(q, p, e), id: RequestId) -> Nil {}
 @native_only @no_suspend
 fn native_cancelled(@borrow cancel: RequestCancel) -> Bool {}
+
+/// A stable address for whichever generation a supervisor runs now.
+/// Create one with `supervisor.new_name` and bind it with
+/// `supervisor.named_worker` or `supervisor.named_receiver`. Sends and calls
+/// commit to one generation at a time. Between generations they return the
+/// `Restarting` variant of their error without queueing anything. Before the
+/// first binding, and after the supervisor stops, they return `Stopped`.
+/// The label appears in `supervisor.DuplicateName`.
+pub opaque type Name(m, q, r) { Name(Mailbox(m), String) }
+
+/// Create an unbound name. Each call returns a distinct name, whatever the label.
+///
+/// ```flint
+/// import flint/actor
+/// let name: actor.Name(Int, Nil, Int) = actor.new_name("counter")
+/// assert actor.try_send(to: actor.name_mailbox(name), message: 1) == Error(actor.TrySendStopped(1))
+/// ```
+@no_suspend
+pub fn new_name(label: String) -> Name(m, q, r) {
+  Name(actor_name(), label)
+}
+
+/// The label passed to `new_name`.
+///
+/// ```flint
+/// import flint/actor
+/// let name: actor.Name(Int, Nil, Nil) = actor.new_name("totals")
+/// assert actor.name_label(name) == "totals"
+/// ```
+@no_suspend
+pub fn name_label(name: Name(m, q, r)) -> String {
+  let Name(_, label) = name
+  label
+}
+
+/// Send messages to the name's current generation.
+/// A send through the name checks self-deadlock against that generation.
+///
+/// ```flint
+/// import flint/actor
+/// let name: actor.Name(Int, Nil, Nil) = actor.new_name("totals")
+/// assert actor.send_within(to: actor.name_mailbox(name), message: 1, within: 0) == Error(actor.TimedSendStopped(1))
+/// ```
+@no_suspend
+pub fn name_mailbox(name: Name(m, q, r)) -> Mailbox(m) {
+  let Name(box, _) = name
+  box
+}
+
+/// Call the name's current generation. A call through the name of a
+/// receiver returns `CallStopped`; only servers answer requests.
+///
+/// ```flint
+/// import flint/actor
+/// let name: actor.Name(Nil, Nil, Int) = actor.new_name("till")
+/// assert actor.call(to: actor.name_address(name), request: Nil, within: 0) == Error(actor.CallStopped)
+/// ```
+@no_suspend
+pub fn name_address(name: Name(m, q, r)) -> Address(m, q, r) {
+  let Name(box, _) = name
+  Address(box)
+}
+
+@no_suspend
+fn actor_name() -> Mailbox(m) {}

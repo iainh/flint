@@ -1844,6 +1844,69 @@ Submitting, collecting and cancelling never wait. `actor.try_submit_native(to: o
 
 Cancellation can’t make C return from a blocking call. For that, register a reviewed interrupt with `actor.with_interrupt(function, context, fn(i) { actor.dispatch_loop_with_interrupt(loop, i, handler) })`. The scope calls it at most once, from another thread, when it stops the owner. To collect replies from an event loop, lend its wake descriptor with `actor.with_wake(fd, fn(wake) { ... })` and start owners with `actor.start_native_with_wake`. The loop, cancellation flag, wake target and interrupt are loans: Flint rejects code that returns, stores or sends them, or captures them in another thread. [examples/lookup](examples/lookup/src/lookup.fl) runs two SQLite owners this way.
 
+### Restart the till when it fails
+
+A [supervisor](src/supervisor.fl) starts the till again after a failure. Give it a stable name with `supervisor.new_name("till")`, describe the child with `supervisor.named_worker`, and start the tree inside the scope that owns it. Each start callback receives a fresh `ChildScope` and must start exactly one actor in it.
+
+```flint
+import flint/actor
+import flint/supervisor
+import flint/task
+
+pub type TillRequest {
+  Total
+  Jam
+}
+
+fn add(total: Int, sale: Int) -> actor.Next(Int, String) {
+  actor.Continue(total + sale)
+}
+
+fn ask(total: Int, request: TillRequest) -> actor.CallNext(Int, Int, String) {
+  case request {
+    Total -> actor.Reply(total, total)
+    Jam -> actor.FailAndStop(total, "paper jam")
+  }
+}
+
+fn total(till: actor.Address(Int, TillRequest, Int)) -> Int {
+  case actor.call(to: till, request: Total, within: 1000) {
+    Ok(n) -> n
+    Error(actor.CallRestarting) -> total(till)
+    Error(_) -> -1
+  }
+}
+
+@native_only pub fn main() -> Nil {
+  let name = supervisor.new_name("till")
+  let assert Ok(Nil) = task.scope(fn(s) {
+    let assert Ok(Nil) = supervisor.new(supervisor.OneForOne)
+      |> supervisor.max_restarts(count: 3, within_ms: 5000)
+      |> supervisor.add(supervisor.named_worker(name, fn(scope) {
+        actor.server(0, on_message: add, on_call: ask) |> supervisor.start_child_server(in: scope)
+      }))
+      |> supervisor.start(in: s)
+    let till = supervisor.address(name)
+    assert actor.send(to: supervisor.mailbox(name), message: 800) == Ok(Nil)
+    assert actor.call(to: till, request: Jam, within: 1000) == Error(actor.CallStopped)
+    assert total(till) == 0
+  })
+  Nil
+}
+```
+
+The restarted till starts from its initial state, so the total is 0 again. While one generation stops and the next starts, sends and calls through the name return `SendRestarting` or `CallRestarting` instead of reaching the old till. Nothing sent to the old generation moves to the new one.
+
+`OneForOne` restarts only the failed child. `RestForOne` also stops and restarts the children added after it, newest first; `OneForAll` restarts every child. A `Permanent` child restarts after any exit, `Transient` only after a failure and `Temporary` never; a `Temporary` child stopped by its siblings’ restart leaves the tree. If more than `count` restarts happen within `within_ms`, the supervisor stops every child in reverse order and its scope returns `TaskSupervisorEscalated(label)`. `supervisor.backoff` waits between restarts; leaving the scope cancels the wait.
+
+When a child fails to start, `supervisor.start` stops the children already started, newest first, and returns `SupChildStartFailed(index, cause)`. During a restart, a failed replacement stops the replacements that batch already started, counts against the budget and tries again. Use `named_receiver(name, builder)` for a one-way child. A name reaches only the actor its own `ChildScope` started, and one name can belong to only one child.
+
+For a pool of similar children, `supervisor.start_factory(fn(scope, arg) { ... }, max_children: 8, in: s)` starts one on each `spawn_child(in: factory, arg: arg)`. The returned address follows that child’s restarts. `stop_child` stops it for good without using the restart budget.
+
+A native owner can be a child too: `supervisor.start_child_native(path, capacity: 1, setup: connection, in: scope)` returns the owner and its `ChildHandle`. Pass the owner out through a channel, because a name only follows actors. The owner restarts with its siblings under `RestForOne` and `OneForAll`, and a refused setup rolls back the tree like any failed start. Each `NativeTeardownFailed` report, from a restart or from the final shutdown, still reaches the enclosing scope.
+
+A handler that calls or waits to send to its own name gets `CallSelfDeadlock`, `SendSelfDeadlock` or `TimedSendSelfDeadlock`, just as with its direct address. Supervisors recover only from failures Flint can clean up after. A crash inside native code still ends the process.
+
 ## C interoperability
 
 The cinema charges $8 for films that start before 5 p.m. and $12 for later shows. The ticket desk already has a C function that picks the price. Let’s call it from Flint.

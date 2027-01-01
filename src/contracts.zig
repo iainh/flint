@@ -120,7 +120,13 @@ const Function = struct {
         return eq(f.module.name, "flint/actor") and eq(f.module.path, "<flint/actor>");
     }
 
+    fn supervisor(f: Function) bool {
+        return eq(f.module.name, "flint/supervisor") and eq(f.module.path, "<flint/supervisor>");
+    }
+
     fn storesCallback(f: Function) bool {
+        // The engine actor calls start callbacks again on every restart.
+        if (f.supervisor()) return eq(f.decl.name, "worker") or eq(f.decl.name, "named_worker") or eq(f.decl.name, "start_factory");
         if (f.actor()) return eq(f.decl.name, "receiver") or eq(f.decl.name, "receiver_on_stop") or
             eq(f.decl.name, "server") or eq(f.decl.name, "server_on_stop");
         return eq(f.module.name, "flint/select") and (eq(f.decl.name, "map") or eq(f.decl.name, "select_map"));
@@ -128,7 +134,8 @@ const Function = struct {
 
     // setup runs on the owner's own OS thread, never on a pool worker.
     fn nativeLauncher(f: Function) bool {
-        return f.actor() and (eq(f.decl.name, "start_native") or eq(f.decl.name, "start_native_with_wake"));
+        return (f.actor() and (eq(f.decl.name, "start_native") or eq(f.decl.name, "start_native_with_wake"))) or
+            (f.supervisor() and eq(f.decl.name, "start_child_native"));
     }
 
     fn launches(f: Function) bool {
@@ -787,8 +794,11 @@ const Frame = struct {
                     const worker = f != null and f.?.launches() and typed(slot).signature != null;
                     // Stored callbacks can outlive this call. Unlike joined
                     // workers they must also pass the loan check below.
+                    // The supervisor's engine keeps start callbacks that were
+                    // proven shareable where the user passed them to it.
+                    const engine = eq(self.module.path, "<flint/supervisor>");
                     if (worker or (f != null and f.?.storesCallback() and typed(slot).signature != null)) {
-                        if (!v.shareable) return self.d.fail(arg.loc, "{s} requires a callback with proven shareable captures", .{call.name});
+                        if (!v.shareable and !engine) return self.d.fail(arg.loc, "{s} requires a callback with proven shareable captures", .{call.name});
                         // DESIGN §18: blocking work runs on its own pool, and a
                         // native owner's setup on its own thread. Either may be
                         // native-only but must never suspend there.
@@ -818,7 +828,12 @@ const Frame = struct {
                     // can be captured by another worker.
                     if (target.nativeLauncher()) return .{ .shareable = true };
                     if (target.actor() and (eq(target.decl.name, "start") or eq(target.decl.name, "start_server") or
-                        eq(target.decl.name, "mailbox_of") or eq(target.decl.name, "submit"))) return .{ .shareable = true };
+                        eq(target.decl.name, "mailbox_of") or eq(target.decl.name, "submit") or eq(target.decl.name, "new_name") or
+                        eq(target.decl.name, "name_address") or eq(target.decl.name, "name_mailbox"))) return .{ .shareable = true };
+                    // Names hold only a mailbox and a label.
+                    if (target.supervisor() and (eq(target.decl.name, "start_factory") or eq(target.decl.name, "start_child_server") or
+                        eq(target.decl.name, "new_name") or eq(target.decl.name, "address") or eq(target.decl.name, "mailbox")))
+                        return .{ .shareable = true };
                     // Only checked worker outputs cross these boundaries.
                     // A scope body, by contrast, runs on the caller.
                     if (target.task() and (eq(target.decl.name, "await") or (target.launches() and !eq(target.decl.name, "start"))))

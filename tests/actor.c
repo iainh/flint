@@ -162,6 +162,71 @@ static Word body(Word state, Word owner) {
     return fl_task_call_ok(box, 1);
 }
 
+// Supervisor names: each send resolves one generation. Retirement refuses
+// commits to the old actor before it closes, and only the binding owner
+// can move the name to a new generation.
+static atomic_int delivered[2];
+
+static Word counting(Word run, Word event) {
+    fl_drop(run);
+    if (fl_tag(event) == 1) {
+        fl_drop(event);
+        return fl_task_call_ok(fl_make(1, 0, 0, NULL), 1);
+    }
+    atomic_fetch_add(&delivered[fl_field_borrow(event, 0)], 1);
+    Word next = fl_make1(0, 0, fl_field_borrow(event, 0));
+    fl_drop(event);
+    return fl_task_call_ok(fl_make1(0, 1, next), 1);
+}
+
+static Word tag_of(Word result) {
+    Word tag = fl_tag(result) ? fl_tag(fl_field_borrow(result, 0)) : -1;
+    fl_drop(result);
+    return tag;
+}
+
+static Word names(Word unused, Word owner) {
+    (void)unused;
+    Word boxes[2];
+    for (int i = 0; i < 2; i++) {
+        Word started = fl_actor_launch(fl_copy(owner), fl_make(0, 0, 0, NULL), fl_make1(0, 0, i), 4, 0, counting);
+        assert(fl_tag(started) == 0);
+        boxes[i] = fl_take_field(started, 0);
+    }
+    fl_drop(owner);
+    static const char first[1], second[1];
+    Word name = fl_actor_name(), other = fl_actor_name();
+    enum { FULL, STOPPED, RESTARTING };
+    assert(tag_of(fl_actor_offer(fl_copy(name), fl_make1(0, 0, 7))) == STOPPED);
+    assert(fl_actor_name_bind(name, boxes[0], 0, first) == FL_NAME_BOUND);
+    assert(fl_actor_name_bind(name, boxes[1], 0, second) == FL_NAME_DUPLICATE);
+    assert(fl_actor_name_bind(name, other, 0, first) == FL_NAME_INDIRECT);
+    assert(fl_actor_link(name) == NULL && fl_actor_link(boxes[0]) != NULL);
+    assert(tag_of(fl_actor_offer(fl_copy(name), fl_make1(0, 0, 7))) == -1);
+    while (!atomic_load(&delivered[0])) pal_yield();
+    // A receiver's name refuses requests: nothing could answer them.
+    Word pair = fl_chan_oneshot();
+    Word reply = fl_field(pair, 0);
+    fl_drop(pair);
+    assert(tag_of(fl_actor_post(fl_copy(name), reply, fl_make1(0, 0, 7))) == STOPPED);
+    fl_actor_name_retire(name, 0);
+    assert(tag_of(fl_actor_offer(fl_copy(name), fl_make1(0, 0, 7))) == RESTARTING);
+    // The old generation is still open, but it admits nothing new.
+    assert(tag_of(fl_actor_offer(fl_copy(boxes[0]), fl_make1(0, 0, 7))) == STOPPED);
+    assert(fl_actor_name_bind(name, boxes[1], 0, second) == FL_NAME_DUPLICATE);
+    assert(fl_actor_name_bind(name, boxes[1], 0, first) == FL_NAME_BOUND);
+    assert(tag_of(fl_actor_offer(fl_copy(name), fl_make1(0, 0, 7))) == -1);
+    while (!atomic_load(&delivered[1])) pal_yield();
+    fl_actor_name_retire(name, 1);
+    assert(tag_of(fl_actor_offer(fl_copy(name), fl_make1(0, 0, 7))) == STOPPED);
+    assert(fl_actor_name_bind(name, boxes[1], 0, first) == FL_NAME_STOPPED);
+    fl_drop(name);
+    fl_drop(other);
+    fl_drop(boxes[0]);
+    fl_drop(boxes[1]);
+    return fl_task_call_ok(0, 0);
+}
+
 int main(void) {
     alarm(20);
     assert(!setenv("FLINT_MAX_WAIT_THREADS", "0", 1));
@@ -192,5 +257,9 @@ int main(void) {
         assert(fl_array_set_or_keep(state, 0, 7) == state);
         fl_drop(state);
     }
+    Word done;
+    assert(fl_task_scope_run(0, names, 0, &done) == FL_OK && fl_tag(done) == 0);
+    fl_drop(done);
+    assert(delivered[0] == 1 && delivered[1] == 1);
     return 0;
 }

@@ -111,6 +111,7 @@ struct Child {
 };
 
 struct Scope {
+    FlActorOwner owner; // first: actors attach through the scope box
     FlGroup *group;
     FlTaskReports reports;
     Child *children;
@@ -122,12 +123,27 @@ struct Scope {
     _Bool error_managed;
 };
 
-void fl_task_attach_actor(Word owner, FlActorLink *link) {
-    Scope *scope = (Scope *)fl_field_borrow(owner, 0);
+static void attach_scope(FlActorOwner *owner, FlActorLink *link) {
+    Scope *scope = (Scope *)owner;
     link->sink = (FlTaskSink){&scope->reports, scope->started++};
     link->next = scope->actors;
     scope->actors = link;
+}
+
+void fl_task_attach_actor(Word owner, FlActorLink *link) {
+    FlActorOwner *o = (FlActorOwner *)fl_field_borrow(owner, 0);
+    o->attach(o, link);
     fl_drop(owner);
+}
+
+// Only the body thread touches started. A supervisor reserves its index
+// before its first child so that every generation reports under it.
+int fl_task_reserve_sink(Word owner, FlTaskSink *sink) {
+    FlActorOwner *o = (FlActorOwner *)fl_field_borrow(owner, 0);
+    if (o->attach != attach_scope) return 0;
+    Scope *scope = (Scope *)o;
+    *sink = (FlTaskSink){&scope->reports, scope->started++};
+    return 1;
 }
 
 // Not a RuntimeCause: a child's application Error reported by fail_fast.
@@ -177,10 +193,12 @@ FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word closure, Word item
     return finish_call(call, closure, item, item_managed, out);
 }
 
-static void fail(Scope *scope, long cause, long detail) {
+static int fail(Scope *scope, long cause, long detail) {
     long none = -1;
-    if (atomic_compare_exchange_strong(&scope->cause, &none, cause)) scope->detail = detail;
+    int first = atomic_compare_exchange_strong(&scope->cause, &none, cause);
+    if (first) scope->detail = detail;
     fl_group_cancel(scope->group);
+    return first;
 }
 
 static void run_child(void *ctx) {
@@ -204,7 +222,7 @@ static void run_child(void *ctx) {
 }
 
 FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word result_managed, Word *out_result) {
-    Scope scope = {.group = fl_group_new()};
+    Scope scope = {.owner = {attach_scope}, .group = fl_group_new()};
     atomic_init(&scope.cause, -1);
     if (!scope.group) {
         fl_drop(body);
@@ -224,7 +242,10 @@ FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word resu
         scope.actors = a->next;
         if (a->join) a->join(a);
         else fl_group_join(a->group);
-        if (a->failed) fail(&scope, FL_TASK_CHILD_RUNTIME_FAILED, a->sink.index);
+        // The escalation label is a managed String. Only the first cause keeps it.
+        if (a->escalated) {
+            if (!fail(&scope, FL_TASK_SUPERVISOR_ESCALATED, a->escalated)) fl_drop(a->escalated);
+        } else if (a->failed) fail(&scope, FL_TASK_CHILD_RUNTIME_FAILED, a->sink.index);
         fl_drop(a->mailbox);
     }
     int status = fl_group_join_status(scope.group);
@@ -242,6 +263,7 @@ FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word resu
     long cause = atomic_load(&scope.cause);
     if (status == FL_GROUP_OUTER_CANCELLED) {
         if (cause == CHILD_ERROR && scope.error_managed) fl_drop(scope.error);
+        if (cause == FL_TASK_SUPERVISOR_ESCALATED) fl_drop(scope.detail);
         fl_task_forward_reports(&scope.reports);
         return FL_ABNORMAL;
     }

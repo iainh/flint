@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .link_libc = true,
         }) });
-        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/actor.c", "src/native_owner.c", "src/channel.c", "src/batch.c", "src/reactor.c", "src/timer_service.c", "src/task_race.c", "src/blocking_pool.c" } });
+        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/actor.c", "src/native_owner.c", "src/supervisor.c", "src/channel.c", "src/batch.c", "src/reactor.c", "src/timer_service.c", "src/task_race.c", "src/blocking_pool.c" } });
         compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
@@ -206,6 +206,7 @@ pub fn build(b: *std.Build) void {
         "tests/generic_tasks.py", "tests/stdlib.py",        "tests/doctest.py",
         "tests/format.py",        "tests/diagnostics.py",   "tests/gleam.py",
         "tests/c_deps.py",        "tests/channels.py",      "tests/actor_state.py",
+        "tests/supervisor.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);
