@@ -26,6 +26,7 @@ import interpret
 import lexer
 import library
 import link
+import lint
 import live
 import llvm
 import lsp
@@ -99,6 +100,8 @@ type Product {
 }
 type Plan {
   Text(String)
+  // front lint: the checked plan plus the Core its typed rules read.
+  Linted(Plan, List(core.Fun), List(syntax.Module))
   Publish(String, resolve.Manifest, Revision, List(bytes.Bytes), cli.Options, cimport.Toolchain, cimport.Bindings, String, Product)
 }
 
@@ -121,6 +124,7 @@ fn fingerprint(units: List(cimport.Unit), tools: cimport.Toolchain, cross: Bool)
 fn execute(plan: Plan, recipe: build_cache.Recipe, run_args: Result(List(String), Nil)) -> Result(String, String) {
   case plan {
     Text(s) -> Ok(s)
+    Linted(inner, _, _) -> execute(inner, recipe, run_args)
     Publish(root, config, revision, includes, options, tools, bindings, ir, product) -> {
       let resolve.Manifest(name, _) = config
       let validate = fn() {
@@ -205,7 +209,8 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
       let #(generic, fs, edits, delta) = bodies
       let notices = navigation.deprecations(all)
       let use_color = diagnostics.should_color(options.color)
-      list.fold(modules, Nil, fn(_, m) { case m { syntax.Module(owner, _, _, _, _) -> {
+      // Lint reports its own findings, not compiler warnings.
+      list.fold(case mode { "--lint" -> [] _ -> modules }, Nil, fn(_, m) { case m { syntax.Module(owner, _, _, _, _) -> {
         let file = "src/" |> string.append(owner) |> string.append(".fl")
         list.fold(navigation.warnings(notices, m), Nil, fn(_, warning) { case warning {
           navigation.Warning(at, name, message) -> {
@@ -224,12 +229,12 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
       let keep_all = libs != [] || { development && key != "" }
       use functions <- result.try(specialize.run(generic, index, declarations, options.lib, keep_all))
       let specialized = stamp(timed)
-      case mode {
+      let planned = case mode {
         _ if options.lib -> {
-          use ir <- result.try(case mode { "--check" -> Ok("") _ -> llvm.emit(functions) })
+          use ir <- result.try(case mode { "--check" | "--lint" -> Ok("") _ -> llvm.emit(functions) })
           Ok(Publish(root, config, revision, includes, options, tools, bindings, ir, Library(modules, declarations, functions)))
         }
-        "--check" -> Ok(Text(""))
+        "--check" | "--lint" -> Ok(Text(""))
         "--core" -> Ok(Text(dump.program(functions)))
         "--owned" -> Ok(Text(dump.program(list.map(functions, live.function))))
         "--interpret" -> result.map(interpret.run(functions), Text)
@@ -255,6 +260,10 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
           }
           Ok(Publish(root, config, revision, includes, options, tools, bindings, program, product))
         }
+      }
+      case mode, planned {
+        "--lint", Ok(plan) -> Ok(Linted(plan, generic, all))
+        _, _ -> planned
       }
     }
   }
@@ -520,7 +529,7 @@ fn dispatch(command: String, flags: List(String)) -> Int {
   let plain = cli.defaults()
   let compact = cli.Options(..plain, format: diagnostics.Compact)
   case command, flags {
-    "version", [] -> { io.println("flint 0.20.0") 0 }
+    "version", [] -> { io.println("flint 0.21.0") 0 }
     "help", [] -> { io.println(cli.help("")) 0 }
     _, ["--help"] -> { io.println(cli.help(command)) 0 }
     "new", _ | "init", _ -> projects.run(command, flags)
@@ -548,6 +557,13 @@ fn dispatch(command: String, flags: List(String)) -> Int {
         Error(_) -> cli.invalid(command, flags)
       }
     }
+    "lint", _ -> case lint_flags(flags, [], [], False) {
+      Error(name) -> { io.println_error("unknown lint rule or group '" <> name <> "'\n" <> lint.known()) 2 }
+      Ok(#(rest, overrides, fix)) -> case cli.options("lint", rest) {
+        Ok(options) -> lint_run(options, overrides, fix)
+        Error(_) -> cli.invalid(command, flags)
+      }
+    }
     "build", _ | "check", _ -> case cli.options(command, flags) {
       Ok(options) -> run(case command { "build" -> "build" _ -> "--check" }, options, [])
       Error(_) -> cli.invalid(command, flags)
@@ -571,4 +587,128 @@ fn dispatch(command: String, flags: List(String)) -> Int {
     Error(e) -> { io.println_error(e) 1 }
   }
   case status { 0 -> Nil _ -> process.set_exit_status(status) }
+}
+
+fn lint_flags(flags: List(String), rest: List(String), overrides: List(#(String, lint.Level)), fix: Bool) -> Result(#(List(String), List(#(String, lint.Level)), Bool), String) {
+  case flags {
+    [] -> Ok(#(list.reverse(rest), list.reverse(overrides), fix))
+    ["--fix", ..tail] if !fix -> lint_flags(tail, rest, overrides, True)
+    [flag, name, ..tail] if flag == "--allow" || flag == "--warn" || flag == "--deny" -> case lint.set_level(lint.defaults(), name, lint.Allow), lint.parse_level(string.drop_start(flag, 2)) {
+      Ok(_), Ok(to) -> lint_flags(tail, rest, [#(name, to), ..overrides], fix)
+      _, _ -> Error(name)
+    }
+    [flag, ..tail] -> lint_flags(tail, [flag, ..rest], overrides, fix)
+  }
+}
+
+// src/main.zig lintProject: a check-only compile. Warnings alone succeed;
+// denied findings, invalid [lint] settings and compiler errors fail.
+fn lint_run(options: cli.Options, overrides: List(#(String, lint.Level)), fix: Bool) -> Int {
+  case fs.read_limit("flint.toml", 1024 * 1024) {
+    Error("No such file or directory") -> { io.println_error("flint.toml not found. Run 'flint init' to create a project.") 1 }
+    Error(e) -> { io.println_error(string.append("flint.toml: ", e)) 1 }
+    Ok(data) -> case manifest_string(data) {
+      Error(_) -> { print_error("flint.toml:1:1: invalid UTF-8", [], [], "", options) 1 }
+      Ok(manifest) -> case source.read("", dict.new()) {
+        Error(e) -> { io.println_error(e) 1 }
+        Ok(files) -> case resolve.manifest(manifest) {
+          Error(e) -> { print_error(e, [], files, manifest, options) 1 }
+          Ok(_) -> case result.try(resolve.lint_settings(manifest), lint.from_manifest) {
+            Error(e) -> { print_error(e, [], files, manifest, options) 1 }
+            Ok(base) -> {
+              let policy = list.fold(overrides, base, fn(p, o) { let #(name, to) = o result.unwrap(lint.set_level(p, name, to), p) })
+              lint_files(files, manifest, policy, options, fix)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn lint_pass(files: List(source.Source), manifest: String, policy: lint.Policy, options: cli.Options) -> #(List(lint.Finding), Result(Nil, #(List(syntax.Module), String))) {
+  case load(files, manifest, False) {
+    Error(e) -> #([], Error(#([], e)))
+    Ok(Project(config, modules)) -> {
+      let syntactic = lint.syntax_rules(modules, files)
+      let checked = case compile(config, modules, Revision(manifest, files), "--lint", 0, options) {
+        Error(e) -> Error(e)
+        Ok(Linted(inner, generic, all)) -> result.map(execute(inner, build_cache.Disabled, Error(Nil)), fn(_) { lint.typed_rules(modules, all, generic, files, syntactic) })
+        Ok(other) -> result.map(execute(other, build_cache.Disabled, Error(Nil)), fn(_) { [] })
+      }
+      case checked {
+        Error(e) -> #(lint.finish(policy, syntactic), Error(#(modules, e)))
+        Ok(typed) -> #(lint.finish(policy, list.append(syntactic, typed)), Ok(Nil))
+      }
+    }
+  }
+}
+
+fn lint_report(found: List(lint.Finding), outcome: Result(Nil, #(List(syntax.Module), String)), files: List(source.Source), manifest: String, options: cli.Options) -> Int {
+  let use_color = diagnostics.should_color(options.color)
+  list.each(found, fn(f) {
+    let message = case options.format { diagnostics.Compact -> f.message <> " [" <> f.id <> "]" _ -> f.message }
+    let length = case f.end_line == f.line && f.end_column > f.column { True -> f.end_column - f.column False -> 0 }
+    let severity = case f.level { lint.Deny -> diagnostics.ErrorSeverity _ -> diagnostics.WarningSeverity }
+    io.print_error(diagnostics.render(diagnostics.Entry(f.id, lint.title(f.id), severity, f.path, f.line, f.column, length, message, f.hint, [], False), files, manifest, options.format, use_color))
+  })
+  case outcome {
+    Error(#(modules, e)) -> { print_error(e, modules, files, manifest, options) 1 }
+    Ok(_) -> case list.any(found, fn(f) { f.level == lint.Deny }) { True -> 1 False -> 0 }
+  }
+}
+
+fn text_at(files: List(source.Source), path: String) -> Result(String, Nil) {
+  list.find_map(files, fn(f) { let source.Source(p, data) = f case p == path { True -> bytes.to_string(data) False -> Error(Nil) } })
+}
+
+fn has_fix(f: lint.Finding) -> Bool { case f.fix { lint.NoFix -> False _ -> True } }
+
+// Recheck the proposed sources, refuse files that changed on disk and
+// require a clean second pass before writing anything.
+fn lint_files(files: List(source.Source), manifest: String, policy: lint.Policy, options: cli.Options, fix: Bool) -> Int {
+  let #(found, outcome) = lint_pass(files, manifest, policy, options)
+  case fix, outcome {
+    False, _ -> lint_report(found, outcome, files, manifest, options)
+    True, Error(#(modules, e)) -> {
+      print_error(e, modules, files, manifest, options)
+      io.println_error("flint lint --fix: fix the compiler error first; no files were changed")
+      1
+    }
+    True, Ok(_) -> {
+      let edited = list.map(files, fn(f) {
+        let source.Source(path, data) = f
+        let edits = list.filter_map(found, fn(x) { case x.path == path && has_fix(x) { True -> Ok(x.fix) False -> Error(Nil) } })
+        let text = lint.apply(data, edits)
+        case edits == [] || bytes.to_string(data) == Ok(text) {
+          True -> #(f, False)
+          False -> #(source.Source(path, bytes.from_string(text)), True)
+        }
+      })
+      let changed = list.filter_map(edited, fn(e) { case e { #(f, True) -> Ok(f) _ -> Error(Nil) } })
+      let proposed = list.map(edited, fn(e) { let #(f, _) = e f })
+      case changed {
+        [] -> lint_report(found, outcome, files, manifest, options)
+        _ -> {
+          let #(after, recheck) = lint_pass(proposed, manifest, policy, options)
+          case recheck, list.find(after, has_fix), source.read("", dict.new()) {
+            Error(#(modules, e)), _, _ -> {
+              print_error(e, modules, proposed, manifest, options)
+              io.println_error("flint lint --fix: the fixed sources would not check; no files were changed")
+              1
+            }
+            _, Ok(x), _ -> { io.println_error("flint lint --fix: a second pass would change " <> x.path <> " again; no files were changed") 1 }
+            _, _, Error(e) -> { io.println_error(e) 1 }
+            Ok(_), Error(_), Ok(disk) -> case list.find(changed, fn(f) { let source.Source(path, _) = f text_at(files, path) != text_at(disk, path) }) {
+              Ok(source.Source(path, _)) -> { io.println_error("flint lint --fix: " <> path <> " changed during lint; no files were changed") 1 }
+              Error(_) -> case list.try_each(changed, fn(f) { let source.Source(path, data) = f use _ <- result.map(fs.replace(path, data)) io.println(path) }) {
+                Error(e) -> { io.println_error(e) 1 }
+                Ok(_) -> lint_report(after, recheck, proposed, manifest, options)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }

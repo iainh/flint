@@ -152,9 +152,14 @@ pub const Editor = struct {
         text: ?Str,
         plans: []?Plan,
         importers: List(usize) = .empty,
+        // Lint facts for this module's bodies in the saved generation. A
+        // reused module and all its imports are unchanged, so are its facts.
+        facts: LintFacts = .{},
     };
     arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     entries: []Entry = &.{},
+    // The saved generation collected lint facts.
+    linted: bool = false,
 
     pub fn clear(self: *Editor) void {
         self.arena.deinit();
@@ -182,8 +187,17 @@ pub const Editor = struct {
         return if (std.mem.findScalar(bool, mask, true) != null) mask else null;
     }
 
-    pub fn lowerChanged(self: *Editor, a: A, d: *m.Diagnostic, modules: []const m.Module, files: Files, reuse: ?[]const bool) ![]const m.Module {
-        if (reuse != null) return run(a, d, modules, null, null, self, reuse);
+    /// With facts, reuse needs a generation that also collected them.
+    pub fn lowerChanged(self: *Editor, a: A, d: *m.Diagnostic, modules: []const m.Module, files: Files, reuse: ?[]const bool, facts: ?*LintFacts) ![]const m.Module {
+        if (reuse) |mask| if (facts == null or self.linted) {
+            const out = try run(a, d, modules, null, null, self, mask, facts);
+            if (facts) |collected| for (mask, self.entries) |kept, entry| if (kept) {
+                try collected.discarded.appendSlice(a, entry.facts.discarded.items);
+                try collected.wildcards.appendSlice(a, entry.facts.wildcards.items);
+                try collected.signatures.appendSlice(a, entry.facts.signatures.items);
+            };
+            return out;
+        };
         self.clear();
         errdefer self.clear();
         const storage = self.arena.allocator();
@@ -201,11 +215,22 @@ pub const Editor = struct {
         for (modules, 0..) |mod, i| for (mod.imports) |imp| {
             if (ids.get(imp.name)) |j| try self.entries[j].importers.append(storage, i);
         };
-        const out = try run(a, d, modules, null, null, self, null);
+        const out = try run(a, d, modules, null, null, self, null, facts);
+        if (facts) |collected| {
+            for (collected.discarded.items) |x| if (moduleAt(modules, x.loc.path)) |i| try self.entries[i].facts.discarded.append(storage, try own(storage, x));
+            for (collected.wildcards.items) |x| if (moduleAt(modules, x.loc.path)) |i| try self.entries[i].facts.wildcards.append(storage, try own(storage, x));
+            for (collected.signatures.items) |x| if (moduleAt(modules, x.loc.path)) |i| try self.entries[i].facts.signatures.append(storage, try own(storage, x));
+            self.linted = true;
+        }
         if (self.arena.queryCapacity() > max_bytes) self.clear();
         return out;
     }
 };
+
+fn moduleAt(modules: []const m.Module, path: Str) ?usize {
+    for (modules, 0..) |mod, i| if (eq(mod.path, path)) return i;
+    return null;
+}
 
 const Function = struct {
     mod: usize,
@@ -408,9 +433,94 @@ const Check = struct {
     edges: List(Edge) = .empty,
     work: List(Instance) = .empty,
     events: ?*List(Event) = null,
+    lint: ?*LintFacts = null,
+    reuse: ?[]const bool = null,
+    lint_discards: List(struct { f: *Function, loc: Loc, value: Expr, ty: Ty }) = .empty,
+    lint_matches: List(struct { f: *Function, match: Expr, ty: Ty }) = .empty,
 
     fn target(c: *Check, id: Target) *Function {
         return c.scopes[id.mod].values.get(id.name).?.target.?;
+    }
+
+    // Reused modules keep their saved facts; only collect the others.
+    fn lintSkip(c: *Check, mod: usize) bool {
+        if (!std.mem.startsWith(u8, c.mods[mod].path, "src/")) return true;
+        return if (c.reuse) |mask| mask[mod] else false;
+    }
+
+    fn lintFacts(c: *Check, facts: *LintFacts, functions: []const *Function) Error!void {
+        for (c.lint_discards.items) |item| {
+            if (c.lintSkip(item.f.mod)) continue;
+            if (eq(item.ty.root().name, "Result")) {
+                try facts.discarded.append(c.a, .{ .loc = item.loc, .result = true });
+                continue;
+            }
+            // Pipes and field selections wrap the call in a block.
+            var value = item.value;
+            while (value.data == .block and value.data.block.len > 0) value = value.data.block[value.data.block.len - 1].value;
+            if (value.data != .call) continue;
+            const use = item.f.uses.get(value) orelse continue;
+            const g = use.target orelse continue;
+            const path = c.mods[g.mod].path;
+            const update: Str = if (eq(path, "<flint/array>") and eq(g.decl.name, "set_or_keep"))
+                "array.set_or_keep"
+            else if (eq(path, "<flint/dict>") and eq(g.decl.name, "insert"))
+                "dict.insert"
+            else
+                continue;
+            try facts.discarded.append(c.a, .{ .loc = item.loc, .result = false, .update = update });
+        }
+        matches: for (c.lint_matches.items) |item| {
+            if (c.lintSkip(item.f.mod)) continue;
+            const x = item.match.data.match;
+            if (x.arms.len < 2) continue;
+            const last = x.arms[x.arms.len - 1];
+            if (last.pattern.data != .name or !eq(last.pattern.data.name, "_") or lintGuarded(last.body)) continue;
+            if (last.body.data == .call and eq(last.body.data.call.name, "assert$")) continue;
+            const data = c.data.get(item.ty.root().name) orelse continue;
+            const own_module = data.mod == item.f.mod;
+            if (data.decl.alias != null or data.decl.is_opaque or m.nativeHandle(c.mods[data.mod].path, data.decl.name)) continue;
+            if (!own_module and !data.decl.constructorsPublic()) continue;
+            var remaining: ?m.Variant = null;
+            var count: usize = 0;
+            for (data.decl.variants) |v| {
+                var covered = false;
+                for (x.arms[0 .. x.arms.len - 1]) |arm| {
+                    if (lintGuarded(arm.body)) continue :matches;
+                    var pat = arm.pattern;
+                    while (pat.data == .constructor and eq(pat.data.constructor.name, "Alias$")) pat = pat.data.constructor.args[0];
+                    const name: Str = switch (pat.data) {
+                        .name => |n| n,
+                        .constructor => |k| k.name,
+                        else => continue,
+                    };
+                    if (!eq(tagName(name) orelse continue, v.name)) continue;
+                    const args: []const m.Pattern = if (pat.data == .constructor) pat.data.constructor.args else &.{};
+                    for (args) |arg| {
+                        if (arg.data != .name or constructor(arg.data.name)) continue :matches;
+                    }
+                    covered = true;
+                }
+                if (covered) continue;
+                count += 1;
+                remaining = v;
+            }
+            if (count != 1 or remaining == null) continue;
+            try facts.wildcards.append(c.a, .{ .loc = last.pattern.loc, .type_name = data.decl.name, .constructor = remaining.?.name, .fields = remaining.?.fields.len });
+        }
+        for (functions) |f| {
+            if (c.lintSkip(f.mod) or f.decl.constant) continue;
+            var missing = f.decl.result == null;
+            for (f.decl.params) |p| missing = missing or p.ty == null;
+            if (!missing) continue;
+            var names: Spelling = .{ .c = c, .mod = f.mod };
+            try names.reserve(f.sig);
+            var params: List(LintFacts.Param) = .empty;
+            for (f.decl.params, 0..) |p, i| if (p.ty == null)
+                try params.append(c.a, .{ .loc = p.loc, .ty = try names.spell(f.sig.root().args[i], 0) });
+            const result = if (f.decl.result == null) try names.spell(f.sig.root().result(), 0) else null;
+            try facts.signatures.append(c.a, .{ .loc = f.decl.loc, .params = params.items, .result = result });
+        }
     }
 
     fn ty(c: *Check, name: Str, args: []const Ty) !Ty {
@@ -1101,6 +1211,68 @@ fn patternTag(p: m.Pattern) ?Str {
     };
 }
 
+fn lintGuarded(body: Expr) bool {
+    return body.data == .block and body.data.block.len > 0 and eq(body.data.block[0].binding orelse "", "guard$");
+}
+
+// Write an inferred type the way the function's own module can spell it.
+// Unannotated variables become fresh letters that avoid the rigid names.
+const Spelling = struct {
+    c: *Check,
+    mod: usize,
+    rigid: std.StringHashMapUnmanaged(void) = .empty,
+    vars: std.AutoHashMapUnmanaged(Ty, Str) = .empty,
+    next: u8 = 'a',
+
+    fn reserve(s: *Spelling, ty: Ty) !void {
+        const t = ty.root();
+        if (t.rigid) try s.rigid.put(s.c.a, t.name, {});
+        for (t.args) |arg| try s.reserve(arg);
+    }
+
+    fn spell(s: *Spelling, ty: Ty, depth: usize) Error!?Str {
+        if (depth > 16) return null;
+        const c = s.c;
+        const t = ty.root();
+        if (t.rigid) return t.name;
+        if (t.name.len == 0) {
+            if (s.vars.get(t)) |name| return name;
+            while (s.next <= 'z' and s.rigid.contains(&[_]u8{s.next})) s.next += 1;
+            if (s.next > 'z') return null;
+            const name = try c.a.dupe(u8, &[_]u8{s.next});
+            s.next += 1;
+            try s.vars.put(c.a, t, name);
+            return name;
+        }
+        var parts: List(Str) = .empty;
+        for (t.args) |arg| try parts.append(c.a, try s.spell(arg, depth + 1) orelse return null);
+        if (eq(t.name, "fn")) {
+            const args = try std.mem.join(c.a, ", ", parts.items[0 .. parts.items.len - 1]);
+            return try fmt(c.a, "fn({s}) -> {s}", .{ args, parts.items[parts.items.len - 1] });
+        }
+        const joined = try std.mem.join(c.a, ", ", parts.items);
+        if (tupleArity(t.name) != null) return try fmt(c.a, "#({s})", .{joined});
+        const name: Str = if (m.primitive(t.name) != null or eq(t.name, "Result") or (collection(t.name) != null and !eq(t.name, "Trie")))
+            t.name
+        else if (eq(t.name, "0:flint/bit_array.BitArray"))
+            "BitArray"
+        else if (std.mem.startsWith(u8, t.name, "0:")) blk: {
+            const dot = std.mem.findScalarLast(u8, t.name, '.') orelse return null;
+            const path = t.name[2..dot];
+            const local = t.name[dot + 1 ..];
+            if (eq(path, c.mods[s.mod].name)) break :blk local;
+            for (c.mods[s.mod].imports) |imp| {
+                if (!eq(imp.name, path)) continue;
+                for (imp.members) |item| if (item.is_type and eq(item.name, local)) break :blk item.alias;
+                if (imp.qualifier()) |q| break :blk try fmt(c.a, "{s}.{s}", .{ q, local });
+            }
+            return null;
+        } else return null;
+        if (parts.items.len == 0) return name;
+        return try fmt(c.a, "{s}({s})", .{ name, joined });
+    }
+};
+
 fn validGuard(e: Expr, constant: bool) bool {
     return switch (e.data) {
         .int, .float, .string, .name => true,
@@ -1697,8 +1869,10 @@ const Body = struct {
             },
             .block => |stmts| {
                 var last: ?Ty = null;
-                for (stmts) |s| {
+                for (stmts, 0..) |s, i| {
                     last = try b.expr(s.value);
+                    if (c.lint != null and s.binding == null and i + 1 < stmts.len)
+                        try c.lint_discards.append(c.a, .{ .f = b.f, .loc = s.loc, .value = s.value, .ty = last.? });
                     if (s.binding == null and s.value.data == .match) {
                         const x = s.value.data.match;
                         if (x.arms.len == 2 and x.arms[1].body.data == .call and eq(x.arms[1].body.data.call.name, "assert$") and
@@ -1726,6 +1900,7 @@ const Body = struct {
             },
             .match => |x| {
                 const t = try b.expr(x.value);
+                if (c.lint != null) try c.lint_matches.append(c.a, .{ .f = b.f, .match = e, .ty = t });
                 const result = try c.atom("");
                 var previous: []Binding = &.{};
                 var first: usize = 0;
@@ -2339,16 +2514,34 @@ fn describeType(a: A, buf: *List(u8), ty: Ty, depth: usize) !void {
 }
 
 pub fn analyze(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, focus: ?Str) ![]const m.Module {
-    return run(a, d, try @import("declarations.zig").resolve(a, d, modules), inferred, focus, null, null);
+    return run(a, d, try @import("declarations.zig").resolve(a, d, modules), inferred, focus, null, null, null);
 }
 
 pub fn lowerResolved(a: A, d: *m.Diagnostic, modules: []const m.Module) ![]const m.Module {
-    return run(a, d, modules, null, null, null, null);
+    return run(a, d, modules, null, null, null, null, null);
 }
 
-fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, focus: ?Str, editor: ?*Editor, reuse: ?[]const bool) ![]const m.Module {
+/// Lint facts come from inference, which visits each source body once
+/// regardless of how many callers or specializations later use it.
+pub fn lowerLint(a: A, d: *m.Diagnostic, modules: []const m.Module, facts: *LintFacts) ![]const m.Module {
+    return run(a, d, modules, null, null, null, null, facts);
+}
+
+pub const LintFacts = struct {
+    discarded: List(Discard) = .empty,
+    wildcards: List(Wildcard) = .empty,
+    signatures: List(Signature) = .empty,
+    // update names the standard library function, such as "dict.insert".
+    pub const Discard = struct { loc: Loc, result: bool, update: Str = "" };
+    pub const Wildcard = struct { loc: Loc, type_name: Str, constructor: Str, fields: usize };
+    // Spellings are null when the inferred type cannot be written in scope.
+    pub const Signature = struct { loc: Loc, params: []const Param, result: ?Str };
+    pub const Param = struct { loc: Loc, ty: ?Str };
+};
+
+fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, focus: ?Str, editor: ?*Editor, reuse: ?[]const bool, facts: ?*LintFacts) ![]const m.Module {
     std.debug.assert(focus == null or inferred != null);
-    var c = Check{ .a = a, .d = d, .mods = modules, .scopes = try a.alloc(Scope, modules.len), .inferred = inferred };
+    var c = Check{ .a = a, .d = d, .mods = modules, .scopes = try a.alloc(Scope, modules.len), .inferred = inferred, .lint = facts, .reuse = reuse };
     const out = try a.alloc(m.Module, modules.len + 1);
     var functions: List(*Function) = .empty;
     for (modules, c.scopes, 0..) |mod, *scope, i| {
@@ -2423,6 +2616,7 @@ fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, 
         if (f.decl.export_name != null and f.sig.generic())
             return d.fail(f.decl.loc, "C exports require a concrete signature", .{});
     }
+    if (c.lint) |collected| try c.lintFacts(collected, functions.items);
     if (inferred != null) return modules;
     // The process provides no type context for main's result (e.g. []).
     // Reserve the unmangled symbol before any typed caller requests it.
@@ -2503,8 +2697,52 @@ test "editor replays closure, data and generic demands after earlier callers cha
         for (files, &mods) |file, *mod| mod.* = try project.parseSource(a, &d, file.path, try a.dupe(u8, file.text));
         const reuse = try editor.unchanged(a, &mods, files);
         if (i != 0) try std.testing.expect(reuse.?[1] and editor.entries[1].plans[0] != null);
-        const warm = try editor.lowerChanged(a, &d, &mods, files, reuse);
+        const warm = try editor.lowerChanged(a, &d, &mods, files, reuse, null);
         try std.testing.expectEqualDeep(try lower(a, &d, &mods), warm);
+    }
+}
+
+test "warm lint facts match a cold check, including after a revert" {
+    var editor: Editor = .{};
+    defer editor.clear();
+    const project = @import("project.zig");
+    const lib = "pub fn noisy() -> Result(Int, Nil) { Ok(1) }";
+    const other = "import lib fn other(x) { lib.noisy() x } pub fn run() -> Int { other(1) }";
+    const before = "import lib pub fn main() -> Int { lib.noisy() 0 }";
+    const after = "import lib pub fn main() -> Int { lib.noisy() lib.noisy() 0 }";
+    const Seen = struct { path: Str, line: u32, column: u32 };
+    for ([_]Str{ before, after, before }, 0..) |source, i| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var d: m.Diagnostic = .{ .allocator = a };
+        const files: Files = &.{
+            .{ .path = "src/main.fl", .text = source },
+            .{ .path = "src/other.fl", .text = other },
+            .{ .path = "src/lib.fl", .text = lib },
+        };
+        var mods: [3]m.Module = undefined;
+        for (files, &mods) |file, *mod| mod.* = try project.parseSource(a, &d, file.path, try a.dupe(u8, file.text));
+        const reuse = if (editor.linted) try editor.unchanged(a, &mods, files) else null;
+        // The revert reuses main's facts from the saved generation too.
+        if (i != 0) try std.testing.expect(reuse.?[0] == (i == 2) and reuse.?[1]);
+        var warm: LintFacts = .{};
+        _ = try editor.lowerChanged(a, &d, &mods, files, reuse, &warm);
+        var cold: LintFacts = .{};
+        _ = try lowerLint(a, &d, &mods, &cold);
+        var sets: [2]List(Seen) = .{ .empty, .empty };
+        for ([_]*LintFacts{ &warm, &cold }, &sets) |facts, *set| {
+            for (facts.discarded.items) |x| try set.append(a, .{ .path = x.loc.path, .line = x.loc.line, .column = x.loc.column });
+            for (facts.signatures.items) |x| try set.append(a, .{ .path = x.loc.path, .line = x.loc.line, .column = 1000 + x.loc.column });
+            std.mem.sort(Seen, set.items, {}, struct {
+                fn less(_: void, x: Seen, y: Seen) bool {
+                    const o = std.mem.order(u8, x.path, y.path);
+                    return o == .lt or (o == .eq and x.column < y.column);
+                }
+            }.less);
+        }
+        try std.testing.expectEqual(@as(usize, if (i == 1) 4 else 3), sets[1].items.len);
+        try std.testing.expectEqualDeep(sets[1].items, sets[0].items);
     }
 }
 
@@ -2529,7 +2767,7 @@ test "changed inferred public result invalidates an unchanged caller" {
         for (files, &mods) |file, *mod| mod.* = try project.parseSource(a, &d, file.path, file.text);
         const reuse = try editor.unchanged(a, &mods, files);
         if (reuse) |mask| try std.testing.expect(!mask[0] and mask[2]);
-        const warm = try editor.lowerChanged(a, &d, &mods, files, reuse);
+        const warm = try editor.lowerChanged(a, &d, &mods, files, reuse, null);
         cache.begin(a);
         const core = try sema.lowerCached(a, &d, warm, &cache);
         try std.testing.expectEqualDeep(try sema.lower(a, &d, try lower(a, &d, &mods)), core);

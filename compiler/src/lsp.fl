@@ -16,6 +16,7 @@ import format
 import json
 import library
 import link
+import lint
 import lsp_query
 import navigation
 import refactor
@@ -131,7 +132,8 @@ fn frame(input: Input, wait: Bool) -> Input {
 }
 
 type Doc { Doc(String, String, Int, String) }
-type Project { Project(String, List(Doc), editor.Cache, List(String)) }
+// The last field memoizes lint findings per module between checks.
+type Project { Project(String, List(Doc), editor.Cache, List(String), lint.Memo) }
 type Revision { Current(navigation.Snapshot) Stale(navigation.Snapshot) }
 type Views { Views(Dict(String, Revision), List(navigation.File)) }
 type State { Fresh Running(Bool, Bool, Views) Shutdown }
@@ -143,7 +145,7 @@ fn related(state: State) -> Bool { case state { Running(_, enabled, _) -> enable
 fn invalidate(state: State, projects: List(Project)) -> State {
   case state {
     Running(watch, enabled, Views(old, lib)) -> {
-      let retained = list.fold(projects, dict.new(), fn(acc, p) { case p { Project(root, _, _, _) -> case dict.get(old, root) {
+      let retained = list.fold(projects, dict.new(), fn(acc, p) { case p { Project(root, _, _, _, _) -> case dict.get(old, root) {
         Ok(Current(s)) -> dict.insert(acc, root, Stale(s))
         Ok(prev) -> dict.insert(acc, root, prev)
         _ -> acc
@@ -174,7 +176,7 @@ fn publish(root: String, docs: List(Doc), file: String, errors: String) -> Nil {
 }
 
 fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
-  case project { Project(root, docs, cache, _) -> {
+  case project { Project(root, docs, cache, _, _) -> {
     case docs {
       [] -> editor.closed()
       _ -> {
@@ -188,33 +190,78 @@ fn begin(project: Project, stdlib: List(syntax.Module)) -> editor.Progress {
   } }
 }
 
-fn warnings(root: String, docs: List(Doc), cache: editor.Cache) -> List(String) {
+// src/lsp.zig: the same lint IDs and ranges as `front lint`, with the
+// unsaved manifest's [lint] policy. Invalid settings report on flint.toml.
+fn lint_items(root: String, docs: List(Doc), cache: editor.Cache, memo: lint.Memo, checked: Bool) -> #(lint.Memo, List(#(String, String))) {
+  let manifest = case find(docs, "flint.toml") {
+    Ok(Doc(_, _, _, text)) -> text
+    Error(_) -> case fs.read(path.join(root, "flint.toml")) { Ok(data) -> result.unwrap(bytes.to_string(data), "") Error(_) -> "" }
+  }
+  let #(policy, config) = case result.try(resolve.lint_settings(manifest), lint.from_manifest) {
+    Ok(p) -> #(p, [])
+    Error(raw) -> {
+      let #(_, line, col, text) = diagnostics.parse(raw)
+      let #(message, hint, _) = diagnostics.split_metadata(text, "flint.toml")
+      let entry = diagnostics.resolve_entry(diagnostics.Entry("invalid_lint_config", "", diagnostics.ErrorSeverity, "flint.toml", line, col, 0, message, hint, [], False))
+      #(lint.defaults(), [#("flint.toml", join(["{\"source\":\"flint\",\"severity\":1,\"code\":\"invalid_lint_config\",\"range\":", diagnostics.lsp_range(manifest, line, col, 0),
+        ",\"message\":", json.quote(diagnostics.lsp_message(entry)), "}"]))])
+    }
+  }
+  let modules = list.map(editor.checked_documents(cache), fn(d) { let editor.Document(_, _, m) = d m })
+  let files = editor.sources(cache)
+  // Like the CLI, run syntax rules after type errors, but only on a resolved project.
+  let resolved = checked || (list.length(modules) == list.length(files) &&
+    result.is_ok(result.try(resolve.manifest(manifest), fn(config) { resolve.check(modules, config) })))
+  case resolved {
+    False -> #(lint.memo(), config)
+    True -> {
+      let #(next, all) = lint.incremental(memo, manifest, modules, fn(ids) { editor.checked_functions(cache, ids) }, files, checked)
+      #(next, list.append(config, list.filter_map(lint.finish(policy, all), fn(f) {
+        use data <- result.map(lint.path_text(files, f.path))
+        let entry = diagnostics.Entry(f.id, "", diagnostics.WarningSeverity, f.path, f.line, f.column, 0, f.message, f.hint, [], False)
+        #(f.path, lint.lsp_diagnostic(f, data, json.quote(diagnostics.lsp_message(entry))))
+      })))
+    }
+  }
+}
+
+fn warnings(root: String, docs: List(Doc), cache: editor.Cache, lints: List(#(String, String))) -> List(String) {
   let files = editor.checked_documents(cache)
   let notices = navigation.deprecations(list.map(files, fn(f) { case f { editor.Document(_, _, m) -> m } }))
-  list.fold(files, [], fn(acc, f) { case f { editor.Document(file, text, m) -> case navigation.warnings(notices, m) {
-    [] -> acc
+  let notes = list.flat_map(files, fn(f) { case f { editor.Document(file, text, m) -> case navigation.warnings(notices, m) {
+    [] -> []
     items -> {
       let layout = spans.read(text)
-      let messages = list.map(items, fn(item) { case item {
+      list.map(items, fn(item) { case item {
         navigation.Warning(at, name, message) -> {
           let range = lsp_query.range(spans.name(layout, at, name))
           let deprecated = name != "todo"
           let diagnostics.Info(code, _, _) = diagnostics.classify(message, diagnostics.WarningSeverity, deprecated)
           let tags = case deprecated { False -> "" True -> "\"tags\":[2]," }
-          join(["{\"source\":\"flint\",\"severity\":2,\"code\":", json.quote(code), ",", tags, "\"range\":", range, ",\"message\":", json.quote(message), "}"])
+          #(file, join(["{\"source\":\"flint\",\"severity\":2,\"code\":", json.quote(code), ",", tags, "\"range\":", range, ",\"message\":", json.quote(message), "}"]))
         }
       } })
-      publish(root, docs, file, lsp_query.separated(messages, ","))
-      [file, ..acc]
     }
   } } })
+  publish_items(root, docs, list.append(notes, lints))
+}
+
+// One publication per file, in the order the items name them.
+fn publish_items(root: String, docs: List(Doc), items: List(#(String, String))) -> List(String) {
+  let names = list.unique(list.map(items, fn(item) { let #(name, _) = item name }))
+  list.each(names, fn(name) {
+    publish(root, docs, name, lsp_query.separated(list.filter_map(items, fn(item) { let #(n, text) = item case n == name { True -> Ok(text) False -> Error(Nil) } }), ","))
+  })
+  names
 }
 
 fn finish(project: Project, changed: String, report: editor.Report, enabled: Bool) -> Project {
-  case project { Project(root, docs, _, previous) -> {
+  case project { Project(root, docs, _, previous, memo) -> {
     case report { editor.Report(next, outcome) -> {
+      let checked = case outcome { Ok(_) -> True Error(_) -> False }
+      let #(linted, lints) = lint_items(root, docs, next, memo, checked)
       let current = case outcome {
-        Ok(_) -> warnings(root, docs, next)
+        Ok(_) -> warnings(root, docs, next, lints)
         Error(editor.Issue(file, text, line, col, reason)) -> {
           let #(clean, hint, note_labels) = diagnostics.split_metadata(diagnostics.strip_prefix(reason), file)
           let extra = case enabled {
@@ -239,9 +286,10 @@ fn finish(project: Project, changed: String, report: editor.Report, enabled: Boo
           let entry = diagnostics.resolve_entry(diagnostics.Entry("", "", diagnostics.ErrorSeverity, file, line, col, 0, clean, hint, [], False))
           let diagnostics.Entry(code, _, _, _, _, _, _, _, _, _, _) = entry
           let range = diagnostics.lsp_range(text, line, col, 0)
-          publish(root, docs, file, join(["{\"source\":\"flint\",\"severity\":1,\"code\":", json.quote(code), ",\"range\":", range,
-            ",\"message\":", json.quote(diagnostics.lsp_message(entry)), extra, "}"]))
-          [file]
+          let error = join(["{\"source\":\"flint\",\"severity\":1,\"code\":", json.quote(code), ",\"range\":", range,
+            ",\"message\":", json.quote(diagnostics.lsp_message(entry)), extra, "}"])
+          // As in src/lsp.zig, syntax lint findings still publish.
+          publish_items(root, docs, [#(file, error), ..lints])
         }
       }
       let stale = list.filter(previous, fn(file) { file != changed })
@@ -251,7 +299,7 @@ fn finish(project: Project, changed: String, report: editor.Report, enabled: Boo
           False -> publish(root, docs, file, "")
         }
       })
-      Project(root, docs, next, current)
+      Project(root, docs, next, current, linted)
     } }
   } }
 }
@@ -301,7 +349,7 @@ fn edit(method: String, params: json.Value, file: String, uri: String, docs: Lis
 }
 
 fn discover(dir: String, projects: List(Project)) -> Result(String, Nil) {
-  let known = list.fold(projects, False, fn(acc, p) { case p { Project(root, _, _, _) -> case root == dir { True -> True False -> acc } } })
+  let known = list.fold(projects, False, fn(acc, p) { case p { Project(root, _, _, _, _) -> case root == dir { True -> True False -> acc } } })
   case known {
     True -> Ok(dir)
     False -> case fs.read_limit(path.join(dir, "flint.toml"), 1048576) {
@@ -357,7 +405,7 @@ type Checked { Checked(Project, Input) }
 // Leave a superseding edit for normal dispatch. Keep the accepted documents
 // and the last published cache, dropping only the obsolete continuation.
 fn drive(project: Project, file: String, uri: String, prior: Input, progress: editor.Progress, enabled: Bool) -> Checked {
-  case project { Project(_, docs, _, _) -> {
+  case project { Project(_, docs, _, _, _) -> {
     let pending = case uri {
       "" -> Error(prior)
       _ -> pending_edit(file, uri, docs, prior)
@@ -383,19 +431,19 @@ fn update(method: String, params: json.Value, projects: List(Project), stdlib: L
     "flint.toml" -> Ok(Nil)
     _ -> case resolve.valid_source_path(file) { True -> Ok(Nil) False -> Error(Nil) }
   })
-  let project = list.fold(projects, Project(root, [], editor.empty(), []), fn(acc, p) {
-    case p { Project(dir, _, _, _) -> case dir == root { True -> p False -> acc } }
+  let project = list.fold(projects, Project(root, [], editor.empty(), [], lint.memo()), fn(acc, p) {
+    case p { Project(dir, _, _, _, _) -> case dir == root { True -> p False -> acc } }
   })
-  case project { Project(_, docs, cache, previous) -> {
+  case project { Project(_, docs, cache, previous, memo) -> {
     use first <- result.try(edit(method, params, file, uri, docs))
     let batch = case method {
       "textDocument/didChange" -> drain(file, uri, first)
       _ -> Batch(first, start_frame())
     }
     case batch { Batch(changed, input) -> {
-      let current = Project(root, changed, cache, previous)
+      let current = Project(root, changed, cache, previous, memo)
       let poll = case find(changed, file) { Ok(_) -> uri Error(_) -> "" }
-      let other = list.fold(projects, [], fn(acc, p) { case p { Project(dir, _, _, _) -> case dir == root {
+      let other = list.fold(projects, [], fn(acc, p) { case p { Project(dir, _, _, _, _) -> case dir == root {
         True -> acc False -> [p, ..acc]
       } } })
       case drive(current, file, poll, input, begin(current, stdlib), enabled) {
@@ -414,9 +462,26 @@ fn reject(id: String, code: Int, reason: String) -> Nil {
 fn buffer(projects: List(Project), params: json.Value, missing: String, answer: fn(String, String, editor.Cache) -> String) -> String {
   case editor_path.decode(document_uri(params)) {
     Error(_) -> missing
-    Ok(target) -> list.fold(projects, missing, fn(previous, p) { case p { Project(root, docs, cache, _) ->
+    Ok(target) -> list.fold(projects, missing, fn(previous, p) { case p { Project(root, docs, cache, _, _) ->
       list.fold(docs, previous, fn(acc, d) { case d { Doc(file, _, _, text) -> case path.join(root, file) == target {
         True -> answer(file, text, cache)
+        False -> acc
+      } } })
+    } })
+  }
+}
+
+// The buffer's version and its lint fixes. Typed fixes need the last
+// completed check to have succeeded, because only that updates them.
+fn lint_fixes(projects: List(Project), params: json.Value) -> #(Int, List(lint.Finding)) {
+  case editor_path.decode(document_uri(params)) {
+    Error(_) -> #(0, [])
+    Ok(target) -> list.fold(projects, #(0, []), fn(previous, p) { case p { Project(root, docs, cache, _, memo) ->
+      list.fold(docs, previous, fn(acc, d) { case d { Doc(file, _, version, text) -> case path.join(root, file) == target {
+        True -> {
+          let editor.Stats(_, ok, _, _, _) = editor.stats(cache)
+          #(version, lint.memo_fixes(memo, file, bytes.from_string(text), ok))
+        }
         False -> acc
       } } })
     } })
@@ -474,14 +539,14 @@ fn navigate(views: Views, method: String, params: json.Value, id: String, projec
   let workspace = method == "workspace/symbol"
   // A nested project's src directory can also lie under an outer src.
   // Only the nearest open root owns the document's unsaved changes.
-  let nearest = list.fold(projects, "", fn(best, p) { case p { Project(root, _, _, _) ->
+  let nearest = list.fold(projects, "", fn(best, p) { case p { Project(root, _, _, _, _) ->
     case string.byte_length(root) > string.byte_length(best) {
       False -> best
       True -> case string.starts_with(absolute, path.join(root, "src/")) { True -> root False -> best }
     }
   } })
   case views { Views(old, lib) -> {
-    let selected = list.fold(projects, Selection(old, []), fn(acc, p) { case p { Project(root, _, cache, _) -> {
+    let selected = list.fold(projects, Selection(old, []), fn(acc, p) { case p { Project(root, _, cache, _, _) -> {
       case case workspace { True -> True False -> root == nearest } {
         False -> acc
         True -> case acc { Selection(roots, files) -> {
@@ -504,9 +569,12 @@ fn navigate(views: Views, method: String, params: json.Value, id: String, projec
     } } })
     case selected { Selection(roots, files) -> {
       let answer = fn(extra) { case method {
-        "textDocument/codeAction" -> buffer(projects, params, "[]", fn(file, text, cache) {
-          refactor.collect(files, cache, editor_path.encode(absolute), file, text, params, stdlib)
-        })
+        "textDocument/codeAction" -> {
+          let fixes = lint_fixes(projects, params)
+          buffer(projects, params, "[]", fn(file, text, cache) {
+            refactor.collect(files, cache, editor_path.encode(absolute), file, text, params, stdlib, fixes)
+          })
+        }
         _ -> lsp_query.answer(list.fold(files, extra, fn(a, f) { [f, ..a] }), method, params, absolute)
       } }
       // Workspace symbols exclude the library. Searches need it up front;

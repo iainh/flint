@@ -23,6 +23,7 @@ pub const coverage = struct {
     pub const findWitnesses = sema.findWitnesses;
 };
 pub const navigation = @import("navigation.zig");
+pub const lint = @import("lint.zig");
 pub const format = @import("format.zig").format;
 pub const parseSource = project.parseSource;
 pub const validSourcePath = project.validSourcePath;
@@ -104,6 +105,8 @@ pub const Session = struct {
     on_warning: ?struct { context: *anyopaque, emit: *const fn (*anyopaque, Warning, Snapshot) void } = null,
     c_options: c_recipe.Options = .{},
     verbose: bool = false,
+    // Check requests also collect lint findings here (flint lint, editors).
+    lint: ?*lint.Collector = null,
     // The environment's toolchain is read once per session.
     c_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     c_toolchain: ?c_recipe.Toolchain = null,
@@ -267,6 +270,12 @@ pub const Session = struct {
             if (report.check_ns == 0) report.check_ns = now(io) - start;
         }
         const snapshot = try disk.withOverlay(a, edit);
+        if (self.lint) |l| {
+            l.reset();
+            const files = try a.alloc(lint.File, snapshot.files.len);
+            for (snapshot.files, files) |f, *out| out.* = .{ .path = f.path, .text = f.text };
+            l.files = files;
+        }
         const manifest = try project.parseManifest(d, snapshot.manifest);
         const target = self.cache.target;
         if (target == .aarch64_linux_musl) for (manifest.libraries) |lib| {
@@ -274,6 +283,7 @@ pub const Session = struct {
         };
         const name = manifest.name;
         const sources = try snapshot.resolve(a, io, d, &self.syntax, manifest.libraries);
+        if (self.lint) |l| try l.collectSyntax(a, sources);
         try self.checkpoint();
         timer.next(&report.import_ns);
         const tools = try self.toolchain(d);
@@ -292,13 +302,16 @@ pub const Session = struct {
         // Imported C signatures and library permit policy are not determined
         // by the source graph. Keep those requests on the full path.
         const incremental = self.editor and self.cache_checks and !self.library and libs.len == 0;
-        const reuse = if (incremental) try self.frontend.unchanged(a, bindings.modules, snapshot.files) else null;
+        // Lint reuses a module's facts only from a generation that collected them.
+        const reuse = if (incremental and (self.lint == null or self.frontend.linted)) try self.frontend.unchanged(a, bindings.modules, snapshot.files) else null;
         if (bindings.tasks) try @import("task_rights.zig").check(a, d, bindings.modules);
         if (!self.library) try @import("contracts.zig").checkChanged(a, d, bindings.modules, null, reuse);
         try self.checkpoint();
         timer.next(&report.specialize_ns);
         const modules = if (incremental)
-            try self.frontend.lowerChanged(a, d, bindings.modules, snapshot.files, reuse)
+            try self.frontend.lowerChanged(a, d, bindings.modules, snapshot.files, reuse, if (self.lint) |l| &l.facts else null)
+        else if (self.lint) |l|
+            try specialize.lowerLint(a, d, bindings.modules, &l.facts)
         else
             try specialize.lowerResolved(a, d, bindings.modules);
         // Only the export ABI comes from specialization. Check the original
@@ -313,6 +326,7 @@ pub const Session = struct {
         if (cmd == .check or cmd == .interpret or cmd == .core) try ir.verify(a, core);
         const api = if (self.library) try exports.generate(d, name, modules, core) else null;
         report.functions = core.functions.len;
+        if (self.lint) |l| l.checked = true;
         if (cmd == .check) return;
         timer.next(&report.ownership_ns);
         report.check_ns = timer.since - start;
@@ -549,6 +563,7 @@ test {
     _ = @import("parser.zig");
     _ = sema;
     _ = navigation;
+    _ = lint;
     _ = ir;
     _ = native;
     _ = llvm;

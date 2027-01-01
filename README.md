@@ -19,6 +19,8 @@ Expect `Hello, world!`. `flint check` checks the project without linking or writ
 
 Run `flint fmt` from the project root to format `.fl` files under `src/`. It keeps comments and string literals, uses two spaces per indentation level and prints each changed path. A syntax error stops the command before it writes any files. For CI, `flint fmt --check` lists files that need formatting and exits with status 1 without changing them. The compiler written in Flint supports `front --fmt` and `front --fmt --check`.
 
+Run `flint lint` to find likely mistakes that `flint check` accepts, such as ignoring a `Result`. Warnings exit with status 0. Use `flint lint --deny warnings` to fail CI on warnings. Run `flint lint --fix` to remove unused imports or `flint lint --warn missing_annotation --fix` to add inferred types as well. Both language servers offer the same fixes. See the [lint rules](LINT.md) for examples and `[lint]` settings in `flint.toml`.
+
 `flint new` requires a new directory. In an existing directory, run `flint init` or pass a path to `flint init`. It preserves existing sources and refuses to replace `flint.toml`. If both `src/main.fl` and `src/api.fl` exist, choose `--bin` or `--lib` explicitly. Both commands take the project name from the directory unless you pass `--name`. They ignore `build/` and initialize Git unless already inside a repository. Use `--vcs none` to skip Git or `--vcs git` to request a repository explicitly.
 
 For a C library, run `flint new maths --lib`. In `maths`, run `flint check --lib` and `flint build --lib --header`. The sample exports `flint_add` in `build/maths.h`. See [calling Flint from C](#call-c-or-export-a-library).
@@ -487,7 +489,7 @@ Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(
 
 ## Compile a project with the compiler written in Flint
 
-The [compiler written in Flint](compiler/src/main.fl) is called `front`. The default `flint` command still uses Zig. You can use the same project commands with `front`, including `new`, `init`, `fmt`, `check`, `build`, `run`, `clean`, `watch`, `editor`, `lsp` and `interpret`. Native builds support task scopes, fallible task maps, C imports and exported libraries. `front build --lib --header` produces a static archive, a shared library and a C header.
+The [compiler written in Flint](compiler/src/main.fl) is called `front`. The default `flint` command still uses Zig. You can use the same project commands with `front`, including `new`, `init`, `fmt`, `check`, `lint`, `build`, `run`, `clean`, `watch`, `editor`, `lsp` and `interpret`. Native builds support task scopes, fallible task maps, C imports and exported libraries. `front build --lib --header` produces a static archive, a shared library and a C header.
 
 `front build` caches checked modules and individual LLVM functions under `build/.flint-cache`. `front build --release` reuses checked modules but optimizes the program as a whole. `front build --timings` reports the declarations checked and functions generated. They can differ because LLVM only needs reachable standard library bodies and calls runtime intrinsics directly. `front clean` and `flint clean` both recognize these cache files.
 

@@ -84,9 +84,13 @@ const Project = struct {
     scope: flint.navigation.Scope = .workspace,
     focus: ?Str = null,
     storage: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    // Lint edits from the last completed check, for code actions.
+    fixes: std.ArrayList(LintFix) = .empty,
+    fix_storage: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
 
     fn deinit(p: *Project) void {
         p.storage.deinit();
+        p.fix_storage.deinit();
         if (p.manifest) |text| heap.free(text);
         var it = p.docs.iterator();
         while (it.next()) |entry| {
@@ -144,6 +148,10 @@ const Project = struct {
 
     fn check(p: *Project, a: Allocator, w: *Writer, root: Str, changed: ?Str) !void {
         p.navigation = null;
+        // Until this check completes, no version has current fixes.
+        p.fixes = .empty;
+        _ = p.fix_storage.reset(.retain_capacity);
+        var fixes: std.ArrayList(LintFix) = .empty;
         _ = p.storage.reset(.free_all);
         if (p.manifest) |text| heap.free(text);
         p.manifest = null;
@@ -161,11 +169,69 @@ const Project = struct {
                     if (eql(u8, file.path, "src/main.fl")) main = true;
                 }
                 p.session.library = api and !main;
+                // Lint settings come from the (possibly unsaved) manifest.
+                // Invalid settings fall back to the defaults and report there.
+                var lint_d = flint.Diagnostic{ .allocator = a };
+                var config_error: ?Diagnostic = null;
+                const policy = if (flint.parseManifest(&lint_d, current.manifest)) |manifest|
+                    flint.lint.Policy.fromManifest(&lint_d, manifest.lint) catch blk: {
+                        const loc = lint_d.location.?;
+                        config_error = try diagnostic(a, current.manifest, loc.line, loc.column, 0, .{ .code = lint_d.code, .message = lint_d.reason, .hint = lint_d.hint });
+                        break :blk flint.lint.Policy{};
+                    }
+                else |_|
+                    flint.lint.Policy{};
+                var collector = flint.lint.Collector{ .policy = policy };
+                p.session.lint = &collector;
+                defer p.session.lint = null;
                 const result = p.session.compile(a, current, .check, .{}) catch |err| switch (err) {
                     error.Superseded => return,
                     else => return err,
                 };
                 stats.ok = result.ok;
+                if (config_error) |item| {
+                    const group = try groups.getOrPutValue(a, "flint.toml", .empty);
+                    try group.value_ptr.append(a, item);
+                }
+                for (try collector.finish(a)) |finding| {
+                    for (current.files) |file| {
+                        if (!eql(u8, file.path, finding.path)) continue;
+                        var note = try diagnostic(a, file.text, finding.line, finding.column, 0, .{
+                            .code = @tagName(finding.id),
+                            .severity = if (finding.level == .deny) .@"error" else .warning,
+                            .message = finding.message,
+                            .hint = finding.hint,
+                        });
+                        note.range.end = tokenRange(file.text, finding.end_line, finding.end_column, 0).start;
+                        note.source = "flint lint";
+                        const group = try groups.getOrPutValue(a, file.path, .empty);
+                        try group.value_ptr.append(a, note);
+                        break;
+                    }
+                }
+                // Actions offer fixes for rules the policy allows too, such
+                // as inferred annotations, with the same edits as --fix.
+                var every = collector;
+                every.policy = .{ .levels = @splat(.warn) };
+                for (try every.finish(a)) |finding| {
+                    const edit = finding.fix orelse continue;
+                    const doc = p.docs.get(finding.path) orelse continue;
+                    const text = for (current.files) |file| {
+                        if (eql(u8, file.path, finding.path)) break file.text;
+                    } else continue;
+                    const first = tokenRange(text, finding.line, finding.column, 0).start;
+                    const end = tokenRange(text, finding.end_line, finding.end_column, 0).start;
+                    const from = flint.lint.utf16At(text, edit.start);
+                    const to = flint.lint.utf16At(text, edit.end);
+                    try fixes.append(a, .{
+                        .id = finding.id,
+                        .version = doc.version,
+                        .path = finding.path,
+                        .range = .{ .start = first, .end = end },
+                        .edit = .{ .range = .{ .start = .{ .line = from.line, .character = from.character }, .end = .{ .line = to.line, .character = to.character } }, .newText = edit.text },
+                        .name = if (finding.id == .unused_import) importName(text[edit.start..edit.end]) else "",
+                    });
+                }
                 for (result.warnings) |warning| {
                     const loc = warning.loc;
                     for (current.files) |file| {
@@ -226,6 +292,15 @@ const Project = struct {
         // Errors can leave a phase early. Check again before changing the
         // client's diagnostics or our record of the last published error.
         if (p.session.cancellation) |c| if (c.poll(c.context)) return;
+        p.fixes = .empty;
+        const keep = p.fix_storage.allocator();
+        for (fixes.items) |fix| {
+            var owned = fix;
+            owned.path = try keep.dupe(u8, fix.path);
+            owned.name = try keep.dupe(u8, fix.name);
+            owned.edit.newText = try keep.dupe(u8, fix.edit.newText);
+            try p.fixes.append(keep, owned);
+        }
         stats.elapsedNs = @intCast(start.durationTo(std.Io.Timestamp.now(p.session.io, .awake)).toNanoseconds());
         p.stats = stats;
         // Publication replaces all diagnostics for a file, including warnings
@@ -247,6 +322,17 @@ const Project = struct {
         if (changed) |name| if (!groups.contains(name)) try p.publish(a, w, root, name, &.{});
     }
 };
+
+const refactor = @import("refactor.zig");
+const LintFix = refactor.LintFix;
+
+// The module named by a removed `import` line.
+fn importName(line: Str) Str {
+    var rest = std.mem.trim(u8, line, " \t\r\n");
+    if (std.mem.startsWith(u8, rest, "import")) rest = std.mem.trimStart(u8, rest["import".len..], " \t");
+    const end = std.mem.findAny(u8, rest, " \t.{") orelse rest.len;
+    return rest[0..end];
+}
 
 const Projects = std.StringHashMapUnmanaged(Project);
 const Action = enum { didOpen, didChange, didSave, didClose };
@@ -387,7 +473,11 @@ fn codeActions(a: Allocator, projects: *Projects, raw: Value) ![]const actions.A
         const name = relative[4 .. relative.len - 3];
         const idx = project.index(root, a, name, .actions) catch return &.{};
         const file = idx.files.get(name) orelse return &.{};
-        return @import("refactor.zig").collect(a, idx, file, params.range, params.context.only);
+        // Fixes from an older version would edit the wrong text.
+        const version = project.docs.get(relative).?.version;
+        var fixes: std.ArrayList(LintFix) = .empty;
+        for (project.fixes.items) |fix| if (fix.version == version and eql(u8, fix.path, relative)) try fixes.append(a, fix);
+        return refactor.collect(a, idx, file, params.range, params.context.only, fixes.items);
     }
     return &.{};
 }

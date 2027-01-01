@@ -1,0 +1,1016 @@
+// src/lint.zig: the same rules, IDs, levels, messages and ranges. Syntax
+// rules read parsed project modules. Typed rules pair statement locations
+// from the syntax tree with the checked Core at the same locations, because
+// Core no longer distinguishes a discarded statement from `let _ =`.
+import core
+import flint/bytes
+import flint/dict
+import flint/int
+import flint/list
+import flint/order
+import flint/result
+import flint/set
+import flint/string
+import source
+import syntax
+
+pub type Level { Allow Warn Deny }
+pub type Fix { NoFix Edit(start: Int, end: Int, text: String) }
+pub type Finding {
+  Finding(id: String, level: Level, path: String, line: Int, column: Int, end_line: Int, end_column: Int, message: String, hint: String, fix: Fix)
+}
+pub type Rule { Rule(id: String, group: String, default: Level, title: String) }
+
+pub fn rules() -> List(Rule) {
+  [
+    Rule("discarded_result", "correctness", Warn, "DISCARDED RESULT"),
+    Rule("discarded_update", "correctness", Warn, "DISCARDED UPDATE"),
+    Rule("unused_import", "unused", Warn, "UNUSED IMPORT"),
+    Rule("wildcard_variant", "pedantic", Allow, "WILDCARD VARIANT"),
+    Rule("missing_annotation", "pedantic", Allow, "MISSING ANNOTATION"),
+    Rule("unqualified_value_import", "pedantic", Allow, "UNQUALIFIED IMPORT"),
+  ]
+}
+
+pub fn title(id: String) -> String {
+  case list.find(rules(), fn(r) { r.id == id }) { Ok(r) -> r.title Error(_) -> "WARNING" }
+}
+
+pub type Policy { Policy(List(#(String, Level))) }
+
+pub fn defaults() -> Policy { Policy(list.map(rules(), fn(r) { #(r.id, r.default) })) }
+
+pub fn parse_level(text: String) -> Result(Level, Nil) {
+  case text { "allow" -> Ok(Allow) "warn" -> Ok(Warn) "deny" -> Ok(Deny) _ -> Error(Nil) }
+}
+
+pub fn level(policy: Policy, id: String) -> Level {
+  let Policy(levels) = policy
+  case list.key_find(levels, id) { Ok(l) -> l Error(_) -> Allow }
+}
+
+fn is_group(name: String) -> Bool {
+  case name { "warnings" | "correctness" | "unused" | "pedantic" -> True _ -> False }
+}
+
+/// `warnings` changes every rule that currently warns, so `--deny warnings`
+/// never enables an allowed rule.
+pub fn set_level(policy: Policy, name: String, to: Level) -> Result(Policy, Nil) {
+  let Policy(levels) = policy
+  case name {
+    "warnings" -> Ok(Policy(list.map(levels, fn(p) { case p { #(id, Warn) -> #(id, to) _ -> p } })))
+    _ -> {
+      let hit = list.filter_map(rules(), fn(r) { case r.group == name || r.id == name { True -> Ok(r.id) False -> Error(Nil) } })
+      case hit {
+        [] -> Error(Nil)
+        _ -> Ok(Policy(list.map(levels, fn(p) { let #(id, _) = p case list.contains(hit, id) { True -> #(id, to) False -> p } })))
+      }
+    }
+  }
+}
+
+pub fn known() -> String {
+  let names = list.append(["correctness", "unused", "pedantic", "warnings"], list.map(rules(), fn(r) { r.id }))
+  "Known groups and rules: " <> string.join(names, ", ") <> "."
+}
+
+/// Defaults, then manifest groups, then manifest rules.
+pub fn from_manifest(settings: List(#(Int, String, String))) -> Result(Policy, String) {
+  let ordered = list.append(list.filter(settings, fn(s) { let #(_, key, _) = s is_group(key) }), list.filter(settings, fn(s) { let #(_, key, _) = s !is_group(key) }))
+  list.try_fold(ordered, defaults(), fn(policy, s) {
+    let #(line, key, value) = s
+    let at = "flint.toml:" <> int.to_string(line) <> ":1: "
+    case parse_level(value) {
+      Error(_) -> Error(syntax.with_hint(at <> "invalid lint level '" <> value <> "' for '" <> key <> "'", "Use \"allow\", \"warn\" or \"deny\"."))
+      Ok(to) -> case set_level(policy, key, to) {
+        Ok(next) -> Ok(next)
+        Error(_) -> Error(syntax.with_hint(at <> "unknown lint rule or group '" <> key <> "'", known()))
+      }
+    }
+  })
+}
+
+// Source positions: 1-based lines and Unicode scalar columns, as the lexer
+// counts them, mapped to byte offsets in the file.
+fn width(b: Int) -> Int {
+  case b < 128 { True -> 1 False -> case b < 224 { True -> 2 False -> case b < 240 { True -> 3 False -> 4 } } }
+}
+
+fn line_offset(data: bytes.Bytes, i: Int, line: Int) -> Int {
+  case line <= 1 {
+    True -> i
+    False -> case bytes.get_or(data, i, -1) {
+      -1 -> -1
+      10 -> line_offset(data, i + 1, line - 1)
+      _ -> line_offset(data, i + 1, line)
+    }
+  }
+}
+
+fn column_offset(data: bytes.Bytes, i: Int, column: Int) -> Int {
+  case column <= 1 {
+    True -> i
+    False -> case bytes.get_or(data, i, -1) {
+      -1 | 10 -> -1
+      b -> column_offset(data, i + width(b), column - 1)
+    }
+  }
+}
+
+pub fn offset_of(data: bytes.Bytes, line: Int, column: Int) -> Int {
+  case line_offset(data, 0, line) { -1 -> -1 start -> column_offset(data, start, column) }
+}
+
+pub fn position_of(data: bytes.Bytes, offset: Int) -> #(Int, Int) { position_from(data, 0, offset, 1, 1) }
+
+fn position_from(data: bytes.Bytes, i: Int, offset: Int, line: Int, column: Int) -> #(Int, Int) {
+  case i >= offset {
+    True -> #(line, column)
+    False -> case bytes.get_or(data, i, -1) {
+      -1 -> #(line, column)
+      10 -> position_from(data, i + 1, offset, line + 1, 1)
+      b -> position_from(data, i + width(b), offset, line, column + 1)
+    }
+  }
+}
+
+fn word(b: Int) -> Bool {
+  { b >= 48 && b <= 57 } || { b >= 65 && b <= 90 } || { b >= 97 && b <= 122 } || b == 95
+}
+
+fn ident_end(data: bytes.Bytes, start: Int) -> Int {
+  let end = skip_word(data, start)
+  case end == start { True -> int.min(start + 1, bytes.length(data)) False -> end }
+}
+
+fn skip_word(data: bytes.Bytes, i: Int) -> Int {
+  case word(bytes.get_or(data, i, -1)) { True -> skip_word(data, i + 1) False -> i }
+}
+
+fn skip_string(data: bytes.Bytes, i: Int) -> Int {
+  case bytes.get_or(data, i, -1) {
+    -1 -> i
+    34 -> i + 1
+    92 -> skip_string(data, i + 2)
+    _ -> skip_string(data, i + 1)
+  }
+}
+
+fn skip_blank(data: bytes.Bytes, i: Int) -> Int {
+  case bytes.get_or(data, i, -1) { 32 | 9 | 13 -> skip_blank(data, i + 1) _ -> i }
+}
+
+fn skip_line(data: bytes.Bytes, i: Int) -> Int {
+  case bytes.get_or(data, i, -1) { -1 | 10 -> i _ -> skip_line(data, i + 1) }
+}
+
+fn closer(b: Int) -> Bool { b == 41 || b == 93 || b == 125 || b == 34 }
+fn operand(b: Int) -> Bool { word(b) || b == 34 || b == 35 || b == 91 }
+
+/// End of the expression statement at `start`: a newline outside brackets
+/// that doesn't continue a pipeline, the enclosing block's closing brace, or
+/// another operand after a completed call on the same line.
+pub fn expr_end(data: bytes.Bytes, start: Int) -> Int { scan_end(data, start, start, 0, start) }
+
+fn scan_end(data: bytes.Bytes, start: Int, i: Int, depth: Int, end: Int) -> Int {
+  let comment = bytes.get_or(data, i, -1) == 47 && bytes.get_or(data, i + 1, -1) == 47
+  case bytes.get_or(data, i, -1) {
+    -1 -> end
+    34 -> { let next = skip_string(data, i + 1) scan_end(data, start, next, depth, next) }
+    _ if comment -> scan_end(data, start, skip_line(data, i), depth, end)
+    10 -> case depth == 0 {
+      True -> {
+        let next = skip_blank(data, i + 1)
+        case bytes.get_or(data, next, -1) == 124 && bytes.get_or(data, next + 1, -1) == 62 {
+          True -> scan_end(data, start, i + 1, depth, end)
+          False -> end
+        }
+      }
+      False -> scan_end(data, start, i + 1, depth, end)
+    }
+    b -> {
+      let stop = case b == 32 || b == 9 {
+        True -> depth == 0 && end > start && closer(bytes.get_or(data, end - 1, -1)) && operand(bytes.get_or(data, skip_blank(data, i), -1))
+        False -> False
+      }
+      case stop {
+        True -> end
+        False -> case b {
+          40 | 91 | 123 -> scan_end(data, start, i + 1, depth + 1, i + 1)
+          41 | 93 | 125 -> case depth == 0 { True -> end False -> scan_end(data, start, i + 1, depth - 1, i + 1) }
+          32 | 9 | 13 -> scan_end(data, start, i + 1, depth, end)
+          _ -> scan_end(data, start, i + 1, depth, i + 1)
+        }
+      }
+    }
+  }
+}
+
+// The closing parenthesis of a function's parameter list, from its name.
+fn signature_end(data: bytes.Bytes, i: Int, depth: Int) -> Result(Int, Nil) {
+  case bytes.get_or(data, i, -1) {
+    -1 -> Error(Nil)
+    34 -> signature_end(data, skip_string(data, i + 1), depth)
+    40 -> signature_end(data, i + 1, depth + 1)
+    41 -> case depth == 1 { True -> Ok(i + 1) False -> signature_end(data, i + 1, depth - 1) }
+    123 -> Error(Nil)
+    _ -> signature_end(data, i + 1, depth)
+  }
+}
+
+fn import_path_end(data: bytes.Bytes, i: Int) -> Int {
+  let b = bytes.get_or(data, i, -1)
+  case word(b) || b == 47 { True -> import_path_end(data, i + 1) False -> i }
+}
+
+fn find_byte(data: bytes.Bytes, i: Int, target: Int) -> Int {
+  case bytes.get_or(data, i, -1) { -1 -> -1 b if b == target -> i _ -> find_byte(data, i + 1, target) }
+}
+
+fn has_newline(data: bytes.Bytes, i: Int, end: Int) -> Bool {
+  case i >= end { True -> False False -> bytes.get_or(data, i, -1) == 10 || has_newline(data, i + 1, end) }
+}
+
+fn back_to_line(data: bytes.Bytes, i: Int) -> Int {
+  case i > 0 && bytes.get_or(data, i - 1, -1) != 10 { True -> back_to_line(data, i - 1) False -> i }
+}
+
+fn blank(data: bytes.Bytes, i: Int, end: Int) -> Bool {
+  case i >= end { True -> True False -> case bytes.get_or(data, i, -1) { 32 | 9 | 13 -> blank(data, i + 1, end) _ -> False } }
+}
+
+type Range { Range(column: Int, end: Int, fix: Fix) }
+
+// The whole `import` statement. Remove its line only when nothing else
+// shares it and it has no comment the edit would lose.
+fn import_range(data: bytes.Bytes, line: Int, column: Int) -> Range {
+  let at = offset_of(data, line, column)
+  let line_start = back_to_line(data, at)
+  let keyword = line_start + { skip_blank(data, line_start) - line_start }
+  let path_end = import_path_end(data, at)
+  let members_end = case bytes.get_or(data, path_end, -1) == 46 && bytes.get_or(data, path_end + 1, -1) == 123 {
+    True -> case find_byte(data, path_end, 125) { -1 -> path_end n -> n + 1 }
+    False -> path_end
+  }
+  let after = skip_blank(data, members_end)
+  let end = case bytes.get_or(data, after, -1) == 97 && bytes.get_or(data, after + 1, -1) == 115 && bytes.get_or(data, after + 2, -1) == 32 {
+    True -> ident_end(data, skip_blank(data, after + 3))
+    False -> members_end
+  }
+  let line_end = case find_byte(data, end, 10) { -1 -> bytes.length(data) n -> n }
+  let fix = case blank(data, end, line_end) && !has_newline(data, at, end) && slice(data, keyword, keyword + 6) == "import" {
+    True -> Edit(line_start, int.min(line_end + 1, bytes.length(data)), "")
+    False -> NoFix
+  }
+  let #(_, start_column) = position_of(data, keyword)
+  Range(start_column, end, fix)
+}
+
+fn text_of(files: List(source.Source), path: String) -> Result(bytes.Bytes, Nil) {
+  list.find_map(files, fn(f) { let source.Source(p, data) = f case p == path { True -> Ok(data) False -> Error(Nil) } })
+}
+
+fn finding(data: bytes.Bytes, path: String, id: String, line: Int, column: Int, end: Int, message: String, hint: String, fix: Fix) -> Finding {
+  let start = offset_of(data, line, column)
+  let stop = case end < 0 { True -> ident_end(data, start) False -> end }
+  let #(end_line, end_column) = position_of(data, int.max(stop, start))
+  Finding(id, Warn, path, line, column, end_line, end_column, message, hint, fix)
+}
+
+fn path_of(name: String) -> String { "src/" <> name <> ".fl" }
+
+// Names reachable from the module's declarations. A local binding shadows an
+// unqualified import and turns `x.y` into a field selection.
+type Uses { Uses(qualifiers: Set(String), values: Set(String), types: Set(String)) }
+
+fn local(locals: List(String), name: String) -> Bool { list.contains(locals, name) }
+
+fn generated(name: String) -> Bool {
+  name == "" || string.starts_with(name, "0") || string.contains(name, "$")
+}
+
+fn use_name(u: Uses, locals: List(String), name: String) -> Uses {
+  case generated(name) {
+    True -> u
+    False -> case string.split_once(name, ".") {
+      Ok(#(prefix, _)) -> case local(locals, prefix) { True -> u False -> Uses(..u, qualifiers: set.insert(u.qualifiers, prefix)) }
+      Error(_) -> case local(locals, name) { True -> u False -> Uses(..u, values: set.insert(u.values, name)) }
+    }
+  }
+}
+
+fn use_ref(u: Uses, r: syntax.Ref) -> Uses {
+  case r {
+    syntax.Named(_, name, args) -> {
+      let named = case string.split_once(name, ".") {
+        Ok(#(prefix, _)) -> Uses(..u, qualifiers: set.insert(u.qualifiers, prefix))
+        Error(_) -> Uses(..u, types: set.insert(u.types, name))
+      }
+      list.fold(args, named, use_ref)
+    }
+    syntax.Callback(_, _, _, args, result) -> use_ref(list.fold(args, u, use_ref), result)
+  }
+}
+
+fn use_annotation(u: Uses, a: syntax.Annotation) -> Uses {
+  case a { syntax.Explicit(r) -> use_ref(u, r) syntax.Inferred -> u }
+}
+
+fn use_function(u: Uses, locals: List(String), ps: List(syntax.Param), ret: syntax.Annotation, body: syntax.Expr) -> Uses {
+  let typed = list.fold(ps, use_annotation(u, ret), fn(acc, p) { let syntax.Param(_, _, _, _, a, _) = p use_annotation(acc, a) })
+  let inner = list.fold(ps, locals, fn(acc, p) { let syntax.Param(_, name, _, _, _, _) = p [name, ..acc] })
+  use_expr(typed, inner, body)
+}
+
+fn use_pattern(u: Uses, locals: List(String), p: syntax.Pattern) -> #(Uses, List(String)) {
+  case p {
+    syntax.PName(_, name) -> case string.contains(name, ".") || is_upper(name) {
+      True -> #(use_name(u, locals, name), locals)
+      False -> #(u, [name, ..locals])
+    }
+    syntax.Constructor(_, name, args) -> list.fold(args, #(use_name(u, locals, name), locals), fn(acc, arg) {
+      let #(uses, names) = acc
+      use_pattern(uses, names, arg)
+    })
+    syntax.Segment(_, _, inner, size, _) -> use_pattern(use_expr(u, locals, size), locals, inner)
+    _ -> #(u, locals)
+  }
+}
+
+fn is_upper(name: String) -> Bool {
+  let b = bytes.get_or(bytes.from_string(name), 0, -1)
+  b >= 65 && b <= 90
+}
+
+fn use_expr(u: Uses, locals: List(String), e: syntax.Expr) -> Uses {
+  case e {
+    syntax.Name(_, name) -> use_name(u, locals, name)
+    syntax.Call(_, name, args) -> list.fold(args, use_name(u, locals, name), fn(acc, x) { use_expr(acc, locals, x) })
+    syntax.Neg(_, x) | syntax.Unsafe(_, x) -> use_expr(u, locals, x)
+    syntax.Binary(_, _, x, y) -> use_expr(use_expr(u, locals, x), locals, y)
+    syntax.Lambda(_, ps, ret, body) -> use_function(u, locals, ps, ret, body)
+    syntax.Block(_, items) -> use_stmts(u, locals, items)
+    syntax.Match(_, subject, arms) -> use_arms(use_expr(u, locals, subject), locals, arms)
+    _ -> u
+  }
+}
+
+fn use_stmts(u: Uses, locals: List(String), items: syntax.Stmts) -> Uses {
+  case items {
+    syntax.End -> u
+    syntax.Evaluate(_, x, rest) -> use_stmts(use_expr(u, locals, x), locals, rest)
+    syntax.Bind(_, name, a, x, rest) -> use_stmts(use_annotation(use_expr(u, locals, x), a), [name, ..locals], rest)
+  }
+}
+
+fn use_arms(u: Uses, locals: List(String), arms: List(syntax.Arm)) -> Uses {
+  case arms {
+    [] -> u
+    [syntax.Arm(p, body, _), ..rest] -> {
+      let #(bound, names) = use_pattern(u, locals, p)
+      // Alternatives share one body.
+      let next = case rest { [syntax.Arm(_, _, True), .._] -> bound _ -> use_expr(bound, names, body) }
+      use_arms(next, locals, rest)
+    }
+  }
+}
+
+fn module_uses(m: syntax.Module) -> Uses {
+  let syntax.Module(_, _, data, functions, _) = m
+  let empty = Uses(set.new(), set.new(), set.new())
+  let typed = list.fold(data, empty, fn(acc, d) {
+    let syntax.Data(_, _, _, _, variants, alias) = d
+    list.fold(variants, use_annotation(acc, alias), fn(inner, v) { let syntax.Variant(_, _, refs, _, _) = v list.fold(refs, inner, use_ref) })
+  })
+  list.fold(functions, typed, fn(acc, f) { let syntax.Function(_, _, _, _, ps, ret, body) = f use_function(acc, [], ps, ret, body) })
+}
+
+fn member_used(u: Uses, item: syntax.Member) -> Bool {
+  let syntax.Member(_, is_type, _, alias) = item
+  case is_type { True -> set.contains(u.types, alias) False -> set.contains(u.values, alias) }
+}
+
+/// Syntax rules on parsed project modules, before name resolution.
+pub fn syntax_rules(modules: List(syntax.Module), files: List(source.Source)) -> List(Finding) {
+  list.flat_map(modules, fn(m) {
+    let syntax.Module(name, imports, _, functions, _) = m
+    let path = path_of(name)
+    case text_of(files, path) {
+      Error(_) -> []
+      Ok(data) -> {
+        let u = module_uses(m)
+        let found = list.flat_map(imports, fn(imp) {
+          let syntax.Import(at, target, alias, members) = imp
+          let qualified = !string.starts_with(alias, "_") && set.contains(u.qualifiers, alias)
+          let any = qualified || list.any(members, fn(item) { member_used(u, item) })
+          let unused = case !any && { !string.starts_with(alias, "_") || members != [] } {
+            True -> {
+              let Range(column, end, fix) = import_range(data, syntax.line(at), syntax.column(at))
+              [finding(data, path, "unused_import", syntax.line(at), column, end, "'" <> target <> "' is imported but never used", "Remove the import.", fix)]
+            }
+            False -> list.filter_map(members, fn(item) {
+              let syntax.Member(loc, _, _, member) = item
+              case member_used(u, item) {
+                True -> Error(Nil)
+                False -> Ok(finding(data, path, "unused_import", syntax.line(loc), syntax.column(loc), -1, "'" <> member <> "' is imported from '" <> target <> "' but never used", "Remove it from the import list.", NoFix))
+              }
+            })
+          }
+          let prefix = case string.starts_with(alias, "_") { True -> basename(target) False -> alias }
+          let unqualified = list.filter_map(members, fn(item) {
+            let syntax.Member(loc, is_type, original, member) = item
+            case is_type || is_upper(original) {
+              True -> Error(Nil)
+              False -> Ok(finding(data, path, "unqualified_value_import", syntax.line(loc), syntax.column(loc), -1, "'" <> member <> "' is imported from '" <> target <> "' without its module qualifier", "Call it as '" <> prefix <> "." <> original <> "' and remove it from the import list.", NoFix))
+            }
+          })
+          list.append(unused, unqualified)
+        })
+        let annotations = list.flat_map(functions, fn(f) {
+          let syntax.Function(at, fname, _, syntax.Attributes(_, _, symbol, _), ps, ret, _) = f
+          case symbol {
+            syntax.Constant -> []
+            _ -> {
+              let params = list.filter_map(ps, fn(p) {
+                let syntax.Param(loc, pname, _, _, a, _) = p
+                case a {
+                  syntax.Inferred -> Ok(finding(data, path, "missing_annotation", syntax.line(loc), syntax.column(loc), -1, "parameter '" <> pname <> "' of '" <> fname <> "' has no type annotation", "Annotate the parameter with its type.", NoFix))
+                  _ -> Error(Nil)
+                }
+              })
+              case ret {
+                syntax.Inferred -> list.append(params, [finding(data, path, "missing_annotation", syntax.line(at), syntax.column(at), -1, "'" <> fname <> "' has no return type annotation", "Annotate the function with its return type.", NoFix)])
+                _ -> params
+              }
+            }
+          }
+        })
+        list.append(found, annotations)
+      }
+    }
+  })
+}
+
+fn basename(path: String) -> String {
+  list.fold(string.split(path, "/"), path, fn(_, part) { part })
+}
+
+// Statements whose value the block discards, by module-relative location.
+fn discarded_stmts(items: syntax.Stmts, acc: Set(Int)) -> Set(Int) {
+  case items {
+    syntax.End -> acc
+    syntax.Evaluate(at, x, rest) -> {
+      let inner = discarded_expr(x, acc)
+      case rest { syntax.End -> inner _ -> discarded_stmts(rest, set.insert(inner, at)) }
+    }
+    syntax.Bind(_, _, _, x, rest) -> discarded_stmts(rest, discarded_expr(x, acc))
+  }
+}
+
+fn discarded_expr(e: syntax.Expr, acc: Set(Int)) -> Set(Int) {
+  case e {
+    syntax.Call(_, _, args) -> list.fold(args, acc, fn(a, x) { discarded_expr(x, a) })
+    syntax.Neg(_, x) | syntax.Unsafe(_, x) -> discarded_expr(x, acc)
+    syntax.Binary(_, _, x, y) -> discarded_expr(y, discarded_expr(x, acc))
+    syntax.Lambda(_, _, _, body) -> discarded_expr(body, acc)
+    syntax.Block(_, items) -> discarded_stmts(items, acc)
+    syntax.Match(_, subject, arms) -> list.fold(arms, discarded_expr(subject, acc), fn(a, arm) { let syntax.Arm(_, body, _) = arm discarded_expr(body, a) })
+    _ -> acc
+  }
+}
+
+type Discard { Discard(Int, Bool, String) }
+
+fn callee(e: core.Expr) -> String {
+  case e {
+    core.Expr(_, _, core.Let(_, _, tail)) -> callee(tail)
+    core.Expr(_, _, core.Direct(name, _)) -> name
+    _ -> ""
+  }
+}
+
+fn core_discards(e: core.Expr, wanted: Set(Int), acc: List(Discard)) -> List(Discard) {
+  let core.Expr(at, _, node) = e
+  case node {
+    core.Let(name, value, tail) -> {
+      let here = case name == "_" && set.contains(wanted, at) {
+        False -> acc
+        True -> case core.ty(value) {
+          core.Con("Result", _) -> [Discard(at, True, ""), ..acc]
+          _ -> case callee(value) {
+            "flint/array.set_or_keep" -> [Discard(at, False, "array.set_or_keep"), ..acc]
+            "flint/dict.insert" -> [Discard(at, False, "dict.insert"), ..acc]
+            _ -> acc
+          }
+        }
+      }
+      core_discards(tail, wanted, core_discards(value, wanted, here))
+    }
+    core.Direct(_, args) | core.Make(_, args) -> list.fold(args, acc, fn(a, x) { core_discards(x, wanted, a) })
+    core.Apply(f, args) -> list.fold(args, core_discards(f, wanted, acc), fn(a, x) { core_discards(x, wanted, a) })
+    core.Binary(_, x, y) -> core_discards(y, wanted, core_discards(x, wanted, acc))
+    core.Neg(x) -> core_discards(x, wanted, acc)
+    core.Lambda(_, body) -> core_discards(body, wanted, acc)
+    core.Match(subject, arms) -> list.fold(arms, core_discards(subject, wanted, acc), fn(a, arm) { let core.Arm(_, body) = arm core_discards(body, wanted, a) })
+    _ -> acc
+  }
+}
+
+fn owner(id: String) -> String {
+  let parts = string.split(id, ".")
+  string.join(list.take(parts, list.length(parts) - 1), ".")
+}
+
+// Write an inferred type the way the function's own module can spell it.
+// Unsolved variables become fresh letters that avoid the rigid names.
+type Names { Names(Dict(String, String), List(String), Int) }
+
+fn rigid(t: core.Ty, acc: List(String)) -> List(String) {
+  case t {
+    core.Var(name) -> case string.starts_with(name, "?") { True -> acc False -> [name, ..acc] }
+    core.Con(_, args) -> list.fold(args, acc, fn(a, x) { rigid(x, a) })
+    core.Fn(args, ret) -> rigid(ret, list.fold(args, acc, fn(a, x) { rigid(x, a) }))
+  }
+}
+
+fn letter(n: Int) -> String {
+  case bytes.from_list([n]) { Ok(b) -> result.unwrap(bytes.to_string(b), "") Error(_) -> "" }
+}
+
+fn holes(n: Int) -> String {
+  case n <= 1 { True -> "_" False -> holes(n - 1) <> ", _" }
+}
+
+fn spell(m: syntax.Module, names: Names, t: core.Ty) -> #(Names, Result(String, Nil)) {
+  case t {
+    core.Var(name) -> case string.starts_with(name, "?") {
+      False -> #(names, Ok(name))
+      True -> {
+        let Names(seen, taken, next) = names
+        case dict.get(seen, name) {
+          Ok(spelled) -> #(names, Ok(spelled))
+          Error(_) -> fresh(seen, taken, next, name)
+        }
+      }
+    }
+    core.Fn(args, ret) -> {
+      let #(after, parts) = spell_all(m, names, list.append(args, [ret]), [])
+      case parts {
+        Error(_) -> #(after, Error(Nil))
+        Ok(items) -> {
+          let n = list.length(items)
+          #(after, Ok("fn(" <> string.join(list.take(items, n - 1), ", ") <> ") -> " <> string.join(list.drop(items, n - 1), "")))
+        }
+      }
+    }
+    core.Con(name, args) -> {
+      let #(after, parts) = spell_all(m, names, args, [])
+      case parts, type_name(m, name) {
+        Ok(items), Ok(spelled) -> case string.starts_with(name, "Tuple$") {
+          True -> #(after, Ok("#(" <> string.join(items, ", ") <> ")"))
+          False -> case items {
+            [] -> #(after, Ok(spelled))
+            _ -> #(after, Ok(spelled <> "(" <> string.join(items, ", ") <> ")"))
+          }
+        }
+        _, _ -> #(after, Error(Nil))
+      }
+    }
+  }
+}
+
+fn fresh(seen: Dict(String, String), taken: List(String), next: Int, name: String) -> #(Names, Result(String, Nil)) {
+  case next > 122 {
+    True -> #(Names(seen, taken, next), Error(Nil))
+    False -> {
+      let candidate = letter(next)
+      case list.contains(taken, candidate) {
+        True -> fresh(seen, taken, next + 1, name)
+        False -> #(Names(dict.insert(seen, name, candidate), taken, next + 1), Ok(candidate))
+      }
+    }
+  }
+}
+
+fn spell_all(m: syntax.Module, names: Names, ts: List(core.Ty), acc: List(String)) -> #(Names, Result(List(String), Nil)) {
+  case ts {
+    [] -> #(names, Ok(list.reverse(acc)))
+    [t, ..rest] -> case spell(m, names, t) {
+      #(after, Ok(s)) -> spell_all(m, after, rest, [s, ..acc])
+      #(after, Error(_)) -> #(after, Error(Nil))
+    }
+  }
+}
+
+fn type_name(m: syntax.Module, name: String) -> Result(String, Nil) {
+  let syntax.Module(current, imports, _, _, _) = m
+  case string.starts_with(name, "Tuple$") {
+    True -> Ok("")
+    False -> case string.split(name, ".") {
+      [_] -> case name { "Trie" -> Error(Nil) _ -> Ok(name) }
+      parts -> {
+        let local = string.join(list.drop(parts, list.length(parts) - 1), "")
+        let path = owner(name)
+        case path == current, path == "flint/bit_array" && local == "BitArray" {
+          True, _ -> Ok(local)
+          _, True -> Ok(local)
+          _, _ -> list.find_map(imports, fn(imp) {
+            let syntax.Import(_, target, alias, members) = imp
+            case target == path {
+              False -> Error(Nil)
+              True -> case list.find_map(members, fn(item) { let syntax.Member(_, is_type, n, a) = item case is_type && n == local { True -> Ok(a) False -> Error(Nil) } }) {
+                Ok(a) -> Ok(a)
+                Error(_) -> case string.starts_with(alias, "_") { True -> Error(Nil) False -> Ok(alias <> "." <> local) }
+              }
+            }
+          })
+        }
+      }
+    }
+  }
+}
+
+// Constructor resolution for wildcard_variant: the type a pattern's
+// constructor belongs to, by its declaring module.
+type Owner { Owner(String, syntax.Data) }
+
+fn data_with(modules: List(syntax.Module), path: String, ctor: String) -> Result(Owner, Nil) {
+  list.find_map(modules, fn(m) {
+    let syntax.Module(name, _, data, _, _) = m
+    case name == path {
+      False -> Error(Nil)
+      True -> list.find_map(data, fn(d) {
+        let syntax.Data(_, _, _, _, variants, _) = d
+        case list.any(variants, fn(v) { let syntax.Variant(_, n, _, _, _) = v n == ctor }) { True -> Ok(Owner(path, d)) False -> Error(Nil) }
+      })
+    }
+  })
+}
+
+fn base_ctor(m: syntax.Module, name: String) -> #(String, String) {
+  let syntax.Module(current, imports, _, _, _) = m
+  case string.split_once(name, ".") {
+    Ok(#(prefix, ctor)) -> case list.find(imports, fn(imp) { let syntax.Import(_, _, alias, _) = imp alias == prefix }) {
+      Ok(syntax.Import(_, target, _, _)) -> #(target, ctor)
+      Error(_) -> #("", ctor)
+    }
+    Error(_) -> {
+      let imported = list.find_map(imports, fn(imp) {
+        let syntax.Import(_, target, _, members) = imp
+        list.find_map(members, fn(item) { let syntax.Member(_, is_type, n, a) = item case !is_type && a == name { True -> Ok(#(target, n)) False -> Error(Nil) } })
+      })
+      case imported { Ok(found) -> found Error(_) -> #(current, name) }
+    }
+  }
+}
+
+fn unaliased(p: syntax.Pattern) -> syntax.Pattern {
+  case p { syntax.Constructor(_, "Alias$", [inner, _]) -> unaliased(inner) _ -> p }
+}
+
+fn guarded(body: syntax.Expr) -> Bool {
+  case body { syntax.Block(_, syntax.Bind(_, "guard$", _, _, _)) -> True _ -> False }
+}
+
+fn pattern_ctor(m: syntax.Module, p: syntax.Pattern) -> Result(#(String, String, List(syntax.Pattern)), Nil) {
+  case unaliased(p) {
+    syntax.PName(_, name) -> case is_upper(basename_dot(name)) {
+      True -> { let #(path, ctor) = base_ctor(m, name) Ok(#(path, ctor, [])) }
+      False -> Error(Nil)
+    }
+    syntax.Constructor(_, name, args) -> case is_upper(basename_dot(name)) && !string.contains(name, "$") {
+      True -> { let #(path, ctor) = base_ctor(m, name) Ok(#(path, ctor, args)) }
+      False -> Error(Nil)
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn basename_dot(name: String) -> String {
+  list.fold(string.split(name, "."), name, fn(_, part) { part })
+}
+
+fn irrefutable(p: syntax.Pattern) -> Bool {
+  case p { syntax.PName(_, name) -> !is_upper(basename_dot(name)) _ -> False }
+}
+
+type Wildcard { Wildcard(Int, String, String, Int) }
+
+fn wildcards(all: List(syntax.Module), m: syntax.Module, e: syntax.Expr, acc: List(Wildcard)) -> List(Wildcard) {
+  case e {
+    syntax.Call(_, _, args) -> list.fold(args, acc, fn(a, x) { wildcards(all, m, x, a) })
+    syntax.Neg(_, x) | syntax.Unsafe(_, x) -> wildcards(all, m, x, acc)
+    syntax.Binary(_, _, x, y) -> wildcards(all, m, y, wildcards(all, m, x, acc))
+    syntax.Lambda(_, _, _, body) -> wildcards(all, m, body, acc)
+    syntax.Block(_, items) -> syntax.fold_stmts(items, acc, fn(a, s) { case s {
+      syntax.Evaluate(_, x, _) | syntax.Bind(_, _, _, x, _) -> wildcards(all, m, x, a)
+      syntax.End -> a
+    } })
+    syntax.Match(_, subject, arms) -> {
+      let inner = list.fold(arms, wildcards(all, m, subject, acc), fn(a, arm) { let syntax.Arm(_, body, _) = arm wildcards(all, m, body, a) })
+      case wildcard(all, m, arms) { Ok(w) -> [w, ..inner] Error(_) -> inner }
+    }
+    _ -> acc
+  }
+}
+
+fn wildcard(all: List(syntax.Module), m: syntax.Module, arms: List(syntax.Arm)) -> Result(Wildcard, Nil) {
+  let syntax.Module(current, _, _, _, _) = m
+  let n = list.length(arms)
+  use last <- result.try(case n >= 2 { True -> list.find(list.drop(arms, n - 1), fn(_) { True }) False -> Error(Nil) })
+  let earlier = list.take(arms, n - 1)
+  let syntax.Arm(last_pattern, last_body, _) = last
+  use at <- result.try(case last_pattern, last_body {
+    syntax.PName(_, "_"), syntax.Call(_, "assert$", _) -> Error(Nil)
+    syntax.PName(loc, "_"), _ -> case guarded(last_body) { True -> Error(Nil) False -> Ok(loc) }
+    _, _ -> Error(Nil)
+  })
+  use first <- result.try(list.find_map(earlier, fn(arm) { let syntax.Arm(p, _, _) = arm pattern_ctor(m, p) }))
+  let #(path, ctor, _) = first
+  use found <- result.try(data_with(all, path, ctor))
+  let Owner(declared, syntax.Data(_, tname, syntax.TypeInfo(public, hidden, _, _), _, variants, alias)) = found
+  use _ <- result.try(case alias, !hidden && { declared == current || public } {
+    syntax.Inferred, True -> Ok(Nil)
+    _, _ -> Error(Nil)
+  })
+  use covered <- result.try(list.try_map(earlier, fn(arm) {
+    let syntax.Arm(p, body, _) = arm
+    use pattern <- result.try(pattern_ctor(m, p))
+    let #(owner_path, c, args) = pattern
+    case owner_path == declared && !guarded(body) && list.all(args, irrefutable) {
+      True -> Ok(c)
+      False -> Error(Nil)
+    }
+  }))
+  let open = list.filter(variants, fn(v) {
+    let syntax.Variant(_, vname, _, _, _) = v
+    !list.contains(covered, vname)
+  })
+  case open {
+    [syntax.Variant(_, vname, fields, _, _)] -> Ok(Wildcard(at, tname, vname, list.length(fields)))
+    _ -> Error(Nil)
+  }
+}
+
+/// Typed rules: run only after the whole project checked.
+pub fn typed_rules(modules: List(syntax.Module), all: List(syntax.Module), generic: List(core.Fun), files: List(source.Source), syntactic: List(Finding)) -> List(Finding) {
+  // Index the checked functions once. Filtering the whole program for each
+  // module made lint quadratic in the number of modules.
+  let by_owner = list.fold(list.reverse(generic), dict.new(), fn(acc, f) {
+    let core.Fun(id, _, _, _) = f
+    let o = owner(id)
+    dict.insert(acc, o, [f, ..result.unwrap(dict.get(acc, o), [])])
+  })
+  list.flat_map(modules, fn(m) {
+    let syntax.Module(name, _, _, functions, _) = m
+    let path = path_of(name)
+    case text_of(files, path) {
+      Error(_) -> []
+      Ok(data) -> {
+        let wanted = list.fold(functions, set.new(), fn(acc, f) { let syntax.Function(_, _, _, _, _, _, body) = f discarded_expr(body, acc) })
+        let mine = result.unwrap(dict.get(by_owner, name), [])
+        let discards = list.fold(mine, [], fn(acc, f) { let core.Fun(_, _, _, body) = f core_discards(body, wanted, acc) })
+        let typed = list.map(discards, fn(d) {
+          let Discard(at, is_result, update) = d
+          let end = expr_end(data, offset_of(data, syntax.line(at), syntax.column(at)))
+          case is_result {
+            True -> finding(data, path, "discarded_result", syntax.line(at), syntax.column(at), end, "this Result is discarded, so an Error is silently ignored", "Use a case expression to handle both Ok(value) and Error(reason), return the Result to the caller, or write 'let _ =' to discard it on purpose.", NoFix)
+            False -> finding(data, path, "discarded_update", syntax.line(at), syntax.column(at), end, "'" <> update <> "' returns the updated collection, but this statement discards it", "Bind the result with 'let' and use it in place of the original collection.", NoFix)
+          }
+        })
+        let wild = list.map(list.fold(functions, [], fn(acc, f) { let syntax.Function(_, _, _, _, _, _, body) = f wildcards(all, m, body, acc) }), fn(w) {
+          let Wildcard(at, tname, ctor, count) = w
+          let shape = case count { 0 -> ctor _ -> ctor <> "(" <> holes(count) <> ")" }
+          finding(data, path, "wildcard_variant", syntax.line(at), syntax.column(at), -1, "'_' matches only the remaining '" <> tname <> "' constructor '" <> ctor <> "'", "Replace '_' with '" <> shape <> "' so a new '" <> tname <> "' constructor is reported as a missing case.", NoFix)
+        })
+        list.append(typed, list.append(wild, annotate(m, data, path, functions, mine, syntactic)))
+      }
+    }
+  })
+}
+
+// Inferred annotations for the syntax findings they answer. Returned as
+// replacements: finish keeps the last finding at each location.
+fn annotate(m: syntax.Module, data: bytes.Bytes, path: String, functions: List(syntax.Function), mine: List(core.Fun), syntactic: List(Finding)) -> List(Finding) {
+  let syntax.Module(name, _, _, _, _) = m
+  let by_id = list.fold(list.reverse(mine), dict.new(), fn(acc, g) { let core.Fun(id, _, _, _) = g dict.insert(acc, id, g) })
+  list.flat_map(functions, fn(f) {
+    let syntax.Function(at, fname, _, _, ps, ret, _) = f
+    case dict.get(by_id, name <> "." <> fname) {
+      Error(_) -> []
+      Ok(core.Fun(_, params, ret_ty, _)) -> {
+        let taken = list.fold(params, rigid(ret_ty, []), fn(acc, p) { let core.Param(_, t) = p rigid(t, acc) })
+        let start = Names(dict.new(), taken, 97)
+        let #(names, spelled) = list.fold(list.zip(ps, params), #(start, []), fn(acc, pair) {
+          let #(names, out) = acc
+          let #(syntax.Param(loc, _, _, _, a, _), core.Param(_, t)) = pair
+          case a {
+            syntax.Inferred -> { let #(next, s) = spell(m, names, t) #(next, [#(loc, s), ..out]) }
+            _ -> acc
+          }
+        })
+        let params_fixed = list.filter_map(list.reverse(spelled), fn(item) {
+          let #(loc, s) = item
+          use ty <- result.try(s)
+          use old <- result.try(at_finding(syntactic, path, syntax.line(loc), syntax.column(loc)))
+          let end = ident_end(data, offset_of(data, syntax.line(loc), syntax.column(loc)))
+          Ok(Finding(..old, hint: "Add the inferred type ': " <> ty <> "'.", fix: Edit(end, end, ": " <> ty)))
+        })
+        let return_fixed = case ret {
+          syntax.Inferred -> {
+            let #(_, s) = spell(m, names, ret_ty)
+            case s, at_finding(syntactic, path, syntax.line(at), syntax.column(at)), signature_end(data, offset_of(data, syntax.line(at), syntax.column(at)), 0) {
+              Ok(ty), Ok(old), Ok(close) -> [Finding(..old, hint: "Add the inferred return type '-> " <> ty <> "'.", fix: Edit(close, close, " -> " <> ty))]
+              _, _, _ -> []
+            }
+          }
+          _ -> []
+        }
+        list.append(params_fixed, return_fixed)
+      }
+    }
+  })
+}
+
+fn at_finding(found: List(Finding), path: String, line: Int, column: Int) -> Result(Finding, Nil) {
+  list.find(found, fn(f) { f.id == "missing_annotation" && f.path == path && f.line == line && f.column == column })
+}
+
+fn before(x: Finding, y: Finding) -> order.Order {
+  case string.compare(x.path, y.path) {
+    order.Eq -> case x.line == y.line {
+      False -> case x.line < y.line { True -> order.Lt False -> order.Gt }
+      True -> case x.column == y.column {
+        False -> case x.column < y.column { True -> order.Lt False -> order.Gt }
+        True -> string.compare(x.id, y.id)
+      }
+    }
+    other -> other
+  }
+}
+
+/// Every enabled finding, sorted by path, position and ID, once per
+/// location. A later finding at the same location replaces an earlier one.
+pub fn finish(policy: Policy, found: List(Finding)) -> List(Finding) {
+  let keyed = list.fold(found, dict.new(), fn(acc, f) {
+    dict.insert(acc, f.path <> ":" <> int.to_string(f.line) <> ":" <> int.to_string(f.column) <> ":" <> f.id, f)
+  })
+  let enabled = list.filter_map(dict.values(keyed), fn(f) {
+    case level(policy, f.id) { Allow -> Error(Nil) l -> Ok(Finding(..f, level: l)) }
+  })
+  list.sort(enabled, before)
+}
+
+/// Apply non-overlapping edits in offset order; skip overlapping ones.
+pub fn apply(data: bytes.Bytes, edits: List(Fix)) -> String {
+  let sorted = list.sort(edits, fn(x, y) {
+    case x, y {
+      Edit(a, _, _), Edit(b, _, _) -> case a == b { True -> order.Eq False -> case a < b { True -> order.Lt False -> order.Gt } }
+      _, _ -> order.Eq
+    }
+  })
+  let #(parts, pos) = list.fold(sorted, #([], 0), fn(acc, e) {
+    let #(out, at) = acc
+    case e {
+      Edit(start, end, text) if start >= at && end >= start -> #([text, slice(data, at, start), ..out], end)
+      _ -> acc
+    }
+  })
+  string.join(list.reverse([slice(data, pos, bytes.length(data)), ..parts]), "")
+}
+
+fn slice(data: bytes.Bytes, start: Int, end: Int) -> String {
+  case bytes.slice(data, start, end - start) {
+    Ok(part) -> result.unwrap(bytes.to_string(part), "")
+    Error(_) -> ""
+  }
+}
+
+fn utf16_column(data: bytes.Bytes, i: Int, column: Int, units: Int) -> Int {
+  case column <= 1 {
+    True -> units
+    False -> case bytes.get_or(data, i, -1) {
+      -1 | 10 -> units
+      b -> utf16_column(data, i + width(b), column - 1, units + case width(b) { 4 -> 2 _ -> 1 })
+    }
+  }
+}
+
+fn lsp_position(data: bytes.Bytes, line: Int, column: Int) -> String {
+  let start = case line_offset(data, 0, line) { -1 -> 0 n -> n }
+  "{\"line\":" <> int.to_string(line - 1) <> ",\"character\":" <> int.to_string(utf16_column(data, start, column, 0)) <> "}"
+}
+
+/// The finding as an LSP diagnostic, with UTF-16 positions.
+pub fn lsp_diagnostic(f: Finding, data: bytes.Bytes, message: String) -> String {
+  let severity = case f.level { Deny -> "1" _ -> "2" }
+  "{\"source\":\"flint lint\",\"severity\":" <> severity <> ",\"code\":\"" <> f.id <> "\",\"range\":{\"start\":" <> lsp_position(data, f.line, f.column)
+    <> ",\"end\":" <> lsp_position(data, f.end_line, f.end_column) <> "},\"message\":" <> message <> "}"
+}
+
+pub fn path_text(files: List(source.Source), path: String) -> Result(bytes.Bytes, Nil) { text_of(files, path) }
+
+// Editors: findings before policy, per module. Syntax findings depend only
+// on the module's text. Typed findings also depend on the modules it
+// imports, so they are replaced only after a successful check, for the
+// modules whose text or project imports changed since the last one.
+type Saved { Saved(bytes.Bytes, List(Finding)) }
+pub type Memo { Memo(String, Dict(String, Saved), Dict(String, Saved)) }
+
+pub fn memo() -> Memo { Memo("", dict.new(), dict.new()) }
+
+fn saved_findings(d: Dict(String, Saved), path: String, data: bytes.Bytes) -> Result(List(Finding), Nil) {
+  case dict.get(d, path) {
+    Ok(Saved(text, found)) if text == data -> Ok(found)
+    _ -> Error(Nil)
+  }
+}
+
+fn by_path(found: List(Finding)) -> Dict(String, List(Finding)) {
+  list.fold(list.reverse(found), dict.new(), fn(acc, f) { dict.insert(acc, f.path, [f, ..result.unwrap(dict.get(acc, f.path), [])]) })
+}
+
+fn module_text(texts: Dict(String, bytes.Bytes), m: syntax.Module) -> Result(#(String, bytes.Bytes), Nil) {
+  let syntax.Module(name, _, _, _, _) = m
+  let path = path_of(name)
+  result.map(dict.get(texts, path), fn(data) { #(path, data) })
+}
+
+/// Every finding for the project's modules, rerunning rules only where the
+/// memo is out of date. With checked False, only syntax rules run and the
+/// typed memo is kept for the next successful check.
+/// generic returns the checked Core for function IDs, and is called only
+/// for modules that need typed rules again.
+pub fn incremental(saved: Memo, manifest: String, modules: List(syntax.Module), generic: fn(List(String)) -> List(core.Fun), files: List(source.Source), checked: Bool) -> #(Memo, List(Finding)) {
+  let Memo(_, syn, typ) = case saved { Memo(m, _, _) if m == manifest -> saved _ -> memo() }
+  let by_name = list.fold(files, dict.new(), fn(acc, f) { let source.Source(path, data) = f dict.insert(acc, path, data) })
+  let texts = list.filter_map(modules, fn(m) { result.map(module_text(by_name, m), fn(t) { #(m, t) }) })
+  // Syntax findings for changed modules only.
+  let fresh = by_path(syntax_rules(list.filter_map(texts, fn(item) {
+    let #(m, #(path, data)) = item
+    case saved_findings(syn, path, data) { Ok(_) -> Error(Nil) Error(_) -> Ok(m) }
+  }), files))
+  let next_syn = list.fold(texts, dict.new(), fn(acc, item) {
+    let #(_, #(path, data)) = item
+    let found = case saved_findings(syn, path, data) { Ok(found) -> found Error(_) -> result.unwrap(dict.get(fresh, path), []) }
+    dict.insert(acc, path, Saved(data, found))
+  })
+  let syntactic = list.flat_map(texts, fn(item) { let #(_, #(path, _)) = item case dict.get(next_syn, path) { Ok(Saved(_, f)) -> f Error(_) -> [] } })
+  case checked {
+    False -> #(Memo(manifest, next_syn, typ), syntactic)
+    True -> {
+      // A module is out of date when its text changed or it imports one that is.
+      let changed = list.fold(texts, set.new(), fn(acc, item) {
+        let #(syntax.Module(name, _, _, _, _), #(path, data)) = item
+        case saved_findings(typ, path, data) { Ok(_) -> acc Error(_) -> set.insert(acc, name) }
+      })
+      let importers = list.fold(modules, dict.new(), fn(acc, m) {
+        let syntax.Module(name, imports, _, _, _) = m
+        list.fold(imports, acc, fn(d, imp) { let syntax.Import(_, target, _, _) = imp dict.insert(d, target, [name, ..result.unwrap(dict.get(d, target), [])]) })
+      })
+      let dirty = spread(set.to_list(changed), importers, changed)
+      let stale = list.filter(texts, fn(item) { let #(syntax.Module(name, _, _, _, _), _) = item set.contains(dirty, name) })
+      let stale_syntax = list.flat_map(stale, fn(item) { let #(_, #(path, _)) = item case dict.get(next_syn, path) { Ok(Saved(_, f)) -> f Error(_) -> [] } })
+      // Index only the stale modules' functions; most edits change one.
+      let stale_modules = list.map(stale, fn(item) { let #(m, _) = item m })
+      let typed = case stale_modules {
+        [] -> dict.new()
+        _ -> {
+          let ids = list.flat_map(stale_modules, fn(m) {
+            let syntax.Module(name, _, _, functions, _) = m
+            list.map(functions, fn(f) { let syntax.Function(_, fname, _, _, _, _, _) = f name <> "." <> fname })
+          })
+          by_path(typed_rules(stale_modules, modules, generic(ids), files, stale_syntax))
+        }
+      }
+      let next_typ = list.fold(texts, dict.new(), fn(acc, item) {
+        let #(syntax.Module(name, _, _, _, _), #(path, data)) = item
+        case set.contains(dirty, name), dict.get(typ, path) {
+          False, Ok(kept) -> dict.insert(acc, path, kept)
+          _, _ -> dict.insert(acc, path, Saved(data, result.unwrap(dict.get(typed, path), [])))
+        }
+      })
+      let all_typed = list.flat_map(texts, fn(item) { let #(_, #(path, _)) = item case dict.get(next_typ, path) { Ok(Saved(_, f)) -> f Error(_) -> [] } })
+      #(Memo(manifest, next_syn, next_typ), list.append(syntactic, all_typed))
+    }
+  }
+}
+
+fn spread(work: List(String), importers: Dict(String, List(String)), seen: Set(String)) -> Set(String) {
+  case work {
+    [] -> seen
+    [name, ..rest] -> {
+      let more = list.filter(result.unwrap(dict.get(importers, name), []), fn(n) { !set.contains(seen, n) })
+      spread(list.append(more, rest), importers, list.fold(more, seen, set.insert))
+    }
+  }
+}
+
+/// Fixable findings for one file from a memo, only while its saved text is
+/// the buffer's text. Typed fixes need the memo's last check to be current.
+pub fn memo_fixes(saved: Memo, path: String, data: bytes.Bytes, checked: Bool) -> List(Finding) {
+  let Memo(_, syn, typ) = saved
+  let found = list.append(result.unwrap(saved_findings(syn, path, data), []), case checked { True -> result.unwrap(saved_findings(typ, path, data), []) False -> [] })
+  // typed_rules replaces each annotated syntax finding with its fix.
+  list.filter(found, fn(f) { case f.fix { NoFix -> False Edit(_, _, _) -> True } })
+}
