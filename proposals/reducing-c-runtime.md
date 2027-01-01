@@ -11,7 +11,7 @@
 
 Decide on each phase separately. Keep allocation, OS calls and synchronization native. Before adding a primitive, show an ordinary Flint program that needs it, measure the cost and try improving an existing operation first. A faster spelling is a useful experimental control, not a requirement we should put in the user guide.
 
-The [roadmap](../ROADMAP.md#after-024--make-ordinary-code-allocate-less) separates three ownership decisions. [Borrow a field](field-projection-borrowing.md) while its parent stays live, [transfer it](field-transfer.md) when the parent dies and the field escapes, and [infer reader parameters](borrow-inference.md) so extracting a helper preserves those savings. None of these eliminates a temporary `Result` box on its own.
+The [roadmap](../ROADMAP.md#make-ordinary-code-allocate-less) separates three ownership decisions. [Borrow a field](field-projection-borrowing.md) while its parent stays live, [transfer it](field-transfer.md) when the parent dies and the field escapes, and [infer reader parameters](borrow-inference.md) so extracting a helper preserves those savings. None of these eliminates a temporary `Result` box on its own.
 
 ## Where ordinary Flint pays for temporary values
 

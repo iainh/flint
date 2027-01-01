@@ -323,6 +323,71 @@ pub fn main() {
                 expected = b'xab\nxabab\nbad!\nfallback\nfallback\nzab\nearly\ne\nok\neager\nsource\nsource\nab\n'
                 self.build(compiler, project, 'probe', [(b'', 0, expected, b'')])
 
+    def test_standalone_result_callbacks(self):
+        # The callback's captures stay in the caller's scope: each must still
+        # be live after the call, released once on the arm that skips it, and
+        # survive in a closure the callback returns.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/result.fl').write_text('''import flint/result
+pub fn try(x: Result(a, e), f: fn(a) -> Result(b, e)) -> Result(b, e) {
+  let first = result.try(x, f)
+  case first { Ok(_) -> result.try(x, f) Error(_) -> first }
+}
+''')
+                (project / 'src/main.fl').write_text('''import flint/io
+import flint/int
+import flint/option as o
+import flint/result as r
+import result
+fn trace(s: String) { io.println(s) s }
+fn source(s: String) -> Result(String, String) {
+  case trace(s) { "bad" -> Error(s <> "!") _ -> Ok(s <> "?") }
+}
+fn join(s: String, suffix: String) -> Result(Int, String) {
+  use x <- r.try(source(s))
+  use suffix <- r.try(Ok(trace(x <> suffix)))
+  case suffix == "panic?ab" { True -> panic as "callback" False -> Ok(1) }
+}
+fn later(s: String, suffix: String) -> Result(fn(String) -> String, String) {
+  use x <- r.try(source(s))
+  Ok(fn(y) { x <> suffix <> y })
+}
+fn factory(suffix: String) -> fn(String) -> Result(String, String) {
+  let _ = trace("factory")
+  fn(x) { Ok(x <> suffix) }
+}
+fn count(n: Int, acc: Int, suffix: String) -> Int {
+  case n {
+    0 -> acc
+    _ -> count(n - 1, acc + r.unwrap(r.try(int.parse("3"), fn(x) { case suffix { "ab" -> Ok(x + n) _ -> Error(Nil) } }), 0), suffix)
+  }
+}
+pub fn main() {
+  let suffix = "a" <> "b"
+  assert join("x", suffix) == Ok(1)
+  assert join("bad", suffix) == Error("bad!")
+  let assert Ok(f) = later("z", suffix)
+  io.println(f("1") <> f("2"))
+  assert r.try(source("bad"), factory(suffix)) == Error("bad!")
+  assert result.try(Ok(1), fn(x) { trace(suffix) |> Ok }) == Ok("ab")
+  assert o.then(o.Some(suffix), fn(x) { o.Some(x <> suffix) }) == o.Some("abab")
+  assert o.then(o.None, fn(x) { o.Some(x + 1) }) == o.None
+  assert r.try_recover(source("bad"), fn(e) { Ok(e <> suffix) }) == Ok("bad!ab")
+  assert r.map(Ok(suffix), fn(x) { #(x, suffix) }) == Ok(#("ab", "ab"))
+  assert r.map_error(Ok(suffix), fn(x) { x + 1 }) == Ok("ab")
+  assert r.lazy_unwrap(source("bad"), fn() { trace(suffix) }) == "ab"
+  io.println_int(count(100000, 0, suffix))
+  assert join("panic", suffix) == Ok(0)
+}
+''')
+                expected = b'x\nx?ab\nbad\nz\nz?ab1z?ab2\nbad\nfactory\nab\nab\nbad\nbad\nab\n5000350000\npanic\npanic?ab\n'
+                self.invoke(project, compiler, 'build')
+                p = self.invoke(project, project / 'build/probe', status=70)
+                self.assertEqual(p.stdout, expected)
+                self.assertIn(b'callback', p.stderr)
+
     def test_match_fallthrough_and_projected_fields(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):

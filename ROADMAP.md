@@ -567,17 +567,17 @@ Reuse the changes from the separate performance checkout, including its `bench/b
 - [x] Remove redundant reference-count updates for borrowed reads, dictionary lookups and moves from uniquely owned fields. Check ownership with shared snapshots, final releases and cancellation paths.
 - [x] Integrate faster diagnostics, contract imports and recursive type comparisons. Compare clean and incremental results after edits, errors and reversions.
 - [x] Install and discover the optional ThinLTO helper and stream LLVM output from the self-hosted compiler. Verify fallback without the helper, small builds that bypass ThinLTO and byte-identical LLVM across all three bootstrap stages. Keep release ThinLTO at `-O2`.
-- [x] Repeat clean build time, peak RSS, reference-count and application runtime measurements. Use the same fixed input with the helper and streaming each on and off. Publish the results with the bitwise, floating-point and immutable-data workloads.
+- [ ] Repeat clean build time, peak RSS, reference-count and application runtime measurements. Use the same fixed input with the helper and streaming each on and off. Publish the results with the bitwise, floating-point and immutable-data workloads.
 
 Ownership tests pass with shared snapshots, final releases and cancellation. Loops don't borrow the lists they consume. A prototype that did [raised peak memory by 18–30%](bench/llvm-pipeline.md#loops-dont-borrow-their-lists) without a clear gain in speed.
 
-Against 0.23.1 on the same source, clean self-builds take 11.76 s instead of 14.52 s, and self-compilation makes 130.7 million reference-count updates instead of 172.1 million. Release ThinLTO stays at `-O2`: an earlier comparison found that `-O1` saved 6.9% on clean self-builds but slowed the floating-point workload by 38%.
+Before the work below, against 0.23.1 on the same source, clean self-builds take 11.76 s instead of 14.52 s, and self-compilation makes 130.7 million reference-count updates instead of 172.1 million. Release ThinLTO stays at `-O2`: an earlier comparison found that `-O1` saved 6.9% on clean self-builds but slowed the floating-point workload by 38%.
 
-## After 0.24 · Make ordinary code allocate less
+### Make ordinary code allocate less
 
-Listed by expected impact. The proposals measured Flint 0.22.0 on the compiler's own parser. Measure each change again on the 0.24 compilers, and don't add savings from different baselines.
+Work in this order. The proposals measured Flint 0.22.0 on the compiler's own parser. Measure each change again on the 0.24 compilers, and don't add savings from different baselines.
 
-- [ ] [Eliminate known closure allocations](proposals/closure-elimination.md) in standalone `result.try` calls, including `use`. Check skipped callbacks, evaluation order and managed captures. Measure fold allocations separately from per-item reference counts.
+- [x] [Eliminate known closure allocations](proposals/closure-elimination.md) in standalone `result.try` calls, including `use`. Check skipped callbacks, evaluation order and managed captures. Measure fold allocations separately from per-item reference counts.
 - [ ] [Pass fields directly across branches](proposals/ghc-optimizations.md) and inline small producers into immediate matches. Check `lexer.comments` and `expr.named` for temporary boxes, duplicated work, failed guards and bounded stack use.
 - [ ] [Specialize recursive state](proposals/ghc-optimizations.md#split-recursive-state-into-worker-arguments) into worker arguments. Start with flat scalar records. Compare with handwritten loops and preserve shared snapshots before extending this to managed fields.
 - [ ] [Transfer an owned field](proposals/field-transfer.md) even when a match reads scalar siblings after it. Then evaluate [grouped transfer](proposals/field-transfer.md#transfer-several-fields-with-one-parent-release), measuring exclusive records and retained snapshots separately.
@@ -587,7 +587,7 @@ Listed by expected impact. The proposals measured Flint 0.22.0 on the compiler's
 - [ ] [Infer callback and field demand](proposals/demand-analysis.md) on specialized Core once a change above needs it. Compare local bounds with recursive summaries. Preserve effects and traps in unused operands.
 - [ ] [Transfer exclusive closure captures and borrow repeated reads](proposals/closure-ownership.md) for the closures that remain. Preserve shared environments, escaping captures and worker cleanup. Measure each compiler against its own baseline.
 
-## After 0.24 · Move standard library policy out of C
+### Move standard library policy out of C
 
 Use the [runtime reduction proposal](proposals/reducing-c-runtime.md) to evaluate each port independently. Improve ordinary Flint expressions before adding a specialized API. Keep the native implementation when the replacement changes behaviour or loses on representative workloads.
 

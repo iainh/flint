@@ -1,6 +1,6 @@
 # Eliminate known closure allocations
 
-**Proposal.** Start with standalone `result.try` calls whose callback is a visible lambda, including ordinary `use` blocks. Compile the success arm as a direct call with the captured values as arguments. Keep the error arm independent of the callback. This needs no new syntax, C helper or runtime representation.
+**Proposal, steps 1 and 2 implemented in 0.24.** Start with standalone `result.try` calls whose callback is a visible lambda, including ordinary `use` blocks. Compile the success arm as a direct call with the captured values as arguments. Keep the error arm independent of the callback. This needs no new syntax, C helper or runtime representation.
 
 On the self-hosted compiler's serial parsing workload, this removed 185,308 of 200,610 heap closure allocations. It also removed every retain/release pair saved by the earlier [capture transfer prototype](closure-ownership.md). Eliminate the environment before optimizing how to unpack it. Measure transfer again on closures that remain.
 

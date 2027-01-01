@@ -419,6 +419,30 @@ fn paths(name: String, f: core.Expr) -> Result(#(Path, Path), Nil) {
   }
 }
 
+// A visible lambda is worth a match on its own: the library calls it at
+// most once, so its captures can stay in scope instead of in a closure.
+// Anything else needs a map below it, whose constructor then disappears.
+fn fuse(work: Work, at: syntax.Loc, out: core.Ty, name: String, args: List(core.Expr)) -> Result(#(Work, core.Expr), Nil) {
+  case args {
+    [input, f] -> {
+      use #(yes, no) <- result.try(paths(name, f))
+      let worthwhile = case f, input {
+        core.Expr(_, _, core.Lambda(_, _)), _ -> True
+        _, core.Expr(_, _, core.Direct(inner, [_, g])) -> fixed(g) && result.is_ok(prepend(inner, g, yes, no))
+        _, _ -> False
+      }
+      case worthwhile {
+        True -> {
+          let #(source, good, bad) = chain(input, yes, no)
+          split(work, at, out, source, good, bad)
+        }
+        False -> Error(Nil)
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
 fn block(work: Work, e: core.Expr, steps: List(core.Step)) -> #(Work, core.Expr) {
   case e {
     core.Expr(at, _, core.Let(name, value, body)) -> {
@@ -484,31 +508,15 @@ fn match_array(at: syntax.Loc, out: core.Ty, x: core.Expr, arms: List(core.Arm))
 
 fn expr(work: Work, e: core.Expr) -> #(Work, core.Expr) {
   case e { core.Expr(at, t, node) -> case node {
-    // Require a map below the outer call, whether it is a terminal or
-    // itself a map. Look before descending so a prefix can't fuse early.
-    core.Direct(name, [core.Expr(_, _, core.Direct(inner, [input, g])), f] as args) -> {
-      let fused = case fixed(g) {
-        True -> {
-          use #(yes, no) <- result.try(paths(name, f))
-          use #(a, b) <- result.try(prepend(inner, g, yes, no))
-          let #(source, good, bad) = chain(input, a, b)
-          split(work, at, t, source, good, bad)
+    // Look before descending so a prefix can't fuse early.
+    core.Direct(name, args) -> case fuse(work, at, t, name, args) {
+      Ok(pair) -> pair
+      Error(_) -> {
+        let #(next, xs) = list.map_fold(args, work, expr)
+        case lower_call(next, at, name, xs) {
+          Ok(pair) -> pair
+          Error(_) -> #(next, core.Expr(at, t, core.Direct(name, xs)))
         }
-        False -> Error(Nil)
-      }
-      case fused {
-        Ok(pair) -> pair
-        Error(_) -> {
-          let #(next, xs) = list.map_fold(args, work, expr)
-          #(next, core.Expr(at, t, core.Direct(name, xs)))
-        }
-      }
-    }
-    core.Direct(name, args) -> {
-      let #(next, xs) = list.map_fold(args, work, expr)
-      case lower_call(next, at, name, xs) {
-        Ok(pair) -> pair
-        Error(_) -> #(next, core.Expr(at, t, core.Direct(name, xs)))
       }
     }
     core.Make(tag, args) -> {

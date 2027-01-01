@@ -2652,9 +2652,12 @@ const Instance = struct {
             try stages.append(c.a, input);
             input = input.data.call.args[0];
         }
-        if (stages.items.len == 0 or (maps and stages.items.len == 1)) return null;
+        // A visible lambda is worth a match on its own: the library calls it
+        // at most once, so its captures can stay in scope instead of in a
+        // closure. Anything else needs a map whose constructor disappears.
+        if (stages.items.len == @intFromBool(maps) and (unwrap or last.data != .lambda)) return null;
         const loc = e.loc;
-        const source = (try c.substitute(inst.f.uses.get(stages.getLast()).?.sig, &inst.sub, true)).args[0];
+        const source = if (stages.getLastOrNull()) |first| (try c.substitute(inst.f.uses.get(first).?.sig, &inst.sub, true)).args[0] else sig.args[0];
         const payload = try c.node(loc, .{ .name = "0payload" });
         var values = [2]Expr{ payload, payload };
         while (stages.pop()) |stage_expr| {

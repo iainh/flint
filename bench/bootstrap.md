@@ -277,6 +277,8 @@ The [Zig](../src/specialize.zig) and [Flint](../compiler/src/fold.fl) passes use
 
 The chain can end in another map, `unwrap`, `lazy_unwrap`, `result.try`, `result.try_recover` or `option.then`. A returned variant keeps its final box. A dynamic callback or a computed eager default stops fusion at that call. Only the named library functions receive this treatment.
 
+With an inline callback, none of these calls needs a `map` in front. [Standalone calls](../proposals/closure-elimination.md), including `use`, match the input and call the callback’s body directly, so its captures never move into a closure.
+
 ## Known callbacks and safe list fusion
 
 For `list.fold` and `list.map_reduce`, both compilers can call a project function or inline lambda directly. The worker passes captured `Int` and `Bool` values as arguments. Dynamic callbacks and managed captures still use closures. This alone changes no callback order: `map_reduce` already interleaves its two callbacks.
