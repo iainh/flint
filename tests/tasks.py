@@ -48,6 +48,144 @@ class Tasks(unittest.TestCase):
                 self.assertEqual(p.returncode, 1, p.stderr)
                 self.assertIn('reserved module prefix flint/', p.stderr)
 
+    def test_scoped_receiver(self):
+        self.main.write_text('''import flint/actor as a
+import flint/channel
+import flint/option.{Some}
+import flint/string
+import flint/task
+
+fn handle(state: String, msg: String) -> a.Next(String, Nil) {
+  case msg {
+    "stop" -> a.Stop(state)
+    _ -> a.Continue(string.append(state, msg))
+  }
+}
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 2)
+  let result = task.scope(fn(scope) {
+    let builder = a.receiver("a", on_message: handle)
+      |> a.receiver_on_stop(fn(last) {
+        let assert Ok(Nil) = channel.try_send(tx, last)
+        Nil
+      })
+    let bad = a.receiver_mailbox(builder, capacity: 0, max_waiters: 1)
+    let assert Error(a.InvalidMailboxConfig(0, 1)) = a.start(bad, in: scope)
+    let assert Ok(box) = builder |> a.receiver_mailbox(capacity: 4, max_waiters: 0) |> a.start(in: scope)
+    assert a.try_send(to: box, message: "b") == Ok(Nil)
+    let sent = task.start(scope, fn() { a.try_send(to: box, message: "c") })
+    assert task.await(sent) == Ok(Nil)
+    assert a.try_send(to: box, message: "stop") == Ok(Nil)
+    assert channel.receive(rx) == Ok(Some("abc"))
+    assert a.try_send(to: box, message: "late") == Error(a.TrySendStopped("late"))
+    let assert Ok(idle) = a.start(builder, in: scope)
+    idle
+  })
+  let assert Ok(closed) = result
+  assert a.try_send(to: closed, message: "after") == Error(a.TrySendStopped("after"))
+  assert channel.try_receive(rx) == Ok(Some("a"))
+}
+''')
+        self.compare()
+        self.leak_check('')
+
+    def test_receiver_shutdown(self):
+        # The first handler owns its state while parked. A second message
+        # fills the ring. Shutdown must wake the handler and discard the ring.
+        self.main.write_text('''import flint/actor
+import flint/channel
+import flint/option.{None}
+import flint/string
+import flint/task
+
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+  let assert Ok(#(gate, blocked)) = channel.bounded(capacity: 1)
+  let assert Ok(#(done, stopped)) = channel.bounded(capacity: 1)
+  let result = task.scope(fn(s) {
+    let builder = actor.receiver(0, on_message: fn(n: Int, msg: String) -> actor.Next(Int, Nil) {
+      let assert Ok(Nil) = channel.try_send(tx, msg)
+      let _ = channel.receive(blocked)
+      panic as "cancelled handler resumed"
+      actor.Continue(n + 1)
+    }) |> actor.receiver_mailbox(capacity: 1, max_waiters: 0)
+       |> actor.receiver_on_stop(fn(last) {
+         assert !task.is_cancelled()
+         let assert Ok(Nil) = channel.try_send(done, last)
+         Nil
+       })
+    let assert Ok(box) = actor.start(builder, in: s)
+    assert actor.try_send(to: box, message: "first") == Ok(Nil)
+    assert channel.receive(rx) == Ok("first")
+    assert actor.try_send(to: box, message: "second") == Ok(Nil)
+    let third = string.append("th", "ird")
+    assert actor.try_send(to: box, message: third) == Error(actor.TrySendMailboxFull("third"))
+    Nil
+  })
+  assert result == Ok(Nil)
+  assert channel.try_receive(stopped) == Ok(None)
+  channel.close_sender(gate)
+}
+''')
+        self.compare()
+        self.leak_check('')
+
+    def test_receiver_failed_stop(self):
+        self.main.write_text('''import flint/actor
+import flint/channel
+import flint/option.{Some}
+import flint/string
+import flint/task
+
+fn fail(n: Int, m: Int) -> actor.Next(Int, String) {
+  actor.StopError(n + m, string.append("not", " ready"))
+}
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+  let result = task.scope(fn(s) {
+    let assert Ok(box) = actor.receiver(8, on_message: fail)
+      |> actor.receiver_on_stop(fn(last) {
+        assert channel.try_send(tx, last) == Ok(Nil)
+        Nil
+      })
+      |> actor.start(in: s)
+    assert actor.try_send(to: box, message: 5) == Ok(Nil)
+    assert channel.receive(rx) == Ok(Some(13))
+    string.append("discard", " me")
+  })
+  assert result == Error(task.TaskFailure(Some(task.TaskChildRuntimeFailed(0)), []))
+}
+''')
+        self.compare()
+        self.leak_check('')
+
+    def test_receiver_contracts(self):
+        for statement, reason in [
+            ('let launch = a.start let _ = launch(builder, s)', 'direct|right|scope'),
+            ('let other = s let _ = a.start(builder, in: other)', 'escape|alias|right|scope'),
+            ('let _ = task.scope(fn(inner) { a.start(builder, in: s) })', 'capture|scope'),
+            ('let _ = a.receiver_on_stop(builder, fn(_) { task.yield() })', 'suspend'),
+            ('let _ = a.receiver_on_stop(builder, fn(_) { let _ = sel Nil })', 'shareable|capture'),
+            ('let _ = a.receiver(1, on_message: fn(n: Int, m: Int) -> a.Next(Int, Nil) { let _ = select.wait(sel) a.Stop(n) })', 'shareable|capture'),
+            ('let _ = a.start(a.receiver(sel, on_message: keep), in: s)', 'shareable|transfer'),
+        ]:
+            with self.subTest(statement=statement):
+                self.main.write_text('''import flint/actor as a
+import flint/select
+import flint/task
+fn keep(state: t, msg: Int) -> a.Next(t, Nil) { a.Continue(state) }
+@native_only pub fn main() -> Nil {
+  let _ = task.scope(fn(s) {
+    let builder = a.receiver(1, on_message: keep)
+    let sel = select.new() |> select.select(select.after(1))
+    ''' + statement + '''
+    Nil
+  })
+  Nil
+}
+''')
+                self.compare(reject=reason)
+
     def test_nested_maps(self):
         # DESIGN §§17–18: even the last worker must make progress at a join.
         # Keep the shared list live after both levels have released their captures.

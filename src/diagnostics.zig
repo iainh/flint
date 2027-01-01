@@ -522,6 +522,7 @@ fn writeTypeDiff(a: Allocator, w: *std.Io.Writer, reason: Str, use_color: bool) 
 }
 
 pub const std_modules = [_]Str{
+    "flint/actor",
     "flint/args",
     "flint/array",
     "flint/bit_array",

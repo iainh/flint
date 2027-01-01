@@ -246,7 +246,10 @@ const Encoder = struct {
     }
     fn address(e: Encoder, dest: Reg, kind: Fragment.Kind, data: m.Str) !void {
         if (arm64) return e.arm().address(dest, kind, data);
-        try e.bytes(&.{ 0x48, 0x8d, 0x05 | (@backingInt(dest) << 3) });
+        // actor_launch takes its apply address in r9. Put the high register
+        // bit in REX.R, not in the ModRM addressing mode.
+        const r = @backingInt(dest);
+        try e.bytes(&.{ 0x48 | ((r >> 3) << 2), 0x8d, 0x05 | ((r & 7) << 3) });
         try e.obj.mark(kind, data);
     }
 
@@ -290,7 +293,7 @@ const Encoder = struct {
                 if (tasks.dispatch(e.p, e.f, c)) |d| {
                     if (d.unlimited) try e.imm(args[2], std.math.maxInt(i64));
                     const i = d.arity(c.args.len) - d.count;
-                    // The code pointer is among the first four arguments.
+                    // The code pointer always fits in an argument register.
                     // All four layout flags fit in registers on AAPCS64.
                     if (d.apply) |symbol| try e.address(args[i - 1], .address, symbol);
                     for (d.flags[0..d.count], i..) |flag, j| {

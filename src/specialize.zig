@@ -960,6 +960,7 @@ const Check = struct {
             const path = c.mods[f.mod].path;
             const name = f.decl.name;
             const external = eq(path, "<clang>") or eq(path, "<flint/task>") or
+            m.actorPrimitive(path, name) or
             ((eq(path, "<flint/channel>") or eq(path, "<flint/select>")) and std.mem.startsWith(u8, name, "chan_")) or
             (eq(path, "<flint/list>") and (eq(name, "restore") or eq(name, "list_push"))) or
             (eq(path, "<flint/dict>") and (eq(name, "hash") or std.mem.startsWith(u8, name, "champ_"))) or
@@ -2343,23 +2344,27 @@ const Instance = struct {
     fn callee(inst: *Instance, c: *Check, loc: Loc, name: Str, use: Use, sig: Ty) !Str {
         if (use.generic_ctor) return c.ctorRef(loc, name, sig.result());
         const target = use.target orelse return name;
-        if (eq(c.mods[target.mod].path, "<flint/task>")) {
+        const path = c.mods[target.mod].path;
+        const actor = eq(path, "<flint/actor>");
+        if (eq(path, "<flint/task>") or (actor and eq(target.decl.name, "actor_launch"))) {
             const task = target.decl.name;
             // race, race_ok, with_timeout and blocking take their callback first.
             const first = eq(task, "race") or eq(task, "race_ok") or eq(task, "with_timeout") or eq(task, "blocking");
-            if (first or eq(task, "start") or std.mem.find(u8, task, "map") != null) {
+            if (actor or first or eq(task, "start") or std.mem.find(u8, task, "map") != null) {
                 var seen: std.StringHashMapUnmanaged(void) = .empty;
                 defer seen.deinit(c.a);
-                for (sig.args[if (first) 0 else 1].args) |payload| try c.transferable(loc, payload, &seen);
+                const at = if (actor) inst.caller else loc;
+                for (sig.args[if (first) 0 else 1].args) |payload| try c.transferable(at, payload, &seen);
             }
         }
-        // DESIGN §18: a channel, reply or select payload crosses threads.
-        const path = c.mods[target.mod].path;
-        if ((eq(path, "<flint/channel>") or eq(path, "<flint/select>")) and std.mem.startsWith(u8, target.decl.name, "chan_") and std.mem.endsWith(u8, target.decl.name, "_value")) {
+        // DESIGN §18: a channel, reply, select or mailbox payload crosses threads.
+        const channel = eq(path, "<flint/channel>") or eq(path, "<flint/select>");
+        const channel_value = channel and std.mem.startsWith(u8, target.decl.name, "chan_") and std.mem.endsWith(u8, target.decl.name, "_value");
+        if (channel_value or (actor and eq(target.decl.name, "actor_offer"))) {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(c.a);
             // Report the user's call of the public wrapper, not its body.
-            const at = if (eq(loc.path, "<flint/channel>") or eq(loc.path, "<flint/select>")) inst.caller else loc;
+            const at = if (actor or eq(loc.path, "<flint/channel>") or eq(loc.path, "<flint/select>")) inst.caller else loc;
             try c.transferable(at, sig.args[sig.args.len - 2], &seen);
         }
         const n = try c.instance(target, sig, inst.sourceLoc(loc));
@@ -3019,6 +3024,7 @@ fn run(a: A, d: *m.Diagnostic, source: []const m.Module, inferred: ?*Inferred, f
             // Task primitives have no Flint body to check. Creating dummy
             // Nil instances would emit an unused dispatcher per operation.
             if (generic and eq(modules[f.mod].path, "<flint/task>")) continue;
+            if (generic and m.actorPrimitive(modules[f.mod].path, f.decl.name)) continue;
             if (generic and std.mem.startsWith(u8, f.decl.name, "chan_") and (eq(modules[f.mod].path, "<flint/channel>") or eq(modules[f.mod].path, "<flint/select>"))) continue;
             var sub: Sub = .empty;
             _ = try c.instance(f, try c.substitute(f.sig, &sub, true), f.decl.loc);

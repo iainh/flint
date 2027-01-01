@@ -17,6 +17,13 @@ FlGroup *fl_group_new(void);
 // refusal. Cancellation can skip queued callbacks. Claimed callbacks run
 // through cleanup and can poll for cancellation (including from ancestors).
 int fl_group_start(FlGroup *group, void (*run)(void *), void *ctx);
+// A private actor group holds a single reusable job. Reserve before sharing
+// the mailbox. Any sender can publish a turn. The last turn must retire
+// the job, even during cancellation, before the scope's join can finish.
+int fl_group_reserve(FlGroup *group, void (*run)(void *), void *ctx);
+void fl_group_publish(FlGroup *group);
+// Called only by the last turn, before non-suspending mandatory cleanup.
+void fl_group_retire(void);
 void fl_group_cancel(FlGroup *group);
 int fl_group_cancelled(FlGroup *group);
 // Whether the job running on this thread, if any, has been cancelled.

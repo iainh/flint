@@ -33,7 +33,11 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 }
 
 // Only io has no source module. Keep this list in sync with library.fl.
-pub const embedded_modules = .{ "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "task", "uri", "writer" };
+pub const embedded_modules = .{ "actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "task", "uri", "writer" };
+
+pub fn actorPrimitive(path: Str, name: Str) bool {
+    return std.mem.eql(u8, path, "<flint/actor>") and (std.mem.eql(u8, name, "actor_launch") or std.mem.eql(u8, name, "actor_offer"));
+}
 
 // Only compiler-provided files can declare these word-ABI entry points.
 // A project's src/bytes.fl must never acquire the runtime's privileges.
@@ -51,6 +55,7 @@ pub fn nativeHandle(path: Str, name: Str) bool {
     const eq = std.mem.eql;
     return (eq(u8, path, "<flint/bit_array>") and eq(u8, name, "BitArray")) or
         (eq(u8, path, "<flint/bytes>") and eq(u8, name, "Bytes")) or eq(u8, path, "<flint/writer>") or
+        (eq(u8, path, "<flint/actor>") and (eq(u8, name, "Mailbox") or std.mem.startsWith(u8, name, "Mailbox$"))) or
         (eq(u8, path, "<flint/task>") and (eq(u8, name, "Scope") or eq(u8, name, "Handle") or std.mem.startsWith(u8, name, "Handle$")));
 }
 

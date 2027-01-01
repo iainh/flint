@@ -26,6 +26,7 @@ struct Job {
     Job *next, **prev;          // ready FIFO
     Job *sibling, **link;       // unfinished children, including running jobs
     atomic_int cancelled;       // this job alone, e.g. a race's loser
+    _Bool persistent, executing, pending, retiring;
 };
 
 static _Thread_local Job *current;
@@ -54,7 +55,7 @@ int fl_group_cancelled(FlGroup *g) {
     }
 }
 
-int fl_group_current_cancelled(void) { return current && job_cancelled(current); }
+int fl_group_current_cancelled(void) { return current && !current->retiring && job_cancelled(current); }
 
 void fl_group_set_deadline(FlGroup *g, int64_t deadline_ns) { g->deadline = deadline_ns; }
 
@@ -76,18 +77,35 @@ void fl_group_expire_deadlines(int64_t now) {
     }
 }
 
+static void enqueue(Job *job) {
+    job->prev = tail;
+    job->next = NULL;
+    *tail = job;
+    tail = &job->next;
+    pal_cond_broadcast(&changed);
+}
+
 static void execute(Job *job) {
     *job->prev = job->next;
     if (job->next) job->next->prev = job->prev;
     else tail = job->prev;
 
-    if (!job_cancelled(job)) {
+    if (job->persistent || !job_cancelled(job)) {
         Job *saved = current;
         current = job;
+        job->executing = 1;
         pal_mutex_unlock(&lock);
         job->run(job->ctx);
         pal_mutex_lock(&lock);
         current = saved;
+        job->executing = 0;
+        if (job->persistent && !job->retiring) {
+            if (job->pending) {
+                job->pending = 0;
+                enqueue(job);
+            }
+            return;
+        }
     }
 
     *job->link = job->sibling;
@@ -174,7 +192,7 @@ FlGroup *fl_group_new(void) {
     return g;
 }
 
-int fl_group_start(FlGroup *g, void (*run)(void *), void *ctx) {
+static int admit(FlGroup *g, void (*run)(void *), void *ctx, int persistent) {
     pal_mutex_lock(&lock);
     Job *job = NULL;
     if (!g->closed && !fl_group_cancelled(g) && outstanding < MaxJobs)
@@ -182,20 +200,34 @@ int fl_group_start(FlGroup *g, void (*run)(void *), void *ctx) {
     if (!job) {
         atomic_store(&g->cancelled, 1);
     } else {
-        *job = (Job){ .group = g, .run = run, .ctx = ctx, .prev = tail,
+        *job = (Job){ .group = g, .run = run, .ctx = ctx, .persistent = persistent,
                       .sibling = g->children, .link = &g->children };
         atomic_init(&job->cancelled, 0);
         if (g->children) g->children->link = &job->sibling;
         g->children = job;
-        *tail = job;
-        tail = &job->next;
+        if (!persistent) enqueue(job);
         outstanding++;
     }
     int admitted = job != NULL;
-    pal_cond_broadcast(&changed);
+    if (!admitted) pal_cond_broadcast(&changed);
     pal_mutex_unlock(&lock);
     return admitted;
 }
+
+int fl_group_start(FlGroup *g, void (*run)(void *), void *ctx) { return admit(g, run, ctx, 0); }
+int fl_group_reserve(FlGroup *g, void (*run)(void *), void *ctx) { return admit(g, run, ctx, 1); }
+
+void fl_group_publish(FlGroup *g) {
+    pal_mutex_lock(&lock);
+    Job *job = g->children;
+    // A sender can see Idle just before the previous turn returns. Never
+    // let two workers enter the same ticket, even during that handoff.
+    if (job->executing) job->pending = 1;
+    else enqueue(job);
+    pal_mutex_unlock(&lock);
+}
+
+void fl_group_retire(void) { current->retiring = 1; }
 
 // DESIGN §17: a yielding job lends its stack to one ready job, so a
 // one-worker race still runs both branches. Only one level deep: a job run

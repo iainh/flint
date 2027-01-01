@@ -98,7 +98,7 @@ fn returning(t: core.Ty) -> K {
 
 fn callbacks(name: String) -> Bool {
   case name {
-    "flint/task.start" -> True
+    "flint/task.start" | "flint/actor.actor_launch" -> True
     "flint/task." <> _ -> root(name)
     _ -> False
   }

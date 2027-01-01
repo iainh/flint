@@ -724,6 +724,7 @@ pub fn split_metadata(body: String, file: String) -> #(String, String, List(Labe
 
 pub fn std_modules() -> List(String) {
   [
+    "flint/actor",
     "flint/args",
     "flint/array",
     "flint/bit_array",

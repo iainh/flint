@@ -890,6 +890,7 @@ const Parser = struct {
             .params = params,
             .result = if (try p.take("->")) try p.typeRef() else null,
             .body = try p.block(eql(u8, name.loc.path, "<flint/io>") or eql(u8, name.loc.path, "<flint/task>") or
+                (!public and model.actorPrimitive(name.loc.path, name.text)) or
                 (!public and (eql(u8, name.loc.path, "<flint/channel>") or eql(u8, name.loc.path, "<flint/select>")) and std.mem.startsWith(u8, name.text, "chan_")) or
                 attrs.no_suspend and ((!public and attrs.native_only) or
                 (!public and eql(u8, name.loc.path, "<flint/list>") and (eql(u8, name.text, "restore") or eql(u8, name.text, "list_push"))) or

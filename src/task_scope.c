@@ -1,6 +1,7 @@
 #include "rt.h"
 #include "pool.h"
 #include "task_failure.h"
+#include "actor.h"
 #include "pal_thread.h"
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -104,12 +105,21 @@ struct Scope {
     FlGroup *group;
     FlTaskReports reports;
     Child *children;
+    FlActorLink *actors;
     atomic_long cause; // first RuntimeCause tag observed, or -1
     long detail;       // written once by the thread that set cause
     long started;
     Word error;        // try_all: the first child Error(e), owned here
     _Bool error_managed;
 };
+
+void fl_task_attach_actor(Word owner, FlActorLink *link) {
+    Scope *scope = (Scope *)fl_field_borrow(owner, 0);
+    link->sink = (FlTaskSink){&scope->reports, scope->started++};
+    link->next = scope->actors;
+    scope->actors = link;
+    fl_drop(owner);
+}
 
 // Not a RuntimeCause: a child's application Error reported by fail_fast.
 enum { CHILD_ERROR = 100 };
@@ -199,6 +209,14 @@ FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word resu
     FlTaskSink previous = fl_task_bind_reports((FlTaskSink){&scope.reports, -1});
     int initialized = fl_task_enter2(apply, body, owner, 1, &result) == FL_OK;
     fl_task_bind_reports(previous);
+    for (FlActorLink *a = scope.actors; a; a = a->next) a->close(a);
+    while (scope.actors) {
+        FlActorLink *a = scope.actors;
+        scope.actors = a->next;
+        fl_group_join(a->group);
+        if (a->failed) fail(&scope, FL_TASK_CHILD_RUNTIME_FAILED, a->sink.index);
+        fl_drop(a->mailbox);
+    }
     int status = fl_group_join_status(scope.group);
     while (scope.children) {
         Child *child = scope.children;

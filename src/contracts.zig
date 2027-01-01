@@ -116,7 +116,12 @@ const Function = struct {
         return eq(f.module.name, "flint/task") and eq(f.module.path, "<flint/task>");
     }
 
-    fn storesTransform(f: Function) bool {
+    fn actor(f: Function) bool {
+        return eq(f.module.name, "flint/actor") and eq(f.module.path, "<flint/actor>");
+    }
+
+    fn storesCallback(f: Function) bool {
+        if (f.actor()) return eq(f.decl.name, "receiver") or eq(f.decl.name, "receiver_on_stop");
         return eq(f.module.name, "flint/select") and (eq(f.decl.name, "map") or eq(f.decl.name, "select_map"));
     }
 
@@ -624,7 +629,7 @@ const Frame = struct {
                 const v = try self.resolve(name, e.loc);
                 // Ordinary function types cannot carry the storage restriction
                 // through a higher-order call. Check these at direct calls.
-                if (v.function) |f| if (f.launches() or f.storesTransform())
+                if (v.function) |f| if (f.launches() or f.storesCallback())
                     return self.d.fail(e.loc, "{s} must be called directly", .{name});
                 return v;
             },
@@ -773,9 +778,9 @@ const Frame = struct {
                     // patterns, not the original head/tail positions.
                     if (reverse) stored.effects = v.effects;
                     const worker = f != null and f.?.launches() and typed(slot).signature != null;
-                    // Stored transforms can outlive this call. Unlike joined
+                    // Stored callbacks can outlive this call. Unlike joined
                     // workers they must also pass the loan check below.
-                    if (worker or (f != null and f.?.storesTransform() and typed(slot).signature != null)) {
+                    if (worker or (f != null and f.?.storesCallback() and typed(slot).signature != null)) {
                         if (!v.shareable) return self.d.fail(arg.loc, "{s} requires a callback with proven shareable captures", .{call.name});
                         // DESIGN §18: blocking work runs on its own pool. It may
                         // be native-only but must never suspend there.
@@ -800,6 +805,10 @@ const Frame = struct {
                     // Don't propagate this proof through arbitrary callbacks:
                     // list.map, for example, can introduce a new environment.
                     if (reverse) return stored;
+                    // Specialization checks the concrete message and error
+                    // types at actor_launch. Only the result, not the builder,
+                    // can be captured by another worker.
+                    if (target.actor() and eq(target.decl.name, "start")) return .{ .shareable = true };
                     // Only checked worker outputs cross these boundaries.
                     // A scope body, by contrast, runs on the caller.
                     if (target.task() and (eq(target.decl.name, "await") or (target.launches() and !eq(target.decl.name, "start"))))

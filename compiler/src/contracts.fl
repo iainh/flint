@@ -783,7 +783,7 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     syntax.Text(_, _) -> Ok(Eval(scalar(), state))
     syntax.Name(at, name) -> case env { Env(_, _, _, depth, locals, _) -> {
       let found = resolve(env, locals, depth, at, name, state)
-      case found { Eval(Value(_, _, target, _, _, _, _, _), _) -> case either(restricted(target), stores_transform(target)) {
+      case found { Eval(Value(_, _, target, _, _, _, _, _), _) -> case either(restricted(target), stores_callback(target)) {
         True -> Error(diagnostic(env, at, string.append(name, " must be called directly")))
         False -> Ok(found)
       } }
@@ -1021,9 +1021,10 @@ fn construct(env: Env, args: List(syntax.Expr), names: List(String), state: Stat
     }
   } }
 }
-fn stores_transform(target: Target) -> Bool {
+fn stores_callback(target: Target) -> Bool {
   case target {
     Target("flint/select", "map", _, _, _) | Target("flint/select", "select_map", _, _, _) -> True
+    Target("flint/actor", "receiver", _, _, _) | Target("flint/actor", "receiver_on_stop", _, _, _) -> True
     _ -> False
   }
 }
@@ -1064,6 +1065,9 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
       Target("flint/list", "reverse", _, _, _) -> Ok(Eval(plain(stored, transferability), state))
       Target("flint/task", "start", _, _, _) -> Ok(Eval(plain(effects(ret), Unknown), state))
       Target("flint/task", "await", _, _, _) -> Ok(Eval(scalar(), state))
+      // actor_launch checks the concrete message and error types. Only
+      // the result, not the builder, can be captured by another worker.
+      Target("flint/actor", "start", _, _, _) -> Ok(Eval(scalar(), state))
       _ -> case restricted(target) {
         True -> Ok(Eval(scalar(), state))
         False -> {
@@ -1092,8 +1096,8 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
         Error(msg) -> Error(msg)
         Ok(Eval(v, next)) -> case v { Value(e, _, _, loan, safe, _, _, _) -> {
           let arg_loc = syntax.expr_loc(arg)
-          // Stored transforms also need the loan check below.
-          let transfer = case either(worker, both(stores_transform(target), callback(slot))) {
+          // Stored callbacks also need the loan check below.
+          let transfer = case either(worker, both(stores_callback(target), callback(slot))) {
             True -> case safe {
               Shareable -> ""
               NativeCapture -> "'captured callback' requires @native_only placement; expected shareable captures" <> causal_notes_for(env, Placement, Ok(arg), True)

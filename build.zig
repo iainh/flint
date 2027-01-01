@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .link_libc = true,
         }) });
-        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/channel.c", "src/batch.c", "src/reactor.c", "src/timer_service.c", "src/task_race.c", "src/blocking_pool.c" } });
+        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/actor.c", "src/channel.c", "src/batch.c", "src/reactor.c", "src/timer_service.c", "src/task_race.c", "src/blocking_pool.c" } });
         compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
@@ -117,7 +117,7 @@ pub fn build(b: *std.Build) void {
     host_tests.root_module.addIncludePath(b.path("src"));
     host_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/host.c", "src/host.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     tests.dependOn(&b.addRunArtifact(host_tests).step);
-    inline for (.{ "pool", "task_map", "task_scope", "channel" }) |name| {
+    inline for (.{ "pool", "task_map", "task_scope", "actor", "channel" }) |name| {
         const suite = b.addExecutable(.{ .name = name ++ "-tests", .root_module = b.createModule(.{
             .target = target,
             .optimize = optimize,
@@ -127,9 +127,9 @@ pub fn build(b: *std.Build) void {
         suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "src/pool.c" } });
         if (comptime !std.mem.eql(u8, name, "pool"))
             suite.root_module.addCSourceFiles(.{ .files = &.{ "src/" ++ name ++ ".c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
-        // Map callbacks enter through the abnormal-return shim in task_scope.c,
+        // Map and actor callbacks enter through the checked shim in task_scope.c,
         // and cancelled channel waits leave through its fl_task_abandon.
-        if (comptime std.mem.eql(u8, name, "task_map") or std.mem.eql(u8, name, "channel"))
+        if (comptime std.mem.eql(u8, name, "task_map") or std.mem.eql(u8, name, "actor") or std.mem.eql(u8, name, "channel"))
             suite.root_module.addCSourceFiles(.{ .files = &.{"src/task_scope.c"} });
         if (comptime std.mem.eql(u8, name, "task_scope"))
             suite.root_module.addCSourceFiles(.{ .files = &.{"src/task_race.c"} });

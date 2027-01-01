@@ -175,6 +175,8 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/array.array_set_or_keep" -> Ok("fl_array_set_or_keep")
     "flint/list.restore" -> Ok("fl_list_restore")
     "flint/list.list_push" -> Ok("fl_list_push")
+    "flint/actor.actor_launch" -> Ok("fl_actor_launch_run")
+    "flint/actor.actor_offer" -> Ok("fl_actor_offer")
     "flint/task.read_ints" -> Ok("fl_task_read_ints")
     "flint/task.map" -> map_symbol("fl_task_map_", args, False)
     "flint/task.map_limit" -> map_symbol("fl_task_map_limit_", args, False)

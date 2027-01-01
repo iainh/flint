@@ -1790,6 +1790,14 @@ We build the selector inside the till's task. A selector holds functions such as
 
 For a single answer instead of a stream, `channel.oneshot()` returns a `Reply` that one task answers with `channel.respond` and an `Awaiter` that another task reads with `channel.await_reply(wait, within: 1000)`.
 
+### Give the till its own state
+
+If the till needs to keep a running total, a [scoped receiver](src/actor.fl) can own it. Build one with `actor.receiver(0, on_message: add)` and call `actor.start(builder, in: s)` inside `task.scope(fn(s) { ... })`. Each call to `add` receives the previous total and one sale. Return `actor.Continue(total + sale)` to accept another message or `actor.Stop(total + sale)` to close the till. An idle till holds no worker thread.
+
+`actor.try_send(to: box, message: sale)` returns `Ok(Nil)` as soon as the sale enters the mailbox. If the mailbox is full or closed, the error gives you the sale back. **Wait for a receipt before leaving the scope** if you need to know the till recorded the sale. The handler can send the receipt on a channel. Once the scope body returns, Flint discards unread sales and cancels a handler that’s still running.
+
+Use `actor.receiver_on_stop` for cleanup that can’t suspend. It runs once with `Some(total)` if the handler returned a final state, or `None` if it exited abnormally after taking the previous state.
+
 ## C interoperability
 
 The cinema charges $8 for films that start before 5 p.m. and $12 for later shows. The ticket desk already has a C function that picks the price. Let’s call it from Flint.

@@ -13,8 +13,10 @@ pub fn check(a: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module) 
     var c: Check = .{ .a = a, .d = d };
     defer c.rights.deinit(a);
     for (modules) |mod| {
-        if (eq(mod.name, "flint/task")) {
-            if (!eq(mod.path, "<flint/task>")) return d.fail(.{ .path = mod.path, .line = 1, .column = 1 }, "flint/task is compiler-owned", .{});
+        // Only the embedded actor wrapper may forward a Scope to actor_launch.
+        if (eq(mod.name, "flint/task") or eq(mod.name, "flint/actor")) {
+            const path: Str = if (eq(mod.name, "flint/task")) "<flint/task>" else "<flint/actor>";
+            if (!eq(mod.path, path)) return d.fail(.{ .path = mod.path, .line = 1, .column = 1 }, "{s} is compiler-owned", .{mod.name});
             continue;
         }
         c.imports = mod.imports;
@@ -60,10 +62,14 @@ const Check = struct {
     }
 
     fn task(c: *Check, name: Str, member: Str) bool {
+        return c.operation("flint/task", name, member);
+    }
+
+    fn operation(c: *Check, comptime module: Str, name: Str, member: Str) bool {
         const dot = std.mem.findScalar(u8, name, '.') orelse return false;
         if (!eq(name[dot + 1 ..], member)) return false;
-        if (eq(name[0..dot], "0:flint/task")) return true;
-        for (c.imports) |imp| if (eq(imp.name, "flint/task") and eq(imp.qualifier() orelse continue, name[0..dot])) return true;
+        if (eq(name[0..dot], "0:" ++ module)) return true;
+        for (c.imports) |imp| if (eq(imp.name, module) and eq(imp.qualifier() orelse continue, name[0..dot])) return true;
         return false;
     }
 
@@ -88,12 +94,12 @@ const Check = struct {
     fn ordinary(c: *Check, loc: m.Loc, name: Str) Error!void {
         if (c.task(name, "RawScope") or c.task(name, "RawHandle"))
             return c.d.fail(loc, "opaque task constructor '{s}' is private", .{name});
-        if (c.task(name, "scope") or c.task(name, "start") or c.task(name, "await") or c.task(name, "discard"))
+        if (c.task(name, "scope") or c.task(name, "start") or c.task(name, "await") or c.task(name, "discard") or c.operation("flint/actor", name, "start"))
             return c.d.fail(loc, "'{s}' must be called directly", .{name});
         if (c.find(name)) |i| {
             try c.setOriginLabel(c.rights.items[i]);
             if (i < c.boundary) return c.d.fail(loc, "cannot capture task right '{s}'", .{name});
-            return c.d.fail(loc, "task right '{s}' cannot escape or be aliased; use it directly in task.start, task.await or task.discard", .{name});
+            return c.d.fail(loc, "task right '{s}' cannot escape or be aliased; use it directly in task.start, actor.start, task.await or task.discard", .{name});
         }
     }
 
@@ -131,7 +137,7 @@ const Check = struct {
         try c.expr(l.body);
     }
 
-    fn useRight(c: *Check, arg: *const m.Expr, start: bool) Error!void {
+    fn useRight(c: *Check, arg: *const m.Expr, launcher: ?Str) Error!void {
         if (arg.data == .name) {
             const name = arg.data.name;
             if (c.find(name)) |i| {
@@ -140,8 +146,8 @@ const Check = struct {
                     try c.setOriginLabel(r.*);
                     return c.d.fail(arg.loc, "cannot capture task right '{s}'", .{name});
                 }
-                if (start and r.state == .scope) return;
-                if (!start and r.state != .scope) {
+                if (launcher != null and r.state == .scope) return;
+                if (launcher == null and r.state != .scope) {
                     if (r.state == .taken) {
                         const first = try c.originLabel(r.*);
                         if (r.consumed_at) |prev| {
@@ -156,7 +162,7 @@ const Check = struct {
                 }
             }
         }
-        if (start) return c.d.fail(arg.loc, "task.start requires the owning task.scope parameter", .{});
+        if (launcher) |name| return c.d.fail(arg.loc, "{s} requires the owning task.scope parameter", .{name});
         return c.d.fail(arg.loc, "expected a handle bound directly by let from task.start", .{});
     }
 
@@ -171,7 +177,7 @@ const Check = struct {
                 const args = e.data.call.args;
                 if (s.binding == null or eq(s.binding.?, "_") or args.len != 2 or args[1].data != .lambda or args[1].data.lambda.params.len != 0)
                     return c.d.fail(e.loc, "expected let handle = task.start(scope, fn() {{ ... }})", .{});
-                try c.useRight(args[0], true);
+                try c.useRight(args[0], "task.start");
                 try c.callback(args[1], false);
                 try c.rights.append(c.a, .{ .name = s.binding.?, .loc = s.loc, .state = .live });
             } else try c.expr(e);
@@ -208,7 +214,12 @@ const Check = struct {
                 }
                 if (c.task(call.name, "await") or c.task(call.name, "discard")) {
                     if (args.len != 1) return c.d.fail(e.loc, "'{s}' expects one task handle", .{call.name});
-                    return c.useRight(args[0], false);
+                    return c.useRight(args[0], null);
+                }
+                if (c.operation("flint/actor", call.name, "start")) {
+                    if (args.len != 2) return c.d.fail(e.loc, "expected actor.start(builder, in: scope)", .{});
+                    try c.expr(args[0]);
+                    return c.useRight(args[1], "actor.start");
                 }
                 if (c.task(call.name, "start")) return c.d.fail(e.loc, "bind task.start directly with let", .{});
                 try c.ordinary(e.loc, call.name);

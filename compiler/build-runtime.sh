@@ -13,7 +13,7 @@ runtime() {
     clang -O2 -pthread -fPIC -ffunction-sections -fdata-sections -Isrc -nostdlib -r -o "$tmp" compiler/support.c \
         src/runtime.c src/bytes.c src/bit_array.c src/string.c src/fs_posix.c src/path.c src/process_posix.c \
         src/batch.c src/pool.c src/task_map.c src/task_scope.c src/reactor.c src/timer_service.c \
-        src/task_race.c src/blocking_pool.c src/channel.c "$@"
+        src/task_race.c src/blocking_pool.c src/channel.c src/actor.c "$@"
     chmod 644 "$tmp"
     mv -f "$tmp" "$dir/$name.o"
 }

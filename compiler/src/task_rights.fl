@@ -31,6 +31,10 @@ pub fn direct(name: String, args: List(syntax.Expr)) -> Result(Nil, String) {
       [syntax.Name(_, _), syntax.Lambda(_, [], _, _)] -> Ok(Nil)
       _ -> Error("expected let handle = task.start(scope, fn() { ... })")
     }
+    "flint/actor.start" -> case args {
+      [_, syntax.Name(_, _)] -> Ok(Nil)
+      _ -> Error("actor.start requires the owning task.scope parameter")
+    }
     "flint/task.await" | "flint/task.discard" -> case args {
       [syntax.Name(_, _)] -> Ok(Nil)
       _ -> Error("expected a handle bound directly by let from task.start")
@@ -119,22 +123,24 @@ fn callback(scope: headers.Scope, rs: Rights, at: syntax.Loc, ps: List(core.Para
   Ok(rs)
 }
 
-fn use_right(scope: headers.Scope, rs: Rights, arg: core.Expr, start: Bool) -> Result(Rights, String) {
+type Operation { Launch(String) Consume }
+
+fn use_right(scope: headers.Scope, rs: Rights, arg: core.Expr, operation: Operation) -> Result(Rights, String) {
   let core.Expr(at, _, node) = arg
   let name = case node { core.Local(id) -> id _ -> "" }
-  case find(rs, name), start {
+  case find(rs, name), operation {
     Ok(Right(_, _, Outer(_)) as r), _ -> Error(headers.issue(scope, at, "cannot capture task right '" <> name <> "'" <> origin_note(r)))
-    Ok(Right(_, _, Owner)), True -> Ok(rs)
-    Ok(Right(_, _, Live)), False -> Ok(list.map(rs, fn(r) { case r { Right(id, loc, _) -> case id == name {
+    Ok(Right(_, _, Owner)), Launch(_) -> Ok(rs)
+    Ok(Right(_, _, Live)), Consume -> Ok(list.map(rs, fn(r) { case r { Right(id, loc, _) -> case id == name {
       True -> Right(id, loc, Taken(at))
       False -> r
     } } }))
-    Ok(Right(_, _, Taken(prev)) as r), False -> {
+    Ok(Right(_, _, Taken(prev)) as r), Consume -> {
       let notes = origin_note(r) <> diagnostics.format_note("", prev, "'" <> name <> "' was already consumed here")
       Error(headers.issue(scope, at, "task handle '" <> name <> "' was already consumed" <> notes))
     }
-    _, True -> Error(headers.issue(scope, at, "task.start requires the owning task.scope parameter"))
-    _, False -> Error(headers.issue(scope, at, "expected a handle bound directly by let from task.start"))
+    _, Launch(id) -> Error(headers.issue(scope, at, id <> " requires the owning task.scope parameter"))
+    _, Consume -> Error(headers.issue(scope, at, "expected a handle bound directly by let from task.start"))
   }
 }
 
@@ -159,7 +165,7 @@ fn statement(scope: headers.Scope, rs: Rights, at: syntax.Loc, name: String, val
     core.Expr(_, _, core.Direct("flint/task.start", [owner, core.Expr(loc, _, core.Lambda([], body))])) -> case name {
       "_" -> Error(headers.issue(scope, at, "expected let handle = task.start(scope, fn() { ... })"))
       _ -> {
-        use _ <- result.try(use_right(scope, rs, owner, True))
+        use _ <- result.try(use_right(scope, rs, owner, Launch("task.start")))
         use _ <- result.try(callback(scope, rs, loc, [], body, False))
         Ok([Right(name, at, Live), ..rs])
       }
@@ -193,7 +199,7 @@ fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String
       Ok(r) -> Error(headers.issue(scope, at, "task right '" <> name <> "' cannot escape or be aliased" <> origin_note(r)))
     }
     core.Global(name) -> case name {
-      "flint/task.scope" | "flint/task.start" | "flint/task.await" | "flint/task.discard" ->
+      "flint/task.scope" | "flint/task.start" | "flint/task.await" | "flint/task.discard" | "flint/actor.start" ->
         Error(headers.issue(scope, at, name <> " must be called directly"))
       _ -> Ok(rs)
     }
@@ -202,7 +208,11 @@ fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String
       _ -> Error(headers.issue(scope, at, "task.scope requires a direct fn(scope) callback"))
     }
     core.Direct("flint/task.start", _) -> Error(headers.issue(scope, at, "bind task.start directly with let and a fn() callback"))
-    core.Direct("flint/task.await", [arg]) | core.Direct("flint/task.discard", [arg]) -> use_right(scope, rs, arg, False)
+    core.Direct("flint/actor.start", [builder, owner]) -> {
+      use next <- result.try(expr(scope, rs, builder))
+      use_right(scope, next, owner, Launch("actor.start"))
+    }
+    core.Direct("flint/task.await", [arg]) | core.Direct("flint/task.discard", [arg]) -> use_right(scope, rs, arg, Consume)
     core.Direct(_, args) | core.Make(_, args) -> arguments(scope, rs, args)
     core.Apply(f, args) -> arguments(scope, rs, [f, ..args])
     core.Binary(_, x, y) -> arguments(scope, rs, [x, y])

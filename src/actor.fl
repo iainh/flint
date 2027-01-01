@@ -1,0 +1,145 @@
+//// Scoped receivers process one message at a time in arrival order.
+//// An idle receiver holds its state and mailbox, but no worker thread.
+//// When the scope body returns, the scope stops its receivers, discards
+//// unread messages and waits for cleanup. A mailbox can outlive its scope:
+//// sending to it then returns the message in `TrySendStopped`.
+
+import flint/option.{type Option, None, Some}
+import flint/task
+
+/// The next state and whether to accept another message.
+pub type Next(state, err) {
+  Continue(state)
+  Stop(state)
+  /// Stop with a failure. An unsupervised scope reports `TaskChildRuntimeFailed`
+  /// at join and passes the final state to cleanup.
+  StopError(state, err)
+}
+
+/// A shareable destination for one-way messages.
+pub opaque type Mailbox(msg) { RawMailbox(Int) }
+
+/// A receiver's initial state, handlers and mailbox limits.
+pub opaque type ReceiverBuilder(state, msg, err) {
+  ReceiverBuilder(state, fn(state, msg) -> Next(state, err), @no_suspend fn(Option(state)) -> Nil, Int, Int)
+}
+
+/// Why the scope could not start an actor.
+pub type StartError(err) {
+  InitFailed(err)
+  SetupDidNotDispatch
+  AdmissionFailed
+  StartWaitCapacityFull
+  InvalidMailboxConfig(Int, Int)
+}
+
+/// A rejected send returns ownership of the message.
+pub type TrySendError(msg) {
+  TrySendMailboxFull(msg)
+  TrySendStopped(msg)
+  TrySendRestarting(msg)
+}
+
+/// Build a receiver with space for 64 messages and a waiter limit of 256.
+///
+/// ```flint
+/// import flint/actor
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let counter = actor.receiver(0, on_message: add)
+/// ```
+@no_suspend
+pub fn receiver(initial: state, on_message handler: fn(state, msg) -> Next(state, err)) -> ReceiverBuilder(state, msg, err) {
+  ReceiverBuilder(initial, handler, fn(_) { Nil }, 64, 256)
+}
+
+/// Set a positive capacity and a non-negative waiter limit before launch.
+/// `try_send` never uses a waiter slot.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let bad = actor.receiver(0, on_message: add)
+///   |> actor.receiver_mailbox(capacity: 0, max_waiters: 4)
+/// let assert Ok(Error(actor.InvalidMailboxConfig(0, 4))) = task.scope(fn(s) { actor.start(bad, in: s) })
+/// ```
+@no_suspend
+pub fn receiver_mailbox(builder: ReceiverBuilder(s, m, e), capacity capacity: Int, max_waiters max_waiters: Int) -> ReceiverBuilder(s, m, e) {
+  let ReceiverBuilder(initial, handle, cleanup, _, _) = builder
+  ReceiverBuilder(initial, handle, cleanup, capacity, max_waiters)
+}
+
+/// Run cleanup once. `None` means the handler consumed its state and
+/// exited abnormally before returning a replacement.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/option.{Some}
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let assert Ok(Ok(_)) = task.scope(fn(s) {
+///   actor.receiver(3, on_message: add)
+///   |> actor.receiver_on_stop(fn(last) { assert last == Some(3) Nil })
+///   |> actor.start(in: s)
+/// })
+/// ```
+@no_suspend
+pub fn receiver_on_stop(builder: ReceiverBuilder(s, m, e), cleanup: @no_suspend fn(Option(s)) -> Nil) -> ReceiverBuilder(s, m, e) {
+  let ReceiverBuilder(initial, handle, _, capacity, limit) = builder
+  ReceiverBuilder(initial, handle, cleanup, capacity, limit)
+}
+
+// One checked dispatcher handles both delivery and finalization. The
+// runtime owns the state between invocations, never a captured snapshot.
+type Event(s, m) { Deliver(s, m) Finish(Option(s)) }
+
+/// Start a receiver in the current `task.scope`. The scope owns shutdown.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let assert Ok(Ok(box)) = task.scope(fn(s) {
+///   actor.start(actor.receiver(0, on_message: add), in: s)
+/// })
+/// assert actor.try_send(to: box, message: 2) == Error(actor.TrySendStopped(2))
+/// ```
+pub fn start(builder: ReceiverBuilder(s, m, e), in scope: task.Scope) -> Result(Mailbox(m), StartError(e)) {
+  let ReceiverBuilder(initial, handle, cleanup, capacity, limit) = builder
+  actor_launch(scope, fn(event) {
+    case event {
+      Deliver(state, message) -> Some(handle(state, message))
+      Finish(last) -> {
+        cleanup(last)
+        None
+      }
+    }
+  }, Some(initial), capacity, limit)
+}
+
+/// Enqueue without waiting for space or for the handler to run.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/channel
+/// import flint/task
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+/// let assert Ok(Ok(12)) = task.scope(fn(s) {
+///   let builder = actor.receiver(5, on_message: fn(n: Int, amount: Int) -> actor.Next(Int, Nil) {
+///     assert channel.try_send(tx, n + amount) == Ok(Nil)
+///     actor.Stop(n + amount)
+///   })
+///   let assert Ok(box) = actor.start(builder, in: s)
+///   assert actor.try_send(to: box, message: 7) == Ok(Nil)
+///   channel.receive(rx)
+/// })
+/// ```
+@no_suspend
+pub fn try_send(to box: Mailbox(m), message msg: m) -> Result(Nil, TrySendError(m)) {
+  actor_offer(box, Some(msg))
+}
+
+fn actor_launch(owner: task.Scope, run: fn(Event(s, m)) -> Option(Next(s, e)), initial: Option(s), capacity: Int, max_waiters: Int) -> Result(Mailbox(m), StartError(e)) {}
+
+@no_suspend
+fn actor_offer(box: Mailbox(m), item: Option(m)) -> Result(Nil, TrySendError(m)) {}

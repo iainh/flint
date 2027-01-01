@@ -19,7 +19,8 @@ const Dispatch = struct {
 pub fn dispatch(p: m.Program, f: m.Function, call: @FieldType(@FieldType(m.Inst, "op"), "call")) ?Dispatch {
     if (call.target != .foreign) return null;
     const name = call.target.foreign;
-    if (!std.mem.startsWith(u8, name, "fl_task_0spec")) return null;
+    const actor = std.mem.eql(u8, name, "fl_actor_launch");
+    if (!actor and !std.mem.startsWith(u8, name, "fl_task_0spec")) return null;
     // src/task_await.zig replaces every await with these two calls.
     if (std.mem.endsWith(u8, name, "_await_status")) return .{ .name = "fl_task_await_status" };
     if (std.mem.endsWith(u8, name, "_abandon")) return .{ .name = "fl_task_abandon" };
@@ -46,6 +47,8 @@ pub fn dispatch(p: m.Program, f: m.Function, call: @FieldType(@FieldType(m.Inst,
         const params = apply.blocks[0].params;
         if (params.len == 0 or apply.values[params[0]] != closure or
             !std.mem.startsWith(u8, apply.symbol, std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"}))) continue;
+        // Actors exchange boxed options, so no layout flags are needed.
+        if (actor) return .{ .name = name, .apply = apply.symbol };
         // task_cancel discovers callbacks before wrapping their results.
         // After lowering, the scheduler still owns only the success payload.
         const ty = p.types[apply.result];
