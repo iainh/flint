@@ -530,7 +530,7 @@ Emit the compiler's LLVM on Linux with `(cd compiler && ./build/front --llvm) > 
 ```powershell
 pwsh compiler/build-runtime.ps1
 New-Item -ItemType Directory -Force compiler/build | Out-Null
-clang --target=x86_64-pc-windows-msvc -O2 -fuse-ld=lld "-Wl,/OPT:REF" "-Wl,/STACK:8388608" -Wno-override-module front.ll build/front-runtime.lib -lbcrypt -lshell32 -o compiler/build/flint.exe
+clang --target=x86_64-pc-windows-msvc -O2 -fuse-ld=lld "-Wl,/OPT:REF" "-Wl,/STACK:8388608" -Wno-override-module front.ll build/front-runtime.lib -lbcrypt -lshell32 -lws2_32 -o compiler/build/flint.exe
 cd compiler
 ./build/flint.exe --build
 ./build/front.exe --build
@@ -544,7 +544,7 @@ The two `--build` commands build stages 2 and 3 natively. Each stage’s `--llvm
 
 `build` publishes `build/<name>.exe`, and `run` starts the program while holding the build lock. If a program is still running, Flint renames its locked executable to `.flint-old-*` and replaces it. `clean` removes these leftovers. `build --lib --header` produces `<name>.dll`, its import library `<name>.dll.lib` and a header, with no static archive. The DLL exports only the generated API.
 
-Build caches are off on Windows, so every build starts from source. Pass `CPPFLAGS` and `LDFLAGS` to locate C libraries, for example from vcpkg. Flint finds tools such as `pkg-config` by searching `PATH` for `.exe` files, so a `.bat` wrapper won't work. `examples/clock/build.ps1` replaces the Makefile, and `examples/lookup` uses Winsock2. Run `python tests/windows.py compiler/build/front.exe` for the project command checks. Add `--examples` to also run `directory`, `lookup`, `clock` and `tiles`. `python tests/bootstrap.py --windows compiler/build/front.exe` runs the conformance suite with the one native compiler.
+Build caches are off on Windows, so every build starts from source. Pass `CPPFLAGS` and `LDFLAGS` to locate C libraries, for example from vcpkg. Flint finds tools such as `pkg-config` by searching `PATH` for `.exe` files, so a `.bat` wrapper won't work. `examples/clock/build.ps1` replaces the Makefile, and `examples/lookup` uses Winsock2. The task runtime shares one poller between `lookup` and the timers behind `task.with_timeout`: `epoll` on Linux and Winsock `select` on Windows, so task programs also link `ws2_32`. Run `python tests/windows.py compiler/build/front.exe` for the project command checks. Add `--examples` to also run `directory`, `lookup`, `clock` and `tiles`. `python tests/bootstrap.py --windows compiler/build/front.exe` runs the conformance suite with the one native compiler.
 
 ### Optional Windows LLVM helper
 

@@ -2,12 +2,12 @@
 #include "blocking_pool.h"
 #include "pool.h"
 #include "task_failure.h"
-#include <pthread.h>
+#include "pal_thread.h"
 #include <stdlib.h>
 
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t queued = PTHREAD_COND_INITIALIZER, finished = PTHREAD_COND_INITIALIZER;
-static pthread_once_t once = PTHREAD_ONCE_INIT;
+static pal_mutex lock = PAL_MUTEX_INIT;
+static pal_cond queued = PAL_COND_INIT, finished = PAL_COND_INIT;
+static pal_once once = PAL_ONCE_INIT;
 static FlBlockingJob *head, **tail = &head;
 static int max_threads, max_jobs, threads, idle, admitted;
 
@@ -24,44 +24,44 @@ static void init(void) {
     max_jobs = limit("FLINT_BLOCKING_JOBS", 64);
 }
 
-static void *worker(void *unused) {
-    (void)unused;
-    pthread_mutex_lock(&lock);
+static PAL_THREAD_FN(worker) {
+    (void)arg;
+    pal_mutex_lock(&lock);
     for (;;) {
         while (!head) {
             idle++;
-            pthread_cond_wait(&queued, &lock);
+            pal_cond_wait(&queued, &lock);
             idle--;
         }
         FlBlockingJob *job = head;
         head = job->next;
         if (!head) tail = &head;
-        pthread_mutex_unlock(&lock);
+        pal_mutex_unlock(&lock);
         job->run(job->ctx);
-        pthread_mutex_lock(&lock);
+        pal_mutex_lock(&lock);
         job->done = 1;
         admitted--;
-        pthread_cond_broadcast(&finished);
+        pal_cond_broadcast(&finished);
     }
-    return NULL;
+    return PAL_THREAD_RETURN;
 }
 
 int fl_task_blocking_submit(FlBlockingJob *job) {
-    pthread_once(&once, init);
-    pthread_mutex_lock(&lock);
+    pal_call_once(&once, init);
+    pal_mutex_lock(&lock);
     if (admitted == max_jobs) {
-        pthread_mutex_unlock(&lock);
+        pal_mutex_unlock(&lock);
         return 0;
     }
     // Start a thread only when no idle one can take the job. Keep at least
     // one thread for the queue, or refuse before accepting anything.
     if (!idle && threads < max_threads) {
-        pthread_t thread;
-        if (!pthread_create(&thread, NULL, worker, NULL)) {
-            pthread_detach(thread);
+        pal_thread thread;
+        if (!pal_thread_start(&thread, worker, NULL)) {
+            pal_thread_detach(thread);
             threads++;
         } else if (!threads) {
-            pthread_mutex_unlock(&lock);
+            pal_mutex_unlock(&lock);
             return 0;
         }
     }
@@ -70,16 +70,16 @@ int fl_task_blocking_submit(FlBlockingJob *job) {
     job->next = NULL;
     *tail = job;
     tail = &job->next;
-    pthread_cond_signal(&queued);
-    pthread_mutex_unlock(&lock);
+    pal_cond_signal(&queued);
+    pal_mutex_unlock(&lock);
     return 1;
 }
 
 void fl_task_blocking_wait(FlBlockingJob *job) {
     fl_group_lend_permit();
-    pthread_mutex_lock(&lock);
-    while (!job->done) pthread_cond_wait(&finished, &lock);
-    pthread_mutex_unlock(&lock);
+    pal_mutex_lock(&lock);
+    while (!job->done) pal_cond_wait(&finished, &lock);
+    pal_mutex_unlock(&lock);
     fl_group_reclaim_permit();
 }
 

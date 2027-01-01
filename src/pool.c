@@ -192,7 +192,7 @@ void fl_group_yield(void) {
         ran = 1;
     }
     pal_mutex_unlock(&lock);
-    if (!ran) sched_yield();
+    if (!ran) pal_yield();
 }
 
 void fl_group_cancel_child(FlGroup *g, void *ctx) {

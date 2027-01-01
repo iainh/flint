@@ -1,5 +1,6 @@
 // cc -std=c11 -pthread -DFLINT_NO_MAIN -Isrc tests/blocking_pool.c src/blocking_pool.c
 //    src/pool.c src/task_scope.c src/runtime.c -lm
+// The Windows CI builds the same files with clang --target=x86_64-pc-windows-msvc.
 #define _DEFAULT_SOURCE
 #include "rt.h"
 #include "blocking_pool.h"
@@ -12,7 +13,7 @@
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <stdlib.h>
-#include <unistd.h>
+#include "compat.h"
 
 // DESIGN §18's single-worker gated-writer test, without fibres. A reader
 // blocks in read(2) on the blocking pool while the only CPU permit's other
@@ -38,7 +39,7 @@ static void writer(void *unused) {
     (void)unused;
     // Wait for the reader to be inside C, so the write can't satisfy it
     // before it parks. The writer's descriptor never blocks.
-    while (!atomic_load(&entered)) usleep(100);
+    while (!atomic_load(&entered)) compat_sleep_us(100);
     assert(write(pipe_fd[1], "x", 1) == 1);
 }
 
@@ -108,7 +109,7 @@ static void cancelled_child(void *unused) {
 
 static void canceller(void *unused) {
     (void)unused;
-    while (atomic_load(&work_entered) < 1) usleep(100);
+    while (atomic_load(&work_entered) < 1) compat_sleep_us(100);
     fl_group_cancel(cancel_me);
     assert(write(gate[1], "g", 1) == 1);
 }
@@ -149,7 +150,11 @@ int main(void) {
     setenv("FLINT_BLOCKING_JOBS", "1", 1);
     assert(fl_workers() == 1);
     assert(!pipe(pipe_fd) && !pipe(gate));
+#ifndef _WIN32
+    // The writer writes one byte to an empty pipe, which never blocks
+    // anyway; a nonblocking descriptor makes that explicit where possible.
     assert(!fcntl(pipe_fd[1], F_SETFL, O_NONBLOCK));
+#endif
     in_pool(gated);
     atomic_store(&entered, 0);
     in_pool(full);

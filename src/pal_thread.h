@@ -64,8 +64,10 @@ static inline pal_thread_id pal_thread_self(void) { return GetCurrentThreadId();
 static inline int pal_thread_equal(pal_thread_id a, pal_thread_id b) { return a == b; }
 // Count every processor group. GetSystemInfo stops at 64 logical CPUs.
 static inline long pal_processor_count(void) { return (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS); }
+static inline void pal_yield(void) { SwitchToThread(); }
 #else
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 
 typedef pthread_mutex_t pal_mutex;
@@ -98,5 +100,6 @@ static inline pal_thread_id pal_thread_self(void) { return pthread_self(); }
 // POSIX pthread_equal(3): pthread_t need not be an integer.
 static inline int pal_thread_equal(pal_thread_id a, pal_thread_id b) { return pthread_equal(a, b); }
 static inline long pal_processor_count(void) { return sysconf(_SC_NPROCESSORS_ONLN); }
+static inline void pal_yield(void) { sched_yield(); }
 #endif
 #endif

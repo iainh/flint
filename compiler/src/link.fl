@@ -61,7 +61,7 @@ fn msvc() -> List(String) {
 }
 
 fn msvc_libraries() -> List(String) {
-  ["-Wl,/OPT:REF", "-Wl,/STACK:8388608", "-lbcrypt", "-lshell32"]
+  ["-Wl,/OPT:REF", "-Wl,/STACK:8388608", "-lbcrypt", "-lshell32", "-lws2_32"]
 }
 
 fn succeeds(tool: String, args: List(String)) -> Bool {

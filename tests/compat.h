@@ -30,11 +30,18 @@ static inline int setenv(const char *name, const char *value, int overwrite) {
 #define dup2 _dup2
 #define close _close
 #define write _write
+#define read _read
+static inline void compat_sleep_us(unsigned us) { Sleep((us + 999) / 1000); }
 #define sched_yield() ((void)SwitchToThread())
 #define STDIN_FILENO 0
 #else
 #include <sched.h>
+#include <time.h>
 #include <unistd.h>
+static inline void compat_sleep_us(unsigned us) {
+    struct timespec t = {us / 1000000, (long)(us % 1000000) * 1000};
+    nanosleep(&t, NULL);
+}
 #endif
 
 // pthread_barrier_t is optional in POSIX and absent on Windows.
