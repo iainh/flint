@@ -42,6 +42,9 @@ struct Header {
     // with the array flag saves one word per box without reducing the mask.
     uint32_t tag;
     _Bool managed_array;
+    // FL_KIND_BOX or FL_KIND_EXTERNAL (rt.h). Both emitters zero-extend the
+    // tag into this word, so every constant they emit is an ordinary box.
+    uint8_t kind;
 };
 
 typedef struct {
@@ -63,6 +66,19 @@ typedef struct {
 
 // Keep the read-only object layout in rt.h in step with both emitters.
 _Static_assert(offsetof(Header, tag) == 16 && offsetof(Header, managed_array) == 20, "tag and array flag ABI");
+_Static_assert(offsetof(Header, kind) == 21 && sizeof(Header) == 24, "object kind ABI");
+
+// DESIGN §22: a runtime control block, such as a channel endpoint, looks
+// like a one-field box to Flint code. Field zero is a scalar identity, so
+// equality, hashing and inspection compare endpoints rather than pointers.
+// The hook runs once, after the last reference, and never under a lock
+// that the runtime holds for the drop: fl_drop is only called by the owner.
+typedef struct {
+    Header header;
+    Word id;
+    void (*release)(void *);
+    void *data;
+} External;
 _Static_assert(offsetof(Box, fields) == 24, "constant box ABI");
 _Static_assert(offsetof(String, len) == 24 && offsetof(String, bytes) == 32, "literal ABI");
 
@@ -75,6 +91,7 @@ static void init_header(Header *h, uint64_t mask) {
     atomic_init(&h->refs, 1);
     h->mask = mask;
     h->managed_array = 0;
+    h->kind = FL_KIND_BOX;
 }
 
 static void *allocate(size_t size, uint64_t mask) {
@@ -107,7 +124,7 @@ static void release(Header *h, Header **pending) {
     // With one owner and its borrows ended, nobody can take another copy.
     // Otherwise a concurrent drop can make our decrement the last one.
     if (refs != 1 && atomic_fetch_sub_explicit(&h->refs, 1, memory_order_acq_rel) != 1) return;
-    if (!h->mask && !h->managed_array) {
+    if (!h->mask && !h->managed_array && h->kind == FL_KIND_BOX) {
         free(h);
         return;
     }
@@ -122,7 +139,10 @@ void fl_drop(Word owner) {
         Header *h = pending;
         pending = pending->next;
         // DESIGN §22: release slots, not distinct addresses. Each alias owns a reference.
-        if (h->managed_array) {
+        if (h->kind == FL_KIND_EXTERNAL) {
+            External *e = (External *)h;
+            e->release(e->data);
+        } else if (h->managed_array) {
             Array *a = (Array *)h;
             for (Word i = 0; i < a->len; i++) release((Header *)a->data[i], &pending);
         } else {
@@ -163,8 +183,21 @@ Word fl_make4(Word tag, uint64_t mask, Word a, Word b, Word c, Word d) {
     return fl_make(tag, 4, mask, (Word[]){a, b, c, d});
 }
 
+Word fl_external_new(Word id, void (*release)(void *), void *data) {
+    External *e = allocate(sizeof(External), 0);
+    e->header.tag = 0;
+    e->header.kind = FL_KIND_EXTERNAL;
+    e->id = id;
+    e->release = release;
+    e->data = data;
+    return (Word)e;
+}
+
+void *fl_external_data(Word object) { return ((External *)object)->data; }
+
 Word fl_tag(Word box) { return ((Box *)box)->header.tag; }
 Word fl_field_borrow(Word box, Word index) { return ((Box *)box)->fields[index]; }
+Word fl_field_owned(Word box, Word index) { return (((Box *)box)->header.mask >> index) & 1; }
 
 Word fl_field(Word box, Word index) {
     // A pattern binding can outlive the matched box. Keep the box borrowed

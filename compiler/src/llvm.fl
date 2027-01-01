@@ -223,6 +223,7 @@ fn box(g: Gen, tag: Int, ts: List(core.Ty), vs: List(String)) -> Value {
     False -> case count {
       // src/llvm_backend.zig: a constructor without fields needs no heap.
       // The immortal header matches rt.h, so copies and drops ignore it.
+      // The zero-extended tag leaves the object kind FL_KIND_BOX.
       0 -> {
         let id = string.append("@.box", num(tag))
         let data = join([id, " = private constant [3 x i64] [i64 -1, i64 0, i64 ", num(tag), "], align 8"])

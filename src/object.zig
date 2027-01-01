@@ -148,6 +148,8 @@ fn immutable(o: *Object, e: Event) !void {
         entry.value_ptr.* = @intCast(b.end);
         try b.writeInt(u64, std.math.maxInt(u64), .little);
         try b.writeInt(u64, 0, .little);
+        // The third word zero-extends the tag, so the array flag and the
+        // object kind (rt.h FL_KIND_BOX) are zero: no release hook.
         if (literal) {
             try b.writeInt(u64, 0, .little);
             try b.writeInt(u64, e.data.len, .little);

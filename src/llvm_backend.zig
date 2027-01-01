@@ -353,6 +353,8 @@ const Emitter = struct {
             try e.cString(bytes);
             try w.writeAll(" }, align 8\n");
         }
+        // Zero-extending the tag keeps the array flag and the object kind
+        // byte (rt.h FL_KIND_BOX) zero, so no constant has a release hook.
         for (e.tags.keys()) |tag| {
             try w.print("@.box{0d} = private constant [3 x i64] [i64 -1, i64 0, i64 {0d}], align 8\n", .{tag});
         }
