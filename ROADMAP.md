@@ -571,6 +571,29 @@ Reuse the changes from the separate performance checkout, including its `bench/b
 
 The original Linux x86-64 experiments reduced self-compilation reference-count updates from about 123.6 million to 73.6 million. In a separate comparison, the helper and streaming together reduced median clean self-build time from 11.431 s to 9.272 s with identical IR and executables. `-O1` saved 6.9% on clean self-builds but slowed the forced-ThinLTO floating-point workload by 38%. These are reference measurements, not release results.
 
+## After 0.24 · Make ordinary code allocate less
+
+Listed by expected impact. The proposals measured Flint 0.22.0 on the compiler's own parser. Measure each change again on the 0.24 compilers, and don't add savings from different baselines.
+
+- [ ] [Eliminate known closure allocations](proposals/closure-elimination.md) in standalone `result.try` calls, including `use`. Check skipped callbacks, evaluation order and managed captures. Measure fold allocations separately from per-item reference counts.
+- [ ] [Pass fields directly across branches](proposals/ghc-optimizations.md) and inline small producers into immediate matches. Check `lexer.comments` and `expr.named` for temporary boxes, duplicated work, failed guards and bounded stack use.
+- [ ] [Specialize recursive state](proposals/ghc-optimizations.md#split-recursive-state-into-worker-arguments) into worker arguments. Start with flat scalar records. Compare with handwritten loops and preserve shared snapshots before extending this to managed fields.
+- [ ] [Transfer an owned field](proposals/field-transfer.md) even when a match reads scalar siblings after it. Then evaluate [grouped transfer](proposals/field-transfer.md#transfer-several-fields-with-one-parent-release), measuring exclusive records and retained snapshots separately.
+- [ ] [Infer borrowed parameters](proposals/borrow-inference.md) for direct private readers returning scalars. Compare with inlining before ownership analysis. Require the same per-byte reference counts with and without a helper. Verify tail calls and rebuild callers when a body edit changes ownership.
+- [ ] Finish [borrowing projected fields](proposals/field-projection-borrowing.md). Cover nested literal tests in the Zig compiler and explicit patterns in the self-hosted compiler. Retain escaping children before releasing the root.
+- [ ] [Specialize higher-order helpers](proposals/higher-order-specialization.md) through wrappers and unchanged recursive arguments. Reuse private type instances first. Compare with targeted lowering before cloning shared workers or retiring library rules.
+- [ ] [Infer callback and field demand](proposals/demand-analysis.md) on specialized Core once a change above needs it. Compare local bounds with recursive summaries. Preserve effects and traps in unused operands.
+- [ ] [Transfer exclusive closure captures and borrow repeated reads](proposals/closure-ownership.md) for the closures that remain. Preserve shared environments, escaping captures and worker cleanup. Measure each compiler against its own baseline.
+
+## After 0.24 · Move standard library policy out of C
+
+Use the [runtime reduction proposal](proposals/reducing-c-runtime.md) to evaluate each port independently. Improve ordinary Flint expressions before adding a specialized API. Keep the native implementation when the replacement changes behaviour or loses on representative workloads.
+
+- [ ] Eliminate the temporary `Result` in an immediate `case bytes.get` without changing bounds errors. Measure allocations separately from borrowed reads. Then [port path operations](proposals/reducing-c-runtime.md#phase-1-run-one-path-implementation-everywhere) and compare both compilers and interpreters on Linux and Windows.
+- [ ] [Move tokenization and integer parsing into Flint](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly). Preserve error order, overflow handling and bounded stack use. Compare byte scans with the native implementations before replacing them.
+- [ ] [Use ordinary `BitArray` construction](proposals/reducing-c-runtime.md#phase-3-make-bitarray-the-binary-builder) for a codec. Check growth, unaligned writes and shared snapshots. Port a Unicode operation without per-byte allocations or startup table construction.
+- [ ] [Share filesystem policy](proposals/reducing-c-runtime.md#phase-4-share-platform-policy-without-leaking-handles) while keeping OS handles native. Verify filtering, ordering, invalid names and cleanup before deleting either implementation.
+
 ## Deferred editor checks
 
 - [ ] Verify live diagnostics, hover, completion, formatting and cross-file rename in [Zed on Windows](editors/zed/README.md#check-the-receipt-project) using the receipt project. Record the Zed and Flint versions tested.
