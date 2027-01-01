@@ -9,7 +9,7 @@ static pal_mutex lock = PAL_MUTEX_INIT;
 static pal_cond queued = PAL_COND_INIT, finished = PAL_COND_INIT;
 static pal_once once = PAL_ONCE_INIT;
 static FlBlockingJob *head, **tail = &head;
-static int max_threads, max_jobs, threads, idle, admitted;
+static int max_threads, max_jobs, threads, admitted;
 
 static int limit(const char *name, int fallback) {
     const char *env = getenv(name);
@@ -28,11 +28,7 @@ static PAL_THREAD_FN(worker) {
     (void)arg;
     pal_mutex_lock(&lock);
     for (;;) {
-        while (!head) {
-            idle++;
-            pal_cond_wait(&queued, &lock);
-            idle--;
-        }
+        while (!head) pal_cond_wait(&queued, &lock);
         FlBlockingJob *job = head;
         head = job->next;
         if (!head) tail = &head;
@@ -53,9 +49,9 @@ int fl_task_blocking_submit(FlBlockingJob *job) {
         pal_mutex_unlock(&lock);
         return 0;
     }
-    // Start a thread only when no idle one can take the job. Keep at least
-    // one thread for the queue, or refuse before accepting anything.
-    if (!idle && threads < max_threads) {
+    // Count queued jobs too: a signalled worker cannot claim its job until
+    // it reacquires the lock, and another submission can arrive first.
+    if (admitted >= threads && threads < max_threads) {
         pal_thread thread;
         if (!pal_thread_start(&thread, worker, NULL)) {
             pal_thread_detach(thread);

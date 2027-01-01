@@ -81,8 +81,12 @@ static Word blocking(Word work) { return fl_task_blocking_run(work, gated_work, 
 // The writer outside the refused caller still runs and opens the gate.
 static void full(void *unused) {
     (void)unused;
-    FlBlockingJob hog = {.run = blocking_read};
-    assert(fl_task_blocking_submit(&hog));
+    // gated() left one worker idle. Two back-to-back submissions must not
+    // both claim that worker: neither job can finish until both enter.
+    FlBlockingJob first = {.run = blocking_read}, second = {.run = blocking_read};
+    assert(fl_task_blocking_submit(&first));
+    assert(fl_task_blocking_submit(&second));
+    while (atomic_load(&entered) != 2) compat_sleep_us(100);
     Word out = fl_task_blocking_run(closure(), gated_work, 1);
     assert(atomic_load(&work_entered) == 0);
     assert(fl_tag(out) == 1);
@@ -92,8 +96,10 @@ static void full(void *unused) {
     fl_drop(out);
     FlGroup *g = fl_group_new();
     assert(fl_group_start(g, writer, NULL));
+    assert(fl_group_start(g, writer, NULL));
     assert(fl_group_join(g));
-    fl_task_blocking_wait(&hog);
+    fl_task_blocking_wait(&first);
+    fl_task_blocking_wait(&second);
 }
 
 static FlGroup *cancel_me;
@@ -147,7 +153,8 @@ static void before_entry(void *unused) {
 int main(void) {
     alarm(20);
     setenv("FLINT_WORKERS", "1", 1);
-    setenv("FLINT_BLOCKING_JOBS", "1", 1);
+    setenv("FLINT_BLOCKING_THREADS", "2", 1);
+    setenv("FLINT_BLOCKING_JOBS", "2", 1);
     assert(fl_workers() == 1);
     assert(!pipe(pipe_fd) && !pipe(gate));
 #ifndef _WIN32
