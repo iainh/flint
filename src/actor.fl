@@ -571,13 +571,15 @@ pub type NativeExit(err) {
 
 /// What the dispatch handler did with one request. `DispatchInterrupted`
 /// means it observed cancellation or shutdown and produced no reply.
-/// `DispatchFailed` leaves the owner running. `DispatchFailedAndStop`
-/// closes admission with this completion and returns control to setup.
-/// Setup's `NativeExit` determines whether a supervisor restarts the owner.
+/// `DispatchCompletedAndStop` and `DispatchFailedAndStop` also end the
+/// owner: admission closes with this reply, requests still queued are never
+/// answered, and `dispatch_loop` returns so `setup` can close its resources.
+/// `take_completed` returns `TryReceiveClosed` once the last reply is read.
 pub type DispatchOutcome(rep, err) {
   DispatchCompleted(rep)
   DispatchInterrupted
   DispatchFailed(err)
+  DispatchCompletedAndStop(rep)
   DispatchFailedAndStop(err)
 }
 
@@ -742,16 +744,24 @@ pub fn with_interrupt(function: Int, context: Int, @noescape body: @native_only 
   body(RawNativeInterrupt(function, context))
 }
 
-/// Serve requests until shutdown or `DispatchFailedAndStop`. Only the first call on
-/// a loop dispatches; a repeated call returns at once.
+/// Serve requests until the scope stops the owner or the handler returns
+/// `DispatchCompletedAndStop` or `DispatchFailedAndStop`. Only the first
+/// call on a loop dispatches; a repeated call returns at once.
 /// ```flint
 /// import flint/actor
+/// import flint/channel
 /// import flint/task
+/// // Zero is the last request this owner answers.
 /// @native_only @no_suspend
-/// fn same(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) { actor.DispatchCompleted(n) }
+/// fn count(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) {
+///   case n == 0 {
+///     True -> actor.DispatchCompletedAndStop(n)
+///     False -> actor.DispatchCompleted(n)
+///   }
+/// }
 /// @native_only @no_suspend
 /// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
-///   actor.dispatch_loop(loop, same)
+///   actor.dispatch_loop(loop, count)
 ///   actor.NativeExitedOk
 /// }
 /// @native_only @no_suspend
@@ -761,10 +771,12 @@ pub fn with_interrupt(function: Int, context: Int, @noescape body: @native_only 
 ///     Error(_) -> wait(owner)
 ///   }
 /// }
-/// let assert Ok(actor.DispatchCompleted(7)) = task.scope(fn(s) {
+/// let assert Ok(True) = task.scope(fn(s) {
 ///   let assert Ok(owner) = actor.start_native(Nil, capacity: 1, setup: setup, in: s)
-///   let assert Ok(_) = actor.try_submit_native(to: owner, request: 7)
-///   wait(owner)
+///   let assert Ok(_) = actor.try_submit_native(to: owner, request: 0)
+///   let assert actor.DispatchCompletedAndStop(0) = wait(owner)
+///   let assert Error(actor.NativeOwnerStopped(1)) = actor.try_submit_native(to: owner, request: 1)
+///   actor.take_completed(from: owner) == Error(channel.TryReceiveClosed)
 /// })
 /// ```
 @native_only @no_suspend

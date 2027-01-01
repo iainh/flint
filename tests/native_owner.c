@@ -34,7 +34,7 @@ enum Setup {
     WAIT_THEN_SERVE,  // block before dispatch until the scope is cancelled
 };
 
-enum { GATE = -1, FAIL = -2 };
+enum { GATE = -1, FAIL = -2, STOP = -3 };
 static atomic_int entered, gate_open, interrupts, interrupt_done, leaves_drained, enter_result, setups;
 static atomic_int stage;
 static Word wake = -1;
@@ -60,6 +60,7 @@ static Word handle(Word job) {
     Word req = fl_field_borrow(job, 1);
     Word flag = fl_field_borrow(job, 0);
     if (req == FAIL) return fl_make1(2, 0, 7);
+    if (req == STOP) return fl_make1(3, 0, 11); // DispatchCompletedAndStop(11)
     if (req == GATE) {
         atomic_store(&entered, 1);
         // Neither per-request cancellation nor shutdown's request flags
@@ -254,6 +255,38 @@ static Word basic(Word unused, Word scope) {
     return fl_task_call_ok(owner, 1);
 }
 
+// The handler ends its own owner: the stop reply closes admission at once,
+// the request queued behind it is never answered, and no interrupt runs.
+static Word stopping(Word unused, Word scope) {
+    (void)unused;
+    Word tag;
+    Word owner = result_of(launch(scope, SERVE, 3), &tag);
+    assert(tag == 0);
+    Word a = submit(owner, GATE, -1);
+    while (!atomic_load(&entered)) pal_yield();
+    Word b = submit(owner, STOP, -1), c = submit(owner, 5, -1);
+    atomic_store(&gate_open, 1);
+    Word id, outcome = take_wait(owner, &id);
+    assert(fl_tag(outcome) == 0 && fl_field_borrow(outcome, 0) == 100);
+    fl_drop(outcome);
+    fl_drop(id);
+    outcome = take_wait(owner, &id);
+    assert(fl_tag(outcome) == 3 && fl_field_borrow(outcome, 0) == 11);
+    assert(fl_field_borrow(id, 1) == fl_field_borrow(b, 1));
+    fl_drop(outcome);
+    fl_drop(id);
+    // Submission is refused as soon as the stop reply is visible.
+    submit(owner, 6, 1);
+    assert(take(owner, &id) == (Word)-2);
+    while (!atomic_load(&leaves_drained)) pal_yield();
+    assert(!atomic_load(&interrupts));
+    fl_drop(a);
+    fl_drop(b);
+    fl_drop(c);
+    fl_drop(owner);
+    return fl_task_call_ok(0, 0);
+}
+
 static Word pre_ready(Word kind, Word scope) {
     Word tag;
     Word error = result_of(launch(scope, (enum Setup)kind, 1), &tag);
@@ -421,6 +454,11 @@ int main(void) {
     uint64_t signals;
     assert(read(fd, &signals, sizeof signals) == sizeof signals && signals >= 6);
 #endif
+
+    reset();
+    result = run_scope(stopping, 0, 0);
+    assert(fl_tag(result) == 0 && !atomic_load(&interrupts));
+    fl_drop(result);
 
     // Before readiness: each exit maps to one StartError, is joined once by
     // the launcher, and its teardown reports still reach the scope.
