@@ -6,6 +6,7 @@ and compared stages 1 to 3, and without Zig one self-hosted front serves as
 both the `flint` subcommand CLI and the `--mode` CLI.
 """
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -1744,36 +1746,70 @@ def stages(root, flint):
             offset = next((i for i, (a, b) in enumerate(zip(expected, ir)) if a != b),
                           min(len(expected), len(ir)))
             raise AssertionError(f'stage {number} LLVM differs from stage 1 at byte {offset}')
+    # Stages 2 and 3 have now been linked from the runtime's source and from
+    # its packaged object. Without the object, every small test program would
+    # compile the whole C runtime again.
+    for front in (fronts[0], fronts[2]):
+        for archive in fronts[1].parents[2].glob('build/front-*.o'):
+            (front.parents[2] / 'build').mkdir(exist_ok=True)
+            shutil.copy(archive, front.parents[2] / 'build')
     return fronts
 
 
+def parallel(commands):
+    # Each suite is its own process with its own temporary projects, as in
+    # build.zig's test step. Print a suite's output only once it has finished.
+    def run(command):
+        start = time.monotonic()
+        p = subprocess.run([sys.executable, ROOT / 'tests' / command[0], *command[1:]],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+        return p, time.monotonic() - start
+
+    failed = []
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for future in as_completed(jobs := {pool.submit(run, c): ' '.join(map(str, c)) for c in commands}):
+            p, seconds = future.result()
+            print(f'{seconds:6.1f}s {jobs[future]}', file=sys.stderr, flush=True)
+            sys.stderr.buffer.write(p.stdout)
+            sys.stderr.flush()
+            if p.returncode:
+                failed.append(jobs[future])
+    if failed:
+        sys.exit('Failed: ' + ', '.join(failed))
+
+
 def conformance(flint, fronts):
-    global FLINT, FRONT
-    FLINT = flint
-    for FRONT in fronts:
-        print(f'Conformance: {FRONT}', file=sys.stderr, flush=True)
-        subprocess.run([sys.executable, ROOT / 'tests/lsp.py', FRONT, '--lsp'], check=True, timeout=60)
-        subprocess.run([sys.executable, ROOT / 'tests/format.py', FRONT, '--fmt'], check=True, timeout=60)
-        subprocess.run([sys.executable, ROOT / 'tests/diagnostics.py', FRONT], check=True, timeout=60)
-        subprocess.run([sys.executable, ROOT / 'tests/actor_state.py', FRONT], check=True, timeout=300)
-        subprocess.run([sys.executable, ROOT / 'tests/supervisor.py', FRONT], check=True, timeout=900)
-        # Same lint IDs, levels, ranges, exit status and fixed sources as flint.
-        subprocess.run([sys.executable, ROOT / 'tests/lint.py', flint, FRONT], check=True, timeout=300)
-        if not unittest.main(module=__name__, argv=[sys.argv[0]], exit=False).result.wasSuccessful():
-            sys.exit(1)
+    # Start the longest suites first so that none is left to run alone.
+    # Lint compares IDs, levels, ranges, exit status and fixed sources.
+    return [command for suite in (
+        lambda front: ('bootstrap.py', '--suite', flint, front),
+        lambda front: ('supervisor.py', front),
+        lambda front: ('actor_state.py', front),
+        lambda front: ('lint.py', flint, front),
+        lambda front: ('lsp.py', front, '--lsp'),
+        lambda front: ('format.py', front, '--fmt'),
+        lambda front: ('diagnostics.py', front),
+    ) for command in map(suite, fronts)]
 
 
 if __name__ == '__main__':
     if sys.argv[1] == '--windows':
         front = Path(sys.argv[2]).resolve()
-        # A str FLINT never equals the Path FRONT, so Bootstrap.build still
-        # drives both the subcommand and the --mode paths of the one binary.
-        conformance(str(front), [front])
+        # Pass the one binary as both compilers. --suite keeps them distinct
+        # so that Bootstrap.build drives the subcommand and --mode paths.
+        parallel(conformance(front, [front]))
         sys.exit(0)
+    if sys.argv[1] == '--suite':
+        FRONT = Path(sys.argv[3]).resolve()
+        FLINT = Path(sys.argv[2]).resolve()
+        # A str never equals a Path, so Bootstrap.build still tells them apart.
+        if FLINT == FRONT:
+            FLINT = str(FLINT)
+        unittest.main(argv=[sys.argv[0]])
     flint = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         fronts = stages(Path(tmp), flint)
         # An archive can also check its shipped front without using it as seed.
         if len(sys.argv) > 2:
             fronts.append(Path(sys.argv[2]).resolve())
-        conformance(flint, fronts)
+        parallel(conformance(flint, fronts))
