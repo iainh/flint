@@ -102,7 +102,7 @@ fn runtime_files(base: String) -> List(String) {
   let os = case windows() { True -> "_win.c" False -> "_posix.c" }
   let src = path.join(base, "src")
   let runtime = list.map(["runtime.c", "bytes.c", "bit_array.c", "string.c", "fs" <> os, "path.c", "process" <> os,
-    "batch.c", "pool.c", "task_map.c", "task_scope.c", "actor.c", "channel.c", "reactor.c", "timer_service.c", "task_race.c", "blocking_pool.c"], fn(file) { path.join(src, file) })
+    "batch.c", "pool.c", "task_map.c", "task_scope.c", "actor.c", "native_owner.c", "channel.c", "reactor.c", "timer_service.c", "task_race.c", "blocking_pool.c"], fn(file) { path.join(src, file) })
   [path.join(base, "compiler/support.c"), ..runtime]
 }
 

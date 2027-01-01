@@ -48,6 +48,15 @@ void fl_task_report_teardown(FlTaskOccurrence *cause, const char *resource, cons
     pal_mutex_unlock(&report_lock);
 }
 
+// TeardownReport(child_index, resource, operation, domain, code) returned
+// by a native binding. The current sink supplies the child index.
+void fl_task_report_value(Word report) {
+    pal_mutex_lock(&report_lock);
+    append_report((FlTaskReport){.resource = fl_field(report, 1), .operation = fl_field(report, 2),
+                                 .domain = fl_field(report, 3), .code = fl_field_borrow(report, 4)});
+    pal_mutex_unlock(&report_lock);
+}
+
 static int compare_reports(const void *a, const void *b) {
     const FlTaskReport *x = a, *y = b;
     if (x->index != y->index) return x->index < y->index ? -1 : 1;
@@ -213,7 +222,8 @@ FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word resu
     while (scope.actors) {
         FlActorLink *a = scope.actors;
         scope.actors = a->next;
-        fl_group_join(a->group);
+        if (a->join) a->join(a);
+        else fl_group_join(a->group);
         if (a->failed) fail(&scope, FL_TASK_CHILD_RUNTIME_FAILED, a->sink.index);
         fl_drop(a->mailbox);
     }

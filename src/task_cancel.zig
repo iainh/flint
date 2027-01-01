@@ -6,7 +6,7 @@ const m = @import("model.zig");
 const tasks = @import("task_abi.zig");
 
 fn leaves(name: m.Str) bool {
-    for ([_]m.Str{ "fl_task_yield", "fl_actor_send", "fl_actor_send_within", "fl_actor_request", "fl_chan_send_value_s", "fl_chan_send_value_m", "fl_chan_send_within_value_s", "fl_chan_send_within_value_m", "fl_chan_receive", "fl_chan_await_reply", "fl_chan_select" }) |parks| {
+    for ([_]m.Str{ "fl_task_yield", "fl_actor_send", "fl_actor_send_within", "fl_actor_request", "fl_native_launch", "fl_chan_send_value_s", "fl_chan_send_value_m", "fl_chan_send_within_value_s", "fl_chan_send_within_value_m", "fl_chan_receive", "fl_chan_await_reply", "fl_chan_select" }) |parks| {
         if (std.mem.eql(u8, name, parks)) return true;
     }
     if (!std.mem.startsWith(u8, name, "fl_task_0spec")) return false;

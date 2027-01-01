@@ -91,11 +91,19 @@ const Check = struct {
         }
     }
 
+    const Launcher = struct { name: Str, arity: usize };
+    fn nativeLauncher(c: *Check, name: Str) ?Launcher {
+        if (c.operation("flint/actor", name, "start_native")) return .{ .name = "actor.start_native", .arity = 4 };
+        if (c.operation("flint/actor", name, "start_native_with_wake")) return .{ .name = "actor.start_native_with_wake", .arity = 5 };
+        return null;
+    }
+
     fn ordinary(c: *Check, loc: m.Loc, name: Str) Error!void {
         if (c.task(name, "RawScope") or c.task(name, "RawHandle"))
             return c.d.fail(loc, "opaque task constructor '{s}' is private", .{name});
         if (c.task(name, "scope") or c.task(name, "start") or c.task(name, "await") or c.task(name, "discard") or
-            c.operation("flint/actor", name, "start") or c.operation("flint/actor", name, "start_server"))
+            c.operation("flint/actor", name, "start") or c.operation("flint/actor", name, "start_server") or
+            c.nativeLauncher(name) != null)
             return c.d.fail(loc, "'{s}' must be called directly", .{name});
         if (c.find(name)) |i| {
             try c.setOriginLabel(c.rights.items[i]);
@@ -223,6 +231,12 @@ const Check = struct {
                     if (args.len != 2) return c.d.fail(e.loc, "expected {s}(builder, in: scope)", .{launcher});
                     try c.expr(args[0]);
                     return c.useRight(args[1], launcher);
+                }
+                // The scope is the last argument once labels are resolved.
+                if (c.nativeLauncher(call.name)) |launcher| {
+                    if (args.len != launcher.arity) return c.d.fail(e.loc, "expected {s}(..., in: scope)", .{launcher.name});
+                    for (args[0 .. args.len - 1]) |arg| try c.expr(arg);
+                    return c.useRight(args[args.len - 1], launcher.name);
                 }
                 if (c.task(call.name, "start")) return c.d.fail(e.loc, "bind task.start directly with let", .{});
                 try c.ordinary(e.loc, call.name);

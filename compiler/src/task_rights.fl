@@ -2,6 +2,7 @@ import core
 import diagnostics
 import flint/list
 import flint/result
+import flint/string
 import headers
 import syntax
 
@@ -34,6 +35,10 @@ pub fn direct(name: String, args: List(syntax.Expr)) -> Result(Nil, String) {
     "flint/actor.start" | "flint/actor.start_server" -> case args {
       [_, syntax.Name(_, _)] -> Ok(Nil)
       _ -> Error("actor.start requires the owning task.scope parameter")
+    }
+    "flint/actor.start_native" | "flint/actor.start_native_with_wake" -> case list.last(args) {
+      Ok(syntax.Name(_, _)) -> Ok(Nil)
+      _ -> Error(string.drop_start(name, 6) <> " requires the owning task.scope parameter")
     }
     "flint/task.await" | "flint/task.discard" -> case args {
       [syntax.Name(_, _)] -> Ok(Nil)
@@ -199,7 +204,8 @@ fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String
       Ok(r) -> Error(headers.issue(scope, at, "task right '" <> name <> "' cannot escape or be aliased" <> origin_note(r)))
     }
     core.Global(name) -> case name {
-      "flint/task.scope" | "flint/task.start" | "flint/task.await" | "flint/task.discard" | "flint/actor.start" | "flint/actor.start_server" ->
+      "flint/task.scope" | "flint/task.start" | "flint/task.await" | "flint/task.discard" | "flint/actor.start" | "flint/actor.start_server" |
+      "flint/actor.start_native" | "flint/actor.start_native_with_wake" ->
         Error(headers.issue(scope, at, name <> " must be called directly"))
       _ -> Ok(rs)
     }
@@ -212,6 +218,9 @@ fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String
       use next <- result.try(expr(scope, rs, builder))
       use_right(scope, next, owner, Launch("actor.start"))
     }
+    // The scope is the last argument once labels are ordered.
+    core.Direct("flint/actor.start_native", args) -> native_launch(scope, rs, at, "actor.start_native", args)
+    core.Direct("flint/actor.start_native_with_wake", args) -> native_launch(scope, rs, at, "actor.start_native_with_wake", args)
     core.Direct("flint/task.await", [arg]) | core.Direct("flint/task.discard", [arg]) -> use_right(scope, rs, arg, Consume)
     core.Direct(_, args) | core.Make(_, args) -> arguments(scope, rs, args)
     core.Apply(f, args) -> arguments(scope, rs, [f, ..args])
@@ -247,6 +256,16 @@ fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String
       case states { NoArm -> Ok(before) FirstArm(_, after) -> Ok(after) }
     }
     _ -> Ok(rs)
+  }
+}
+
+fn native_launch(scope: headers.Scope, rs: Rights, at: syntax.Loc, launcher: String, args: List(core.Expr)) -> Result(Rights, String) {
+  case list.reverse(args) {
+    [owner, ..inputs] -> {
+      use next <- result.try(arguments(scope, rs, list.reverse(inputs)))
+      use_right(scope, next, owner, Launch(launcher))
+    }
+    [] -> Error(headers.issue(scope, at, launcher <> " requires the owning task.scope parameter"))
   }
 }
 

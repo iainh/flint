@@ -13,6 +13,8 @@ struct FlActorLink {
     Word mailbox;
     FlTaskSink sink;
     void (*close)(FlActorLink *link);
+    // Native owners join an OS thread instead of the private group.
+    void (*join)(FlActorLink *link);
     int failed;
 };
 void fl_task_attach_actor(Word owner, FlActorLink *link);

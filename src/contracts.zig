@@ -126,7 +126,13 @@ const Function = struct {
         return eq(f.module.name, "flint/select") and (eq(f.decl.name, "map") or eq(f.decl.name, "select_map"));
     }
 
+    // setup runs on the owner's own OS thread, never on a pool worker.
+    fn nativeLauncher(f: Function) bool {
+        return f.actor() and (eq(f.decl.name, "start_native") or eq(f.decl.name, "start_native_with_wake"));
+    }
+
     fn launches(f: Function) bool {
+        if (f.nativeLauncher()) return true;
         if (!f.task()) return false;
         for ([_]Str{ "map", "map_limit", "try_map", "try_map_limit", "start", "race", "race_ok", "with_timeout", "blocking" }) |name|
             if (eq(f.decl.name, name)) return true;
@@ -783,9 +789,10 @@ const Frame = struct {
                     // workers they must also pass the loan check below.
                     if (worker or (f != null and f.?.storesCallback() and typed(slot).signature != null)) {
                         if (!v.shareable) return self.d.fail(arg.loc, "{s} requires a callback with proven shareable captures", .{call.name});
-                        // DESIGN §18: blocking work runs on its own pool. It may
-                        // be native-only but must never suspend there.
-                        const blocking = eq(f.?.decl.name, "blocking");
+                        // DESIGN §18: blocking work runs on its own pool, and a
+                        // native owner's setup on its own thread. Either may be
+                        // native-only but must never suspend there.
+                        const blocking = (f.?.task() and eq(f.?.decl.name, "blocking")) or f.?.nativeLauncher();
                         if (!blocking) if (v.capture) |s| s.restrict(arg.loc, "captured callback", .placement, self.owner, arg, true);
                         try v.effects.fits(self.a, self.d, self.globals, arg.loc, call.name, .{ .suspends = !blocking, .native = blocking }, self.owner, arg);
                     }
@@ -809,6 +816,7 @@ const Frame = struct {
                     // Specialization checks the concrete message and error
                     // types at actor_launch. Only the result, not the builder,
                     // can be captured by another worker.
+                    if (target.nativeLauncher()) return .{ .shareable = true };
                     if (target.actor() and (eq(target.decl.name, "start") or eq(target.decl.name, "start_server") or
                         eq(target.decl.name, "mailbox_of") or eq(target.decl.name, "submit"))) return .{ .shareable = true };
                     // Only checked worker outputs cross these boundaries.

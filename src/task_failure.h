@@ -41,6 +41,8 @@ FlTaskSink fl_task_bind_reports(FlTaskSink sink);
 typedef struct { _Bool reported; } FlTaskOccurrence;
 void fl_task_report_teardown(FlTaskOccurrence *cause, const char *resource, const char *operation,
                              const char *domain, Word code);
+// Borrow a task.TeardownReport value and record a copy of its fields.
+void fl_task_report_value(Word report);
 Word fl_task_take_reports(FlTaskReports *reports);
 void fl_task_forward_reports(FlTaskReports *reports);
 

@@ -197,7 +197,7 @@ fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schem
         core.Con("Nil", []) -> append(s, "N")
         core.Con("flint/bit_array.BitArray", []) -> append(s, "Q")
         core.Con("flint/bytes.Bytes", _) -> append(s, case comparing { True -> "Y" False -> "X" })
-        core.Con("flint/writer.Writer", _) | core.Con("flint/task.Scope", _) | core.Con("flint/task.Handle", _) | core.Con("flint/actor.Mailbox", _) ->
+        core.Con("flint/writer.Writer", _) | core.Con("flint/task.Scope", _) | core.Con("flint/task.Handle", _) | core.Con("flint/actor.Mailbox", _) | core.Con("flint/actor.NativeOwner", _) ->
           unsupported_schema(s, "equality is not defined for native handles")
         core.Fn(args, _) -> case comparing {
           True -> Invalid("equality is not defined for functions")
@@ -298,7 +298,14 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
         use _ <- result.try(intrinsic.symbol(name, args, result_type))
         // Check the worker's input and output before erasing the payload
         // types to the managed/scalar bits in the runtime entry point.
-        case worker(name) {
+        case name, args {
+          // DESIGN §18: an owner thread receives init and exchanges the
+          // request, reply and error types fixed by its NativeOwner result.
+          "flint/actor.native_launch", [_, _, init, .._] -> case contracts.transferable(modules, init) && contracts.transferable(modules, result_type) {
+            True -> Ok(Step(name, work))
+            False -> Error("worker data must be shareable: native owner payload")
+          }
+          _, _ -> case worker(name) {
           // DESIGN §18: a channel, reply, select or mailbox payload crosses threads.
           False -> case payload(name), list.last(args) {
             True, Ok(t) -> case contracts.transferable(modules, t) {
@@ -320,6 +327,7 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
             }
             _ -> Error("expected a task callback")
           }
+        }
         }
       }
       _ -> Error(string.append("unknown function: ", name))
