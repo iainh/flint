@@ -73,7 +73,7 @@ fn succeeds(tool: String, args: List(String)) -> Bool {
 // shared literals out of that graph. Inline mandatory helpers up front,
 // then optimize ordinary calls within each name-based partition. As in
 // src/llvm_backend.zig, the final link always sees fresh data and runtime.
-fn partitioned(clang: String, input: String, output: String, inputs: List(String)) -> Bool {
+fn partitioned(base: String, clang: String, input: String, output: String, inputs: List(String)) -> Bool {
   let bc = input <> ".bc"
   let data = input <> ".data.bc"
   let globals = input <> ".data.o"
@@ -81,7 +81,11 @@ fn partitioned(clang: String, input: String, output: String, inputs: List(String
   let ready = input <> ".ready.bc"
   let parts = list.map(["0", "1", "2", "3"], fn(n) { bc <> n })
   let objects = list.map(parts, fn(p) { p <> ".o" })
-  let prepared = succeeds("flint-thinlto", [input, data, bc]) || {
+  // Respect PATH first, then try the archive and source toolchain layouts.
+  let args = [input, data, bc]
+  let prepared = succeeds("flint-thinlto", args)
+    || succeeds(path.join(base, "flint-thinlto"), args)
+    || succeeds(path.join(base, "zig-out/bin/flint-thinlto"), args) || {
     succeeds(clang, ["-Wno-override-module", "-emit-llvm", "-c", "-Xclang", "-disable-llvm-passes", "-O2", input, "-o", bc])
       && succeeds("llvm-extract", ["--rglob=.*", bc, "-o", data])
       && succeeds("llvm-extract", ["--delete", "--rglob=.*", bc, "-o", code])
@@ -191,7 +195,7 @@ fn compile(base: String, input: String, output: String, large: Bool, cross: Bool
   // intact. Report the normal Clang diagnostic if that path fails too.
   // CC names the link driver. The partitioned path links with Clang and
   // LLD, so it runs only for the default driver.
-  let optimized = !cross && !windows() && large && extra == [] && tools.cc == "" && partitioned(tools.clang, input, output, list.append(ldflags, inputs))
+  let optimized = !cross && !windows() && large && extra == [] && tools.cc == "" && partitioned(base, tools.clang, input, output, list.append(ldflags, inputs))
   case cross, optimized {
     True, _ -> {
       // Host objects and ThinLTO cache entries have the wrong ABI. Use

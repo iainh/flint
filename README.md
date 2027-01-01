@@ -190,7 +190,9 @@ If you only need a total, calculate each value inside the fold. The [sales repor
 
 For [lower peak compiler memory](bench/native/README.md) on native builds below 4 MiB of IR, run `zig build llvm` and put `zig-out/bin` on `PATH`. Both compilers can then use `flint-llvm` to optimize the module at `-O2` and emit a position-independent object. The self-hosted compiler needs the packaged runtime (`sh compiler/build-runtime.sh`) and `cc` for this path. The helper links LLVM statically and adds about 39 MiB to the toolchain, not to each program.
 
-For [faster partition preparation](bench/bootstrap.md), run `zig build thinlto`. If `flint-thinlto` is absent from `PATH` or fails, both compilers try `llvm-extract`, `llvm-split` and `opt` instead. Building either optional helper requires a C++ compiler (`CXX` or `c++`), `llvm-config` and LLVM development headers and libraries. We tested LLVM 19. Cross-compilation and builds without compatible tools use whole-module Clang `-O2`.
+Native `zig build` installs `flint-thinlto` for [faster partition preparation](bench/bootstrap.md) when it can build the helper. Both compilers try `PATH` first. `flint` then checks beside its executable. `front` checks its toolchain root and `zig-out/bin` under that root. If the helper is missing or fails, both compilers try `llvm-extract`, `llvm-split` and `opt` instead.
+
+Building either optional helper requires a C++ compiler (`CXX` or `c++`), `llvm-config` and LLVM development headers and libraries. We tested LLVM 19. Run `zig build thinlto` to require the partition helper and report build failures. Cross-compilation and builds without compatible tools use whole-module Clang `-O2`.
 
 ThinLTO reuses optimized partitions in `build/.flint-cache` when their code and dependencies still match. LLD periodically prunes its entries to a 256 MiB target. Both compilers rebuild constant data and run a full link even on a cache hit. `flint clean` clears both development and release caches.
 

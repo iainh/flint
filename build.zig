@@ -60,14 +60,32 @@ pub fn build(b: *std.Build) void {
     cli.addImport("flint", compiler);
     const exe = b.addExecutable(.{ .name = "flint", .root_module = cli });
     b.installArtifact(exe);
-    // Only the optional host tool needs LLVM development headers and C++.
+    // Keep the explicit thinlto step strict. A normal native install must
+    // still work with missing or incompatible LLVM development packages.
+    const cxx = b.graph.environ_map.get("CXX") orelse "c++";
     const compile_helper =
-        \\exec "${CXX:-c++}" $(llvm-config --cxxflags) -O2 "$1" -o "$2" $(llvm-config --ldflags --libs --system-libs)
+        \\"${1:-c++}" $(llvm-config --cxxflags) -O2 "$2" -o "$3" $(llvm-config --ldflags --libs --system-libs)
     ;
-    const helper = b.addSystemCommand(&.{ "sh", "-ec", compile_helper, "flint-thinlto" });
+    const helper = b.addSystemCommand(&.{ "sh", "-ec", compile_helper, "flint-thinlto", cxx });
     helper.addFileArg(b.path("compiler/thinlto.cpp"));
     const install_helper = b.addInstallBinFile(helper.addOutputFileArg("flint-thinlto"), "flint-thinlto");
     b.step("thinlto", "Install the optional native LLVM partition helper").dependOn(&install_helper.step);
+    if (target.query.isNative() and b.findProgram(.{ .names = &.{"llvm-config"} }) != null) {
+        const try_helper =
+            \\mkdir -p "$3"
+            \\set -- "$1" "$2" "$3/flint-thinlto"
+            \\
+        ++ compile_helper ++
+            \\ || { rm -f "$3"; echo 'Skipping optional flint-thinlto helper' >&2; }
+        ;
+        const optional = b.addSystemCommand(&.{ "sh", "-ec", try_helper, "flint-thinlto", cxx });
+        optional.addFileArg(b.path("compiler/thinlto.cpp"));
+        b.installDirectory(.{
+            .source_dir = optional.addOutputDirectoryArg2("thinlto", .{}),
+            .install_dir = .bin,
+            .install_subdir = "",
+        });
+    }
     const compile_emit =
         \\exec "${CXX:-c++}" $(llvm-config --cxxflags) -O2 "$1" -o "$2" -Wl,--gc-sections -s $(llvm-config --link-static --ldflags --libs native passes irreader --system-libs)
     ;

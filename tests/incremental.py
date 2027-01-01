@@ -183,7 +183,13 @@ pub fn main() {{
             elif initial:
                 self.assertEqual(len(set(cache.glob('llvmcache-*')) - initial), 1)
 
-        if shutil.which('flint-thinlto') and initial:
+        root = FLINT.parent
+        if FRONT and root.name == 'build' and root.parent.name == 'compiler':
+            root = root.parent.parent
+        helpers = [root / 'flint-thinlto']
+        if FRONT:
+            helpers.append(root / 'zig-out/bin/flint-thinlto')
+        if initial and (shutil.which('flint-thinlto') or any(p.is_file() for p in helpers)):
             # Disable the split-tool fallback and require new cache entries:
             # whole-module Clang would also produce the correct output.
             self.invoke(FLINT, 'clean')

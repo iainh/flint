@@ -80,6 +80,14 @@ fn tool(a: Allocator, io: std.Io, argv: []const Str) !void {
     if (!run.term.success()) return error.ToolFailed;
 }
 
+fn thinLto(a: Allocator, io: std.Io, path: Str, data: Str, prefix: Str) !void {
+    tool(a, io, &.{ "flint-thinlto", path, data, prefix }) catch {
+        const bin = try std.process.executableDirPathAlloc(io, a);
+        const helper = try std.fs.path.join(a, &.{ bin, "flint-thinlto" });
+        try tool(a, io, &.{ helper, path, data, prefix });
+    };
+}
+
 // Johnson, Amini and Li, ThinLTO (CGO 2017), doi:10.1109/CGO.2017.7863733.
 // LLD keys each object on its module and any imports (llvm/lib/LTO/LTO.cpp,
 // computeLTOCacheKey). Importing a single literal from each other partition
@@ -97,7 +105,7 @@ fn partitioned(a: Allocator, io: std.Io, path: Str, clang: Str) !Str {
     for (&units, 0..) |*unit, i| unit.* = try std.fmt.allocPrint(a, "{s}{d}.o", .{ prefix, i });
     // The optional helper keeps the same passes in memory. On failure the
     // command-line tools rewrite every output in this private directory.
-    tool(a, io, &.{ "flint-thinlto", path, data, prefix }) catch {
+    thinLto(a, io, path, data, prefix) catch {
         const code = try std.fs.path.join(a, &.{ dir, "code.bc" });
         const ready = try std.fs.path.join(a, &.{ dir, "ready.bc" });
         try tool(a, io, &.{ "llvm-extract", "--rglob=.*", path, "-o", data });
