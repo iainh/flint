@@ -184,6 +184,23 @@ static void park(void *ctx) {
     if (*result == 2) fl_group_park_end();
 }
 
+// Every permit belongs to a job that yields until the parked job resumes.
+static atomic_int yielders, resumed;
+
+static void yield_until_resumed(void *ctx) {
+    yielders++;
+    while (!resumed) fl_group_yield();
+    increment(ctx);
+}
+
+static void resume_among_yielders(void *ctx) {
+    assert(fl_group_park_begin() == 2);
+    while (yielders < fl_workers()) sched_yield();
+    fl_group_park_end();
+    resumed = 1;
+    increment(ctx);
+}
+
 static void test(int n) {
     alarm(30);
     assert(!setenv("FLINT_WORKERS", n == 1 ? "1" : "2", 1));
@@ -209,6 +226,12 @@ static void test(int n) {
     g = fl_group_new();
     assert(g && fl_group_start(g, park, &parked));
     assert(fl_group_join(g) && parked == 2);
+    int woke = 0, yielded[2] = {0};
+    g = fl_group_new();
+    assert(g && fl_group_start(g, resume_among_yielders, &woke));
+    for (int i = 0; i < n; i++) assert(fl_group_start(g, yield_until_resumed, &yielded[i]));
+    assert(fl_group_join(g) && woke == 1);
+    for (int i = 0; i < n; i++) assert(yielded[i] == 1);
     refusal(n);
     sole_child();
 }

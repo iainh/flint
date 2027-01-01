@@ -239,22 +239,43 @@ void fl_group_publish(FlGroup *g) {
 
 void fl_group_retire(void) { current->retiring = 1; }
 
+// DESIGN §18: after lending its permit, a job waits for a fair turn to get
+// one back. Ticket order resumes earlier frames before fresh work.
+static void resume(void) {
+    unsigned long ticket = returning++;
+    while (ticket != turn || active == width) pal_cond_wait(&changed, &lock);
+    active++;
+    turn++;
+    pal_cond_broadcast(&changed);
+}
+
 // DESIGN §17: a yielding job lends its stack to one ready job, so a
 // one-worker race still runs both branches. Only one level deep: a job run
-// here that yields again just gives up the CPU.
+// here that yields again lends its permit instead. So does any job while
+// others wait to resume, or a retry loop could keep them out forever.
 static _Thread_local int yielding;
 
 void fl_group_yield(void) {
     pal_mutex_lock(&lock);
-    int ran = 0;
     if (current && !yielding && ready && turn == returning) {
         yielding = 1;
         execute(ready);
         yielding = 0;
-        ran = 1;
+        pal_mutex_unlock(&lock);
+        return;
+    }
+    int lent = current && (ready || turn != returning);
+    if (lent) {
+        active--;
+        pal_cond_broadcast(&changed);
     }
     pal_mutex_unlock(&lock);
-    if (!ran) pal_yield();
+    pal_yield();
+    if (lent) {
+        pal_mutex_lock(&lock);
+        resume();
+        pal_mutex_unlock(&lock);
+    }
 }
 
 void fl_group_cancel_child(FlGroup *g, void *ctx) {
@@ -313,15 +334,8 @@ static void drain(FlGroup *g, int single, void *ctx) {
         }
         pal_cond_wait(&changed, &lock);
     }
-    // Native drivers need a permit only while helping. Resume parked Flint
-    // frames in ticket order before admitting fresh work.
-    if (current && !held) {
-        unsigned long ticket = returning++;
-        while (ticket != turn || active == width) pal_cond_wait(&changed, &lock);
-        active++;
-        turn++;
-        pal_cond_broadcast(&changed);
-    }
+    // Native drivers need a permit only while helping.
+    if (current && !held) resume();
 }
 
 void fl_group_wait(FlGroup *g, void *ctx) {
@@ -376,11 +390,6 @@ void fl_group_park_end(void) {
     if (!current) return;
     pal_mutex_lock(&lock);
     parked--;
-    // Resume in the same ticket order as a returning join.
-    unsigned long ticket = returning++;
-    while (ticket != turn || active == width) pal_cond_wait(&changed, &lock);
-    active++;
-    turn++;
-    pal_cond_broadcast(&changed);
+    resume();
     pal_mutex_unlock(&lock);
 }

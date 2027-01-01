@@ -533,7 +533,7 @@ fn caller(addr: actor.Address(Nil, Req, Int), left: Int, last: Int, ok: Int) -> 
         caller(addr, left - 1, gen, ok + 1)
       }
       Error(actor.CallRestarting) | Error(actor.CallStopped) -> {
-        pause()
+        task.yield()
         caller(addr, left, last, ok)
       }
       Error(_) -> -1
