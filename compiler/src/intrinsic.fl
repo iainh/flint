@@ -1,5 +1,6 @@
 import cimport
 import core
+import flint/list
 import flint/string
 import live
 
@@ -199,6 +200,13 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
       _ -> Error("expected a Result for fail_fast")
     }
     "flint/task.discard" -> Ok("fl_task_discard_run")
+    // src/channel.c, as in src/sema.zig: a *_value primitive takes its
+    // payload last, and the runtime records that payload's layout.
+    "flint/channel.chan_" <> op -> case string.ends_with(op, "_value"), list.last(args) {
+      True, Ok(payload) -> Ok("fl_chan_" <> op <> "_" <> mask(payload))
+      True, Error(_) -> Error("expected a payload for " <> name)
+      False, _ -> Ok("fl_chan_" <> op)
+    }
     _ -> Error(string.append("unsupported intrinsic: ", name))
   }
 }

@@ -106,6 +106,8 @@ When a group stops, for example because a `try_map` sibling failed, its running 
 
 Workers can exchange strings, lists, arrays and user-defined data. Flint rejects SQLite handles, task rights and functions inside worker inputs, outputs and errors. Worker callbacks can capture values that Flint can prove safe to share.
 
+Tasks can also pass values while they run. [`flint/channel`](src/channel.fl) gives `channel.bounded(capacity: n)` a `Sender(a)` and a `Receiver(a)`. Any number of tasks can share either end. `send` waits while `n` values are buffered and `receive` waits while none are; `capacity: 0` hands each value straight to a receiver. Closing or dropping the last `Sender` lets receivers drain the buffer and then see `ReceiveClosed`. Dropping the last `Receiver` releases what is buffered. `channel.oneshot()` makes a `Reply(a)` that a task answers once and an `Awaiter(a)` that takes the answer with `await_reply(wait, within: ms)`. Channel and reply payloads must be safe to share, like worker data. A waiting worker lends its CPU permit; up to `FLINT_MAX_WAIT_THREADS` (default 64) replacement threads keep the rest of the program running, and a wait that would need another returns a `*WaitCapacityFull` error instead. If a task's group stops while it waits, the wait doesn't return, as with `task.await`.
+
 In programs that import `flint/task`, standard I/O can block the last CPU worker. Flint infers `@native_only` for private helpers such as `print_taxes` and for private functions that call them. Mark public callers such as `main` explicitly. Passing `print_taxes` to a worker-safe callback slot would still fail even inside a native-only function. The Core interpreter and `--lib` do not run tasks.
 
 ## Serve ten concurrent SQLite lookups

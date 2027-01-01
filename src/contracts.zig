@@ -285,6 +285,18 @@ fn scopedOwner(modules: []const m.Module, t: m.TypeRef) ?Str {
     return null;
 }
 
+// DESIGN §18: a channel end or reply cell is shareable whatever it
+// carries. specialize.transferable checks each payload where it enters.
+fn endpoint(modules: []const m.Module, t: m.TypeRef) bool {
+    const owner = for (modules) |*mod| {
+        if (eq(mod.path, t.loc.path)) break mod;
+    } else return false;
+    const module, const member = qualified(owner, t.name);
+    if (!eq(module, "flint/channel")) return false;
+    for ([_]Str{ "Sender", "Receiver", "Reply", "Awaiter" }) |name| if (eq(member, name)) return true;
+    return false;
+}
+
 fn isHandle(modules: []const m.Module, t: m.TypeRef) bool {
     return scopedOwner(modules, t) != null;
 }
@@ -415,11 +427,14 @@ const Frame = struct {
             // Check each actual argument at its use. Inside a declaration,
             // the corresponding parameter can recur at any nesting depth.
             for (item.params) |param| if (eq(t.name, param)) continue :next;
+            if (endpoint(self.modules, t)) continue :next;
             for (t.args) |arg| try work.append(self.a, .{ .ty = arg, .params = item.params });
             for ([_]Str{ "Int", "Float", "Bool", "Nil", "String", "List", "Array", "Dict", "Set", "Result" }) |name| {
                 if (!eq(name, t.name)) continue;
                 continue :next;
             }
+            // A tuple holds only its type arguments, already queued above.
+            if (std.mem.startsWith(u8, t.name, "Tuple$")) continue :next;
             const owner = for (self.modules) |*mod| {
                 if (eq(mod.path, t.loc.path)) break mod;
             } else return v;

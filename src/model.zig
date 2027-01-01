@@ -33,7 +33,7 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 }
 
 // Only io has no source module. Keep this list in sync with library.fl.
-pub const embedded_modules = .{ "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "set", "string", "string_tree", "task", "uri", "writer" };
+pub const embedded_modules = .{ "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "set", "string", "string_tree", "task", "uri", "writer" };
 
 // Only compiler-provided files can declare these word-ABI entry points.
 // A project's src/bytes.fl must never acquire the runtime's privileges.

@@ -1,0 +1,390 @@
+//// Bounded channels and one-shot reply cells for passing data between tasks.
+////
+//// DESIGN §§17–18: a channel is a bounded first-in, first-out queue with a
+//// `Sender(a)` end and a `Receiver(a)` end. Both ends are shareable, so any
+//// number of tasks can send or receive (MPMC), and the types keep each task
+//// on its side. Values move without copying and must be shareable
+//// immutable data, like task captures.
+////
+//// `send` and `receive` wait when the channel is full or empty. A waiting
+//// task lends its CPU worker to others, and the runtime starts at most
+//// `FLINT_MAX_WAIT_THREADS` (default 64) replacement threads for waiting
+//// workers. When none is left, the operation returns `*WaitCapacityFull`
+//// without waiting. If the task's scope is cancelled while it waits, the
+//// operation does not return: the task leaves like a failed `task.await`.
+////
+//// ```flint
+//// import flint/channel
+////
+//// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 2)
+//// assert channel.try_send(tx, 1) == Ok(Nil)
+//// assert channel.send(tx, 2) == Ok(Nil)
+//// assert channel.try_send(tx, 3) == Error(channel.TrySendFull(3))
+//// assert channel.receive(rx) == Ok(1)
+//// channel.close_sender(tx)
+//// assert channel.receive(rx) == Ok(2)
+//// assert channel.receive(rx) == Error(channel.ReceiveClosed)
+//// ```
+
+/// The sending end of a channel. Copies share the same end.
+///
+/// Dropping the last copy closes the sending side: receivers take the
+/// buffered values and then see `ReceiveClosed`. Flint drops a value after
+/// its last use, so an end that is never used again closes at once.
+pub opaque type Sender(a) { RawSender(Int) }
+
+/// The receiving end of a channel. Copies share the same end.
+///
+/// Dropping the last copy closes the receiving side and releases every
+/// buffered value. A channel holding its own `Receiver` in its buffer is a
+/// cycle that is never released; close such channels explicitly.
+pub opaque type Receiver(a) { RawReceiver(Int) }
+
+/// The answering end of a one-shot reply cell from `oneshot`.
+///
+/// Dropping the last copy without answering abandons the cell.
+pub opaque type Reply(a) { RawReply(Int) }
+
+/// The waiting end of a one-shot reply cell from `oneshot`.
+///
+/// Dropping the last copy cancels the claim and releases any answer.
+pub opaque type Awaiter(a) { RawAwaiter(Int) }
+
+/// Why `bounded` or `bounded_with_limits` refused to create a channel.
+pub type CapacityError {
+  /// `capacity` was negative.
+  InvalidCapacity(Int)
+  /// `max_waiters` was negative, or both limits were 0: an unbuffered
+  /// channel needs at least one waiting peer.
+  InvalidWaiterLimit(Int)
+}
+
+/// Why `send` gave its value back.
+pub type SendError(a) {
+  /// Either side of the channel is closed.
+  SendClosed(a)
+  /// The channel already has `max_waiters` waiting operations.
+  SendWaitersFull(a)
+  /// No replacement thread was left for a waiting worker.
+  SendWaitCapacityFull(a)
+}
+
+/// Why `send_within` gave its value back.
+pub type TimedSendError(a) {
+  /// The channel already has `max_waiters` waiting operations.
+  TimedSendWaitersFull(a)
+  /// Either side of the channel is closed.
+  TimedSendClosed(a)
+  /// No receiver took the value before the deadline.
+  TimedSendTimeout(a)
+  /// No replacement thread was left for a waiting worker.
+  TimedSendWaitCapacityFull(a)
+  /// The timeout in milliseconds was negative.
+  TimedSendInvalidTimeout(a, Int)
+}
+
+/// Why `try_send` gave its value back.
+pub type TrySendError(a) {
+  /// The buffer is full and no receiver is waiting.
+  TrySendFull(a)
+  /// Either side of the channel is closed.
+  TrySendClosed(a)
+}
+
+/// Why `receive` returned no value.
+pub type ReceiveError {
+  /// The receiving side is closed, or the sending side is closed and the
+  /// buffer is empty.
+  ReceiveClosed
+  /// The channel already has `max_waiters` waiting operations.
+  ReceiveWaitersFull
+  /// No replacement thread was left for a waiting worker.
+  ReceiveWaitCapacityFull
+}
+
+/// Why `try_receive` returned no value.
+pub type TryReceiveError {
+  /// The buffer is empty and no sender is waiting.
+  TryReceiveEmpty
+  /// The channel has no value left and cannot get another.
+  TryReceiveClosed
+}
+
+/// Why `await_reply` returned no value.
+pub type ReplyError {
+  /// No answer arrived in time. The claim is retired: a later `respond`
+  /// gets `ReplyReceiverGone`.
+  ReplyTimedOut
+  /// The `Reply` end was abandoned or dropped without an answer.
+  ReplyAbandoned
+  /// The claim was cancelled with `cancel_awaiter` or by an earlier timeout.
+  ReplyCancelled
+  /// Another copy of this `Awaiter` is waiting or already took the answer.
+  ReplyAlreadyAwaited
+  /// The timeout in milliseconds was negative.
+  ReplyInvalidTimeout(Int)
+  /// No replacement thread was left for a waiting worker. The claim is
+  /// unchanged, so the caller can wait again.
+  ReplyWaitCapacityFull
+}
+
+/// Why `respond` gave its value back.
+pub type RespondError(a) {
+  /// The cell was already answered or abandoned.
+  AlreadySettled(a)
+  /// The waiting side gave up: it timed out, was cancelled or was dropped.
+  ReplyReceiverGone(a)
+}
+
+/// Creates a channel buffering up to `capacity` values, with at most 1024
+/// operations waiting on it.
+///
+/// `capacity: 0` makes an unbuffered channel: each `send` waits for a
+/// receiver to take its value.
+///
+/// ```flint
+/// import flint/channel
+///
+/// assert channel.bounded(capacity: -1) == Error(channel.InvalidCapacity(-1))
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+/// assert channel.try_send(tx, "hi") == Ok(Nil)
+/// assert channel.try_receive(rx) == Ok("hi")
+/// ```
+@no_suspend
+pub fn bounded(capacity capacity: Int) -> Result(#(Sender(a), Receiver(a)), CapacityError) {
+  chan_bounded(capacity, 1024)
+}
+
+/// Like `bounded`, with an explicit cap on waiting operations.
+///
+/// With `max_waiters: 0`, `send` on a full buffer and `receive` on an empty
+/// one return `*WaitersFull` at once; `try_send` and `try_receive` still
+/// work. An unbuffered channel needs `max_waiters >= 1`.
+///
+/// ```flint
+/// import flint/channel
+///
+/// assert channel.bounded_with_limits(capacity: 0, max_waiters: 0) == Error(channel.InvalidWaiterLimit(0))
+/// let assert Ok(#(tx, rx)) = channel.bounded_with_limits(capacity: 1, max_waiters: 0)
+/// assert channel.receive(rx) == Error(channel.ReceiveWaitersFull)
+/// assert channel.send(tx, 1) == Ok(Nil)
+/// assert channel.send(tx, 2) == Error(channel.SendWaitersFull(2))
+/// assert channel.try_receive(rx) == Ok(1)
+/// ```
+@no_suspend
+pub fn bounded_with_limits(capacity capacity: Int, max_waiters max_waiters: Int) -> Result(#(Sender(a), Receiver(a)), CapacityError) {
+  chan_bounded(capacity, max_waiters)
+}
+
+/// Closes the sending side for every copy of `tx`.
+///
+/// Waiting senders get `SendClosed`. Receivers take what is buffered, then
+/// get `ReceiveClosed`.
+///
+/// ```flint
+/// import flint/channel
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+/// assert channel.send(tx, "last") == Ok(Nil)
+/// channel.close_sender(tx)
+/// assert channel.try_receive(rx) == Ok("last")
+/// assert channel.try_receive(rx) == Error(channel.TryReceiveClosed)
+/// ```
+@no_suspend
+pub fn close_sender(tx: Sender(a)) -> Nil { chan_close_sender(tx) }
+
+/// Closes the receiving side for every copy of `rx` and releases every
+/// buffered value.
+///
+/// ```flint
+/// import flint/channel
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+/// channel.close_receiver(rx)
+/// assert channel.send(tx, 1) == Error(channel.SendClosed(1))
+/// ```
+@no_suspend
+pub fn close_receiver(rx: Receiver(a)) -> Nil { chan_close_receiver(rx) }
+
+/// Sends `value`, waiting while the buffer is full.
+///
+/// On an unbuffered channel, returns once a receiver has taken the value.
+/// Every error gives the value back.
+///
+/// ```flint
+/// import flint/channel
+/// import flint/task
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 0)
+/// let got = task.scope(fn(s) {
+///   let producer = task.start(s, fn() { channel.send(tx, [1, 2]) })
+///   let value = channel.receive(rx)
+///   #(task.await(producer), value)
+/// })
+/// assert got == Ok(#(Ok(Nil), Ok([1, 2])))
+/// ```
+pub fn send(to tx: Sender(a), value value: a) -> Result(Nil, SendError(a)) {
+  chan_send_value(tx, value)
+}
+
+/// Like `send`, giving up after `ms` milliseconds.
+///
+/// `within: 0` never waits. The deadline is on the monotonic clock.
+///
+/// ```flint
+/// import flint/channel
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 0)
+/// assert channel.send_within(tx, 7, within: 0) == Error(channel.TimedSendTimeout(7))
+/// assert channel.send_within(tx, 7, within: 5) == Error(channel.TimedSendTimeout(7))
+/// assert channel.send_within(tx, 7, within: -1) == Error(channel.TimedSendInvalidTimeout(7, -1))
+/// channel.close_receiver(rx)
+/// assert channel.send_within(tx, 7, within: 5) == Error(channel.TimedSendClosed(7))
+/// ```
+pub fn send_within(to tx: Sender(a), value value: a, within ms: Int) -> Result(Nil, TimedSendError(a)) {
+  chan_send_within_value(tx, ms, value)
+}
+
+/// Sends `value` only if that needs no waiting.
+///
+/// ```flint
+/// import flint/channel
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+/// assert channel.try_send(tx, 1) == Ok(Nil)
+/// assert channel.try_send(tx, 2) == Error(channel.TrySendFull(2))
+/// channel.close_receiver(rx)
+/// assert channel.try_send(tx, 3) == Error(channel.TrySendClosed(3))
+/// ```
+@no_suspend
+pub fn try_send(to tx: Sender(a), value value: a) -> Result(Nil, TrySendError(a)) {
+  chan_try_send_value(tx, value)
+}
+
+/// Takes the oldest value, waiting while the channel is empty.
+///
+/// ```flint
+/// import flint/channel
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 2)
+/// assert channel.send(tx, "a") == Ok(Nil)
+/// assert channel.send(tx, "b") == Ok(Nil)
+/// assert channel.receive(rx) == Ok("a")
+/// assert channel.receive(rx) == Ok("b")
+/// ```
+pub fn receive(from rx: Receiver(a)) -> Result(a, ReceiveError) { chan_receive(rx) }
+
+/// Takes the oldest value only if that needs no waiting.
+///
+/// ```flint
+/// import flint/channel
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+/// assert channel.try_receive(rx) == Error(channel.TryReceiveEmpty)
+/// assert channel.send(tx, 5) == Ok(Nil)
+/// assert channel.try_receive(rx) == Ok(5)
+/// ```
+@no_suspend
+pub fn try_receive(from rx: Receiver(a)) -> Result(a, TryReceiveError) { chan_try_receive(rx) }
+
+/// Creates a one-shot reply cell: answer it once through `Reply`, and take
+/// the answer once through `Awaiter`.
+///
+/// ```flint
+/// import flint/channel
+///
+/// let #(reply, wait) = channel.oneshot()
+/// assert channel.respond(reply, 42) == Ok(Nil)
+/// assert channel.respond(reply, 43) == Error(channel.AlreadySettled(43))
+/// assert channel.await_reply(wait, within: 0) == Ok(42)
+/// assert channel.await_reply(wait, within: 0) == Error(channel.ReplyAlreadyAwaited)
+/// ```
+@no_suspend
+pub fn oneshot() -> #(Reply(a), Awaiter(a)) { chan_oneshot() }
+
+/// Answers the cell, waking a waiting `await_reply`.
+///
+/// ```flint
+/// import flint/channel
+///
+/// let #(reply, wait) = channel.oneshot()
+/// assert channel.await_reply(wait, within: 0) == Error(channel.ReplyTimedOut)
+/// assert channel.respond(reply, "late") == Error(channel.ReplyReceiverGone("late"))
+/// ```
+@no_suspend
+pub fn respond(to reply: Reply(a), value value: a) -> Result(Nil, RespondError(a)) {
+  chan_respond_value(reply, value)
+}
+
+/// Gives up on answering. A waiting `await_reply` returns `ReplyAbandoned`.
+///
+/// ```flint
+/// import flint/channel
+///
+/// let #(reply, wait) = channel.oneshot()
+/// channel.abandon(reply)
+/// assert channel.await_reply(wait, within: 10) == Error(channel.ReplyAbandoned)
+/// ```
+@no_suspend
+pub fn abandon(reply: Reply(a)) -> Nil { chan_abandon(reply) }
+
+/// Takes the answer, waiting up to `ms` milliseconds for it.
+///
+/// A timeout retires the claim for good, as `cancel_awaiter` does.
+///
+/// ```flint
+/// import flint/channel
+/// import flint/task
+///
+/// let #(reply, wait) = channel.oneshot()
+/// let got = task.scope(fn(s) {
+///   let worker = task.start(s, fn() { channel.respond(reply, "done") })
+///   let answer = channel.await_reply(wait, within: 10_000)
+///   #(task.await(worker), answer)
+/// })
+/// assert got == Ok(#(Ok(Nil), Ok("done")))
+/// assert channel.await_reply(wait, within: -1) == Error(channel.ReplyInvalidTimeout(-1))
+/// ```
+pub fn await_reply(from wait: Awaiter(a), within ms: Int) -> Result(a, ReplyError) {
+  chan_await_reply(wait, ms)
+}
+
+/// Cancels the claim. A waiting `await_reply` returns `ReplyCancelled`,
+/// an answer already there is released, and a later `respond` gets
+/// `ReplyReceiverGone`.
+///
+/// ```flint
+/// import flint/channel
+///
+/// let #(reply, wait) = channel.oneshot()
+/// channel.cancel_awaiter(wait)
+/// assert channel.respond(reply, 1) == Error(channel.ReplyReceiverGone(1))
+/// assert channel.await_reply(wait, within: 0) == Error(channel.ReplyCancelled)
+/// ```
+@no_suspend
+pub fn cancel_awaiter(wait: Awaiter(a)) -> Nil { chan_cancel_awaiter(wait) }
+
+// src/channel.c. Both compilers name each chan_ primitive fl_chan_<name>,
+// and add _s or _m to a *_value primitive for its last parameter's layout.
+@no_suspend
+fn chan_bounded(capacity: Int, max_waiters: Int) -> Result(#(Sender(a), Receiver(a)), CapacityError) {}
+@no_suspend
+fn chan_close_sender(tx: Sender(a)) -> Nil {}
+@no_suspend
+fn chan_close_receiver(rx: Receiver(a)) -> Nil {}
+fn chan_send_value(tx: Sender(a), value: a) -> Result(Nil, SendError(a)) {}
+fn chan_send_within_value(tx: Sender(a), ms: Int, value: a) -> Result(Nil, TimedSendError(a)) {}
+@no_suspend
+fn chan_try_send_value(tx: Sender(a), value: a) -> Result(Nil, TrySendError(a)) {}
+fn chan_receive(rx: Receiver(a)) -> Result(a, ReceiveError) {}
+@no_suspend
+fn chan_try_receive(rx: Receiver(a)) -> Result(a, TryReceiveError) {}
+@no_suspend
+fn chan_oneshot() -> #(Reply(a), Awaiter(a)) {}
+@no_suspend
+fn chan_respond_value(reply: Reply(a), value: a) -> Result(Nil, RespondError(a)) {}
+@no_suspend
+fn chan_abandon(reply: Reply(a)) -> Nil {}
+fn chan_await_reply(wait: Awaiter(a), ms: Int) -> Result(a, ReplyError) {}
+@no_suspend
+fn chan_cancel_awaiter(wait: Awaiter(a)) -> Nil {}

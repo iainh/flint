@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .link_libc = true,
         }) });
-        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c" } });
+        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/channel.c", "src/batch.c" } });
         compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
@@ -117,7 +117,7 @@ pub fn build(b: *std.Build) void {
     host_tests.root_module.addIncludePath(b.path("src"));
     host_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/host.c", "src/host.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
     tests.dependOn(&b.addRunArtifact(host_tests).step);
-    inline for (.{ "pool", "task_map", "task_scope" }) |name| {
+    inline for (.{ "pool", "task_map", "task_scope", "channel" }) |name| {
         const suite = b.addExecutable(.{ .name = name ++ "-tests", .root_module = b.createModule(.{
             .target = target,
             .optimize = optimize,
@@ -127,8 +127,9 @@ pub fn build(b: *std.Build) void {
         suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "src/pool.c" } });
         if (comptime !std.mem.eql(u8, name, "pool"))
             suite.root_module.addCSourceFiles(.{ .files = &.{ "src/" ++ name ++ ".c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
-        // Map callbacks enter through the abnormal-return shim in task_scope.c.
-        if (comptime std.mem.eql(u8, name, "task_map"))
+        // Map callbacks enter through the abnormal-return shim in task_scope.c,
+        // and cancelled channel waits leave through its fl_task_abandon.
+        if (comptime std.mem.eql(u8, name, "task_map") or std.mem.eql(u8, name, "channel"))
             suite.root_module.addCSourceFiles(.{ .files = &.{"src/task_scope.c"} });
         const run = b.addRunArtifact(suite);
         run.setEnvironmentVariable("FLINT_WORKERS", "4");
@@ -176,7 +177,7 @@ pub fn build(b: *std.Build) void {
         "tests/relink.py",        "tests/ranges.py",        "tests/generic_types.py",
         "tests/generic_tasks.py", "tests/stdlib.py",        "tests/doctest.py",
         "tests/format.py",        "tests/diagnostics.py",   "tests/gleam.py",
-        "tests/c_deps.py",
+        "tests/c_deps.py",        "tests/channels.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);

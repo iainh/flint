@@ -581,6 +581,8 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
         "Dict" -> True
         "Set" -> True
         "Array" -> True
+        // A tuple holds only its arguments, already in next.
+        "Tuple$" <> _ -> True
         _ -> list.fold(vars, False, fn(found, id) { either(found, name == id) })
       }) }
       case known {
@@ -588,6 +590,10 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
         Ok(True) -> prove(modules, next, seen)
         Ok(False) -> case member(owner, imports, name, True) {
           Member("flint/dict", "Dict") | Member("flint/set", "Set") -> prove(modules, next, seen)
+          // src/contracts.zig endpoint: a channel end or reply cell is
+          // shareable whatever it carries; specialize checks each payload.
+          Member("flint/channel", "Sender") | Member("flint/channel", "Receiver") -> prove(modules, tail, seen)
+          Member("flint/channel", "Reply") | Member("flint/channel", "Awaiter") -> prove(modules, tail, seen)
           // src/contracts.zig: failure ADTs hold only data; Scope and Handle stay confined.
           Member("flint/task", id) -> case id {
             "TaskFailure" | "RuntimeFailure" | "TryTaskFailure" | "RuntimeCause" | "TeardownReport" -> prove(modules, next, seen)

@@ -14,9 +14,13 @@
 const std = @import("std");
 const m = @import("model.zig");
 
-// The thunks sema emits for these flint/task members (task_abi.zig).
+// The thunks sema emits for these flint/task members (task_abi.zig), and
+// the src/channel.c operations that can park: a cancelled waiter leaves.
 fn leaves(name: m.Str) bool {
     if (std.mem.eql(u8, name, "fl_task_yield")) return true;
+    for ([_]m.Str{ "fl_chan_send_value_", "fl_chan_send_within_value_", "fl_chan_receive", "fl_chan_await_reply" }) |parks| {
+        if (std.mem.startsWith(u8, name, parks) and (name.len == parks.len or parks[parks.len - 1] == '_')) return true;
+    }
     if (!std.mem.startsWith(u8, name, "fl_task_0spec")) return false;
     for ([_]m.Str{ "_scope", "_map", "_map_limit", "_abandon" }) |suffix| {
         if (std.mem.endsWith(u8, name, suffix)) return true;
