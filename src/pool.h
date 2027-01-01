@@ -33,8 +33,9 @@ int fl_group_inside(FlGroup *group);
 // Cancel one admitted child, found by its ctx, and everything it started,
 // without cancelling its siblings. A finished child is left alone.
 void fl_group_cancel_child(FlGroup *group, void *ctx);
-// Let other work run: a job runs one ready job on this stack, if any,
-// before continuing; anything else just yields the CPU.
+// Let other work run: a job lends its permit to resuming threads, and to a
+// ready job on another thread. Past FLINT_MAX_WAIT_THREADS extra threads,
+// one ready job runs on this stack instead. Anything else yields the CPU.
 void fl_group_yield(void);
 // DESIGN §17: a group may carry a CLOCK_MONOTONIC deadline, set before its
 // first start. The current job inherits the earliest one among its
@@ -64,7 +65,7 @@ int fl_group_join_status(FlGroup *group);
 // no permit and cannot be cancelled.
 int fl_group_park_begin(void);
 // After waking from a park_begin that returned 2: reacquire a permit in
-// the same ticket order as a returning join.
+// the same arrival order as a returning join.
 void fl_group_park_end(void);
 
 #endif

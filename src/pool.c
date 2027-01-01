@@ -38,7 +38,16 @@ static int width, active, outstanding;
 // DESIGN §18: threads counts every worker; parked counts those blocked
 // outside the pool (channel, reply and select waits) by fl_group_park_begin.
 static int threads, parked, max_parked;
-static unsigned long returning, turn;
+// Threads waiting for a permit in arrival order, each on its own stack.
+typedef struct Turn Turn;
+struct Turn {
+    Turn *next;
+    pal_cond wake;
+};
+static Turn *turns, **turns_tail = &turns;
+// Yielding jobs hand ready work to idle threads. claims counts every such
+// thread until it holds a permit; handoffs counts those yet to get in line.
+static int queued, idle, claims, handoffs;
 enum { MaxWorkers = 256, MaxJobs = 65536, MaxParked = 4096 };
 
 // Parent and group links are immutable and live through the nested join.
@@ -88,6 +97,7 @@ static void enqueue(Job *job) {
     job->next = NULL;
     *tail = job;
     tail = &job->next;
+    queued++;
     pal_cond_broadcast(&changed);
 }
 
@@ -95,6 +105,7 @@ static void execute(Job *job) {
     *job->prev = job->next;
     if (job->next) job->next->prev = job->prev;
     else tail = job->prev;
+    queued--;
 
     if (job->persistent || !job_cancelled(job)) {
         Job *saved = current;
@@ -125,17 +136,65 @@ static void execute(Job *job) {
     pal_cond_broadcast(&changed);
 }
 
+// Return a permit to the first thread in line, or to anyone if none is.
+static void release(void) {
+    active--;
+    if (turns) pal_cond_signal(&turns->wake);
+    else pal_cond_broadcast(&changed);
+}
+
+// DESIGN §18: after lending its permit, a thread waits for a fair turn to
+// get one back. Arrival order resumes earlier frames before fresh work.
+// Wake only the next thread, or many yielding jobs would wake each other.
+static void resume(void) {
+    Turn self = { .next = NULL };
+    pal_cond_init(&self.wake);
+    *turns_tail = &self;
+    turns_tail = &self.next;
+    while (turns != &self || active == width) pal_cond_wait(&self.wake, &lock);
+    turns = self.next;
+    if (!turns) turns_tail = &turns;
+    active++;
+    if (active < width) {
+        if (turns) pal_cond_signal(&turns->wake);
+        else if (ready) pal_cond_broadcast(&changed);
+    }
+    pal_cond_destroy(&self.wake);
+}
+
 static PAL_THREAD_FN(worker) {
     (void)arg;
     pal_mutex_lock(&lock);
     for (;;) {
-        while (!ready || active == width || turn != returning)
+        while (!handoffs && (!ready || active == width || turns))
             pal_cond_wait(&changed, &lock);
-        active++;
-        execute(ready);
-        active--;
+        idle--;
+        if (handoffs) {
+            // Fresh work normally waits until the line is empty. Yielding jobs
+            // keep rejoining it, so wait for a permit among them.
+            handoffs--;
+            resume();
+            claims--;
+        } else {
+            active++;
+        }
+        if (ready) execute(ready);
+        idle++;
+        release();
     }
     return PAL_THREAD_RETURN;
+}
+
+// Count a new thread as idle before it first takes the lock.
+static int add_worker(void) {
+    pal_thread thread;
+    if (pal_thread_start(&thread, worker, NULL)) return 0;
+    // Process lifetime: an atexit join could wait on the worker that
+    // called fl_trap (runtime.c) or on a parent waiting for that worker.
+    pal_thread_detach(thread);
+    threads++;
+    idle++;
+    return 1;
 }
 
 static void init(void) {
@@ -171,19 +230,10 @@ static void init(void) {
 
     // One spare stack can use a lent permit. Never create a thread per wait.
     // Fall back to fewer workers on resource pressure, or refuse creation.
-    for (int i = 0; i <= width; i++) {
-        pal_thread thread;
-        if (pal_thread_start(&thread, worker, NULL)) {
-            pal_mutex_lock(&lock);
-            width = i;
-            pal_mutex_unlock(&lock);
-            break;
-        }
-        threads = i + 1;
-        // Process lifetime: an atexit join could wait on the worker that
-        // called fl_trap (runtime.c) or on a parent waiting for that worker.
-        pal_thread_detach(thread);
-    }
+    pal_mutex_lock(&lock);
+    while (threads <= width && add_worker()) {}
+    if (threads < width) width = threads;
+    pal_mutex_unlock(&lock);
 }
 
 int fl_workers(void) {
@@ -239,43 +289,39 @@ void fl_group_publish(FlGroup *g) {
 
 void fl_group_retire(void) { current->retiring = 1; }
 
-// DESIGN §18: after lending its permit, a job waits for a fair turn to get
-// one back. Ticket order resumes earlier frames before fresh work.
-static void resume(void) {
-    unsigned long ticket = returning++;
-    while (ticket != turn || active == width) pal_cond_wait(&changed, &lock);
-    active++;
-    turn++;
-    pal_cond_broadcast(&changed);
-}
-
-// DESIGN §17: a yielding job lends its stack to one ready job, so a
-// one-worker race still runs both branches. Only one level deep: a job run
-// here that yields again lends its permit instead. So does any job while
-// others wait to resume, or a retry loop could keep them out forever.
+// DESIGN §17: a yielding job lends its permit, so a one-worker race still
+// runs both branches. Give ready work its own stack. Run on this one, it
+// could wait for the job beneath it. Only when no thread can be added does a
+// job run here, one level deep, rather than leave ready work stranded.
 static _Thread_local int yielding;
 
 void fl_group_yield(void) {
     pal_mutex_lock(&lock);
-    if (current && !yielding && ready && turn == returning) {
-        yielding = 1;
-        execute(ready);
-        yielding = 0;
+    if (!current || (!ready && !turns)) {
         pal_mutex_unlock(&lock);
+        pal_yield();
         return;
     }
-    int lent = current && (ready || turn != returning);
-    if (lent) {
-        active--;
-        pal_cond_broadcast(&changed);
+    if (queued > claims) {
+        // Share the wait budget, but not its slots: yields never refuse a wait.
+        if (idle > handoffs || (threads - parked <= width + max_parked && add_worker())) {
+            claims++;
+            handoffs++;
+            pal_cond_broadcast(&changed);
+        } else if (!yielding) {
+            yielding = 1;
+            execute(ready);
+            yielding = 0;
+            pal_mutex_unlock(&lock);
+            return;
+        }
     }
+    release();
     pal_mutex_unlock(&lock);
     pal_yield();
-    if (lent) {
-        pal_mutex_lock(&lock);
-        resume();
-        pal_mutex_unlock(&lock);
-    }
+    pal_mutex_lock(&lock);
+    resume();
+    pal_mutex_unlock(&lock);
 }
 
 void fl_group_cancel_child(FlGroup *g, void *ctx) {
@@ -316,12 +362,12 @@ static void drain(FlGroup *g, int single, void *ctx) {
         Job *target = g->children;
         if (single) while (target && target->ctx != ctx) target = target->sibling;
         if (!target) break;
-        if (held || (active < width && turn == returning)) {
+        if (held || (active < width && !turns)) {
             Job *job = eligible(g, single ? target : NULL);
             if (job) {
                 if (!held) active++;
                 execute(job);
-                if (!held) active--;
+                if (!held) release();
                 continue;
             }
         }
@@ -329,8 +375,7 @@ static void drain(FlGroup *g, int single, void *ctx) {
         // waiter. No completion or enqueue can slip between check and sleep.
         if (held) {
             held = 0;
-            active--;
-            pal_cond_broadcast(&changed);
+            release();
         }
         pal_cond_wait(&changed, &lock);
     }
@@ -371,17 +416,12 @@ int fl_group_park_begin(void) {
     }
     parked++;
     while (threads - parked < width + 1) {
-        pal_thread thread;
-        if (pal_thread_start(&thread, worker, NULL)) {
-            parked--;
-            pal_mutex_unlock(&lock);
-            return 0;
-        }
-        pal_thread_detach(thread);
-        threads++;
+        if (add_worker()) continue;
+        parked--;
+        pal_mutex_unlock(&lock);
+        return 0;
     }
-    active--;
-    pal_cond_broadcast(&changed);
+    release();
     pal_mutex_unlock(&lock);
     return 2;
 }

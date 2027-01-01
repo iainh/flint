@@ -277,6 +277,11 @@ pub fn is_cancelled() -> Bool {}
 
 /// Lets other work run on this worker.
 ///
+/// Started tasks take turns. A queued task needs a thread of its own to
+/// start. When `FLINT_MAX_WAIT_THREADS` (default 64) extra threads are in
+/// use, it may have to wait for a yielding task to finish. To wait for
+/// another task, use `await` or a channel rather than polling.
+///
 /// DESIGN §17: if the running task has been asked to stop, `yield` does not
 /// return. The task leaves like an `await` whose child failed, releasing
 /// its live values, and its enclosing group reports the failure.

@@ -201,6 +201,26 @@ static void resume_among_yielders(void *ctx) {
     increment(ctx);
 }
 
+// The first job yields to one that polls for its result. The rest also
+// poll, for a job queued behind them all. Each needs a stack of its own.
+static atomic_int first_done, last_done;
+
+static void yield_once(void *ctx) {
+    fl_group_yield();
+    first_done = 1;
+    increment(ctx);
+}
+
+static void poll_both(void *ctx) {
+    while (!first_done || !last_done) fl_group_yield();
+    increment(ctx);
+}
+
+static void finish_last(void *ctx) {
+    last_done = 1;
+    increment(ctx);
+}
+
 static void test(int n) {
     alarm(30);
     assert(!setenv("FLINT_WORKERS", n == 1 ? "1" : "2", 1));
@@ -232,6 +252,13 @@ static void test(int n) {
     for (int i = 0; i < n; i++) assert(fl_group_start(g, yield_until_resumed, &yielded[i]));
     assert(fl_group_join(g) && woke == 1);
     for (int i = 0; i < n; i++) assert(yielded[i] == 1);
+    int polled[14] = {0};
+    g = fl_group_new();
+    assert(g && fl_group_start(g, yield_once, &polled[0]));
+    for (int i = 1; i < 13; i++) assert(fl_group_start(g, poll_both, &polled[i]));
+    assert(fl_group_start(g, finish_last, &polled[13]));
+    assert(fl_group_join(g));
+    for (int i = 0; i < 14; i++) assert(polled[i] == 1);
     refusal(n);
     sole_child();
 }
