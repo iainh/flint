@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,8 @@ class Tasks(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, p.stderr)
                 for workers in ('1', '2'):
                     with self.subTest(workers=workers):
-                        p = subprocess.run([self.project / 'build/probe'], cwd=self.project,
+                        probe = 'probe.exe' if os.name == 'nt' else 'probe'
+                        p = subprocess.run([self.project / 'build' / probe], cwd=self.project,
                                            env=dict(os.environ, FLINT_WORKERS=workers),
                                            capture_output=True, text=True, timeout=10)
                         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, expected, ''))
@@ -1138,6 +1140,8 @@ fn hold(value: String) -> String {
         # Preloading LeakSanitizer checks that every abnormal exit released
         # what it held, on the release build compare() left behind. Skip
         # where the compiler has no runtime for it.
+        if not sys.platform.startswith('linux') or not shutil.which('gcc'):
+            return
         lsan = subprocess.run(['gcc', '-print-file-name=libasan.so'], capture_output=True, text=True).stdout.strip()
         if not os.path.isabs(lsan):
             return

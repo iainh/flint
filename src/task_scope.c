@@ -117,7 +117,7 @@ struct Scope {
     Child *children;
     FlActorLink *actors;
     atomic_long cause; // first RuntimeCause tag observed, or -1
-    long detail;       // written once by the thread that set cause
+    Word detail;       // child index or managed supervisor label, including on Win64
     long started;
     Word error;        // try_all: the first child Error(e), owned here
     _Bool error_managed;
@@ -193,7 +193,7 @@ FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word closure, Word item
     return finish_call(call, closure, item, item_managed, out);
 }
 
-static int fail(Scope *scope, long cause, long detail) {
+static int fail(Scope *scope, long cause, Word detail) {
     long none = -1;
     int first = atomic_compare_exchange_strong(&scope->cause, &none, cause);
     if (first) scope->detail = detail;

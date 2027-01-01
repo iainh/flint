@@ -2,7 +2,7 @@
   "name": "flint",
   "displayName": "Flint",
   "description": "Syntax highlighting, snippets and language server support for Flint.",
-  "version": "0.23.0",
+  "version": "0.23.1",
   "publisher": "iainh",
   "repository": "https://github.com/iainh/flint.git",
   "engines": { "vscode": "^1.91.0" },
