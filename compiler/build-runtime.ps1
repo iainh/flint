@@ -13,7 +13,7 @@ $dir = Join-Path $Root "build"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $sources = @("compiler/support.c", "src/runtime.c", "src/bytes.c", "src/bit_array.c", "src/string.c",
     "src/fs_win.c", "src/path.c", "src/process_win.c", "src/batch.c", "src/pool.c", "src/task_map.c",
-    "src/task_scope.c")
+    "src/task_scope.c", "src/reactor.c", "src/timer_service.c", "src/task_race.c", "src/blocking_pool.c")
 
 function Build-Runtime([string]$name, [string[]]$extra, [string[]]$files) {
     $stage = Join-Path $dir ".$name-objects"

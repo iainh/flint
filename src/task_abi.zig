@@ -31,11 +31,29 @@ pub fn dispatch(p: m.Program, f: m.Function, call: @FieldType(@FieldType(m.Inst,
         .count = 1,
     };
     const scope = std.mem.endsWith(u8, name, "_scope");
-    const closure = f.values[call.args[if (scope) 0 else 1]];
+    // race, race_ok, with_timeout and blocking take their callback first.
+    const Leading = struct { suffix: m.Str, runtime: m.Str };
+    const leading = for ([_]Leading{
+        .{ .suffix = "_race", .runtime = "fl_task_race_run" },
+        .{ .suffix = "_race_ok", .runtime = "fl_task_race_ok_run" },
+        .{ .suffix = "_with_timeout", .runtime = "fl_task_with_timeout_run" },
+        .{ .suffix = "_blocking", .runtime = "fl_task_blocking_run" },
+    }) |l| {
+        if (std.mem.endsWith(u8, name, l.suffix)) break l;
+    } else null;
+    const closure = f.values[call.args[if (scope or leading != null) 0 else 1]];
     for (p.functions) |apply| {
         const params = apply.blocks[0].params;
         if (params.len == 0 or apply.values[params[0]] != closure or
             !std.mem.startsWith(u8, apply.symbol, std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"}))) continue;
+        // race_ok needs its error's layout to build AllBranchesFailed;
+        // the others drop or wrap the value itself.
+        if (leading) |l| return .{
+            .name = l.runtime,
+            .apply = apply.symbol,
+            .flags = .{ @intFromBool(m.managed(if (std.mem.eql(u8, l.suffix, "_race_ok")) p.types[apply.result].variants[1][0] else apply.result)), 0, 0, 0 },
+            .count = 1,
+        };
         // The scope drops a body result displaced by a late failure.
         if (scope) return .{
             .name = "fl_task_scope_enter",

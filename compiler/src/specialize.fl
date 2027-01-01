@@ -274,6 +274,7 @@ fn find(xs: List(Instance), sig: core.Ty) -> Result(String, Nil) {
 fn worker(name: String) -> Bool {
   case name {
     "flint/task.map" | "flint/task.map_limit" | "flint/task.try_map" | "flint/task.try_map_limit" | "flint/task.start" -> True
+    "flint/task.race" | "flint/task.race_ok" | "flint/task.with_timeout" | "flint/task.blocking" -> True
     _ -> False
   }
 }
@@ -290,7 +291,7 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
         case worker(name) {
           False -> Ok(Step(name, work))
           True -> case args {
-            [_, core.Fn(inputs, output), .._] -> case list.all(inputs, fn(input) { contracts.transferable(modules, input) }) {
+            [core.Fn(inputs, output), .._] | [_, core.Fn(inputs, output), .._] -> case list.all(inputs, fn(input) { contracts.transferable(modules, input) }) {
               True -> case contracts.transferable(modules, output) {
                 True -> Ok(Step(name, work))
                 False -> Error("worker output must be shareable")

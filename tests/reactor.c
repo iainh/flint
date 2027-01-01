@@ -1,19 +1,23 @@
-// cc -std=c11 -pthread tests/reactor.c examples/lookup/c/reactor.c -o test-reactor
+// cc -std=c11 -pthread tests/reactor.c src/reactor.c -o test-reactor
+// Windows runs the wake and timer cases against the select() poller:
+// clang --target=x86_64-pc-windows-msvc tests/reactor.c src/reactor.c -lws2_32
 #define _POSIX_C_SOURCE 200809L
-#include "../examples/lookup/c/reactor.h"
+#include "../src/reactor.h"
+#include <limits.h>
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <assert.h>
 #include <errno.h>
-#include <pthread.h>
+#ifndef _WIN32
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
+#endif
+#include "compat.h"
 
 static FlLoop *loop;
-static int wake;
+static FlSocket wake;
 
 static void expect(unsigned slot, uint32_t events) {
     FlEvent ev;
@@ -21,11 +25,13 @@ static void expect(unsigned slot, uint32_t events) {
     assert(ev.events == events && (events == FL_WAKE || ev.slot == slot));
 }
 
-static void *notify(void *unused) {
-    (void)unused;
-    assert(!eventfd_write(wake, 1));
-    return NULL;
+static PAL_THREAD_FN(notify) {
+    (void)arg;
+    fl_wake(wake);
+    return PAL_THREAD_RETURN;
 }
+
+#ifndef _WIN32
 
 static void partial_read(void) {
     int p[2];
@@ -92,20 +98,21 @@ static void stale(int reuse) {
     }
 }
 
+#endif
+
 static void timers(void) {
     assert(!fl_loop_timer(loop, 0, 0));
     assert(!fl_loop_timer(loop, 1, 0));
     assert(!fl_loop_timer(loop, 2, 10000));
     assert(!fl_loop_timer(loop, 0, 20000));
     assert(!fl_loop_timer(loop, 1, -1));
-    struct timespec start, end;
-    assert(!clock_gettime(CLOCK_MONOTONIC, &start));
+    int64_t start = fl_loop_now();
     assert(!fl_loop_timer(loop, 2, 5));
     assert(!fl_loop_remove(loop, 2));
     expect(2, FL_TIMER);
-    assert(!clock_gettime(CLOCK_MONOTONIC, &end));
-    assert((end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec >= 5000000);
+    assert(fl_loop_now() - start >= 5000000);
     assert(!fl_loop_timer(loop, 0, -1));
+#ifndef _WIN32
 
     int p[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
@@ -120,6 +127,33 @@ static void timers(void) {
     assert(!fl_loop_remove(loop, 1));
     close(p[0]);
     close(p[1]);
+#endif
+}
+
+// Deadlines past INT_MAX ms, or near INT64_MAX ns, must neither fire early
+// nor overflow the epoll timeout. A wake still returns promptly.
+static void far_timers(void) {
+    int64_t now = fl_loop_now();
+    assert(now > 0);
+    assert(fl_loop_timer_at(loop, 0, -1) == -1 && errno == EINVAL);
+    pal_thread worker;
+    // Alone in the heap, a deadline near INT64_MAX sets the epoll timeout.
+    assert(!fl_loop_timer_at(loop, 2, INT64_MAX - 1));
+    assert(!pal_thread_start(&worker, notify, NULL));
+    expect(0, FL_WAKE);
+    assert(!pal_thread_join(worker));
+    assert(!fl_loop_timer_at(loop, 0, now + ((int64_t)INT_MAX + 1000) * 1000000));
+    assert(!fl_loop_timer_at(loop, 1, INT64_MAX));
+    assert(!fl_loop_timer(loop, 2, INT_MAX));
+    assert(!pal_thread_start(&worker, notify, NULL));
+    expect(0, FL_WAKE);
+    assert(!pal_thread_join(worker));
+    // Replacing the earliest deadline reorders the heap; a near one wins.
+    assert(!fl_loop_timer_at(loop, 1, fl_loop_now() + 2000000));
+    expect(1, FL_TIMER);
+    for (unsigned i = 0; i < 3; i++) assert(!fl_loop_timer_at(loop, i, 0));
+    fl_wake(wake);
+    expect(0, FL_WAKE);
 }
 
 int main(void) {
@@ -127,15 +161,18 @@ int main(void) {
     loop = fl_loop_new(3);
     assert(loop);
     wake = fl_loop_wake_fd(loop);
-    assert(fl_loop_arm(loop, 3, wake, EPOLLIN) == -1);
+    assert(fl_loop_arm(loop, 3, wake, FL_IN) == -1);
     assert(fl_loop_timer(loop, 0, -2) == -1);
-    pthread_t worker;
-    assert(!pthread_create(&worker, NULL, notify, NULL));
+    pal_thread worker;
+    assert(!pal_thread_start(&worker, notify, NULL));
     expect(0, FL_WAKE);
-    assert(!pthread_join(worker, NULL));
+    assert(!pal_thread_join(worker));
+#ifndef _WIN32
     partial_read();
     stale(0);
     stale(1);
+#endif
     timers();
+    far_timers();
     fl_loop_free(loop);
 }

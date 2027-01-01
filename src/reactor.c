@@ -1,9 +1,18 @@
 #define _POSIX_C_SOURCE 200809L
 #include "reactor.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#include <windows.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
+#else
 #include <sys/eventfd.h>
+#include <time.h>
+#include <unistd.h>
 #endif
 
 typedef struct {
@@ -43,6 +52,33 @@ struct FlLoop {
 };
 
 #ifdef _WIN32
+// Winsock reports failures through WSAGetLastError. Map the codes callers
+// distinguish onto errno so both platforms share one protocol.
+static int socket_errno(void) {
+    switch (WSAGetLastError()) {
+    case WSAEWOULDBLOCK: return errno = EAGAIN;
+    case WSAEINPROGRESS: return errno = EINPROGRESS;
+    case WSAEINTR: return errno = EINTR;
+    case WSAEINVAL: return errno = EINVAL;
+    default: return errno = EIO;
+    }
+}
+
+// WSAStartup is reference counted; sockets stay valid until process exit.
+static BOOL CALLBACK start_winsock(PINIT_ONCE once, PVOID unused, PVOID *context) {
+    (void)once;
+    (void)unused;
+    (void)context;
+    WSADATA data;
+    WSAStartup(MAKEWORD(2, 2), &data);
+    return TRUE;
+}
+
+static void sockets_init(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, start_winsock, NULL, NULL);
+}
+
 // Winsock has no eventfd or socketpair. Connect two loopback TCP sockets;
 // any byte on the receiving end means FL_WAKE.
 static int nonblocking(SOCKET s) {
@@ -52,7 +88,7 @@ static int nonblocking(SOCKET s) {
 
 static int wake_pair(FlLoop *l) {
     SOCKET listener = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
-    if (listener == INVALID_SOCKET) return fl_socket_errno(), -1;
+    if (listener == INVALID_SOCKET) return socket_errno(), -1;
     struct sockaddr_in addr = {.sin_family = AF_INET};
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     int size = sizeof addr, rc = -1;
@@ -66,7 +102,7 @@ static int wake_pair(FlLoop *l) {
     setsockopt(l->wake_send, IPPROTO_TCP, TCP_NODELAY, (const char *)&on, sizeof on);
     rc = nonblocking(l->wake) || nonblocking(l->wake_send) ? -1 : 0;
 done:
-    if (rc) fl_socket_errno();
+    if (rc) socket_errno();
     closesocket(listener);
     return rc;
 }
@@ -83,7 +119,7 @@ static int drain_wake(FlLoop *l) {
         int n = recv(l->wake, buf, sizeof buf, 0);
         if (n > 0) continue;
         if (n < 0 && WSAGetLastError() == WSAEWOULDBLOCK) return 0;
-        return n ? (fl_socket_errno(), -1) : (errno = EPIPE, -1);
+        return n ? (socket_errno(), -1) : (errno = EPIPE, -1);
     }
 }
 
@@ -105,7 +141,7 @@ static int poll_batch(FlLoop *l, int timeout) {
     }
     struct timeval tv = {timeout / 1000, timeout % 1000 * 1000};
     int n = select(0, &in, &out, &err, timeout < 0 ? NULL : &tv);
-    if (n < 0) return fl_socket_errno(), -1;
+    if (n < 0) return socket_errno(), -1;
     int end = 0;
     if (FD_ISSET(l->wake, &in)) l->batch[end++] = (Ready){0, FL_IN};
     for (unsigned k = 0; k < l->count && end < Batch; k++) {
@@ -137,7 +173,14 @@ static int reregister(FlLoop *l, Slot *s, FlSocket fd, uint32_t events, uint64_t
     return 0;
 }
 
-static int64_t now_ns(void) { return fl_now_ns(); }
+int64_t fl_loop_now(void) {
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER now;
+    if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    int64_t f = frequency.QuadPart, t = now.QuadPart;
+    return t / f * 1000000000 + t % f * 1000000000 / f;
+}
 #else
 void fl_wake(FlSocket wake) {
     // eventfd(2): EAGAIN means the counter is already readable.
@@ -171,7 +214,7 @@ static int reregister(FlLoop *l, Slot *s, FlSocket fd, uint32_t events, uint64_t
     return epoll_ctl(l->poll, s->mask ? EPOLL_CTL_MOD : EPOLL_CTL_ADD, fd, &ev);
 }
 
-static int64_t now_ns(void) {
+int64_t fl_loop_now(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts)) return -1;
     return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
@@ -185,7 +228,11 @@ void fl_loop_free(FlLoop *l) {
 #else
     if (l->poll >= 0) close(l->poll);
 #endif
-    if (l->wake != FL_NO_SOCKET) fl_close_socket(l->wake);
+#ifdef _WIN32
+    if (l->wake != FL_NO_SOCKET) closesocket(l->wake);
+#else
+    if (l->wake != FL_NO_SOCKET) close(l->wake);
+#endif
     free(l->heap);
     free(l->slots);
     free(l);
@@ -201,7 +248,7 @@ FlLoop *fl_loop_new(unsigned slots) {
     l->count = slots;
     l->wake = l->wake_send = FL_NO_SOCKET;
 #ifdef _WIN32
-    fl_sockets_init();
+    sockets_init();
     if (wake_pair(l)) goto fail;
 #else
     l->poll = epoll_create1(EPOLL_CLOEXEC);
@@ -258,21 +305,19 @@ int fl_loop_arm(FlLoop *l, unsigned i, FlSocket fd, uint32_t events) {
 
 // Indexed min-heap (DESIGN §18). A zero deadline means absent. Moving the
 // last entry into a cancelled timer's place can require either sift direction.
-int fl_loop_timer(FlLoop *l, unsigned i, int delay_ms) {
-    if (i >= l->count || delay_ms < -1) return errno = EINVAL, -1;
+int fl_loop_timer_at(FlLoop *l, unsigned i, int64_t deadline) {
+    if (i >= l->count || deadline < 0) return errno = EINVAL, -1;
     Slot *s = &l->slots[i];
     unsigned p = s->pos, *h = l->heap;
-    if (delay_ms < 0) {
+    if (!deadline) {
         if (!s->deadline) return 0;
         s->deadline = 0;
         if (p == --l->timers) return 0;
         i = h[l->timers];
         s = &l->slots[i];
     } else {
-        int64_t now = now_ns();
-        if (now < 0) return -1;
         if (!s->deadline) p = l->timers++;
-        s->deadline = now + (int64_t)delay_ms * Millisecond;
+        s->deadline = deadline;
     }
     while (p) {
         unsigned parent = (p - 1) / 2;
@@ -294,6 +339,24 @@ int fl_loop_timer(FlLoop *l, unsigned i, int delay_ms) {
     return 0;
 }
 
+int fl_loop_timer(FlLoop *l, unsigned i, int delay_ms) {
+    if (i >= l->count || delay_ms < -1) return errno = EINVAL, -1;
+    if (delay_ms < 0) return fl_loop_timer_at(l, i, 0);
+    int64_t now = fl_loop_now();
+    if (now < 0) return -1;
+    // An int delay in nanoseconds fits easily; only the sum can overflow.
+    int64_t delay = (int64_t)delay_ms * Millisecond;
+    return fl_loop_timer_at(l, i, now > INT64_MAX - delay ? INT64_MAX : now + delay + !(now + delay));
+}
+
+// epoll_wait(2) and select() take an int of milliseconds. Round up without
+// overflow, and let a longer wait come back early to recheck the clock.
+static int wait_ms(int64_t left) {
+    if (left <= 0) return 0;
+    int64_t ms = left / Millisecond + (left % Millisecond != 0);
+    return ms > INT_MAX ? INT_MAX : (int)ms;
+}
+
 int fl_loop_wait(FlLoop *l, FlEvent *out) {
     for (;;) {
         // Alternate due timers with I/O, even in the middle of a batch.
@@ -302,16 +365,17 @@ int fl_loop_wait(FlLoop *l, FlEvent *out) {
         int timeout = -1;
         if (l->timers) {
             unsigned i = l->heap[0];
-            int64_t now = now_ns();
+            int64_t now = fl_loop_now();
             if (now < 0) return -1;
+            // Both are non-negative, so the difference cannot overflow.
             int64_t left = l->slots[i].deadline - now;
             if (left <= 0 && !l->timer_last) {
-                fl_loop_timer(l, i, -1);
+                fl_loop_timer_at(l, i, 0);
                 *out = (FlEvent){i, FL_TIMER};
                 l->timer_last = 1;
                 return 0;
             }
-            timeout = left <= 0 ? 0 : (int)((left + Millisecond - 1) / Millisecond);
+            timeout = wait_ms(left);
         }
         if (l->next == l->end) {
             int n = poll_batch(l, timeout);

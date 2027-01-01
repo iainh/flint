@@ -71,6 +71,7 @@ def main():
                    args.object.resolve(), 'src/runtime.c', 'src/bytes.c', 'src/string.c', 'src/fs_posix.c',
                    'src/bit_array.c', 'src/process_posix.c',
                    'src/path.c', 'src/pool.c', 'src/task_map.c', 'src/task_scope.c', 'src/batch.c',
+                   'src/reactor.c', 'src/timer_service.c', 'src/task_race.c', 'src/blocking_pool.c',
                    *(f'-Wl,--wrap={key}' for key in ('fl_entry', *ALLOCATORS, *DRIVERS)), '-o', binary]
         subprocess.run(command, cwd=ROOT, check=True)
         rows = []

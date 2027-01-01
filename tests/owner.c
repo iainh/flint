@@ -1,4 +1,4 @@
-// cc -std=c11 -pthread -DFLINT_SQL_OWNER tests/owner.c tests/sqlite.c examples/directory/c/sqlite_shim.c examples/lookup/c/owner.c examples/lookup/c/reactor.c -lsqlite3 -ldl -o test-owner
+// cc -std=c11 -pthread -DFLINT_SQL_OWNER tests/owner.c tests/sqlite.c examples/directory/c/sqlite_shim.c examples/lookup/c/owner.c src/reactor.c -lsqlite3 -ldl -o test-owner
 #define _POSIX_C_SOURCE 200809L
 #include "../examples/directory/c/sqlite_shim.h"
 #include "../examples/lookup/c/owner.h"

@@ -2007,10 +2007,15 @@ const Instance = struct {
     fn callee(inst: *Instance, c: *Check, loc: Loc, name: Str, use: Use, sig: Ty) !Str {
         if (use.generic_ctor) return c.ctorRef(loc, name, sig.result());
         const target = use.target orelse return name;
-        if (eq(c.mods[target.mod].path, "<flint/task>") and (eq(target.decl.name, "start") or std.mem.find(u8, target.decl.name, "map") != null)) {
-            var seen: std.StringHashMapUnmanaged(void) = .empty;
-            defer seen.deinit(c.a);
-            for (sig.args[1].args) |payload| try c.transferable(loc, payload, &seen);
+        if (eq(c.mods[target.mod].path, "<flint/task>")) {
+            const task = target.decl.name;
+            // race, race_ok, with_timeout and blocking take their callback first.
+            const first = eq(task, "race") or eq(task, "race_ok") or eq(task, "with_timeout") or eq(task, "blocking");
+            if (first or eq(task, "start") or std.mem.find(u8, task, "map") != null) {
+                var seen: std.StringHashMapUnmanaged(void) = .empty;
+                defer seen.deinit(c.a);
+                for (sig.args[if (first) 0 else 1].args) |payload| try c.transferable(loc, payload, &seen);
+            }
         }
         const n = try c.instance(target, sig, inst.sourceLoc(loc));
         if (std.mem.findScalar(u8, name, '.')) |dot| return fmt(c.a, "{s}{s}", .{ name[0 .. dot + 1], n });

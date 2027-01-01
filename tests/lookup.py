@@ -17,6 +17,15 @@ def run(*args, status=0, workers=1):
     return result.stderr if status else result.stdout
 
 
+# The example declares the runtime's shared poller (src/reactor.c) through
+# its own copy of the header. Everything after the guard and comment match.
+def declarations(path):
+    text = path.read_text()
+    return text[text.index('#include'):]
+
+
+assert declarations(example / 'c/reactor.h') == declarations(example.parents[1] / 'src/reactor.h')
+
 with tempfile.TemporaryDirectory() as tmp:
     project = Path(tmp)
     shutil.copy(example / 'flint.toml', project)

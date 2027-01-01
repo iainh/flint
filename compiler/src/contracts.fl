@@ -591,6 +591,7 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
           // src/contracts.zig: failure ADTs hold only data; Scope and Handle stay confined.
           Member("flint/task", id) -> case id {
             "TaskFailure" | "RuntimeFailure" | "TryTaskFailure" | "RuntimeCause" | "TeardownReport" -> prove(modules, next, seen)
+            "RaceOkFailure" | "TimeoutOutcome" -> prove(modules, next, seen)
             _ -> Error(Nil)
           }
           Member(m, id) -> {
@@ -960,7 +961,8 @@ fn construct(env: Env, args: List(syntax.Expr), names: List(String), state: Stat
 fn restricted(target: Target) -> Bool {
   case target {
     Target("flint/task", name, _, _, _) -> case name {
-      "map" -> True "map_limit" -> True "try_map" -> True "try_map_limit" -> True "start" -> True _ -> False
+      "map" -> True "map_limit" -> True "try_map" -> True "try_map_limit" -> True "start" -> True
+      "race" -> True "race_ok" -> True "with_timeout" -> True "blocking" -> True _ -> False
     }
     _ -> False
   }

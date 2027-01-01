@@ -1,0 +1,119 @@
+#include "rt.h"
+#include "blocking_pool.h"
+#include "pool.h"
+#include "task_failure.h"
+#include "pal_thread.h"
+#include <stdlib.h>
+
+static pal_mutex lock = PAL_MUTEX_INIT;
+static pal_cond queued = PAL_COND_INIT, finished = PAL_COND_INIT;
+static pal_once once = PAL_ONCE_INIT;
+static FlBlockingJob *head, **tail = &head;
+static int max_threads, max_jobs, threads, idle, admitted;
+
+static int limit(const char *name, int fallback) {
+    const char *env = getenv(name);
+    if (!env) return fallback;
+    char *end;
+    long n = strtol(env, &end, 10);
+    return n > 0 && n <= 4096 && !*end ? (int)n : fallback;
+}
+
+static void init(void) {
+    max_threads = limit("FLINT_BLOCKING_THREADS", 16);
+    max_jobs = limit("FLINT_BLOCKING_JOBS", 64);
+}
+
+static PAL_THREAD_FN(worker) {
+    (void)arg;
+    pal_mutex_lock(&lock);
+    for (;;) {
+        while (!head) {
+            idle++;
+            pal_cond_wait(&queued, &lock);
+            idle--;
+        }
+        FlBlockingJob *job = head;
+        head = job->next;
+        if (!head) tail = &head;
+        pal_mutex_unlock(&lock);
+        job->run(job->ctx);
+        pal_mutex_lock(&lock);
+        job->done = 1;
+        admitted--;
+        pal_cond_broadcast(&finished);
+    }
+    return PAL_THREAD_RETURN;
+}
+
+int fl_task_blocking_submit(FlBlockingJob *job) {
+    pal_call_once(&once, init);
+    pal_mutex_lock(&lock);
+    if (admitted == max_jobs) {
+        pal_mutex_unlock(&lock);
+        return 0;
+    }
+    // Start a thread only when no idle one can take the job. Keep at least
+    // one thread for the queue, or refuse before accepting anything.
+    if (!idle && threads < max_threads) {
+        pal_thread thread;
+        if (!pal_thread_start(&thread, worker, NULL)) {
+            pal_thread_detach(thread);
+            threads++;
+        } else if (!threads) {
+            pal_mutex_unlock(&lock);
+            return 0;
+        }
+    }
+    admitted++;
+    job->done = 0;
+    job->next = NULL;
+    *tail = job;
+    tail = &job->next;
+    pal_cond_signal(&queued);
+    pal_mutex_unlock(&lock);
+    return 1;
+}
+
+void fl_task_blocking_wait(FlBlockingJob *job) {
+    fl_group_lend_permit();
+    pal_mutex_lock(&lock);
+    while (!job->done) pal_cond_wait(&finished, &lock);
+    pal_mutex_unlock(&lock);
+    fl_group_reclaim_permit();
+}
+
+typedef struct {
+    Word (*invoke)(Word);
+    Word work, value;
+    FlInvokeStatus status;
+} Call;
+
+static void call(void *ctx) {
+    Call *c = ctx;
+    c->status = fl_task_enter1(c->invoke, c->work, &c->value);
+}
+
+// src/task.fl blocking. DESIGN §18: refuse before the work is handed over
+// when the pool is full, releasing the captures here. Once the job has
+// started it runs to the end; a cancellation that arrived meanwhile drops
+// the value and leaves abnormally.
+Word fl_task_blocking_run(Word work, Word (*invoke)(Word), Word managed) {
+    if (fl_group_current_cancelled()) {
+        fl_drop(work);
+        return fl_task_abandon();
+    }
+    Call c = {.invoke = invoke, .work = work};
+    FlBlockingJob job = {.run = call, .ctx = &c};
+    if (!fl_task_blocking_submit(&job)) {
+        fl_drop(work);
+        return fl_task_error(fl_task_failure(FL_TASK_WAIT_CAPACITY_FULL, 0));
+    }
+    fl_task_blocking_wait(&job);
+    if (c.status != FL_OK) return fl_task_error(fl_task_failure(FL_TASK_CHILD_RUNTIME_FAILED, 0));
+    if (fl_group_current_cancelled()) {
+        if (managed) fl_drop(c.value);
+        return fl_task_abandon();
+    }
+    return fl_make(0, 1, managed, &c.value);
+}

@@ -72,6 +72,21 @@ pub type TryTaskFailure(e) {
   TryRuntimeFailed(TaskFailure)
 }
 
+/// Failure reported by `race_ok` when no branch returned `Ok`.
+pub type RaceOkFailure(e) {
+  /// Both branches returned `Error`, kept here in branch order.
+  AllBranchesFailed(errors: List(e), teardown: List(TeardownReport))
+  /// A branch failed at runtime and no branch succeeded.
+  RaceRuntimeFailure(TaskFailure)
+}
+
+/// What `with_timeout` observed: the body's value, or its deadline passing
+/// first.
+pub type TimeoutOutcome(a) {
+  Completed(a)
+  TimedOut
+}
+
 /// Lifetime token passed into `scope` to spawn child tasks with `start`.
 ///
 /// A `Scope` cannot escape its `scope` callback; all children started on it
@@ -279,6 +294,88 @@ pub fn is_cancelled() -> Bool {}
 /// assert out == Ok(5)
 /// ```
 pub fn yield() -> Nil {}
+
+/// Runs `first` and `second` on CPU workers and returns the first value
+/// either produces.
+///
+/// DESIGN §17: as soon as one branch returns, the other is cancelled and
+/// joined before `race` returns, and its value, if it finished anyway, is
+/// released. Each branch runs in its own group, so cancelling the loser never
+/// touches the winner's work. Cancellation can't undo a write the loser
+/// already made. When neither branch produces a value, the first runtime
+/// failure is reported.
+///
+/// ```flint
+/// import flint/task
+///
+/// let slow = fn() {
+///   task.yield()
+///   task.yield()
+///   1
+/// }
+/// let out = task.race(fn() { 2 }, slow)
+/// assert out == Ok(2) || out == Ok(1)
+/// ```
+pub fn race(first: fn() -> a, second: fn() -> a) -> Result(a, TaskFailure) {}
+
+/// Like `race`, but only an `Ok` wins.
+///
+/// An `Error` from one branch doesn't stop the other. If both return
+/// `Error`, `AllBranchesFailed` keeps both errors in branch order.
+///
+/// ```flint
+/// import flint/task
+///
+/// assert task.race_ok(fn() { Error("a") }, fn() { Ok(5) }) == Ok(5)
+/// let failed = task.race_ok(fn() { Error("a") }, fn() { Error("b") })
+/// assert failed == Error(task.AllBranchesFailed(["a", "b"], []))
+/// ```
+pub fn race_ok(first: fn() -> Result(a, e), second: fn() -> Result(a, e)) -> Result(a, RaceOkFailure(e)) {}
+
+/// Runs `body` on a CPU worker and stops it once `ms` milliseconds have
+/// passed.
+///
+/// DESIGN §17: the deadline is monotonic. Once it passes, `body` is
+/// cancelled like a race's loser, cleaned up and joined, and the result is
+/// `Ok(TimedOut)`. A body that returned in the meantime keeps its value.
+/// When an enclosing `with_timeout` has an earlier or equal deadline, this
+/// one inherits it, and only the enclosing one reports `TimedOut`. A
+/// negative `ms` is rejected with `TaskInvalidTimeout(ms)`. Expiry can't
+/// promise when the body returns: it must reach an `await`, a nested group
+/// or `yield` to notice.
+///
+/// ```flint
+/// import flint/option.{Some}
+/// import flint/task
+///
+/// assert task.with_timeout(fn() { 7 }, within: 1000) == Ok(task.Completed(7))
+/// let forever = fn() -> Int { forever_loop(0) }
+/// assert task.with_timeout(forever, within: 5) == Ok(task.TimedOut)
+/// let invalid = task.TaskFailure(Some(task.TaskInvalidTimeout(-1)), [])
+/// assert task.with_timeout(fn() { 7 }, within: -1) == Error(invalid)
+///
+/// fn forever_loop(n: Int) -> Int {
+///   task.yield()
+///   forever_loop(n + 1)
+/// }
+/// ```
+pub fn with_timeout(body: fn() -> a, within ms: Int) -> Result(TimeoutOutcome(a), TaskFailure) {}
+
+/// Runs `work`, which may block in C, on the bounded blocking pool.
+///
+/// DESIGN §18: a CPU worker lends its permit while it waits, so other tasks
+/// keep running. When the pool is full, `work` never starts, its captures
+/// are released here and the result is
+/// `Error(TaskFailure(Some(TaskWaitCapacityFull), []))`. Once started, `work`
+/// runs to the end. If the caller was cancelled meanwhile, its value is
+/// released and the caller leaves like a failed `await`.
+///
+/// ```flint
+/// import flint/task
+///
+/// assert task.blocking(fn() { 40 + 2 }) == Ok(42)
+/// ```
+pub fn blocking(work: @native_only @no_suspend fn() -> a) -> Result(a, TaskFailure) {}
 
 /// Releases `child` without reading its result.
 ///

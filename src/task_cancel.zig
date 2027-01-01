@@ -18,7 +18,7 @@ const m = @import("model.zig");
 fn leaves(name: m.Str) bool {
     if (std.mem.eql(u8, name, "fl_task_yield")) return true;
     if (!std.mem.startsWith(u8, name, "fl_task_0spec")) return false;
-    for ([_]m.Str{ "_scope", "_map", "_map_limit", "_abandon" }) |suffix| {
+    for ([_]m.Str{ "_scope", "_map", "_map_limit", "_abandon", "_race", "_race_ok", "_with_timeout", "_blocking" }) |suffix| {
         if (std.mem.endsWith(u8, name, suffix)) return true;
     }
     return false;

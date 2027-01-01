@@ -363,14 +363,185 @@ fn rounds(k: Int, acc: Int) -> Int {
 }
 ''')
         self.compare('20\n0\n')
+        self.leak_check('20\n0\n')
+
+    def leak_check(self, expected):
         # Preloading LeakSanitizer checks that every abnormal exit released
-        # what it held. Skip where the compiler has no runtime for it.
+        # what it held, on the release build compare() left behind. Skip
+        # where the compiler has no runtime for it.
         lsan = subprocess.run(['gcc', '-print-file-name=libasan.so'], capture_output=True, text=True).stdout.strip()
         if not os.path.isabs(lsan):
             return
-        p = subprocess.run([self.project / 'build/probe'], cwd=self.project, capture_output=True, text=True, timeout=60,
-                           env=dict(os.environ, FLINT_WORKERS='4', LD_PRELOAD=lsan, ASAN_OPTIONS='detect_leaks=1'))
-        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, '20\n0\n', ''))
+        for workers in ('1', '4'):
+            p = subprocess.run([self.project / 'build/probe'], cwd=self.project, capture_output=True, text=True, timeout=60,
+                               env=dict(os.environ, FLINT_WORKERS=workers, LD_PRELOAD=lsan, ASAN_OPTIONS='detect_leaks=1'))
+            self.assertEqual((p.returncode, p.stdout, p.stderr), (0, expected, ''))
+
+    def test_race(self):
+        # DESIGN §17: the first value wins and the loser is cancelled and
+        # joined, releasing what it held. With one worker the loser's yield
+        # runs the other branch. race_ok skips an Error.
+        self.main.write_text('''import flint/io
+import flint/list
+import flint/string
+import flint/task
+
+fn forever(n: Int) -> Int {
+  task.yield()
+  forever(n + 1)
+}
+fn held() -> String {
+  let label = string.append("held", "!")
+  let _ = forever(0)
+  label
+}
+
+@native_only pub fn main() -> Nil {
+  case task.race(fn() { forever(0) }, fn() { 3 }) { Ok(v) -> io.println_int(v) Error(_) -> io.println("failed") }
+  case task.race(fn() { string.append("a", "b") }, held) { Ok(v) -> io.println(v) Error(_) -> io.println("failed") }
+  case task.race_ok(fn() { Error("a") }, fn() { Ok(5) }) { Ok(v) -> io.println_int(v) Error(_) -> io.println("failed") }
+  case task.race_ok(fn() { let _ = forever(0) Ok("late") }, fn() { Ok(string.append("o", "k")) }) { Ok(v) -> io.println(v) Error(_) -> io.println("failed") }
+  case task.race_ok(fn() { Error(string.append("x", "1")) }, fn() { Error("y") }) {
+    Error(task.AllBranchesFailed(errors, [])) -> io.println(string.join(errors, ","))
+    _ -> io.println("failed")
+  }
+  // Races nest inside workers and inside each other.
+  let nested = task.map([1, 2], fn(n) {
+    case task.race(fn() { forever(n) }, fn() {
+      case task.race(fn() { n * 10 }, fn() { forever(0) }) { Ok(v) -> v Error(_) -> -1 }
+    }) { Ok(v) -> v Error(_) -> -1 }
+  })
+  case nested { Ok(vs) -> io.println(string.join(list.map(vs, int_text), ",")) Error(_) -> io.println("failed") }
+}
+fn int_text(n: Int) -> String { case n { 10 -> "10" 20 -> "20" _ -> "?" } }
+''')
+        expected = '3\nab\n5\nok\nx1,y\n10,20\n'
+        self.compare(expected)
+        self.leak_check(expected)
+
+    def test_timeouts(self):
+        # DESIGN §17's expiry matrix. The earlier deadline governs, an equal
+        # one is inherited, and outer expiry during an inner boundary's
+        # cleanup leaves that boundary abnormally instead of letting it
+        # report TimedOut or keep its value.
+        self.main.write_text('''import flint/io
+import flint/option.{Some}
+import flint/string
+import flint/task
+
+fn forever(n: Int) -> Int {
+  task.yield()
+  forever(n + 1)
+}
+// Ignores cancellation for a while, like slow cleanup.
+@no_suspend fn burn(n: Int, acc: Int) -> Int {
+  case n <= 0 { True -> acc False -> burn(n - 1, { acc * 7 + n } % 1000003) }
+}
+fn report(r: Result(task.TimeoutOutcome(String), task.RuntimeFailure)) -> String {
+  case r { Ok(task.TimedOut) -> "timed out" Ok(task.Completed(s)) -> s Error(_) -> "error" }
+}
+// slow: ignore cancellation for a while, like slow cleanup; otherwise
+// wait for cancellation forever.
+fn inner(within: Int, slow: Bool) -> String {
+  let body = case slow {
+    True -> fn() {
+      task.yield()
+      burn(100000000, 1)
+    }
+    False -> fn() { forever(0) }
+  }
+  case task.with_timeout(body, within: within) {
+    Ok(task.TimedOut) -> "inner timed out"
+    Ok(task.Completed(_)) -> "inner completed"
+    Error(_) -> "inner error"
+  }
+}
+
+@native_only pub fn main() -> Nil {
+  io.println(report(task.with_timeout(fn() { inner(5, False) }, within: 60000)))
+  io.println(report(task.with_timeout(fn() { inner(60000, False) }, within: 5)))
+  io.println(report(task.with_timeout(fn() { inner(20, False) }, within: 20)))
+  io.println(report(task.with_timeout(fn() { inner(1, True) }, within: 30)))
+  // Without an outer deadline, a body that returned during cleanup keeps
+  // its value.
+  io.println(inner(1, True))
+  io.println(report(task.with_timeout(fn() { string.append("o", "k") }, within: 60000)))
+  let invalid = task.TaskFailure(Some(task.TaskInvalidTimeout(-3)), [])
+  case task.with_timeout(fn() { 1 }, within: -3) == Error(invalid) { True -> io.println("invalid") False -> io.println("?") }
+  // TimeoutOutcome(Int) crosses a worker boundary.
+  case task.map([1, 2], fn(n) { task.with_timeout(fn() { n * 2 }, within: 60000) }) {
+    Ok([Ok(task.Completed(2)), Ok(task.Completed(4))]) -> io.println("mapped")
+    _ -> io.println("?")
+  }
+}
+''')
+        expected = 'inner timed out\ntimed out\ntimed out\ntimed out\ninner completed\nok\ninvalid\nmapped\n'
+        self.compare(expected)
+        self.leak_check(expected)
+
+    def test_blocking(self):
+        # DESIGN §18: blocking work runs to the end on its own pool. A
+        # caller cancelled meanwhile releases the value and leaves abnormally.
+        self.main.write_text('''import flint/io
+import flint/string
+import flint/task
+
+@no_suspend fn burn(n: Int, acc: Int) -> Int {
+  case n <= 0 { True -> acc False -> burn(n - 1, { acc * 7 + n } % 1000003) }
+}
+
+@native_only pub fn main() -> Nil {
+  case task.blocking(fn() { io.println("in blocking") string.append("do", "ne") }) { Ok(s) -> io.println(s) Error(_) -> io.println("failed") }
+  case task.map([1, 2, 3], fn(n) { case task.blocking(fn() { n * 10 }) { Ok(v) -> v Error(_) -> -1 } }) {
+    Ok([10, 20, 30]) -> io.println("mapped")
+    _ -> io.println("?")
+  }
+  let r = task.try_all {
+    case task.blocking(fn() {
+      let text = string.append("v", "alue")
+      let _ = burn(100000000, 1)
+      io.println("finished")
+      text
+    }) {
+      Ok(s) -> Ok(string.length(s))
+      Error(_) -> Ok(-1)
+    },
+    {
+      let _ = burn(100000, 1)
+      Error("stop")
+    },
+  }
+  case r { Error(task.TryChildFailed("stop", [])) -> io.println("stopped") _ -> io.println("?") }
+}
+''')
+        expected = 'in blocking\ndone\nmapped\nfinished\nstopped\n'
+        self.compare(expected)
+        self.leak_check(expected)
+
+    def test_race_rejects_unshareable_data(self):
+        for body in ('task.race(fn() { fn(x: Int) { x } }, fn() { fn(x: Int) { x } })',
+                     'task.with_timeout(fn() { fn(x: Int) { x } }, within: 5)',
+                     'task.blocking(fn() { fn(x: Int) { x } })',
+                     'task.map([1], fn(_) { task.Completed(fn(x: Int) { x }) })'):
+            with self.subTest(body=body):
+                self.main.write_text(f'''import flint/task
+@native_only pub fn main() -> Nil {{
+  let _ = {body}
+  Nil
+}}
+''')
+                self.compare(reject='shareable')
+        self.main.write_text('''import flint/task
+@native_only pub fn main() -> Nil {
+  let _ = task.scope(fn(s) {
+    let h = task.start(s, fn() { 1 })
+    let _ = task.blocking(fn() { task.await(h) })
+    0
+  })
+  Nil
+}
+''')
+        self.compare(reject="task right")
 
     def test_worker_placement(self):
         self.main.write_text('''import flint/task

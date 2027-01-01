@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .link_libc = true,
         }) });
-        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c" } });
+        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c", "src/reactor.c", "src/timer_service.c", "src/task_race.c", "src/blocking_pool.c" } });
         compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
@@ -134,6 +134,22 @@ pub fn build(b: *std.Build) void {
         run.setEnvironmentVariable("FLINT_WORKERS", "4");
         tests.dependOn(&run.step);
     }
+    const blocking_tests = b.addExecutable(.{ .name = "blocking-pool-tests", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    blocking_tests.root_module.addIncludePath(b.path("src"));
+    blocking_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/blocking_pool.c", "src/blocking_pool.c", "src/pool.c", "src/task_scope.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+    tests.dependOn(&b.addRunArtifact(blocking_tests).step);
+    const timer_tests = b.addExecutable(.{ .name = "timer-service-tests", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    timer_tests.root_module.addIncludePath(b.path("src"));
+    timer_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/timer_service.c", "src/timer_service.c", "src/reactor.c" } });
+    tests.dependOn(&b.addRunArtifact(timer_tests).step);
     inline for (.{ "loopback", "reactor", "owner" }) |name| {
         const suite = b.addExecutable(.{ .name = name ++ "-tests", .root_module = b.createModule(.{
             .target = target,
@@ -141,9 +157,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }) });
         suite.root_module.addIncludePath(b.path("examples/lookup/c"));
-        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "examples/lookup/c/" ++ name ++ ".c" } });
+        const dir = if (comptime std.mem.eql(u8, name, "reactor")) "src/" else "examples/lookup/c/";
+        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", dir ++ name ++ ".c" } });
         if (comptime std.mem.eql(u8, name, "owner")) {
-            suite.root_module.addCSourceFiles(.{ .files = &.{ "examples/lookup/c/reactor.c", "examples/directory/c/sqlite_shim.c" } });
+            suite.root_module.addCSourceFiles(.{ .files = &.{ "src/reactor.c", "examples/directory/c/sqlite_shim.c" } });
             suite.root_module.addCSourceFiles(.{ .files = &.{"tests/sqlite.c"}, .flags = &.{"-DFLINT_SQL_OWNER"} });
             suite.root_module.linkSystemLibrary("sqlite3", .{});
             suite.root_module.linkSystemLibrary("dl", .{});
@@ -166,7 +183,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     }) });
     lookup_shim_tests.root_module.addIncludePath(b.path("examples/lookup/c"));
-    lookup_shim_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/lookup_shim_test.c", "examples/lookup/c/lookup_shim.c", "examples/lookup/c/owner.c", "examples/lookup/c/loopback.c", "examples/lookup/c/reactor.c" } });
+    lookup_shim_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/lookup_shim_test.c", "examples/lookup/c/lookup_shim.c", "examples/lookup/c/owner.c", "examples/lookup/c/loopback.c", "src/reactor.c" } });
     lookup_shim_tests.root_module.linkSystemLibrary("sqlite3", .{});
     tests.dependOn(&b.addRunArtifact(lookup_shim_tests).step);
     for ([_][]const u8{

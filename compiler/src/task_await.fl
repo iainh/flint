@@ -80,6 +80,7 @@ fn root(name: String) -> Bool {
     "flint/task.scope" | "flint/task.map" | "flint/task.map_limit" -> True
     "flint/task.try_map" | "flint/task.try_map_limit" -> True
     "flint/task.abandon" | "flint/task.yield" -> True
+    "flint/task.race" | "flint/task.race_ok" | "flint/task.with_timeout" | "flint/task.blocking" -> True
     _ -> False
   }
 }

@@ -1,13 +1,28 @@
 #ifndef LOOKUP_C_REACTOR_H
 #define LOOKUP_C_REACTOR_H
 
-#include "platform.h"
-#include <stdint.h>
+// The task runtime links the shared poller (src/reactor.c in the Flint
+// repository) into every program that imports flint/task. This copy of its
+// header lets the lookup driver use it. tests/lookup.py keeps them equal.
 
+#include <stdint.h>
 #ifdef _WIN32
+// select() takes a fixed-size fd_set: 64 sockets by default. Define the
+// size before any Winsock header, in every unit that includes this one.
+#ifndef FD_SETSIZE
+#define FD_SETSIZE 512
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+typedef SOCKET FlSocket;
+#define FL_NO_SOCKET INVALID_SOCKET
 enum { FL_IN = 1u << 0, FL_OUT = 1u << 2 };
 #else
 #include <sys/epoll.h>
+typedef int FlSocket;
+#define FL_NO_SOCKET (-1)
 enum { FL_IN = EPOLLIN, FL_OUT = EPOLLOUT };
 #endif
 
@@ -33,6 +48,11 @@ void fl_wake(FlSocket wake);
 int fl_loop_arm(FlLoop *loop, unsigned slot, FlSocket fd, uint32_t events);
 int fl_loop_remove(FlLoop *loop, unsigned slot);
 int fl_loop_timer(FlLoop *loop, unsigned slot, int delay_ms); // -1 cancels
+// Fire at an absolute monotonic deadline in nanoseconds; 0 cancels.
+// Any positive deadline works, up to INT64_MAX, without overflow.
+int fl_loop_timer_at(FlLoop *loop, unsigned slot, int64_t deadline_ns);
+// The monotonic clock in nanoseconds, or -1 with errno set.
+int64_t fl_loop_now(void);
 
 // Block for ready directions, FL_TIMER or FL_WAKE (slot ignored). Like
 // arm/remove/timer, returns 0 or -1 with errno set. On automatic rearm

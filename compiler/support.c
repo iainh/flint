@@ -49,3 +49,18 @@ Word fl_task_scope_s(Word body) { return fl_task_scope_enter(body, invoke, 0); }
 Word fl_task_scope_m(Word body) { return fl_task_scope_enter(body, invoke, 1); }
 Word fl_task_start_s(Word owner, Word work) { return fl_task_start_run(owner, work, invoke_child, 0); }
 Word fl_task_start_m(Word owner, Word work) { return fl_task_start_run(owner, work, invoke_child, 1); }
+
+// src/task_race.c and src/blocking_pool.c, by the callback's layout.
+Word fl_task_race_run(Word first, Word second, Word (*apply)(Word), Word managed);
+Word fl_task_race_ok_run(Word first, Word second, Word (*apply)(Word), Word error_managed);
+Word fl_task_with_timeout_run(Word body, Word ms, Word (*apply)(Word), Word managed);
+Word fl_task_blocking_run(Word work, Word (*apply)(Word), Word managed);
+
+Word fl_task_race_s(Word first, Word second) { return fl_task_race_run(first, second, invoke_child, 0); }
+Word fl_task_race_m(Word first, Word second) { return fl_task_race_run(first, second, invoke_child, 1); }
+Word fl_task_race_ok_s(Word first, Word second) { return fl_task_race_ok_run(first, second, invoke_child, 0); }
+Word fl_task_race_ok_m(Word first, Word second) { return fl_task_race_ok_run(first, second, invoke_child, 1); }
+Word fl_task_with_timeout_s(Word body, Word ms) { return fl_task_with_timeout_run(body, ms, invoke_child, 0); }
+Word fl_task_with_timeout_m(Word body, Word ms) { return fl_task_with_timeout_run(body, ms, invoke_child, 1); }
+Word fl_task_blocking_s(Word work) { return fl_task_blocking_run(work, invoke_child, 0); }
+Word fl_task_blocking_m(Word work) { return fl_task_blocking_run(work, invoke_child, 1); }

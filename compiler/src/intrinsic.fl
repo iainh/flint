@@ -188,6 +188,24 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
       [_, core.Fn([], output)] -> Ok("fl_task_start_" <> mask(output))
       _ -> Error("expected a nullary task callback")
     }
+    // src/task_race.c and src/blocking_pool.c take the callback first.
+    // race_ok builds AllBranchesFailed, so it needs the error's layout.
+    "flint/task.race" -> case args {
+      [core.Fn([], output), _] -> Ok("fl_task_race_" <> mask(output))
+      _ -> Error("expected nullary race branches")
+    }
+    "flint/task.race_ok" -> case args {
+      [core.Fn([], core.Con("Result", [_, error])), _] -> Ok("fl_task_race_ok_" <> mask(error))
+      _ -> Error("expected fallible race branches")
+    }
+    "flint/task.with_timeout" -> case args {
+      [core.Fn([], output), _] -> Ok("fl_task_with_timeout_" <> mask(output))
+      _ -> Error("expected a nullary timeout body")
+    }
+    "flint/task.blocking" -> case args {
+      [core.Fn([], output)] -> Ok("fl_task_blocking_" <> mask(output))
+      _ -> Error("expected a nullary blocking callback")
+    }
     // compiler/src/task_await.fl replaces every await with these two calls.
     "flint/task.await_status" -> Ok("fl_task_await_status")
     "flint/task.abandon" -> Ok("fl_task_abandon")

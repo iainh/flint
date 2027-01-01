@@ -61,7 +61,7 @@ fn msvc() -> List(String) {
 }
 
 fn msvc_libraries() -> List(String) {
-  ["-Wl,/OPT:REF", "-Wl,/STACK:8388608", "-lbcrypt", "-lshell32"]
+  ["-Wl,/OPT:REF", "-Wl,/STACK:8388608", "-lbcrypt", "-lshell32", "-lws2_32"]
 }
 
 fn succeeds(tool: String, args: List(String)) -> Bool {
@@ -102,7 +102,7 @@ fn runtime_files(base: String) -> List(String) {
   let os = case windows() { True -> "_win.c" False -> "_posix.c" }
   let src = path.join(base, "src")
   let runtime = list.map(["runtime.c", "bytes.c", "bit_array.c", "string.c", "fs" <> os, "path.c", "process" <> os,
-    "batch.c", "pool.c", "task_map.c", "task_scope.c"], fn(file) { path.join(src, file) })
+    "batch.c", "pool.c", "task_map.c", "task_scope.c", "reactor.c", "timer_service.c", "task_race.c", "blocking_pool.c"], fn(file) { path.join(src, file) })
   [path.join(base, "compiler/support.c"), ..runtime]
 }
 
