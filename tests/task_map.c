@@ -150,7 +150,7 @@ static Word cancel_first(Word callback, Word item) {
 static Word (*batch)(Word, Word);
 static FlInvokeStatus entered(Word callback, Word items) {
     Word out = 0x5eed;
-    FlInvokeStatus status = fl_task_enter2(batch, callback, items, &out);
+    FlInvokeStatus status = fl_task_enter2(batch, callback, items, 1, &out);
     assert(status == FL_ABNORMAL ? out == 0x5eed : out != 0x5eed);
     if (status == FL_OK) fl_drop(out);
     return status;
@@ -172,14 +172,16 @@ static void interrupted(void *ctx) {
 }
 
 static Word refused_batch(Word callback, Word boxes) {
+    // Enter the outer callback first so this exercises runner admission,
+    // rather than refusal of the callback itself.
+    fl_group_cancel((FlGroup *)fl_field_borrow(callback, 0));
     return fl_task_map_run(boxes, callback, 2, try_unbox, 1, 1, 0, 1);
 }
 
 static void refused(void *ctx) {
     // pool.h: a cancelled ancestor prevents even the first runner starting.
-    Word callback = fl_make(0, 0, 0, NULL);
+    Word callback = fl_make1(0, 0, (Word)ctx);
     Word boxes = boxed_list(callback, (Word[]){-1, -2}, 2);
-    fl_group_cancel(ctx);
     batch = refused_batch;
     assert(entered(callback, boxes) == FL_ABNORMAL);
 }

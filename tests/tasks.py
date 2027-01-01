@@ -401,6 +401,45 @@ fn rounds(k: Int, acc: Int) -> Int {
         self.compare('20\n0\n')
         self.leak_check('20\n0\n')
 
+    def test_cancel_managed_map_after_entry(self):
+        # The winner cannot finish until the String -> String callback owns
+        # its first input. The second input is still owned by the batch.
+        self.main.write_text('''import flint/channel
+import flint/string
+import flint/task
+
+fn hold(value: String) -> String {
+  task.yield()
+  hold(value)
+}
+
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 0)
+  let capture = string.append("held", "!")
+  let result = task.race(fn() {
+    let _ = task.scope(fn(s) {
+      let child = task.start(s, fn() {
+        let items = [string.append(capture, "a"), string.append(capture, "b")]
+        let _ = task.map_limit(items, fn(item) {
+          let assert Ok(Nil) = channel.send(tx, Nil)
+          let prefix = hold(capture)
+          string.append(prefix, item)
+        }, concurrency: 1)
+        panic as "map resumed"
+      })
+      task.await(child)
+    })
+    panic as "scope resumed"
+  }, fn() {
+    let assert Ok(Nil) = channel.receive(rx)
+    42
+  })
+  assert result == Ok(42)
+}
+''')
+        self.compare()
+        self.leak_check('')
+
     def leak_check(self, expected):
         # Preloading LeakSanitizer checks that every abnormal exit released
         # what it held, on the release build compare() left behind. Skip

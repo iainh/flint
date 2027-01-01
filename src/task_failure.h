@@ -22,10 +22,10 @@ typedef enum { FL_OK = 0, FL_ABNORMAL = 1 } FlInvokeStatus;
 // report whether a callee did. Entry shims save, clear and restore the flag.
 Word fl_task_abandon(void);
 Word fl_task_abandoned(void);
-// Non-refusing entry shim for a two-argument Flint callback. FL_ABNORMAL
-// means the callee released its inputs and produced no value.
+// Entry takes ownership even when cancellation prevents invocation. The
+// closure is always managed; a map item can also be a raw scalar.
 FlInvokeStatus fl_task_enter1(Word (*apply)(Word), Word arg, Word *out);
-FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word a, Word b, Word *out);
+FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word closure, Word item, int item_managed, Word *out);
 
 // TaskFailure(Some(cause), []). Fieldless causes take no detail word.
 static inline Word fl_task_failure(Word cause, Word detail) {

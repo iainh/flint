@@ -161,11 +161,16 @@ static void after_entry(void *unused) {
 // releases the captures itself.
 static FlGroup *own;
 
+static Word cancel_before_submit(Word work) {
+    fl_group_cancel(own);
+    return blocking(work);
+}
+
 static void refused_child(void *unused) {
     (void)unused;
-    fl_group_cancel(own);
-    Word out;
-    assert(fl_task_enter1(blocking, closure(), &out) == FL_ABNORMAL);
+    Word out = 0x5eed;
+    assert(fl_task_enter1(cancel_before_submit, closure(), &out) == FL_ABNORMAL);
+    assert(out == 0x5eed);
     assert(atomic_load(&work_entered) == 1);
 }
 

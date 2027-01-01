@@ -11,7 +11,7 @@ typedef struct {
     FlGroup *group;
     Word callback;
     Word (*invoke)(Word, Word);
-    int fallible;
+    int fallible, input_managed;
     Word *items;
     unsigned char *state;
     size_t count, runners;
@@ -39,8 +39,8 @@ static void run(void *ctx) {
             // the slot until join, even if cancellation races the call.
             Word value;
             if (map->state) map->state[i] = ENTERED;
-            if (fl_task_enter2(map->invoke, fl_copy(map->callback), map->items[i], &value) != FL_OK) {
-                // The callback consumed its input. A sibling's application
+            if (fl_task_enter2(map->invoke, fl_copy(map->callback), map->items[i], map->input_managed, &value) != FL_OK) {
+                // The shim consumed its inputs. A sibling's application
                 // error still wins if it already stopped the group.
                 if (map->state) map->state[i] = ABNORMAL;
                 int expected = MAP_OK;
@@ -77,7 +77,7 @@ static void run(void *ctx) {
 
 Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word, Word),
                      Word fallible, Word input_managed, Word output_managed, Word error_managed) {
-    Map map = {.callback = callback, .invoke = invoke, .fallible = fallible};
+    Map map = {.callback = callback, .invoke = invoke, .fallible = fallible, .input_managed = input_managed};
     Word cause = FL_TASK_LAUNCH_FAILED, detail = limit, outer = 0;
     if (limit <= 0) {
         cause = FL_TASK_INVALID_CONCURRENCY;

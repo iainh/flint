@@ -67,28 +67,49 @@ Word fl_task_yield(void) {
     return 0;
 }
 
-// Non-refusing entry shims: the callee owns its inputs from entry. On an
-// abnormal exit it has released them and left no value behind.
-FlInvokeStatus fl_task_enter1(Word (*apply)(Word), Word arg, Word *out) {
+// A job can be cancelled after the pool claims it. Only refusal leaves the
+// arguments with the shim. An entered callee has consumed them even when
+// it exits abnormally. Never use the result word to distinguish the two.
+typedef enum { FL_CALL_OK, FL_CALL_REFUSED, FL_CALL_ABNORMAL } FlCallStatus;
+
+static FlInvokeStatus finish_call(FlCallStatus status, Word closure, Word item, int item_managed) {
+    if (status == FL_CALL_REFUSED) {
+        fl_drop(closure);
+        if (item_managed) fl_drop(item);
+    }
+    return status == FL_CALL_OK ? FL_OK : FL_ABNORMAL;
+}
+
+static FlCallStatus call1(Word (*apply)(Word), Word arg, Word *out) {
+    if (fl_group_current_cancelled()) return FL_CALL_REFUSED;
     int saved = abandoned;
     abandoned = 0;
     Word value = apply(arg);
     int failed = abandoned;
     abandoned = saved;
-    if (failed) return FL_ABNORMAL;
+    if (failed) return FL_CALL_ABNORMAL;
     *out = value;
-    return FL_OK;
+    return FL_CALL_OK;
 }
 
-FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word a, Word b, Word *out) {
+FlInvokeStatus fl_task_enter1(Word (*apply)(Word), Word arg, Word *out) {
+    return finish_call(call1(apply, arg, out), arg, 0, 0);
+}
+
+static FlCallStatus call2(Word (*apply)(Word, Word), Word a, Word b, Word *out) {
+    if (fl_group_current_cancelled()) return FL_CALL_REFUSED;
     int saved = abandoned;
     abandoned = 0;
     Word value = apply(a, b);
     int failed = abandoned;
     abandoned = saved;
-    if (failed) return FL_ABNORMAL;
+    if (failed) return FL_CALL_ABNORMAL;
     *out = value;
-    return FL_OK;
+    return FL_CALL_OK;
+}
+
+FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word closure, Word item, int item_managed, Word *out) {
+    return finish_call(call2(apply, closure, item, out), closure, item, item_managed);
 }
 
 static void fail(Scope *scope, long cause, long detail) {
@@ -123,18 +144,11 @@ FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word resu
         *out_result = fl_task_error(fl_task_failure(FL_TASK_LAUNCH_FAILED, 0));
         return FL_OK;
     }
-    // Pre-entry refusal: an ancestor was already cancelled. Release the
-    // prepared body exactly once and leave without running it.
-    if (fl_group_cancelled(scope.group)) {
-        fl_drop(body);
-        fl_group_join(scope.group);
-        return FL_ABNORMAL;
-    }
     Word owner = fl_make(0, 1, 0, (Word[]){(Word)&scope});
     // Initialization comes from the entry status alone, never from the
     // result word or from the group's cancellation state.
     Word result = 0;
-    int initialized = fl_task_enter2(apply, body, owner, &result) == FL_OK;
+    int initialized = fl_task_enter2(apply, body, owner, 1, &result) == FL_OK;
     int status = fl_group_join_status(scope.group);
     while (scope.children) {
         Child *child = scope.children;

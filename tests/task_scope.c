@@ -179,6 +179,18 @@ static void refused_entry(void *ctx) {
     Word out = untouched;
     assert(fl_task_scope_run(capture(fl_copy(*(Word *)ctx)), never, 1, &out) == FL_ABNORMAL);
     assert(out == untouched);
+    // Cancellation can land after a worker claims a job but before it
+    // calls the closure. Neither the body nor a map item has entered yet.
+    Word array = *(Word *)ctx;
+    assert(fl_task_enter1(unpack, capture(fl_copy(array)), &out) == FL_ABNORMAL);
+    assert(out == untouched);
+    exclusive(array);
+    assert(fl_task_enter2(never, capture(fl_copy(array)), fl_copy(array), 1, &out) == FL_ABNORMAL);
+    assert(out == untouched);
+    exclusive(array);
+    assert(fl_task_enter2(never, capture(fl_copy(array)), -37, 0, &out) == FL_ABNORMAL);
+    assert(out == untouched);
+    exclusive(array);
 }
 
 int main(void) {
