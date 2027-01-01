@@ -67,7 +67,7 @@ fn partitioned(clang: String, input: String, output: String, inputs: List(String
 fn sources(base: String) -> List(String) {
   let src = path.join(base, "src")
   let runtime = list.map(["runtime.c", "bytes.c", "bit_array.c", "string.c", "fs.c", "path.c", "process.c",
-    "batch.c", "pool.c", "task_map.c", "task_scope.c"], fn(file) { path.join(src, file) })
+    "batch.c", "pool.c", "task_map.c", "task_scope.c", "reactor.c"], fn(file) { path.join(src, file) })
   ["-ffunction-sections", "-fdata-sections", "-I", src, path.join(base, "compiler/support.c"), ..runtime]
 }
 

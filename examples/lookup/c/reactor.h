@@ -1,6 +1,10 @@
 #ifndef LOOKUP_C_REACTOR_H
 #define LOOKUP_C_REACTOR_H
 
+// The task runtime links the shared poller (src/reactor.c in the Flint
+// repository) into every program that imports flint/task. This copy of its
+// header lets the lookup driver use it. tests/lookup.py keeps them equal.
+
 #include <stdint.h>
 #include <sys/epoll.h>
 
@@ -24,6 +28,11 @@ int fl_loop_wake_fd(FlLoop *loop);
 int fl_loop_arm(FlLoop *loop, unsigned slot, int fd, uint32_t events);
 int fl_loop_remove(FlLoop *loop, unsigned slot);
 int fl_loop_timer(FlLoop *loop, unsigned slot, int delay_ms); // -1 cancels
+// Fire at an absolute CLOCK_MONOTONIC deadline in nanoseconds; 0 cancels.
+// Any positive deadline works, up to INT64_MAX, without overflow.
+int fl_loop_timer_at(FlLoop *loop, unsigned slot, int64_t deadline_ns);
+// CLOCK_MONOTONIC in nanoseconds, or -1 with errno set.
+int64_t fl_loop_now(void);
 
 // Block for ready directions, FL_TIMER or FL_WAKE (slot ignored). Like
 // arm/remove/timer, returns 0 or -1 with errno set. On automatic rearm

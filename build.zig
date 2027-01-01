@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .link_libc = true,
         }) });
-        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c" } });
+        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c", "src/reactor.c" } });
         compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
@@ -141,7 +141,8 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }) });
         suite.root_module.addIncludePath(b.path("examples/lookup/c"));
-        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "examples/lookup/c/" ++ name ++ ".c" } });
+        const dir = if (comptime std.mem.eql(u8, name, "reactor")) "src/" else "examples/lookup/c/";
+        suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", dir ++ name ++ ".c" } });
         if (comptime std.mem.eql(u8, name, "owner")) suite.root_module.linkSystemLibrary("sqlite3", .{});
         tests.dependOn(&b.addRunArtifact(suite).step);
     }
@@ -161,7 +162,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     }) });
     lookup_shim_tests.root_module.addIncludePath(b.path("examples/lookup/c"));
-    lookup_shim_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/lookup_shim_test.c", "examples/lookup/c/lookup_shim.c", "examples/lookup/c/owner.c", "examples/lookup/c/loopback.c", "examples/lookup/c/reactor.c" } });
+    lookup_shim_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/lookup_shim_test.c", "examples/lookup/c/lookup_shim.c", "examples/lookup/c/owner.c", "examples/lookup/c/loopback.c", "src/reactor.c" } });
     lookup_shim_tests.root_module.linkSystemLibrary("sqlite3", .{});
     tests.dependOn(&b.addRunArtifact(lookup_shim_tests).step);
     for ([_][]const u8{

@@ -1,6 +1,7 @@
-// cc -std=c11 -pthread tests/reactor.c examples/lookup/c/reactor.c -o test-reactor
+// cc -std=c11 -pthread tests/reactor.c src/reactor.c -o test-reactor
 #define _POSIX_C_SOURCE 200809L
-#include "../examples/lookup/c/reactor.h"
+#include "../src/reactor.h"
+#include <limits.h>
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -122,6 +123,32 @@ static void timers(void) {
     close(p[1]);
 }
 
+// Deadlines past INT_MAX ms, or near INT64_MAX ns, must neither fire early
+// nor overflow the epoll timeout. A wake still returns promptly.
+static void far_timers(void) {
+    int64_t now = fl_loop_now();
+    assert(now > 0);
+    assert(fl_loop_timer_at(loop, 0, -1) == -1 && errno == EINVAL);
+    pthread_t worker;
+    // Alone in the heap, a deadline near INT64_MAX sets the epoll timeout.
+    assert(!fl_loop_timer_at(loop, 2, INT64_MAX - 1));
+    assert(!pthread_create(&worker, NULL, notify, NULL));
+    expect(0, FL_WAKE);
+    assert(!pthread_join(worker, NULL));
+    assert(!fl_loop_timer_at(loop, 0, now + ((int64_t)INT_MAX + 1000) * 1000000));
+    assert(!fl_loop_timer_at(loop, 1, INT64_MAX));
+    assert(!fl_loop_timer(loop, 2, INT_MAX));
+    assert(!pthread_create(&worker, NULL, notify, NULL));
+    expect(0, FL_WAKE);
+    assert(!pthread_join(worker, NULL));
+    // Replacing the earliest deadline reorders the heap; a near one wins.
+    assert(!fl_loop_timer_at(loop, 1, fl_loop_now() + 2000000));
+    expect(1, FL_TIMER);
+    for (unsigned i = 0; i < 3; i++) assert(!fl_loop_timer_at(loop, i, 0));
+    assert(!eventfd_write(wake, 1));
+    expect(0, FL_WAKE);
+}
+
 int main(void) {
     alarm(10);
     loop = fl_loop_new(3);
@@ -137,5 +164,6 @@ int main(void) {
     stale(0);
     stale(1);
     timers();
+    far_timers();
     fl_loop_free(loop);
 }
