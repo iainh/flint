@@ -209,9 +209,11 @@ fn lint_items(root: String, docs: List(Doc), cache: editor.Cache, memo: lint.Mem
   }
   let modules = list.map(editor.checked_documents(cache), fn(d) { let editor.Document(_, _, m) = d m })
   let files = editor.sources(cache)
-  // src/lsp.zig reports nothing until every file parses.
-  case checked || list.length(modules) == list.length(files) {
-    False -> #(memo, config)
+  // Like the CLI, run syntax rules after type errors, but only on a resolved project.
+  let resolved = checked || (list.length(modules) == list.length(files) &&
+    result.is_ok(result.try(resolve.manifest(manifest), fn(config) { resolve.check(modules, config) })))
+  case resolved {
+    False -> #(lint.memo(), config)
     True -> {
       let #(next, all) = lint.incremental(memo, manifest, modules, fn(ids) { editor.checked_functions(cache, ids) }, files, checked)
       #(next, list.append(config, list.filter_map(lint.finish(policy, all), fn(f) {

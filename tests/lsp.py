@@ -1245,6 +1245,13 @@ class LanguageServer(unittest.TestCase):
                            context={'diagnostics': [], 'only': ['quickfix']})
         self.assertEqual([a['title'] for a in found], ['Remove unused import flint/list'])
         self.assertEqual(found[0]['edit']['documentChanges'][0]['textDocument']['version'], 4)
+        # Like the CLI, wait for imports to resolve before suggesting removals.
+        self.change(main, 5, 'import unknown_module\n' + fixed)
+        report = self.lint_report(main, 5)
+        self.assertEqual([d['severity'] for d in report], [1], report)
+        self.assertIn('unknown_module', report[0]['message'])
+        self.change(main, 6, 'import flint/list\n' + fixed)
+        self.assertEqual([d['code'] for d in self.lint_report(main, 6)], ['unused_import'])
 
     def test_lint_diagnostics(self):
         main = self.src / 'main.fl'
