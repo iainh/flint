@@ -1,5 +1,4 @@
 import core
-import flint/dict
 import flint/list
 import flint/result
 import headers
@@ -46,15 +45,8 @@ type Right { Right(String, syntax.Loc, State) }
 type Rights = List(Right)
 
 pub fn check(scope: headers.Scope, body: core.Expr) -> Result(Nil, String) {
-  let headers.Scope(_, imports) = scope
-  let enabled = dict.fold(imports, False, fn(found, _, target) { case target {
-    "flint/task" | "flint/task." <> _ -> True
-    _ -> found
-  } })
-  case enabled {
-    False -> Ok(Nil)
-    True -> { use _ <- result.try(expr(scope, [], body)) Ok(Nil) }
-  }
+  use _ <- result.try(expr(scope, [], body))
+  Ok(Nil)
 }
 
 fn find(rs: Rights, name: String) -> Result(Right, Nil) {

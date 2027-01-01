@@ -304,7 +304,7 @@ pub const Session = struct {
         const incremental = self.editor and self.cache_checks and !self.library and libs.len == 0;
         // Lint reuses a module's facts only from a generation that collected them.
         const reuse = if (incremental and (self.lint == null or self.frontend.linted)) try self.frontend.unchanged(a, bindings.modules, snapshot.files) else null;
-        if (bindings.tasks) try @import("task_rights.zig").check(a, d, bindings.modules);
+        try @import("task_rights.zig").check(a, d, bindings.modules);
         if (!self.library) try @import("contracts.zig").checkChanged(a, d, bindings.modules, null, reuse);
         try self.checkpoint();
         timer.next(&report.specialize_ns);

@@ -18,9 +18,6 @@ pub fn check(a: std.mem.Allocator, d: *m.Diagnostic, modules: []const m.Module) 
             continue;
         }
         c.imports = mod.imports;
-        for (mod.imports) |imp| {
-            if (eq(imp.name, "flint/task")) break;
-        } else continue;
 
         for (mod.types) |ty| {
             if (ty.alias) |ref| try c.annotation(ref);

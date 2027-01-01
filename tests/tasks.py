@@ -35,6 +35,18 @@ class Tasks(unittest.TestCase):
                                            capture_output=True, text=True, timeout=10)
                         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, expected, ''))
 
+    def test_compiler_owned_modules_without_task_import(self):
+        self.main.write_text('pub fn main() -> Nil { Nil }\n')
+        (self.main.parent / 'flint').mkdir()
+        for name in ('task', 'channel', 'select', 'actor', 'supervisor'):
+            with self.subTest(name=name):
+                module = self.main.parent / f'flint/{name}.fl'
+                module.write_text('pub fn fake() -> Nil { Nil }\n')
+                p = subprocess.run([FLINT, 'check'], cwd=self.project, capture_output=True, text=True, timeout=30)
+                module.unlink()
+                self.assertEqual(p.returncode, 1, p.stderr)
+                self.assertIn('reserved module prefix flint/', p.stderr)
+
     def test_nested_maps(self):
         # DESIGN §§17–18: even the last worker must make progress at a join.
         # Keep the shared list live after both levels have released their captures.
