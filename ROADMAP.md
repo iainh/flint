@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint 0.20 targets Gleam language behaviour in `.fl` files.** Use Gleam as the reference for syntax, types and execution. Keep Flint’s own project layout, `flint/` imports and native toolchain.
+**Flint 0.21 adds [lint checks and fixes](LINT.md) to the command line and both language servers.** Use Gleam as the reference for syntax, types and execution in `.fl` files. Keep Flint’s own project layout, `flint/` imports and native toolchain.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source. Update earlier examples as the language evolves.
 

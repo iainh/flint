@@ -1,8 +1,8 @@
 # Flint 0.21.0 lint results
 
-A cold `flint lint` costs about the same as `flint check` in both compilers, but **lint makes warm editor checks on large projects two to four times slower**. On the compiler project, Zig's median repair rose from 100 to 277 ms and Flint's from 127 to 430 ms. Small projects barely change. Warnings should not become a CI gate until the compiler's 25 default warnings are resolved, and editors need incremental lint first.
+On the compiler project, **median repair time rose from 100 to 126 ms in Zig and from 125 to 155 ms in Flint** between 0.20 and 0.21. Both servers now reuse lint results. The compiler still has 25 default warnings, so the bootstrap suite tests lint behaviour without denying all warnings.
 
-The timing runs used optimized builds of both compilers on the same orb. The baseline is 279f684 plus the orb setup, built the same way. We repeated the findings audit after integrating the 0.20 editor changes. Both compilers report identical IDs, levels, paths and ranges on the compiler and examples.
+Both compilers produced identical JSON diagnostics on the compiler and all seven examples. The cold runs used optimized builds on the same machine with 279f684 as the baseline. The warm runs compare successive versions on each version’s own compiler sources, so they include changes in project size as well as lint costs.
 
 ## Findings by rule
 
@@ -62,23 +62,19 @@ Median of five runs from the command line, with the peak RSS of those runs. The 
 
 The first version of `front lint` took 23.5 s on the generated project because it filtered every checked function for each module. It now indexes them once.
 
-## Warm edits slow down with lint on large projects
+## Both servers reuse lint results across edits
 
-Matched runs of the [editor benchmark](editor.py), baseline → lint, in milliseconds. Both language servers now lint every check. The benchmark ignores lint diagnostics when it asserts the compiler result, but their time is included.
+[Editor benchmark](editor.py), [0.20](editor.md) → 0.21, on x86-64 Linux with Zig 0.17.1 ReleaseFast and a self-built stage 2 `front`. Each timing uses 20 samples after warm-up, in milliseconds. Peak RSS is the maximum across sessions. Diagnostic times include publishing lint findings.
 
 | Project and server | Repair median | Repair p95 | Error median | Unchanged median | Peak RSS (KiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Receipt, Zig | 4.46 → 6.86 | 5.09 → 7.12 | 1.58 → 3.19 | 4.26 → 6.49 | 17,776 → 18,224 |
-| Receipt, Flint | 1.87 → 2.42 | 2.07 → 2.69 | 1.80 → 1.76 | 2.01 → 2.40 | 17,888 → 17,948 |
-| Compiler, Zig | 99.53 → 276.72 | 118.06 → 332.34 | 40.49 → 173.18 | 95.74 → 274.39 | 292,212 → 277,224 |
-| Compiler, Flint | 127.31 → 430.19 | 144.79 → 451.43 | 35.95 → 34.05 | 142.63 → 449.77 | 142,700 → 147,108 |
-| Generated, Zig | 47.76 → 94.76 | 70.01 → 103.99 | 22.55 → 51.99 | 48.14 → 100.28 | 191,164 → 186,488 |
-| Generated, Flint | 46.07 → 182.00 | 55.49 → 202.53 | 6.75 → 7.95 | 51.25 → 180.72 | 147,900 → 147,552 |
+| Receipt, Zig | 5.20 → 5.09 | 5.65 → 6.17 | 1.73 → 1.69 | 5.24 → 4.95 | 17,908 → 18,344 |
+| Receipt, Flint | 2.22 → 2.11 | 2.60 → 2.44 | 2.12 → 1.76 | 2.34 → 2.24 | 17,928 → 18,808 |
+| Compiler, Zig | 99.65 → 126.16 | 112.32 → 146.47 | 38.45 → 52.65 | 92.02 → 118.89 | 282,224 → 297,068 |
+| Compiler, Flint | 124.59 → 154.58 | 131.22 → 220.64 | 30.94 → 40.44 | 124.55 → 144.45 | 141,208 → 153,884 |
+| Generated, Zig | 49.49 → 60.31 | 53.30 → 77.02 | 24.17 → 33.49 | 52.48 → 63.23 | 192,700 → 190,616 |
+| Generated, Flint | 47.64 → 62.41 | 51.62 → 77.07 | 7.13 → 16.41 | 51.25 → 56.65 | 168,128 → 169,752 |
 
-The Zig server gives up its incremental specialization path whenever lint is on, because typed facts are collected while the checker infers each body and cached bodies skip inference. It also pays for this after a type error. The Flint server reruns every rule over every active module after each successful check; it skips lint after an error, so its error latency is unchanged. Navigation, completion and rename latency did not change.
+Zig reuses typed facts alongside cached checks. Flint keeps syntax and typed findings separately so a type error can clear typed warnings without losing syntax warnings. The generated project has the same sources in both runs. Its median repair cost grew by 11 ms in Zig and 15 ms in Flint.
 
-## Unsupported and unmeasured cases
-
-- Lint does not report standard library or dependency modules, only project sources under `src/`.
-- Both servers lint the whole project on each check. Caching typed facts per function in Zig and findings per unchanged module in Flint should remove most of the warm cost.
-- Only **Remove unused import** in `flint lsp` shares the `--fix` edit. The inferred annotation action still uses the older refactoring, and `front --lsp` offers no lint actions.
+Ordinary lint runs report only project sources under `src/`. The library audit above runs separately. Both servers offer [the same edits as the CLI](../LINT.md#use-lint-in-an-editor), but the benchmark measures diagnostics, not the time to apply a fix.
