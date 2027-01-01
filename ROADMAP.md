@@ -523,6 +523,18 @@ The release target is migrating [lookup](examples/lookup/src/main.fl)’s SQLite
 - [ ] Implement `flint/supervisor` with supervisor-owned single-primary `ChildScope` generations (`start_child_receiver`/`start_child_server`/`start_child_native` returning paired `ChildHandle(err)` and `actor.StartError(err)`), `OneForOne`/`RestForOne`/`OneForAll` batch restart and collateral `Temporary` exclusion, startup rollback, `started_replacements` reverse-order partial-restart rollback across all three strategies, non-recursive teardown-report recording during intentional stop/rollback/shutdown, intensity escalation, cancellable backoff, typed `Factory` `spawn_child`/`stop_child` (with factory-scoped `FactoryChildId`), and explicit `named_worker` bindings over `slot_lock -> mailbox_lock` generation-revalidated `Name` slots. Restart only independent recoverable exits, independent post-readiness native-owner teardown errors and verified-cleanup stack refusals; keep guard faults and native memory corruption process-fatal.
 - [ ] Test concurrent `actor.call` traffic across child restarts and reverse-order scope shutdown with zero stale-generation commits. Benchmark [pool.c](src/pool.c) on eligible unstarted CPU jobs (keeping pinned continuations non-stealable) before deciding whether to adopt per-worker Chase–Lev work-stealing deques.
 
+## 0.24.0 · Integrate and validate compiler performance improvements
+
+Reuse the changes from the separate performance checkout, including its `bench/bootstrap.py` harness, `bench/llvm-pipeline.md` measurements and regression tests. Compare the integrated compiler with its immediate predecessor on the same sources and hardware.
+
+- [ ] Integrate numeric and length lowering, LLVM attributes and metadata in both backends. Check boundary values, overflow and generated code with both compilers.
+- [ ] Remove redundant reference-count updates for borrowed reads, dictionary lookups, automatic list traversal and moves from uniquely owned fields. Check ownership with shared snapshots, final releases and cancellation paths.
+- [ ] Integrate faster diagnostics, contract imports and recursive type comparisons. Compare clean and incremental results after edits, errors and reversions.
+- [ ] Install and discover the optional ThinLTO helper and stream LLVM output from the self-hosted compiler. Verify fallback without the helper, small builds that bypass ThinLTO and byte-identical LLVM across all three bootstrap stages. Keep release ThinLTO at `-O2`.
+- [ ] Repeat clean build time, peak RSS, reference-count and application runtime measurements. Use the same fixed input with the helper and streaming each on and off. Publish the results with the bitwise, floating-point and immutable-data workloads.
+
+The original Linux x86-64 experiments reduced self-compilation reference-count updates from about 123.6 million to 73.6 million. In a separate comparison, the helper and streaming together reduced median clean self-build time from 11.431 s to 9.272 s with identical IR and executables. `-O1` saved 6.9% on clean self-builds but slowed the forced-ThinLTO floating-point workload by 38%. These are reference measurements, not release results.
+
 ## What measurements can change
 
 The [design experiments](DESIGN.md#what-the-prototype-must-demonstrate) use other tools and prototypes. They don't measure Flint. The [speed targets](DESIGN.md#7-what-counts-as-ultra-fast), including a private edit to a runnable executable in under 10 ms, are aspirations. **Publishing measurements is a gate. Hitting a particular time isn't.**
