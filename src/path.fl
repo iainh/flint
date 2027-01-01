@@ -1,4 +1,5 @@
-//// Lexical Unix path operations.
+//// Lexical path operations. Windows accepts both `/` and `\` as separators
+//// and recognizes drive and UNC share roots. Linux uses `/` only.
 ////
 //// All functions work purely on path strings with no filesystem access and
 //// no resolution of `.` or `..` segments.
@@ -12,11 +13,13 @@
 //// assert path.basename(file) == "main.fl"
 //// ```
 
-/// Joins two lexical Unix path segments with `/`.
+/// Joins two path segments with `/`.
 ///
 /// Performs no filesystem access and does not resolve `.` or `..`. An
-/// absolute `right` operand (starting with `/`) replaces `left`. Empty
-/// operands add nothing.
+/// absolute `right` operand replaces `left`. On Windows, a drive prefix on
+/// `right` also replaces `left`. Joining `C:` and `b` gives `C:b`, while
+/// joining `//server/share` and `b` gives `//server/share/b`. Empty operands
+/// add nothing.
 ///
 /// ```flint
 /// import flint/path
@@ -32,7 +35,7 @@ pub fn join(left: String, right: String) -> String {}
 
 /// Returns the final path component of `path`.
 ///
-/// Ignores trailing slashes. Returns `"/"` for a root path and `"."` for
+/// Ignores trailing separators. Returns the root itself for a root path and `"."` for
 /// empty input.
 ///
 /// ```flint
@@ -48,7 +51,7 @@ pub fn basename(path: String) -> String {}
 
 /// Returns the parent directory portion of `path`.
 ///
-/// Ignores trailing slashes. Returns `"/"` for a root path, `"."` for empty
+/// Ignores trailing separators. Returns the root itself for a root path, `"."` for empty
 /// input and `"."` for a single relative component.
 ///
 /// ```flint
