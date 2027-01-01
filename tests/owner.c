@@ -1,15 +1,50 @@
-// cc -std=c11 -pthread tests/owner.c examples/lookup/c/owner.c examples/lookup/c/reactor.c -lsqlite3 -o test-owner
+// cc -std=c11 -pthread -DFLINT_SQL_OWNER tests/owner.c tests/sqlite.c examples/directory/c/sqlite_shim.c examples/lookup/c/owner.c examples/lookup/c/reactor.c -lsqlite3 -ldl -o test-owner
+#define _POSIX_C_SOURCE 200809L
+#include "../examples/directory/c/sqlite_shim.h"
 #include "../examples/lookup/c/owner.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <assert.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
+
+extern _Thread_local const char *sqlite_owner_faults;
+extern _Thread_local int sqlite_expect_busy;
+static pthread_barrier_t opened;
+
+static void input(const char *text) {
+    sql_in_reset();
+    while (*text) assert(sql_in_push(*text++));
+}
+
+static void *close_probe(void *faults) {
+    input(":memory:");
+    assert(sql_open() == SQL_OK);
+    int64_t db = sql_last_handle();
+    input("SELECT 7");
+    assert(sql_prepare(db) == SQL_OK);
+    int64_t stmt = sql_last_handle();
+    // Both owners must have set their fault policy before either closes.
+    sqlite_owner_faults = faults;
+    int rc = pthread_barrier_wait(&opened);
+    assert(rc == 0 || rc == PTHREAD_BARRIER_SERIAL_THREAD);
+    if (!faults) {
+        sqlite_expect_busy = 1;
+        assert(sql_close(db) == SQL_CLEANUP_FAILED);
+        assert(!sqlite_expect_busy);
+        assert(sql_query_string(stmt) == SQL_OK);
+        assert(sql_out_len() == 1 && sql_out_byte(0) == '7');
+    }
+    assert(sql_finalize(stmt) == SQL_OK);
+    assert(sql_close(db) == (faults ? SQL_CLEANUP_FAILED : SQL_OK));
+    return NULL;
+}
 
 // eventfd(2) coalesces writes. Count notifications, not poll returns.
 static void wait_for(int fd, uint64_t remaining) {
@@ -25,6 +60,12 @@ static void wait_for(int fd, uint64_t remaining) {
 
 int main(void) {
     alarm(15);
+    pthread_t busy, failed;
+    assert(!pthread_barrier_init(&opened, NULL, 2));
+    assert(!pthread_create(&busy, NULL, close_probe, NULL));
+    assert(!pthread_create(&failed, NULL, close_probe, "close"));
+    assert(!pthread_join(busy, NULL) && !pthread_join(failed, NULL));
+    assert(!pthread_barrier_destroy(&opened));
     int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     assert(fd >= 0 && !fl_owner_new(fd, 0));
     FlOwner *a = fl_owner_new(fd, 2), *b = fl_owner_new(fd, 9);

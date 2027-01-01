@@ -143,8 +143,10 @@ pub fn build(b: *std.Build) void {
         suite.root_module.addIncludePath(b.path("examples/lookup/c"));
         suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "examples/lookup/c/" ++ name ++ ".c" } });
         if (comptime std.mem.eql(u8, name, "owner")) {
-            suite.root_module.addCSourceFiles(.{ .files = &.{"examples/lookup/c/reactor.c"} });
+            suite.root_module.addCSourceFiles(.{ .files = &.{ "examples/lookup/c/reactor.c", "examples/directory/c/sqlite_shim.c" } });
+            suite.root_module.addCSourceFiles(.{ .files = &.{"tests/sqlite.c"}, .flags = &.{"-DFLINT_SQL_OWNER"} });
             suite.root_module.linkSystemLibrary("sqlite3", .{});
+            suite.root_module.linkSystemLibrary("dl", .{});
         }
         tests.dependOn(&b.addRunArtifact(suite).step);
     }
