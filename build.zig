@@ -143,6 +143,11 @@ pub fn build(b: *std.Build) void {
         const run = b.addRunArtifact(suite);
         run.setEnvironmentVariable("FLINT_WORKERS", "4");
         tests.dependOn(&run.step);
+        if (owner) {
+            const single = b.addRunArtifact(suite);
+            single.setEnvironmentVariable("FLINT_WORKERS", "1");
+            tests.dependOn(&single.step);
+        }
     }
     const blocking_tests = b.addExecutable(.{ .name = "blocking-pool-tests", .root_module = b.createModule(.{
         .target = target,

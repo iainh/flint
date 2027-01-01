@@ -443,21 +443,59 @@ fn bad_reply(n: Int, req: Int) -> a.CallNext(Int, fn(Int) -> Int, Nil) { a.Reply
                 self.compare(reject=reason)
 
     def test_native_owner(self):
-        # Hold parks its handler until its own request is cancelled, so
-        # active, queued and shutdown cancellation are deterministic.
-        self.main.write_text('''import flint/actor as a
+        with (self.project / 'flint.toml').open('a') as manifest:
+            manifest.write('[c.probe]\nheaders = ["probe.h"]\ninclude_dirs = ["src"]\nsources = ["src/probe.c"]\n')
+        shutil.copyfile(Path(__file__).resolve().parents[1] / 'src/reactor.h', self.main.parent / 'reactor.h')
+        (self.main.parent / 'probe.h').write_text('''#include <stdint.h>
+int64_t open_loop(void);
+_Bool wait_wake(void);
+void close_loop(void);
+int64_t callback(void);
+int64_t context(void);
+int interrupts(void);
+''')
+        (self.main.parent / 'probe.c').write_text('''#include "probe.h"
+#include "reactor.h"
+#include <stdatomic.h>
+
+static FlLoop *loop;
+static atomic_int calls;
+
+int64_t open_loop(void) {
+    loop = fl_loop_new(1);
+    return loop ? (int64_t)fl_loop_wake_fd(loop) : -1;
+}
+_Bool wait_wake(void) {
+    FlEvent event;
+    return !fl_loop_wait(loop, &event) && event.events == FL_WAKE;
+}
+void close_loop(void) { fl_loop_free(loop); }
+
+// The callback only opens the gate. Its context outlives both scopes.
+static void interrupt(void *ctx) { atomic_fetch_add((atomic_int *)ctx, 1); }
+int64_t callback(void) { return (int64_t)(intptr_t)interrupt; }
+int64_t context(void) { return (int64_t)(intptr_t)&calls; }
+int interrupts(void) { return atomic_load(&calls); }
+''')
+        self.main.write_text('''import c/probe
+import flint/actor as a
 import flint/channel
 import flint/io
 import flint/int
 import flint/option.{None, Some}
 import flint/task
 
-// Requests: Hold waits until its own cancellation flag is set.
-type Req { Double(Int) Hold Fail Last(Int) }
+// Hold polls request cancellation. Only the shutdown callback opens Gate.
+type Req { Double(Int) Hold Gate Fail Last(Int) }
 
 @native_only @no_suspend
 fn hold(cancel: a.RequestCancel) -> Nil {
   case a.is_request_cancelled(cancel) { True -> Nil False -> hold(cancel) }
+}
+
+@native_only @no_suspend
+fn wait_interrupt() -> Nil {
+  case unsafe { probe.interrupts() } { 0 -> wait_interrupt() _ -> Nil }
 }
 
 @native_only @no_suspend
@@ -466,6 +504,12 @@ fn serve(entered: channel.Sender(Int), req: Req, cancel: a.RequestCancel) -> a.D
     Double(n) -> a.DispatchCompleted(int.to_string(n * 2))
     Fail -> a.DispatchFailed("fail")
     Last(n) -> a.DispatchCompletedAndStop(int.to_string(n * 2))
+    Gate -> {
+      let assert Ok(Nil) = channel.try_send(entered, 1)
+      wait_interrupt()
+      assert a.is_request_cancelled(cancel)
+      a.DispatchCompleted("observed")
+    }
     Hold -> {
       let _ = channel.try_send(entered, 1)
       hold(cancel)
@@ -476,7 +520,7 @@ fn serve(entered: channel.Sender(Int), req: Req, cancel: a.RequestCancel) -> a.D
 
 @native_only @no_suspend
 fn setup(entered: channel.Sender(Int), loop: a.NativeLoop(Req, String, String)) -> a.NativeExit(String) {
-  use interrupt <- a.with_interrupt(0, 0)
+  use interrupt <- a.with_interrupt(unsafe { probe.callback() }, unsafe { probe.context() })
   a.dispatch_loop_with_interrupt(loop, interrupt, fn(req, cancel) { serve(entered, req, cancel) })
   // A second entry on the same loop does nothing.
   a.dispatch_loop(loop, fn(req, cancel) { serve(entered, req, cancel) })
@@ -532,11 +576,14 @@ fn early(kind: Int, loop: a.NativeLoop(Int, Int, String)) -> a.NativeExit(String
 
 @native_only pub fn main() -> Nil {
   let assert Ok(#(tx, rx)) = channel.bounded(capacity: 4)
-  let result = task.scope(fn(s) {
+  let fd = unsafe { probe.open_loop() }
+  assert fd != -1
+  let result = a.with_wake(fd, fn(w) { task.scope(fn(s) {
     let assert Error(a.InvalidMailboxConfig(0, 0)) = a.start_native(tx, capacity: 0, setup: setup, in: s)
-    let assert Ok(owner) = a.start_native(tx, capacity: 2, setup: setup, in: s)
+    let assert Ok(owner) = a.start_native_with_wake(tx, capacity: 2, wake: w, setup: setup, in: s)
     let assert Ok(first) = a.try_submit_native(to: owner, request: Double(21))
-    let done = next(owner)
+    assert unsafe { probe.wait_wake() }
+    let assert Ok(done) = a.take_completed(from: owner)
     let a.Completion(id, _) = done
     assert id == first
     io.println(show(done))
@@ -557,11 +604,15 @@ fn early(kind: Int, loop: a.NativeLoop(Int, Int, String)) -> a.NativeExit(String
     let assert Ok(_) = a.try_submit_native(to: owner, request: Fail)
     io.println(show(next(owner)))
     // Shutdown cancels the active handler and drops the queued request.
-    let assert Ok(_) = a.try_submit_native(to: owner, request: Hold)
+    let assert Ok(_) = a.try_submit_native(to: owner, request: Gate)
     let assert Ok(1) = channel.receive(rx)
     let assert Ok(_) = a.try_submit_native(to: owner, request: Double(3))
+    assert unsafe { probe.interrupts() } == 0
     owner
-  })
+  }) })
+  // Even the final completion may wake the loop, so close only after join.
+  unsafe { probe.close_loop() }
+  assert unsafe { probe.interrupts() } == 1
   let assert Ok(owner) = result
   assert a.try_submit_native(to: owner, request: Fail) == Error(a.NativeOwnerStopped(Fail))
   // The handler active at shutdown still answered; the queued Double(3)
@@ -574,15 +625,6 @@ fn early(kind: Int, loop: a.NativeLoop(Int, Int, String)) -> a.NativeExit(String
     let assert Ok(_) = a.start_native(2, capacity: 1, setup: early, in: s)
     Nil
   })
-  // A borrowed wake target reaches owners only inside its provider.
-  let woken = a.with_wake(-1, fn(w) {
-    task.scope(fn(s) {
-      let assert Ok(owner) = a.start_native_with_wake(tx, capacity: 1, wake: w, setup: setup, in: s)
-      let assert Ok(_) = a.try_submit_native(to: owner, request: Double(4))
-      show(next(owner))
-    })
-  })
-  assert woken == Ok("8")
   // A handler ends its owner while the scope body is still running.
   let stopped = task.scope(fn(s) {
     let assert Ok(owner) = a.start_native(tx, capacity: 2, setup: setup, in: s)
@@ -593,6 +635,7 @@ fn early(kind: Int, loop: a.NativeLoop(Int, Int, String)) -> a.NativeExit(String
     last
   })
   let assert Ok(last) = stopped
+  assert unsafe { probe.interrupts() } == 1
   io.println(last)
   let quit = task.scope(fn(s) {
     let assert Ok(owner) = a.start_native(0, capacity: 2, setup: quitting, in: s)

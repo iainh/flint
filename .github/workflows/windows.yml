@@ -112,8 +112,17 @@ jobs:
           foreach ($name in $suites.Keys) {
             clang --target=x86_64-pc-windows-msvc -std=c17 -O1 -DFLINT_NO_MAIN -Isrc @($suites[$name]) -lbcrypt -lshell32 -lws2_32 -o "$out/$name.exe"
             if ($LASTEXITCODE) { throw "compile $name" }
-            & "$out/$name.exe"
-            if ($LASTEXITCODE) { throw "$name failed" }
+            if ($name -eq 'native_owner') {
+              foreach ($workers in 1, 4) {
+                $env:FLINT_WORKERS = "$workers"
+                & "$out/$name.exe"
+                if ($LASTEXITCODE) { throw "$name failed with $workers workers" }
+              }
+              Remove-Item Env:FLINT_WORKERS
+            } else {
+              & "$out/$name.exe"
+              if ($LASTEXITCODE) { throw "$name failed" }
+            }
           }
           clang --target=x86_64-pc-windows-msvc -std=c17 -O1 -Isrc tests/windows.c src/runtime.c src/bytes.c src/string.c src/bit_array.c src/fs_win.c src/path.c src/process_win.c -lbcrypt -lshell32 -o "$out/windows.exe"
           if ($LASTEXITCODE) { throw "compile windows" }
