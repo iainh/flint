@@ -1026,6 +1026,9 @@ fn stores_callback(target: Target) -> Bool {
     Target("flint/select", "map", _, _, _) | Target("flint/select", "select_map", _, _, _) -> True
     Target("flint/actor", "receiver", _, _, _) | Target("flint/actor", "receiver_on_stop", _, _, _) -> True
     Target("flint/actor", "server", _, _, _) | Target("flint/actor", "server_on_stop", _, _, _) -> True
+    // The supervisor's engine calls start callbacks again on every restart.
+    Target("flint/supervisor", "worker", _, _, _) | Target("flint/supervisor", "named_worker", _, _, _) -> True
+    Target("flint/supervisor", "start_factory", _, _, _) -> True
     _ -> False
   }
 }
@@ -1072,6 +1075,10 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
       // the result, not the builder, can be captured by another worker.
       Target("flint/actor", "start", _, _, _) | Target("flint/actor", "start_server", _, _, _) |
       Target("flint/actor", "mailbox_of", _, _, _) | Target("flint/actor", "submit", _, _, _) -> Ok(Eval(scalar(), state))
+      Target("flint/actor", "new_name", _, _, _) | Target("flint/actor", "name_address", _, _, _) | Target("flint/actor", "name_mailbox", _, _, _) -> Ok(Eval(scalar(), state))
+      // Names hold only a mailbox and a label.
+      Target("flint/supervisor", "start_factory", _, _, _) | Target("flint/supervisor", "start_child_server", _, _, _) -> Ok(Eval(scalar(), state))
+      Target("flint/supervisor", "new_name", _, _, _) | Target("flint/supervisor", "address", _, _, _) | Target("flint/supervisor", "mailbox", _, _, _) -> Ok(Eval(scalar(), state))
       _ -> case restricted(target) {
         True -> Ok(Eval(scalar(), state))
         False -> {
@@ -1100,9 +1107,12 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
         Error(msg) -> Error(msg)
         Ok(Eval(v, next)) -> case v { Value(e, _, _, loan, safe, _, _, _) -> {
           let arg_loc = syntax.expr_loc(arg)
-          // Stored callbacks also need the loan check below.
+          // Stored callbacks also need the loan check below. The supervisor's
+          // engine keeps callbacks proven shareable where users passed them.
+          let engine = case env { Env(_, owner, _, _, _, _) -> owner == "flint/supervisor" }
           let transfer = case either(worker, both(stores_callback(target), callback(slot))) {
             True -> case safe {
+              _ if engine -> ""
               Shareable -> ""
               NativeCapture -> "'captured callback' requires @native_only placement; expected shareable captures" <> causal_notes_for(env, Placement, Ok(arg), True)
               Unknown -> string.append(name, " requires a callback with proven shareable captures")

@@ -185,6 +185,9 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     // src/native_owner.c. compiler/support.c passes the setup apply function.
     "flint/actor.native_launch" -> Ok("fl_native_launch_run")
     "flint/actor.native_" <> op -> Ok("fl_native_" <> op)
+    "flint/actor.actor_name" -> Ok("fl_actor_name")
+    // src/supervisor.c: generic sup_* declarations only pass handles.
+    "flint/supervisor.sup_" <> op -> Ok("fl_sup_" <> op)
     "flint/task.read_ints" -> Ok("fl_task_read_ints")
     "flint/task.map" -> map_symbol("fl_task_map_", args, False)
     "flint/task.map_limit" -> map_symbol("fl_task_map_limit_", args, False)

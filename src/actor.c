@@ -25,6 +25,7 @@ typedef struct {
     Word *items;     // Some(message) or Request(payload, reply endpoint)
     size_t capacity, head, count;
     _Bool ticket, closed, preparing;
+    _Bool retired; // a supervisor moved its name to another generation
 } Actor;
 
 void (*fl_actor_pause)(int requeue);
@@ -101,11 +102,13 @@ static void turn(void *ctx) {
             // An unsupervised scope has no typed exit slot. Preserve the
             // final state for cleanup and report the failed child at join.
             if (fl_tag(next) == 2) a->link.failed = 1;
+            // Stop, End and Last are normal exits; StopError and Failed are errors.
+            if (stop) a->link.exit = tag == 2 ? FL_EXIT_ERROR : FL_EXIT_NORMAL;
             Word managed = fl_field_owned(next, 0);
             a->state = fl_make1(0, managed, fl_take_field(next, 0));
         } else {
             a->state = fl_make(1, 0, 0, NULL);
-            if (!fl_group_current_cancelled()) a->link.failed = 1;
+            if (!fl_group_current_cancelled()) a->link.failed = 1, a->link.exit = FL_EXIT_ABNORMAL;
         }
         // Close before exposing a final answer. Dropping an unanswered
         // endpoint abandons the request, including on checked failure.
@@ -133,6 +136,7 @@ static void turn(void *ctx) {
             FlTaskOccurrence failure = {0};
             fl_task_report_teardown(&failure, "actor", "on_stop", "flint", FL_ABNORMAL);
         }
+        if (a->link.finished) a->link.finished(&a->link);
     } else if (again) {
         if (fl_actor_pause) fl_actor_pause(1);
         fl_group_publish(a->link.group);
@@ -171,22 +175,113 @@ Word fl_actor_launch(Word owner, Word run, Word initial, Word capacity, Word max
     return fl_task_error(invalid ? fl_make2(4, 0, capacity, max_waiters) : fl_make(2, 0, 0, NULL));
 }
 
-enum Mode { OFFER, SEND, TIMED, CALL, TRY_CALL };
-enum { SEND_STOPPED, SEND_FULL, SEND_CAPACITY, SEND_SELF };
-enum { TIMED_FULL, TIMED_STOPPED, TIMED_TIMEOUT, TIMED_INVALID, TIMED_SELF, TIMED_CAPACITY };
+// A supervisor name. Negative external ids mark it, so a Mailbox can
+// hold either kind. Only the supervisor that bound it changes the target.
+enum { NAME_STARTING, NAME_LIVE, NAME_RESTARTING, NAME_CLOSED };
+typedef struct {
+    pal_mutex lock;
+    Word target; // a direct mailbox, or 0
+    const void *owner;
+    uint64_t generation;
+    unsigned char state;
+    _Bool server;
+} Name;
 
-enum { CALL_TIMEOUT, CALL_INVALID, CALL_STOPPED, CALL_FULL, CALL_SELF, CALL_CAPACITY };
+static int named(Word box) { return fl_field_borrow(box, 0) < 0; }
+
+FlActorLink *fl_actor_link(Word box) { return named(box) ? NULL : fl_external_data(box); }
+
+static void release_name(void *ctx) {
+    Name *n = ctx;
+    if (n->target) fl_drop(n->target);
+    pal_mutex_destroy(&n->lock);
+    free(n);
+}
+
+Word fl_actor_name(void) {
+    Name *n = calloc(1, sizeof *n);
+    if (!n || pal_mutex_init(&n->lock)) fl_trap("runtime", 0, 0, "out of memory creating a name");
+    return fl_external_new(-(atomic_fetch_add(&serial, 1) + 1), release_name, n);
+}
+
+// DESIGN §24: generation g + 1 becomes visible only after it initialized.
+// Rebinding by the same owner replaces its own retired generation.
+int fl_actor_name_bind(Word name, Word target, int server, const void *owner) {
+    if (named(target)) return FL_NAME_INDIRECT;
+    Name *n = fl_external_data(name);
+    Word old = 0;
+    int result = FL_NAME_BOUND;
+    pal_mutex_lock(&n->lock);
+    if (n->state == NAME_CLOSED) result = FL_NAME_STOPPED;
+    else if (n->state != NAME_STARTING && n->owner != owner) result = FL_NAME_DUPLICATE;
+    else if (n->generation == UINT64_MAX) result = FL_NAME_EXHAUSTED;
+    else {
+        old = n->target;
+        n->target = fl_copy(target);
+        n->owner = owner;
+        n->server = server;
+        n->generation++;
+        n->state = NAME_LIVE;
+    }
+    pal_mutex_unlock(&n->lock);
+    if (old) fl_drop(old);
+    return result;
+}
+
+// The flag and the name's state change together under the mailbox lock,
+// so every commit either precedes retirement or sees it.
+void fl_actor_name_retire(Word name, int final) {
+    Name *n = fl_external_data(name);
+    Word old = 0;
+    pal_mutex_lock(&n->lock);
+    if (n->state != NAME_CLOSED) {
+        Actor *a = n->target ? fl_external_data(n->target) : NULL;
+        if (a) pal_mutex_lock(&a->lock), a->retired = 1;
+        n->state = final ? NAME_CLOSED : n->state == NAME_STARTING ? NAME_STARTING : NAME_RESTARTING;
+        if (a) pal_mutex_unlock(&a->lock);
+        if (final) old = n->target, n->target = 0;
+    }
+    pal_mutex_unlock(&n->lock);
+    if (old) fl_drop(old);
+}
+
+enum Mode { OFFER, SEND, TIMED, CALL, TRY_CALL };
+enum { SEND_STOPPED, SEND_FULL, SEND_CAPACITY, SEND_SELF, SEND_RESTARTING };
+enum { TIMED_FULL, TIMED_STOPPED, TIMED_TIMEOUT, TIMED_INVALID, TIMED_SELF, TIMED_CAPACITY, TIMED_RESTARTING };
+enum { TRY_RESTARTING = 2 };
+
+enum { CALL_TIMEOUT, CALL_INVALID, CALL_STOPPED, CALL_FULL, CALL_SELF, CALL_CAPACITY, CALL_RESTARTING };
+
+static int restarting(enum Mode mode) {
+    return mode == SEND ? SEND_RESTARTING : mode == OFFER ? TRY_RESTARTING : TIMED_RESTARTING;
+}
 
 static Word enqueue(Word box, Word item, enum Mode mode, Word ms, int64_t deadline, Word wait) {
-    Actor *a = fl_external_data(box);
     int64_t outer = mode == OFFER ? 0 : fl_group_current_deadline();
-    int error = 0, parked = 0, schedule = 0, wake = 0;
+    int error = 0, parked = 0, schedule = 0, wake = 0, closed = 0;
     Sender sender = {0};
+    // Resolve a name to its current generation. Self-deadlock and admission
+    // checks then apply to that actor exactly as to a direct mailbox.
+    Word name = 0;
+    if (named(box)) {
+        name = box;
+        Name *n = fl_external_data(name);
+        pal_mutex_lock(&n->lock);
+        int state = n->state;
+        // A request through a receiver's name has no handler to answer it.
+        box = state == NAME_LIVE && (!fl_tag(item) || n->server) ? fl_copy(n->target) : 0;
+        pal_mutex_unlock(&n->lock);
+        if (!box) {
+            error = state == NAME_RESTARTING ? restarting(mode) : mode == SEND ? SEND_STOPPED : TIMED_STOPPED;
+            goto resolved;
+        }
+    }
+    Actor *a = fl_external_data(box);
     pal_mutex_lock(&a->lock);
     for (;;) {
         if (mode != OFFER && cancelled(outer)) break;
         if ((mode == TIMED || wait) && ms < 0) error = TIMED_INVALID;
-        else if (a->closed) error = mode == SEND ? SEND_STOPPED : TIMED_STOPPED;
+        else if (a->closed || a->retired) error = mode == SEND ? SEND_STOPPED : TIMED_STOPPED, closed = 1;
         else if (wait && fl_group_inside(a->link.group)) error = TIMED_SELF;
         else if ((mode == TIMED || wait) && ms > 0 && fl_loop_now() >= deadline) error = TIMED_TIMEOUT;
         else if (a->count < a->capacity && (!a->first || a->first == &sender)) {
@@ -239,6 +334,18 @@ static Word enqueue(Word box, Word item, enum Mode mode, Word ms, int64_t deadli
         fl_group_publish(a->link.group);
     }
     fl_drop(box);
+resolved:
+    if (name) {
+        // A retired or exited generation is restarting unless the
+        // supervisor has closed its name for good.
+        if (closed) {
+            Name *n = fl_external_data(name);
+            pal_mutex_lock(&n->lock);
+            if (n->state != NAME_CLOSED) error = restarting(mode);
+            pal_mutex_unlock(&n->lock);
+        }
+        fl_drop(name);
+    }
     if (wait && error < 0) {
         Word status = fl_chan_await_until(wait, deadline, parked);
         if (fl_tag(status) != FL_CALL_OK) return status;
@@ -256,7 +363,7 @@ static Word enqueue(Word box, Word item, enum Mode mode, Word ms, int64_t deadli
         return fl_task_abandon();
     }
     if (wait) {
-        static const int tags[] = {CALL_FULL, CALL_STOPPED, CALL_TIMEOUT, CALL_INVALID, CALL_SELF, CALL_CAPACITY};
+        static const int tags[] = {CALL_FULL, CALL_STOPPED, CALL_TIMEOUT, CALL_INVALID, CALL_SELF, CALL_CAPACITY, CALL_RESTARTING};
         fl_drop(item);
         return fl_task_call_error(error == TIMED_INVALID ? fl_make1(CALL_INVALID, 0, ms) : fl_make(tags[error], 0, 0, NULL));
     }
