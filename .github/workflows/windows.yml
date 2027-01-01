@@ -90,18 +90,23 @@ jobs:
       - name: Build stage 1 flint.exe from front.ll
         run: |
           New-Item -ItemType Directory -Force compiler/build | Out-Null
-          clang --target=x86_64-pc-windows-msvc -O2 -fuse-ld=lld -Wl,/OPT:REF -Wl,/STACK:8388608 -Wno-override-module `
+          clang --target=x86_64-pc-windows-msvc -O2 -fuse-ld=lld "-Wl,/OPT:REF" "-Wl,/STACK:8388608" -Wno-override-module `
             front.ll build/front-runtime.lib -lbcrypt -lshell32 -o compiler/build/flint.exe
           if ($LASTEXITCODE) { throw "stage 1 link failed" }
 
       - name: Bootstrap stages 2 and 3 natively
         run: |
+          # cmd redirects raw bytes; PowerShell's > may re-encode native output.
+          function Emit([string]$front, [string]$out) {
+            cmd /c "build\$front --llvm > ..\$out"
+            if ($LASTEXITCODE) { throw "$front --llvm failed" }
+          }
           Push-Location compiler
-          ./build/flint.exe --llvm > ../stage1.ll
+          Emit flint.exe stage1.ll
           ./build/flint.exe --build; if ($LASTEXITCODE) { throw "stage 2 build" }
-          ./build/front.exe --llvm > ../stage2.ll
+          Emit front.exe stage2.ll
           ./build/front.exe --build; if ($LASTEXITCODE) { throw "stage 3 build" }
-          ./build/front.exe --llvm > ../stage3.ll
+          Emit front.exe stage3.ll
           Pop-Location
           foreach ($stage in "stage1.ll", "stage2.ll", "stage3.ll") {
             if ((Get-FileHash front.ll).Hash -ne (Get-FileHash $stage).Hash) { throw "$stage differs from Linux front.ll" }

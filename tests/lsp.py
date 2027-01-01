@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 
 def token(text, name, occurrence=0):
@@ -23,6 +24,16 @@ def token(text, name, occurrence=0):
     column = len(prefix.encode('utf-16-le')) // 2
     return {'start': {'line': line, 'character': column},
             'end': {'line': line, 'character': column + len(name)}}
+
+
+def uri_path(uri):
+    # url2pathname maps file:///D:/x to D:\x on Windows and unquotes.
+    return Path(url2pathname(urlsplit(uri).path))
+
+
+def pipe_buf(fd):
+    # Windows has no fpathconf. Python creates pipes with a 4 KiB buffer.
+    return os.fpathconf(fd, 'PC_PIPE_BUF') if hasattr(os, 'fpathconf') else 4096
 
 
 def contains(span, position):
@@ -806,7 +817,7 @@ class LanguageServer(unittest.TestCase):
         self.assertTrue(target.scheme, uri)
         self.assertNotEqual(uri, main.as_uri())
         if target.scheme == 'file':
-            text = Path(unquote(target.path)).read_text()
+            text = uri_path(uri).read_text()
         else:
             self.assertIn('string', unquote(uri))
             text = (Path(__file__).resolve().parents[1] / 'src/string.fl').read_text()
@@ -855,8 +866,8 @@ class LanguageServer(unittest.TestCase):
         ]:
             with self.subTest(definition=word):
                 uri, span = self.definition(main, token(source, word))
-                target = Path(unquote(urlsplit(uri).path))
-                self.assertTrue(str(target).endswith(suffix), uri)
+                target = uri_path(uri)
+                self.assertTrue(target.as_posix().endswith(suffix), uri)
                 self.assertTrue(target.is_file(), target)
                 text = target.read_text()
                 decl = token(text, decl_prefix)
@@ -913,13 +924,14 @@ class LanguageServer(unittest.TestCase):
         defn = self.request('textDocument/definition', textDocument=doc, position=order_pos)
         self.assertIsNotNone(defn)
         item = defn[0] if isinstance(defn, list) else defn
-        target = Path(unquote(urlsplit(item.get('uri', item.get('targetUri'))).path))
-        self.assertTrue(str(target).endswith('order.fl'), item)
+        target = uri_path(item.get('uri', item.get('targetUri')))
+        self.assertTrue(target.as_posix().endswith('order.fl'), item)
         self.assertTrue(target.is_file(), target)
 
     def test_c_definition(self):
-        # Only this test allows the importer to invoke Clang.
-        (self.root / 'clang').symlink_to(shutil.which('clang'))
+        # Only this test allows the importer to invoke Clang. Windows searches
+        # PATH for clang.exe.
+        (self.root / ('clang.exe' if os.name == 'nt' else 'clang')).symlink_to(shutil.which('clang'))
         (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
         (self.project / 'api.h').write_text('#include "nested.h"\n')
         header = self.project / 'nested.h'
@@ -944,7 +956,7 @@ class LanguageServer(unittest.TestCase):
             'textDocument': {'uri': uri, 'version': 2},
             'contentChanges': [{'text': 'pub fn main() -> Int { 42 }'}]})
         fd = self.server.stdin.fileno()
-        self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+        self.assertLessEqual(len(data), pipe_buf(fd))
         self.assertEqual(os.write(fd, data), len(data))
         report = next(self.messages('replacement'))['params']
         self.assertEqual((report['uri'], report['version'], report['diagnostics']), (uri, 2, []))
@@ -966,7 +978,7 @@ class LanguageServer(unittest.TestCase):
         def burst(data):
             # One atomic write queues every frame before the first check.
             fd = self.server.stdin.fileno()
-            self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+            self.assertLessEqual(len(data), pipe_buf(fd))
             self.assertEqual(os.write(fd, data), len(data))
 
         def report(path, version, error=False):
@@ -1011,7 +1023,7 @@ class LanguageServer(unittest.TestCase):
             'textDocument': {'uri': main.as_uri(), 'version': 2},
             'contentChanges': [{'text': good}]}) + b'Content-Le'
         fd = self.server.stdin.fileno()
-        self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+        self.assertLessEqual(len(data), pipe_buf(fd))
         self.assertEqual(os.write(fd, data), len(data))
         self.diagnostics(main, 2)
         self.server.stdin.close()

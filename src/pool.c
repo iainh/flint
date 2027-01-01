@@ -7,7 +7,6 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 
 // DESIGN §§17–18: the parent's job remains live through every nested join.
 // Follow that logical ancestry, not the stack of a thread helping a waiter.
