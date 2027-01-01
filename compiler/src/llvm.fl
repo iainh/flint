@@ -24,7 +24,7 @@ type Job { Job(String, String, List(Local), List(core.Param), core.Expr) }
 // literal can appear mid-block and incremental builds deduplicate them.
 // Separate local and global IDs. An extra SSA instruction must not rename
 // every later literal and lifted function in unrelated ThinLTO partitions.
-type Gen { Gen(Int, Int, List(String), List(String), List(Job), Dict(String, String), String) }
+type Gen { Gen(Int, Int, writer.Writer, List(String), List(Job), Dict(String, String), String) }
 type Value { Value(Gen, String) }
 type Args { Args(Gen, List(String)) }
 type Projection { Borrowed(Local) Suffix(String, String, Int) }
@@ -60,7 +60,7 @@ fn define(env: Dict(String, Local), local: Local) -> Dict(String, Local) {
 }
 
 fn line(g: Gen, text: String) -> Gen {
-  case g { Gen(i, n, code, data, jobs, decls, err) -> Gen(i, n, [text, ..code], data, jobs, decls, err) }
+  case g { Gen(i, n, code, data, jobs, decls, err) -> Gen(i, n, write(code, text), data, jobs, decls, err) }
 }
 
 fn global(g: Gen, text: String) -> Gen {
@@ -81,7 +81,10 @@ fn fresh(g: Gen, prefix: String) -> Value {
 }
 
 fn assign(g: Gen, rhs: String) -> Value {
-  case fresh(g, "%v") { Value(out, v) -> Value(line(out, join([v, " = ", rhs])), v) }
+  let Gen(i, n, code, data, jobs, decls, err) = g
+  let v = "%v" <> num(i)
+  let out = code |> writer.write(v) |> writer.write(" = ") |> write(rhs)
+  Value(Gen(i + 1, n, out, data, jobs, decls, err), v)
 }
 
 fn call(g: Gen, callee: String, args: List(String)) -> Value {
@@ -89,7 +92,11 @@ fn call(g: Gen, callee: String, args: List(String)) -> Value {
     "@fl_str_eq" | "@fl_str_eq_borrow" | "@fl_prefix_borrow" | "@fl_array_get_tag" | "@fl_array_get_tag_borrow" -> ", !range !9"
     _ -> ""
   }
-  assign(g, join(["call i64 ", callee, "(", comma(args, word), ")", bounds]))
+  let Gen(i, n, code, data, jobs, decls, err) = g
+  let v = "%v" <> num(i)
+  let out = code |> writer.write(v) |> writer.write(" = call i64 ") |> writer.write(callee)
+    |> writer.write("(") |> write_comma(args, word) |> writer.write(")") |> write(bounds)
+  Value(Gen(i + 1, n, out, data, jobs, decls, err), v)
 }
 
 fn drop(g: Gen, t: core.Ty, v: String) -> Gen {
@@ -1127,7 +1134,7 @@ fn runtime() -> List(String) {
 }
 
 fn initial(next: Int, data: List(String)) -> Gen {
-  Gen(0, next, [], data, [], dict.insert(dict.new(), "fl_str_eq", "fl_str_eq"), "")
+  Gen(0, next, writer.new(), data, [], dict.insert(dict.new(), "fl_str_eq", "fl_str_eq"), "")
 }
 
 fn source_path(name: String) -> String {
@@ -1170,7 +1177,7 @@ pub fn emit(input: List(core.Fun)) -> Result(String, String) {
     Gen(_, _, code, data, _, _, "") -> {
       // Otherwise Clang embeds the random staging path in every module hash.
       let prefix = list.fold(data, write(writer.new(), "source_filename = \"flint\""), write)
-      Ok(writer.finish(list.fold(list.reverse(code), prefix, write)))
+      Ok(writer.finish(prefix) <> writer.finish(code))
     }
     Gen(_, _, _, _, _, _, e) -> Error(e)
   }
@@ -1263,7 +1270,7 @@ fn fragment(saved: Dict(String, Fragment), key: String, name: String, slot: Int,
         Gen(_, next, code, data, [], _, "") -> case next - base <= 4294967296 {
           True -> {
             // Fragment assembly supplies the final newline, including on cache hits.
-            let body = string.join(list.reverse(code), "\n")
+            let body = string.drop_end(writer.finish(code), 1)
             Ok(Fragment(key, body, data, [name, ..lifted_names(name, body)]))
           }
           False -> Error("LLVM fragment exceeds global ID range")
