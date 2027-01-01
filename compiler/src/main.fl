@@ -556,7 +556,7 @@ fn dispatch(command: String, flags: List(String)) -> Int {
   let plain = cli.defaults()
   let compact = cli.Options(..plain, format: diagnostics.Compact)
   case command, flags {
-    "version", [] -> { io.println("flint 0.23.1") 0 }
+    "version", [] -> { io.println("flint 0.24.0") 0 }
     "help", [] -> { io.println(cli.help("")) 0 }
     _, ["--help"] -> { io.println(cli.help(command)) 0 }
     "new", _ | "init", _ -> projects.run(command, flags)
