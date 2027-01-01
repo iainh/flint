@@ -57,7 +57,7 @@ pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, f
           False -> lint_actions(fixes, uri, text, start, end, "missing_annotation", pipeline.convert(uri, text, selection, start, end, quick))
         }
       }
-      let all = case wants(only, "source.fixAll") { True -> fix_all(version, enabled, uri, text, rewrites) False -> rewrites }
+      let all = case wants(only, "source.fixAll.flint") { True -> fix_all(version, enabled, uri, text, rewrites) False -> rewrites }
       case case start < end { True -> wants(only, "refactor.extract") False -> False } {
         False -> lsp_query.array(all)
         True -> lsp_query.array(list.fold(extract.collect(files, uri, file, text, selection), all, fn(xs, x) { [x, ..xs] }))

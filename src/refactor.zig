@@ -48,7 +48,7 @@ pub fn collect(a: A, idx: *nav.Index, file: *nav.File, range: nav.Range, only: ?
         if (start < end) try pipeline(a, file, range, start, end, &out);
     }
     if (start < end and wants(only, "refactor.extract")) try @import("extract.zig").collect(a, idx, file, range, &out);
-    if (wants(only, "source.fixAll")) try fixAll(a, file, fixes, &out);
+    if (wants(only, "source.fixAll.flint")) try fixAll(a, file, fixes, &out);
     return out.items;
 }
 

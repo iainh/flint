@@ -1238,10 +1238,10 @@ class LanguageServer(unittest.TestCase):
         self.assertEqual(fixed, expected)
 
         # Fix all applies what the policy enables, as `lint --fix` does.
-        def fix_all():
+        def fix_all(kind='source.fixAll'):
             result = self.request('textDocument/codeAction', textDocument={'uri': main.as_uri()},
                                   range={'start': at(source, 'fn add'), 'end': at(source, 'fn add')},
-                                  context={'diagnostics': [], 'only': ['source.fixAll']})
+                                  context={'diagnostics': [], 'only': [kind]})
             self.assertEqual([(a['title'], a['kind']) for a in result], [('Apply safe lint fixes', 'source.fixAll.flint')])
             edit = result[0]['edit']
             self.assertEqual(edit['documentChanges'][0]['textDocument']['version'], 2)
@@ -1251,7 +1251,7 @@ class LanguageServer(unittest.TestCase):
         manifest = self.project / 'flint.toml'
         self.open(manifest, 1, 'name = "probe"\n[lint]\nmissing_annotation = "warn"\n')
         self.assertIn('missing_annotation', [d['code'] for d in self.lint_report(main, 2)])
-        self.assertEqual(fix_all(), expected)
+        self.assertEqual(fix_all('source.fixAll.flint'), expected)
         self.send('textDocument/didClose', {'textDocument': {'uri': manifest.as_uri()}})
         self.assertNotIn('missing_annotation', [d['code'] for d in self.lint_report(main, 2)])
         self.assertEqual(fix_all(), default_fixed)
