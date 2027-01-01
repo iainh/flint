@@ -301,14 +301,15 @@ pub const Session = struct {
         // fewer captures or effects than the public contract permits.
         // Imported C signatures and library permit policy are not determined
         // by the source graph. Keep those requests on the full path.
-        const incremental = self.editor and self.cache_checks and !self.library and libs.len == 0 and self.lint == null;
-        const reuse = if (incremental) try self.frontend.unchanged(a, bindings.modules, snapshot.files) else null;
+        const incremental = self.editor and self.cache_checks and !self.library and libs.len == 0;
+        // Lint reuses a module's facts only from a generation that collected them.
+        const reuse = if (incremental and (self.lint == null or self.frontend.linted)) try self.frontend.unchanged(a, bindings.modules, snapshot.files) else null;
         if (bindings.tasks) try @import("task_rights.zig").check(a, d, bindings.modules);
         if (!self.library) try @import("contracts.zig").checkChanged(a, d, bindings.modules, null, reuse);
         try self.checkpoint();
         timer.next(&report.specialize_ns);
         const modules = if (incremental)
-            try self.frontend.lowerChanged(a, d, bindings.modules, snapshot.files, reuse)
+            try self.frontend.lowerChanged(a, d, bindings.modules, snapshot.files, reuse, if (self.lint) |l| &l.facts else null)
         else if (self.lint) |l|
             try specialize.lowerLint(a, d, bindings.modules, &l.facts)
         else
