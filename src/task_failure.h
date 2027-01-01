@@ -31,7 +31,7 @@ FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word a, Word b, Word *o
 static inline Word fl_task_failure(Word cause, Word detail) {
     Word primary = cause == FL_TASK_LAUNCH_FAILED || cause == FL_TASK_WAIT_CAPACITY_FULL
                        ? fl_make(cause, 0, 0, NULL)
-                       : fl_make(cause, 1, 0, &detail);
+                       : fl_make(cause, 1, cause == FL_TASK_SUPERVISOR_ESCALATED, &detail);
     Word some = fl_make(0, 1, 1, &primary);
     return fl_make(0, 2, 3, (Word[]){some, fl_make(0, 0, 0, NULL)});
 }

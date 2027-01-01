@@ -194,6 +194,12 @@ int main(void) {
     assert(value == array && fl_array_data(value, &len)[0] == 19 && len == 1);
     exclusive(value);
 
+    // TaskSupervisorEscalated owns a String. Use an array as a managed
+    // witness so we can check exclusivity after the failure is dropped.
+    Word escalation = fl_task_failure(FL_TASK_SUPERVISOR_ESCALATED, fl_copy(value));
+    fl_drop(escalation);
+    exclusive(value);
+
     FlInvokeStatus status = fl_task_scope_run(capture(fl_copy(value)), stops, 1, &result);
     failed(status, result, FL_TASK_CHILD_RUNTIME_FAILED, 1);
     exclusive(value);
