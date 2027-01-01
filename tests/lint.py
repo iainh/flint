@@ -139,6 +139,12 @@ fn handled() -> Result(Int, Nil) {
   parse(int.to_string(n))
 }
 
+fn after_use() -> Result(Int, Nil) {
+  use n <- result_try(parse("1"))
+  parse("2")
+  Ok(n)
+}
+
 fn result_try(r: Result(a, e), next: fn(a) -> Result(b, e)) -> Result(b, e) {
   case r { Ok(x) -> next(x) Error(e) -> Error(e) }
 }
@@ -146,14 +152,15 @@ fn result_try(r: Result(a, e), next: fn(a) -> Result(b, e)) -> Result(b, e) {
 pub fn main() -> Nil {
   let _ = loose()
   let _ = handled()
+  let _ = after_use()
   Nil
 }
 ''')
         found = self.lint(root)
         self.assertEqual([(f['code'], f['line']) for f in found],
-                         [('discarded_result', n) for n in (9, 10, 11, 14, 18, 22)])
+                         [('discarded_result', n) for n in (9, 10, 11, 14, 18, 22, 38)])
         self.assertEqual([self.text_of(root, f) for f in found],
-                         ['parse("1")', '"2" |> parse', '"3"', 'parse("4")', 'parse(x)', 'parse(6)'])
+                         ['parse("1")', '"2" |> parse', '"3"', 'parse("4")', 'parse(x)', 'parse(6)', 'parse("2")'])
         self.assertEqual(found[2]['length'], 3)
 
     def test_discarded_update(self):
@@ -364,21 +371,27 @@ fn name(c: Colour) -> Int { case c { Red -> 1 _ -> 2 } }
 
 fn noisy() -> Result(Int, Nil) { Ok(1) }
 
+fn same(x) -> Int { x }
+
 pub fn main() -> Int {
   noisy()
-  name(Green)
+  name(Green) + same(1)
 }
 ''', manifest=manifest)
         sources = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob('*.fl')}
-        self.run_cli(FLINT, root, 'check', status=0)
-        found = self.lint(root)
-        self.assertEqual([(f['code'], f['severity']) for f in found], [('wildcard_variant', 'warning'), ('discarded_result', 'warning')])
-        # Rules after groups, then the command line in argument order.
-        found = self.lint(root, '--deny', 'pedantic', '--allow', 'wildcard_variant', status=0)
+        for name, compiler in compilers():
+            p = self.run_cli(compiler, root, 'check', status=0)
+            self.assertEqual(p.stderr, '', name)
+        # The rule setting wins over its group, whatever their order in the file.
+        found = self.lint(root, status=1)
+        self.assertEqual([(f['code'], f['severity']) for f in found],
+                         [('wildcard_variant', 'warning'), ('missing_annotation', 'error'), ('discarded_result', 'warning')])
+        # Then the command line in argument order.
+        found = self.lint(root, '--deny', 'pedantic', '--allow', 'wildcard_variant', '--allow', 'missing_annotation', status=0)
         self.assertEqual([f['code'] for f in found], ['discarded_result'])
         (root / 'flint.toml').write_text('name = "probe"\n')
         pedantic = self.lint(root, '--warn', 'pedantic')
-        self.assertEqual(sorted({f['code'] for f in pedantic}), ['discarded_result', 'unused_import', 'wildcard_variant'])
+        self.assertEqual(sorted({f['code'] for f in pedantic}), ['discarded_result', 'missing_annotation', 'unused_import', 'wildcard_variant'])
         denied = self.lint(root, '--deny', 'warnings', status=1)
         self.assertEqual([(f['code'], f['severity']) for f in denied], [('unused_import', 'error'), ('discarded_result', 'error')])
         both = self.lint(root, '--warn', 'pedantic', '--deny', 'warnings', status=1)
@@ -419,6 +432,33 @@ pub fn main() -> Int { b.x() }
             p = self.run_cli(compiler, root, 'lint', '--fix', status=1)
             self.assertIn('no files were changed', p.stderr, name)
             self.assertIn('import flint/string', (root / 'src/main.fl').read_text())
+
+    def test_once_and_cached(self):
+        root = self.project('''import flint/int
+
+fn parse(text: String) -> Result(Int, Nil) { int.parse(text) }
+
+fn keep(x) {
+  parse("1")
+  x
+}
+
+pub fn main() -> Int {
+  let _ = keep("a")
+  let _ = keep([True])
+  keep(1)
+}
+''')
+        # Three specializations of keep, one source occurrence.
+        fresh = self.codes(root)
+        self.assertEqual(fresh, [('discarded_result', 6, 3)])
+        self.assertFalse((root / 'build').exists())
+        # A build cache from either compiler changes neither findings nor the cache.
+        for name, compiler in compilers():
+            self.run_cli(compiler, root, 'build', status=0)
+            before = {p: p.stat().st_mtime_ns for p in (root / 'build').rglob('*')}
+            self.assertEqual(self.codes(root), fresh, name)
+            self.assertEqual(before, {p: p.stat().st_mtime_ns for p in (root / 'build').rglob('*')}, name)
 
     def test_library(self):
         for name, compiler in compilers():

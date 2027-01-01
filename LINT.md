@@ -130,4 +130,4 @@ Keys name a group, a rule ID or `warnings`. Values are `"allow"`, `"warn"` or `"
 
 ## Use lint in an editor
 
-Both language servers publish the same IDs, ranges and levels as `flint lint`, using the unsaved buffers and manifest. Lint diagnostics have the source `flint lint`. **Remove unused import** in `flint lsp` applies the same edit as `flint lint --fix`.
+Both language servers publish the same IDs, ranges and levels as `flint lint`, using the unsaved buffers and manifest. Lint diagnostics have the source `flint lint`. **Remove unused import** in `flint lsp` applies the same edit as `flint lint --fix`. On large projects, lint makes each editor check two to four times slower; see the [lint results](bench/lint.md) for timings and findings on the compiler and examples.

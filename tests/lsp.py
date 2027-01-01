@@ -1167,6 +1167,8 @@ class LanguageServer(unittest.TestCase):
         dep = self.src / 'helper.fl'
         manifest = self.project / 'flint.toml'
         dep.write_text('pub fn value() -> Int { 1 }\n')
+        other = self.src / 'other.fl'
+        other.write_text('fn noisy() -> Result(Int, Nil) { Ok(1) }\npub fn run() -> Int {\n  noisy()\n  1\n}\n')
         source = ('import flint/string\nimport helper\n'
                   'fn parse(s: String) -> Result(Int, Nil) { Ok(1) }\n'
                   'pub fn main() -> Int { let s = "🙂é" parse(s) helper.value() }\n')
@@ -1180,11 +1182,21 @@ class LanguageServer(unittest.TestCase):
         self.assertEqual(items[1]['range'], {'start': {'line': 3, 'character': start},
                                              'end': {'line': 3, 'character': start + len('parse(s)')}})
         self.assertIn('Ok(value)', items[1]['message'])
-        # Unsaved edits clear the warning; an older revision never republishes.
+        # Unsaved edits clear the warning. A superseded revision never
+        # publishes after the newer one, and unchanged modules keep theirs.
         fixed = source.replace('import flint/string\n', '').replace('parse(s) ', 'let _ = parse(s) ')
         self.change(main, 2, source.replace('parse(s) ', ''))
         self.change(main, 3, fixed)
         self.assertEqual(self.lint_report(main, 3), [])
+        self.send('textDocument/hover', {'textDocument': {'uri': main.as_uri()}, 'position': {'line': 0, 'character': 0}}, 9)
+        for message in self.messages('hover after v3'):
+            if message.get('id') == 9:
+                break
+            params = message.get('params', {})
+            if message.get('method') == 'textDocument/publishDiagnostics' and params['uri'] == main.as_uri():
+                self.assertEqual(params.get('version'), 3, message)
+            if message.get('method') == 'textDocument/publishDiagnostics' and params['uri'] == other.as_uri():
+                self.assertEqual([d['code'] for d in params['diagnostics']], ['discarded_result'])
         self.assertFalse(main.exists())
         # A dependency's unsaved signature change affects its callers.
         self.open(dep, 1, 'pub fn value() -> Result(Int, Nil) { Ok(1) }\n')
