@@ -1,6 +1,6 @@
 # Flint
 
-Flint runs on x86-64 and ARM64 Linux with glibc. On both architectures, development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the whole program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
+Flint runs on x86-64 and ARM64 Linux with glibc. A native [Windows port](#bootstrap-flint-on-windows) is awaiting its first native validation run. On both architectures, development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the whole program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
 
 New to Flint? Follow [Writing Flint](WRITING_FLINT.md) to build a command-line program that converts minutes to hours and minutes.
 
@@ -514,6 +514,24 @@ To build from a source checkout, run `zig build -Doptimize=fast`, then `(cd comp
 Run `compiler/build/front` from a project directory. The default is `--parallel`. Set `FLINT_WORKERS` to limit CPU workers or use `--serial` to bypass the worker pool. Both report the first parse error in path order.
 
 The parser reads tokens on demand from a snapshot of each file. It can reject a malformed declaration without scanning the rest of the file. Valid projects still need memory for their syntax trees. See [how Flint compares with Zig](bench/frontend.md).
+
+## Bootstrap Flint on Windows
+
+Flint's Windows port targets `x86_64-windows-msvc` on Windows 10 and 11 through `front` alone, installed as `flint.exe`. It needs no Zig: Windows builds use Clang, `lld-link`, `llvm-lib` and `llvm-nm` from [LLVM for Windows](https://github.com/llvm/llvm-project/releases), plus the Windows SDK from Visual Studio Build Tools. **The port has not yet passed the native [Windows workflow](.github/workflows/windows.yml)**. The [roadmap](ROADMAP.md) marks each part done only once it has.
+
+Emit the compiler's LLVM on Linux with `(cd compiler && ./build/front --llvm) > front.ll`, then copy `front.ll` to a checkout on Windows. In PowerShell at the repository root, package the runtime and link stage 1:
+
+```powershell
+pwsh compiler/build-runtime.ps1
+clang --target=x86_64-pc-windows-msvc -O2 -fuse-ld=lld "-Wl,/OPT:REF" "-Wl,/STACK:8388608" -Wno-override-module front.ll build/front-runtime.lib -lbcrypt -lshell32 -o compiler/build/flint.exe
+cd compiler
+./build/flint.exe --build
+./build/front.exe --build
+```
+
+The last two commands build stages 2 and 3 natively. Each `--llvm` output should match `front.ll` byte for byte. The project commands work as on Linux. `build` publishes `build/<name>.exe`, and `run` starts the program while holding the build lock. If a program is still running, Flint renames its locked executable to `.flint-old-*` and replaces it. `clean` removes these leftovers. `build --lib --header` produces `<name>.dll`, its import library `<name>.dll.lib` and a header, with no static archive. The DLL exports only the generated API.
+
+Build caches are off on Windows, so every build starts from source. Pass `CPPFLAGS` and `LDFLAGS` to locate C libraries, for example from vcpkg. Flint finds tools such as `pkg-config` by searching `PATH` for `.exe` files, so a `.bat` wrapper won't work. `examples/clock/build.ps1` replaces the Makefile, and `examples/lookup` uses Winsock2. Run `python tests/windows.py compiler/build/front.exe` for the project command checks. Add `--examples` to also run `directory`, `lookup`, `clock` and `tiles`. `python tests/bootstrap.py --windows compiler/build/front.exe` runs the conformance suite with the one native compiler.
 
 ## Validate the compiler
 

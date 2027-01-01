@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -11,6 +12,7 @@ import tempfile
 from arm64 import RUNNER, TARGET
 
 TOUR = Path(__file__).with_name('tour')
+EXE = '.exe' if os.name == 'nt' else ''
 
 
 def build_flags(args):
@@ -25,7 +27,7 @@ def build_flags(args):
 def binary_command(args, root):
     if args.arm64:
         return [*RUNNER, root / 'build' / TARGET / 'release' / 'probe']
-    return [root / 'build/probe']
+    return [root / ('build/probe' + EXE)]
 
 
 # Keep each example independent. A parser error must not hide later cases.

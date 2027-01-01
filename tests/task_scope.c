@@ -7,7 +7,7 @@
 #endif
 #include <assert.h>
 #include <stdlib.h>
-#include <unistd.h>
+#include "compat.h"
 
 Word fl_task_scope_run(Word body, Word (*invoke)(Word, Word));
 Word fl_task_start_run(Word owner, Word work, Word (*invoke)(Word), Word managed);

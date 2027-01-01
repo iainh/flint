@@ -298,7 +298,7 @@ fn project(files: List(source.Source), manifest: String, mode: String, start: In
             build_cache.Disabled -> False
             _ -> projects.publish(fn() {
               case build_cache.hit(cache) && snapshot() == Ok(Revision(manifest, files)) {
-                True -> case run_args { Ok(args) -> process.exec("build/" <> name, args) _ -> Ok(Nil) }
+                True -> case run_args { Ok(args) -> process.exec("build/" <> link.binary(name), args) _ -> Ok(Nil) }
                 False -> Error("cache miss")
               }
             }) == Ok(Nil)
@@ -385,7 +385,7 @@ fn run(mode: String, options: cli.Options, argv: List(String)) -> Int {
   // src/project.zig readManifest applies the exclusive limit before parsing.
   case fs.read_limit("flint.toml", 1024 * 1024) {
     Error("StreamTooLong") -> { io.println_error("StreamTooLong") 1 }
-    Error("No such file or directory") -> { io.println_error("flint.toml not found. Run 'flint init' to create a project.") 1 }
+    Error("FileNotFound") -> { io.println_error("flint.toml not found. Run 'flint init' to create a project.") 1 }
     Error(e) -> { io.println_error(string.append("flint.toml: ", e)) 1 }
     Ok(data) -> case manifest_string(data) {
       Error(_) -> { print_error("flint.toml:1:1: invalid UTF-8", [], [], "", options) 1 }
@@ -440,8 +440,8 @@ fn watch(options: cli.Options, previous: Result(Revision, String), cache: editor
           Ok(config) -> {
             let resolve.Manifest(name, libs) = config
             let required = case options.lib {
-              True -> ["lib" <> name <> ".a", "lib" <> name <> ".so", ..case options.header { True -> [name <> ".h"] False -> [] }]
-              False -> [name]
+              True -> link.library_files(name, options.header)
+              False -> [link.binary(name)]
             }
             let missing = case fs.entries("build") {
               Ok(paths) -> !list.all(required, fn(path) { list.contains(paths, path) })

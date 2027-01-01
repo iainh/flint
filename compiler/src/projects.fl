@@ -9,6 +9,8 @@ import flint/result
 import flint/string
 import resolve
 
+fn windows() -> Bool { string.ends_with(process.host_target(), "-windows-msvc") }
+
 fn opened(file: Result(Int, String), @noescape work: @native_only fn(Int) -> Result(Nil, String)) -> Result(Nil, String) {
   use fd <- result.try(file)
   let outcome = work(fd)
@@ -28,9 +30,10 @@ fn mkdir(parent: Int, name: String, exclusive: Bool) -> Result(Nil, String) {
 }
 
 // Linux AT_FDCWD. Reserve the leaf with one exclusive mkdir for new.
+// A root ("/", "C:/" or "//server/share/") is its own dirname.
 fn directories(dest: String, exclusive: Bool) -> Result(Nil, String) {
   let parent = path.dirname(dest)
-  use _ <- result.try(case parent == dest || parent == "." || parent == "/" {
+  use _ <- result.try(case parent == dest || parent == "." || path.dirname(parent) == parent {
     True -> Ok(Nil)
     False -> directories(parent, False)
   })
@@ -85,7 +88,7 @@ fn ignore_build(parent: Int) -> Result(Nil, String) {
 
 fn inside_repo(dir: String) -> Result(Bool, String) {
   use marker <- result.try(fs.kind_at(-100, path.join(dir, ".git")))
-  case marker == 0 && dir != "/" { True -> inside_repo(path.dirname(dir)) False -> Ok(marker != 0) }
+  case marker == 0 && path.dirname(dir) != dir { True -> inside_repo(path.dirname(dir)) False -> Ok(marker != 0) }
 }
 
 fn git(parent: Int, vcs: String) -> Result(Nil, String) {
@@ -99,20 +102,33 @@ fn git(parent: Int, vcs: String) -> Result(Nil, String) {
     True -> Ok(Nil)
     False -> {
       // The child cannot inherit a CLOEXEC descriptor. Resolve the pinned
-      // directory via our process, not the possibly replaced project path.
-      let dir = fs.descriptor_path(parent)
+      // directory's current path through our process.
+      use dir <- result.try(fs.absolute_dir(parent))
       case process.run("git", ["-C", dir, "init", "--quiet"]) {
         Ok(process.Output(0, _, _)) -> Ok(Nil)
-        Error("No such file or directory") -> Error("Git was not found. Install Git or retry with 'flint init --vcs none' in this directory.")
+        Error("FileNotFound") -> Error("Git was not found. Install Git or retry with 'flint init --vcs none' in this directory.")
         _ -> Error("Git initialization failed. Retry with 'flint init' after correcting the Git configuration.")
       }
     }
   }
 }
 
+fn root(dir: String) -> String {
+  let parent = path.dirname(dir)
+  case parent == dir { True -> dir False -> root(parent) }
+}
+
+// path.join keeps an absolute right operand: "/x", "C:/x" or "//srv/x".
 fn inferred(dest: String) -> Result(String, String) {
-  use base <- result.try(case string.starts_with(dest, "/") { True -> Ok("/") False -> fs.absolute_dir(-100) })
-  let full = list.fold(string.split(dest, "/"), base, fn(dir, component) {
+  let dest = case windows() { True -> string.replace(dest, "\\", "/") False -> dest }
+  let absolute = path.join(".", dest) == dest
+  use start <- result.try(case absolute { True -> Ok(dest) False -> fs.absolute_dir(-100) })
+  let base = root(start)
+  let rest = case absolute {
+    True -> result.unwrap(string.byte_slice(dest, string.byte_length(base), string.byte_length(dest) - string.byte_length(base)), "")
+    False -> dest
+  }
+  let full = list.fold(string.split(rest, "/"), case absolute { True -> base False -> start }, fn(dir, component) {
     case component { "" | "." -> dir ".." -> path.dirname(dir) _ -> path.join(dir, component) }
   })
   Ok(path.basename(full))
@@ -197,6 +213,25 @@ fn remove(dir: Int, name: String, prefix: String) -> Result(Nil, String) {
   fs.remove_matching(dir, name, bytes.from_string(prefix))
 }
 
+// PE images start with "MZ". COFF objects start with the little-endian
+// IMAGE_FILE_MACHINE_AMD64 (0x8664), which a UTF-8 String cannot spell.
+fn coff(dir: Int, name: String) -> Result(Nil, String) {
+  case bytes.from_list([100, 134]) { Ok(magic) -> fs.remove_matching(dir, name, magic) Error(_) -> Ok(Nil) }
+}
+
+// fs_win.c moves a running executable aside before replacing it. Remove
+// the images no process still maps; Windows refuses the others.
+fn old_images(build: Int) -> Result(Nil, String) {
+  use dir <- result.try(fs.absolute_dir(build))
+  use names <- result.try(fs.entries(dir))
+  list.try_each(names, fn(name) {
+    case string.starts_with(name, ".flint-old-") {
+      True -> { remove(build, name, "MZ") Ok(Nil) }
+      False -> Ok(Nil)
+    }
+  })
+}
+
 fn hex(data: bytes.Bytes, i: Int, first: Int) -> Bool {
   let c = bytes.get_or(data, i, -1)
   c == -1 || (((c >= 48 && c <= 57) || (c >= first && c < first + 6)) && hex(data, i + 1, first))
@@ -222,14 +257,24 @@ fn cache_entry(cache: Int, name: String) -> Result(Nil, String) {
 
 fn clean_cache(build: Int) -> Result(Nil, String) {
   use cache <- child(build, ".flint-cache")
-  use entries <- result.try(fs.entries(fs.descriptor_path(cache)))
+  use dir <- result.try(fs.absolute_dir(cache))
+  use entries <- result.try(fs.entries(dir))
   use _ <- result.try(list.try_fold(entries, Nil, fn(_, name) { cache_entry(cache, name) }))
   fs.remove_empty_at(build, ".flint-cache")
 }
 
 fn executable(dir: Int, name: String) -> Result(Nil, String) {
-  use _ <- result.try(remove(dir, name, "\u{7f}ELF"))
-  remove(dir, "program.o", "\u{7f}ELF")
+  case windows() {
+    True -> {
+      use _ <- result.try(remove(dir, name <> ".exe", "MZ"))
+      use _ <- result.try(remove(dir, name <> ".pdb", "Microsoft C/C++ MSF 7.00\r\n"))
+      coff(dir, "program.obj")
+    }
+    False -> {
+      use _ <- result.try(remove(dir, name, "\u{7f}ELF"))
+      remove(dir, "program.o", "\u{7f}ELF")
+    }
+  }
 }
 
 fn cross(base: Int, name: String) -> Result(Nil, String) {
@@ -241,8 +286,17 @@ fn cross(base: Int, name: String) -> Result(Nil, String) {
 fn published(build: Int, name: String) -> Result(Nil, String) {
   use _ <- result.try(clean_cache(build))
   use _ <- result.try(executable(build, name))
-  use _ <- result.try(remove(build, "lib" <> name <> ".a", "!<arch>\n"))
-  use _ <- result.try(remove(build, "lib" <> name <> ".so", "\u{7f}ELF"))
+  use _ <- result.try(case windows() {
+    True -> {
+      use _ <- result.try(old_images(build))
+      use _ <- result.try(remove(build, name <> ".dll", "MZ"))
+      remove(build, name <> ".dll.lib", "!<arch>\n")
+    }
+    False -> {
+      use _ <- result.try(remove(build, "lib" <> name <> ".a", "!<arch>\n"))
+      remove(build, "lib" <> name <> ".so", "\u{7f}ELF")
+    }
+  })
   use _ <- result.try(remove(build, name <> ".h", "#pragma once\n#include <stdint.h>\n\n"))
   case name {
     "aarch64-linux-musl" -> child(build, ".targets", fn(base) { cross(base, name) })

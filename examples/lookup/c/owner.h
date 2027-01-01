@@ -1,6 +1,7 @@
 #ifndef LOOKUP_C_OWNER_H
 #define LOOKUP_C_OWNER_H
 
+#include "platform.h"
 #include <stdint.h>
 
 typedef struct FlOwner FlOwner;
@@ -10,9 +11,9 @@ typedef struct {
     char *text; // Caller frees on success, NULL otherwise.
 } FlReply;
 
-// Borrow a nonblocking eventfd through free. Drain replies after each wake.
+// Borrow the reactor wake socket through free (see fl_wake). Drain replies after each wake.
 // Free with no concurrent callers. It opens the gate and joins the owner.
-FlOwner *fl_owner_new(int wake_fd, unsigned capacity);
+FlOwner *fl_owner_new(FlSocket wake_fd, unsigned capacity);
 void fl_owner_free(FlOwner *owner);
 
 // Use distinct outstanding tokens. 1 accepted, 0 full, -1 failure.

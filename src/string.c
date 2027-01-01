@@ -13,6 +13,20 @@ enum {
 };
 #include "grapheme_data.h"
 
+#ifdef _WIN32
+// The Microsoft C runtime has no memmem. Scan with memchr for each first
+// byte; an empty needle matches at the start, as in glibc and musl.
+static void *memmem(const void *haystack, size_t len, const void *needle, size_t n) {
+    const char *s = haystack, *end = s + len;
+    if (!n) return (void *)s;
+    while (n <= (size_t)(end - s) && (s = memchr(s, *(const char *)needle, (size_t)(end - s) - n + 1))) {
+        if (!memcmp(s, needle, n)) return (void *)s;
+        s++;
+    }
+    return NULL;
+}
+#endif
+
 static uint32_t scalar(const unsigned char *bytes, Word *offset) {
     // String is already valid UTF-8. Decode as in fl_bytes_decode, without
     // validating or allocating a Result per scalar.

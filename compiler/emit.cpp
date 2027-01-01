@@ -10,6 +10,13 @@
 #include <cstdio>
 #include <cstring>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#ifndef S_ISREG
+#define S_ISREG(mode) (((mode) & _S_IFMT) == _S_IFREG)
+#endif
+#endif
 
 // Report an LLVM failure and release its message, which may be null.
 static int fail(const char *what, char *&message) {
@@ -41,8 +48,14 @@ int main(int argc, char **argv) {
     if (LLVMGetTargetFromTriple(triple, &target, &message)) return fail(triple, message);
     // Match Clang's baseline CPU, never the build machine's extensions.
     const char *cpu = std::strncmp(triple, "x86_64", 6) == 0 ? "x86-64" : "generic";
+    // COFF has no PIC model: Clang uses the default (static) model there.
+#ifdef _WIN32
+    const auto reloc = LLVMRelocDefault;
+#else
+    const auto reloc = LLVMRelocPIC;
+#endif
     auto machine = LLVMCreateTargetMachine(target, triple, cpu, "", LLVMCodeGenLevelDefault,
-                                           LLVMRelocPIC, LLVMCodeModelDefault);
+                                           reloc, LLVMCodeModelDefault);
     if (!machine) {
         std::fprintf(stderr, "flint-llvm: cannot create a target machine for %s\n", triple);
         return 1;
@@ -70,6 +83,10 @@ int main(int argc, char **argv) {
         return fail("code generation failed", message);
 
     const bool piped = std::strcmp(argv[2], "-") == 0;
+#ifdef _WIN32
+    // Text-mode stdout would turn each 0x0A byte of the object into CR LF.
+    if (piped) _setmode(_fileno(stdout), _O_BINARY);
+#endif
     FILE *out = piped ? stdout : std::fopen(argv[2], "wb");
     if (!out) {
         std::fprintf(stderr, "flint-llvm: %s: %s\n", argv[2], std::strerror(errno));

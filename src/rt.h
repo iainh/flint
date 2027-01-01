@@ -1,4 +1,6 @@
+#include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 // SysV AMD64 and AAPCS64: one word per value. A set mask bit marks an owned child.
 // Calls consume managed arguments, except *_borrow, tag, field, string accessors and array_data.
 // object.zig and llvm_backend.zig emit three aligned words for read-only
@@ -24,6 +26,9 @@ Word fl_array_set_or_keep(Word array, Word index, Word value);
 // Borrow the words and their contents. End the borrow before consuming the owner.
 const Word *fl_array_data(Word array, Word *len);
 Word fl_literal(const char *, Word len);
+// POSIX getline(3) on every C library, without the stream lock. Hold
+// flockfile (or _lock_file on Windows) around calls. -1 means EOF or error.
+int64_t fl_getline(char **line, size_t *capacity, FILE *in);
 // Private read buffer for files and pipes. Start zeroed. On error free
 // storage; on success finish consumes it and returns immutable Bytes.
 typedef struct {
@@ -151,7 +156,6 @@ Word fl_fs_rename(Word source, Word destination);
 Word fl_fs_open_dir_at(Word parent, Word path, Word follow);
 Word fl_fs_close(Word fd);
 Word fl_fs_absolute_dir(Word fd);
-Word fl_fs_descriptor_path(Word fd);
 Word fl_fs_mkdir_at(Word parent, Word path);
 Word fl_fs_kind_at(Word parent, Word path);
 Word fl_fs_create_at(Word parent, Word name, Word data);
@@ -170,6 +174,7 @@ Word fl_process_sleep_ms(Word ms);
 Word fl_process_host_target(void);
 Word fl_process_monotonic_ns(void);
 Word fl_process_stderr_color(void);
+Word fl_process_env(Word name);
 Word fl_writer_new(void);
 Word fl_writer_write(Word buffer, Word text);
 Word fl_writer_finish(Word buffer);

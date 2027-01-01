@@ -68,8 +68,8 @@ def main():
         # wrapper when both the object and runtime predate that operation.
         command = ['gcc', '-std=c11', '-O3', '-pthread', '-Isrc', 'bench/frontend_alloc.c',
                    '-ffunction-sections', '-Wl,--gc-sections',
-                   args.object.resolve(), 'src/runtime.c', 'src/bytes.c', 'src/string.c', 'src/fs.c',
-                   'src/bit_array.c', 'src/process.c',
+                   args.object.resolve(), 'src/runtime.c', 'src/bytes.c', 'src/string.c', 'src/fs_posix.c',
+                   'src/bit_array.c', 'src/process_posix.c',
                    'src/path.c', 'src/pool.c', 'src/task_map.c', 'src/task_scope.c', 'src/batch.c',
                    *(f'-Wl,--wrap={key}' for key in ('fl_entry', *ALLOCATORS, *DRIVERS)), '-o', binary]
         subprocess.run(command, cwd=ROOT, check=True)

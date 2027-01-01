@@ -1,17 +1,35 @@
-// See sqlite_shim.h. This file needs only libc, pthreads and libsqlite3.
+// See sqlite_shim.h. This file needs only libc, pthreads (or Win32) and
+// libsqlite3.
 #define _POSIX_C_SOURCE 200809L
 // mkostemp is a GNU and BSD extension (POSIX.1-2024).
 #define _GNU_SOURCE
 #define _DARWIN_C_SOURCE
 #include "sqlite_shim.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <pthread.h>
 #include <sqlite3.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <wchar.h>
+// Slim locks and one-time initialization need no cleanup. Fiber-local
+// storage runs its callback when a thread exits, like a pthread key.
+typedef SRWLOCK shim_mutex;
+#define SHIM_MUTEX_INIT SRWLOCK_INIT
+#define shim_lock AcquireSRWLockExclusive
+#define shim_unlock ReleaseSRWLockExclusive
+#else
+#include <fcntl.h>
+#include <pthread.h>
 #include <unistd.h>
+typedef pthread_mutex_t shim_mutex;
+#define SHIM_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define shim_lock pthread_mutex_lock
+#define shim_unlock pthread_mutex_unlock
+#endif
 
 // Per-thread buffers, freed when their thread exits.
 typedef struct {
@@ -27,8 +45,6 @@ static _Thread_local size_t ints_len, ints_cap;
 static _Thread_local int64_t last_kind, last_handle;
 static _Thread_local int registered;
 
-static pthread_once_t once = PTHREAD_ONCE_INIT;
-static pthread_key_t key;
 static int key_ok;
 
 static void release(void *unused) {
@@ -43,6 +59,30 @@ static void release(void *unused) {
     registered = 0;
 }
 
+#ifdef _WIN32
+static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+static DWORD key;
+
+static void WINAPI release_fiber(void *unused) { release(unused); }
+
+static BOOL CALLBACK make_key(INIT_ONCE *init, void *param, void **context) {
+    (void)init;
+    (void)param;
+    (void)context;
+    key = FlsAlloc(release_fiber);
+    key_ok = key != FLS_OUT_OF_INDEXES;
+    return TRUE;
+}
+
+static void track(void) {
+    if (registered) return;
+    InitOnceExecuteOnce(&once, make_key, NULL, NULL);
+    registered = key_ok && FlsSetValue(key, &registered);
+}
+#else
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static pthread_key_t key;
+
 static void make_key(void) { key_ok = pthread_key_create(&key, release) == 0; }
 
 // Register the thread's destructor before its first allocation. Without a
@@ -52,6 +92,7 @@ static void track(void) {
     pthread_once(&once, make_key);
     registered = key_ok && pthread_setspecific(key, &registered) == 0;
 }
+#endif
 
 static int reserve(Buffer *b, size_t need) {
     if (need <= b->cap) return 1;
@@ -181,13 +222,13 @@ typedef struct {
     int kind;
 } Slot;
 
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static shim_mutex lock = SHIM_MUTEX_INIT;
 static Slot *slots;
 static size_t slot_count;
 
 static int64_t insert(int kind, void *ptr) {
     int64_t id = 0;
-    pthread_mutex_lock(&lock);
+    shim_lock(&lock);
     size_t i = 0;
     while (i < slot_count && slots[i].kind != Free) i++;
     if (i == slot_count && slot_count < UINT32_MAX) {
@@ -208,7 +249,7 @@ static int64_t insert(int kind, void *ptr) {
         s->ptr = ptr;
         id = (int64_t)s->generation << 32 | (int64_t)(i + 1);
     }
-    pthread_mutex_unlock(&lock);
+    shim_unlock(&lock);
     return id;
 }
 
@@ -222,12 +263,54 @@ static Slot *find(int64_t id, int kind) {
 }
 
 static void *resolve(int64_t id, int kind) {
-    pthread_mutex_lock(&lock);
+    shim_lock(&lock);
     Slot *s = find(id, kind);
     void *ptr = s ? s->ptr : NULL;
-    pthread_mutex_unlock(&lock);
+    shim_unlock(&lock);
     return ptr;
 }
+
+#ifdef _WIN32
+// GetTempPathW + CREATE_NEW reserves a unique name, as mkstemp does. The
+// handle is not inheritable. sqlite3_open takes the UTF-8 path.
+int64_t sql_temp(void) {
+    begin();
+    wchar_t dir[MAX_PATH + 1], path[MAX_PATH + 32];
+    DWORD n = GetTempPathW(MAX_PATH + 1, dir);
+    if (!n || n > MAX_PATH) return failure(SQL_OPEN_FAILED, "temporary directory unavailable");
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    unsigned state = (unsigned)now.QuadPart ^ (GetCurrentProcessId() << 16) ^ GetCurrentThreadId();
+    for (int attempt = 0;; attempt++) {
+        state = state * 1664525u + 1013904223u;
+        swprintf(path, MAX_PATH + 32, L"%lsflint-%08x", dir, state);
+        HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            break;
+        }
+        if (GetLastError() != ERROR_FILE_EXISTS || attempt == 100) return failure(SQL_OPEN_FAILED, "cannot create temporary file");
+    }
+    char utf8[4 * (MAX_PATH + 32)];
+    int len = WideCharToMultiByte(CP_UTF8, 0, path, -1, utf8, sizeof utf8, NULL, NULL);
+    if (len <= 0 || !set_output((const unsigned char *)utf8, (size_t)len - 1)) {
+        DeleteFileW(path);
+        return finish(SQL_OPEN_FAILED);
+    }
+    return finish(SQL_OK);
+}
+
+// _wunlink sets errno, so failures read as they do on Linux.
+static int remove_path(const char *path) {
+    wchar_t wide[MAX_PATH + 32];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, MAX_PATH + 32)) {
+        errno = EINVAL;
+        return -1;
+    }
+    return _wunlink(wide);
+}
+#else
+#define remove_path unlink
 
 int64_t sql_temp(void) {
     begin();
@@ -246,12 +329,13 @@ int64_t sql_temp(void) {
     }
     return finish(SQL_OK);
 }
+#endif
 
 int64_t sql_remove(void) {
     begin();
     const char *error = NULL, *path = take_input(&error, "NUL in path");
     if (!path) return failure(SQL_CLEANUP_FAILED, error);
-    if (unlink(path) != 0) return failure(SQL_CLEANUP_FAILED, strerror(errno));
+    if (remove_path(path) != 0) return failure(SQL_CLEANUP_FAILED, strerror(errno));
     return finish(SQL_OK);
 }
 
@@ -278,12 +362,12 @@ int64_t sql_open(void) {
 
 int64_t sql_close(int64_t db) {
     begin();
-    pthread_mutex_lock(&lock);
+    shim_lock(&lock);
     Slot *s = find(db, Connection);
     int rc = s ? sqlite3_close(s->ptr) : SQLITE_MISUSE;
     // sqlite.org/c3ref/close.html: only SQLITE_BUSY leaves it open.
     if (s && rc != SQLITE_BUSY) s->kind = Free;
-    pthread_mutex_unlock(&lock);
+    shim_unlock(&lock);
     if (!s) return failure(SQL_CLEANUP_FAILED, "invalid connection handle");
     return rc == SQLITE_OK ? finish(SQL_OK) : failure(SQL_CLEANUP_FAILED, sqlite3_errstr(rc));
 }
@@ -407,12 +491,12 @@ int64_t sql_query_ints(int64_t stmt) {
 
 int64_t sql_finalize(int64_t stmt) {
     begin();
-    pthread_mutex_lock(&lock);
+    shim_lock(&lock);
     Slot *s = find(stmt, Statement);
     // sqlite.org/c3ref/finalize.html: even a repeated step error consumes s.
     int rc = s ? sqlite3_finalize(s->ptr) : SQLITE_MISUSE;
     if (s) s->kind = Free;
-    pthread_mutex_unlock(&lock);
+    shim_unlock(&lock);
     if (!s) return failure(SQL_CLEANUP_FAILED, "invalid statement handle");
     return rc == SQLITE_OK ? finish(SQL_OK) : failure(SQL_CLEANUP_FAILED, sqlite3_errstr(rc));
 }

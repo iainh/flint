@@ -1,14 +1,31 @@
 #define _POSIX_C_SOURCE 200809L
 #include "rt.h"
 #include <errno.h>
-#include <sys/random.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stddef.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <bcrypt.h>
+#include <fcntl.h>
+#include <io.h>
+#include <shellapi.h>
+// UCRT stdio locks. UCRT also provides pow, exp and log in its own DLL.
+#define lock_stream _lock_file
+#define unlock_stream _unlock_file
+#define getc_locked _getc_nolock
+#else
+#include <sys/random.h>
+#define lock_stream flockfile
+#define unlock_stream funlockfile
+#define getc_locked getc_unlocked
+#endif
 #ifdef __GLIBC__
 #include <dlfcn.h>
 #include <pthread.h>
@@ -675,10 +692,34 @@ static Word line_text(const char *line, size_t len) {
     return (Word)&slot;
 }
 
+// POSIX getline(3) for every C library. The caller locks the stream, owns
+// *line and frees it even on failure. Embedded NUL bytes stay in the record.
+int64_t fl_getline(char **line, size_t *capacity, FILE *in) {
+    size_t len = 0;
+    int c;
+    while ((c = getc_locked(in)) != EOF) {
+        if (len + 1 >= *capacity) {
+            size_t next = *capacity ? 2 * *capacity : 128;
+            char *grown = next > *capacity ? realloc(*line, next) : NULL;
+            if (!grown) {
+                errno = ENOMEM;
+                return -1;
+            }
+            *line = grown;
+            *capacity = next;
+        }
+        (*line)[len++] = (char)c;
+        if (c == '\n') break;
+    }
+    if (!len) return -1;
+    (*line)[len] = 0;
+    return (int64_t)len;
+}
+
 // Worker/wrapper (doi:10.1017/S0956796803004751): both variants carry one
 // aligned string, so an immediate match can receive the tag in its low bit.
 Word fl_read_line_raw(void) {
-    flockfile(stdin);
+    lock_stream(stdin);
 #ifdef __GLIBC__
     // Scan a complete buffered record in place, as in Ellmann & Neumann,
     // One Pass to Parse Them All (PVLDB 19). Use the same cursor as glibc's
@@ -690,7 +731,7 @@ Word fl_read_line_raw(void) {
         if (nl) {
             Word result = line_text(start, nl + 1 - start);
             stdin->_IO_read_ptr = nl + 1;
-            funlockfile(stdin);
+            unlock_stream(stdin);
             return result;
         }
     }
@@ -698,7 +739,7 @@ Word fl_read_line_raw(void) {
     // Let stdio refill, join split records and handle unterminated final lines.
     char *line = NULL;
     size_t capacity = 0;
-    ssize_t len = getline(&line, &capacity, stdin);
+    int64_t len = fl_getline(&line, &capacity, stdin);
     Word result;
     if (len < 0 || ferror(stdin)) {
         const char *message = feof(stdin) ? "end of input" : "read failed";
@@ -707,7 +748,7 @@ Word fl_read_line_raw(void) {
         // later read, including the fast path above and bytes.read_stdin.
         if (ferror(stdin)) clearerr(stdin);
     } else result = line_text(line, len);
-    funlockfile(stdin);
+    unlock_stream(stdin);
     free(line);
     return result;
 }
@@ -938,9 +979,15 @@ Word fl_int_random(Word limit) {
     // Reject the incomplete bucket so every remainder has equal probability.
     uint64_t sample;
     do {
+#ifdef _WIN32
+        // The system-preferred CNG provider needs no algorithm handle.
+        if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)&sample, sizeof sample, BCRYPT_USE_SYSTEM_PREFERRED_RNG)))
+            fl_trap("int.random", 0, 0, "random source unavailable");
+#else
         ssize_t n;
         do n = getrandom(&sample, sizeof sample, 0); while (n < 0 && errno == EINTR);
         if (n != sizeof sample) fl_trap("int.random", 0, 0, "random source unavailable");
+#endif
     } while (sample < -width % width);
     return (limit < 0 ? limit : 0) + (Word)(sample % width);
 }
@@ -1271,55 +1318,86 @@ Word fl_hash(Word item, Word schema) {
 }
 
 
-static void echo_string(FILE *out, Word value) {
+// Inspection formats into a private buffer rather than a stdio stream, so it
+// needs neither open_memstream nor a lock while it walks the value.
+static void put(FlBuffer *out, const char *bytes, size_t n) {
+    if (out->cap - out->len < n) {
+        uint64_t cap = out->cap ? out->cap : 64;
+        while (cap - out->len < n) {
+            if (cap > UINT64_MAX / 2) fl_trap("runtime", 0, 0, "out of memory");
+            cap *= 2;
+        }
+        if (!fl_buffer_grow(out, cap)) fl_trap("runtime", 0, 0, "out of memory");
+    }
+    memcpy(out->data + out->len, bytes, n);
+    out->len += n;
+}
+
+static void put_text(FlBuffer *out, const char *text) { put(out, text, strlen(text)); }
+static void put_char(FlBuffer *out, int c) {
+    char byte = (char)c;
+    put(out, &byte, 1);
+}
+
+static void put_format(FlBuffer *out, const char *format, ...) {
+    char text[64];
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(text, sizeof text, format, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= sizeof text) fl_trap("runtime", 0, 0, "inspection failed");
+    put(out, text, (size_t)n);
+}
+
+static void echo_string(FlBuffer *out, Word value) {
     const unsigned char *s = (const unsigned char *)fl_bytes(value);
     Word len = fl_length(value);
-    fputc('"', out);
+    put_char(out, '"');
     for (Word i = 0; i < len; i++) {
         unsigned c = s[i];
         switch (c) {
-        case '\n': fputs("\\n", out); break;
-        case '\r': fputs("\\r", out); break;
-        case '\t': fputs("\\t", out); break;
-        case '\f': fputs("\\f", out); break;
-        case '"': case '\\': fputc('\\', out); fputc(c, out); break;
+        case '\n': put_text(out, "\\n"); break;
+        case '\r': put_text(out, "\\r"); break;
+        case '\t': put_text(out, "\\t"); break;
+        case '\f': put_text(out, "\\f"); break;
+        case '"': case '\\': put_char(out, '\\'); put_char(out, c); break;
         default:
             if (c == 0xc2 && i + 1 < len && s[i + 1] < 0xa0) c = s[++i];
-            else if (c >= 32 && c != 127) { fputc(c, out); break; }
-            fprintf(out, "\\u{%04X}", c);
+            else if (c >= 32 && c != 127) { put_char(out, c); break; }
+            put_format(out, "\\u{%04X}", c);
         }
     }
-    fputc('"', out);
+    put_char(out, '"');
 }
 
-static void inspect(FILE *out, Word value, const char *p, const EchoType *parent, unsigned depth) {
-    if (depth >= 256) { fputs("...", out); return; }
+static void inspect(FlBuffer *out, Word value, const char *p, const EchoType *parent, unsigned depth) {
+    if (depth >= 256) { put_text(out, "..."); return; }
     switch (*p++) {
-    case 'I': fprintf(out, "%" PRId64, value); return;
+    case 'I': put_format(out, "%" PRId64, value); return;
     case 'G': {
         char buf[40];
         int n = format_float(buf, as_float(value), 1);
-        fwrite(buf, 1, n, out);
+        put(out, buf, n);
         return;
     }
-    case 'B': fputs(value ? "True" : "False", out); return;
-    case 'N': fputs("Nil", out); return;
+    case 'B': put_text(out, value ? "True" : "False"); return;
+    case 'N': put_text(out, "Nil"); return;
     case 'S': echo_string(out, value); return;
     case 'Q': {
         Word text = fl_bit_array_inspect(fl_copy(value));
-        fwrite(fl_bytes(text), 1, fl_length(text), out);
+        put(out, fl_bytes(text), fl_length(text));
         fl_drop(text);
         return;
     }
     case 'F': {
         int n = atoi(p);
-        fputs("//fn(", out);
+        put_text(out, "//fn(");
         for (int i = 0; i < n; i++) {
-            if (i) fputs(", ", out);
-            if (i < 26) fputc('a' + i, out);
-            else fprintf(out, "arg%d", i);
+            if (i) put_text(out, ", ");
+            if (i < 26) put_char(out, 'a' + i);
+            else put_format(out, "arg%d", i);
         }
-        fputs(") { ... }", out);
+        put_text(out, ") { ... }");
         return;
     }
     case 'L': {
@@ -1329,16 +1407,16 @@ static void inspect(FILE *out, Word value, const char *p, const EchoType *parent
             Word n = fl_field_borrow(xs, 0);
             chars = n >= 32 && n <= 126;
         }
-        fputs(chars ? "charlist.from_string(\"" : "[", out);
+        put_text(out, chars ? "charlist.from_string(\"" : "[");
         for (Word xs = value; fl_tag(xs); xs = fl_field_borrow(xs, 1)) {
             Word item = fl_field_borrow(xs, 0);
-            if (chars) fputc((int)item, out);
+            if (chars) put_char(out, (int)item);
             else {
-                if (xs != value) fputs(", ", out);
+                if (xs != value) put_text(out, ", ");
                 inspect(out, item, p, parent, depth + 1);
             }
         }
-        fputs(chars ? "\")" : "]", out);
+        put_text(out, chars ? "\")" : "]");
         return;
     }
     case 'R': {
@@ -1359,45 +1437,40 @@ static void inspect(FILE *out, Word value, const char *p, const EchoType *parent
             }
             const char *name = p;
             p = strchr(p, '(');
-            fwrite(name, 1, (size_t)(p - name), out);
+            put(out, name, (size_t)(p - name));
             if (*++p == ')') return;
-        } else fputc('#', out);
-        fputc('(', out);
+        } else put_char(out, '#');
+        put_char(out, '(');
         for (Word i = 0; *p != end; i++, p = skip_layout(p)) {
-            if (i) fputs(", ", out);
+            if (i) put_text(out, ", ");
             if (*p == ':') {
                 const char *label = ++p;
                 p = strchr(label, ':') + 1;
-                fwrite(label, 1, (size_t)(p - label), out);
-                fputc(' ', out);
+                put(out, label, (size_t)(p - label));
+                put_char(out, ' ');
             }
             inspect(out, fl_field_borrow(value, i), p, parent, depth + 1);
         }
-        fputc(')', out);
+        put_char(out, ')');
         return;
     }
-    default: fputs("<opaque>", out); return;
+    default: put_text(out, "<opaque>"); return;
     }
 }
 
-// Use the same printer as echo, with a private stream rather than redirecting
-// stderr. Other threads can still log while a value is being formatted.
+// Use the same printer as echo. Other threads can still log while a value
+// is being formatted.
 Word fl_inspect(Word value, Word schema) {
-    char *text = NULL;
-    size_t len = 0;
-    FILE *out = open_memstream(&text, &len);
-    if (!out) fl_trap("runtime", 0, 0, "out of memory");
-    inspect(out, value, fl_bytes(schema), NULL, 0);
-    if (ferror(out) || fclose(out)) fl_trap("runtime", 0, 0, "inspection failed");
-    Word result = fl_literal(text, len);
-    free(text);
+    FlBuffer out = {0};
+    inspect(&out, value, fl_bytes(schema), NULL, 0);
+    Word result = fl_buffer_finish(&out);
     if (!strchr("IGBN", *fl_bytes(schema))) fl_drop(value);
     fl_drop(schema);
     return result;
 }
 
 static _Noreturn void fail(Word text, Word message, Word location, const char *prefix) {
-    flockfile(stderr);
+    lock_stream(stderr);
     fprintf(stderr, "%s: %s", fl_bytes(location), prefix);
     fwrite(fl_bytes(text), 1, (size_t)fl_length(text), stderr);
     if (fl_length(message)) {
@@ -1405,7 +1478,7 @@ static _Noreturn void fail(Word text, Word message, Word location, const char *p
         fwrite(fl_bytes(message), 1, (size_t)fl_length(message), stderr);
     }
     fputc('\n', stderr);
-    funlockfile(stderr);
+    unlock_stream(stderr);
     fl_drop(text);
     fl_drop(message);
     fl_drop(location);
@@ -1422,17 +1495,20 @@ _Noreturn Word fl_assert_fail(Word test, Word message, Word location) {
 
 Word fl_echo(Word value, Word message, Word location, Word schema) {
     // Keep the label and value together even when workers echo concurrently.
-    flockfile(stderr);
-    fwrite(fl_bytes(location), 1, (size_t)fl_length(location), stderr);
+    // Format before locking so a deep value never holds up other writers.
+    FlBuffer text = {0};
+    put(&text, fl_bytes(location), (size_t)fl_length(location));
     if (fl_length(message)) {
-        fputc(' ', stderr);
-        fwrite(fl_bytes(message), 1, (size_t)fl_length(message), stderr);
+        put_char(&text, ' ');
+        put(&text, fl_bytes(message), (size_t)fl_length(message));
     }
-    fputc('\n', stderr);
-    inspect(stderr, value, fl_bytes(schema), NULL, 0);
-    fputc('\n', stderr);
-    int failed = ferror(stderr) || fflush(stderr) == EOF;
-    funlockfile(stderr);
+    put_char(&text, '\n');
+    inspect(&text, value, fl_bytes(schema), NULL, 0);
+    put_char(&text, '\n');
+    lock_stream(stderr);
+    int failed = fwrite(text.data, 1, text.len, stderr) != text.len || fflush(stderr) == EOF;
+    unlock_stream(stderr);
+    free(text.storage);
     if (failed) fl_trap("runtime", 0, 0, "write failed");
     fl_drop(message);
     fl_drop(location);
@@ -1478,7 +1554,37 @@ Word fl_process_set_exit_status(Word code) {
 Word fl_exit_status(void) { return exit_status; }
 
 #ifndef FLINT_NO_MAIN
+#ifdef _WIN32
+// The CRT's argv uses the ANSI code page. Decode the UTF-16 command line
+// instead. An unpaired surrogate becomes a byte that fails UTF-8
+// validation, so args.all reports it just as Linux reports invalid bytes.
+static char **utf8_arguments(int *count) {
+    int n;
+    wchar_t **wide = CommandLineToArgvW(GetCommandLineW(), &n);
+    char **out = wide ? calloc((size_t)n + 1, sizeof *out) : NULL;
+    if (!out) fl_trap("runtime", 0, 0, "arguments unavailable");
+    for (int i = 0; i < n; i++) {
+        int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1, NULL, 0, NULL, NULL);
+        out[i] = malloc(len > 0 ? (size_t)len : 2);
+        if (!out[i]) fl_trap("runtime", 0, 0, "out of memory");
+        if (len <= 0) memcpy(out[i], "\xff", 2);
+        else WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, out[i], len, NULL, NULL);
+    }
+    LocalFree(wide);
+    *count = n;
+    return out;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    argv = utf8_arguments(&argc);
+    // Text mode would translate \n to \r\n and stop reading at 0x1A.
+    // Keep every byte identical to Linux on all three standard streams.
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
     arg_count = argc;
     arguments = argv;
     fl_entry();
