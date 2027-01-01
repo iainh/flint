@@ -3,22 +3,19 @@
 #include "loopback.h"
 #include "owner.h"
 #include "reactor.h"
-#include <endian.h>
 #include <errno.h>
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
+#ifndef _WIN32
 #include <sys/socket.h>
-#include <time.h>
-#include <unistd.h>
+#endif
 
 // DESIGN §18: progress lives in operation records, not one native stack per
 // socket. Only the driver touches descriptors and advances protocol state.
 // The driver runs only inside a step call; Flint converts keys in between.
 enum { Limit = 64, Listener = Limit * 2, Timeout, Cancel, Slots };
 typedef struct {
-    int fd;
+    FlSocket fd;
     enum { Connecting, Sending, Reading, Receiving, Waiting, Replying, Done } state;
     FlFrame frame;
 } Peer;
@@ -40,12 +37,6 @@ typedef struct {
     enum { Collecting, Received, Held, Finished, Failed } stage;
 } Exchange;
 
-static int64_t now_ns(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
-}
-
 // Owners write to the loop's wake descriptor until joined, so free them
 // first. Freeing an owner opens gate() and joins its SQLite thread. Client
 // frames stay intact: finished replies are read from them afterwards.
@@ -56,8 +47,8 @@ static void teardown(Exchange *x) {
     x->held = x->regular = NULL;
     x->loop = NULL;
     for (unsigned i = 0; i <= Listener; i++) {
-        if (x->peers[i].fd >= 0) close(x->peers[i].fd);
-        x->peers[i].fd = -1;
+        if (x->peers[i].fd != FL_NO_SOCKET) fl_close_socket(x->peers[i].fd);
+        x->peers[i].fd = FL_NO_SOCKET;
     }
 }
 
@@ -72,10 +63,8 @@ static int receive_request(Exchange *x, unsigned slot) {
     unsigned token = p->frame.data[0];
     if (p->frame.len != 9 || token >= x->count) return -1;
     Request *r = &x->requests[token];
-    uint64_t key;
-    memcpy(&key, p->frame.data + 1, sizeof key);
     if (r->server) return -1;
-    r->key = (int64_t)be64toh(key);
+    r->key = (int64_t)fl_load_be64(p->frame.data + 1);
     r->server = slot;
     p->state = Waiting;
     // Wait for every request before choosing the barrier participant. TCP
@@ -88,28 +77,33 @@ static int socket_ready(Exchange *x, unsigned slot) {
     Peer *p = &x->peers[slot];
     if (slot == Listener) {
         while (x->accepted < x->count) {
-            int fd = fl_accept(p->fd);
-            if (fd < 0) {
+            FlSocket fd = fl_accept(p->fd);
+            if (fd == FL_NO_SOCKET) {
                 if (errno == EINTR) continue;
                 if (errno != EAGAIN) return -1;
-                return fl_loop_arm(x->loop, slot, p->fd, EPOLLIN);
+                return fl_loop_arm(x->loop, slot, p->fd, FL_IN);
             }
             unsigned server = Limit + x->accepted++;
             x->peers[server] = (Peer){.fd = fd, .state = Receiving};
-            if (fl_loop_arm(x->loop, server, fd, EPOLLIN)) return -1;
+            if (fl_loop_arm(x->loop, server, fd, FL_IN)) return -1;
         }
         return 0;
     }
     if (p->state == Connecting) {
         int err;
+#ifdef _WIN32
+        int len = sizeof err;
+        if (getsockopt(p->fd, SOL_SOCKET, SO_ERROR, (char *)&err, &len) || err) return -1;
+#else
         socklen_t len = sizeof err;
         if (getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &err, &len) || err) return -1;
+#endif
         p->state = Sending;
     }
     if (p->state == Sending || p->state == Replying) {
         int rc = fl_frame_send(p->fd, &p->frame);
         if (rc < 0) return -1;
-        if (!rc) return fl_loop_arm(x->loop, slot, p->fd, EPOLLOUT);
+        if (!rc) return fl_loop_arm(x->loop, slot, p->fd, FL_OUT);
         if (p->state == Replying) {
             p->state = Done;
             return 0;
@@ -120,7 +114,7 @@ static int socket_ready(Exchange *x, unsigned slot) {
     if (p->state != Reading && p->state != Receiving) return -1;
     int rc = fl_frame_recv(p->fd, &p->frame);
     if (rc < 0) return -1;
-    if (!rc) return fl_loop_arm(x->loop, slot, p->fd, EPOLLIN);
+    if (!rc) return fl_loop_arm(x->loop, slot, p->fd, FL_IN);
     if (p->state == Receiving) return receive_request(x, slot);
     int held = (int)slot == x->held_index;
     if (!p->frame.len || p->frame.data[0] != held || (held && !x->released)) return -1;
@@ -135,7 +129,7 @@ static int reply(Exchange *x, FlReply result, int held) {
         free(result.text);
         return -1;
     }
-    if (held) x->elapsed = now_ns() - x->cancelled_at;
+    if (held) x->elapsed = fl_now_ns() - x->cancelled_at;
     unsigned slot = x->requests[result.token].server;
     Peer *p = &x->peers[slot];
     size_t len = held ? 0 : strlen(result.text);
@@ -197,8 +191,8 @@ static int advance(Exchange *x) {
 // Handles are generation * Sessions + index + 1. A step marks its session
 // busy so lookup_free from another thread defers destruction to it.
 enum { Sessions = 64 };
-static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_once_t reaper_once = PTHREAD_ONCE_INIT;
+static fl_mutex table_lock = FL_MUTEX_INIT;
+static fl_once reaper_once = FL_ONCE_INIT;
 static struct { Exchange *x; int64_t generation; int busy, doomed; } table[Sessions];
 static int64_t generation;
 
@@ -212,13 +206,13 @@ static void destroy(Exchange *x) {
 static void reap(void) {
     Exchange *dead[Sessions];
     unsigned n = 0;
-    pthread_mutex_lock(&table_lock);
+    fl_mutex_lock(&table_lock);
     for (unsigned i = 0; i < Sessions; i++) {
         if (!table[i].x || table[i].busy) continue;
         dead[n++] = table[i].x;
         table[i].x = NULL;
     }
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     while (n) destroy(dead[--n]);
 }
 
@@ -232,35 +226,36 @@ static int find(int64_t handle) {
 }
 
 static Exchange *acquire(int64_t handle, int *index) {
-    pthread_mutex_lock(&table_lock);
+    fl_mutex_lock(&table_lock);
     int i = find(handle);
     Exchange *x = i >= 0 && !table[i].busy ? table[i].x : NULL;
     if (x) table[i].busy = 1;
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     *index = i;
     return x;
 }
 
 static _Bool release(int index, _Bool ok) {
-    pthread_mutex_lock(&table_lock);
+    fl_mutex_lock(&table_lock);
     Exchange *x = table[index].doomed ? table[index].x : NULL;
     table[index].busy = 0;
     if (x) table[index].x = NULL;
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     if (x) destroy(x);
     return ok && !x;
 }
 
 int64_t lookup_begin(int64_t cancel_index) {
     if (cancel_index < 0 || cancel_index >= Limit) return 0;
-    pthread_once(&reaper_once, register_reaper);
+    fl_call_once(&reaper_once, register_reaper);
+    fl_sockets_init();
     Exchange *x = calloc(1, sizeof *x);
     if (!x) return 0;
-    for (unsigned i = 0; i <= Listener; i++) x->peers[i].fd = -1;
+    for (unsigned i = 0; i <= Listener; i++) x->peers[i].fd = FL_NO_SOCKET;
     x->held_index = (int)cancel_index;
     x->stage = Collecting;
     int64_t handle = 0;
-    pthread_mutex_lock(&table_lock);
+    fl_mutex_lock(&table_lock);
     for (unsigned i = 0; i < Sessions; i++) {
         if (table[i].x) continue;
         table[i].x = x;
@@ -269,7 +264,7 @@ int64_t lookup_begin(int64_t cancel_index) {
         handle = generation * Sessions + i + 1;
         break;
     }
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     if (!handle) free(x);
     return handle;
 }
@@ -288,22 +283,21 @@ static _Bool receive_all(Exchange *x) {
     if (x->stage != Collecting || (unsigned)x->held_index >= x->count) return fail(x);
     x->loop = fl_loop_new(Slots);
     if (!x->loop) return fail(x);
-    int wake = fl_loop_wake_fd(x->loop);
+    FlSocket wake = fl_loop_wake_fd(x->loop);
     x->held = fl_owner_new(wake, 1);
     x->regular = fl_owner_new(wake, 1);
     if (!x->held || !x->regular) return fail(x);
     uint16_t port;
-    int fd = x->peers[Listener].fd = fl_listen(&port);
-    if (fd < 0 || fl_loop_arm(x->loop, Listener, fd, EPOLLIN) || fl_loop_timer(x->loop, Timeout, 10000))
+    FlSocket fd = x->peers[Listener].fd = fl_listen(&port);
+    if (fd == FL_NO_SOCKET || fl_loop_arm(x->loop, Listener, fd, FL_IN) || fl_loop_timer(x->loop, Timeout, 10000))
         return fail(x);
     for (unsigned i = 0; i < x->count; i++) {
         Peer *p = &x->peers[i];
         p->fd = fl_connect(port);
-        if (p->fd < 0 || fl_loop_arm(x->loop, i, p->fd, EPOLLOUT)) return fail(x);
+        if (p->fd == FL_NO_SOCKET || fl_loop_arm(x->loop, i, p->fd, FL_OUT)) return fail(x);
         p->frame.len = 9;
         p->frame.data[0] = i;
-        uint64_t key = htobe64((uint64_t)x->requests[i].key);
-        memcpy(p->frame.data + 1, &key, sizeof key);
+        fl_store_be64(p->frame.data + 1, (uint64_t)x->requests[i].key);
     }
     while (x->received < x->count)
         if (drive(x)) return fail(x);
@@ -318,12 +312,12 @@ _Bool lookup_receive_all(int64_t handle) {
 }
 
 int64_t lookup_key(int64_t handle, int64_t index) {
-    pthread_mutex_lock(&table_lock);
+    fl_mutex_lock(&table_lock);
     int i = find(handle);
     Exchange *x = i >= 0 ? table[i].x : NULL;
     int64_t key = x && x->stage != Collecting && x->stage != Failed && index >= 0 && index < x->count ?
         x->requests[index].key : 0;
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     return key;
 }
 
@@ -352,7 +346,7 @@ static _Bool submit_held(Exchange *x, int64_t id) {
     }
     // The owner thread now sits inside sqlite3_step. Every remaining
     // conversion starts after this returns, on Flint's own workers.
-    x->cancelled_at = now_ns();
+    x->cancelled_at = fl_now_ns();
     fl_owner_cancel(x->held, x->held_index);
     x->stage = Held;
     return 1;
@@ -401,7 +395,7 @@ _Bool lookup_finish(int64_t handle) {
 
 // Readout holds the table lock, so it never races lookup_free.
 static Exchange *finished(int64_t handle) {
-    pthread_mutex_lock(&table_lock);
+    fl_mutex_lock(&table_lock);
     int i = find(handle);
     Exchange *x = i >= 0 && !table[i].busy ? table[i].x : NULL;
     return x && x->stage == Finished ? x : NULL;
@@ -415,21 +409,21 @@ static FlFrame *reply_frame(int64_t handle, int64_t index) {
 int64_t lookup_reply_count(int64_t handle) {
     Exchange *x = finished(handle);
     int64_t n = x ? (int64_t)x->count : -1;
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     return n;
 }
 
 int64_t lookup_reply_is_cancelled(int64_t handle, int64_t index) {
     FlFrame *f = reply_frame(handle, index);
     int64_t cancelled = f ? f->data[0] != 0 : -1;
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     return cancelled;
 }
 
 int64_t lookup_reply_len(int64_t handle, int64_t index) {
     FlFrame *f = reply_frame(handle, index);
     int64_t len = f ? (f->data[0] ? 0 : (int64_t)f->len - 1) : -1;
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     return len;
 }
 
@@ -437,33 +431,33 @@ int32_t lookup_reply_byte(int64_t handle, int64_t index, int64_t offset) {
     FlFrame *f = reply_frame(handle, index);
     int32_t byte = f && !f->data[0] && offset >= 0 && offset < (int64_t)f->len - 1 ?
         f->data[1 + offset] : -1;
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     return byte;
 }
 
 int64_t lookup_live(int64_t handle) {
     Exchange *x = finished(handle);
     int64_t n = x ? x->live : -1;
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     return n;
 }
 
 int64_t lookup_deferred(int64_t handle) {
     Exchange *x = finished(handle);
     int64_t n = x ? x->deferred : -1;
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     return n;
 }
 
 int64_t lookup_elapsed(int64_t handle) {
     Exchange *x = finished(handle);
     int64_t n = x ? x->elapsed : -1;
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     return n;
 }
 
 void lookup_free(int64_t handle) {
-    pthread_mutex_lock(&table_lock);
+    fl_mutex_lock(&table_lock);
     int i = find(handle);
     Exchange *x = NULL;
     if (i >= 0 && table[i].busy) table[i].doomed = 1;
@@ -471,6 +465,6 @@ void lookup_free(int64_t handle) {
         x = table[i].x;
         table[i].x = NULL;
     }
-    pthread_mutex_unlock(&table_lock);
+    fl_mutex_unlock(&table_lock);
     if (x) destroy(x);
 }

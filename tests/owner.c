@@ -1,4 +1,4 @@
-// cc -std=c11 -pthread tests/owner.c examples/lookup/c/owner.c -lsqlite3 -o test-owner
+// cc -std=c11 -pthread tests/owner.c examples/lookup/c/owner.c examples/lookup/c/reactor.c -lsqlite3 -o test-owner
 #include "../examples/lookup/c/owner.h"
 #ifdef NDEBUG
 #undef NDEBUG
