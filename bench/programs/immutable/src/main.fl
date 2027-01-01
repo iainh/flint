@@ -1,0 +1,87 @@
+import flint/array
+import flint/bytes
+import flint/int
+import flint/io
+import flint/string
+
+type Op {
+  Add(Int)
+  Sub(Int)
+  Mul(Int)
+  Xor(Int)
+  Clamp(Int, Int)
+  Scale(Int, Int)
+  Neg
+  Zero
+}
+
+type Packet {
+  Packet(tag: String, payload: bytes.Bytes, ops: Array(Int), weight: Int, active: Bool)
+}
+
+fn eval_op(op: Op, x: Int) -> Int {
+  case op {
+    Add(k) -> x + k
+    Sub(k) -> x - k
+    Mul(k) -> x * k
+    Xor(k) -> int.bitwise_exclusive_or(x, k)
+    Clamp(lo, hi) -> case x < lo {
+      True -> lo
+      False -> case x > hi {
+        True -> hi
+        False -> x
+      }
+    }
+    Scale(num, den) -> (x * num) / den
+    Neg -> 0 - x
+    Zero -> 0
+  }
+}
+
+fn pick_op(i: Int) -> Op {
+  case i % 8 {
+    0 -> Add(3)
+    1 -> Sub(1)
+    2 -> Mul(2)
+    3 -> Xor(7)
+    4 -> Clamp(0, 100000)
+    5 -> Scale(3, 2)
+    6 -> Neg
+    _ -> Zero
+  }
+}
+
+fn inspect_packet(p: Packet, n: Int, acc: Int) -> Int {
+  case n == 0 {
+    True -> acc
+    False -> {
+      let a = string.byte_length(p.tag)
+      let b = bytes.length(p.payload)
+      let c = array.length(p.ops)
+      let ok = string.starts_with(p.tag, "pkt:")
+      let same = p.tag == "pkt:benchmark-header"
+      let flag = case p.active && ok && same {
+        True -> 1
+        False -> 0
+      }
+      let extra = case bytes.get_or(p.payload, n % b, 0) {
+        v -> v + p.weight + a + c + flag
+      }
+      let stepped = eval_op(pick_op(n), (acc + extra) % 65536)
+      let kept = case stepped < 0 {
+        True -> 0 - stepped
+        False -> stepped
+      }
+      inspect_packet(p, n - 1, (acc + kept) % 1000000007)
+    }
+  }
+}
+
+pub fn main() -> Int {
+  let tag = "pkt:benchmark-header"
+  let payload = bytes.from_string("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+  let ops = array.new(64, 7)
+  let p = Packet(tag, payload, ops, 11, True)
+  io.println(int.to_string(inspect_packet(p, 1500000, 0)))
+  0
+}

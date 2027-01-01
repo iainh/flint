@@ -1,0 +1,52 @@
+import flint/dict
+import flint/int
+import flint/io
+
+fn mix_word(x: Int) -> Int {
+  let a = int.bitwise_exclusive_or(x, int.bitwise_shift_right(x, 17))
+  let b = int.bitwise_and(a, 1152921504606846975)
+  let c = int.bitwise_exclusive_or(b, int.bitwise_shift_left(b, 13))
+  let d = int.bitwise_or(c, 1)
+  let e = int.bitwise_exclusive_or(d, int.bitwise_not(int.bitwise_shift_right(d, 7)))
+  int.bitwise_and(e, 281474976710655)
+}
+
+fn bit_loop(n: Int, state: Int, acc: Int) -> Int {
+  case n == 0 {
+    True -> acc
+    False -> {
+      let next = mix_word(state)
+      let low = int.bitwise_and(next, 65535)
+      bit_loop(n - 1, next, (acc + low) % 1000000007)
+    }
+  }
+}
+
+fn build_dict(n: Int, d: dict.Dict(Int, Int)) -> dict.Dict(Int, Int) {
+  case n == 0 {
+    True -> d
+    False -> build_dict(n - 1, dict.insert(d, n, mix_word(n)))
+  }
+}
+
+fn query_dict(n: Int, mask: Int, d: dict.Dict(Int, Int), acc: Int) -> Int {
+  case n == 0 {
+    True -> acc
+    False -> {
+      let k = int.bitwise_and(n, mask) + 1
+      let v = case dict.get(d, k) {
+        Ok(x) -> int.bitwise_and(x, 1023)
+        Error(_) -> 0
+      }
+      query_dict(n - 1, mask, d, (acc + v) % 1000000007)
+    }
+  }
+}
+
+pub fn main() -> Int {
+  let b = bit_loop(8000000, 123456789, 0)
+  let d = build_dict(2048, dict.new())
+  let q = query_dict(1500000, 2047, d, 0)
+  io.println(int.to_string((b + q) % 1000000007))
+  0
+}

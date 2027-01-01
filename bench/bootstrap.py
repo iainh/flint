@@ -22,6 +22,12 @@ PROJECTS = {
     'bench/programs/lists': (b'', b'105893287500\n'),
     'bench/programs/stream': (b'', b'33554432\n'),
 }
+LLVM_PROJECTS = {
+    'bench/programs/stream': PROJECTS['bench/programs/stream'],
+    'bench/programs/floats': (b'', b'111302522057\n'),
+    'bench/programs/bitwise': (b'', b'983173478\n'),
+    'bench/programs/immutable': (b'', b'916518000\n'),
+}
 COMMON = ['parse_ns', 'sema_ns', 'contracts_ns', 'specialize_ns', 'codegen_ns', 'publish_ns', 'total_ns']
 EXTRA = {'zig': ['import_ns', 'check_ns', 'ownership_ns', 'link_ns'], 'front': ['library_ns']}
 
@@ -43,7 +49,7 @@ def measure(project, command, stdin, stdout):
     return elapsed, peak, result.stderr.decode()
 
 
-def sample(root, path, variant, command):
+def sample(root, path, variant, command, fixture):
     project = root / path
     name = 'front' if path == 'compiler' else project.name
     binary = project / 'build' / name
@@ -63,7 +69,7 @@ def sample(root, path, variant, command):
     # The generated compiler checks its own sources. For the other programs,
     # compare stdout against a known result, not just the other compiler.
     run = [binary, '--check'] if path == 'compiler' else [binary]
-    elapsed, run_peak, _ = measure(project, run, *PROJECTS[path])
+    elapsed, run_peak, _ = measure(project, run, *fixture)
     return dict(project=project.name, compiler=variant, build_ns=build, build_KiB=peak,
                 run_ns=elapsed, run_KiB=run_peak, exe_bytes=binary.stat().st_size, **phases)
 
@@ -85,6 +91,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('flint', nargs='?', type=Path)
     parser.add_argument('--samples', type=int, default=20)
+    parser.add_argument('--llvm', action='store_true', help='run just the LLVM workloads and stream control')
+    parser.add_argument('--compiler-input', type=Path, help='also benchmark a fixed compiler src directory after bootstrapping')
     parser.add_argument('--output', type=Path, default=Path('bootstrap.csv'))
     parser.add_argument('--summary', type=Path, help='summarize an existing raw CSV instead')
     args = parser.parse_args()
@@ -98,12 +106,16 @@ def main():
     os.sched_setaffinity(0, cpus[:2])
     os.environ['FLINT_WORKERS'] = '2'
     rng = random.Random(18)
+    projects = LLVM_PROJECTS if args.llvm else PROJECTS
+    if args.compiler_input:
+        projects = {**projects, 'compiler': PROJECTS['compiler']}
+    paths = list(projects)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         # link.root accepts compiler/build/front and the archive layout.
         # Keep stage 2 outside build/ so a measured rebuild cannot replace it.
         (root / 'src').symlink_to(ROOT / 'src')
-        for path in PROJECTS:
+        for path in dict.fromkeys(['compiler', *paths]):
             shutil.copytree(ROOT / path / 'src', root / path / 'src')
             shutil.copy(ROOT / path / 'flint.toml', root / path)
         compiler = root / 'compiler'
@@ -115,8 +127,12 @@ def main():
         subprocess.run(zig, cwd=compiler, check=True)
         subprocess.run([compiler / 'build/front', '--build'], cwd=compiler, check=True)
         (compiler / 'build/front').rename(root / 'front')
+        if args.compiler_input:
+            # The seed must use this checkout's backend. Only the measured
+            # input should stay identical across compiler revisions.
+            shutil.rmtree(compiler / 'src')
+            shutil.copytree(args.compiler_input, compiler / 'src')
         variants = [('zig', [*zig, '--timings']), ('front', [root / 'front', '--build', '--timings'])]
-        paths = list(PROJECTS)
         with args.output.open('w') as stream:
             fields = ['round', 'project', 'compiler', 'build_ns', 'build_KiB', 'run_ns', 'run_KiB', 'exe_bytes']
             writer = csv.DictWriter(stream, fields + COMMON + EXTRA['zig'] + EXTRA['front'], lineterminator='\n')
@@ -127,7 +143,7 @@ def main():
                 for path in paths:
                     rng.shuffle(variants)
                     for variant, command in variants:
-                        rows.append(dict(round=index, **sample(root, path, variant, command)))
+                        rows.append(dict(round=index, **sample(root, path, variant, command, projects[path])))
                 if index:  # Drop the warm-up. Publish only complete pairs.
                     writer.writerows(rows)
                     stream.flush()
