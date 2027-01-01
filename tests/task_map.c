@@ -106,6 +106,12 @@ static Word try_box(Word callback, Word item) {
     return fl_make(0, 1, 1, &value);
 }
 
+static Word fail_second(Word callback, Word item) {
+    fl_drop(callback);
+    if (item == 200) return fl_task_abandon();
+    return fl_make1(0, 0, item);
+}
+
 static Word try_unbox(Word callback, Word item) {
     fl_drop(callback);
     Word value = fl_field(item, 0);
@@ -215,6 +221,11 @@ int main(void) {
             check_runtime(map(list(NULL, 0), callback, limit, fallible), fallible, FL_TASK_INVALID_CONCURRENCY, limit);
             check_runtime(map(fl_copy(items), callback, limit, fallible), fallible, FL_TASK_INVALID_CONCURRENCY, limit);
         }
+        // An entered callback failed, not a launch. The first output is a
+        // managed box for map and an Ok(Int) wrapper for try_map.
+        Word failed = fl_task_map_run(list((Word[]){100, 200, 300}, 3), fl_copy(callback), 1,
+                                      fail_second, fallible, 0, !fallible, 0);
+        check_runtime(failed, fallible, FL_TASK_CHILD_RUNTIME_FAILED, 1);
         Word empty = map(list(NULL, 0), callback, INT64_MAX, fallible);
         assert(!calls && fl_tag(empty) == 0);
         Word nil = fl_field(empty, 0);

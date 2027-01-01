@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum { MAP_OK, MAP_ERROR, MAP_ABNORMAL };
+
 typedef struct {
     FlGroup *group;
     Word callback;
@@ -15,7 +17,7 @@ typedef struct {
     size_t count, runners;
     atomic_size_t next;
     atomic_int failed;
-    Word error;
+    Word error; // application payload or index of the failed callback
 } Map;
 
 static void run(void *ctx) {
@@ -37,10 +39,13 @@ static void run(void *ctx) {
             // the slot until join, even if cancellation races the call.
             Word value;
             if (fl_task_enter2(map->invoke, fl_copy(map->callback), map->items[i], &value) != FL_OK) {
-                // DESIGN §17: the callee left abnormally after releasing its
-                // item. Only cancellation from this group or an ancestor can
-                // cause that, so the slot holds nothing and the batch stops.
+                // The callback consumed its input. A sibling's application
+                // error still wins if it already stopped the group.
                 if (map->owned) map->owned[i] = 0;
+                int expected = MAP_OK;
+                if (!fl_group_cancelled(map->group) &&
+                    atomic_compare_exchange_strong(&map->failed, &expected, MAP_ABNORMAL))
+                    map->error = (Word)i;
                 fl_group_cancel(map->group);
                 return;
             }
@@ -50,7 +55,9 @@ static void run(void *ctx) {
                     if (map->owned) map->owned[i] = 0;
                     // DESIGN §17: only the winner retains the payload via
                     // fl_field (runtime.c). Losing errors die with the box.
-                    if (!fl_group_cancelled(map->group) && !atomic_exchange(&map->failed, 1)) {
+                    int expected = MAP_OK;
+                    if (!fl_group_cancelled(map->group) &&
+                        atomic_compare_exchange_strong(&map->failed, &expected, MAP_ERROR)) {
                         map->error = fl_field(result, 0);
                         fl_group_cancel(map->group);
                     }
@@ -69,7 +76,7 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
                      Word fallible, Word input_managed, Word output_managed, Word error_managed) {
     Map map = {.callback = callback, .invoke = invoke, .fallible = fallible,
                .output_managed = output_managed};
-    Word cause = FL_TASK_LAUNCH_FAILED, child_failed = 0, outer = 0;
+    Word cause = FL_TASK_LAUNCH_FAILED, detail = limit, outer = 0;
     if (limit <= 0) {
         cause = FL_TASK_INVALID_CONCURRENCY;
         goto fail;
@@ -112,7 +119,10 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
             goto fail;
         }
         if (status != FL_GROUP_OK) {
-            child_failed = atomic_load(&map.failed);
+            if (atomic_load(&map.failed) == MAP_ABNORMAL) {
+                cause = FL_TASK_CHILD_RUNTIME_FAILED;
+                detail = map.error;
+            }
             goto fail;
         }
     }
@@ -135,12 +145,12 @@ fail:
     // DESIGN §17: cancellation from outside this batch is not a local
     // Error. Leave abnormally; the caller's check carries it outward.
     if (outer) {
-        if (atomic_load(&map.failed) && error_managed) fl_drop(map.error);
+        if (atomic_load(&map.failed) == MAP_ERROR && error_managed) fl_drop(map.error);
         return fl_task_abandon();
     }
     // DESIGN §§17–18: a child Error(e) is an application failure. Every
     // other cause is a runtime failure, wrapped for the try_ variants.
-    if (child_failed) return fl_task_error(fl_task_try_child(map.error, error_managed));
-    Word failure = fl_task_failure(cause, limit);
+    if (atomic_load(&map.failed) == MAP_ERROR) return fl_task_error(fl_task_try_child(map.error, error_managed));
+    Word failure = fl_task_failure(cause, detail);
     return fl_task_error(fallible ? fl_task_try_runtime(failure) : failure);
 }
