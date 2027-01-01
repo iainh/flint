@@ -1,5 +1,5 @@
 // cc -std=c11 -pthread tests/reactor.c src/reactor.c -o test-reactor
-// Windows runs the wake and timer cases against the select() poller:
+// Windows runs the socket, wake and timer cases against the select() poller:
 // clang --target=x86_64-pc-windows-msvc tests/reactor.c src/reactor.c -lws2_32
 #define _POSIX_C_SOURCE 200809L
 #include "../src/reactor.h"
@@ -31,26 +31,80 @@ static PAL_THREAD_FN(notify) {
     return PAL_THREAD_RETURN;
 }
 
-#ifndef _WIN32
+static void stream_pair(FlSocket p[2]) {
+#ifdef _WIN32
+    // fl_loop_new has started Winsock. Bind an ephemeral loopback port.
+    FlSocket listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(listener != FL_NO_SOCKET);
+    struct sockaddr_in addr = {.sin_family = AF_INET};
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int size = sizeof addr;
+    assert(!bind(listener, (struct sockaddr *)&addr, size));
+    assert(!listen(listener, 1));
+    assert(!getsockname(listener, (struct sockaddr *)&addr, &size));
+    p[1] = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(p[1] != FL_NO_SOCKET);
+    assert(!connect(p[1], (struct sockaddr *)&addr, size));
+    p[0] = accept(listener, NULL, NULL);
+    assert(p[0] != FL_NO_SOCKET);
+    assert(!closesocket(listener));
+    u_long on = 1;
+    assert(!ioctlsocket(p[0], FIONBIO, &on));
+    assert(!ioctlsocket(p[1], FIONBIO, &on));
+#else
+    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
+#endif
+}
+
+static void close_pair(FlSocket p[2]) {
+#ifdef _WIN32
+    assert(!closesocket(p[0]));
+    assert(!closesocket(p[1]));
+#else
+    close(p[0]);
+    close(p[1]);
+#endif
+}
 
 static void partial_read(void) {
-    int p[2];
+    FlSocket p[2];
     char byte;
-    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
-    assert(!fl_loop_arm(loop, 0, p[0], EPOLLIN | EPOLLOUT));
-    expect(0, EPOLLOUT);
-    assert(write(p[1], "ab", 2) == 2);
-    expect(0, EPOLLIN);
-    assert(read(p[0], &byte, 1) == 1 && byte == 'a');
+    stream_pair(p);
+    assert(!fl_loop_timer(loop, 2, 3000));
+    assert(!fl_loop_arm(loop, 0, p[0], FL_IN | FL_OUT));
+    expect(0, FL_OUT);
+    assert(send(p[1], "ab", 2, 0) == 2);
+    expect(0, FL_IN);
+    assert(recv(p[0], &byte, 1, 0) == 1 && byte == 'a');
+#ifdef _WIN32
+    // Unread data must not trigger a second delivery until explicitly armed.
+    assert(!fl_loop_timer(loop, 1, 10));
+    expect(1, FL_TIMER);
+#else
     assert(!eventfd_write(wake, 1));
     assert(!eventfd_write(wake, 1));
     expect(0, FL_WAKE);
     eventfd_t value;
     assert(eventfd_read(wake, &value) == -1 && errno == EAGAIN);
-    assert(!fl_loop_arm(loop, 0, p[0], EPOLLIN));
-    expect(0, EPOLLIN);
-    assert(read(p[0], &byte, 1) == 1 && byte == 'b');
+#endif
+    assert(!fl_loop_arm(loop, 0, p[0], FL_IN));
+    expect(0, FL_IN);
+    assert(recv(p[0], &byte, 1, 0) == 1 && byte == 'b');
 
+#ifdef _WIN32
+    // A FIN makes the reader ready for EOF but leaves the reverse path open.
+    assert(!fl_loop_arm(loop, 0, p[0], FL_IN));
+    assert(!shutdown(p[1], SD_SEND));
+    expect(0, FL_IN);
+    assert(recv(p[0], &byte, 1, 0) == 0);
+    assert(!fl_loop_arm(loop, 0, p[0], FL_OUT));
+    expect(0, FL_OUT);
+    assert(!fl_loop_arm(loop, 1, p[1], FL_IN));
+    assert(send(p[0], "x", 1, 0) == 1);
+    expect(1, FL_IN);
+    assert(recv(p[1], &byte, 1, 0) == 1 && byte == 'x');
+    close_pair(p);
+#else
     // DESIGN §18: a half-close wakes the reader, not a blocked writer.
     char buf[4096] = {0};
     while (write(p[0], buf, sizeof buf) > 0) {}
@@ -65,8 +119,11 @@ static void partial_read(void) {
     close(p[1]);
     expect(0, EPOLLIN | EPOLLOUT);
     close(p[0]);
+#endif
+    assert(!fl_loop_timer(loop, 2, -1));
 }
 
+#ifndef _WIN32
 // DESIGN §18: make two descriptors ready before polling. Whichever comes
 // second has a saved read event. Replace its waiter before consuming it.
 static void stale(int reuse) {
@@ -112,22 +169,19 @@ static void timers(void) {
     expect(2, FL_TIMER);
     assert(fl_loop_now() - start >= 5000000);
     assert(!fl_loop_timer(loop, 0, -1));
-#ifndef _WIN32
 
-    int p[2];
-    assert(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, p));
+    FlSocket p[2];
+    stream_pair(p);
     // Keep both sources ready throughout. Neither can starve the other.
-    assert(!fl_loop_arm(loop, 1, p[0], EPOLLOUT));
+    assert(!fl_loop_arm(loop, 1, p[0], FL_OUT));
     for (int i = 0; i < 64; i++) {
         assert(!fl_loop_timer(loop, 1, 0));
-        expect(1, EPOLLOUT);
-        assert(!fl_loop_arm(loop, 1, p[0], EPOLLOUT));
+        expect(1, FL_OUT);
+        assert(!fl_loop_arm(loop, 1, p[0], FL_OUT));
         expect(1, FL_TIMER);
     }
     assert(!fl_loop_remove(loop, 1));
-    close(p[0]);
-    close(p[1]);
-#endif
+    close_pair(p);
 }
 
 // Deadlines past INT_MAX ms, or near INT64_MAX ns, must neither fire early
@@ -167,8 +221,8 @@ int main(void) {
     assert(!pal_thread_start(&worker, notify, NULL));
     expect(0, FL_WAKE);
     assert(!pal_thread_join(worker));
-#ifndef _WIN32
     partial_read();
+#ifndef _WIN32
     stale(0);
     stale(1);
 #endif
