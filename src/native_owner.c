@@ -320,12 +320,21 @@ Word fl_native_next(Word loop) {
     return fl_make(1, 0, 0, NULL);
 }
 
+// DispatchCompletedAndStop (tag 3) and DispatchFailedAndStop (tag 4) are
+// the last reply: admission closes in the same step, so no request is
+// accepted after it, and fl_native_next then ends dispatch. Requests still
+// queued stay unanswered and drop at retirement. No interrupt runs.
 Word fl_native_complete(Word loop, Word outcome) {
     Owner *o = from_loop(loop);
+    int stop = fl_tag(outcome) >= 3;
     pal_mutex_lock(&o->lock);
     slot(o, o->done)->item = outcome;
     o->done++;
     o->active = 0;
+    if (stop && o->state == LIVE) {
+        o->state = STOPPING;
+        cancel_pending(o);
+    }
     FlSocket wake = o->wake;
     pal_mutex_unlock(&o->lock);
     // The provider outlives the scope, so the borrowed descriptor is open.
@@ -333,8 +342,9 @@ Word fl_native_complete(Word loop, Word outcome) {
     return 0;
 }
 
-// An owner leaving dispatch on its own closes admission but acquires no
-// interrupt reference, so this wait only covers external shutdown.
+// An owner leaving dispatch on its own, after a stop outcome or without
+// dispatching, closes admission but acquires no interrupt reference, so
+// this wait only covers external shutdown.
 Word fl_native_leave(Word loop) {
     Owner *o = from_loop(loop);
     pal_mutex_lock(&o->lock);

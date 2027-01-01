@@ -451,7 +451,7 @@ import flint/option.{None, Some}
 import flint/task
 
 // Requests: Hold waits until its own cancellation flag is set.
-type Req { Double(Int) Hold Fail }
+type Req { Double(Int) Hold Fail Last(Int) }
 
 @native_only @no_suspend
 fn hold(cancel: a.RequestCancel) -> Nil {
@@ -463,6 +463,7 @@ fn serve(entered: channel.Sender(Int), req: Req, cancel: a.RequestCancel) -> a.D
   case req {
     Double(n) -> a.DispatchCompleted(int.to_string(n * 2))
     Fail -> a.DispatchFailed("fail")
+    Last(n) -> a.DispatchCompletedAndStop(int.to_string(n * 2))
     Hold -> {
       let _ = channel.try_send(entered, 1)
       hold(cancel)
@@ -495,6 +496,23 @@ fn show(c: a.Completion(String, String)) -> String {
     a.DispatchCompleted(text) -> text
     a.DispatchInterrupted -> "interrupted"
     a.DispatchFailed(e) -> "failed " <> e
+    a.DispatchCompletedAndStop(text) -> "last " <> text
+    a.DispatchFailedAndStop(e) -> "quit " <> e
+  }
+}
+
+// Fails every request and ends the owner, then reports a late failure.
+@native_only @no_suspend
+fn quitting(_: Int, loop: a.NativeLoop(Int, Int, String)) -> a.NativeExit(String) {
+  a.dispatch_loop(loop, fn(_, _) { a.DispatchFailedAndStop("bye") })
+  a.NativeSetupFailed("closed")
+}
+
+@native_only @no_suspend
+fn next_int(owner: a.NativeOwner(Int, Int, String)) -> a.DispatchOutcome(Int, String) {
+  case a.take_completed(from: owner) {
+    Ok(a.Completion(_, outcome)) -> outcome
+    Error(_) -> next_int(owner)
   }
 }
 
@@ -560,6 +578,28 @@ fn early(kind: Int, loop: a.NativeLoop(Int, Int, String)) -> a.NativeExit(String
     })
   })
   assert woken == Ok("8")
+  // A handler ends its owner while the scope body is still running.
+  let stopped = task.scope(fn(s) {
+    let assert Ok(owner) = a.start_native(tx, capacity: 2, setup: setup, in: s)
+    let assert Ok(_) = a.try_submit_native(to: owner, request: Last(5))
+    let last = show(next(owner))
+    let assert Error(a.NativeOwnerStopped(Fail)) = a.try_submit_native(to: owner, request: Fail)
+    let assert Error(channel.TryReceiveClosed) = a.take_completed(from: owner)
+    last
+  })
+  let assert Ok(last) = stopped
+  io.println(last)
+  let quit = task.scope(fn(s) {
+    let assert Ok(owner) = a.start_native(0, capacity: 2, setup: quitting, in: s)
+    let assert Ok(_) = a.try_submit_native(to: owner, request: 1)
+    // A request behind the last one is either refused or never answered.
+    let _ = a.try_submit_native(to: owner, request: 2)
+    let assert a.DispatchFailedAndStop(reason) = next_int(owner)
+    let assert Error(channel.TryReceiveClosed) = a.take_completed(from: owner)
+    reason
+  })
+  let assert Error(_) = quit
+  io.println("quit bye")
   case early {
     Error(task.TaskFailure(None, [task.TeardownReport(i, r, op, d, code), task.TeardownReport(j, _, _, _, _)])) ->
       io.println("teardown " <> int.to_string(i) <> " " <> int.to_string(j) <> " " <> r <> "." <> op <> " " <> d <> " " <> int.to_string(code))
@@ -567,7 +607,7 @@ fn early(kind: Int, loop: a.NativeLoop(Int, Int, String)) -> a.NativeExit(String
   }
 }
 ''')
-        self.compare('42\nobserved interrupted\nfailed fail\nteardown 2 2 db.close sqlite 5\n')
+        self.compare('42\nobserved interrupted\nfailed fail\nlast 10\nquit bye\nteardown 2 2 db.close sqlite 5\n')
 
     def test_native_owner_contracts(self):
         for extra, statement, reason in [
