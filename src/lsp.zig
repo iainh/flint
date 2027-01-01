@@ -230,6 +230,7 @@ const Project = struct {
                         .range = .{ .start = first, .end = end },
                         .edit = .{ .range = .{ .start = .{ .line = from.line, .character = from.character }, .end = .{ .line = to.line, .character = to.character } }, .newText = edit.text },
                         .name = if (finding.id == .unused_import) importName(text[edit.start..edit.end]) else "",
+                        .enabled = collector.policy.level(finding.id) != .allow,
                     });
                 }
                 for (result.warnings) |warning| {
@@ -584,7 +585,7 @@ pub fn serve(io: std.Io) !u8 {
                     .documentSymbolProvider = true,
                     .documentFormattingProvider = true,
                     .renameProvider = .{ .prepareProvider = true },
-                    .codeActionProvider = .{ .codeActionKinds = .{ "quickfix", "refactor.extract", "refactor.rewrite" } },
+                    .codeActionProvider = .{ .codeActionKinds = .{ "quickfix", "refactor.extract", "refactor.rewrite", "source.fixAll.flint" } },
                     .workspaceSymbolProvider = true,
                     .callHierarchyProvider = true,
                     .foldingRangeProvider = true,
