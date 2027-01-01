@@ -563,13 +563,15 @@ The release requires heterogeneous groups, timeouts, races, selection, scoped ac
 
 Reuse the changes from the separate performance checkout, including its `bench/bootstrap.py` harness, `bench/llvm-pipeline.md` measurements and regression tests. Compare the integrated compiler with its immediate predecessor on the same sources and hardware.
 
-- [ ] Integrate numeric and length lowering, LLVM attributes and metadata in both backends. Check boundary values, overflow and generated code with both compilers.
-- [ ] Remove redundant reference-count updates for borrowed reads, dictionary lookups, automatic list traversal and moves from uniquely owned fields. Check ownership with shared snapshots, final releases and cancellation paths.
-- [ ] Integrate faster diagnostics, contract imports and recursive type comparisons. Compare clean and incremental results after edits, errors and reversions.
-- [ ] Install and discover the optional ThinLTO helper and stream LLVM output from the self-hosted compiler. Verify fallback without the helper, small builds that bypass ThinLTO and byte-identical LLVM across all three bootstrap stages. Keep release ThinLTO at `-O2`.
-- [ ] Repeat clean build time, peak RSS, reference-count and application runtime measurements. Use the same fixed input with the helper and streaming each on and off. Publish the results with the bitwise, floating-point and immutable-data workloads.
+- [x] Integrate numeric and length lowering, LLVM attributes and metadata in both backends. Check boundary values, overflow and generated code with both compilers.
+- [x] Remove redundant reference-count updates for borrowed reads, dictionary lookups and moves from uniquely owned fields. Check ownership with shared snapshots, final releases and cancellation paths.
+- [x] Integrate faster diagnostics, contract imports and recursive type comparisons. Compare clean and incremental results after edits, errors and reversions.
+- [x] Install and discover the optional ThinLTO helper and stream LLVM output from the self-hosted compiler. Verify fallback without the helper, small builds that bypass ThinLTO and byte-identical LLVM across all three bootstrap stages. Keep release ThinLTO at `-O2`.
+- [x] Repeat clean build time, peak RSS, reference-count and application runtime measurements. Use the same fixed input with the helper and streaming each on and off. Publish the results with the bitwise, floating-point and immutable-data workloads.
 
-The original Linux x86-64 experiments reduced self-compilation reference-count updates from about 123.6 million to 73.6 million. In a separate comparison, the helper and streaming together reduced median clean self-build time from 11.431 s to 9.272 s with identical IR and executables. `-O1` saved 6.9% on clean self-builds but slowed the forced-ThinLTO floating-point workload by 38%. These are reference measurements, not release results.
+Ownership tests pass with shared snapshots, final releases and cancellation. Loops don't borrow the lists they consume. A prototype that did [raised peak memory by 18–30%](bench/llvm-pipeline.md#loops-dont-borrow-their-lists) without a clear gain in speed.
+
+Against 0.23.1 on the same source, clean self-builds take 11.76 s instead of 14.52 s, and self-compilation makes 130.7 million reference-count updates instead of 172.1 million. Release ThinLTO stays at `-O2`: an earlier comparison found that `-O1` saved 6.9% on clean self-builds but slowed the floating-point workload by 38%.
 
 ## After 0.24 · Make ordinary code allocate less
 
