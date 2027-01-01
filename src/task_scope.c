@@ -1,7 +1,6 @@
 #include "rt.h"
 #include "pool.h"
 #include "task_failure.h"
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 
@@ -62,13 +61,15 @@ Word fl_task_is_cancelled(void) { return fl_group_current_cancelled(); }
 // DESIGN §17: a suspension point observes cancellation on the abnormal path.
 Word fl_task_yield(void) {
     if (fl_group_current_cancelled()) return fl_task_abandon();
-    sched_yield();
+    fl_group_yield();
+    // The job run meanwhile may have cancelled this one, e.g. a race winner.
+    if (fl_group_current_cancelled()) return fl_task_abandon();
     return 0;
 }
 
 // Non-refusing entry shims: the callee owns its inputs from entry. On an
 // abnormal exit it has released them and left no value behind.
-static FlInvokeStatus enter1(Word (*apply)(Word), Word arg, Word *out) {
+FlInvokeStatus fl_task_enter1(Word (*apply)(Word), Word arg, Word *out) {
     int saved = abandoned;
     abandoned = 0;
     Word value = apply(arg);
@@ -102,7 +103,7 @@ static void run_child(void *ctx) {
     Word value;
     Child *saved = running;
     running = child;
-    FlInvokeStatus status = enter1(child->invoke, child->work, &value);
+    FlInvokeStatus status = fl_task_enter1(child->invoke, child->work, &value);
     running = saved;
     if (status == FL_OK) {
         child->value = value;

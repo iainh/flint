@@ -99,7 +99,7 @@ const Function = struct {
 
     fn launches(f: Function) bool {
         if (!f.task()) return false;
-        for ([_]Str{ "map", "map_limit", "try_map", "try_map_limit", "start" }) |name|
+        for ([_]Str{ "map", "map_limit", "try_map", "try_map_limit", "start", "race", "race_ok", "with_timeout", "blocking" }) |name|
             if (eq(f.decl.name, name)) return true;
         return false;
     }
@@ -427,7 +427,7 @@ const Frame = struct {
             // The failure ADTs hold only data. Their type arguments are
             // already queued above; Scope and Handle stay confined.
             if (eq(module, "flint/task")) {
-                for ([_]Str{ "TaskFailure", "RuntimeFailure", "TryTaskFailure", "RuntimeCause", "TeardownReport" }) |name| {
+                for ([_]Str{ "TaskFailure", "RuntimeFailure", "TryTaskFailure", "RuntimeCause", "TeardownReport", "RaceOkFailure", "TimeoutOutcome" }) |name| {
                     if (eq(member, name)) continue :next;
                 }
                 return v;
@@ -681,8 +681,11 @@ const Frame = struct {
                     const worker = f != null and f.?.launches() and typed(slot).signature != null;
                     if (worker) {
                         if (!v.shareable) return self.d.fail(arg.loc, "{s} requires a callback with proven shareable captures", .{call.name});
-                        if (v.capture) |s| s.restrict(arg.loc, "captured callback", .placement);
-                        try v.effects.fits(self.d, arg.loc, call.name, .{ .suspends = true });
+                        // DESIGN §18: blocking work runs on its own pool. It may
+                        // be native-only but must never suspend there.
+                        const blocking = eq(f.?.decl.name, "blocking");
+                        if (!blocking) if (v.capture) |s| s.restrict(arg.loc, "captured callback", .placement);
+                        try v.effects.fits(self.d, arg.loc, call.name, .{ .suspends = !blocking, .native = blocking });
                     }
                     if (conditional or scope) try self.effects.include(self.a, v.effects);
                     if (!conditional and typed(slot).signature == null) {

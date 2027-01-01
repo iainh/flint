@@ -1,6 +1,8 @@
 #ifndef FLINT_POOL_H
 #define FLINT_POOL_H
 
+#include <stdint.h>
+
 typedef struct FlGroup FlGroup;
 
 // Process-wide CPU permits. Set FLINT_WORKERS before the first pool call.
@@ -19,11 +21,28 @@ void fl_group_cancel(FlGroup *group);
 int fl_group_cancelled(FlGroup *group);
 // Whether the job running on this thread, if any, has been cancelled.
 int fl_group_current_cancelled(void);
+// Cancel one admitted child, found by its ctx, and everything it started,
+// without cancelling its siblings. A finished child is left alone.
+void fl_group_cancel_child(FlGroup *group, void *ctx);
+// Let other work run: a job runs one ready job on this stack, if any,
+// before continuing; anything else just yields the CPU.
+void fl_group_yield(void);
+// DESIGN §17: a group may carry a CLOCK_MONOTONIC deadline, set before its
+// first start. The current job inherits the earliest one among its
+// ancestors; 0 means none.
+void fl_group_set_deadline(FlGroup *group, int64_t deadline_ns);
+int64_t fl_group_current_deadline(void);
 
 // Wait for one admitted child to finish or be skipped. Only children waited
 // on individually need unique ctx values. Admission stays open unless
 // cancelled. Check cancellation before reading a result slot.
 void fl_group_wait(FlGroup *group, void *ctx);
+
+// A worker about to wait passively outside the pool, as for a blocking job,
+// lends its CPU permit and reclaims one before running Flint again. Both do
+// nothing on a thread that isn't running a job.
+void fl_group_lend_permit(void);
+void fl_group_reclaim_permit(void);
 
 // Close admission, drain all children and free the group. 0 means cancelled.
 int fl_group_join(FlGroup *group);

@@ -122,6 +122,60 @@ static void refusal(int n) {
     assert(!pthread_barrier_destroy(&barrier));
 }
 
+// Cancelling one child reaches its own nested groups and outer-cancels
+// their joins, but leaves its sibling and the parent group alone.
+static atomic_int loser_status, winner_ran;
+
+static void loser(void *ctx) {
+    (void)ctx;
+    while (!fl_group_current_cancelled()) fl_group_yield();
+    FlGroup *nested = fl_group_new();
+    assert(nested && fl_group_cancelled(nested));
+    atomic_store(&loser_status, fl_group_join_status(nested));
+}
+
+static void winner(void *ctx) {
+    FlGroup *g = ctx;
+    assert(!fl_group_current_cancelled());
+    fl_group_cancel_child(g, &loser_status);
+    atomic_store(&winner_ran, 1);
+}
+
+// DESIGN §17: the current job sees the earliest deadline of its ancestors.
+static void deadlines(void *ctx) {
+    int64_t *seen = ctx;
+    seen[0] = fl_group_current_deadline();
+    FlGroup *inner = fl_group_new();
+    assert(inner);
+    fl_group_set_deadline(inner, seen[1]);
+    assert(fl_group_start(inner, increment, &seen[2]));
+    assert(fl_group_join(inner));
+}
+
+static void inherited(void *ctx) {
+    int64_t *seen = ctx;
+    seen[3] = fl_group_current_deadline();
+}
+
+static void sole_child(void) {
+    FlGroup *g = fl_group_new();
+    assert(g);
+    assert(fl_group_start(g, loser, &loser_status));
+    assert(fl_group_start(g, winner, g));
+    assert(fl_group_join_status(g) == FL_GROUP_OK);
+    assert(atomic_load(&winner_ran) && atomic_load(&loser_status) == FL_GROUP_OUTER_CANCELLED);
+    assert(!fl_group_current_deadline());
+    int64_t seen[4] = {0, 500, 0, 0};
+    g = fl_group_new();
+    fl_group_set_deadline(g, 900);
+    assert(fl_group_start(g, deadlines, seen));
+    assert(fl_group_join(g) && seen[0] == 900 && seen[2] == 1);
+    FlGroup *outer = fl_group_new();
+    fl_group_set_deadline(outer, 300);
+    assert(fl_group_start(outer, inherited, seen));
+    assert(fl_group_join(outer) && seen[3] == 300);
+}
+
 static void test(int n) {
     alarm(30);
     assert(!setenv("FLINT_WORKERS", n == 1 ? "1" : "2", 1));
@@ -143,6 +197,7 @@ static void test(int n) {
         assert(fl_group_join(g) && a == 1 && b == 1);
     }
     refusal(n);
+    sole_child();
 }
 
 int main(void) {

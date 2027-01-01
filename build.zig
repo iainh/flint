@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .link_libc = true,
         }) });
-        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c", "src/reactor.c", "src/timer_service.c" } });
+        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c", "src/reactor.c", "src/timer_service.c", "src/task_race.c", "src/blocking_pool.c" } });
         compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
@@ -134,6 +134,14 @@ pub fn build(b: *std.Build) void {
         run.setEnvironmentVariable("FLINT_WORKERS", "4");
         tests.dependOn(&run.step);
     }
+    const blocking_tests = b.addExecutable(.{ .name = "blocking-pool-tests", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    blocking_tests.root_module.addIncludePath(b.path("src"));
+    blocking_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/blocking_pool.c", "src/blocking_pool.c", "src/pool.c", "src/task_scope.c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+    tests.dependOn(&b.addRunArtifact(blocking_tests).step);
     const timer_tests = b.addExecutable(.{ .name = "timer-service-tests", .root_module = b.createModule(.{
         .target = target,
         .optimize = optimize,

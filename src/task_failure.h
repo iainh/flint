@@ -24,6 +24,7 @@ Word fl_task_abandon(void);
 Word fl_task_abandoned(void);
 // Non-refusing entry shim for a two-argument Flint callback. FL_ABNORMAL
 // means the callee released its inputs and produced no value.
+FlInvokeStatus fl_task_enter1(Word (*apply)(Word), Word arg, Word *out);
 FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word a, Word b, Word *out);
 
 // TaskFailure(Some(cause), []). Fieldless causes take no detail word.
