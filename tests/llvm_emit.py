@@ -6,7 +6,14 @@ import sys
 import tempfile
 
 TOOL = os.path.abspath(sys.argv[1])
-VALID = "define i64 @answer() {\n  ret i64 42\n}\n"
+# The data section contains a literal LF, and reading it needs a relocation.
+VALID = """@value = global i32 10
+define i32 @main() {
+  %n = load volatile i32, ptr @value
+  %result = add i32 %n, 32
+  ret i32 %result
+}
+"""
 # Parses, but %x uses %y before its definition in the same block.
 UNVERIFIED = """define i32 @loop() {
 entry:
@@ -37,17 +44,25 @@ with tempfile.TemporaryDirectory() as d:
     assert result.returncode == 0 and result.stderr == b"", result
     with open(out, "rb") as f:
         written = f.read()
-    assert written[:4] in (b"\x7fELF", b"\xcf\xfa\xed\xfe"), written[:4]
+    if os.name == 'nt':
+        assert written[:2] == b'\x64\x86', written[:2]  # IMAGE_FILE_MACHINE_AMD64
+    else:
+        assert written[:4] in (b"\x7fELF", b"\xcf\xfa\xed\xfe"), written[:4]
+    assert b'\n' in written
 
     # A pipe receives the same object, and stdout is flushed rather than closed.
     result = run(VALID, "-", d)
     assert result.returncode == 0 and result.stdout == written, result
+    if os.name == 'nt':
+        exe = os.path.join(d, 'probe.exe')
+        subprocess.run(['clang', '-fuse-ld=lld', out, '-o', exe], check=True)
+        assert subprocess.run([exe], timeout=10).returncode == 42
 
     # A failure before writing leaves an earlier object alone.
     failed(run("define i64 @broken( {", out, d), "input.ll")
     failed(run(UNVERIFIED, out, d), "invalid module")
     assert os.path.exists(out)
-    failed(run(VALID, os.path.join(d, "missing", "out.o"), d), "No such file or directory")
+    failed(run(VALID, os.path.join(d, "missing", "out.o"), d), "out.o")
     failed(subprocess.run([TOOL, os.path.join(d, "absent.ll"), out], capture_output=True), "absent.ll")
 
     if os.path.exists("/dev/full"):

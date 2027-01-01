@@ -14,6 +14,34 @@ permissions:
   contents: read
 
 jobs:
+  llvm-helper:
+    name: Emit and run a COFF object with flint-llvm.exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The standalone Clang installer doesn't supply the full C API SDK.
+      # Keep the helper off the bootstrap job's PATH to exercise both routes.
+      - name: Extract the LLVM C headers, import library and DLL
+        shell: pwsh
+        run: |
+          $sdk = 'clang+llvm-20.1.8-x86_64-pc-windows-msvc'
+          $archive = "$env:RUNNER_TEMP/llvm.tar.xz"
+          curl.exe -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/$sdk.tar.xz" -o $archive
+          if ($LASTEXITCODE) { throw 'LLVM download failed' }
+          if ((Get-FileHash $archive).Hash -ne 'f229769f11d6a6edc8ada599c0cda964b7dee6ab1a08c6cf9dd7f513e85b107f') { throw 'LLVM checksum mismatch' }
+          New-Item -ItemType Directory -Force build | Out-Null
+          tar -xf $archive -C build --strip-components 1 "$sdk/include/llvm-c" "$sdk/include/llvm/Config" "$sdk/lib/LLVM-C.lib" "$sdk/bin/LLVM-C.dll"
+          if ($LASTEXITCODE) { throw 'LLVM extraction failed' }
+      - name: Compare binary stdout with file output and link the result
+        shell: pwsh
+        run: |
+          # Use the compiler that ships with the runner's C++ standard library.
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cl.exe /std:c++17 /O2 /Ibuild/include compiler/emit.cpp build/lib/LLVM-C.lib /Fe:build/bin/flint-llvm.exe
+          if ($LASTEXITCODE) { throw 'flint-llvm build failed' }
+          python tests/llvm_emit.py build/bin/flint-llvm.exe
+
   front-ll:
     name: Emit front.ll on Linux
     runs-on: ubuntu-latest
@@ -112,8 +140,29 @@ jobs:
             if ((Get-FileHash front.ll).Hash -ne (Get-FileHash $stage).Hash) { throw "$stage differs from Linux front.ll" }
           }
 
-      - name: Run project commands and examples
-        run: python tests/windows.py compiler/build/front.exe
+      - name: Package stage 3 and test the extracted Windows distribution
+        run: |
+          $dist = "$env:RUNNER_TEMP/dist"
+          $check = "$env:RUNNER_TEMP/extracted"
+          git archive -o "$env:RUNNER_TEMP/source.zip" HEAD
+          if ($LASTEXITCODE) { throw 'Source archive failed' }
+          Expand-Archive "$env:RUNNER_TEMP/source.zip" $dist
+          New-Item -ItemType Directory "$dist/compiler/build", "$dist/build" | Out-Null
+          Copy-Item compiler/build/front.exe "$dist/compiler/build/flint.exe"
+          Copy-Item build/front-runtime.lib, build/front-library.lib "$dist/build"
+          tar -acf flint-windows-x86_64.zip -C $dist .
+          if ($LASTEXITCODE) { throw 'Windows archive failed' }
+          Expand-Archive flint-windows-x86_64.zip $check
+          $compiler = "$check/compiler/build/flint.exe"
+          $version = (Get-Content editors/vscode/package.json -Raw | ConvertFrom-Json).version
+          if ((& $compiler --version) -ne "flint $version") { throw 'Version mismatch' }
+          python "$check/tests/windows.py" $compiler
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flint-windows-x86_64
+          path: flint-windows-x86_64.zip
+          if-no-files-found: error
 
       # Conformance, directory, lookup and clock use SQLite; tiles uses raylib. Flint
       # spawns tools by PATH search for .exe files, so install pkgconfiglite
@@ -134,6 +183,16 @@ jobs:
 
       - name: Language server
         run: python tests/lsp.py compiler/build/front.exe --lsp
+
+      - name: VS Code extension host
+        run: |
+          npm ci --prefix editors/vscode --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { throw 'Extension dependencies failed' }
+          $zip = "$env:RUNNER_TEMP/code.zip"
+          curl.exe -fsSL --retry 3 https://update.code.visualstudio.com/1.151.1/win32-x64-archive/stable -o $zip
+          if ($LASTEXITCODE) { throw 'VS Code download failed' }
+          Expand-Archive $zip "$env:RUNNER_TEMP/code"
+          python tests/vscode.py "$env:RUNNER_TEMP/code/Code.exe" compiler/build/front.exe
 
       - name: Gleam compatibility
         run: python tests/gleam.py compiler/build/front.exe --front

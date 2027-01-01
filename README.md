@@ -6,7 +6,7 @@ New to Flint? Follow [Writing Flint](WRITING_FLINT.md) to build a command-line p
 
 ## Create your first project
 
-Install Git, a C compiler available as `cc` and the libc development files. On x86-64 Linux, put the [released `flint` binary](https://github.com/iainh/flint/releases/latest) on your `PATH`. On ARM64 Linux, [build Flint from source](#run-the-receipt-calculator). Install Clang 15 or later for release builds and C imports.
+On Windows, [install Flint and the Windows toolchain](#bootstrap-flint-on-windows). On Linux, install Git, a C compiler available as `cc` and the libc development files. On x86-64 Linux, put the [released `flint` binary](https://github.com/iainh/flint/releases/latest) on your `PATH`. On ARM64 Linux, [build Flint from source](#run-the-receipt-calculator). Install Clang 15 or later for release builds and C imports.
 
 ```sh
 flint new hello
@@ -521,7 +521,20 @@ The parser reads tokens on demand from a snapshot of each file. It can reject a 
 
 ## Bootstrap Flint on Windows
 
-Flint's Windows port targets `x86_64-windows-msvc` on Windows 10 and 11 through `front` alone, installed as `flint.exe`. It needs no Zig: Windows builds use Clang, `lld-link`, `llvm-lib` and `llvm-nm` from [LLVM for Windows](https://github.com/llvm/llvm-project/releases), plus the Windows SDK from Visual Studio Build Tools. The [Windows workflow](.github/workflows/windows.yml) tests the native compiler and examples. See the [roadmap](ROADMAP.md#0220--run-flint-natively-on-windows-10-and-11) for outstanding release checks.
+Flint targets `x86_64-windows-msvc` on Windows 10 and 11 through the self-hosted compiler, installed as `flint.exe`. Install [LLVM for Windows](https://github.com/llvm/llvm-project/releases) with Clang, `lld-link`, `llvm-lib` and `llvm-nm`, plus the C++ build tools and Windows SDK from Visual Studio Build Tools. You don’t need Zig.
+
+Download `flint-v0.22.0-windows-x86_64.zip` from [GitHub Releases](https://github.com/iainh/flint/releases/tag/v0.22.0) and extract the whole archive. From the extracted directory in PowerShell, run:
+
+```powershell
+$env:Path = "$PWD\compiler\build;$env:Path"
+flint --version
+cd examples/receipt
+echo 200 | flint run
+```
+
+Expect `flint 0.22.0` and `tax=26 total=226`. Keep `compiler/build/flint.exe` in place so it can find `src/` and the runtime archives. The [Windows workflow](.github/workflows/windows.yml) tests the extracted compiler, native examples and VS Code. Live Zed verification on Windows is [deferred](ROADMAP.md#deferred-editor-checks).
+
+### Build the Windows compiler from source
 
 Emit the compiler's LLVM on Linux with `(cd compiler && ./build/front --llvm) > front.ll`, then copy `front.ll` to a checkout on Windows. In PowerShell at the repository root, package the runtime and link stage 1:
 
@@ -543,6 +556,18 @@ The two `--build` commands build stages 2 and 3 natively. Each stage’s `--llvm
 `build` publishes `build/<name>.exe`, and `run` starts the program while holding the build lock. If a program is still running, Flint renames its locked executable to `.flint-old-*` and replaces it. `clean` removes these leftovers. `build --lib --header` produces `<name>.dll`, its import library `<name>.dll.lib` and a header, with no static archive. The DLL exports only the generated API.
 
 Build caches are off on Windows, so every build starts from source. Pass `CPPFLAGS` and `LDFLAGS` to locate C libraries, for example from vcpkg. Flint finds tools such as `pkg-config` by searching `PATH` for `.exe` files, so a `.bat` wrapper won't work. `examples/clock/build.ps1` replaces the Makefile, and `examples/lookup` uses Winsock2. Run `python tests/windows.py compiler/build/front.exe` for the project command checks. Add `--examples` to also run `directory`, `lookup`, `clock` and `tiles`. `python tests/bootstrap.py --windows compiler/build/front.exe` runs the conformance suite with the one native compiler.
+
+### Optional Windows LLVM helper
+
+For `flint-llvm.exe`, use the full [LLVM 20.1.8 Windows x64 SDK](https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/clang%2Bllvm-20.1.8-x86_64-pc-windows-msvc.tar.xz). Set `LLVM_ROOT` to the extracted directory containing `include`, `lib` and `bin`. Open Visual Studio’s x64 Developer PowerShell so `cl.exe` matches the installed C++ headers. From the repository root, run:
+
+```powershell
+cl.exe /std:c++17 /O2 "/I$env:LLVM_ROOT/include" compiler/emit.cpp "$env:LLVM_ROOT/lib/LLVM-C.lib" /Fe:compiler/build/flint-llvm.exe /Focompiler/build/emit.obj
+Copy-Item "$env:LLVM_ROOT/bin/LLVM-C.dll" compiler/build/ -Force
+python tests/llvm_emit.py compiler/build/flint-llvm.exe
+```
+
+Keep `LLVM-C.dll` beside the helper. The test compares the COFF object written to disk with the binary output from a pipe, then links and runs it. If the helper is absent or fails, Flint uses Clang.
 
 ## Validate the compiler
 
