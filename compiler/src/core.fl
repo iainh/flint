@@ -20,6 +20,11 @@ pub type Node {
   Let(String, Expr, Expr)
   Lambda(List(Param), Expr)
   Match(Expr, List(Arm))
+  // Only joins.fl creates these, after verification. Join names the code
+  // that a Jump inside its last expression continues with. It isn't a value
+  // and can't escape.
+  Join(String, List(Param), Expr, Expr)
+  Jump(String, List(Expr))
   // Only live.fl creates these, after verification. Local then moves its
   // owner, Copy retains it, and Drop releases names before its body runs.
   Copy(String)

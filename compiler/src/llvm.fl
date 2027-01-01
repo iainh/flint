@@ -9,6 +9,7 @@ import flint/result
 import flint/string
 import flint/writer
 import intrinsic
+import joins
 import live
 import ranges
 import recursion
@@ -914,9 +915,48 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         _, _ -> match_value(g, s, value, [a, b], tail)
       }
     core.Expr(_, _, core.Match(value, items)) -> match_value(g, s, value, items, tail)
+    core.Expr(_, _, core.Join(_, _, _, _)) -> join_point(g, s, e, tail)
+    core.Expr(_, _, core.Jump(name, args)) -> {
+      let Args(out, vs) = arguments(g, s, args)
+      let stored = list.index_fold(vs, out, fn(acc, v, i) { line(acc, join(["store i64 ", v, ", ptr ", parameter(name, i)])) })
+      let Value(next, dead) = fresh(stored, "dead")
+      let end = line(next, join(["br label %", name, "\n", dead, ":"]))
+      // Nothing reaches the rest of this path. Give it a complete block.
+      case tail { False -> Value(end, "0") True -> Value(line(end, "unreachable"), "") }
+    }
     _ -> case simple(g, s, e, tail) {
       Value(out, v) -> case tail { False -> Value(out, v) True -> Value(line(out, string.append("ret i64 ", v)), "") }
     }
+  }
+}
+
+// joins.fl numbers each join within its function.
+fn parameter(name: String, i: Int) -> String { join(["%", name, ".", num(i)]) }
+
+// Keep one slot per field and a label. LLVM turns both into phi nodes.
+// A recursive call in either part stays next to its ret when tail is set.
+fn join_point(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
+  case e {
+    core.Expr(_, _, core.Join(name, params, body, start)) -> {
+      let slots = list.index_fold(params, g, fn(acc, _, i) { line(acc, parameter(name, i) <> " = alloca i64") })
+      let Value(ready, out) = case tail { True -> Value(slots, "") False -> assign(slots, "alloca i64") }
+      let Value(named, done) = fresh(ready, "done")
+      let finish = fn(value) {
+        let Value(end, v) = value
+        case tail { True -> end False -> line(end, join(["store i64 ", v, ", ptr ", out, "\nbr label %", done])) }
+      }
+      let entered = line(finish(expr(named, s, start, tail)), name <> ":")
+      let #(loaded, scope) = list.index_fold(params, #(entered, s), fn(acc, p, i) {
+        let #(state, env) = acc
+        let core.Param(n, t) = p
+        let Value(next, v) = assign(state, "load i64, ptr " <> parameter(name, i))
+        // live.fl renames a parameter with no uses to _.
+        case n { "_" -> #(drop(next, t, v), env) _ -> #(next, extend(env, Local(n, t, v))) }
+      })
+      let end = finish(expr(loaded, scope, body, tail))
+      case tail { True -> Value(end, "") False -> assign(line(end, done <> ":"), "load i64, ptr " <> out) }
+    }
+    _ -> Value(fail(g, "expected a join"), "")
   }
 }
 
@@ -988,6 +1028,7 @@ fn unpack(g: Gen, captures: List(Local), env: Dict(String, Local), i: Int) -> En
 fn inline_policy(body: core.Expr) -> String {
   case body {
     core.Expr(_, _, core.Let(_, _, rest)) -> inline_policy(rest)
+    core.Expr(_, _, core.Join(_, _, _, rest)) -> inline_policy(rest)
     core.Expr(_, _, core.Match(_, [core.Arm(core.Tag(_, _), _), .._])) -> " noinline"
     _ -> ""
   }
@@ -1051,7 +1092,7 @@ fn periodic(g: Gen, fast: String, args: String, count: String, period: String, c
 // Ghodrat et al., doi:10.1007/s10617-009-9043-5. Dispatch once, outside
 // both loops. Calls through the original symbol still take this guard.
 fn version(g: Gen, names: Dict(String, core.Fun), f: core.Fun, path: String) -> Gen {
-  case live.function(f) { core.Fun(name, params, _, body) -> case ranges.countdown(names, f) {
+  case live.function(joins.function(f, names)) { core.Fun(name, params, _, body) -> case ranges.countdown(names, f) {
     Error(_) -> function(g, names, name, Job(symbol(name), path, [], params, body), "")
     Ok(#(counter, slot, reduction)) -> {
       let args = comma(inputs(params, 0), fn(w, item) { case item { Local(_, _, v) -> writer.write(w, "i64 noundef " <> v) } })
@@ -1335,7 +1376,7 @@ pub fn incremental(input: List(core.Fun), old: String, delta: Int) -> Result(#(S
       False -> saved
     }
     fragment(available, key, name, i, fn(g) {
-      let core.Fun(_, params, _, body) = live.function(f)
+      let core.Fun(_, params, _, body) = live.function(joins.function(f, dict.new()))
       let Value(out, path) = constant(g, source_path(name), False)
       let job = Job(symbol(name), path, [], params, body)
       lifted(function(out, names, name, job, ""), names)

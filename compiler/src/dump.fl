@@ -261,6 +261,8 @@ fn term(w: writer.Writer, e: core.Expr) -> writer.Writer {
           let captures = list.fold(xs, start(w, "closure", loc, ""), term)
           list.fold(params, captures, core_param) |> term(body)
         }
+        core.Join(name, params, body, rest) -> list.fold(params, start(w, "join", loc, name), core_param) |> term(body) |> term(rest)
+        core.Jump(name, args) -> list.fold(args, start(w, "jump", loc, name), term)
         core.Let(_, _, _) -> block(w, e, 0)
       }
       close(ty(out, t))

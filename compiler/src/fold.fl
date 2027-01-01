@@ -328,6 +328,19 @@ fn fixed(f: core.Expr) -> Bool {
 // binders; callback parameters stay in their own lifted function.
 fn apply_once(work: Work, f: core.Expr, args: List(core.Expr)) -> Result(#(Work, core.Expr), Nil) {
   let #(next, g) = expr(work, f)
+  // A lambda's body reads the same scope where it stands. Binding its one
+  // argument there can't capture a name in another argument.
+  case g {
+    core.Expr(at, _, core.Lambda(ps, body)) -> case ps, args {
+      [], [] -> Ok(#(next, body))
+      [core.Param(n, _)], [x] -> Ok(#(next, core.Expr(at, core.ty(body), core.Let(n, x, body))))
+      _, _ -> Error(Nil)
+    }
+    _ -> call_once(next, g, args)
+  }
+}
+
+fn call_once(next: Work, g: core.Expr, args: List(core.Expr)) -> Result(#(Work, core.Expr), Nil) {
   use cb <- result.try(callback(g, worker_name(next), True))
   case next, g, cb {
     Work(owner, id, fs, boxes, producers), core.Expr(at, _, _), Known(name, out, ps, lifted) -> {

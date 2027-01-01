@@ -1,0 +1,411 @@
+import core
+import flint/dict
+import flint/int
+import flint/list
+import flint/result
+import flint/string
+import live
+
+// Case-of-case with join points: Maurer, Downen, Ariola and Peyton Jones,
+// Compiling without Continuations, doi:10.1145/3062341.3062380. When a
+// branch builds a value that the surrounding match takes apart, jump to the
+// matching arm with the fields instead. Each arm is emitted once, so nested
+// choices can't multiply it. GHC 9.12.2 does this in Simplify/Iteration.hs.
+//
+// This runs just before live.fl, on Core that is already verified. Caches,
+// the interpreter and editor queries never see a Join.
+
+// The pattern to test, the fields it takes apart afterwards and the same
+// tests as one pattern. Splitting a field later keeps the general path's
+// field transfer; the single pattern can match a nested constructor.
+type Shape { Shape(core.Pat, List(Inner), core.Pat, core.Expr) }
+type Inner { Inner(core.Expr, core.Pat) }
+type Target { Target(Shape, String, List(core.Param)) }
+// Fields already evaluated, latest first, and the ones the arm binds.
+type Fit { Fit(Int, List(core.Step), List(core.Expr)) Unknown }
+
+fn names(p: core.Pat) -> List(core.Param) {
+  case p {
+    core.Bind("_", _) -> []
+    core.Bind(n, t) -> [core.Param(n, t)]
+    core.Tag(_, ps) -> list.flat_map(ps, names)
+    core.Prefix(_, n) -> names(core.Bind(n, core.Con("String", [])))
+    core.Alias(a, b) -> list.append(names(a), names(b))
+    _ -> []
+  }
+}
+
+fn binds(p: core.Pat, name: String) -> Bool {
+  list.any(names(p), fn(q) { let core.Param(n, _) = q n == name })
+}
+
+// Evaluate every field once, in order, even one that the arm ignores.
+fn fit(acc: Fit, p: core.Pat, x: core.Expr) -> Fit {
+  let core.Expr(at, t, node) = x
+  case acc, p, node {
+    Fit(i, steps, args), core.Bind("_", _), _ -> Fit(i, [core.Step(at, "_", x), ..steps], args)
+    Fit(i, steps, args), core.Bind(_, _), _ -> {
+      let name = "field$" <> int.to_string(i)
+      Fit(i + 1, [core.Step(at, name, x), ..steps], [core.Expr(at, t, core.Local(name)), ..args])
+    }
+    Fit(_, _, _), core.Tag(tag, ps), core.Make(other, xs) if tag == other -> case list.length(ps) == list.length(xs) {
+      True -> list.fold(list.zip(ps, xs), acc, fn(out, pair) { let #(q, y) = pair fit(out, q, y) })
+      False -> Unknown
+    }
+    _, _, _ -> Unknown
+  }
+}
+
+fn choose(shapes: List(Shape), x: core.Expr, i: Int) -> Result(#(Int, Fit), Nil) {
+  case shapes, x {
+    [Shape(core.Tag(tag, _), _, _, _), ..rest], core.Expr(_, _, core.Make(other, _)) if tag != other -> choose(rest, x, i + 1)
+    [Shape(core.Bind("_", _), _, _, _), .._], core.Expr(at, _, core.Make(_, xs)) ->
+      Ok(#(i, Fit(0, list.fold(xs, [], fn(acc, y) { [core.Step(at, "_", y), ..acc] }), [])))
+    [Shape(_, _, whole, _), .._], core.Expr(_, _, core.Make(_, _)) -> case fit(Fit(0, [], []), whole, x) {
+      Unknown -> Error(Nil)
+      found -> Ok(#(i, found))
+    }
+    _, _ -> Error(Nil)
+  }
+}
+
+// Every result of an expression, looking through blocks and choices.
+fn any_leaf(e: core.Expr, f: fn(core.Expr) -> Bool) -> Bool {
+  case e {
+    core.Expr(_, _, core.Let(_, _, body)) -> any_leaf(body, f)
+    core.Expr(_, _, core.Match(_, arms)) -> list.any(arms, fn(arm) { let core.Arm(_, body) = arm any_leaf(body, f) })
+    core.Expr(_, _, core.Join(_, _, body, start)) -> any_leaf(body, f) || any_leaf(start, f)
+    core.Expr(_, _, core.Jump(_, _)) -> False
+    _ -> f(e)
+  }
+}
+
+// Rename free names through env. With a suffix, rename every binder too, so
+// that a body can move into another scope without capturing its names.
+fn binder(env: Dict(String, String), suffix: String, n: String) -> Dict(String, String) {
+  case suffix, n { "", _ | _, "_" | _, "guard$" -> dict.delete(env, n) _, _ -> dict.insert(env, n, n <> suffix) }
+}
+
+fn renamed(env: Dict(String, String), n: String) -> String { result.unwrap(dict.get(env, n), n) }
+
+fn pattern(p: core.Pat, env: Dict(String, String)) -> core.Pat {
+  case p {
+    core.Bind(n, t) -> core.Bind(renamed(env, n), t)
+    core.Prefix(s, n) -> core.Prefix(s, renamed(env, n))
+    core.Tag(tag, ps) -> core.Tag(tag, list.map(ps, fn(q) { pattern(q, env) }))
+    core.Alias(a, b) -> core.Alias(pattern(a, env), pattern(b, env))
+    _ -> p
+  }
+}
+
+fn scope(ps: List(core.Param), env: Dict(String, String), suffix: String) -> #(List(core.Param), Dict(String, String)) {
+  let inner = list.fold(ps, env, fn(acc, p) { let core.Param(n, _) = p binder(acc, suffix, n) })
+  #(list.map(ps, fn(p) { let core.Param(n, t) = p core.Param(renamed(inner, n), t) }), inner)
+}
+
+fn rename_block(e: core.Expr, env: Dict(String, String), suffix: String, steps: List(core.Step)) -> core.Expr {
+  case e {
+    core.Expr(at, _, core.Let(n, value, body)) -> {
+      let inner = binder(env, suffix, n)
+      rename_block(body, inner, suffix, [core.Step(at, renamed(inner, n), rename(value, env, suffix)), ..steps])
+    }
+    _ -> core.sequence(steps, rename(e, env, suffix))
+  }
+}
+
+fn rename(e: core.Expr, env: Dict(String, String), suffix: String) -> core.Expr {
+  let core.Expr(at, t, node) = e
+  let all = fn(xs) { list.map(xs, fn(x) { rename(x, env, suffix) }) }
+  core.Expr(at, t, case node {
+    core.Local(n) -> core.Local(renamed(env, n))
+    core.Direct(n, xs) -> core.Direct(n, all(xs))
+    core.Apply(f, xs) -> core.Apply(rename(f, env, suffix), all(xs))
+    core.Make(tag, xs) -> core.Make(tag, all(xs))
+    core.Binary(op, a, b) -> core.Binary(op, rename(a, env, suffix), rename(b, env, suffix))
+    core.Neg(a) -> core.Neg(rename(a, env, suffix))
+    core.Let(_, _, _) -> {
+      let core.Expr(_, _, block) = rename_block(e, env, suffix, [])
+      block
+    }
+    core.Lambda(ps, body) -> {
+      let #(qs, inner) = scope(ps, env, suffix)
+      core.Lambda(qs, rename(body, inner, suffix))
+    }
+    core.Match(x, arms) -> core.Match(rename(x, env, suffix), list.map(arms, fn(arm) {
+      let core.Arm(p, body) = arm
+      let #(_, inner) = scope(names(p), env, suffix)
+      core.Arm(pattern(p, inner), rename(body, inner, suffix))
+    }))
+    core.Join(j, ps, body, start) -> {
+      let #(qs, inner) = scope(ps, env, suffix)
+      core.Join(j, qs, rename(body, inner, suffix), rename(start, env, suffix))
+    }
+    core.Jump(j, xs) -> core.Jump(j, all(xs))
+    _ -> node
+  })
+}
+
+// Ask the ownership pass for the free names, as fold.callback does.
+fn free(ps: List(core.Param), body: core.Expr) -> List(core.Expr) {
+  let core.Expr(at, t, _) = body
+  case live.function(core.Fun("", [], t, core.Expr(at, t, core.Lambda(ps, body)))) {
+    core.Fun(_, _, _, core.Expr(_, _, core.Closure(xs, _, _))) -> xs
+    _ -> []
+  }
+}
+
+fn mentions(body: core.Expr, name: String) -> Bool {
+  list.any(free([], body), fn(x) { case x { core.Expr(_, _, core.Local(n)) -> n == name _ -> False } })
+}
+
+fn replace(ps: List(core.Pat), name: String, by: core.Pat) -> List(core.Pat) {
+  list.map(ps, fn(p) { case p {
+    core.Bind(n, _) if n == name -> by
+    core.Tag(tag, qs) -> core.Tag(tag, replace(qs, name, by))
+    _ -> p
+  } })
+}
+
+// A field bound only to be taken apart at once is a nested pattern. Stop
+// at anything that could keep the field, or hide another binding.
+fn nest(shape: Shape) -> Shape {
+  case shape {
+    Shape(core.Tag(tag, ps) as first, inner, core.Tag(_, whole), core.Expr(_, _, core.Let(n, core.Expr(_, t, core.Local(field)), body)))
+      if n != "_" && n != "guard$" && inner == [] -> case binds(first, field) && !binds(first, n) && !mentions(body, field) {
+        True -> nest(Shape(core.Tag(tag, replace(ps, field, core.Bind(n, t))), [], core.Tag(tag, replace(whole, field, core.Bind(n, t))), body))
+        False -> shape
+      }
+    Shape(first, inner, core.Tag(tag, whole), core.Expr(_, _, core.Match(core.Expr(_, _, core.Local(field)) as x, [core.Arm(core.Tag(_, qs) as p, body)]))) -> {
+      let bound = core.Tag(tag, whole)
+      let flat = list.all(qs, fn(q) { case q { core.Bind(_, _) -> True _ -> False } })
+      let clash = list.any(names(p), fn(q) { let core.Param(n, _) = q binds(bound, n) })
+      case flat && !clash && !guarded(body) && binds(bound, field) && !mentions(body, field) {
+        True -> nest(Shape(first, list.append(inner, [Inner(x, p)]), core.Tag(tag, replace(whole, field, p)), body))
+        False -> shape
+      }
+    }
+    _ -> shape
+  }
+}
+
+fn guarded(body: core.Expr) -> Bool {
+  case body { core.Expr(_, _, core.Let("guard$", _, _)) -> True _ -> False }
+}
+
+fn jump(at, out: core.Ty, target: Target, args: List(core.Expr)) -> core.Expr {
+  let Target(_, j, _) = target
+  core.Expr(at, out, core.Jump(j, args))
+}
+
+// Send one result to its arm. Test any value whose constructor isn't
+// visible here in the original order, then jump with the pattern's names.
+fn leaf(targets: List(Target), shapes: List(Shape), at, out: core.Ty, e: core.Expr) -> core.Expr {
+  case choose(shapes, e, 0) {
+    Ok(#(i, Fit(_, steps, args))) -> {
+      let assert [target, .._] = list.drop(targets, i)
+      core.sequence(steps, jump(at, out, target, list.reverse(args)))
+    }
+    _ -> core.Expr(at, out, core.Match(e, list.map(targets, fn(target) {
+      let Target(Shape(first, inner, _, _), _, ps) = target
+      let end = jump(at, out, target, list.map(ps, fn(p) { let core.Param(n, t) = p core.Expr(at, t, core.Local(n)) }))
+      core.Arm(first, list.fold_right(inner, end, fn(body, item) {
+        let Inner(x, p) = item
+        core.Expr(at, out, core.Match(x, [core.Arm(p, body)]))
+      }))
+    })))
+  }
+}
+
+type Site { Site(List(Target), List(Shape), Dict(String, String), core.Ty) }
+
+// Replace each result of e. A binding on the way must not hide a name that
+// an arm reads from outside, so rename those.
+fn leaves(site: Site, e: core.Expr, steps: List(core.Step)) -> core.Expr {
+  let Site(targets, shapes, hidden, out) = site
+  let core.Expr(at, _, node) = e
+  let avoid = fn(ps) { list.fold(ps, dict.new(), fn(acc, p) {
+    let core.Param(n, _) = p
+    case dict.get(hidden, n) { Ok(other) -> dict.insert(acc, n, other) Error(_) -> acc }
+  }) }
+  let move = fn(body, env) { case dict.size(env) { 0 -> body _ -> rename(body, env, "") } }
+  case node {
+    core.Let(n, value, body) -> case dict.get(hidden, n) {
+      Ok(other) -> leaves(site, rename(body, dict.insert(dict.new(), n, other), ""), [core.Step(at, other, value), ..steps])
+      Error(_) -> leaves(site, body, [core.Step(at, n, value), ..steps])
+    }
+    core.Match(x, arms) -> core.sequence(steps, core.Expr(at, out, core.Match(x, list.map(arms, fn(arm) {
+      let core.Arm(p, body) = arm
+      let env = avoid(names(p))
+      core.Arm(pattern(p, env), leaves(site, move(body, env), []))
+    }))))
+    core.Join(j, ps, body, start) -> {
+      let env = avoid(ps)
+      let qs = list.map(ps, fn(p) { let core.Param(n, t) = p core.Param(renamed(env, n), t) })
+      core.sequence(steps, core.Expr(at, out, core.Join(j, qs, leaves(site, move(body, env), []), leaves(site, start, []))))
+    }
+    core.Jump(_, _) -> core.sequence(steps, core.Expr(at, out, node))
+    _ -> core.sequence(steps, leaf(targets, shapes, at, out, e))
+  }
+}
+
+// Labels and renamed bindings take their number from the function. Producers
+// that a match may open up come from the whole program, or from nowhere.
+type State { State(Int, Dict(String, core.Fun), String) }
+
+fn size(e: core.Expr, left: Int) -> Int {
+  let each = fn(xs, rest) { list.fold(xs, rest, fn(acc, x) { size(x, acc) }) }
+  let core.Expr(_, _, node) = e
+  case left <= 0, node {
+    True, _ -> 0
+    _, core.Direct(_, xs) | _, core.Make(_, xs) -> each(xs, left - 1)
+    _, core.Apply(f, xs) -> each(xs, size(f, left - 1))
+    _, core.Binary(_, a, b) | _, core.Let(_, a, b) -> size(b, size(a, left - 1))
+    _, core.Neg(a) | _, core.Lambda(_, a) -> size(a, left - 1)
+    _, core.Match(x, arms) -> list.fold(arms, size(x, left - 1), fn(acc, arm) { let core.Arm(_, body) = arm size(body, acc) })
+    _, _ -> left - 1
+  }
+}
+
+fn module(name: String) -> String {
+  case list.reverse(string.split(name, ".")) { [_, ..rest] -> string.join(list.reverse(rest), ".") [] -> "" }
+}
+
+// Inlining pays when it exposes a constructor to the match around the call.
+// GHC discounts such a call in Core/Unfold.hs. Stay within the module, whose
+// path the emitter uses for traps, and open just one level: the producer's
+// own calls stay calls, so recursion can't unroll.
+fn open(state: State, x: core.Expr) -> Result(#(State, core.Expr), Nil) {
+  let State(id, functions, self) = state
+  case x {
+    core.Expr(at, _, core.Direct(name, args)) -> {
+      use core.Fun(_, ps, _, body) <- result.try(dict.get(functions, name))
+      let boxes = name != self && list.length(ps) == list.length(args) && size(body, limit) > 0 && module(name) == module(self)
+        && any_leaf(body, fn(e) { case e { core.Expr(_, _, core.Make(_, [_, ..])) -> True _ -> False } })
+      case boxes {
+        False -> Error(Nil)
+        True -> {
+          let suffix = "$" <> int.to_string(id)
+          let #(params, env) = scope(ps, dict.new(), suffix)
+          let steps = list.fold(list.zip(params, args), [], fn(acc, pair) {
+            let #(core.Param(n, _), arg) = pair
+            [core.Step(at, n, arg), ..acc]
+          })
+          let #(State(next, _, _), opened) = expr(State(id + 1, dict.new(), self), rename(body, env, suffix))
+          Ok(#(State(next, functions, self), core.sequence(steps, opened)))
+        }
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+const limit = 60
+
+fn split(state: State, at, out: core.Ty, x: core.Expr, arms: List(core.Arm)) -> Result(#(State, core.Expr), Nil) {
+  let usable = list.all(arms, fn(arm) { case arm {
+    core.Arm(core.Tag(_, _), body) -> !guarded(body)
+    core.Arm(core.Bind("_", _), body) -> !guarded(body)
+    _ -> False
+  } })
+  // The cheap test first: most matches read an existing value.
+  let boxes = usable && any_leaf(x, fn(e) { case e { core.Expr(_, _, core.Make(_, [_, ..])) -> True _ -> False } })
+  let shapes = case boxes {
+    True -> list.map(arms, fn(arm) { let core.Arm(p, body) = arm nest(Shape(p, [], p, body)) })
+    False -> []
+  }
+  case boxes && any_leaf(x, fn(e) { case e { core.Expr(_, _, core.Make(_, [_, ..])) -> result.is_ok(choose(shapes, e, 0)) _ -> False } }) {
+    False -> Error(Nil)
+    True -> {
+      let State(first, functions, self) = state
+      let targets = list.index_map(shapes, fn(shape, i) {
+        let Shape(_, _, whole, _) = shape
+        Target(shape, "join$" <> int.to_string(first + i), names(whole))
+      })
+      let id = first + list.length(shapes)
+      let hidden = list.fold(targets, dict.new(), fn(acc, target) {
+        let Target(Shape(_, _, _, body), _, ps) = target
+        list.fold(free(ps, body), acc, fn(table, c) { case c {
+          core.Expr(_, _, core.Local(n)) -> dict.insert(table, n, n <> "$" <> int.to_string(id))
+          _ -> table
+        } })
+      })
+      let start = leaves(Site(targets, shapes, hidden, out), x, [])
+      Ok(#(State(id + 1, functions, self), list.fold(targets, start, fn(rest, target) {
+        let Target(Shape(_, _, _, body), j, ps) = target
+        core.Expr(at, out, core.Join(j, ps, body, rest))
+      })))
+    }
+  }
+}
+
+fn block(state: State, e: core.Expr, steps: List(core.Step)) -> #(State, core.Expr) {
+  case e {
+    core.Expr(at, _, core.Let(n, value, body)) -> {
+      let #(next, x) = expr(state, value)
+      block(next, body, [core.Step(at, n, x), ..steps])
+    }
+    _ -> {
+      let #(next, last) = expr(state, e)
+      #(next, core.sequence(steps, last))
+    }
+  }
+}
+
+fn expr(state: State, e: core.Expr) -> #(State, core.Expr) {
+  let core.Expr(at, t, node) = e
+  let done = fn(next, x) { #(next, core.Expr(at, t, x)) }
+  case node {
+    core.Let(_, _, _) -> block(state, e, [])
+    core.Match(x, arms) -> {
+      let #(middle, y) = expr(state, x)
+      let #(next, cases) = list.map_fold(arms, middle, fn(s, arm) {
+        let core.Arm(p, body) = arm
+        let #(after, z) = expr(s, body)
+        #(after, core.Arm(p, z))
+      })
+      let opened = {
+        use #(more, body) <- result.try(open(next, y))
+        split(more, at, t, body, cases)
+      }
+      case opened {
+        Ok(pair) -> pair
+        Error(_) -> result.unwrap(split(next, at, t, y, cases), done(next, core.Match(y, cases)))
+      }
+    }
+    core.Lambda(ps, body) -> {
+      let #(next, x) = expr(state, body)
+      done(next, core.Lambda(ps, x))
+    }
+    core.Direct(n, args) -> {
+      let #(next, xs) = list.map_fold(args, state, expr)
+      done(next, core.Direct(n, xs))
+    }
+    core.Make(tag, args) -> {
+      let #(next, xs) = list.map_fold(args, state, expr)
+      done(next, core.Make(tag, xs))
+    }
+    core.Apply(f, args) -> {
+      let #(middle, g) = expr(state, f)
+      let #(next, xs) = list.map_fold(args, middle, expr)
+      done(next, core.Apply(g, xs))
+    }
+    core.Binary(op, a, b) -> {
+      let #(middle, x) = expr(state, a)
+      let #(next, y) = expr(middle, b)
+      done(next, core.Binary(op, x, y))
+    }
+    core.Neg(a) -> {
+      let #(next, x) = expr(state, a)
+      done(next, core.Neg(x))
+    }
+    _ -> #(state, e)
+  }
+}
+
+// A fragment's cache key covers its own function only, so an incremental
+// build passes no producers.
+pub fn function(f: core.Fun, producers: Dict(String, core.Fun)) -> core.Fun {
+  let core.Fun(name, ps, t, body) = f
+  let #(_, x) = expr(State(0, producers, name), body)
+  core.Fun(name, ps, t, x)
+}

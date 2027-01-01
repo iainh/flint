@@ -161,8 +161,8 @@ fn arms(items: List(core.Arm), live: Live) -> Owned(List(core.Arm)) {
 
 type Function { Function(List(core.Param), core.Expr, Live) }
 
-fn abstraction(params: List(core.Param), body: core.Expr) -> Function {
-  case expr(body, Live(none(), [])) {
+fn abstraction(params: List(core.Param), body: core.Expr, after: Dict(String, core.Expr)) -> Function {
+  case expr(body, Live(after, [])) {
     Owned(x, Live(names, log)) -> {
       let used = list.map(params, fn(p) {
         case p { core.Param(name, t) -> case dict.get(names, name) { Ok(_) -> p Error(_) -> core.Param("_", t) } }
@@ -227,7 +227,29 @@ fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
       core.Match(value, items) -> case arms(items, live) {
         Owned(cases, middle) -> case expr(value, middle) { Owned(x, before) -> done(core.Match(x, cases), before) }
       }
-      core.Lambda(params, body) -> case abstraction(params, body) {
+      // Whatever the join reads must be live at each Jump, and only on paths
+      // that reach one. Visit it first and leave those names under its label,
+      // which no source name can match.
+      core.Join(name, params, body, start) -> {
+        let Live(names, _) = live
+        let hidden = list.fold(params, names, fn(acc, p) { case p { core.Param(n, _) -> restore(acc, n, Error(Nil)) } })
+        let Function(ps, x, Live(used, uses)) = abstraction(params, body, hidden)
+        let reads = core.Expr(at, t, core.Drop(added(uses, used, hidden, []), body))
+        let Live(_, log) = live
+        let Owned(y, Live(all, before)) = expr(start, Live(dict.insert(names, name, reads), log))
+        done(core.Join(name, ps, x, y), Live(dict.delete(all, name), before))
+      }
+      core.Jump(name, args) -> {
+        let Live(names, _) = live
+        let kept = case dict.get(names, name) {
+          Ok(core.Expr(_, _, core.Drop(reads, _))) -> list.fold(reads, live, fn(state, e) {
+            case e { core.Expr(_, _, core.Local(n)) -> case use_name(e, n, state) { Owned(_, next) -> next } _ -> state }
+          })
+          _ -> live
+        }
+        case operands(args, kept) { Owned(xs, before) -> done(core.Jump(name, xs), before) }
+      }
+      core.Lambda(params, body) -> case abstraction(params, body, none()) {
         Function(ps, x, Live(free, log)) -> case operands(added(log, free, none(), []), live) {
           Owned(captures, before) -> done(core.Closure(captures, ps, x), before)
         }
@@ -238,7 +260,7 @@ fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
 }
 
 pub fn function(f: core.Fun) -> core.Fun {
-  case f { core.Fun(name, params, result, body) -> case abstraction(params, body) {
+  case f { core.Fun(name, params, result, body) -> case abstraction(params, body, none()) {
     Function(ps, x, _) -> core.Fun(name, ps, result, x)
   } }
 }

@@ -388,6 +388,103 @@ pub fn main() {
                 self.assertEqual(p.stdout, expected)
                 self.assertIn(b'callback', p.stderr)
 
+    def test_branches_pass_fields(self):
+        # A branch can hand its fields straight to the code that takes them
+        # apart. Names bound on the way mustn't hide that code's own, an
+        # ignored field still runs, and each path releases what it skips.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/io
+import flint/int
+import flint/result
+import flint/string
+type Parsed { Parsed(String, Int) }
+type Shape { Dot Line(Int) Box(String, String) }
+fn trace(s: String) { io.println(s) s }
+fn loud(n: Int) { io.println_int(n) n }
+fn order(flag: Int, name: String) -> String {
+  let #(name2, _, size) = case flag {
+    0 -> #(trace(name <> "0"), loud(10), loud(11))
+    1 -> { let name = trace("inner") #(name <> "1", loud(20), loud(21)) }
+    _ -> made(name)
+  }
+  name <> "/" <> name2 <> "/" <> int.to_string(size)
+}
+fn made(name: String) -> #(String, Int, Int) { let t = #(name <> "!", 30, 31) io.println(t.0) t }
+fn nested(a: Int, b: Int, keep: String) -> String {
+  let shape = case a {
+    0 -> Dot
+    1 -> case b { 0 -> Line(b - 5) _ -> Box(keep, trace(keep <> "b")) }
+    _ -> case Line(a) { Line(keep) -> Line(keep * 2) other -> other }
+  }
+  case case shape { Line(n) if n > 9 -> Box("big", keep) other -> other } {
+    Dot -> keep
+    Line(n) -> keep <> int.to_string(n)
+    Box(x, y) -> x <> "," <> y <> "," <> keep
+  }
+}
+fn head(s: String) -> Result(Parsed, String) {
+  case s {
+    "a" <> rest -> Ok(Parsed(rest, string.byte_length(rest)))
+    "b" -> Ok(Parsed(trace("b"), 1))
+    _ -> Error(s <> "?")
+  }
+}
+fn read(s: String, rest: String) -> Result(String, String) {
+  use parsed <- result.try(head(s))
+  case parsed { Parsed(name, n) -> Ok(name <> rest <> int.to_string(n)) }
+}
+fn whole(s: String) -> Result(#(Parsed, Int), String) {
+  use parsed <- result.try(head(s))
+  case parsed { Parsed(_, n) -> Ok(#(parsed, n)) }
+}
+fn saved(flag: Bool, s: String) -> fn(String) -> String {
+  let #(a, b) = case flag { True -> #(s <> "1", s) False -> #(s, s <> "2") }
+  fn(c) { a <> b <> c <> s }
+}
+fn loop(n: Int, acc: Int, s: String) -> Int {
+  case n {
+    0 -> acc
+    _ -> {
+      let #(a, t) = case n % 3 { 0 -> #(n, s) 1 -> #(1, "x" <> s) _ -> #(2, s <> "y") }
+      loop(n - 1, acc + a + string.byte_length(t), s)
+    }
+  }
+}
+fn trap(flag: Bool, n: Int) -> Int {
+  let #(a, _) = case flag { True -> #(loud(n), n + 1) False -> #(0, 0) }
+  a
+}
+pub fn main() {
+  let s = "k" <> "v"
+  io.println(order(0, s))
+  io.println(order(1, s))
+  io.println(order(2, s))
+  assert nested(0, 0, s) == "kv"
+  assert nested(1, 0, s) == "kv-5"
+  assert nested(1, 1, s) == "kv,kvb,kv"
+  assert nested(3, 1, s) == "kv6"
+  assert nested(7, 1, s) == "big,kv,kv"
+  assert read("a" <> s, s) == Ok("kvkv2")
+  assert read("b", s) == Ok("bkv1")
+  assert read(s, s) == Error("kv?")
+  assert whole("a" <> s) == Ok(#(Parsed("kv", 2), 2))
+  io.println(saved(True, s)("-") <> saved(False, s)("-"))
+  io.println_int(loop(300000, 0, s))
+  assert trap(False, 9223372036854775807) == 0
+  io.println_int(trap(True, 9223372036854775807))
+}
+''')
+                total = sum({0: n, 1: 1, 2: 2}[n % 3] + {0: 2, 1: 3, 2: 3}[n % 3] for n in range(1, 300001))
+                expected = (b'kv0\n10\n11\nkv/kv0/11\ninner\n20\n21\nkv/inner1/21\nkv!\nkv/kv!/31\nkvb\nb\n'
+                            b'kv1kv-kvkvkv2-kv\n%d\n9223372036854775807\n' % total)
+                for release in ((), ('--release',)):
+                    self.invoke(project, compiler, 'build', *release)
+                    p = self.invoke(project, project / 'build/probe', status=70)
+                    self.assertEqual(p.stdout, expected)
+                    self.assertTrue(p.stderr.endswith(b': integer overflow\n'), p.stderr)
+
     def test_match_fallthrough_and_projected_fields(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):
