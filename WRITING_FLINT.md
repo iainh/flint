@@ -1844,7 +1844,7 @@ Submitting, collecting and cancelling never wait. `actor.try_submit_native(to: o
 
 Return `DispatchFailed(e)` when the connection can still serve the next request. A handler can end its owner with `DispatchCompletedAndStop(reply)` or `DispatchFailedAndStop(e)`. That reply is the last one: later submissions return `NativeOwnerStopped`, queued requests go unanswered and `take_completed` returns `TryReceiveClosed` once you read the final reply.
 
-When `dispatch_loop` returns, setup closes the connection. The supervisor uses setup’s `NativeExit` to decide whether to restart. A replacement gets a new handle. Retiring the old generation discards any unread completions.
+When `dispatch_loop` returns, setup closes the connection. The supervisor uses setup’s `NativeExit` to decide whether to restart. A replacement gets a new handle. You can still collect unread completions through the old handle after the supervisor joins the owner. Dropping the last handle releases any completions left unread.
 
 Cancellation can’t make C return from a blocking call. For that, register a reviewed interrupt with `actor.with_interrupt(function, context, fn(i) { actor.dispatch_loop_with_interrupt(loop, i, handler) })`. The scope calls it at most once, from another thread, when it stops the owner. To collect replies from an event loop, lend its wake descriptor with `actor.with_wake(fd, fn(wake) { ... })` and start owners with `actor.start_native_with_wake`. The loop, cancellation flag, wake target and interrupt are loans: Flint rejects code that returns, stores or sends them, or captures them in another thread. [examples/lookup](examples/lookup/src/lookup.fl) runs two SQLite owners this way.
 

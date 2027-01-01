@@ -562,6 +562,9 @@ fn early(kind: Int, loop: a.NativeLoop(Int, Int, String)) -> a.NativeExit(String
   })
   let assert Ok(owner) = result
   assert a.try_submit_native(to: owner, request: Fail) == Error(a.NativeOwnerStopped(Fail))
+  // The handler active at shutdown still answered; the queued Double(3)
+  // was dropped unanswered.
+  let assert Ok(a.Completion(_, a.DispatchCompleted("observed"))) = a.take_completed(from: owner)
   assert a.take_completed(from: owner) == Error(channel.TryReceiveClosed)
   let early = task.scope(fn(s) {
     let assert Error(a.InitFailed("no db")) = a.start_native(0, capacity: 1, setup: early, in: s)

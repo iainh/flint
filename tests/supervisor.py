@@ -693,6 +693,10 @@ fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner
     // restart a Transient child even though no sibling failed this time.
     let assert Ok(_) = actor.try_submit_native(to: second, request: 0)
     let assert Ok(third) = channel.receive(owners)
+    // The supervisor has already joined the second owner. Its final
+    // completion must still be available exactly once through that handle.
+    assert wait(second) == actor.DispatchFailedAndStop("lost connection")
+    let assert Error(channel.TryReceiveClosed) = actor.take_completed(from: second)
     let assert Error(actor.NativeOwnerStopped(2)) = actor.try_submit_native(to: second, request: 2)
     let assert Ok(_) = actor.try_submit_native(to: third, request: 9)
     assert wait(third) == actor.DispatchCompleted(18)

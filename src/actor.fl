@@ -527,11 +527,13 @@ fn actor_take(wait: channel.Awaiter(r)) -> Result(r, TicketTryError) {}
 // order. The first dispatch entry makes the owner live and hands its join
 // to the scope. When the scope body returns, the scope stops admission,
 // marks pending requests cancelled, calls any registered interrupt and
-// joins the thread before it drops unread completions.
+// joins the thread, then drops the requests nobody dispatched.
 
 /// A shareable handle to a live owner. Submitting, collecting and
-/// cancelling never wait. Once the scope has joined the owner they return
-/// `NativeOwnerStopped`, `TryReceiveClosed` or do nothing.
+/// cancelling never wait. Once the owner has stopped, submitting returns
+/// `NativeOwnerStopped` and cancelling does nothing. Completions stay
+/// readable, even after the scope or a supervisor has joined the owner;
+/// `take_completed` then returns `TryReceiveClosed`.
 pub opaque type NativeOwner(req, rep, err) { RawNativeOwner(Int) }
 
 /// The owner thread's request loop, lent to `setup` as its second argument.

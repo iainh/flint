@@ -241,7 +241,7 @@ static Word basic(Word unused, Word scope) {
     assert(fl_tag(outcome) == 2 && fl_field_borrow(outcome, 0) == 7);
     fl_drop(outcome);
     fl_drop(id);
-    // Leave one queued request and one unread completion for shutdown.
+    // Leave an active request and one unread completion for shutdown.
     atomic_store(&gate_open, 0);
     fl_drop(submit(owner, 4, -1));
     Word g = submit(owner, GATE, -1);
@@ -284,6 +284,19 @@ static Word stopping(Word unused, Word scope) {
     fl_drop(b);
     fl_drop(c);
     fl_drop(owner);
+    return fl_task_call_ok(0, 0);
+}
+
+// Nobody takes the stop reply: it survives the join and goes with the
+// last handle.
+static Word abandoned(Word unused, Word scope) {
+    (void)unused;
+    Word tag;
+    Word owner = result_of(launch(scope, SERVE, 1), &tag);
+    assert(tag == 0);
+    fl_drop(submit(owner, STOP, -1));
+    while (!atomic_load(&leaves_drained)) pal_yield();
+    escaped = owner;
     return fl_task_call_ok(0, 0);
 }
 
@@ -445,7 +458,15 @@ int main(void) {
     Word late_submit = fl_native_submit(fl_copy(escaped), fl_make1(0, 0, 8));
     assert(fl_tag(late_submit) == 1 && fl_tag(fl_field_borrow(late_submit, 0)) == 1);
     fl_drop(late_submit);
-    Word id;
+    // Retirement drops the queued request but keeps both completions.
+    Word id, outcome = take(escaped, &id);
+    assert(fl_tag(outcome) == 0 && fl_field_borrow(outcome, 0) == 8);
+    fl_drop(outcome);
+    fl_drop(id);
+    outcome = take(escaped, &id);
+    assert(fl_tag(outcome) == 1);
+    fl_drop(outcome);
+    fl_drop(id);
     assert(take(escaped, &id) == (Word)-2);
     fl_native_cancel(fl_copy(escaped), fl_make2(0, 0, 1, 1));
     fl_drop(escaped);
@@ -459,6 +480,21 @@ int main(void) {
     result = run_scope(stopping, 0, 0);
     assert(fl_tag(result) == 0 && !atomic_load(&interrupts));
     fl_drop(result);
+
+    reset();
+    result = run_scope(abandoned, 0, 0);
+    assert(fl_tag(result) == 0);
+    fl_drop(result);
+    outcome = take(escaped, &id);
+    assert(fl_tag(outcome) == 3 && fl_field_borrow(outcome, 0) == 11);
+    fl_drop(outcome);
+    fl_drop(id);
+    assert(take(escaped, &id) == (Word)-2);
+    fl_drop(escaped);
+    reset();
+    result = run_scope(abandoned, 0, 0);
+    fl_drop(result);
+    fl_drop(escaped);
 
     // Before readiness: each exit maps to one StartError, is joined once by
     // the launcher, and its teardown reports still reach the scope.

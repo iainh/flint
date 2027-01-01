@@ -48,8 +48,11 @@ static _Atomic Word serial;
 
 static Slot *slot(Owner *o, size_t offset) { return &o->slots[(o->head + offset) % o->capacity]; }
 
+// The last handle is gone: drop the completions nobody took.
 static void release(void *ctx) {
     Owner *o = ctx;
+    for (size_t i = 0; i < o->done; i++) fl_drop(slot(o, i)->item);
+    free(o->slots);
     pal_cond_destroy(&o->changed);
     pal_mutex_destroy(&o->lock);
     free(o);
@@ -97,25 +100,32 @@ static void shutdown_owner(FlActorLink *link) {
 }
 
 // After the join, escaped handles may still call every accessor. Publish
-// Closed and detach the ring under the lock, then drop it outside.
+// Closed and detach the queued requests under the lock, then drop them
+// outside. Completions stay readable: a supervisor or scope may join
+// before the caller takes the last reply. release() frees the rest.
 static void retire(Owner *o) {
     pal_mutex_lock(&o->lock);
     o->state = CLOSED;
-    Slot *slots = o->slots;
-    size_t head = o->head, used = o->used;
-    o->slots = NULL;
-    o->used = o->done = 0;
+    // No accessor reaches a slot past used once admission is closed, and
+    // taking a completion only moves head within the completed prefix.
+    size_t first = o->head + o->done, queued = o->used - o->done;
+    o->used = o->done;
     o->wake = FL_NO_SOCKET;
     pal_mutex_unlock(&o->lock);
-    for (size_t i = 0; i < used; i++) {
-        Word item = slots[(head + i) % o->capacity].item;
-        if (item) fl_drop(item);
+    for (size_t i = 0; i < queued; i++) {
+        Slot *s = &o->slots[(first + i) % o->capacity];
+        if (s->item) fl_drop(s->item);
+        s->item = 0;
     }
-    free(slots);
     pal_mutex_lock(&o->lock);
+    // The disposal loop above was the last reader of the queued suffix.
+    // An escaped handle need not pin an empty, potentially large ring.
+    Slot *empty = o->done ? NULL : o->slots;
+    if (empty) o->slots = NULL;
     o->retired = 1;
     pal_cond_broadcast(&o->changed);
     pal_mutex_unlock(&o->lock);
+    free(empty);
 }
 
 // NativeTeardownFailed(first_report, more_reports, cause): record every
@@ -411,9 +421,10 @@ Word fl_native_submit(Word handle, Word item) {
 Word fl_native_take(Word handle) {
     Owner *o = from_handle(handle);
     Word outcome = 0, generation = 0;
+    Slot *empty = NULL;
     int error = 0;
     pal_mutex_lock(&o->lock);
-    if (o->state != CLOSED && o->done) {
+    if (o->done) {
         Slot *s = slot(o, 0);
         outcome = s->item;
         generation = s->generation;
@@ -421,9 +432,14 @@ Word fl_native_take(Word handle) {
         o->head = (o->head + 1) % o->capacity;
         o->used--;
         o->done--;
+        if (!o->done && o->retired) {
+            empty = o->slots;
+            o->slots = NULL;
+        }
     } else if (o->state != LIVE && !o->active) error = 1;
     Word id = o->id;
     pal_mutex_unlock(&o->lock);
+    free(empty);
     fl_drop(handle);
     if (outcome) return fl_make1(0, 1, fl_make2(0, 3, fl_make2(0, 0, id, generation), outcome));
     return fl_task_error(fl_make(error, 0, 0, NULL));
