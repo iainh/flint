@@ -605,7 +605,7 @@ fn lint_flags(flags: List(String), rest: List(String), overrides: List(#(String,
 // denied findings, invalid [lint] settings and compiler errors fail.
 fn lint_run(options: cli.Options, overrides: List(#(String, lint.Level)), fix: Bool) -> Int {
   case fs.read_limit("flint.toml", 1024 * 1024) {
-    Error("No such file or directory") -> { io.println_error("flint.toml not found. Run 'flint init' to create a project.") 1 }
+    Error("FileNotFound") -> { io.println_error("flint.toml not found. Run 'flint init' to create a project.") 1 }
     Error(e) -> { io.println_error(string.append("flint.toml: ", e)) 1 }
     Ok(data) -> case manifest_string(data) {
       Error(_) -> { print_error("flint.toml:1:1: invalid UTF-8", [], [], "", options) 1 }
