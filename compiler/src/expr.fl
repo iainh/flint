@@ -482,16 +482,45 @@ fn limited_args(ts: lexer.Cursor, open: syntax.Loc, depth: Int, tasks: List(synt
   }
 }
 
-// src/parser.zig (taskGroup), DESIGN §17: map over generated indices so
-// workers evaluate only their own arm. The wildcard covers the last index.
-fn indices(loc: syntax.Loc, count: Int, tail: syntax.Expr) -> syntax.Expr {
-  case count {
-    0 -> tail
-    _ -> {
-      let index = syntax.Integer(loc, count - 1)
-      indices(loc, count - 1, syntax.Call(loc, "List$Cons", [index, tail]))
+// src/parser.zig (taskGroup), DESIGN §17: start one child per expression
+// in a scope and await them into a tuple. try_all wraps each child in
+// fail_fast and returns Result(#(..), e) so settle can report the first
+// child Error. Synthesized nodes sit at the group token (see extract.fl).
+fn task_group(loc: syntax.Loc, name: String, items: List(syntax.Expr)) -> syntax.Expr {
+  let qualifier = case string.split(name, ".") { [q, ..] -> q _ -> name }
+  let fallible = string.ends_with(name, ".try_all")
+  let member = fn(m) { qualifier <> "." <> m }
+  let count = list.length(items)
+  let handles = list.index_map(items, fn(_, i) { "0child" <> int.to_string(i) })
+  let values = list.index_map(items, fn(_, i) { syntax.Name(loc, "0value" <> int.to_string(i)) })
+  let tuple = syntax.Call(loc, syntax.tuple_name(count), values)
+  let wait = fn(h) { syntax.Call(loc, member("await"), [syntax.Name(loc, h)]) }
+  let tail = case fallible {
+    False -> syntax.Call(loc, syntax.tuple_name(count), list.map(handles, wait))
+    True -> {
+      let indexed = list.reverse(list.index_map(handles, fn(h, i) { #(h, i) }))
+      list.fold(indexed, syntax.Call(loc, "Ok", [tuple]), fn(inner, pair) {
+        let #(h, i) = pair
+        let later = list.drop(handles, i + 1)
+        let failed = list.fold_right(later, syntax.Evaluate(loc, syntax.Call(loc, "Error", [syntax.Name(loc, "0error")]), syntax.End), fn(rest, other) {
+          syntax.Evaluate(loc, syntax.Call(loc, member("discard"), [syntax.Name(loc, other)]), rest)
+        })
+        syntax.Match(loc, wait(h), [
+          syntax.Arm(syntax.Constructor(loc, "Ok", [syntax.PName(loc, "0value" <> int.to_string(i))]), inner, False),
+          syntax.Arm(syntax.Constructor(loc, "Error", [syntax.PName(loc, "0error")]), syntax.Block(loc, failed), False),
+        ])
+      })
     }
   }
+  let body = list.fold_right(list.zip(handles, items), syntax.Evaluate(loc, tail, syntax.End), fn(rest, pair) {
+    let #(h, item) = pair
+    let work = case fallible { True -> syntax.Call(loc, "0:flint/task.fail_fast", [item]) False -> item }
+    let start = syntax.Call(loc, member("start"), [syntax.Name(loc, "0group"), syntax.Lambda(loc, [], syntax.Inferred, work)])
+    syntax.Bind(loc, h, syntax.Inferred, start, rest)
+  })
+  let param = syntax.Param(loc, "0group", False, False, syntax.Inferred, "")
+  let scope = syntax.Call(loc, member("scope"), [syntax.Lambda(loc, [param], syntax.Inferred, syntax.Block(loc, body))])
+  case fallible { True -> syntax.Call(loc, "0:flint/task.settle", [scope]) False -> scope }
 }
 
 fn group(start: lexer.Cursor, open: syntax.Loc, ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), name: String, index: Int, rev: List(syntax.Arm)) -> Result(syntax.Parsed(syntax.Expr), syntax.Problem) {
@@ -505,14 +534,8 @@ fn group(start: lexer.Cursor, open: syntax.Loc, ts: lexer.Cursor, depth: Int, ta
         let next = optional_comma(rest)
         case syntax.text(next) {
           "}" -> {
-            let loc = syntax.loc(start)
-            let last = syntax.Arm(syntax.PName(syntax.loc(ts), "_"), body, False)
-            let subject = syntax.Name(loc, "0index")
-            let dispatch = syntax.Match(loc, subject, list.reverse([last, ..rev]))
-            let param = syntax.Param(loc, "0index", False, False, syntax.Inferred, "")
-            let work = syntax.Lambda(loc, [param], syntax.Inferred, dispatch)
-            let items = indices(loc, index + 1, syntax.Call(loc, "List$Nil", []))
-            Ok(syntax.Parsed(syntax.Call(loc, name, [items, work]), syntax.rest(next)))
+            let items = list.reverse([body, ..list.map(rev, fn(arm) { let syntax.Arm(_, x, _) = arm x })])
+            Ok(syntax.Parsed(task_group(syntax.loc(start), name, items), syntax.rest(next)))
           }
           _ -> case syntax.text(rest) {
             "," -> {
@@ -613,8 +636,8 @@ fn named(ts: lexer.Cursor, depth: Int, tasks: List(syntax.Import), prefix: List(
             let qualified = case string.find(name, ".") { Ok(_) -> True Error(_) -> False }
             let target = case syntax.text(rest) == "{" && qualified {
               True -> case task_member(tasks, name) {
-                "all" -> string.append(syntax.text(ts), ".map")
-                "try_all" -> string.append(syntax.text(ts), ".try_map")
+                "all" -> string.append(syntax.text(ts), ".all")
+                "try_all" -> string.append(syntax.text(ts), ".try_all")
                 _ -> ""
               }
               False -> ""

@@ -1552,7 +1552,7 @@ test "user modules never take a runtime symbol" {
     defer arena.deinit();
     const a = arena.allocator();
     // src/int.fl defining random must not become rt.h's fl_int_random.
-    inline for (.{ "rt.h", "host.h", "pool.h", "runtime.c", "bytes.c", "bit_array.c", "string.c", "fs_posix.c", "fs_win.c", "path.c", "process_posix.c", "process_win.c", "batch.c", "pool.c", "task_map.c", "task_scope.c", "host.c", "pal_thread.h", "win_text.h" }) |file| {
+    inline for (.{ "rt.h", "host.h", "pool.h", "task_failure.h", "runtime.c", "bytes.c", "bit_array.c", "string.c", "fs_posix.c", "fs_win.c", "path.c", "process_posix.c", "process_win.c", "batch.c", "pool.c", "task_map.c", "task_scope.c", "host.c", "pal_thread.h", "win_text.h" }) |file| {
         const text: Str = @embedFile(file);
         var i: usize = 0;
         while (std.mem.findPos(u8, text, i, "fl_")) |start| {

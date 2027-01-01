@@ -355,6 +355,9 @@ pub fn resolve_member(scope: Scope, at: syntax.Loc, name: String, is_type: Bool)
       Error(_) -> Ok(qualify(owner, name))
     }
     ["bits$", member] -> Ok(qualify("flint/bit_array", member))
+    // expr.fl lowers task.try_all through private flint/task helpers,
+    // spelled as src/parser.zig spells them.
+    ["0:flint/task", member] -> Ok(qualify("flint/task", member))
     [alias, member] -> case dict.get(names, alias) {
       Ok("flint/builtin") -> Error(issue(scope, at, "private module flint/builtin"))
       Ok(path) -> Ok(member_id(path, member, is_type))
@@ -478,10 +481,6 @@ fn ref(ctx: Context, item: syntax.Ref) -> Result(core.Ty, String) {
           False -> Ok(Nil)
         })
         case id {
-          "flint/task.RuntimeFailure" -> case args {
-            [] -> Ok(core.Con("flint/task.Failure", [core.Con("Int", [])]))
-            _ -> Error(issue(scope, at, "RuntimeFailure takes no type arguments"))
-          }
           _ -> case dict.get(data, id) {
             Error(_) -> Error(issue_hint(scope, at, string.append("unknown type: ", name), suggest_type(scope, data, name)))
             Ok(Data(public, arity, definition)) -> case visible(scope, id, public) {
@@ -823,7 +822,7 @@ pub fn lookup_with_locals(index: Index, scope: Scope, at: syntax.Loc, name: Stri
             "flint/bytes.RawBytes" -> False "flint/writer.RawWriter" -> False
             "flint/bit_array.RawBits" -> False
             "flint/task.RawScope" -> False "flint/task.RawHandle" -> False
-            _ -> visible(scope, id, public) || string.starts_with(name, "bits$.")
+            _ -> visible(scope, id, public) || string.starts_with(name, "bits$.") || string.starts_with(name, "0:flint/task.")
           }
           case allowed {
             True -> Ok(Value(public, target, t, labels))

@@ -424,9 +424,13 @@ const Frame = struct {
                 if (eq(mod.path, t.loc.path)) break mod;
             } else return v;
             const module, const member = qualified(owner, t.name);
+            // The failure ADTs hold only data. Their type arguments are
+            // already queued above; Scope and Handle stay confined.
             if (eq(module, "flint/task")) {
-                if (eq(member, "RuntimeFailure")) continue :next;
-                if (!eq(member, "Failure")) return v;
+                for ([_]Str{ "TaskFailure", "RuntimeFailure", "TryTaskFailure", "RuntimeCause", "TeardownReport" }) |name| {
+                    if (eq(member, name)) continue :next;
+                }
+                return v;
             }
             if (std.mem.startsWith(u8, module, "c/")) return v;
             for (self.modules) |mod| {

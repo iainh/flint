@@ -1414,7 +1414,7 @@ For a version that reads a number from the terminal and opens a database file tw
 
 At closing time, the cinema has sold three tickets at $12 each and two bags of popcorn at $5 each. We can work out the ticket sales without knowing how much popcorn we sold. The two calculations are independent.
 
-Flint lets us group independent calculations with `task.all`. Each expression in the group must return the same type. We’ll use whole cents so we can check the arithmetic by hand. In a real program, starting tasks for two multiplications would cost more than doing the arithmetic ourselves.
+Flint lets us group independent calculations with `task.all`. Each expression in the group can return its own type. We’ll use whole cents so we can check the arithmetic by hand. In a real program, starting tasks for two multiplications would cost more than doing the arithmetic ourselves.
 
 Keep the booking program in `tickets` and start a new project alongside it. From the `tickets` directory, run:
 
@@ -1434,7 +1434,6 @@ Create `src/main.fl`:
 
 ```flint
 import flint/io
-import flint/list
 import flint/task
 
 fn tickets(count: Int) -> Int { count * 1200 }
@@ -1442,9 +1441,11 @@ fn popcorn(count: Int) -> Int { count * 500 }
 
 @native_only
 pub fn main() -> Nil {
-  let sales = task.all { tickets(3), popcorn(2) }
-  case sales {
-    Ok(amounts) -> list.fold(amounts, Nil, fn(_, cents) { io.println_int(cents) })
+  case task.all { tickets(3), popcorn(2) } {
+    Ok(#(ticket_cents, popcorn_cents)) -> {
+      io.println_int(ticket_cents)
+      io.println_int(popcorn_cents)
+    }
     Error(_) -> io.println_error("Could not calculate sales")
   }
 }
@@ -1465,7 +1466,7 @@ $ FLINT_WORKERS=2 flint run
 
 ### Which result comes first?
 
-`task.all` waits for the group and returns the amounts in the order we wrote the expressions. Even if the popcorn calculation finishes first, the ticket sales still come first in the list. `list.fold` visits the amounts in order and prints each one. We use `Nil` because we don’t need a running total here.
+`task.all` waits for the group and returns a tuple with one value per expression, in the order we wrote them. Even if the popcorn calculation finishes first, the ticket sales still come first in the tuple. If one of the calculations returned a `String` instead, its position in the tuple would hold a `String`.
 
 Swap the two expressions inside `task.all` and run the program again. You should see `1000` followed by `3600`. Put the tickets first again.
 
@@ -1475,23 +1476,14 @@ We print from `main` because terminal output can block a worker. In a program th
 
 The manager wants a single total. We could add the amounts from `task.all`. Let’s try another way that lets us choose when to wait for each calculation.
 
-Keep `tickets` and `popcorn` in `src/main.fl`. Remove `import flint/list` and replace `main`, including its `@native_only` line, with these two functions:
+Keep `tickets` and `popcorn` in `src/main.fl`. Replace `main`, including its `@native_only` line, with these two functions:
 
 ```flint
 fn total() -> Result(Int, task.RuntimeFailure) {
   task.scope(fn(s) {
     let sales = task.start(s, fn() { tickets(3) })
     let snacks = task.start(s, fn() { popcorn(2) })
-    case task.await(sales) {
-      Error(reason) -> {
-        task.discard(snacks)
-        Error(reason)
-      }
-      Ok(a) -> case task.await(snacks) {
-        Ok(b) -> Ok(a + b)
-        Error(reason) -> Error(reason)
-      }
-    }
+    task.await(sales) + task.await(snacks)
   })
 }
 
@@ -1509,15 +1501,27 @@ $ flint run
 4600
 ```
 
-`task.scope` gives the two tasks a common lifetime. Both calls to `task.start` happen before the first wait. Each call returns a **handle**. Think of it as a claim ticket for one result. `sales` is the handle for the ticket calculation. We get the actual amount, `3600`, when `task.await(sales)` returns `Ok(3600)`.
+`task.scope` gives the two tasks a common lifetime. Both calls to `task.start` happen before the first wait. Each call returns a **handle**. Think of it as a claim ticket for one result. `sales` is the handle for the ticket calculation. `task.await(sales)` waits for that task and gives us its amount, `3600`.
+
+If a task can’t produce its amount, `task.await` doesn’t return at all. The scope stops running our function there, waits for the other task and returns an `Error`. That’s why `total` returns a `Result` even though the function inside the scope just adds two numbers.
 
 ### Account for both handles
 
-Follow the two paths through the first `case`. If we get the ticket sales, we wait for the popcorn sales and add the two amounts. If we can’t get the ticket sales, we can’t give the manager a total. We call `task.discard(snacks)` because we no longer need that result.
+Suppose the manager only wants the snack sales on Mondays. Replace the last line inside the scope with this `case`, and add a `monday: Bool` parameter to `total`:
 
-**Discarding a result doesn’t stop the task.** The scope still waits for its children before returning. Each path must use each handle exactly once, either with `task.await` or with `task.discard`.
+```flint
+    case monday {
+      True -> {
+        task.discard(sales)
+        task.await(snacks)
+      }
+      False -> task.await(sales) + task.await(snacks)
+    }
+```
 
-Remove `task.discard(snacks)` and run `flint build`. Which path leaves a handle unused? Flint checks the error path even when the example usually succeeds. Restore the line and try `FLINT_WORKERS=1 flint run`. You should still get `4600`.
+On Mondays we call `task.discard(sales)` because we no longer need that result. **Discarding a result doesn’t stop the task.** The scope still waits for its children before returning. Each path must use each handle exactly once, either with `task.await` or with `task.discard`.
+
+Call `total(False)` in `main` and run the program. You should still get `4600`. Now remove `task.discard(sales)` and run `flint build`. Which path leaves a handle unused? Flint checks every path, even one this run never takes. Restore the line and try `FLINT_WORKERS=1 flint run`.
 
 ## Parallel processing
 
@@ -1529,6 +1533,7 @@ Replace `src/main.fl` with this file:
 import flint/int
 import flint/io
 import flint/list
+import flint/option.{Some}
 import flint/process
 import flint/task
 
@@ -1541,13 +1546,11 @@ fn report(sales: Result(List(Int), task.RuntimeFailure)) -> Int {
       list.fold(amounts, Nil, fn(_, cents) { io.println_int(cents) })
       0
     }
-    Error(task.InvalidConcurrency(_)) -> { io.println_error("Choose a positive limit") 1 }
-    Error(task.LaunchFailed) -> { io.println_error("Could not start the work") 1 }
-    Error(task.ChildFailed(n)) -> {
-      io.println_error("Invalid ticket count")
-      io.println_error(int.to_string(n))
+    Error(task.TaskFailure(Some(task.TaskInvalidConcurrency(_)), _)) -> {
+      io.println_error("Choose a positive limit")
       1
     }
+    Error(_) -> { io.println_error("Could not start the work") 1 }
   }
 }
 
@@ -1567,6 +1570,8 @@ $ flint run
 ```
 
 Like `list.map`, `task.map` applies a function to each item and keeps the results in input order. Unlike `list.map`, it can run several calls at once and returns a `Result`. We’ve put the printing and error messages in `report` so we can try different ways of running the same batch.
+
+A `task.RuntimeFailure` is a `task.TaskFailure`. Its first field holds the cause the group saw first, such as `TaskInvalidConcurrency(0)`. Its second field lists cleanup failures, which this program never has.
 
 The input and output types can differ. For example, if `format_sales` takes an `Int` and returns a `String`, `task.map(counts, format_sales)` gives us a `Result(List(String), task.RuntimeFailure)`. We’d change `report` to print those strings instead of integers.
 
@@ -1604,13 +1609,30 @@ fn checked_tickets(count: Int) -> Result(Int, Int) {
 }
 ```
 
-Both sides of this `Result` carry an integer. `Ok` holds sales in cents. `Error` holds the invalid ticket count. Replace `main`, including its annotation, with this version:
+Both sides of this `Result` carry an integer. `Ok` holds sales in cents. `Error` holds the invalid ticket count. A batch of these calls can fail in a new way, so add a second report just below `report`:
+
+```flint
+@native_only
+fn report_checked(sales: Result(List(Int), task.TryTaskFailure(Int))) -> Int {
+  case sales {
+    Ok(amounts) -> report(Ok(amounts))
+    Error(task.TryChildFailed(n, _)) -> {
+      io.println_error("Invalid ticket count")
+      io.println_error(int.to_string(n))
+      1
+    }
+    Error(task.TryRuntimeFailed(failure)) -> report(Error(failure))
+  }
+}
+```
+
+`TryChildFailed` carries the `Error` that a worker returned. `TryRuntimeFailed` wraps the same `TaskFailure` that `report` already handles. Replace `main`, including its annotation, with this version:
 
 ```flint
 @native_only
 pub fn main() -> Nil {
   let counts = [3, -1, 4, 2]
-  process.set_exit_status(report(task.try_map_limit(counts, checked_tickets, concurrency: 2)))
+  process.set_exit_status(report_checked(task.try_map_limit(counts, checked_tickets, concurrency: 2)))
 }
 ```
 
@@ -1620,7 +1642,7 @@ Invalid ticket count
 -1
 ```
 
-`task.try_map_limit` accepts a function that can fail. When a worker reports `Error(-1)`, the group stops taking on new work. Calls already under way can finish. The group waits for them before returning `Error(task.ChildFailed(-1))` to `report`.
+`task.try_map_limit` accepts a function that can fail. When a worker reports `Error(-1)`, the group stops taking on new work. Calls already under way can finish. The group waits for them before returning `Error(task.TryChildFailed(-1, []))` to `report_checked`.
 
 ### What happened to the first screening?
 

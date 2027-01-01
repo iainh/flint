@@ -1,10 +1,9 @@
 #include "rt.h"
 #include "pool.h"
+#include "task_failure.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-
-enum { InvalidConcurrency, LaunchFailed, ChildFailed };
 
 typedef struct {
     FlGroup *group;
@@ -36,7 +35,15 @@ static void run(void *ctx) {
             if (fl_group_cancelled(map->group) || atomic_load(&map->failed)) return;
             // rt.h: invoke consumes both arguments. Only this runner touches
             // the slot until join, even if cancellation races the call.
-            Word value = map->invoke(fl_copy(map->callback), map->items[i]);
+            Word value;
+            if (fl_task_enter2(map->invoke, fl_copy(map->callback), map->items[i], &value) != FL_OK) {
+                // DESIGN §17: the callee left abnormally after releasing its
+                // item. Only cancellation from this group or an ancestor can
+                // cause that, so the slot holds nothing and the batch stops.
+                if (map->owned) map->owned[i] = 0;
+                fl_group_cancel(map->group);
+                return;
+            }
             if (map->fallible) {
                 Word result = value;
                 if (fl_tag(result) == 1) {
@@ -62,9 +69,9 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
                      Word fallible, Word input_managed, Word output_managed, Word error_managed) {
     Map map = {.callback = callback, .invoke = invoke, .fallible = fallible,
                .output_managed = output_managed};
-    Word failure = LaunchFailed, detail = limit;
+    Word cause = FL_TASK_LAUNCH_FAILED, child_failed = 0, outer = 0;
     if (limit <= 0) {
-        failure = InvalidConcurrency;
+        cause = FL_TASK_INVALID_CONCURRENCY;
         goto fail;
     }
 
@@ -83,9 +90,10 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
         items = fl_take_field(items, 1);
     }
     if (map.count) {
-        // Join can skip runners. Track slots only when ownership can change:
-        // a different output layout, or a managed input consumed by Error.
-        if (input_managed != output_managed || (fallible && input_managed)) {
+        // Join can skip runners, and a callback that leaves abnormally
+        // consumes its input without producing output. Track every slot
+        // whenever either layout is managed.
+        if (input_managed || output_managed) {
             map.owned = malloc(map.count);
             if (!map.owned) goto fail;
             memset(map.owned, input_managed, map.count);
@@ -98,11 +106,13 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
         for (size_t i = 0; i < map.runners; i++) {
             if (!fl_group_start(map.group, run, &map)) break;
         }
-        if (!fl_group_join(map.group)) {
-            if (atomic_load(&map.failed)) {
-                failure = ChildFailed;
-                detail = map.error;
-            }
+        int status = fl_group_join_status(map.group);
+        if (status == FL_GROUP_OUTER_CANCELLED) {
+            outer = 1;
+            goto fail;
+        }
+        if (status != FL_GROUP_OK) {
+            child_failed = atomic_load(&map.failed);
             goto fail;
         }
     }
@@ -122,6 +132,15 @@ fail:
     free(map.items);
     fl_drop(items);
     fl_drop(callback);
-    Word error = fl_make(failure, failure != LaunchFailed, failure == ChildFailed && error_managed, &detail);
-    return fl_make(1, 1, 1, &error);
+    // DESIGN §17: cancellation from outside this batch is not a local
+    // Error. Leave abnormally; the caller's check carries it outward.
+    if (outer) {
+        if (atomic_load(&map.failed) && error_managed) fl_drop(map.error);
+        return fl_task_abandon();
+    }
+    // DESIGN §§17–18: a child Error(e) is an application failure. Every
+    // other cause is a runtime failure, wrapped for the try_ variants.
+    if (child_failed) return fl_task_error(fl_task_try_child(map.error, error_managed));
+    Word failure = fl_task_failure(cause, limit);
+    return fl_task_error(fallible ? fl_task_try_runtime(failure) : failure);
 }

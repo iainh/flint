@@ -127,6 +127,9 @@ pub fn build(b: *std.Build) void {
         suite.root_module.addCSourceFiles(.{ .files = &.{ "tests/" ++ name ++ ".c", "src/pool.c" } });
         if (comptime !std.mem.eql(u8, name, "pool"))
             suite.root_module.addCSourceFiles(.{ .files = &.{ "src/" ++ name ++ ".c", "src/runtime.c" }, .flags = &.{"-DFLINT_NO_MAIN"} });
+        // Map callbacks enter through the abnormal-return shim in task_scope.c.
+        if (comptime std.mem.eql(u8, name, "task_map"))
+            suite.root_module.addCSourceFiles(.{ .files = &.{"src/task_scope.c"} });
         const run = b.addRunArtifact(suite);
         run.setEnvironmentVariable("FLINT_WORKERS", "4");
         tests.dependOn(&run.step);

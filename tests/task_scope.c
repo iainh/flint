@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "rt.h"
 #include "pool.h"
+#include "task_failure.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -9,22 +10,35 @@
 #include <stdlib.h>
 #include "compat.h"
 
-Word fl_task_scope_run(Word body, Word (*invoke)(Word, Word));
+FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word result_managed, Word *out_result);
 Word fl_task_start_run(Word owner, Word work, Word (*invoke)(Word), Word managed);
-Word fl_task_await_run(Word handle);
+FlInvokeStatus fl_task_await_run(Word handle, Word *out_value);
+Word fl_task_await_status(Word handle);
 Word fl_task_discard_run(Word handle);
+Word fl_task_abandon(void);
+Word fl_task_fail_fast(Word result, Word error_managed);
 
-static void refused(Word result) {
-    assert(fl_tag(result) == 1);
+static const Word untouched = 0x5eed;
+
+// Error(TaskFailure(Some(cause), [])) with an optional Int detail.
+static void failed(FlInvokeStatus status, Word result, Word cause, Word detail) {
+    assert(status == FL_OK && fl_tag(result) == 1);
     Word failure = fl_field(result, 0);
     fl_drop(result);
-    assert(fl_tag(failure) == 1); // task.fl: LaunchFailed
+    Word primary = fl_field_borrow(failure, 0);
+    assert(fl_tag(failure) == 0 && fl_tag(primary) == 0);
+    Word reason = fl_field_borrow(primary, 0);
+    assert(fl_tag(reason) == cause);
+    if (cause == FL_TASK_CHILD_RUNTIME_FAILED) assert(fl_field_borrow(reason, 0) == detail);
+    assert(fl_tag(fl_field_borrow(failure, 1)) == 0);
     fl_drop(failure);
 }
 
-static Word capture(Word array) {
-    return fl_make(0, 1, 1, &array);
-}
+// A capture holding one array. runtime.c reuses an exclusive array in
+// place, so fl_array_set_or_keep proves that every other reference is gone.
+static Word capture(Word array) { return fl_make(0, 1, 1, &array); }
+
+static void exclusive(Word array) { assert(fl_array_set_or_keep(array, 0, 23) == array); }
 
 static Word unpack(Word work) {
     Word array = fl_field(work, 0);
@@ -43,18 +57,56 @@ static Word finish(Word work) {
     return unpack(work);
 }
 
+// A child that leaves abnormally releases its own inputs first.
+static Word abnormal(Word work) {
+    fl_drop(work);
+    return fl_task_abandon();
+}
+
 static Word mixed(Word body, Word owner) {
     Word a = fl_task_start_run(fl_copy(owner), fl_copy(body), finish, 1);
     Word b = fl_task_start_run(fl_copy(owner), fl_copy(body), scalar, 0);
     Word c = fl_task_start_run(owner, body, unpack, 1);
-    assert(fl_task_discard_run(fl_copy(a)) == 0);
-    refused(fl_task_await_run(a));
-    Word number = fl_task_await_run(b);
-    assert(fl_tag(number) == 0 && fl_field(number, 0) == -37);
-    fl_drop(number);
-    Word result = fl_task_await_run(fl_copy(c));
-    refused(fl_task_await_run(c));
+    assert(fl_task_discard_run(a) == 0);
+    Word number = untouched;
+    assert(fl_task_await_run(b, &number) == FL_OK && number == -37);
+    Word status = fl_task_await_status(c);
+    assert(fl_tag(status) == 0);
+    Word result = fl_field(status, 0);
+    fl_drop(status);
     return result;
+}
+
+// src/task_await.zig: the body stops at the failed await, releases what it
+// still holds and leaves through abandon. Its unawaited sibling's result
+// and the skipped closure stay with the scope.
+static Word stops(Word body, Word owner) {
+    Word done = fl_task_start_run(fl_copy(owner), fl_copy(body), unpack, 1);
+    Word broken = fl_task_start_run(owner, fl_copy(body), abnormal, 0);
+    Word value = untouched;
+    assert(fl_task_await_run(broken, &value) == FL_ABNORMAL && value == untouched);
+    // The handle box is an ordinary value; the scope still joins its child.
+    fl_drop(done);
+    fl_drop(body);
+    return fl_task_abandon();
+}
+
+// The body returns normally, but a discarded child fails afterwards. The
+// scope must drop the displaced managed result exactly once.
+static Word late(Word body, Word owner) {
+    Word broken = fl_task_start_run(owner, fl_copy(body), abnormal, 0);
+    fl_task_discard_run(broken);
+    return unpack(body);
+}
+
+// Initialization comes from the entry status, not from the word: an
+// abandoned body's placeholder is never dropped, even if it looks owned.
+static Word leaked;
+static Word placeholder(Word body, Word owner) {
+    fl_drop(owner);
+    leaked = unpack(body);
+    fl_task_abandon();
+    return leaked;
 }
 
 static FlGroup *parent;
@@ -73,33 +125,102 @@ static Word skipped(Word work) {
 // targeted wait runs cancel before its older sibling can claim the work.
 static Word cancelling(Word body, Word owner) {
     Word queued = fl_task_start_run(fl_copy(owner), fl_copy(body), skipped, 1);
-    Word running = fl_task_start_run(fl_copy(owner), fl_copy(body), cancel, 1);
-    refused(fl_task_await_run(running));
-    refused(fl_task_await_run(queued));
-    refused(fl_task_await_run(fl_task_start_run(owner, fl_copy(body), skipped, 1)));
-    return body; // DESIGN §17: cancellation displaces this owned Ok.
+    Word running = fl_task_start_run(owner, fl_copy(body), cancel, 1);
+    Word value = untouched;
+    assert(fl_task_await_run(running, &value) == FL_ABNORMAL && value == untouched);
+    fl_drop(queued);
+    fl_drop(body);
+    return fl_task_abandon();
 }
 
+// Outer cancellation wins over the local failure: leave out untouched.
 static void nested(void *ctx) {
-    refused(fl_task_scope_run(capture(fl_copy(*(Word *)ctx)), cancelling));
+    Word out = untouched;
+    assert(fl_task_scope_run(capture(fl_copy(*(Word *)ctx)), cancelling, 1, &out) == FL_ABNORMAL);
+    assert(out == untouched);
+}
+
+// try_all: the first child Error stops admission. The queued sibling never
+// runs, and the scope hands the error back as the body's own Error.
+static Word erroring(Word work) {
+    Word array = unpack(work);
+    return fl_task_fail_fast(fl_make(1, 1, 1, &array), 1);
+}
+
+static Word fails_fast(Word body, Word owner) {
+    Word queued = fl_task_start_run(fl_copy(owner), fl_copy(body), skipped, 1);
+    Word failing = fl_task_start_run(owner, fl_copy(body), erroring, 1);
+    Word value = untouched;
+    assert(fl_task_await_run(failing, &value) == FL_ABNORMAL && value == untouched);
+    fl_drop(queued);
+    fl_drop(body);
+    return fl_task_abandon();
+}
+
+static void first_error(void *ctx) {
+    Word array = *(Word *)ctx, out = untouched;
+    assert(fl_task_scope_run(capture(fl_copy(array)), fails_fast, 1, &out) == FL_OK);
+    assert(fl_tag(out) == 0);
+    Word error = fl_field(out, 0);
+    fl_drop(out);
+    assert(fl_tag(error) == 1 && fl_field_borrow(error, 0) == array);
+    fl_drop(error);
+}
+
+// Pre-entry refusal: the ancestor is already cancelled, so the scope
+// releases its body once without running it and leaves out untouched.
+static Word never(Word body, Word owner) {
+    (void)body, (void)owner;
+    abort();
+}
+
+static void refused_entry(void *ctx) {
+    fl_group_cancel(parent);
+    Word out = untouched;
+    assert(fl_task_scope_run(capture(fl_copy(*(Word *)ctx)), never, 1, &out) == FL_ABNORMAL);
+    assert(out == untouched);
 }
 
 int main(void) {
     alarm(15);
     assert(!setenv("FLINT_WORKERS", "1", 1));
     Word array = fl_array_new(1, 19);
-    Word result = fl_task_scope_run(capture(array), mixed);
+    Word result = untouched;
+    assert(fl_task_scope_run(capture(array), mixed, 1, &result) == FL_OK);
     assert(discarded == 1 && fl_tag(result) == 0);
     Word value = fl_field(result, 0);
     fl_drop(result);
     Word len;
     assert(value == array && fl_array_data(value, &len)[0] == 19 && len == 1);
-    // runtime.c: a leaked capture or result would force a copy on update.
-    assert(fl_array_set_or_keep(value, 0, 23) == value);
+    exclusive(value);
+
+    FlInvokeStatus status = fl_task_scope_run(capture(fl_copy(value)), stops, 1, &result);
+    failed(status, result, FL_TASK_CHILD_RUNTIME_FAILED, 1);
+    exclusive(value);
+
+    status = fl_task_scope_run(capture(fl_copy(value)), late, 1, &result);
+    failed(status, result, FL_TASK_CHILD_RUNTIME_FAILED, 0);
+    exclusive(value);
+
+    status = fl_task_scope_run(capture(fl_copy(value)), placeholder, 1, &result);
+    assert(leaked == value);
+    fl_drop(leaked);
+    failed(status, result, FL_TASK_LAUNCH_FAILED, 0);
+    exclusive(value);
+
+    FlGroup *owner = fl_group_new();
+    assert(owner && fl_group_start(owner, first_error, &value));
+    assert(fl_group_join_status(owner) == FL_GROUP_OK);
+    exclusive(value);
+
     parent = fl_group_new();
     assert(parent && fl_group_start(parent, nested, &value));
-    assert(!fl_group_join(parent));
-    assert(fl_array_set_or_keep(value, 0, 29) == value);
+    assert(fl_group_join_status(parent) == FL_GROUP_CANCELLED);
+    exclusive(value);
+    parent = fl_group_new();
+    assert(parent && fl_group_start(parent, refused_entry, &value));
+    assert(fl_group_join_status(parent) == FL_GROUP_CANCELLED);
+    exclusive(value);
     fl_drop(value);
     return 0;
 }

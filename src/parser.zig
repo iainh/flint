@@ -1410,32 +1410,96 @@ const Parser = struct {
     // All arms return the same type, so fixed groups can
     // share map's admission, cancellation and capture checks without a
     // second scheduler. The final arm covers the last generated index.
+    // DESIGN §17: task.all { e1, e2 } becomes a scope that starts one child
+    // per expression, in source order, and awaits them into a tuple:
+    //
+    //   task.scope(fn(0s) {
+    //     let 0h0 = task.start(0s, fn() { e1 })
+    //     let 0h1 = task.start(0s, fn() { e2 })
+    //     #(task.await(0h0), task.await(0h1))
+    //   })
+    //
+    // try_all wraps each child in fail_fast, which reports the first Error
+    // the scope observes and stops admitting work. The body then returns
+    // Result(#(..), e) so every child shares one error type, and settle
+    // turns the scope's Result into Result(#(..), TryTaskFailure(e)).
     fn taskGroup(p: *Parser, loc: Loc, open: Loc, name: Str) Error!*const Expr {
         p.push(.task_group, open);
         defer p.pop();
-        var arms: List(model.Arm) = .empty;
+        var items: List(*const Expr) = .empty;
         while (!p.at("}")) {
             if (p.tok.kind == .eof) return p.failClose(.none);
-            const at_loc = p.tok.loc;
-            const index: i64 = @intCast(arms.items.len);
-            try arms.append(p.a, .{ .pattern = .{ .loc = at_loc, .data = .{ .int = index } }, .body = try p.expression() });
+            try items.append(p.a, try p.expression());
             if (!try p.take(",")) break;
         }
         try p.expectClose(.expr);
-        if (arms.items.len == 0) return p.lexer.d.fail(loc, "expected a task expression", .{});
-        var indices = try p.node(loc, .{ .call = .{ .name = "List$Nil", .args = &.{} } });
-        var i = arms.items.len;
-        while (i != 0) {
-            i -= 1;
-            const index = try p.node(loc, .{ .int = @intCast(i) });
-            indices = try p.node(loc, .{ .call = .{ .name = "List$Cons", .args = try p.a.dupe(*const Expr, &.{ index, indices }) } });
+        if (items.items.len == 0) return p.lexer.d.fail(loc, "expected a task expression", .{});
+        const qualifier = name[0 .. std.mem.findScalarLast(u8, name, '.').? + 1];
+        const fallible = std.mem.endsWith(u8, name, ".try_all");
+        const member = struct {
+            fn get(a: std.mem.Allocator, q: Str, m: Str) !Str {
+                return std.mem.concat(a, u8, &.{ q, m });
+            }
+        }.get;
+        const n = items.items.len;
+        const handles = try p.a.alloc(Str, n);
+        const stmts = try p.a.alloc(model.Statement, n + 1);
+        const owner = try p.node(loc, .{ .name = "0group" });
+        for (items.items, handles, stmts[0..n], 0..) |item, *h, *stmt, i| {
+            h.* = try std.fmt.allocPrint(p.a, "0child{d}", .{i});
+            const body = if (fallible)
+                try p.node(loc, .{ .call = .{ .name = "0:flint/task.fail_fast", .args = try p.a.dupe(*const Expr, &.{item}) } })
+            else
+                item;
+            const work = try p.node(loc, .{ .lambda = .{ .params = &.{}, .body = body } });
+            stmt.* = .{ .loc = loc, .binding = h.*, .value = try p.node(loc, .{ .call = .{
+                .name = try member(p.a, qualifier, "start"),
+                .args = try p.a.dupe(*const Expr, &.{ owner, work }),
+            } }) };
         }
-        arms.items[arms.items.len - 1].pattern.data = .{ .name = "_" };
-        const params = try p.a.dupe(model.Param, &.{.{ .loc = loc, .name = "0index", .ty = null }});
-        const body = try p.node(loc, .{ .match = .{ .value = try p.node(loc, .{ .name = "0index" }), .arms = arms.items } });
-        const work = try p.node(loc, .{ .lambda = .{ .params = params, .body = body } });
-        const map = try std.mem.concat(p.a, u8, &.{ name[0 .. name.len - 3], "map" });
-        return p.node(loc, .{ .call = .{ .name = map, .args = try p.a.dupe(*const Expr, &.{ indices, work }) } });
+        const await_name = try member(p.a, qualifier, "await");
+        const tuple_name = try std.fmt.allocPrint(p.a, "Tuple${d}", .{n});
+        var tail: *const Expr = undefined;
+        if (!fallible) {
+            const values = try p.a.alloc(*const Expr, n);
+            for (values, handles) |*v, h|
+                v.* = try p.node(loc, .{ .call = .{ .name = await_name, .args = try p.a.dupe(*const Expr, &.{try p.node(loc, .{ .name = h })}) } });
+            tail = try p.node(loc, .{ .call = .{ .name = tuple_name, .args = values } });
+        } else {
+            // Synthesized nodes sit at the group token (see extract.zig).
+            // Build the success tuple, then wrap it in one case per child
+            // from the last to the first. Each Error arm discards the
+            // handles that have not been awaited yet.
+            const values = try p.a.alloc(*const Expr, n);
+            for (values, 0..) |*v, i| v.* = try p.node(loc, .{ .name = try std.fmt.allocPrint(p.a, "0value{d}", .{i}) });
+            tail = try p.node(loc, .{ .call = .{ .name = "Ok", .args = try p.a.dupe(*const Expr, &.{try p.node(loc, .{ .call = .{ .name = tuple_name, .args = values } })}) } });
+            var i = n;
+            while (i != 0) {
+                i -= 1;
+                                const err = try p.node(loc, .{ .call = .{ .name = "Error", .args = try p.a.dupe(*const Expr, &.{try p.node(loc, .{ .name = "0error" })}) } });
+                const fail = try p.a.alloc(model.Statement, n - i);
+                for (fail[0 .. n - i - 1], handles[i + 1 ..]) |*stmt, h| stmt.* = .{ .loc = loc, .binding = null, .value = try p.node(loc, .{ .call = .{
+                    .name = try member(p.a, qualifier, "discard"),
+                    .args = try p.a.dupe(*const Expr, &.{try p.node(loc, .{ .name = h })}),
+                } }) };
+                fail[n - i - 1] = .{ .loc = loc, .binding = null, .value = err };
+                const ok = try p.a.dupe(model.Pattern, &.{.{ .loc = loc, .data = .{ .name = values[i].data.name } }});
+                const bad = try p.a.dupe(model.Pattern, &.{.{ .loc = loc, .data = .{ .name = "0error" } }});
+                const arms = try p.a.dupe(model.Arm, &.{
+                    .{ .pattern = .{ .loc = loc, .data = .{ .constructor = .{ .name = "Ok", .args = ok } } }, .body = tail },
+                    .{ .pattern = .{ .loc = loc, .data = .{ .constructor = .{ .name = "Error", .args = bad } } }, .body = try p.node(loc, .{ .block = fail }) },
+                });
+                const awaited = try p.node(loc, .{ .call = .{ .name = await_name, .args = try p.a.dupe(*const Expr, &.{try p.node(loc, .{ .name = handles[i] })}) } });
+                tail = try p.node(loc, .{ .match = .{ .value = awaited, .arms = arms } });
+            }
+        }
+        stmts[n] = .{ .loc = loc, .binding = null, .value = tail };
+        const params = try p.a.dupe(model.Param, &.{.{ .loc = loc, .name = "0group", .ty = null }});
+        const body = try p.node(loc, .{ .block = stmts });
+        const lambda = try p.node(loc, .{ .lambda = .{ .params = params, .body = body } });
+        const scope = try p.node(loc, .{ .call = .{ .name = try member(p.a, qualifier, "scope"), .args = try p.a.dupe(*const Expr, &.{lambda}) } });
+        if (!fallible) return scope;
+        return p.node(loc, .{ .call = .{ .name = "0:flint/task.settle", .args = try p.a.dupe(*const Expr, &.{scope}) } });
     }
 
     fn namedCall(p: *Parser, loc: Loc, name: Str, input: ?*const Expr) Error!*const Expr {

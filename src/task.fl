@@ -11,21 +11,65 @@
 //// import flint/task
 ////
 //// assert task.map([1, 2, 3], fn(n) { n * 10 }) == Ok([10, 20, 30])
+////
+//// // A fixed group returns one value per expression, each with its own type.
+//// assert task.all { 1 + 1, "two" } == Ok(#(2, "two"))
+//// assert task.try_all { Ok(1), Error("no") } == Error(task.TryChildFailed("no", []))
 //// ```
 
-/// Failure reported by task execution, batch mapping or scope joins.
+import flint/option.{type Option}
+
+/// A mandatory cleanup step that failed while a task group was unwinding.
+///
+/// DESIGN §18: teardown reports stay in child order. The runtime keeps the
+/// failing operation and its numeric native code so a caller can log it.
+pub type TeardownReport {
+  TeardownReport(
+    child_index: Int,
+    resource: String,
+    operation: String,
+    domain: String,
+    code: Int,
+  )
+}
+
+/// The first runtime cause a task group observed.
 ///
 /// DESIGN §§17–18: the runtime uses these tags in declaration order.
-/// `task.RuntimeFailure` is an alias for `Failure(Int)`.
-pub type Failure(e) {
+pub type RuntimeCause {
   /// A `concurrency` limit less than 1 was passed to `map_limit` or
   /// `try_map_limit`.
-  InvalidConcurrency(Int)
+  TaskInvalidConcurrency(Int)
+  /// A negative timeout in milliseconds.
+  TaskInvalidTimeout(Int)
   /// The worker pool could not launch a task.
-  LaunchFailed
-  /// A child callback returned `Error(e)` (in `try_map` / `try_map_limit` /
-  /// `try_all`) or failed at runtime.
-  ChildFailed(e)
+  TaskLaunchFailed
+  /// No replacement worker was available before a blocking wait.
+  TaskWaitCapacityFull
+  /// A supervisor gave up restarting its children.
+  TaskSupervisorEscalated(String)
+  /// A child stopped at runtime with the given status.
+  TaskChildRuntimeFailed(Int)
+}
+
+/// Failure reported by a task group, map or scope after joining.
+///
+/// `primary` is `None` when the work itself succeeded but mandatory cleanup
+/// failed. `teardown` lists every cleanup failure in child order.
+pub type TaskFailure {
+  TaskFailure(primary: Option(RuntimeCause), teardown: List(TeardownReport))
+}
+
+/// The failure type of `map`, `map_limit`, `scope`, `all` and `with_timeout`.
+pub type RuntimeFailure = TaskFailure
+
+/// Failure reported by `try_map`, `try_map_limit` and `try_all`.
+pub type TryTaskFailure(e) {
+  /// The first child `Error(e)` the group observed, with any cleanup
+  /// failures from its siblings.
+  TryChildFailed(error: e, teardown: List(TeardownReport))
+  /// The group failed before any child reported an application error.
+  TryRuntimeFailed(TaskFailure)
 }
 
 /// Lifetime token passed into `scope` to spawn child tasks with `start`.
@@ -68,28 +112,29 @@ pub fn read_ints() -> Result(List(Int), Nil) {}
 /// assert task.map([2, 3, 4], fn(n) { n * n }) == Ok([4, 9, 16])
 /// assert task.map([], fn(n) { n + 1 }) == Ok([])
 /// ```
-pub fn map(items: List(a), work: fn(a) -> b) -> Result(List(b), Failure(Int)) {}
+pub fn map(items: List(a), work: fn(a) -> b) -> Result(List(b), TaskFailure) {}
 
 /// Like `map`, but bounds the batch to at most `concurrency` active callbacks
 /// at once.
 ///
-/// Rejects `concurrency < 1` with `Error(InvalidConcurrency(concurrency))`
-/// even when `items` is empty.
+/// Rejects `concurrency < 1` with a `TaskInvalidConcurrency(concurrency)`
+/// primary cause even when `items` is empty.
 ///
 /// ```flint
+/// import flint/option.{Some}
 /// import flint/task
 ///
 /// assert task.map_limit([1, 2, 3], fn(n) { n + 1 }, concurrency: 2) == Ok([2, 3, 4])
-/// assert task.map_limit([], fn(n) { n + 1 }, concurrency: 0) == Error(task.InvalidConcurrency(0))
+/// assert task.map_limit([], fn(n) { n + 1 }, concurrency: 0) == Error(task.TaskFailure(Some(task.TaskInvalidConcurrency(0)), []))
 /// ```
-pub fn map_limit(items: List(a), work: fn(a) -> b, concurrency: Int) -> Result(List(b), Failure(Int)) {}
+pub fn map_limit(items: List(a), work: fn(a) -> b, concurrency: Int) -> Result(List(b), TaskFailure) {}
 
 /// Applies a fallible `work` callback across `items` on CPU workers.
 ///
 /// On success, returns `Ok` with all outputs in input order. When any worker
 /// returns `Error(e)`, stops scheduling new items, waits for active workers
-/// to finish, and returns `Error(ChildFailed(e))` for the first observed
-/// error.
+/// to finish, and returns `Error(TryChildFailed(e, []))` for the first
+/// observed error.
 ///
 /// ```flint
 /// import flint/task
@@ -98,29 +143,38 @@ pub fn map_limit(items: List(a), work: fn(a) -> b, concurrency: Int) -> Result(L
 ///   case n >= 0 { True -> Ok(n * 2) False -> Error(n) }
 /// }
 /// assert task.try_map([1, 2, 3], positive) == Ok([2, 4, 6])
-/// assert task.try_map([1, -5, 3], positive) == Error(task.ChildFailed(-5))
+/// assert task.try_map([1, -5, 3], positive) == Error(task.TryChildFailed(-5, []))
 /// ```
-pub fn try_map(items: List(a), work: fn(a) -> Result(b, e)) -> Result(List(b), Failure(e)) {}
+pub fn try_map(items: List(a), work: fn(a) -> Result(b, e)) -> Result(List(b), TryTaskFailure(e)) {}
 
 /// Like `try_map`, with at most `concurrency` active callbacks at once.
 ///
-/// Rejects `concurrency < 1` with `Error(InvalidConcurrency(concurrency))`
+/// Rejects `concurrency < 1` with
+/// `Error(TryRuntimeFailed(TaskFailure(Some(TaskInvalidConcurrency(concurrency)), [])))`
 /// even for an empty list.
 ///
 /// ```flint
+/// import flint/option.{Some}
 /// import flint/task
 ///
 /// let check = fn(n: Int) {
 ///   case n >= 0 { True -> Ok(n) False -> Error(n) }
 /// }
 /// assert task.try_map_limit([1, 2], check, concurrency: 1) == Ok([1, 2])
-/// assert task.try_map_limit([1, -2], check, concurrency: 1) == Error(task.ChildFailed(-2))
-/// assert task.try_map_limit([], check, concurrency: 0) == Error(task.InvalidConcurrency(0))
+/// assert task.try_map_limit([1, -2], check, concurrency: 1) == Error(task.TryChildFailed(-2, []))
+/// let invalid = task.TaskFailure(Some(task.TaskInvalidConcurrency(0)), [])
+/// assert task.try_map_limit([], check, concurrency: 0) == Error(task.TryRuntimeFailed(invalid))
 /// ```
-pub fn try_map_limit(items: List(a), work: fn(a) -> Result(b, e), concurrency: Int) -> Result(List(b), Failure(e)) {}
+pub fn try_map_limit(items: List(a), work: fn(a) -> Result(b, e), concurrency: Int) -> Result(List(b), TryTaskFailure(e)) {}
 
 /// Runs `body` with a structured task `Scope`, joining every child task
 /// started on that scope before returning.
+///
+/// Returns `Ok` with the body's value once every child has finished. If a
+/// child cannot start, or an `await` cannot produce a value, the body stops
+/// at that `await`, the scope joins its children and returns
+/// `Error(TaskFailure(..))`. An `Error` the body returns normally is data:
+/// the scope wraps it in `Ok` like any other value.
 ///
 /// Children inside one scope may return different types. Every handle
 /// created with `start` must be consumed exactly once with `await` or
@@ -132,17 +186,11 @@ pub fn try_map_limit(items: List(a), work: fn(a) -> Result(b, e), concurrency: I
 /// let sum = task.scope(fn(s) {
 ///   let a = task.start(s, fn() { 20 })
 ///   let b = task.start(s, fn() { 22 })
-///   case task.await(a) {
-///     Error(e) -> { task.discard(b) Error(e) }
-///     Ok(x) -> case task.await(b) {
-///       Ok(y) -> Ok(x + y)
-///       Error(e) -> Error(e)
-///     }
-///   }
+///   task.await(a) + task.await(b)
 /// })
 /// assert sum == Ok(42)
 /// ```
-pub fn scope(body: fn(Scope) -> Result(a, Failure(Int))) -> Result(a, Failure(Int)) {}
+pub fn scope(body: fn(Scope) -> a) -> Result(a, TaskFailure) {}
 
 /// Starts a child task owned by `owner` and returns its linear `Handle(a)`.
 ///
@@ -162,6 +210,10 @@ pub fn start(owner: Scope, work: fn() -> a) -> Handle(a) {}
 
 /// Waits for `child` to finish and takes its result from its owning scope.
 ///
+/// DESIGN §17: if the child could not produce a value, or a sibling failed,
+/// `await` does not return. The scope body stops here, any live values are
+/// released, and the enclosing `scope` reports the failure after joining.
+///
 /// ```flint
 /// import flint/task
 ///
@@ -171,7 +223,62 @@ pub fn start(owner: Scope, work: fn() -> a) -> Handle(a) {}
 /// })
 /// assert out == Ok(42)
 /// ```
-pub fn await(child: Handle(a)) -> Result(a, Failure(Int)) {}
+pub fn await(child: Handle(a)) -> a {}
+
+// src/task_await.zig and compiler/src/task_await.fl rewrite every await in
+// a scope body into a case on await_status. Its Error arm calls abandon in
+// tail position, which marks the body's result as never initialized.
+fn await_status(child: Handle(a)) -> Result(a, Nil) {}
+fn abandon() -> a {}
+
+// src/parser.zig and compiler/src/expr.fl lower try_all through these two.
+// Inside a child, fail_fast reports the first Error to the running scope,
+// which stops admitting work and returns Ok(Error(e)) after joining.
+@no_suspend
+fn fail_fast(result: Result(a, e)) -> Result(a, e) {}
+
+fn settle(result: Result(Result(a, e), TaskFailure)) -> Result(a, TryTaskFailure(e)) {
+  case result {
+    Ok(Ok(value)) -> Ok(value)
+    Ok(Error(error)) -> Error(TryChildFailed(error, []))
+    Error(failure) -> Error(TryRuntimeFailed(failure))
+  }
+}
+
+/// Reports whether the running task has been asked to stop, by its own
+/// group or by any enclosing one.
+///
+/// A long loop on a worker can poll this and return early. Outside any task
+/// nothing can cancel the caller, so it is `False`.
+///
+/// ```flint
+/// import flint/task
+///
+/// assert task.is_cancelled() == False
+/// assert task.map([1, 2], fn(n) { case task.is_cancelled() { True -> 0 False -> n } }) == Ok([1, 2])
+/// ```
+@no_suspend
+pub fn is_cancelled() -> Bool {}
+
+/// Lets other work run on this worker.
+///
+/// DESIGN §17: if the running task has been asked to stop, `yield` does not
+/// return. The task leaves like an `await` whose child failed, releasing
+/// its live values, and its enclosing group reports the failure.
+///
+/// ```flint
+/// import flint/task
+///
+/// let out = task.scope(fn(s) {
+///   let child = task.start(s, fn() {
+///     task.yield()
+///     5
+///   })
+///   task.await(child)
+/// })
+/// assert out == Ok(5)
+/// ```
+pub fn yield() -> Nil {}
 
 /// Releases `child` without reading its result.
 ///
@@ -184,7 +291,7 @@ pub fn await(child: Handle(a)) -> Result(a, Failure(Int)) {}
 /// let out = task.scope(fn(s) {
 ///   let unused = task.start(s, fn() { 99 })
 ///   task.discard(unused)
-///   Ok(1)
+///   1
 /// })
 /// assert out == Ok(1)
 /// ```

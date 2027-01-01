@@ -77,20 +77,25 @@ fn parse(src: Source) -> Result(Module, Diagnostic) {
     Error(_) -> io.println("runtime failure")
   }
 }
-@native_only fn checked(rows: Result(List(Module), task.Failure(Diagnostic))) -> Nil {
+@native_only fn checked(rows: Result(List(Module), task.TryTaskFailure(Diagnostic))) -> Nil {
   case rows {
     Ok(xs) -> list.fold(xs, Nil, fn(_, x) { case x { Module(name) -> io.println(name) } })
-    Error(task.ChildFailed(Diagnostic(name, line))) -> {
+    Error(task.TryChildFailed(Diagnostic(name, line), _)) -> {
       io.println(string.append("child:", name))
       io.println_int(line)
     }
-    Error(task.InvalidConcurrency(n)) -> io.println_int(n)
-    Error(task.LaunchFailed) -> io.println("launch failed")
+    Error(task.TryRuntimeFailed(_)) -> io.println("runtime failure")
   }
 }
 
-// RuntimeFailure must still unify with Failure(Int) for integer callers.
-fn numbers() -> Result(List(Int), task.Failure(Int)) {
+@native_only fn pair(rows: Result(#(Module, Module), task.TryTaskFailure(Diagnostic))) -> Nil {
+  case rows {
+    Ok(#(x, y)) -> checked(Ok([x, y]))
+    Error(e) -> checked(Error(e))
+  }
+}
+// RuntimeFailure is an alias, so it unifies with the TaskFailure it names.
+fn numbers() -> Result(List(Int), task.TaskFailure) {
   task.map([7, 3], fn(n) { n * 2 })
 }
 // DESIGN §17: discard consumes the right, but the scope still joins the child.
@@ -99,21 +104,17 @@ fn scoped(name: String) -> Result(Array(String), task.RuntimeFailure) {
     let first = task.start(s, fn() { string.append(name, "!") })
     let unused = task.start(s, fn() { parse(Source(name, 42)) })
     task.discard(unused)
-    case task.await(first) {
-      Error(e) -> Error(e)
-      Ok(label) -> {
-        let saved = Module(label)
-        let next = task.start(s, fn() {
-          case saved {
-            Module(text) -> case text == label {
-              True -> array.new(2, text)
-              False -> array.new(0, "")
-            }
-          }
-        })
-        task.await(next)
+    let label = task.await(first)
+    let saved = Module(label)
+    let next = task.start(s, fn() {
+      case saved {
+        Module(text) -> case text == label {
+          True -> array.new(2, text)
+          False -> array.new(0, "")
+        }
       }
-    }
+    })
+    task.await(next)
   })
 }
 @native_only pub fn main() -> Nil {
@@ -123,11 +124,14 @@ fn scoped(name: String) -> Result(Array(String), task.RuntimeFailure) {
   let c = Source("gamma", 0)
   let d = Source("delta", 2)
   show(task.map([b, a, d, c], parse))
-  show(task.all { parse(c), parse(d), parse(b) })
+  case task.all { parse(c), parse(d), parse(b) } {
+    Ok(#(x, y, z)) -> show(Ok([x, y, z]))
+    Error(f) -> show(Error(f))
+  }
   checked(task.try_map([a, b, c], parse))
   checked(task.try_map_limit([c, a], parse, concurrency: 2))
-  checked(task.try_all { parse(a), parse(d) })
-  checked(task.try_all { parse(a), parse(c) })
+  pair(task.try_all { parse(a), parse(d) })
+  pair(task.try_all { parse(a), parse(c) })
   case numbers() {
     Ok(xs) -> list.fold(xs, Nil, fn(_, x) { io.println_int(x) })
     Error(_) -> io.println("numbers failed")

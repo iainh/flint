@@ -319,7 +319,8 @@ pub const Session = struct {
         if (self.library) try @import("contracts.zig").check(a, d, bindings.modules, modules);
         try self.checkpoint();
         timer.next(&report.sema_ns);
-        const core = try sema.check(a, d, modules, if (self.cache_checks) &self.cache else null, self.library);
+        // DESIGN §17: carry abnormal exits from nested task groups outward.
+        const core = try @import("task_cancel.zig").check(a, try sema.check(a, d, modules, if (self.cache_checks) &self.cache else null, self.library));
         try self.checkpoint();
         // ir.own verifies both its input and output. Only paths that skip
         // ownership need a separate core verifier (DESIGN §13).
@@ -555,6 +556,7 @@ test {
     _ = diagnostics;
     _ = @import("contracts.zig");
     _ = @import("task_rights.zig");
+    _ = @import("task_cancel.zig");
     _ = @import("specialize.zig");
     _ = cimport;
     _ = c_recipe;

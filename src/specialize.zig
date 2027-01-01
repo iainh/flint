@@ -791,13 +791,6 @@ const Check = struct {
                 return c.atom(r.name);
             }
             const q = try c.resolve(mod, r.loc, r.name);
-            // Before typed failures, ChildFailed always held an Int.
-            if (eq(q.path, "flint/task") and eq(q.name, "RuntimeFailure")) {
-                if (r.args.len != 0) return c.d.fail(r.loc, "RuntimeFailure takes no type arguments", .{});
-                const args = try c.a.alloc(Ty, 1);
-                args[0] = try c.atom("Int");
-                return c.ty("0:flint/task.Failure", args);
-            }
             name = try fmt(c.a, "0:{s}.{s}", .{ q.path, q.name });
             const data = c.data.get(name) orelse return c.d.failWith(r.loc, "", try c.suggestType(mod, r.name, q), "unknown type '{s}'", .{r.name});
             if (data.mod != mod and !data.decl.public and !std.mem.startsWith(u8, r.name, "0:")) return c.d.failWith(r.loc, "", try c.privateTypeHint(data), "private type '{s}'", .{r.name});
@@ -873,7 +866,9 @@ const Check = struct {
         const q = try c.resolve(f.mod, loc, name);
         const i = q.mod orelse return .{ .sig = try c.builtin(loc, q.path, q.name) };
         const decl = c.scopes[i].values.get(q.name) orelse return c.d.failWith(loc, "", try c.suggestValue(f.mod, name, q, locals), "unknown name '{s}'", .{name});
-        if (i != f.mod and !decl.public and !std.mem.startsWith(u8, name, m.bit_prefix)) return c.d.failWith(loc, "", try c.privateValueHint(i, q.name), "private declaration '{s}'", .{name});
+        // src/task_await.zig names the private await primitives directly.
+        const internal = std.mem.startsWith(u8, name, m.bit_prefix) or std.mem.startsWith(u8, name, "0:flint/task.");
+        if (i != f.mod and !decl.public and !internal) return c.d.failWith(loc, "", try c.privateValueHint(i, q.name), "private declaration '{s}'", .{name});
         const g = decl.target orelse {
             if (decl.sig.result().args.len == 0) return .{ .sig = decl.sig };
             // Freshen the entire scheme together, including phantom arguments
@@ -2539,8 +2534,10 @@ pub const LintFacts = struct {
     pub const Param = struct { loc: Loc, ty: ?Str };
 };
 
-fn run(a: A, d: *m.Diagnostic, modules: []const m.Module, inferred: ?*Inferred, focus: ?Str, editor: ?*Editor, reuse: ?[]const bool, facts: ?*LintFacts) ![]const m.Module {
+fn run(a: A, d: *m.Diagnostic, source: []const m.Module, inferred: ?*Inferred, focus: ?Str, editor: ?*Editor, reuse: ?[]const bool, facts: ?*LintFacts) ![]const m.Module {
     std.debug.assert(focus == null or inferred != null);
+    // DESIGN §17: give each task.await its failure exit before inference.
+    const modules = try @import("task_await.zig").rewrite(a, d, source);
     var c = Check{ .a = a, .d = d, .mods = modules, .scopes = try a.alloc(Scope, modules.len), .inferred = inferred, .lint = facts, .reuse = reuse };
     const out = try a.alloc(m.Module, modules.len + 1);
     var functions: List(*Function) = .empty;

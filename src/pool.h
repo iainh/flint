@@ -17,6 +17,8 @@ FlGroup *fl_group_new(void);
 int fl_group_start(FlGroup *group, void (*run)(void *), void *ctx);
 void fl_group_cancel(FlGroup *group);
 int fl_group_cancelled(FlGroup *group);
+// Whether the job running on this thread, if any, has been cancelled.
+int fl_group_current_cancelled(void);
 
 // Wait for one admitted child to finish or be skipped. Only children waited
 // on individually need unique ctx values. Admission stays open unless
@@ -25,5 +27,10 @@ void fl_group_wait(FlGroup *group, void *ctx);
 
 // Close admission, drain all children and free the group. 0 means cancelled.
 int fl_group_join(FlGroup *group);
+
+// Like fl_group_join, but tell local from outer cancellation. DESIGN §17:
+// cancellation from an ancestor wins even when a local failure came first.
+enum { FL_GROUP_OK, FL_GROUP_CANCELLED, FL_GROUP_OUTER_CANCELLED };
+int fl_group_join_status(FlGroup *group);
 
 #endif

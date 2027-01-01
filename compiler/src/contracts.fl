@@ -588,7 +588,11 @@ fn prove(modules: Dict(String, syntax.Module), work: List(Item), seen: Set(Strin
         Ok(True) -> prove(modules, next, seen)
         Ok(False) -> case member(owner, imports, name, True) {
           Member("flint/dict", "Dict") | Member("flint/set", "Set") -> prove(modules, next, seen)
-          Member("flint/task", id) -> case id { "Failure" -> prove(modules, next, seen) _ -> Error(Nil) }
+          // src/contracts.zig: failure ADTs hold only data; Scope and Handle stay confined.
+          Member("flint/task", id) -> case id {
+            "TaskFailure" | "RuntimeFailure" | "TryTaskFailure" | "RuntimeCause" | "TeardownReport" -> prove(modules, next, seen)
+            _ -> Error(Nil)
+          }
           Member(m, id) -> {
             let k = qualified(m, id)
             case set.contains(seen, k) {

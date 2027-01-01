@@ -33,7 +33,7 @@ LAYOUT(sm, 0, 1)
 LAYOUT(ms, 1, 0)
 LAYOUT(mm, 1, 1)
 
-Word fl_task_scope_run(Word body, Word (*apply)(Word, Word));
+Word fl_task_scope_enter(Word body, Word (*apply)(Word, Word), Word result_managed);
 Word fl_task_start_run(Word owner, Word work, Word (*apply)(Word), Word managed);
 
 static Word invoke_child(Word closure) {
@@ -41,6 +41,11 @@ static Word invoke_child(Word closure) {
     return code(closure);
 }
 
-Word fl_task_scope(Word body) { return fl_task_scope_run(body, invoke); }
+Word fl_task_fail_fast(Word result, Word error_managed);
+Word fl_task_fail_fast_s(Word result) { return fl_task_fail_fast(result, 0); }
+Word fl_task_fail_fast_m(Word result) { return fl_task_fail_fast(result, 1); }
+
+Word fl_task_scope_s(Word body) { return fl_task_scope_enter(body, invoke, 0); }
+Word fl_task_scope_m(Word body) { return fl_task_scope_enter(body, invoke, 1); }
 Word fl_task_start_s(Word owner, Word work) { return fl_task_start_run(owner, work, invoke_child, 0); }
 Word fl_task_start_m(Word owner, Word work) { return fl_task_start_run(owner, work, invoke_child, 1); }
