@@ -131,7 +131,9 @@ pub fn build(b: *std.Build) void {
         // and cancelled channel waits leave through its fl_task_abandon.
         if (comptime std.mem.eql(u8, name, "task_map") or std.mem.eql(u8, name, "channel"))
             suite.root_module.addCSourceFiles(.{ .files = &.{"src/task_scope.c"} });
-        if (comptime std.mem.eql(u8, name, "channel"))
+        if (comptime std.mem.eql(u8, name, "task_scope"))
+            suite.root_module.addCSourceFiles(.{ .files = &.{"src/task_race.c"} });
+        if (comptime std.mem.eql(u8, name, "channel") or std.mem.eql(u8, name, "task_scope"))
             suite.root_module.addCSourceFiles(.{ .files = &.{ "src/reactor.c", "src/timer_service.c" } });
         const run = b.addRunArtifact(suite);
         run.setEnvironmentVariable("FLINT_WORKERS", "4");

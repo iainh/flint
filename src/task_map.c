@@ -9,6 +9,7 @@ enum { UNSTARTED, ENTERED, COMPLETED, ABNORMAL };
 
 typedef struct {
     FlGroup *group;
+    FlTaskReports reports;
     Word callback;
     Word (*invoke)(Word, Word);
     int fallible, input_managed;
@@ -39,7 +40,10 @@ static void run(void *ctx) {
             // the slot until join, even if cancellation races the call.
             Word value;
             if (map->state) map->state[i] = ENTERED;
-            if (fl_task_enter2(map->invoke, fl_copy(map->callback), map->items[i], map->input_managed, &value) != FL_OK) {
+            FlTaskSink saved = fl_task_bind_reports((FlTaskSink){&map->reports, (Word)i});
+            FlInvokeStatus status = fl_task_enter2(map->invoke, fl_copy(map->callback), map->items[i], map->input_managed, &value);
+            fl_task_bind_reports(saved);
+            if (status != FL_OK) {
                 // The shim consumed its inputs. A sibling's application
                 // error still wins if it already stopped the group.
                 if (map->state) map->state[i] = ABNORMAL;
@@ -126,6 +130,10 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
             }
             goto fail;
         }
+        if (map.reports.count) {
+            cause = -1;
+            goto fail;
+        }
     }
     while (map.count)
         items = fl_make(1, 2, 2 | output_managed, (Word[]){map.items[--map.count], items});
@@ -151,11 +159,12 @@ fail:
     // Error. Leave abnormally; the caller's check carries it outward.
     if (outer) {
         if (atomic_load(&map.failed) == MAP_ERROR && error_managed) fl_drop(map.error);
+        fl_task_forward_reports(&map.reports);
         return fl_task_abandon();
     }
     // DESIGN §§17–18: a child Error(e) is an application failure. Every
     // other cause is a runtime failure, wrapped for the try_ variants.
-    if (atomic_load(&map.failed) == MAP_ERROR) return fl_task_call_error(fl_task_try_child(map.error, error_managed));
-    Word failure = fl_task_failure(cause, detail);
+    if (atomic_load(&map.failed) == MAP_ERROR) return fl_task_call_error(fl_task_try_child(map.error, error_managed, &map.reports));
+    Word failure = fl_task_failure_with(cause, detail, &map.reports);
     return fl_task_call_error(fallible ? fl_task_try_runtime(failure) : failure);
 }

@@ -1,4 +1,4 @@
-// zig cc -DFLINT_NO_MAIN -Isrc -pthread tests/task_scope.c src/{runtime,pool,task_scope}.c
+// zig cc -DFLINT_NO_MAIN -Isrc -pthread tests/task_scope.c src/{runtime,pool,task_scope,task_race,reactor,timer_service}.c
 #define _POSIX_C_SOURCE 200809L
 #include "rt.h"
 #include "pool.h"
@@ -17,6 +17,8 @@ Word fl_task_await_status(Word handle);
 Word fl_task_discard_run(Word handle);
 Word fl_task_yield(void);
 Word fl_task_fail_fast(Word result, Word error_managed);
+Word fl_task_race_run(Word first, Word second, Word (*invoke)(Word), Word managed);
+Word fl_task_race_ok_run(Word first, Word second, Word (*invoke)(Word), Word error_managed);
 
 static const Word untouched = 0x5eed;
 
@@ -159,19 +161,29 @@ static void nested(void *ctx) {
     assert(out == untouched);
 }
 
-// try_all: the first child Error stops admission. The queued sibling never
-// runs, and the scope hands the error back as the body's own Error.
+// try_all: the binding already returned the step failure to the application.
+// Its repeated status isn't a second error, but a sibling's close is.
 static Word erroring(Word work) {
     Word array = fl_take_field(work, 0);
+    FlTaskOccurrence step = {.reported = 1};
+    fl_task_report_teardown(&step, "statement", "finalize", "sqlite", 1);
     return fl_task_call_ok(fl_task_fail_fast(fl_make1(1, 1, array), 1), 1);
 }
 
+static Word closing(Word work) {
+    fl_group_yield();
+    assert(fl_group_current_cancelled());
+    FlTaskOccurrence close = {0};
+    fl_task_report_teardown(&close, "file", "close", "io", 1);
+    return abnormal(work);
+}
+
 static Word fails_fast(Word body, Word owner) {
-    Word queued = fl_task_start_run(fl_copy(owner), fl_copy(body), skipped, 1);
-    Word failing = fl_task_start_run(owner, fl_copy(body), erroring, 1);
+    Word failing = fl_task_start_run(fl_copy(owner), fl_copy(body), erroring, 1);
+    Word sibling = fl_task_start_run(owner, fl_copy(body), closing, 1);
     Word value = untouched;
-    assert(fl_task_await_run(failing, &value) == FL_ABNORMAL && value == untouched);
-    fl_drop(queued);
+    assert(fl_task_await_run(sibling, &value) == FL_ABNORMAL && value == untouched);
+    fl_drop(failing);
     fl_drop(body);
     return fl_task_abandon();
 }
@@ -182,8 +194,56 @@ static void first_error(void *ctx) {
     assert(fl_tag(out) == 0);
     Word error = fl_field(out, 0);
     fl_drop(out);
-    assert(fl_tag(error) == 1 && fl_field_borrow(error, 0) == array);
+    assert(fl_tag(error) == 1);
+    Word child = fl_field_borrow(error, 0);
+    assert(fl_tag(child) == 0 && fl_field_borrow(child, 0) == array);
+    Word reports = fl_field_borrow(child, 1);
+    assert(fl_tag(reports) == 1 && fl_tag(fl_field_borrow(reports, 1)) == 0);
+    assert(fl_field_borrow(fl_field_borrow(reports, 0), 0) == 1);
     fl_drop(error);
+}
+
+// With one permit, the first branch to enter runs the winner on its own
+// stack. On resumption the loser's cleanup must still reach the join.
+static int entered, ok_only;
+static Word branch(Word work) {
+    if (entered++) {
+        Word value = fl_take_field(work, 0);
+        return fl_task_call_ok(ok_only ? fl_make1(0, 1, value) : value, 1);
+    }
+    fl_group_yield();
+    assert(fl_group_current_cancelled());
+    FlTaskOccurrence a = {0}, b = {0};
+    fl_task_report_teardown(&a, "file", "close", "io", 7);
+    fl_task_report_teardown(&a, "file", "finish", "io", 7);
+    fl_task_report_teardown(&b, "file", "close", "io", 7);
+    return abnormal(work);
+}
+
+static void losing_cleanup(void *ctx) {
+    Word array = *(Word *)ctx;
+    for (ok_only = 0; ok_only <= 1; ok_only++) {
+        entered = 0;
+        Word a = capture(fl_copy(array)), b = capture(fl_copy(array));
+        Word call = ok_only ? fl_task_race_ok_run(a, b, branch, 1) : fl_task_race_run(a, b, branch, 1);
+        assert(fl_tag(call) == FL_CALL_OK && entered == 2);
+        Word result = fl_take_field(call, 0);
+        assert(fl_tag(result) == 1);
+        Word failure = fl_field_borrow(result, 0);
+        if (ok_only) {
+            assert(fl_tag(failure) == 1);
+            failure = fl_field_borrow(failure, 0);
+        }
+        assert(fl_tag(fl_field_borrow(failure, 0)) == 1);
+        Word reports = fl_field_borrow(failure, 1);
+        for (int i = 0; i < 2; i++) {
+            assert(fl_tag(reports) == 1 && fl_field_borrow(fl_field_borrow(reports, 0), 4) == 7);
+            reports = fl_field_borrow(reports, 1);
+        }
+        assert(fl_tag(reports) == 0);
+        fl_drop(result);
+        exclusive(array);
+    }
 }
 
 // Pre-entry refusal: the ancestor is already cancelled, so the scope
@@ -246,6 +306,10 @@ int main(void) {
 
     FlGroup *owner = fl_group_new();
     assert(owner && fl_group_start(owner, first_error, &value));
+    assert(fl_group_join_status(owner) == FL_GROUP_OK);
+    exclusive(value);
+    owner = fl_group_new();
+    assert(owner && fl_group_start(owner, losing_cleanup, &value));
     assert(fl_group_join_status(owner) == FL_GROUP_OK);
     exclusive(value);
 

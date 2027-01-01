@@ -484,8 +484,8 @@ fn limited_args(ts: lexer.Cursor, open: syntax.Loc, depth: Int, tasks: List(synt
 
 // src/parser.zig (taskGroup), DESIGN §17: start one child per expression
 // in a scope and await them into a tuple. try_all wraps each child in
-// fail_fast and returns Result(#(..), e) so settle can report the first
-// child Error. Synthesized nodes sit at the group token (see extract.fl).
+// fail_fast and returns Result(#(..), TryTaskFailure(e)) so the scope can
+// attach teardown reports. Synthesized nodes sit at the group token.
 fn task_group(loc: syntax.Loc, name: String, items: List(syntax.Expr)) -> syntax.Expr {
   let qualifier = case string.split(name, ".") { [q, ..] -> q _ -> name }
   let fallible = string.ends_with(name, ".try_all")

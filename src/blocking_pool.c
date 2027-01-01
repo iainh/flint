@@ -90,11 +90,14 @@ typedef struct {
     Word (*invoke)(Word);
     Word work, value;
     FlInvokeStatus status;
+    FlTaskReports reports;
 } Call;
 
 static void call(void *ctx) {
     Call *c = ctx;
+    FlTaskSink saved = fl_task_bind_reports((FlTaskSink){&c->reports, 0});
     c->status = fl_task_enter1(c->invoke, c->work, &c->value);
+    fl_task_bind_reports(saved);
 }
 
 // src/task.fl blocking. DESIGN §18: refuse before the work is handed over
@@ -121,8 +124,12 @@ Word fl_task_blocking_run(Word work, Word (*invoke)(Word), Word managed) {
     if (parked == 2) fl_group_park_end();
     if (fl_group_current_cancelled()) {
         if (c.status == FL_OK && managed) fl_drop(c.value);
+        fl_task_forward_reports(&c.reports);
         return fl_task_abandon();
     }
-    if (c.status != FL_OK) return fl_task_call_error(fl_task_failure(FL_TASK_CHILD_RUNTIME_FAILED, 0));
+    if (c.status != FL_OK || c.reports.count) {
+        if (c.status == FL_OK && managed) fl_drop(c.value);
+        return fl_task_call_error(fl_task_failure_with(c.status == FL_OK ? -1 : FL_TASK_CHILD_RUNTIME_FAILED, 0, &c.reports));
+    }
     return fl_task_call_ok(fl_make1(0, managed, c.value), 1);
 }

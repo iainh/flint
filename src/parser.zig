@@ -1481,8 +1481,8 @@ const Parser = struct {
     //
     // try_all wraps each child in fail_fast, which reports the first Error
     // the scope observes and stops admitting work. The body then returns
-    // Result(#(..), e) so every child shares one error type, and settle
-    // turns the scope's Result into Result(#(..), TryTaskFailure(e)).
+    // Result(#(..), TryTaskFailure(e)) so the scope can attach teardown
+    // reports after joining. settle wraps any scope runtime failure.
     fn taskGroup(p: *Parser, loc: Loc, open: Loc, name: Str) Error!*const Expr {
         p.push(.task_group, open);
         defer p.pop();

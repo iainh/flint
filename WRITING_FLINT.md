@@ -1571,7 +1571,7 @@ $ flint run
 
 Like `list.map`, `task.map` applies a function to each item and keeps the results in input order. Unlike `list.map`, it can run several calls at once and returns a `Result`. We’ve put the printing and error messages in `report` so we can try different ways of running the same batch.
 
-A `task.RuntimeFailure` is a `task.TaskFailure`. Its first field holds the cause the group saw first, such as `TaskInvalidConcurrency(0)`. Its second field lists cleanup failures, which this program never has.
+A `task.RuntimeFailure` is a `task.TaskFailure`. Its first field holds the first runtime cause, such as `Some(task.TaskInvalidConcurrency(0))`. Its second field lists mandatory cleanup failures in child order. If only cleanup failed, you get `task.TaskFailure(None, reports)`. Check the reports even when a race had a winner: a losing branch can fail during cleanup.
 
 The input and output types can differ. For example, if `format_sales` takes an `Int` and returns a `String`, `task.map(counts, format_sales)` gives us a `Result(List(String), task.RuntimeFailure)`. We’d change `report` to print those strings instead of integers.
 

@@ -1,8 +1,83 @@
 #include "rt.h"
 #include "pool.h"
 #include "task_failure.h"
+#include "pal_thread.h"
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
+
+// Only failing cleanups take the lock. A join owns the vector exclusively
+// once the last callback has finished, even if it returned abnormally.
+struct FlTaskReport {
+    Word index, resource, operation, domain, code;
+    size_t order;
+};
+static pal_mutex report_lock = PAL_MUTEX_INIT;
+static _Thread_local FlTaskSink sink;
+
+FlTaskSink fl_task_bind_reports(FlTaskSink next) {
+    FlTaskSink saved = sink;
+    sink = next;
+    return saved;
+}
+
+static void append_report(FlTaskReport report) {
+    FlTaskReports *r = sink.reports;
+    if (!r) fl_trap("runtime", 0, 0, "teardown outside a task boundary");
+    if (r->count == r->capacity) {
+        if (r->capacity > SIZE_MAX / 2 / sizeof report) fl_trap("runtime", 0, 0, "too many teardown reports");
+        r->capacity = r->capacity ? r->capacity * 2 : 4;
+        r->items = realloc(r->items, r->capacity * sizeof report);
+        if (!r->items) fl_trap("runtime", 0, 0, "out of memory recording teardown");
+    }
+    report.index = sink.index;
+    report.order = r->count;
+    r->items[r->count++] = report;
+}
+
+void fl_task_report_teardown(FlTaskOccurrence *cause, const char *resource, const char *operation,
+                             const char *domain, Word code) {
+    pal_mutex_lock(&report_lock);
+    if (!cause->reported) {
+        cause->reported = 1;
+        append_report((FlTaskReport){.resource = fl_literal(resource, strlen(resource)),
+                                     .operation = fl_literal(operation, strlen(operation)),
+                                     .domain = fl_literal(domain, strlen(domain)), .code = code});
+    }
+    pal_mutex_unlock(&report_lock);
+}
+
+static int compare_reports(const void *a, const void *b) {
+    const FlTaskReport *x = a, *y = b;
+    if (x->index != y->index) return x->index < y->index ? -1 : 1;
+    return (x->order > y->order) - (x->order < y->order);
+}
+
+// An outer cancellation has no return slot for a local failure. Move each
+// occurrence to the enclosing child, keeping the inner group's order.
+void fl_task_forward_reports(FlTaskReports *r) {
+    if (!r->count) return;
+    qsort(r->items, r->count, sizeof *r->items, compare_reports);
+    pal_mutex_lock(&report_lock);
+    for (size_t i = 0; i < r->count; i++) append_report(r->items[i]);
+    pal_mutex_unlock(&report_lock);
+    free(r->items);
+    *r = (FlTaskReports){0};
+}
+
+Word fl_task_take_reports(FlTaskReports *r) {
+    Word list = fl_make(0, 0, 0, NULL);
+    if (!r->count) return list;
+    qsort(r->items, r->count, sizeof *r->items, compare_reports);
+    while (r->count) {
+        FlTaskReport *item = &r->items[--r->count];
+        Word fields[] = {item->index, item->resource, item->operation, item->domain, item->code};
+        list = fl_make2(1, 3, fl_make(0, 5, 14, fields), list);
+    }
+    free(r->items);
+    *r = (FlTaskReports){0};
+    return list;
+}
 
 // DESIGN §17, after Eio switches: the scope owns the join, while a handle
 // grants one read. Only the owning body touches the linked list. The group
@@ -27,6 +102,7 @@ struct Child {
 
 struct Scope {
     FlGroup *group;
+    FlTaskReports reports;
     Child *children;
     atomic_long cause; // first RuntimeCause tag observed, or -1
     long detail;       // written once by the thread that set cause
@@ -94,7 +170,9 @@ static void run_child(void *ctx) {
     Word value;
     Child *saved = running;
     running = child;
+    FlTaskSink previous = fl_task_bind_reports((FlTaskSink){&child->scope->reports, child->index});
     FlInvokeStatus status = fl_task_enter1(child->invoke, child->work, &value);
+    fl_task_bind_reports(previous);
     running = saved;
     if (status == FL_OK) {
         child->value = value;
@@ -118,7 +196,9 @@ FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word resu
     // Initialization comes from the entry status alone, never from the
     // result word or from the group's cancellation state.
     Word result = 0;
+    FlTaskSink previous = fl_task_bind_reports((FlTaskSink){&scope.reports, -1});
     int initialized = fl_task_enter2(apply, body, owner, 1, &result) == FL_OK;
+    fl_task_bind_reports(previous);
     int status = fl_group_join_status(scope.group);
     while (scope.children) {
         Child *child = scope.children;
@@ -129,22 +209,24 @@ FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word resu
         free(child);
     }
     // A body result displaced by a late failure is still initialized.
-    int ok = status == FL_GROUP_OK && initialized;
+    int ok = status == FL_GROUP_OK && initialized && !scope.reports.count;
     if (!ok && initialized && result_managed) fl_drop(result);
     long cause = atomic_load(&scope.cause);
     if (status == FL_GROUP_OUTER_CANCELLED) {
         if (cause == CHILD_ERROR && scope.error_managed) fl_drop(scope.error);
+        fl_task_forward_reports(&scope.reports);
         return FL_ABNORMAL;
     }
-    // try_all bodies return Result(_, e): report the first child Error as
-    // the body's own Error, for settle in src/task.fl.
+    // try_all's private body returns Result(_, TryTaskFailure(e)). Only
+    // after joining can we attach reports from the cancelled siblings.
     if (!ok && cause == CHILD_ERROR) {
-        Word error = fl_make(1, 1, scope.error_managed, &scope.error);
+        Word error = fl_task_error(fl_task_try_child(scope.error, scope.error_managed, &scope.reports));
         *out_result = fl_make(0, 1, 1, &error);
         return FL_OK;
     }
     if (!ok) {
-        *out_result = fl_task_error(fl_task_failure(cause < 0 ? FL_TASK_LAUNCH_FAILED : cause, scope.detail));
+        if (cause < 0 && !initialized) cause = FL_TASK_LAUNCH_FAILED;
+        *out_result = fl_task_error(fl_task_failure_with(cause, scope.detail, &scope.reports));
         return FL_OK;
     }
     *out_result = fl_make(0, 1, result_managed, &result);
@@ -164,6 +246,7 @@ Word fl_task_fail_fast(Word result, Word error_managed) {
             scope->detail = child->index;
         }
         fl_group_cancel(scope->group);
+        return fl_task_error(fl_task_try_child(fl_take_field(result, 0), error_managed, &(FlTaskReports){0}));
     }
     return result;
 }

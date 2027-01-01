@@ -118,6 +118,52 @@ static Word fail_second(Word callback, Word item) {
     return fl_task_call_ok(fl_make1(0, 0, item), 1);
 }
 
+// Force the second cleanup to report first when two workers are available.
+static Word cleanup(Word callback, Word item) {
+    fl_drop(callback);
+    pal_mutex_lock(&lock);
+    while (item == 23 && fl_workers() >= 2 && !first) pal_cond_wait(&changed, &lock);
+    FlTaskOccurrence occurrence = {0};
+    fl_task_report_teardown(&occurrence, "file", "close", "io", item);
+    first = 1;
+    pal_cond_broadcast(&changed);
+    pal_mutex_unlock(&lock);
+    if (item == -1) return fl_task_abandon();
+    if (item == -2) return fl_task_call_ok(fl_make1(1, 0, 42), 1);
+    return fl_task_call_ok(fl_make1(0, 0, item), 1);
+}
+
+static void check_cleanup(Word callback) {
+    Word items = list((Word[]){23, 9}, 2);
+    Word result = returned(fl_task_map_run(items, fl_copy(callback), 2, cleanup, 0, 0, 1, 0));
+    assert(fl_tag(result) == 1);
+    Word failure = fl_field_borrow(result, 0);
+    assert(fl_tag(fl_field_borrow(failure, 0)) == 1);
+    Word reports = fl_field_borrow(failure, 1);
+    for (int i = 0; i < 2; i++) {
+        assert(fl_tag(reports) == 1);
+        Word report = fl_field_borrow(reports, 0);
+        assert(fl_field_borrow(report, 0) == i && fl_field_borrow(report, 4) == (i ? 9 : 23));
+        reports = fl_field_borrow(reports, 1);
+    }
+    assert(fl_tag(reports) == 0);
+    fl_drop(result);
+    for (Word item = -1; item >= -2; item--) {
+        result = returned(fl_task_map_run(list(&item, 1), fl_copy(callback), 1, cleanup, 1, 0, 0, 0));
+        assert(fl_tag(result) == 1);
+        failure = fl_field_borrow(result, 0);
+        if (item == -1) {
+            assert(fl_tag(failure) == 1);
+            failure = fl_field_borrow(failure, 0);
+            Word primary = fl_field_borrow(failure, 0);
+            assert(fl_tag(primary) == 0 && fl_tag(fl_field_borrow(primary, 0)) == FL_TASK_CHILD_RUNTIME_FAILED);
+        } else assert(fl_tag(failure) == 0 && fl_field_borrow(failure, 0) == 42);
+        reports = fl_field_borrow(failure, 1);
+        assert(fl_tag(reports) == 1 && fl_field_borrow(fl_field_borrow(reports, 0), 4) == item);
+        fl_drop(result);
+    }
+}
+
 static Word try_unbox(Word callback, Word item) {
     fl_drop(callback);
     Word value = fl_field(item, 0);
@@ -219,6 +265,7 @@ static void strings(void *ctx) {
 int main(void) {
     alarm(15);
     Word callback = fl_make(0, 1, 0, (Word[]){13});
+    check_cleanup(callback);
     Word items = list((Word[]){200, 100, -199, 0}, 4);
     Word expected[] = {26, 13, -25, 0};
     for (int fallible = 0; fallible <= 1; fallible++) {

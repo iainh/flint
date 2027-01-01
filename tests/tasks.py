@@ -175,6 +175,64 @@ fn failures(name: String) -> #(task.TryTaskFailure(String), task.RaceOkFailure(S
         self.compare('db-owner\n')
         self.leak_check('db-owner\n')
 
+    def test_native_teardown(self):
+        # Use the runtime binding hook, rather than constructing reports in Flint.
+        with (self.project / 'flint.toml').open('a') as manifest:
+            manifest.write('[c.api]\nheaders = ["api.h"]\ninclude_dirs = ["src"]\nsources = ["src/api.c"]\n')
+        for header in ('rt.h', 'task_failure.h'):
+            (self.main.parent / header).write_bytes((Path(__file__).resolve().parents[1] / 'src' / header).read_bytes())
+        (self.main.parent / 'api.h').write_text('int cleanup(int code);\n')
+        (self.main.parent / 'api.c').write_text('''#include "rt.h"
+#include "task_failure.h"
+int cleanup(int code) {
+    FlTaskOccurrence occurrence = {0};
+    char name[] = "db";
+    fl_task_report_teardown(&occurrence, name, "close", "driver", code);
+    name[0] = 'x';
+    fl_task_report_teardown(&occurrence, name, "finalize", "driver", code);
+    return code;
+}
+''')
+        self.main.write_text('''import c/api
+import flint/channel
+import flint/option.{None}
+import flint/task
+
+@native_only @no_suspend fn cleanup(n: Int) -> Int { unsafe { api.cleanup(n) } }
+@no_suspend fn wait_cancel() -> Nil {
+  case task.is_cancelled() { True -> Nil False -> wait_cancel() }
+}
+@no_suspend fn wait_release(rx: channel.Receiver(Nil)) -> Nil {
+  case channel.try_receive(rx) { Error(channel.TryReceiveEmpty) -> wait_release(rx) _ -> Nil }
+}
+@native_only pub fn main() -> Nil {
+  let a = task.TeardownReport(0, "db", "close", "driver", 11)
+  let b = task.TeardownReport(0, "db", "close", "driver", 7)
+  let result = task.blocking(fn() { cleanup(11) + cleanup(7) })
+  assert result == Error(task.TaskFailure(None, [a, b]))
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+  let assert Ok(#(release, gate)) = channel.bounded(capacity: 1)
+  let expired = task.with_timeout(fn() {
+    task.scope(fn(s) {
+      let child = task.start(s, fn() {
+        task.blocking(fn() {
+          let assert Ok(Nil) = channel.try_send(tx, Nil)
+          wait_release(gate)
+          cleanup(11)
+        })
+      })
+      task.discard(child)
+      let assert Ok(Nil) = channel.receive(rx)
+      wait_cancel()
+      let assert Ok(Nil) = channel.try_send(release, Nil)
+    })
+  }, within: 100)
+  assert expired == Error(task.TaskFailure(None, [a]))
+}
+''')
+        self.compare()
+        self.leak_check('')
+
     def test_groups(self):
         # DESIGN §17: each expression keeps its own type and its position in
         # the tuple. try_all needs one error type and reports the first Error.

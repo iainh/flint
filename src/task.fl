@@ -21,8 +21,9 @@ import flint/option.{type Option}
 
 /// A mandatory cleanup step that failed while a task group was unwinding.
 ///
-/// DESIGN §18: teardown reports stay in child order. The runtime keeps the
-/// failing operation and its numeric native code so a caller can log it.
+/// DESIGN §18: reports follow zero-based child order, then occurrence order.
+/// A scope body uses index -1. When an outer group cancels a nested group,
+/// the reports use the enclosing child's index.
 pub type TeardownReport {
   TeardownReport(
     child_index: Int,
@@ -66,17 +67,17 @@ pub type RuntimeFailure = TaskFailure
 /// Failure reported by `try_map`, `try_map_limit` and `try_all`.
 pub type TryTaskFailure(e) {
   /// The first child `Error(e)` the group observed, with any cleanup
-  /// failures from its siblings.
+  /// failures from that child or its siblings.
   TryChildFailed(error: e, teardown: List(TeardownReport))
   /// The group failed before any child reported an application error.
   TryRuntimeFailed(TaskFailure)
 }
 
-/// Failure reported by `race_ok` when no branch returned `Ok`.
+/// Failure reported by `race_ok` after both branches finish cleanup.
 pub type RaceOkFailure(e) {
   /// Both branches returned `Error`, kept here in branch order.
   AllBranchesFailed(errors: List(e), teardown: List(TeardownReport))
-  /// A branch failed at runtime and no branch succeeded.
+  /// No branch succeeded at runtime, or mandatory cleanup failed after a win.
   RaceRuntimeFailure(TaskFailure)
 }
 
@@ -148,8 +149,8 @@ pub fn map_limit(items: List(a), work: fn(a) -> b, concurrency: Int) -> Result(L
 ///
 /// On success, returns `Ok` with all outputs in input order. When any worker
 /// returns `Error(e)`, stops scheduling new items, waits for active workers
-/// to finish, and returns `Error(TryChildFailed(e, []))` for the first
-/// observed error.
+/// to finish, and returns `Error(TryChildFailed(e, reports))` for the first
+/// observed error, including any mandatory cleanup failures.
 ///
 /// ```flint
 /// import flint/task
@@ -248,14 +249,13 @@ fn abandon() -> a {}
 
 // src/parser.zig and compiler/src/expr.fl lower try_all through these two.
 // Inside a child, fail_fast reports the first Error to the running scope,
-// which stops admitting work and returns Ok(Error(e)) after joining.
+// which stops admitting work and attaches teardown reports after joining.
 @no_suspend
-fn fail_fast(result: Result(a, e)) -> Result(a, e) {}
+fn fail_fast(result: Result(a, e)) -> Result(a, TryTaskFailure(e)) {}
 
-fn settle(result: Result(Result(a, e), TaskFailure)) -> Result(a, TryTaskFailure(e)) {
+fn settle(result: Result(Result(a, TryTaskFailure(e)), TaskFailure)) -> Result(a, TryTaskFailure(e)) {
   case result {
-    Ok(Ok(value)) -> Ok(value)
-    Ok(Error(error)) -> Error(TryChildFailed(error, []))
+    Ok(outcome) -> outcome
     Error(failure) -> Error(TryRuntimeFailed(failure))
   }
 }
@@ -303,7 +303,8 @@ pub fn yield() -> Nil {}
 /// released. Each branch runs in its own group, so cancelling the loser never
 /// touches the winner's work. Cancellation can't undo a write the loser
 /// already made. When neither branch produces a value, the first runtime
-/// failure is reported.
+/// failure is reported. A mandatory cleanup failure in either branch
+/// overrides a winning value.
 ///
 /// ```flint
 /// import flint/task
@@ -321,7 +322,8 @@ pub fn race(first: fn() -> a, second: fn() -> a) -> Result(a, TaskFailure) {}
 /// Like `race`, but only an `Ok` wins.
 ///
 /// An `Error` from one branch doesn't stop the other. If both return
-/// `Error`, `AllBranchesFailed` keeps both errors in branch order.
+/// `Error`, `AllBranchesFailed` keeps both errors in branch order, along
+/// with any teardown reports. A cleanup failure overrides a winning `Ok`.
 ///
 /// ```flint
 /// import flint/task
@@ -338,6 +340,7 @@ pub fn race_ok(first: fn() -> Result(a, e), second: fn() -> Result(a, e)) -> Res
 /// DESIGN §17: the deadline is monotonic. Once it passes, `body` is
 /// cancelled like a race's loser, cleaned up and joined, and the result is
 /// `Ok(TimedOut)`. A body that returned in the meantime keeps its value.
+/// A mandatory cleanup failure overrides either outcome.
 /// When an enclosing `with_timeout` has an earlier or equal deadline, this
 /// one inherits it, and only the enclosing one reports `TimedOut`. A
 /// negative `ms` is rejected with `TaskInvalidTimeout(ms)`. Expiry can't
@@ -368,7 +371,8 @@ pub fn with_timeout(body: fn() -> a, within ms: Int) -> Result(TimeoutOutcome(a)
 /// are released here and the result is
 /// `Error(TaskFailure(Some(TaskWaitCapacityFull), []))`. Once started, `work`
 /// runs to the end. If the caller was cancelled meanwhile, its value is
-/// released and the caller leaves like a failed `await`.
+/// released and the caller leaves like a failed `await`. Mandatory cleanup
+/// failures travel back to the cancelling group.
 /// `FLINT_BLOCKING_THREADS`, `FLINT_BLOCKING_JOBS` and `FLINT_BLOCKING_BYTES`
 /// limit threads, admitted jobs and capture storage (defaults: 16, 64 and
 /// 64 MiB). The byte limit counts queued and running jobs together.

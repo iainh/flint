@@ -29,19 +29,38 @@ Word fl_task_abandon(void);
 FlInvokeStatus fl_task_enter1(Word (*apply)(Word), Word arg, Word *out);
 FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word closure, Word item, int item_managed, Word *out);
 
-// TaskFailure(Some(cause), []). Fieldless causes take no detail word.
-static inline Word fl_task_failure(Word cause, Word detail) {
+// A group owns the reports until join. Each callback temporarily binds its
+// source index, including when a worker helps another job on the same stack.
+typedef struct FlTaskReport FlTaskReport;
+typedef struct { FlTaskReport *items; size_t count, capacity; } FlTaskReports;
+typedef struct { FlTaskReports *reports; Word index; } FlTaskSink;
+FlTaskSink fl_task_bind_reports(FlTaskSink sink);
+// Native bindings keep one token per independent failure. Initialize it to
+// zero, or set reported if the application already received this cause.
+// Reuse it when finalize repeats a step error. All strings are copied.
+typedef struct { _Bool reported; } FlTaskOccurrence;
+void fl_task_report_teardown(FlTaskOccurrence *cause, const char *resource, const char *operation,
+                             const char *domain, Word code);
+Word fl_task_take_reports(FlTaskReports *reports);
+void fl_task_forward_reports(FlTaskReports *reports);
+
+// A teardown-only failure has no RuntimeCause. Fieldless causes take no detail.
+static inline Word fl_task_failure_with(Word cause, Word detail, FlTaskReports *reports) {
+    Word list = fl_task_take_reports(reports);
+    if (cause < 0) return fl_make2(0, 3, fl_make(1, 0, 0, NULL), list);
     Word primary = cause == FL_TASK_LAUNCH_FAILED || cause == FL_TASK_WAIT_CAPACITY_FULL
                        ? fl_make(cause, 0, 0, NULL)
                        : fl_make(cause, 1, cause == FL_TASK_SUPERVISOR_ESCALATED, &detail);
-    Word some = fl_make(0, 1, 1, &primary);
-    return fl_make(0, 2, 3, (Word[]){some, fl_make(0, 0, 0, NULL)});
+    return fl_make2(0, 3, fl_make1(0, 1, primary), list);
+}
+static inline Word fl_task_failure(Word cause, Word detail) {
+    return fl_task_failure_with(cause, detail, &(FlTaskReports){0});
 }
 
-// TryRuntimeFailed(failure) and TryChildFailed(error, []).
+// TryRuntimeFailed(failure) and TryChildFailed(error, teardown).
 static inline Word fl_task_try_runtime(Word failure) { return fl_make(1, 1, 1, &failure); }
-static inline Word fl_task_try_child(Word error, Word error_managed) {
-    return fl_make(0, 2, 2 | (error_managed ? 1 : 0), (Word[]){error, fl_make(0, 0, 0, NULL)});
+static inline Word fl_task_try_child(Word error, Word error_managed, FlTaskReports *reports) {
+    return fl_make2(0, 2 | (error_managed ? 1 : 0), error, fl_task_take_reports(reports));
 }
 
 static inline Word fl_task_error(Word failure) { return fl_make(1, 1, 1, &failure); }
