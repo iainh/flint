@@ -1162,6 +1162,90 @@ class LanguageServer(unittest.TestCase):
             if report['uri'] == path.as_uri() and report.get('version') == version:
                 return report['diagnostics']
 
+    def test_lint_fixes(self):
+        main = self.src / 'main.fl'
+        source = ('import flint/string\nimport flint/int\n\n'
+                  'fn add(x, y) { x + y }\n\nfn same(x) { x }\n\nfn wrap(s) { [s] }\n\n'
+                  'pub fn main() -> Int {\n  let _ = wrap("🙂")\n  add(int.absolute_value(1), same(2))\n}\n')
+        # The CLI fix on a saved copy is the reference for every editor edit.
+        main.write_text(source)
+        copy = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, copy)
+        shutil.copytree(self.project, copy, dirs_exist_ok=True)
+        subprocess.run([FLINT, 'lint', '--warn', 'missing_annotation', '--fix'], cwd=copy, check=True, capture_output=True)
+        expected = (copy / 'src/main.fl').read_text()
+        self.assertNotEqual(expected, source)
+        # A didChange queued behind didOpen cancels the first check: its
+        # findings and fixes for the older text must never appear.
+        older = 'import flint/list\n' + source.replace('fn same(x) { x }', 'fn same(z: Int) -> Int { z }')
+        data = self.frame('textDocument/didOpen', {'textDocument': {
+            'uri': main.as_uri(), 'languageId': 'flint', 'version': 1, 'text': older}})
+        data += self.frame('textDocument/didChange', {
+            'textDocument': {'uri': main.as_uri(), 'version': 2}, 'contentChanges': [{'text': source}]})
+        fd = self.server.stdin.fileno()
+        self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+        self.assertEqual(os.write(fd, data), len(data))
+        for message in self.messages('main v2 lint'):
+            params = message.get('params', {})
+            if message.get('method') != 'textDocument/publishDiagnostics' or params['uri'] != main.as_uri():
+                continue
+            self.assertEqual(params['version'], 2, message)
+            self.assertEqual([(d['code'], d['range']['start']['line']) for d in params['diagnostics']], [('unused_import', 0)])
+            break
+
+        def at(text, needle, skip=0):
+            i = text.index(needle) + skip
+            line = text.count('\n', 0, i)
+            column = len(text[text.rfind('\n', 0, i) + 1:i].encode('utf-16-le')) // 2
+            return {'line': line, 'character': column}
+
+        def actions(kind, start, end=None):
+            result = self.request('textDocument/codeAction', textDocument={'uri': main.as_uri()},
+                                  range={'start': start, 'end': end or start}, context={'diagnostics': [], 'only': [kind]})
+            out = {}
+            for action in result:
+                edit = action['edit']
+                # Clients that support versioned edits refuse stale ones.
+                self.assertEqual(edit['documentChanges'][0]['textDocument'], {'uri': main.as_uri(), 'version': 2})
+                self.assertEqual(edit['documentChanges'][0]['edits'], edit['changes'][main.as_uri()])
+                out[action['title']] = edit['changes'][main.as_uri()]
+            return out
+
+        removal = actions('quickfix', at(source, 'flint/string'))
+        self.assertEqual(list(removal), ['Remove unused import flint/string'])
+        self.assertEqual(actions('quickfix', at(source, 'flint/int')), {})
+        edits = list(removal['Remove unused import flint/string'])
+        for needle, skip in [('add(x', 0), ('add(x', 4), ('x, y', 3), ('same(x', 5), ('same(x', 0), ('wrap(s', 5), ('wrap(s', 2)]:
+            found = actions('refactor.rewrite', at(source, needle, skip))
+            edits += found['Add inferred type annotation']
+        # Every edit is disjoint; applying them all matches `lint --fix`.
+        def offset(p):
+            lines = source.split('\n')
+            prefix = '\n'.join(lines[:p['line']]) + ('\n' if p['line'] else '')
+            units = lines[p['line']].encode('utf-16-le')[:2 * p['character']].decode('utf-16-le')
+            return len(prefix) + len(units)
+        unique = {(offset(e['range']['start']), offset(e['range']['end']), e['newText']) for e in edits}
+        fixed = source
+        for start, end, text in sorted(unique, reverse=True):
+            fixed = fixed[:start] + text + fixed[end:]
+        self.assertEqual(fixed, expected)
+        # A second pass finds nothing to fix.
+        self.change(main, 3, fixed)
+        self.assertEqual(self.lint_report(main, 3), [])
+        self.assertEqual(actions('refactor.rewrite', at(fixed, 'add')), {})
+        self.assertEqual(actions('quickfix', {'line': 0, 'character': 0}, {'line': 20, 'character': 0}), {})
+        # After a type error, syntax rules still report and fix; typed ones wait.
+        broken = 'import flint/list\n' + fixed.replace('same(2))', 'same(2)) + True')
+        self.change(main, 4, broken)
+        report = self.lint_report(main, 4)
+        self.assertEqual([(d.get('source'), d['code']) for d in report][1:], [('flint lint', 'unused_import')])
+        self.assertEqual(report[0]['severity'], 1)
+        found = self.request('textDocument/codeAction', textDocument={'uri': main.as_uri()},
+                           range={'start': at(broken, 'flint/list'), 'end': at(broken, 'flint/list')},
+                           context={'diagnostics': [], 'only': ['quickfix']})
+        self.assertEqual([a['title'] for a in found], ['Remove unused import flint/list'])
+        self.assertEqual(found[0]['edit']['documentChanges'][0]['textDocument']['version'], 4)
+
     def test_lint_diagnostics(self):
         main = self.src / 'main.fl'
         dep = self.src / 'helper.fl'
@@ -1203,6 +1287,11 @@ class LanguageServer(unittest.TestCase):
         caller = fixed.replace('helper.value() }', 'helper.value()\n  0 }')
         self.change(main, 4, caller)
         self.assertEqual([d['code'] for d in self.lint_report(main, 4)], ['discarded_result'])
+        # Cached findings for an unchanged caller follow its dependency both ways.
+        for version, signature, codes in [(2, 'pub fn value() -> Int { 1 }\n', []),
+                                          (3, 'pub fn value() -> Result(Int, Nil) { Ok(1) }\n', ['discarded_result'])]:
+            self.change(dep, version, signature)
+            self.assertEqual([d['code'] for d in self.lint_report(main, 4)], codes, version)
         # Manifest changes take effect without saving, including denial.
         self.open(manifest, 1, 'name = "probe"\n[lint]\ncorrectness = "deny"\n')
         self.change(main, 5, caller)

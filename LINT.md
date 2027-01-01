@@ -130,4 +130,8 @@ Keys name a group, a rule ID or `warnings`. Values are `"allow"`, `"warn"` or `"
 
 ## Use lint in an editor
 
-Both language servers publish the same IDs, ranges and levels as `flint lint`, using the unsaved buffers and manifest. Lint diagnostics have the source `flint lint`. **Remove unused import** in `flint lsp` applies the same edit as `flint lint --fix`. On large projects, lint makes each editor check two to four times slower; see the [lint results](bench/lint.md) for timings and findings on the compiler and examples.
+Both language servers publish the same IDs, ranges and levels as `flint lint`, using the unsaved buffers and manifest. Lint diagnostics have the source `flint lint`. After a compiler error, syntax rules such as `unused_import` still report, as they do in `flint lint`.
+
+**Remove unused import** (a quick fix) and **Add inferred type annotation** (a rewrite) apply the same edits as `flint lint --fix`. The annotation is offered even while `missing_annotation` is allowed, and only after a successful check. A server offers these actions only for the document version its last completed check saw, and names that version in the edit, so editors that support versioned edits refuse to apply one after the text changes. Unlike `--fix`, an action doesn't check the edited text before your editor applies it; the next check reports any problem.
+
+Each server reruns lint rules only for modules whose text or imported project modules changed since the last check. See the [lint results](bench/lint.md) for timings and findings on the compiler and examples.

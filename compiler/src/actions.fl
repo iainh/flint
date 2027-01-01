@@ -1,4 +1,5 @@
 import flint/bytes
+import flint/int
 import flint/list
 import flint/string
 import json
@@ -10,11 +11,23 @@ pub type Edit { Edit(spans.Span, String) }
 pub fn join(parts: List(String)) -> String { lsp_query.join(parts) }
 
 pub fn make(title: String, kind: String, uri: String, edits: List(Edit)) -> String {
-  let changes = list.map(edits, fn(e) { case e { Edit(s, text) ->
-    join(["{\"range\":", lsp_query.range(s), ",\"newText\":", json.quote(text), "}"])
-  } })
   join(["{\"title\":", json.quote(title), ",\"kind\":", json.quote(kind), ",\"edit\":{\"changes\":{",
-    json.quote(uri), ":", lsp_query.array(changes), "}}}"])
+    json.quote(uri), ":", encode(edits), "}}}"])
+}
+
+/// documentChanges name the version, so clients that support them refuse
+/// to apply the edit after the document changes.
+pub fn make_versioned(title: String, kind: String, uri: String, version: Int, edits: List(Edit)) -> String {
+  let changes = encode(edits)
+  join(["{\"title\":", json.quote(title), ",\"kind\":", json.quote(kind), ",\"edit\":{\"changes\":{",
+    json.quote(uri), ":", changes, "},\"documentChanges\":[{\"textDocument\":{\"uri\":", json.quote(uri),
+    ",\"version\":", int.to_string(version), "},\"edits\":", changes, "}]}}"])
+}
+
+fn encode(edits: List(Edit)) -> String {
+  lsp_query.array(list.map(edits, fn(e) { case e { Edit(s, text) ->
+    join(["{\"range\":", lsp_query.range(s), ",\"newText\":", json.quote(text), "}"])
+  } }))
 }
 
 pub fn offset(text: String, line: Int, col: Int) -> Int {

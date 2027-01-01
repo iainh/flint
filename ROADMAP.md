@@ -462,8 +462,8 @@ Use [Gleam’s conventions](https://gleam.run/documentation/conventions-patterns
 
 ### 4. Share findings and safe fixes with editors
 
-- [ ] Publish the same IDs and ranges from both language servers. Recheck unsaved sources, affected callers and manifest changes. Extend [editor tests](tests/lsp.py) to cover stale diagnostics, cancellation, UTF-16 positions and clearing a warning without saving.
-- [ ] Share edits between `flint lint --fix` and editor actions. Start with [unused import removal](src/quickfix.zig) and [inferred annotations](src/refactor.zig) where the type can be written in scope. Skip overlapping edits and edits that lose comments. Recheck proposed changes before writing, refuse stale files and verify a second pass changes nothing. Never guess how to handle an error or silently discard it.
+- [x] Publish the same IDs and ranges from both language servers. Recheck unsaved sources, affected callers and manifest changes. Extend [editor tests](tests/lsp.py) to cover stale diagnostics, cancellation, UTF-16 positions and clearing a warning without saving.
+- [x] Share edits between `flint lint --fix` and editor actions. Start with [unused import removal](src/quickfix.zig) and [inferred annotations](src/refactor.zig) where the type can be written in scope. Skip overlapping edits and edits that lose comments. Recheck proposed changes before writing, refuse stale files and verify a second pass changes nothing. Never guess how to handle an error or silently discard it.
 
 ### 5. Validate defaults on real Flint code
 

@@ -111,6 +111,17 @@ pub fn checked_core(cache: Cache) -> List(core.Fun) {
   case cache { Cache(_, Ok(Ready(_, _, _, _, fs, _, _, edits)), _, _, _) -> list.append(edits, dict.values(fs)) _ -> [] }
 }
 
+/// checked_core for these function IDs only, without the whole program.
+pub fn checked_functions(cache: Cache, ids: List(String)) -> List(core.Fun) {
+  case cache {
+    Cache(_, Ok(Ready(_, _, _, _, fs, _, _, edits)), _, _, _) -> {
+      let active = list.fold(list.reverse(edits), dict.new(), fn(acc, f) { let core.Fun(id, _, _, _) = f dict.insert(acc, id, f) })
+      list.filter_map(ids, fn(id) { case dict.get(active, id) { Ok(f) -> Ok(f) Error(_) -> dict.get(fs, id) } })
+    }
+    _ -> []
+  }
+}
+
 pub fn sources(cache: Cache) -> List(source.Source) {
   case cache { Cache(_, _, files, _, _) -> files }
 }

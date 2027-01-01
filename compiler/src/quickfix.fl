@@ -7,7 +7,6 @@ import flint/int
 import flint/list
 import flint/path
 import flint/result
-import flint/set
 import flint/string
 import headers
 import lexer
@@ -20,7 +19,7 @@ import syntax
 // names against this revision instead of copying text from the message.
 type Context { Context(String, String, syntax.Module, List(syntax.Module), List(navigation.Site)) }
 type Selection { Selection(Int, Int, Dict(Int, lexer.Cursor)) }
-type Scan { Scan(Selection, Set(String), List(String)) }
+type Scan { Scan(Selection, List(String)) }
 
 fn has(names: List(String), name: String) -> Bool {
   list.fold(names, False, fn(found, n) { case found { True -> True False -> n == name } })
@@ -87,7 +86,7 @@ fn scan(ctx: Context, ts: lexer.Cursor, state: Scan) -> Scan {
   case ts {
     lexer.Stopped(_) -> state
     lexer.Cursor(lexer.Token(kind, word, _, _, _), _, end, _, _) -> case state {
-      Scan(Selection(a, b, selected), used, items) -> {
+      Scan(Selection(a, b, selected), items) -> {
         let start = end - string.byte_length(word)
         let next = syntax.rest(ts)
         let hits = case overlaps(a, b, start, end) {
@@ -97,7 +96,7 @@ fn scan(ctx: Context, ts: lexer.Cursor, state: Scan) -> Scan {
         let range = Selection(a, b, hits)
         let qualified = case kind { "name" -> syntax.text(next) == "." _ -> False }
         case qualified {
-          False -> scan(ctx, next, Scan(range, used, items))
+          False -> scan(ctx, next, Scan(range, items))
           True -> {
             let out = case syntax.rest(next) {
               lexer.Cursor(lexer.Token("name", n, _, _, _), _, last, _, _) -> case overlaps(a, b, start, last) {
@@ -105,42 +104,11 @@ fn scan(ctx: Context, ts: lexer.Cursor, state: Scan) -> Scan {
               }
               _ -> items
             }
-            scan(ctx, next, Scan(range, set.insert(used, word), out))
+            scan(ctx, next, Scan(range, out))
           }
         }
       }
     }
-  }
-}
-
-fn unused(ctx: Context, used: Set(String), a: Int, b: Int, acc: List(String)) -> List(String) {
-  case ctx { Context(uri, text, syntax.Module(_, imports, _, _, _), _, _) ->
-    list.fold(imports, acc, fn(items, item) { case item { syntax.Import(at, target, alias, _) -> {
-      // Require an exact import prefix: never delete comments, another
-      // declaration on the same line, or a multi-line module path.
-      let prefix = string.append("import ", target)
-      let start = actions.offset(text, syntax.line(at) - 1, 0)
-      let size = string.byte_length(prefix)
-      let remove = case set.contains(used, alias) { True -> False False -> overlaps(a, b, start, start + size) }
-      case remove {
-        False -> items
-        True -> {
-          case string.byte_slice(text, start, size) {
-            Ok(s) -> case s == prefix {
-              False -> items
-              True -> {
-                let data = bytes.from_string(text)
-                let end = start + size
-                let after = case bytes.get_or(data, end, -1) { 13 -> end + 1 _ -> end }
-                let stop = case bytes.get_or(data, after, -1) { 10 -> after + 1 _ -> end }
-                offer(items, uri, string.append("Remove unused import ", target), actions.span(text, start, stop), "")
-              }
-            }
-            _ -> items
-          }
-        }
-      }
-    } } })
   }
 }
 
@@ -556,10 +524,10 @@ pub fn collect(files: List(navigation.File), cache: editor.Cache, uri: String, f
       let modules = list.fold(docs, stdlib, fn(xs, item) { case item { editor.Document(_, _, tree) -> [tree, ..xs] } })
       let ctx = Context(uri, text, m, modules, sites)
       let range = Selection(actions.offset(text, a, b), actions.offset(text, c, d), dict.new())
-      let state = scan(ctx, lexer.scan(bytes.from_string(text)), Scan(range, set.new(), []))
-      case state { Scan(Selection(start, end, selected), used, items) -> case m { syntax.Module(_, _, data, functions, _) -> {
+      let state = scan(ctx, lexer.scan(bytes.from_string(text)), Scan(range, []))
+      case state { Scan(Selection(_, _, selected), items) -> case m { syntax.Module(_, _, data, functions, _) -> {
         let q = Query(ctx, selected)
-        let types = list.fold(data, unused(ctx, used, start, end, items), fn(xs, t) { case t { syntax.Data(_, _, _, _, vs, _) ->
+        let types = list.fold(data, items, fn(xs, t) { case t { syntax.Data(_, _, _, _, vs, _) ->
           list.fold(vs, xs, fn(ys, v) { case v { syntax.Variant(_, _, fields, _, _) -> list.fold(fields, ys, fn(zs, x) { ref(q, zs, x) }) } })
         } })
         list.fold(functions, types, fn(xs, f) { case f { syntax.Function(_, _, _, _, ps, ret, body) -> function(q, xs, ps, ret, body) } })

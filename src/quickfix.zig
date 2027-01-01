@@ -186,21 +186,6 @@ const Fixes = struct {
                 if (eq(item.label, member.text) and item.additionalTextEdits.len != 0 and std.mem.startsWith(u8, item.additionalTextEdits[0].newText, "import flint/")) try q.importModule(path);
             }
         }
-        // `flint lint --fix` applies the same edits.
-        var lint = flint.lint.Collector{ .files = &.{.{ .path = q.file.mod.path, .text = q.file.text }} };
-        try lint.collectSyntax(q.a, &.{q.file.mod});
-        for (lint.syntax.items) |finding| {
-            const edit = finding.fix orelse continue;
-            if (finding.id != .unused_import) continue;
-            const start = flint.lint.utf16At(q.file.text, edit.start);
-            const end = flint.lint.utf16At(q.file.text, edit.end);
-            const r = nav.Range{ .start = .{ .line = start.line, .character = start.character }, .end = .{ .line = end.line, .character = end.character } };
-            if (!q.selected(r)) continue;
-            const name = for (q.file.mod.imports) |imp| {
-                if (imp.loc.line == finding.line) break imp.name;
-            } else continue;
-            try q.add(try fmt(q.a, "Remove unused import {s}", .{name}), r, edit.text);
-        }
     }
 
     fn stub(q: *Fixes, loc: anytype, name: Str, count: usize, is_type: bool, result: Str) !void {
