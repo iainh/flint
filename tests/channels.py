@@ -271,6 +271,30 @@ pub fn main() -> Nil {
         self.compare('Error(TimedSendTimeout("a"))\nError(ReplyTimedOut)\nError(ReplyCancelled)\nError(ReplyReceiverGone(1))\n'
                      'Error(SelectWaitersFull)\nOk(Nil)\nError(SelectTimedOut)\nOk(Nil)\nError(AllClosed)\n')
 
+    def test_stored_transform_captures(self):
+        for builder in ('select.map(', 'select.select_map(select.new(), '):
+            with self.subTest(builder=builder):
+                self.main.write_text(f'''import flint/select
+
+pub fn main() -> Nil {{
+  let nested = select.new() |> select.select(select.after(0))
+  let _ = {builder}select.after(0), fn(_) {{ select.wait(nested) }})
+  Nil
+}}
+''')
+                self.compare(reject='shareable')
+        self.main.write_text('''import flint/select
+
+pub fn main() -> Nil {
+  let message = "ready"
+  let event = select.map(select.after(0), fn(_) { message })
+  let s = select.new() |> select.select_map(event, fn(text) { text <> message })
+  assert select.wait(s) == Ok("readyready")
+  assert select.wait(s) == Ok("readyready")
+}
+''')
+        self.compare()
+
     def test_selectors_stay_on_their_task(self):
         # Event and Selector hold transform closures, which workers cannot
         # capture; tokens and channel ends can cross freely.

@@ -726,7 +726,7 @@ fn eval(env: Env, e: syntax.Expr, expected: syntax.Annotation, state: State) -> 
     syntax.Text(_, _) -> Ok(Eval(scalar(), state))
     syntax.Name(at, name) -> case env { Env(_, _, _, depth, locals) -> {
       let found = resolve(env, locals, depth, name, state)
-      case found { Eval(Value(_, _, target, _, _, _, _, _), _) -> case restricted(target) {
+      case found { Eval(Value(_, _, target, _, _, _, _, _), _) -> case either(restricted(target), stores_transform(target)) {
         True -> Error(diagnostic(env, at, string.append(name, " must be called directly")))
         False -> Ok(found)
       } }
@@ -964,6 +964,12 @@ fn construct(env: Env, args: List(syntax.Expr), names: List(String), state: Stat
     }
   } }
 }
+fn stores_transform(target: Target) -> Bool {
+  case target {
+    Target("flint/select", "map", _, _, _) | Target("flint/select", "select_map", _, _, _) -> True
+    _ -> False
+  }
+}
 fn restricted(target: Target) -> Bool {
   case target {
     Target("flint/task", name, _, _, _) -> case name {
@@ -1028,7 +1034,8 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
       case expr(env, arg, slot, state) {
         Error(msg) -> Error(msg)
         Ok(Eval(v, next)) -> case v { Value(e, _, _, loan, safe, _, _, _) -> {
-          let transfer = case worker {
+          // Stored transforms also need the loan check below.
+          let transfer = case either(worker, both(stores_transform(target), callback(slot))) {
             True -> case safe {
               Shareable -> ""
               NativeCapture -> "'captured callback' requires @native_only placement; expected shareable captures"

@@ -97,6 +97,10 @@ const Function = struct {
         return eq(f.module.name, "flint/task") and eq(f.module.path, "<flint/task>");
     }
 
+    fn storesTransform(f: Function) bool {
+        return eq(f.module.name, "flint/select") and (eq(f.decl.name, "map") or eq(f.decl.name, "select_map"));
+    }
+
     fn launches(f: Function) bool {
         if (!f.task()) return false;
         for ([_]Str{ "map", "map_limit", "try_map", "try_map_limit", "start", "race", "race_ok", "with_timeout", "blocking" }) |name|
@@ -546,7 +550,7 @@ const Frame = struct {
                 const v = try self.resolve(name);
                 // Ordinary function types cannot carry the storage restriction
                 // through a higher-order call. Check these at direct calls.
-                if (v.function) |f| if (f.launches())
+                if (v.function) |f| if (f.launches() or f.storesTransform())
                     return self.d.fail(e.loc, "{s} must be called directly", .{name});
                 return v;
             },
@@ -695,7 +699,9 @@ const Frame = struct {
                     // patterns, not the original head/tail positions.
                     if (reverse) stored.effects = v.effects;
                     const worker = f != null and f.?.launches() and typed(slot).signature != null;
-                    if (worker) {
+                    // Stored transforms can outlive this call. Unlike joined
+                    // workers they must also pass the loan check below.
+                    if (worker or (f != null and f.?.storesTransform() and typed(slot).signature != null)) {
                         if (!v.shareable) return self.d.fail(arg.loc, "{s} requires a callback with proven shareable captures", .{call.name});
                         // DESIGN §18: blocking work runs on its own pool. It may
                         // be native-only but must never suspend there.

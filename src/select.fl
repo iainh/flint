@@ -162,6 +162,8 @@ pub fn new_token() -> CancelToken { chan_new_token() }
 pub fn cancel_token(token: CancelToken) -> Nil { chan_cancel_token(token) }
 
 /// Changes what `event` produces. `transform` runs after the commit.
+/// Both `map` and `select_map` store the transform for reuse. It may
+/// capture shareable data, but not loans, task rights or other selectors.
 ///
 /// ```flint
 /// import flint/select
@@ -170,6 +172,10 @@ pub fn cancel_token(token: CancelToken) -> Nil { chan_cancel_token(token) }
 /// assert select.choose([later]) == Ok("timer")
 /// ```
 pub fn map(event: Event(a), with transform: fn(a) -> b) -> Event(b) {
+  mapped(event, transform)
+}
+
+fn mapped(event: Event(a), transform: fn(a) -> b) -> Event(b) {
   let Event(branches) = event
   Event(list.map(branches, fn(b) {
     let Branch(spec, finish) = b
@@ -228,7 +234,7 @@ pub fn select(selector: Selector(a), event: Event(a)) -> Selector(a) {
 /// assert select.wait(s) == Ok("tick")
 /// ```
 pub fn select_map(selector: Selector(b), event: Event(a), mapping f: fn(a) -> b) -> Selector(b) {
-  select(selector, map(event, f))
+  select(selector, mapped(event, f))
 }
 
 /// Waits for the first event in `selector`.
