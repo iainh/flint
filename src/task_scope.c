@@ -1,6 +1,7 @@
 #include "rt.h"
 #include "pool.h"
 #include "task_failure.h"
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 
@@ -39,15 +40,29 @@ struct Scope {
 enum { CHILD_ERROR = 100 };
 
 // src/task.fl abandon: the compiler calls it in tail position on the failure
-// path of a rewritten await (src/task_await.zig). Its word is a placeholder
-// that no one reads. The entry shim below checks this flag instead.
+// path of a rewritten await (src/task_await.zig), and after a call that can
+// leave abnormally (src/task_cancel.zig) once fl_task_abandoned reports it.
+// Its word is a placeholder that no one reads: an immortal box (rt.h), so
+// ownership can drop it on any path. The entry shims check the flag instead.
 static _Thread_local int abandoned;
+static const Word placeholder[3] = {(Word)UINT64_MAX, 0, 0};
 // The child this thread is running, for fail_fast. Helping a join can run
 // other children on the same stack, so each entry restores the previous one.
 static _Thread_local Child *running;
 
 Word fl_task_abandon(void) {
     abandoned = 1;
+    return (Word)placeholder;
+}
+
+Word fl_task_abandoned(void) { return abandoned; }
+
+Word fl_task_is_cancelled(void) { return fl_group_current_cancelled(); }
+
+// DESIGN §17: a suspension point observes cancellation on the abnormal path.
+Word fl_task_yield(void) {
+    if (fl_group_current_cancelled()) return fl_task_abandon();
+    sched_yield();
     return 0;
 }
 
@@ -64,7 +79,7 @@ static FlInvokeStatus enter1(Word (*apply)(Word), Word arg, Word *out) {
     return FL_OK;
 }
 
-static FlInvokeStatus enter2(Word (*apply)(Word, Word), Word a, Word b, Word *out) {
+FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word a, Word b, Word *out) {
     int saved = abandoned;
     abandoned = 0;
     Word value = apply(a, b);
@@ -107,11 +122,18 @@ FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word resu
         *out_result = fl_task_error(fl_task_failure(FL_TASK_LAUNCH_FAILED, 0));
         return FL_OK;
     }
+    // Pre-entry refusal: an ancestor was already cancelled. Release the
+    // prepared body exactly once and leave without running it.
+    if (fl_group_cancelled(scope.group)) {
+        fl_drop(body);
+        fl_group_join(scope.group);
+        return FL_ABNORMAL;
+    }
     Word owner = fl_make(0, 1, 0, (Word[]){(Word)&scope});
     // Initialization comes from the entry status alone, never from the
     // result word or from the group's cancellation state.
     Word result = 0;
-    int initialized = enter2(apply, body, owner, &result) == FL_OK;
+    int initialized = fl_task_enter2(apply, body, owner, &result) == FL_OK;
     int status = fl_group_join_status(scope.group);
     while (scope.children) {
         Child *child = scope.children;
@@ -162,12 +184,12 @@ Word fl_task_fail_fast(Word result, Word error_managed) {
 }
 
 // Compiled code calls the scope as an ordinary function returning a Result.
-// Until checked calls can carry an abnormal return through the enclosing
-// worker callback, outer cancellation arrives here as a launch failure.
+// Outer cancellation is not that Result: leave abnormally, and let the
+// caller's check (src/task_cancel.zig) carry it to the issuing boundary.
 Word fl_task_scope_enter(Word body, Word (*apply)(Word, Word), Word result_managed) {
     Word result;
     if (fl_task_scope_run(body, apply, result_managed, &result) == FL_OK) return result;
-    return fl_task_error(fl_task_failure(FL_TASK_LAUNCH_FAILED, 0));
+    return fl_task_abandon();
 }
 
 Word fl_task_start_run(Word owner, Word work, Word (*invoke)(Word), Word managed) {

@@ -140,13 +140,34 @@ static Word cancel_first(Word callback, Word item) {
     return box(callback, 42);
 }
 
+// Run one batch the way compiled code does: through an entry shim that
+// reports whether the callee left abnormally (src/task_scope.c).
+static Word (*batch)(Word, Word);
+static FlInvokeStatus entered(Word callback, Word items) {
+    Word out = 0x5eed;
+    FlInvokeStatus status = fl_task_enter2(batch, callback, items, &out);
+    assert(status == FL_ABNORMAL ? out == 0x5eed : out != 0x5eed);
+    if (status == FL_OK) fl_drop(out);
+    return status;
+}
+
+static Word cancel_batch(Word callback, Word boxes) {
+    return fl_task_map_run(boxes, callback, 1, cancel_first, 0, 1, 1, 0);
+}
+
 static void interrupted(void *ctx) {
     // Cancellation leaves one new box and three untouched inputs, including
     // the second item in the runner's first claim. Join must drop all four.
+    // DESIGN §17: the parent cancelled, so the batch leaves abnormally
+    // instead of returning a catchable Error.
     Word callback = fl_make1(0, 0, (Word)ctx);
     Word boxes = boxed_list(callback, (Word[]){17, 18, 19, 20}, 4);
-    Word result = fl_task_map_run(boxes, callback, 1, cancel_first, 0, 1, 1, 0);
-    check_runtime(result, 0, FL_TASK_LAUNCH_FAILED, 0);
+    batch = cancel_batch;
+    assert(entered(callback, boxes) == FL_ABNORMAL);
+}
+
+static Word refused_batch(Word callback, Word boxes) {
+    return fl_task_map_run(boxes, callback, 2, try_unbox, 1, 1, 0, 1);
 }
 
 static void refused(void *ctx) {
@@ -154,7 +175,32 @@ static void refused(void *ctx) {
     Word callback = fl_make(0, 0, 0, NULL);
     Word boxes = boxed_list(callback, (Word[]){-1, -2}, 2);
     fl_group_cancel(ctx);
-    check_runtime(fl_task_map_run(boxes, callback, 2, try_unbox, 1, 1, 0, 1), 1, FL_TASK_LAUNCH_FAILED, 0);
+    batch = refused_batch;
+    assert(entered(callback, boxes) == FL_ABNORMAL);
+}
+
+// A String -> String map whose callback leaves abnormally after entry: it
+// releases its own item, so join drops only the other, untouched inputs.
+static FlGroup *outer_group;
+static Word leave_after_entry(Word callback, Word item) {
+    fl_drop(callback);
+    fl_drop(item);
+    fl_group_cancel(outer_group);
+    return fl_task_abandon();
+}
+
+static Word strings_batch(Word callback, Word items) {
+    return fl_task_map_run(items, callback, 1, leave_after_entry, 0, 1, 1, 0);
+}
+
+static void strings(void *ctx) {
+    outer_group = ctx;
+    Word text = fl_literal("abc", 3);
+    Word items = fl_make(0, 0, 0, NULL);
+    for (int i = 0; i < 3; i++) items = fl_make(1, 2, 3, (Word[]){fl_copy(text), items});
+    batch = strings_batch;
+    assert(entered(fl_make(0, 0, 0, NULL), items) == FL_ABNORMAL);
+    fl_drop(text);
 }
 
 int main(void) {
@@ -231,5 +277,8 @@ int main(void) {
     parent = fl_group_new();
     assert(parent && fl_group_start(parent, interrupted, parent));
     assert(!fl_group_join(parent) && calls == 1);
+    parent = fl_group_new();
+    assert(parent && fl_group_start(parent, strings, parent));
+    assert(!fl_group_join(parent));
     return 0;
 }

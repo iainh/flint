@@ -245,6 +245,41 @@ fn settle(result: Result(Result(a, e), TaskFailure)) -> Result(a, TryTaskFailure
   }
 }
 
+/// Reports whether the running task has been asked to stop, by its own
+/// group or by any enclosing one.
+///
+/// A long loop on a worker can poll this and return early. Outside any task
+/// nothing can cancel the caller, so it is `False`.
+///
+/// ```flint
+/// import flint/task
+///
+/// assert task.is_cancelled() == False
+/// assert task.map([1, 2], fn(n) { case task.is_cancelled() { True -> 0 False -> n } }) == Ok([1, 2])
+/// ```
+@no_suspend
+pub fn is_cancelled() -> Bool {}
+
+/// Lets other work run on this worker.
+///
+/// DESIGN §17: if the running task has been asked to stop, `yield` does not
+/// return. The task leaves like an `await` whose child failed, releasing
+/// its live values, and its enclosing group reports the failure.
+///
+/// ```flint
+/// import flint/task
+///
+/// let out = task.scope(fn(s) {
+///   let child = task.start(s, fn() {
+///     task.yield()
+///     5
+///   })
+///   task.await(child)
+/// })
+/// assert out == Ok(5)
+/// ```
+pub fn yield() -> Nil {}
+
 /// Releases `child` without reading its result.
 ///
 /// Discarding a handle does not cancel the child task; the enclosing `scope`

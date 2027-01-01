@@ -100,6 +100,8 @@ Choose how to handle application errors. If `parse` returns `Result(Module, Diag
 
 For dependent work, use `task.scope(fn(s) { ... })`. Bind each `task.start(s, fn() { ... })` to a local name. Children in one scope can return different types. For a child returning `String`, `task.await` returns the `String` itself. If the child can’t produce it, the body stops at that `await` and the scope returns `Error(task.TaskFailure(..))` after joining every child. A body returning `a` makes the scope return `Result(a, task.RuntimeFailure)`. Every branch must await or discard each handle exactly once. The scope still joins discarded children. See the [dependent calculation](tests/tasks.py).
 
+When a group stops, for example because a `try_map` sibling failed, its running callbacks and every nested scope or map inside them stop too. Code can't catch that stop, and each level releases what it holds on the way out. A long loop can poll `task.is_cancelled()` or call `task.yield()`, which returns only while the task may keep running.
+
 Workers can exchange strings, lists, arrays and user-defined data. Flint rejects SQLite handles, task rights and functions inside worker inputs, outputs and errors. Worker callbacks can capture values that Flint can prove safe to share.
 
 In programs that import `flint/task`, standard I/O can block the last CPU worker. Flint infers `@native_only` for private helpers such as `print_taxes` and for private functions that call them. Mark public callers such as `main` explicitly. Passing `print_taxes` to a worker-safe callback slot would still fail even inside a native-only function. The Core interpreter and `--lib` do not run tasks.

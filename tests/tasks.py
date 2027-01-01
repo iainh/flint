@@ -272,6 +272,75 @@ fn pair(a: Int, b: Int) -> Int { a * 100 + b }
 ''')
         self.compare('before\n106\n306\nabcd!\nbefore\n1\n42\n')
 
+    def test_outer_cancellation(self):
+        # DESIGN §17: cancellation from an enclosing group is not a local
+        # Error. A scope or map nested in a worker callback, and yield, leave
+        # through helpers that hold owned strings without reaching their
+        # fallback arms, and the batch reports the sibling's Error.
+        self.main.write_text('''import flint/io
+import flint/string
+import flint/task
+
+@no_suspend fn spin(n: Int) -> Int {
+  case n <= 0 || task.is_cancelled() { True -> n False -> spin(n - 1) }
+}
+fn yielding(n: Int) -> Int {
+  case n <= 0 { True -> 0 False -> { task.yield() yielding(n - 1) } }
+}
+fn scoped(n: Int) -> Int {
+  let label = string.append("held", "!")
+  let r = task.scope(fn(s) {
+    let h = task.start(s, fn() { spin(n) })
+    task.await(h)
+  })
+  case r {
+    Ok(v) -> v + string.length(label)
+    Error(_) -> panic as "scope fallback ran"
+  }
+}
+fn mapped(n: Int) -> Int {
+  let label = string.append("map", "!")
+  case task.map([n], spin) {
+    Ok([v]) -> v + string.length(label)
+    _ -> panic as "map fallback ran"
+  }
+}
+fn helper(i: Int) -> Int {
+  let extra = string.append("x", "y")
+  let v = case i {
+    1 -> scoped(1000000000)
+    2 -> mapped(1000000000)
+    _ -> yielding(1000000000)
+  }
+  v + string.length(extra)
+}
+fn round() -> Int {
+  let r = task.try_map([0, 1, 2, 3], fn(i) {
+    case i {
+      0 -> { let _ = spin(200000) Error(string.append("stop", "")) }
+      _ -> Ok(helper(i))
+    }
+  })
+  case r { Error(task.TryChildFailed("stop", [])) -> 1 _ -> 0 }
+}
+fn rounds(k: Int, acc: Int) -> Int {
+  case k { 0 -> acc _ -> rounds(k - 1, acc + round()) }
+}
+@native_only pub fn main() -> Nil {
+  io.println_int(rounds(20, 0))
+  io.println_int(spin(3))
+}
+''')
+        self.compare('20\n0\n')
+        # Preloading LeakSanitizer checks that every abnormal exit released
+        # what it held. Skip where the compiler has no runtime for it.
+        lsan = subprocess.run(['gcc', '-print-file-name=libasan.so'], capture_output=True, text=True).stdout.strip()
+        if not os.path.isabs(lsan):
+            return
+        p = subprocess.run([self.project / 'build/probe'], cwd=self.project, capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, FLINT_WORKERS='4', LD_PRELOAD=lsan, ASAN_OPTIONS='detect_leaks=1'))
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, '20\n0\n', ''))
+
     def test_worker_placement(self):
         self.main.write_text('''import flint/task
 @native_only @no_suspend fn local(x: Int) -> Int { x + 1 }

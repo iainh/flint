@@ -167,6 +167,20 @@ static void first_error(void *ctx) {
     fl_drop(error);
 }
 
+// Pre-entry refusal: the ancestor is already cancelled, so the scope
+// releases its body once without running it and leaves out untouched.
+static Word never(Word body, Word owner) {
+    (void)body, (void)owner;
+    abort();
+}
+
+static void refused_entry(void *ctx) {
+    fl_group_cancel(parent);
+    Word out = untouched;
+    assert(fl_task_scope_run(capture(fl_copy(*(Word *)ctx)), never, 1, &out) == FL_ABNORMAL);
+    assert(out == untouched);
+}
+
 int main(void) {
     alarm(15);
     assert(!setenv("FLINT_WORKERS", "1", 1));
@@ -201,6 +215,10 @@ int main(void) {
 
     parent = fl_group_new();
     assert(parent && fl_group_start(parent, nested, &value));
+    assert(fl_group_join_status(parent) == FL_GROUP_CANCELLED);
+    exclusive(value);
+    parent = fl_group_new();
+    assert(parent && fl_group_start(parent, refused_entry, &value));
     assert(fl_group_join_status(parent) == FL_GROUP_CANCELLED);
     exclusive(value);
     fl_drop(value);

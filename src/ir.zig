@@ -347,6 +347,12 @@ const Check = struct {
                         }
                         return;
                     }
+                    // task_cancel.zig: test for and take the abnormal exit.
+                    if (std.mem.eql(u8, name, "fl_task_abandoned")) {
+                        if (ty != m.boolean) return invalid;
+                        return c.args(x.args, &.{});
+                    }
+                    if (std.mem.eql(u8, name, "fl_task_abandon")) return c.args(x.args, &.{});
                     if (std.mem.eql(u8, name, "fl_assert_fail") or std.mem.eql(u8, name, "fl_panic")) {
                         return c.args(x.args, &.{ m.string, m.string, m.string });
                     }

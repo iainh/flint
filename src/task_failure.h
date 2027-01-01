@@ -18,6 +18,14 @@ enum {
 // a value. FL_ABNORMAL leaves the output untouched and the inputs released.
 typedef enum { FL_OK = 0, FL_ABNORMAL = 1 } FlInvokeStatus;
 
+// src/task_scope.c: leave the current Flint callback without a value, and
+// report whether a callee did. Entry shims save, clear and restore the flag.
+Word fl_task_abandon(void);
+Word fl_task_abandoned(void);
+// Non-refusing entry shim for a two-argument Flint callback. FL_ABNORMAL
+// means the callee released its inputs and produced no value.
+FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word a, Word b, Word *out);
+
 // TaskFailure(Some(cause), []). Fieldless causes take no detail word.
 static inline Word fl_task_failure(Word cause, Word detail) {
     Word primary = cause == FL_TASK_LAUNCH_FAILED || cause == FL_TASK_WAIT_CAPACITY_FULL

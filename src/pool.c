@@ -44,6 +44,8 @@ int fl_group_cancelled(FlGroup *g) {
     }
 }
 
+int fl_group_current_cancelled(void) { return current && fl_group_cancelled(current->group); }
+
 static void execute(Job *job) {
     *job->prev = job->next;
     if (job->next) job->next->prev = job->prev;
