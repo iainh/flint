@@ -4,10 +4,10 @@
 # Python and the Windows SDK, all preinstalled on windows-latest.
 name: Windows
 
+# Pull requests are disabled. Like arm64.yml, validate by pushing a branch.
 on:
   push:
-    branches: [main, integration/windows]
-  pull_request:
+    branches: [main, windows-0.22.0]
   workflow_dispatch:
 
 permissions:
