@@ -15,6 +15,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (profile / 'User').mkdir(parents=True)
     (profile / 'User/settings.json').write_text(json.dumps({
         'flint.server': 'front', 'flint.serverPath': str(front),
+        '[flint]': {'editor.codeActionsOnSave': {'source.fixAll.flint': 'explicit'}},
         'files.autoSave': 'off', 'telemetry.telemetryLevel': 'off', 'update.mode': 'none',
     }))
     subprocess.run([code, '--disable-gpu', '--disable-workspace-trust', '--disable-extensions',

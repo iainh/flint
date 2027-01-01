@@ -45,5 +45,17 @@ exports.run = async () => {
   assert(await workspace.applyEdit(format));
   assert(main.getText().includes('let tax = pricing.new_tax(amount)'));
   assert(main.isDirty && pricing.isDirty);
+
+  const expected = Buffer.from(main.getText());
+  assert(await editor.edit(e => e.insert(range('import flint/process').start, 'import flint/list\n')));
+  assert(main.getText().includes('import flint/list'));
+  // VS Code registers save participants after workbench restoration, which can lag activation.
+  for (let i = 0; i < 150; i++) {
+    await commands.executeCommand('workbench.action.files.save');
+    if (!main.getText().includes('import flint/list')) break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert(!main.isDirty);
+  assert.deepEqual(Buffer.from(await workspace.fs.readFile(main.uri)), expected);
   await workspace.fs.writeFile(Uri.joinPath(root, 'passed'), new Uint8Array());
 };
