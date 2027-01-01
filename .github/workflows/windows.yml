@@ -1,0 +1,196 @@
+# ROADMAP 0.22.0: bootstrap flint.exe on Windows without Zig and validate
+# the Win32 runtime, the self-hosted compiler and the examples natively.
+# Linux emits the target-neutral front.ll once. Windows needs only LLVM,
+# Python and the Windows SDK, all preinstalled on windows-latest.
+name: Windows
+
+# Pull requests are disabled. Like arm64.yml, validate by pushing a branch.
+on:
+  push:
+    branches: [main, windows-0.22.0]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  llvm-helper:
+    name: Emit and run a COFF object with flint-llvm.exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The standalone Clang installer doesn't supply the full C API SDK.
+      # Keep the helper off the bootstrap job's PATH to exercise both routes.
+      - name: Extract the LLVM C headers, import library and DLL
+        shell: pwsh
+        run: |
+          $sdk = 'clang+llvm-20.1.8-x86_64-pc-windows-msvc'
+          $archive = "$env:RUNNER_TEMP/llvm.tar.xz"
+          curl.exe -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/$sdk.tar.xz" -o $archive
+          if ($LASTEXITCODE) { throw 'LLVM download failed' }
+          if ((Get-FileHash $archive).Hash -ne 'f229769f11d6a6edc8ada599c0cda964b7dee6ab1a08c6cf9dd7f513e85b107f') { throw 'LLVM checksum mismatch' }
+          New-Item -ItemType Directory -Force build | Out-Null
+          tar -xf $archive -C build --strip-components 1 "$sdk/include/llvm-c" "$sdk/include/llvm/Config" "$sdk/lib/LLVM-C.lib" "$sdk/bin/LLVM-C.dll"
+          if ($LASTEXITCODE) { throw 'LLVM extraction failed' }
+      - name: Compare binary stdout with file output and link the result
+        shell: pwsh
+        run: |
+          # Use the compiler that ships with the runner's C++ standard library.
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          cl.exe /std:c++17 /O2 /Ibuild/include compiler/emit.cpp build/lib/LLVM-C.lib /Fe:build/bin/flint-llvm.exe
+          if ($LASTEXITCODE) { throw 'flint-llvm build failed' }
+          python tests/llvm_emit.py build/bin/flint-llvm.exe
+
+  front-ll:
+    name: Emit front.ll on Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang and Zig
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld llvm
+          version="$(tr -d ' \t\r\n' < .zigversion)"
+          url="$(curl -fsSL https://ziglang.org/download/index.json | python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]]["x86_64-linux"]["tarball"])' "$version")"
+          curl -fsSL "$url" | tar -xJ -C "$RUNNER_TEMP"
+          echo "$(ls -d "$RUNNER_TEMP"/zig-*)" >> "$GITHUB_PATH"
+      - name: Build front and emit its LLVM
+        run: |
+          zig build -Doptimize=ReleaseFast
+          (cd compiler && ../zig-out/bin/flint build --release && ./build/front --llvm > ../front.ll)
+          grep -q '^define ' front.ll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: front-ll
+          path: front.ll
+
+  windows:
+    name: Bootstrap and test on windows-latest
+    needs: front-ll
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: front-ll
+      - name: Put LLVM on PATH
+        run: |
+          "C:\Program Files\LLVM\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Check the toolchain
+        run: |
+          clang --version
+          llvm-lib /? | Select-Object -First 1
+          llvm-nm --version
+
+      - name: Package the Win32 runtime archives
+        run: pwsh compiler/build-runtime.ps1
+
+      - name: Run the C runtime tests
+        run: |
+          $out = "build/c-tests"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $suites = [ordered]@{
+            runtime = @("tests/runtime.c", "src/runtime.c")
+            string = @("tests/string.c", "src/string.c", "src/runtime.c")
+            bit_array = @("tests/bit_array.c", "src/bit_array.c", "src/runtime.c")
+            pool = @("tests/pool.c", "src/pool.c")
+            host = @("tests/host.c", "src/host.c", "src/runtime.c")
+            task_map = @("tests/task_map.c", "src/task_map.c", "src/pool.c", "src/runtime.c")
+            task_scope = @("tests/task_scope.c", "src/task_scope.c", "src/pool.c", "src/runtime.c")
+          }
+          foreach ($name in $suites.Keys) {
+            clang --target=x86_64-pc-windows-msvc -std=c17 -O1 -DFLINT_NO_MAIN -Isrc @($suites[$name]) -lbcrypt -lshell32 -o "$out/$name.exe"
+            if ($LASTEXITCODE) { throw "compile $name" }
+            & "$out/$name.exe"
+            if ($LASTEXITCODE) { throw "$name failed" }
+          }
+          clang --target=x86_64-pc-windows-msvc -std=c17 -O1 -Isrc tests/windows.c src/runtime.c src/bytes.c src/string.c src/bit_array.c src/fs_win.c src/path.c src/process_win.c -lbcrypt -lshell32 -o "$out/windows.exe"
+          if ($LASTEXITCODE) { throw "compile windows" }
+          & "$out/windows.exe"
+          if ($LASTEXITCODE) { throw "windows runtime tests failed" }
+
+      - name: Build stage 1 flint.exe from front.ll
+        run: |
+          New-Item -ItemType Directory -Force compiler/build | Out-Null
+          clang --target=x86_64-pc-windows-msvc -O2 -fuse-ld=lld "-Wl,/OPT:REF" "-Wl,/STACK:8388608" -Wno-override-module `
+            front.ll build/front-runtime.lib -lbcrypt -lshell32 -o compiler/build/flint.exe
+          if ($LASTEXITCODE) { throw "stage 1 link failed" }
+
+      - name: Bootstrap stages 2 and 3 natively
+        run: |
+          # cmd redirects raw bytes; PowerShell's > may re-encode native output.
+          function Emit([string]$front, [string]$out) {
+            cmd /c "build\$front --llvm > ..\$out"
+            if ($LASTEXITCODE) { throw "$front --llvm failed" }
+          }
+          Push-Location compiler
+          Emit flint.exe stage1.ll
+          ./build/flint.exe --build; if ($LASTEXITCODE) { throw "stage 2 build" }
+          Emit front.exe stage2.ll
+          ./build/front.exe --build; if ($LASTEXITCODE) { throw "stage 3 build" }
+          Emit front.exe stage3.ll
+          Pop-Location
+          foreach ($stage in "stage1.ll", "stage2.ll", "stage3.ll") {
+            if ((Get-FileHash front.ll).Hash -ne (Get-FileHash $stage).Hash) { throw "$stage differs from Linux front.ll" }
+          }
+
+      - name: Run project commands and examples
+        run: python tests/windows.py compiler/build/front.exe
+
+      # Conformance, directory, lookup and clock use SQLite; tiles uses raylib. Flint
+      # spawns tools by PATH search for .exe files, so install pkgconfiglite
+      # rather than relying on Strawberry Perl's pkg-config.bat.
+      - name: Install SQLite, raylib and pkg-config
+        run: |
+          choco install -y --no-progress pkgconfiglite
+          & "$env:VCPKG_INSTALLATION_ROOT/vcpkg" install sqlite3:x64-windows raylib:x64-windows
+          if ($LASTEXITCODE) { throw "vcpkg install failed" }
+          $prefix = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows".Replace('\', '/')
+          "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "CPPFLAGS=-I$prefix/include" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "LDFLAGS=-L$prefix/lib" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "$prefix/bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Self-hosted bootstrap conformance
+        run: python tests/bootstrap.py --windows compiler/build/flint.exe
+
+      - name: Language server
+        run: python tests/lsp.py compiler/build/front.exe --lsp
+
+      - name: VS Code extension host
+        run: |
+          npm ci --prefix editors/vscode --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { throw 'Extension dependencies failed' }
+          $zip = "$env:RUNNER_TEMP/code.zip"
+          curl.exe -fsSL --retry 3 https://update.code.visualstudio.com/1.151.1/win32-x64-archive/stable -o $zip
+          if ($LASTEXITCODE) { throw 'VS Code download failed' }
+          Expand-Archive $zip "$env:RUNNER_TEMP/code"
+          python tests/vscode.py "$env:RUNNER_TEMP/code/Code.exe" compiler/build/front.exe
+
+      - name: Gleam compatibility
+        run: python tests/gleam.py compiler/build/front.exe --front
+
+      - name: Lookup reactor, owner and shim tests
+        run: |
+          $n = "examples/lookup/c"
+          New-Item -ItemType Directory -Force build/c-tests | Out-Null
+          clang --target=x86_64-pc-windows-msvc -std=c11 -Wall -Wextra $env:CPPFLAGS "-I$n" `
+            "$n/owner.c" "$n/loopback.c" "$n/reactor.c" "$n/lookup_shim.c" tests/lookup_shim_test.c `
+            $env:LDFLAGS -lsqlite3 -o build/c-tests/lookup_shim.exe
+          if ($LASTEXITCODE) { throw "compile lookup_shim_test" }
+          ./build/c-tests/lookup_shim.exe
+          if ($LASTEXITCODE) { throw "lookup shim tests failed" }
+
+      # windows-latest has no OpenGL driver. Mesa's llvmpipe renders tiles
+      # in software, as Xvfb does for the Linux window test.
+      - name: Install software OpenGL
+        uses: ssciwr/setup-mesa-dist-win@v3
+
+      - name: Native C library and networking examples
+        run: python tests/windows.py compiler/build/front.exe --examples

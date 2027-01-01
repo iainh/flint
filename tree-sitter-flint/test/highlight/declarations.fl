@@ -4,6 +4,10 @@ import shop/prices.{type Row as Pair, row} as p
 //                                         ^ keyword
 pub type Lines(a) = List(Pair(a))
 //       ^ type
+@scoped pub opaque type Handle { RawHandle(Int) }
+// <- attribute
+// ^ attribute
+//          ^ keyword
 pub const first: Pair(Int) = row
 //  ^ keyword
 //        ^ constant

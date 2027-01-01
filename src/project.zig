@@ -304,7 +304,9 @@ pub const CSection = struct {
         return null;
     }
 };
-const Manifest = struct { name: Str, libraries: []const CSection };
+// [lint] keeps its raw keys and values; only `flint lint` interprets them.
+pub const LintSetting = struct { loc: m.Loc, key: Str, value: Str };
+const Manifest = struct { name: Str, libraries: []const CSection, lint: []const LintSetting = &.{} };
 
 const Kind = enum { header, link, source, dir, define };
 
@@ -421,6 +423,9 @@ pub fn parseManifest(d: *m.Diagnostic, text: Str) !Manifest {
     // Keys after [c.name.bundled] belong to the bundle until the next section.
     var current: ?usize = null;
     var in_bundle = false;
+    var in_lint = false;
+    var seen_lint = false;
+    var lint: std.ArrayList(LintSetting) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
     var loc = m.Loc{ .path = "flint.toml", .line = 1, .column = 1 };
     while (lines.next()) |raw| : (loc.line += 1) {
@@ -429,6 +434,14 @@ pub fn parseManifest(d: *m.Diagnostic, text: Str) !Manifest {
         if (line[0] == '[') {
             const end = std.mem.findScalar(u8, line, ']') orelse return d.fail(loc, "unterminated section", .{});
             const tail = std.mem.trimStart(u8, line[end + 1 ..], " \t");
+            if (eql(u8, line[0 .. end + 1], "[lint]") and (tail.len == 0 or tail[0] == '#')) {
+                if (seen_lint) return d.fail(loc, "duplicate [lint]", .{});
+                seen_lint = true;
+                in_lint = true;
+                current = null;
+                continue;
+            }
+            in_lint = false;
             if (!std.mem.startsWith(u8, line, "[c.") or end <= 3 or (tail.len != 0 and tail[0] != '#')) return d.fail(loc, "expected [c.name]", .{});
             const full = line[3..end];
             const bundle = std.mem.endsWith(u8, full, ".bundled");
@@ -454,6 +467,10 @@ pub fn parseManifest(d: *m.Diagnostic, text: Str) !Manifest {
         const eq = std.mem.findScalar(u8, line, '=') orelse return d.fail(loc, "expected key = \"value\"", .{});
         const key = std.mem.trim(u8, line[0..eq], " \t");
         const rest = std.mem.trimStart(u8, line[eq + 1 ..], " \t");
+        if (in_lint) {
+            try lint.append(d.allocator, .{ .loc = loc, .key = key, .value = try scalarValue(d, loc, rest) });
+            continue;
+        }
         if (current) |index| {
             const lib = &libs.items[index];
             const key_loc = loc;
@@ -514,7 +531,7 @@ pub fn parseManifest(d: *m.Diagnostic, text: Str) !Manifest {
         if (b.sources.len == 0 and b.include_dirs.len == 0) return d.fail(b.loc, "[c.{s}.bundled] requires sources or include_dirs", .{lib.name});
         try checkRecipe(d, b.fields, b.sources, b.defines);
     }
-    return .{ .name = name orelse return d.fail(loc, "missing project name", .{}), .libraries = libs.items };
+    return .{ .name = name orelse return d.fail(loc, "missing project name", .{}), .libraries = libs.items, .lint = lint.items };
 }
 
 test "manifest names cannot escape the output directory" {

@@ -6,37 +6,36 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
-#include <pthread.h>
-#include <unistd.h>
+#include "compat.h"
 
 Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word, Word),
                      Word fallible, Word input_managed, Word output_managed, Word error_managed);
 
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static pal_mutex lock = PAL_MUTEX_INIT;
+static pal_cond changed = PAL_COND_INIT;
 static int gated, first, third, active, peak, calls;
 
 static Word tax_map(Word callback, Word item) {
-    pthread_mutex_lock(&lock);
+    pal_mutex_lock(&lock);
     calls++;
     if (++active > peak) peak = active;
     // ROADMAP 0.7: hold 200 in cleanup until the other runner has
     // returned 100's result and entered the next call. No timing races.
     if (gated && item == 100)
-        while (!first) pthread_cond_wait(&changed, &lock);
+        while (!first) pal_cond_wait(&changed, &lock);
     Word tax = item * fl_field(callback, 0) / 100;
     if (gated && item == 200) {
         first = 1;
-        pthread_cond_broadcast(&changed);
-        while (!third) pthread_cond_wait(&changed, &lock);
+        pal_cond_broadcast(&changed);
+        while (!third) pal_cond_wait(&changed, &lock);
     }
     if (gated && item == -199) {
         third = 1;
-        pthread_cond_broadcast(&changed);
+        pal_cond_broadcast(&changed);
     }
     fl_drop(callback);
     active--;
-    pthread_mutex_unlock(&lock);
+    pal_mutex_unlock(&lock);
     return tax;
 }
 
@@ -113,11 +112,11 @@ static Word try_unbox(Word callback, Word item) {
     if (value < 0) {
         // Force two admitted calls to compete for ChildFailed. Each moves
         // its own input reference into the error, including the loser.
-        pthread_mutex_lock(&lock);
+        pal_mutex_lock(&lock);
         calls++;
-        pthread_cond_broadcast(&changed);
-        while (gated && calls < 2) pthread_cond_wait(&changed, &lock);
-        pthread_mutex_unlock(&lock);
+        pal_cond_broadcast(&changed);
+        while (gated && calls < 2) pal_cond_wait(&changed, &lock);
+        pal_mutex_unlock(&lock);
         return fl_make(1, 1, 1, &item);
     }
     fl_drop(item);

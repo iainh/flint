@@ -131,7 +131,7 @@ FlTimer *fl_task_timer_start(int64_t deadline, void (*fire)(void *), void *ctx) 
     int earliest = heap[0] == t;
     pthread_mutex_unlock(&lock);
     // Only a new earliest deadline changes how long the poller sleeps.
-    if (earliest) eventfd_write(wake, 1);
+    if (earliest) fl_wake(wake);
     return t;
 }
 

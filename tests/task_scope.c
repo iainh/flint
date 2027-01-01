@@ -8,7 +8,7 @@
 #endif
 #include <assert.h>
 #include <stdlib.h>
-#include <unistd.h>
+#include "compat.h"
 
 FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word result_managed, Word *out_result);
 Word fl_task_start_run(Word owner, Word work, Word (*invoke)(Word), Word managed);

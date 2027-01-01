@@ -137,7 +137,6 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/fs.open_dir_at" -> Ok("fl_fs_open_dir_at")
     "flint/fs.close" -> Ok("fl_fs_close")
     "flint/fs.absolute_dir" -> Ok("fl_fs_absolute_dir")
-    "flint/fs.descriptor_path" -> Ok("fl_fs_descriptor_path")
     "flint/fs.mkdir_at" -> Ok("fl_fs_mkdir_at")
     "flint/fs.kind_at" -> Ok("fl_fs_kind_at")
     "flint/fs.create_at" -> Ok("fl_fs_create_at")
@@ -157,6 +156,7 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/process.set_exit_status" -> Ok("fl_process_set_exit_status")
     "flint/process.monotonic_ns" -> Ok("fl_process_monotonic_ns")
     "flint/process.stderr_color" -> Ok("fl_process_stderr_color")
+    "flint/process.env" -> Ok("fl_process_env")
     "flint/array.array_new" -> case result {
       core.Con("Array", [item]) -> case live.managed(item) {
         True -> Ok("fl_array_new_managed")

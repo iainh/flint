@@ -1,27 +1,27 @@
 // Link with the generated clock library, -Ibuild -Iexamples/clock -pthread -lsqlite3.
+// On Windows link build/clock.dll.lib instead and drop -pthread.
 #define _POSIX_C_SOURCE 200809L
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
 #include <assert.h>
-#include <pthread.h>
 #include <sqlite3.h>
 #include <stdint.h>
-#include <unistd.h>
 #include "clock.h"
 #include "clock_sqlite.h"
+#include "compat.h"
 
 struct binding {
     clock_runtime *runtime;
     clock_context *context;
 };
 
-static void *foreign_thread(void *arg) {
+static PAL_THREAD_FN(foreign_thread) {
     struct binding *b = arg;
     int64_t out = -1;
     assert(clock_hour(b->runtime, b->context, &out) == clock_wrong_thread && out == -1);
     assert(clock_context_drop(b->runtime, b->context) == clock_wrong_thread);
-    return NULL;
+    return PAL_THREAD_RETURN;
 }
 
 // DESIGN: A C callback enters the runtime that registered it. Refusal
@@ -35,9 +35,9 @@ static void refusals(void) {
     int64_t out = -1;
     assert(clock_hour(b, binding.context, &out) == clock_wrong_runtime && out == -1);
     assert(clock_context_drop(b, binding.context) == clock_wrong_runtime);
-    pthread_t thread;
-    assert(pthread_create(&thread, NULL, foreign_thread, &binding) == 0);
-    assert(pthread_join(thread, NULL) == 0);
+    pal_thread thread;
+    assert(pal_thread_start(&thread, foreign_thread, &binding) == 0);
+    assert(pal_thread_join(thread) == 0);
     assert(clock_hour(a, binding.context, &out) == 0 && out == 9);
 
     clock_runtime_close(a);
@@ -57,23 +57,20 @@ struct owner {
     unsigned destroyed;
 };
 
-static pthread_barrier_t gate;
+static compat_barrier gate;
 
-static void rendezvous(void) {
-    int rc = pthread_barrier_wait(&gate);
-    assert(rc == 0 || rc == PTHREAD_BARRIER_SERIAL_THREAD);
-}
+static void rendezvous(void) { compat_barrier_wait(&gate); }
 
 static void before_entry(void *arg) {
-    pthread_t *owner = arg;
-    assert(pthread_equal(*owner, pthread_self()));
+    pal_thread_id *owner = arg;
+    assert(pal_thread_equal(*owner, pal_thread_self()));
     rendezvous(); // Both adapters are inside sqlite3_step, before admission.
     rendezvous(); // Neither may enter until the host releases this round.
 }
 
-static void *run_owner(void *arg) {
+static PAL_THREAD_FN(run_owner) {
     struct owner *o = arg;
-    pthread_t self = pthread_self();
+    pal_thread_id self = pal_thread_self();
     sqlite3 *db;
     assert(sqlite3_open(":memory:", &db) == SQLITE_OK);
     assert(register_hour(db, o->runtime, o->hour, 0, &o->destroyed, before_entry, &self) == SQLITE_OK);
@@ -99,7 +96,7 @@ static void *run_owner(void *arg) {
     assert(clock_runtime_free(o->runtime) != 0);
     // https://sqlite.org/c3ref/create_function.html: close invokes xDestroy.
     assert(sqlite3_close(db) == SQLITE_OK && o->destroyed == 1);
-    return NULL;
+    return PAL_THREAD_RETURN;
 }
 
 int main(void) {
@@ -108,10 +105,10 @@ int main(void) {
     struct owner a = { .runtime = clock_runtime_new(1), .hour = 9, .close_during_step = 1 };
     struct owner b = { .runtime = clock_runtime_new(1), .hour = 17 };
     assert(a.runtime && b.runtime && a.runtime != b.runtime);
-    assert(pthread_barrier_init(&gate, NULL, 3) == 0);
-    pthread_t first, second;
-    assert(pthread_create(&first, NULL, run_owner, &a) == 0);
-    assert(pthread_create(&second, NULL, run_owner, &b) == 0);
+    assert(compat_barrier_init(&gate, 3) == 0);
+    pal_thread first, second;
+    assert(pal_thread_start(&first, run_owner, &a) == 0);
+    assert(pal_thread_start(&second, run_owner, &b) == 0);
     rendezvous();
     rendezvous(); // Control: both registrations must work concurrently.
 
@@ -122,8 +119,8 @@ int main(void) {
     clock_runtime_close(a.runtime);
     assert(clock_runtime_active(a.runtime) == 0 && a.destroyed == 0);
     rendezvous();
-    assert(pthread_join(first, NULL) == 0 && pthread_join(second, NULL) == 0);
-    assert(pthread_barrier_destroy(&gate) == 0);
+    assert(pal_thread_join(first) == 0 && pal_thread_join(second) == 0);
+    compat_barrier_destroy(&gate);
     assert(a.destroyed == 1 && b.destroyed == 1);
     assert(clock_runtime_free(a.runtime) == 0 && clock_runtime_free(b.runtime) == 0);
     alarm(0);

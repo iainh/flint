@@ -27,11 +27,16 @@ By default the extension runs `flint lsp` from `PATH`. For `front --lsp`, set `f
 }
 ```
 
-Run **Flint: Restart Language Server** after changes. Clear or update the path when switching servers. Use `flint` for C imports and export ABI checks. Keep the archive's `src/` beside the executables for standard library navigation.
+On Windows, [bootstrap Flint](../../README.md#bootstrap-flint-on-windows) and use `flint` with `flint.serverPath` set to the full path to `compiler/build/flint.exe`, for example `C:/dev/flint/compiler/build/flint.exe`. Keep the checkout intact so the compiler finds its runtime and standard library.
+
+Run **Flint: Restart Language Server** after changes. Clear or update the path when switching servers. Keep the archive's `src/` beside the executables for standard library navigation.
 
 ## Try receipt
 
 1. Open `examples/receipt` as a trusted folder. Turn off Auto Save and open `src/main.fl` and `src/pricing.fl`. Check that the status bar says **Flint**. **Snippets: Insert Snippet** offers `fn`, `case` and `type` templates.
 2. In `main.fl`, use **Rename Symbol** on `calculate_tax` to change it to `new_tax`. Leave both files unsaved. **Go to Definition** should jump to `pricing.fl`.
 3. Replace `13` with `"13"` in `pricing.fl`. Check **Problems** for a type error. Undo that edit and check that the error clears.
-4. Run `flint build` in the receipt folder. It reads the original files on disk. Close both files without saving to discard the rename.
+4. Hover over `new_tax` to see its signature. Retype `pricing.` and choose `new_tax` from the completions. Remove the spaces around `=` in `let tax = pricing.new_tax(amount)` and run **Format Document**. Expect the spaces to return.
+5. Run `flint build` in the receipt folder. It reads the original files on disk. Close both files without saving to discard the rename.
+
+To test the extension automatically, run `npm ci --prefix editors/vscode` from the repository root, then `python tests/vscode.py "C:/path/to/Code.exe" compiler/build/front.exe`. Pass the editor executable rather than the `code` shell launcher. The test opens a temporary copy of receipt with an isolated profile and checks live diagnostics, hover, completion, cross-file rename and formatting without saving either source file.

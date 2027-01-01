@@ -1,0 +1,4 @@
+# Check text out with LF on every platform. Multi-line string literals keep
+# their line endings, so a CRLF checkout on Windows changes what the
+# compiler emits and breaks stage parity with Linux.
+* text=auto eol=lf

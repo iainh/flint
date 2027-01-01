@@ -1,4 +1,38 @@
-# Flint 0.19.6 editor latency
+# Flint 0.20.0 editor latency
+
+Warm requests and repairs have different costs. On the compiler project, both servers answered warm rename requests in under 6 ms at p95, but median repair time exceeded 99 ms.
+
+## 0.20.0 measurements across four projects
+
+Measured with [editor.py](editor.py) on x86-64 Linux 6.1.190+, Zig 0.17.1 ReleaseFast, and self-built stage-2 `front`. Each diagnostic cell shows median / p95 in ms across 20 samples; launch is one observation; peak RSS is the session maximum in KiB.
+
+| Project and server | Launch (ms) | Repair median / p95 | Unchanged median | Second caller median | Signature repair median | Peak RSS (KiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| Receipt, Zig | 27.59 | 5.20 / 5.65 | 5.24 | 5.66 | 5.85 | 17,908 |
+| Receipt, Flint | 122.38 | 2.22 / 2.60 | 2.34 | 2.18 | 2.10 | 17,928 |
+| Compiler, Zig | 470.94 | 99.65 / 112.32 | 92.02 | 170.84 | 165.90 | 282,224 |
+| Compiler, Flint | 1,404.95 | 124.59 / 131.22 | 124.55 | 203.31 | 549.15 | 141,208 |
+| Generated, Zig | 202.26 | 49.49 / 53.30 | 52.48 | 49.82 | 47.91 | 192,700 |
+| Generated, Flint | 1,324.96 | 47.64 / 51.62 | 51.25 | 52.33 | 54.58 | 168,128 |
+| Directory, Zig | 97.02 | 38.68 / 45.85 | 40.14 | n/a | n/a | 85,780 |
+| Directory, Flint | 241.62 | 206.87 / 303.25 | 180.91 | n/a | n/a | 85,864 |
+
+Directory has one Flint source file, so it has no second caller or imported Flint signature to edit. We measured its self-hosted server separately while the test suite was running. Those timings include contention and aren’t a direct comparison with Zig.
+
+Warm request medians / p95 (ms):
+
+| Project and server | Hover | Definition | Completion | References | Rename |
+|---|---:|---:|---:|---:|---:|
+| Receipt, Zig | 0.09 / 0.19 | 0.07 / 0.17 | 0.08 / 0.13 | 0.06 / 0.13 | 0.08 / 0.12 |
+| Receipt, Flint | 0.08 / 0.12 | 0.14 / 0.28 | 0.12 / 0.30 | 1.89 / 2.26 | 0.12 / 0.15 |
+| Compiler, Zig | 0.09 / 0.25 | 0.09 / 0.14 | 0.50 / 0.60 | 0.15 / 0.18 | 0.32 / 0.37 |
+| Compiler, Flint | 0.63 / 0.76 | 0.45 / 0.52 | 1.72 / 1.97 | 4.79 / 5.75 | 5.05 / 5.89 |
+| Generated, Zig | 0.08 / 0.14 | 0.06 / 0.08 | 0.90 / 0.96 | 0.19 / 0.23 | 0.53 / 0.66 |
+| Generated, Flint | 0.16 / 0.21 | 0.12 / 0.16 | 1.85 / 2.29 | 2.10 / 2.34 | 0.53 / 0.62 |
+| Directory, Zig | 0.07 / 0.19 | 0.07 / 0.11 | 6.45 / 8.16 | 0.06 / 0.08 | 0.07 / 0.10 |
+| Directory, Flint | 0.13 / 0.22 | 0.11 / 0.17 | 1.37 / 1.69 | 2.16 / 2.55 | 0.20 / 0.28 |
+
+## 0.19.6 editor latency
 
 On the compiler project, median repair time fell from **57.85 to 9.89 ms in self-hosted Flint** and **102.96 to 26.81 ms in Zig**. Neither meets the 10 ms target at p95. The largest change was the second caller edit on the generated project: Flint took 8.42 ms instead of 1,012 ms.
 

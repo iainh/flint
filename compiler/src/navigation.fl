@@ -9,6 +9,7 @@ import flint/fs
 import flint/int
 import flint/list
 import flint/path
+import flint/process
 import flint/set
 import flint/string
 import headers
@@ -25,7 +26,8 @@ pub type Role { Definition(String, Int, spans.Span, String, inferred: Bool) Read
 // Persistent scopes are shared by sites. A binding sees the environment
 // before it is introduced, so rename can check both directions of capture.
 pub type Site { Site(String, spans.Span, Role, core.Ty, Dict(String, String)) }
-pub type File { File(String, String, List(Site), List(spans.Span)) }
+pub type RenameIndex { RenameIndex(Dict(Int, String), Dict(Int, spans.Span)) }
+pub type File { File(String, String, List(Site), List(spans.Span), RenameIndex) }
 type Mode { Typed(Dict(Int, core.Expr)) Warnings(Dict(String, String)) }
 type Context { Context(headers.Scope, spans.Layout, String, Mode) }
 type Scope { Scope(Dict(String, String), List(Site)) }
@@ -36,7 +38,8 @@ fn unknown() -> core.Ty { core.Var("") }
 // expressions back to syntax by position rather than by traversal order.
 fn solved(acc: Dict(Int, core.Expr), e: core.Expr) -> Dict(Int, core.Expr) {
   case e { core.Expr(at, _, node) -> {
-    let next = dict.insert(acc, spans.key_at(at), e)
+    let key = spans.key_at(at)
+    let next = case dict.get(acc, key) { Ok(_) -> acc _ -> dict.insert(acc, key, e) }
     case node {
       core.Let(_, value, body) -> solved(solved(next, value), body)
       core.Direct(_, args) -> list.fold(args, next, solved)
@@ -160,36 +163,53 @@ fn occurrence(ctx: Context, names: Dict(String, String), sites: List(Site), at: 
   }
 }
 
-fn pattern(ctx: Context, scope: Scope, p: syntax.Pattern, checked: core.Pat) -> Scope {
+fn pattern(ctx: Context, scope: Scope, p: syntax.Pattern, checked: core.Pat, alternative: Bool) -> Scope {
   case scope { Scope(names, sites) -> case p {
-    syntax.Segment(_, _, inner, size, _) -> pattern(ctx, Scope(names, visit(ctx, scope, size)), inner, checked)
-    syntax.Constructor(_, "Bits$", args) -> patterns(ctx, scope, args, [])
+    syntax.Segment(_, _, inner, size, _) -> pattern(ctx, Scope(names, visit(ctx, scope, size)), inner, checked, alternative)
+    syntax.Constructor(_, "Bits$", args) -> patterns(ctx, scope, args, [], alternative)
     syntax.PName(at, name) -> {
       let ctor = case string.find(name, ".") { Ok(_) -> True _ -> headers.upper(name) }
       case ctor {
         True -> Scope(names, occurrence(ctx, names, sites, at, name, Read))
-        False -> bind(ctx, scope, at, name, case checked { core.Bind(_, t) -> t _ -> unknown() }, True)
+        False -> {
+          let t = case checked { core.Bind(_, ty) -> ty _ -> unknown() }
+          case alternative, dict.get(names, name), ctx {
+            True, Ok(id), Context(_, layout, _, _) -> Scope(names, [Site(id, spans.name(layout, at, name), Read, t, names), ..sites])
+            _, _, _ -> bind(ctx, scope, at, name, t, True)
+          }
+        }
       }
     }
     syntax.Constructor(_, "Alias$", args) -> {
       let fields = case checked { core.Alias(inner, alias) -> [inner, alias] _ -> [] }
-      patterns(ctx, scope, args, fields)
+      patterns(ctx, scope, args, fields, alternative)
     }
     syntax.Constructor(at, name, args) -> {
       let fields = case checked { core.Tag(_, xs) -> xs _ -> [] }
-      patterns(ctx, Scope(names, occurrence(ctx, names, sites, at, name, Read)), args, fields)
+      patterns(ctx, Scope(names, occurrence(ctx, names, sites, at, name, Read)), args, fields, alternative)
     }
     _ -> scope
   } }
 }
 
-fn patterns(ctx: Context, scope: Scope, args: List(syntax.Pattern), fields: List(core.Pat)) -> Scope {
+fn patterns(ctx: Context, scope: Scope, args: List(syntax.Pattern), fields: List(core.Pat), alternative: Bool) -> Scope {
   case args {
     [] -> scope
     [p, ..rest] -> case fields {
-      [x, ..tail] -> patterns(ctx, pattern(ctx, scope, p, x), rest, tail)
-      [] -> patterns(ctx, pattern(ctx, scope, p, core.Exact(0)), rest, [])
+      [x, ..tail] -> patterns(ctx, pattern(ctx, scope, p, x, alternative), rest, tail, alternative)
+      [] -> patterns(ctx, pattern(ctx, scope, p, core.Exact(0), alternative), rest, [], alternative)
     }
+  }
+}
+
+fn alt_arms(ctx: Context, scope: Scope, arms: List(syntax.Arm), checked: List(core.Arm)) -> #(Scope, List(syntax.Arm), List(core.Arm)) {
+  case arms {
+    [syntax.Arm(p, _, True), ..rest] -> {
+      let pat = case checked { [core.Arm(x, _), .._] -> x _ -> core.Exact(0) }
+      let tail = case checked { [_, ..xs] -> xs _ -> [] }
+      alt_arms(ctx, pattern(ctx, scope, p, pat, True), rest, tail)
+    }
+    _ -> #(scope, arms, checked)
   }
 }
 
@@ -199,8 +219,9 @@ fn branches(ctx: Context, names: Dict(String, String), sites: List(Site), arms: 
     [syntax.Arm(p, body, _), ..rest] -> {
       let pat = case checked { [core.Arm(x, _), .._] -> x _ -> core.Exact(0) }
       let tail = case checked { [_, ..xs] -> xs _ -> [] }
-      let next = pattern(ctx, Scope(names, sites), p, pat)
-      branches(ctx, names, visit(ctx, next, body), rest, tail)
+      let first = pattern(ctx, Scope(names, sites), p, pat, False)
+      let #(next, after, rem_checked) = alt_arms(ctx, first, rest, tail)
+      branches(ctx, names, visit(ctx, next, body), after, rem_checked)
     }
   }
 }
@@ -352,9 +373,14 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
     let ctx = Context(scope, layout, "", Typed(dict.new()))
     let zero = spans.Span(0, 0, 0, 0)
     let module = Site(string.append(owner, "."), zero, Definition(owner, 2, zero, comments, False), unknown(), dict.new())
-    let modules = list.fold(imports, [module], fn(acc, item) { case item { syntax.Import(at, path, _, _) ->
-      [Site(string.append(path, "."), spans.qualifier(layout, at, path), Read, unknown(), dict.new()), ..acc]
-    } })
+    let modules = list.fold(imports, [module], fn(acc, item) { case item { syntax.Import(at, path, _, members) -> {
+      let base = [Site(string.append(path, "."), spans.qualifier(layout, at, path), Read, unknown(), dict.new()), ..acc]
+      list.fold(members, base, fn(sites, member) { case member { syntax.Member(loc, is_type, name, _) -> {
+        let target = headers.qualify(path, name)
+        let id = case is_type { True -> string.append(":", target) False -> target }
+        [Site(id, spans.qualifier(layout, loc, name), Read, unknown(), dict.new()), ..sites]
+      } } })
+    } } })
     let types = list.fold(data, modules, fn(acc, d) { case d { syntax.Data(at, name, info, _, variants, alias) -> {
       let id = headers.qualify(owner, name)
       let ty = core.Con(id, [])
@@ -399,7 +425,7 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
         _ -> [site, ..acc]
       }
     } }) }
-    case layout { spans.Layout(_, _, _, folds) -> File(uri, owner, visible, folds) }
+    case layout { spans.Layout(rows, _, _, folds, shorthand) -> File(uri, owner, visible, folds, RenameIndex(rows, shorthand)) }
   } } }
 }
 
@@ -430,7 +456,7 @@ pub fn project(root: String, cache: editor.Cache, stdlib: List(syntax.Module), p
           case dict.get(prior, name) { Ok(_) -> acc _ -> [name, ..acc] }
         } })
         let dirty = editor.affected(modules, added)
-        list.fold_right(files, [], fn(acc, f) { case f { File(_, name, _, _) -> case string.starts_with(name, "c/") || set.contains(dirty, name) {
+        list.fold_right(files, [], fn(acc, f) { case f { File(_, name, _, _, _) -> case string.starts_with(name, "c/") || set.contains(dirty, name) {
           True -> acc False -> [f, ..acc]
         } } })
       }
@@ -443,11 +469,15 @@ pub fn project(root: String, cache: editor.Cache, stdlib: List(syntax.Module), p
     let col = syntax.column(at) - 1
     let span = spans.Span(row, col, row, col + string.byte_length(name))
     let site = Site(headers.qualify(owner, name), span, Definition(name, 12, span, "", False), unknown(), dict.new())
+    // Clang on Windows spells locations with backslashes, such as .\nested.h.
+    let file = case windows() { True -> string.replace(file, "\\", "/") False -> file }
     let target = case file { "/" <> _ -> file "./" <> rest -> path.join(root, rest) _ -> path.join(root, file) }
-    [File(editor_path.encode(target), owner, [site], []), ..acc]
+    [File(editor_path.encode(target), owner, [site], [], RenameIndex(dict.new(), dict.new())), ..acc]
   })
   Snapshot(root, docs, current, index, files)
 }
+
+fn windows() -> Bool { string.ends_with(process.host_target(), "-windows-msvc") }
 
 fn materialize(root: String, d: editor.Document, index: Result(check.Solved, String)) -> File {
   case d { editor.Document(name, text, m) -> {
@@ -462,7 +492,7 @@ fn materialize(root: String, d: editor.Document, index: Result(check.Solved, Str
 pub fn load(snapshot: Snapshot, owner: String) -> Snapshot {
   case snapshot { Snapshot(root, docs, current, index, files) -> case dict.get(current, owner) {
     Error(_) -> snapshot
-    Ok(d) -> case list.fold(files, False, fn(found, f) { case f { File(_, name, _, _) -> case found { True -> True False -> name == owner } } }) {
+    Ok(d) -> case list.fold(files, False, fn(found, f) { case f { File(_, name, _, _, _) -> case found { True -> True False -> name == owner } } }) {
       True -> snapshot
       False -> Snapshot(root, docs, current, index, [materialize(root, d, index), ..files])
     }
@@ -473,7 +503,7 @@ pub fn load(snapshot: Snapshot, owner: String) -> Snapshot {
 // Keep previously loaded files even when the next search has a different owner.
 pub fn search(snapshot: Snapshot, owner: String) -> Snapshot {
   case snapshot { Snapshot(root, docs, current, index, files) -> {
-    let ready = list.fold(files, set.new(), fn(acc, f) { case f { File(_, name, _, _) -> set.insert(acc, name) } })
+    let ready = list.fold(files, set.new(), fn(acc, f) { case f { File(_, name, _, _, _) -> set.insert(acc, name) } })
     let complete = list.fold(docs, files, fn(acc, d) { case d { editor.Document(_, _, syntax.Module(name, imports, _, _, _)) -> case set.contains(ready, name) {
       True -> acc
       False -> case case owner {

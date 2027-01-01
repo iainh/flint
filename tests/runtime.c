@@ -5,8 +5,10 @@
 #endif
 #include <assert.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/resource.h>
-#include <unistd.h>
+#endif
+#include "compat.h"
 
 #define TEXT(s) fl_literal(s, sizeof(s) - 1)
 
@@ -68,10 +70,13 @@ static void check_release(void) {
 static void check_lists(void) {
     // DESIGN §22: fl_drop threads pending work through dead boxes. A frame
     // per tail would overflow this stack long before reaching the last cell.
+    // The Windows main thread already has a fixed 1 MiB stack.
+#ifndef _WIN32
     struct rlimit stack;
     assert(getrlimit(RLIMIT_STACK, &stack) == 0);
     if (stack.rlim_cur > 256 * 1024) stack.rlim_cur = 256 * 1024;
     assert(setrlimit(RLIMIT_STACK, &stack) == 0);
+#endif
     Word list = fl_make(0, 0, 0, NULL);
     for (int i = 0; i < 1000000; i++)
         list = fl_make(1, 2, 2, (Word[]){i, list});

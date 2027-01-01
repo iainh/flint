@@ -1,6 +1,6 @@
 # Flint
 
-Flint runs on x86-64 and ARM64 Linux with glibc. On both architectures, development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the whole program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
+Flint runs on x86-64 and ARM64 Linux with glibc. On both architectures, development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the whole program with LLVM. The [Windows port](#bootstrap-flint-on-windows) uses the self-hosted compiler and Clang. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
 
 New to Flint? Follow [Writing Flint](WRITING_FLINT.md) to build a command-line program that converts minutes to hours and minutes.
 
@@ -18,6 +18,8 @@ flint run
 Expect `Hello, world!`. `flint check` checks the project without linking or writing build outputs. `flint run` builds and runs it. Use `flint clean` to remove generated outputs and `flint <command> --help` for command usage.
 
 Run `flint fmt` from the project root to format `.fl` files under `src/`. It keeps comments and string literals, uses two spaces per indentation level and prints each changed path. A syntax error stops the command before it writes any files. For CI, `flint fmt --check` lists files that need formatting and exits with status 1 without changing them. The compiler written in Flint supports `front --fmt` and `front --fmt --check`.
+
+Run `flint lint` to find likely mistakes that `flint check` accepts, such as ignoring a `Result`. Warnings exit with status 0. Use `flint lint --deny warnings` to fail CI on warnings. Run `flint lint --fix` to remove unused imports or `flint lint --warn missing_annotation --fix` to add inferred types as well. Both language servers offer the same fixes. See the [lint rules](LINT.md) for examples and `[lint]` settings in `flint.toml`.
 
 `flint new` requires a new directory. In an existing directory, run `flint init` or pass a path to `flint init`. It preserves existing sources and refuses to replace `flint.toml`. If both `src/main.fl` and `src/api.fl` exist, choose `--bin` or `--lib` explicitly. Both commands take the project name from the directory unless you pass `--name`. They ignore `build/` and initialize Git unless already inside a repository. Use `--vcs none` to skip Git or `--vcs git` to request a repository explicitly.
 
@@ -491,7 +493,7 @@ Declare type parameters after the type name: `pub type Tree(a) { Leaf(a) Branch(
 
 ## Compile a project with the compiler written in Flint
 
-The [compiler written in Flint](compiler/src/main.fl) is called `front`. The default `flint` command still uses Zig. You can use the same project commands with `front`, including `new`, `init`, `fmt`, `check`, `build`, `run`, `clean`, `watch`, `editor`, `lsp` and `interpret`. Native builds support task scopes, fallible task maps, C imports and exported libraries. `front build --lib --header` produces a static archive, a shared library and a C header.
+The [compiler written in Flint](compiler/src/main.fl) is called `front`. The default `flint` command still uses Zig. You can use the same project commands with `front`, including `new`, `init`, `fmt`, `check`, `lint`, `build`, `run`, `clean`, `watch`, `editor`, `lsp` and `interpret`. Native builds support task scopes, fallible task maps, C imports and exported libraries. `front build --lib --header` produces a static archive, a shared library and a C header.
 
 `front build` caches checked modules and individual LLVM functions under `build/.flint-cache`. `front build --release` reuses checked modules but optimizes the program as a whole. `front build --timings` reports the declarations checked and functions generated. They can differ because LLVM only needs reachable standard library bodies and calls runtime intrinsics directly. `front clean` and `flint clean` both recognize these cache files.
 
@@ -519,6 +521,43 @@ Run `compiler/build/front` from a project directory. The default is `--parallel`
 
 The parser reads tokens on demand from a snapshot of each file. It can reject a malformed declaration without scanning the rest of the file. Valid projects still need memory for their syntax trees. See [how Flint compares with Zig](bench/frontend.md).
 
+## Bootstrap Flint on Windows
+
+Flint's Windows port targets `x86_64-windows-msvc` on Windows 10 and 11 through `front` alone, installed as `flint.exe`. It needs no Zig: Windows builds use Clang, `lld-link`, `llvm-lib` and `llvm-nm` from [LLVM for Windows](https://github.com/llvm/llvm-project/releases), plus the Windows SDK from Visual Studio Build Tools. The [Windows workflow](.github/workflows/windows.yml) tests the native compiler and examples. See the [roadmap](ROADMAP.md#0220--run-flint-natively-on-windows-10-and-11) for outstanding release checks.
+
+Emit the compiler's LLVM on Linux with `(cd compiler && ./build/front --llvm) > front.ll`, then copy `front.ll` to a checkout on Windows. In PowerShell at the repository root, package the runtime and link stage 1:
+
+```powershell
+pwsh compiler/build-runtime.ps1
+New-Item -ItemType Directory -Force compiler/build | Out-Null
+clang --target=x86_64-pc-windows-msvc -O2 -fuse-ld=lld "-Wl,/OPT:REF" "-Wl,/STACK:8388608" -Wno-override-module front.ll build/front-runtime.lib -lbcrypt -lshell32 -o compiler/build/flint.exe
+cd compiler
+./build/flint.exe --build
+./build/front.exe --build
+Copy-Item build/front.exe build/flint.exe -Force
+$env:Path = "$PWD\build;$env:Path"
+cd ..
+flint --version
+```
+
+The two `--build` commands build stages 2 and 3 natively. Each stage’s `--llvm` output should match `front.ll` byte for byte. Keep `flint.exe` in `compiler/build` so it can find `src/` and the runtime archives. The `Path` change lasts for the current PowerShell session.
+
+`build` publishes `build/<name>.exe`, and `run` starts the program while holding the build lock. If a program is still running, Flint renames its locked executable to `.flint-old-*` and replaces it. `clean` removes these leftovers. `build --lib --header` produces `<name>.dll`, its import library `<name>.dll.lib` and a header, with no static archive. The DLL exports only the generated API.
+
+Build caches are off on Windows, so every build starts from source. Pass `CPPFLAGS` and `LDFLAGS` to locate C libraries, for example from vcpkg. Flint finds tools such as `pkg-config` by searching `PATH` for `.exe` files, so a `.bat` wrapper won't work. `examples/clock/build.ps1` replaces the Makefile, and `examples/lookup` uses Winsock2. Run `python tests/windows.py compiler/build/front.exe` for the project command checks. Add `--examples` to also run `directory`, `lookup`, `clock` and `tiles`. `python tests/bootstrap.py --windows compiler/build/front.exe` runs the conformance suite with the one native compiler.
+
+### Optional Windows LLVM helper
+
+For `flint-llvm.exe`, use the full [LLVM 20.1.8 Windows x64 SDK](https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/clang%2Bllvm-20.1.8-x86_64-pc-windows-msvc.tar.xz). Set `LLVM_ROOT` to the extracted directory containing `include`, `lib` and `bin`. From the repository root in PowerShell:
+
+```powershell
+clang++ -std=c++17 -O2 "-I$env:LLVM_ROOT/include" compiler/emit.cpp "$env:LLVM_ROOT/lib/LLVM-C.lib" -o compiler/build/flint-llvm.exe
+Copy-Item "$env:LLVM_ROOT/bin/LLVM-C.dll" compiler/build/ -Force
+python tests/llvm_emit.py compiler/build/flint-llvm.exe
+```
+
+Keep `LLVM-C.dll` beside the helper. The test compares the COFF object written to disk with the binary output from a pipe, then links and runs it. If the helper is absent or fails, Flint uses Clang.
+
 ## Validate the compiler
 
 The tests need Python 3, Clang, SQLite development files and GNU binutils (`ar`, `nm` and `objcopy`). The benchmark also needs GNU time at `/usr/bin/time`. Run these commands at the repository root:
@@ -534,7 +573,7 @@ python3 bench/incremental.py zig-out/bin/flint
 
 The Zig optimization setting controls the compiler itself. `--release` controls the program Flint builds.
 
-`zig build test` runs the [Gleam behaviour suite](tests/gleam.py) offline. Both Zig and the self-hosted stage 3 compiler must run all 19 focused examples and cover [61 portable tour behaviours](GLEAM_COMPATIBILITY.md). The suite runs 60 and checks one proven assertion failure at compile time. It reports the two foreign-only lessons separately.
+`zig build test` runs the [Gleam behaviour suite](tests/gleam.py) offline. Both Zig and the self-hosted stage 3 compiler must run all 19 focused examples and cover [61 portable tour behaviours](GLEAM_COMPATIBILITY.md). The suite runs 60 and checks one proven assertion failure at compile time. It reports the two foreign-only lessons separately. `zig build test-arm64` also runs the suite on static ARM64 release binaries. See the [0.20.0 compatibility matrix](GLEAM_COMPATIBILITY.md#0200-release-verification-matrix) for development and release results on both architectures.
 
 Pass `--gleam` to check the 19 original focused examples with Gleam 1.20.0. Use `--tour` with a separate tour checkout for a source-only audit. Only the test runner translates imports, and only `--annotate` supplies missing return types for comparisons with older compilers. Flint reads `.fl` files only.
 

@@ -1,4 +1,3 @@
-import actions
 import editor
 import flint/bytes
 import flint/dict
@@ -202,22 +201,63 @@ fn suggest(acc: List(String), prefix: Prefix, name: String, kind: Int, qualifier
   } }
 }
 
-fn complete(modules: List(syntax.Module), scope: headers.Scope, alias: String, prefix: Prefix, locals: List(String)) -> String {
+fn find_module(modules: List(syntax.Module), name: String) -> Result(syntax.Module, Nil) {
+  case modules {
+    [] -> Error(Nil)
+    [syntax.Module(owner, _, _, _, _) as m, ..rest] -> case owner == name { True -> Ok(m) False -> find_module(rest, name) }
+  }
+}
+
+fn complete_selective(modules: List(syntax.Module), imports_list: List(syntax.Import), prefix: Prefix, acc: List(String)) -> List(String) {
+  list.fold(imports_list, acc, fn(items, imp) { case imp { syntax.Import(_, target, _, selected) -> case find_module(modules, target) {
+    Error(_) -> items
+    Ok(syntax.Module(_, _, data, functions, _)) -> list.fold(selected, items, fn(out, item) { case item { syntax.Member(_, is_type, orig, local) ->
+      case is_type {
+        True -> list.fold(data, out, fn(a, d) { case d { syntax.Data(_, ty, syntax.TypeInfo(True, _, meta, _), _, _, _) ->
+          case ty == orig { True -> suggest(a, prefix, local, 7, "", meta.docs, "") False -> a }
+          _ -> a
+        } })
+        False -> {
+          let after_fns = list.fold(functions, out, fn(a, f) { case f { syntax.Function(_, fn_name, True, attrs, _, _, _) ->
+            case fn_name == orig { True -> suggest(a, prefix, local, 3, "", attrs.metadata.docs, "") False -> a }
+            _ -> a
+          } })
+          list.fold(data, after_fns, fn(a, d) { case d { syntax.Data(_, _, syntax.TypeInfo(True, False, _, _), _, variants, _) ->
+            list.fold(variants, a, fn(b, v) { case v { syntax.Variant(_, tag, _, _, vmeta) ->
+              case tag == orig { True -> suggest(b, prefix, local, 4, "", vmeta.docs, "") False -> b }
+            } })
+            _ -> a
+          } })
+        }
+      }
+    } })
+  } } })
+}
+
+fn complete(modules: List(syntax.Module), scope: headers.Scope, imports_list: List(syntax.Import), alias: String, prefix: Prefix, locals: List(String)) -> String {
   case scope { headers.Scope(owner, imports) -> {
     let start = case alias {
       "" -> {
         let names = list.fold(locals, [], fn(a, name) { suggest(a, prefix, name, 6, "", "", "") })
-        list.fold(["Ok", "Error", "True", "False", "Nil"], names, fn(a, name) { suggest(a, prefix, name, 4, "", "", "") })
+        let builtins = list.fold(["Ok", "Error", "True", "False", "Nil"], names, fn(a, name) { suggest(a, prefix, name, 4, "", "", "") })
+        complete_selective(modules, imports_list, prefix, builtins)
       }
       _ -> []
     }
+    let mod_aliases = list.fold(imports_list, dict.new(), fn(acc, imp) { case imp { syntax.Import(_, target, mod_alias, _) ->
+      dict.insert(acc, target, mod_alias)
+    } })
     let items = list.fold(modules, start, fn(acc, m) { case m {
       syntax.Module("flint/builtin", _, _, _, _) -> acc
       syntax.Module(target, _, _, _, mdocs) -> {
         let local = target == owner
-        let short = case dict.get(imports, alias) { Ok(id) -> case id == target { True -> alias False -> path.basename(target) } _ -> path.basename(target) }
+        let short = case alias {
+          "" -> case dict.get(mod_aliases, target) { Ok(a) -> a _ -> path.basename(target) }
+          _ -> case dict.get(imports, alias) { Ok(id) -> case id == target { True -> alias False -> path.basename(target) } _ -> path.basename(target) }
+        }
+        let discarded = short == "_"
         let imported = dict.get(imports, short)
-        let available = case local { True -> True False -> case imported { Ok(id) -> id == target _ -> True } }
+        let available = case local { True -> True False -> case discarded { True -> False False -> case imported { Ok(id) -> id == target _ -> True } } }
         let include = case alias { "" -> available _ -> case local { True -> False False -> case short == alias { True -> available False -> False } } }
         case include {
           False -> acc
@@ -268,7 +308,7 @@ fn repair(owner: String, before: String, prefix: String, stack: List(Frame), mar
 pub fn answer(file: String, text: String, cache: editor.Cache, stdlib: List(syntax.Module), position: json.Value, signature_help: Bool) -> String {
   let line = lsp_query.number(json.get(position, "line"))
   let col = lsp_query.number(json.get(position, "character"))
-  let end = actions.offset(text, line, col)
+  let end = spans.offset(text, line, col)
   case string.byte_slice(text, 0, end) {
     Error(_) -> "null"
     Ok(before) -> {
@@ -302,14 +342,14 @@ pub fn answer(file: String, text: String, cache: editor.Cache, stdlib: List(synt
                   case import_path(previous, prefix) {
                   Ok(part) -> paths(modules, owner, Prefix(part, spans.Span(line, col - string.byte_length(part), line, stop)))
                   Error(_) -> case previous {
-                    [".", alias, .._] -> complete(modules, scope, alias, range, [])
+                    [".", alias, .._] -> complete(modules, scope, imports, alias, range, [])
                     _ -> {
                       let marker = "__flint_cursor"
                       let repaired = repair(owner, before, prefix, stack, marker)
                       let locals = case repaired { syntax.Module(_, _, _, fs, _) -> case list.reverse(fs) {
                         [f, .._] -> navigation.locals(f, marker) _ -> []
                       } }
-                      complete(modules, scope, "", range, locals)
+                      complete(modules, scope, imports, "", range, locals)
                     }
                   }
                   }

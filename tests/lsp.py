@@ -3,14 +3,16 @@
 import json
 import os
 from pathlib import Path
-import select
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 
 def token(text, name, occurrence=0):
@@ -22,6 +24,16 @@ def token(text, name, occurrence=0):
     column = len(prefix.encode('utf-16-le')) // 2
     return {'start': {'line': line, 'character': column},
             'end': {'line': line, 'character': column + len(name)}}
+
+
+def uri_path(uri):
+    # url2pathname maps file:///D:/x to D:\x on Windows and unquotes.
+    return Path(url2pathname(urlsplit(uri).path))
+
+
+def pipe_buf(fd):
+    # Windows has no fpathconf. Python creates pipes with a 4 KiB buffer.
+    return os.fpathconf(fd, 'PC_PIPE_BUF') if hasattr(os, 'fpathconf') else 4096
 
 
 def contains(span, position):
@@ -51,6 +63,10 @@ class LanguageServer(unittest.TestCase):
         self.addCleanup(self.server.wait, timeout=10)
         self.addCleanup(self.server.kill)
         self.buffer = b''
+        # select() only accepts sockets on Windows. A reader thread works on
+        # both; it queues b'' at EOF.
+        self.chunks = queue.Queue()
+        threading.Thread(target=self.read, daemon=True).start()
         self.send('initialize', {'processId': None, 'rootUri': self.root.as_uri(),
                                  'capabilities': {
                                      'general': {'positionEncodings': ['utf-16']},
@@ -87,6 +103,17 @@ class LanguageServer(unittest.TestCase):
         self.assertFalse((self.project / 'build').exists())
         self.assertFalse((self.root / 'build').exists())
 
+    def read(self):
+        stdout = self.server.stdout
+        while True:
+            try:
+                chunk = stdout.read1(65536)
+            except (OSError, ValueError):
+                chunk = b''
+            self.chunks.put(chunk)
+            if not chunk:
+                return
+
     def frame(self, method, params, request_id=None):
         message = {'jsonrpc': '2.0', 'method': method, 'params': params}
         if request_id is not None:
@@ -113,9 +140,10 @@ class LanguageServer(unittest.TestCase):
                     self.assertEqual(last['jsonrpc'], '2.0')
                     yield last
                     continue
-            if not select.select([self.server.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+            try:
+                chunk = self.chunks.get(timeout=max(0, deadline - time.monotonic()))
+            except queue.Empty:
                 break
-            chunk = os.read(self.server.stdout.fileno(), 65536)
             self.assertTrue(chunk, f'EOF waiting for {expected}; last message: {last}')
             self.buffer += chunk
         self.fail(f'timed out waiting for {expected}; last message: {last}')
@@ -789,7 +817,7 @@ class LanguageServer(unittest.TestCase):
         self.assertTrue(target.scheme, uri)
         self.assertNotEqual(uri, main.as_uri())
         if target.scheme == 'file':
-            text = Path(unquote(target.path)).read_text()
+            text = uri_path(uri).read_text()
         else:
             self.assertIn('string', unquote(uri))
             text = (Path(__file__).resolve().parents[1] / 'src/string.fl').read_text()
@@ -838,8 +866,8 @@ class LanguageServer(unittest.TestCase):
         ]:
             with self.subTest(definition=word):
                 uri, span = self.definition(main, token(source, word))
-                target = Path(unquote(urlsplit(uri).path))
-                self.assertTrue(str(target).endswith(suffix), uri)
+                target = uri_path(uri)
+                self.assertTrue(target.as_posix().endswith(suffix), uri)
                 self.assertTrue(target.is_file(), target)
                 text = target.read_text()
                 decl = token(text, decl_prefix)
@@ -896,13 +924,14 @@ class LanguageServer(unittest.TestCase):
         defn = self.request('textDocument/definition', textDocument=doc, position=order_pos)
         self.assertIsNotNone(defn)
         item = defn[0] if isinstance(defn, list) else defn
-        target = Path(unquote(urlsplit(item.get('uri', item.get('targetUri'))).path))
-        self.assertTrue(str(target).endswith('order.fl'), item)
+        target = uri_path(item.get('uri', item.get('targetUri')))
+        self.assertTrue(target.as_posix().endswith('order.fl'), item)
         self.assertTrue(target.is_file(), target)
 
     def test_c_definition(self):
-        # Only this test allows the importer to invoke Clang.
-        (self.root / 'clang').symlink_to(shutil.which('clang'))
+        # Only this test allows the importer to invoke Clang. Windows searches
+        # PATH for clang.exe.
+        (self.root / ('clang.exe' if os.name == 'nt' else 'clang')).symlink_to(shutil.which('clang'))
         (self.project / 'flint.toml').write_text('name="probe"\n[c.lib]\nheaders=["api.h"]\n')
         (self.project / 'api.h').write_text('#include "nested.h"\n')
         header = self.project / 'nested.h'
@@ -927,7 +956,7 @@ class LanguageServer(unittest.TestCase):
             'textDocument': {'uri': uri, 'version': 2},
             'contentChanges': [{'text': 'pub fn main() -> Int { 42 }'}]})
         fd = self.server.stdin.fileno()
-        self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+        self.assertLessEqual(len(data), pipe_buf(fd))
         self.assertEqual(os.write(fd, data), len(data))
         report = next(self.messages('replacement'))['params']
         self.assertEqual((report['uri'], report['version'], report['diagnostics']), (uri, 2, []))
@@ -949,7 +978,7 @@ class LanguageServer(unittest.TestCase):
         def burst(data):
             # One atomic write queues every frame before the first check.
             fd = self.server.stdin.fileno()
-            self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+            self.assertLessEqual(len(data), pipe_buf(fd))
             self.assertEqual(os.write(fd, data), len(data))
 
         def report(path, version, error=False):
@@ -994,7 +1023,7 @@ class LanguageServer(unittest.TestCase):
             'textDocument': {'uri': main.as_uri(), 'version': 2},
             'contentChanges': [{'text': good}]}) + b'Content-Le'
         fd = self.server.stdin.fileno()
-        self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+        self.assertLessEqual(len(data), pipe_buf(fd))
         self.assertEqual(os.write(fd, data), len(data))
         self.diagnostics(main, 2)
         self.server.stdin.close()
@@ -1149,10 +1178,193 @@ class LanguageServer(unittest.TestCase):
 
         # Removing the call must also retire its worker-transfer check.
         changed = good.replace('Box(Int)', 'Box(fn(Int) -> Int)')
-        self.change(main, 6, changed.replace('workers.run(Box(1))', 'Nil'))
+        self.change(main, 6, changed.replace('workers.run(Box(1))', 'Nil').replace('import workers\n', ''))
         self.diagnostics(main, 6)
         self.change(main, 7, changed.replace('Box(1)', 'Box(id)'))
         self.diagnostics(dep, None, 'shareable')
+
+    def lint_report(self, path, version):
+        for message in self.messages(f'{path.name} v{version} lint'):
+            if message.get('method') != 'textDocument/publishDiagnostics':
+                continue
+            report = message['params']
+            if report['uri'] == path.as_uri() and report.get('version') == version:
+                return report['diagnostics']
+
+    def test_lint_fixes(self):
+        main = self.src / 'main.fl'
+        source = ('import flint/string\nimport flint/int\n\n'
+                  'fn add(x, y) { x + y }\n\nfn same(x) { x }\n\nfn wrap(s) { [s] }\n\n'
+                  'pub fn main() -> Int {\n  let _ = wrap("🙂")\n  add(int.absolute_value(1), same(2))\n}\n')
+        # The CLI fix on a saved copy is the reference for every editor edit.
+        main.write_text(source)
+        copy = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, copy)
+        shutil.copytree(self.project, copy, dirs_exist_ok=True)
+        subprocess.run([FLINT, 'lint', '--fix'], cwd=copy, check=True, capture_output=True)
+        default_fixed = (copy / 'src/main.fl').read_text()
+        (copy / 'src/main.fl').write_text(source)
+        subprocess.run([FLINT, 'lint', '--warn', 'missing_annotation', '--fix'], cwd=copy, check=True, capture_output=True)
+        expected = (copy / 'src/main.fl').read_text()
+        self.assertNotEqual(default_fixed, expected)
+        self.assertNotEqual(expected, source)
+        # A didChange queued behind didOpen cancels the first check: its
+        # findings and fixes for the older text must never appear.
+        older = 'import flint/list\n' + source.replace('fn same(x) { x }', 'fn same(z: Int) -> Int { z }')
+        data = self.frame('textDocument/didOpen', {'textDocument': {
+            'uri': main.as_uri(), 'languageId': 'flint', 'version': 1, 'text': older}})
+        data += self.frame('textDocument/didChange', {
+            'textDocument': {'uri': main.as_uri(), 'version': 2}, 'contentChanges': [{'text': source}]})
+        fd = self.server.stdin.fileno()
+        self.assertLessEqual(len(data), pipe_buf(fd))
+        self.assertEqual(os.write(fd, data), len(data))
+        for message in self.messages('main v2 lint'):
+            params = message.get('params', {})
+            if message.get('method') != 'textDocument/publishDiagnostics' or params['uri'] != main.as_uri():
+                continue
+            self.assertEqual(params['version'], 2, message)
+            self.assertEqual([(d['code'], d['range']['start']['line']) for d in params['diagnostics']], [('unused_import', 0)])
+            break
+
+        def at(text, needle, skip=0):
+            i = text.index(needle) + skip
+            line = text.count('\n', 0, i)
+            column = len(text[text.rfind('\n', 0, i) + 1:i].encode('utf-16-le')) // 2
+            return {'line': line, 'character': column}
+
+        def actions(kind, start, end=None):
+            result = self.request('textDocument/codeAction', textDocument={'uri': main.as_uri()},
+                                  range={'start': start, 'end': end or start}, context={'diagnostics': [], 'only': [kind]})
+            out = {}
+            for action in result:
+                edit = action['edit']
+                # Clients that support versioned edits refuse stale ones.
+                self.assertEqual(edit['documentChanges'][0]['textDocument'], {'uri': main.as_uri(), 'version': 2})
+                self.assertEqual(edit['documentChanges'][0]['edits'], edit['changes'][main.as_uri()])
+                out[action['title']] = edit['changes'][main.as_uri()]
+            return out
+
+        removal = actions('quickfix', at(source, 'flint/string'))
+        self.assertEqual(list(removal), ['Remove unused import flint/string'])
+        self.assertEqual(actions('quickfix', at(source, 'flint/int')), {})
+        edits = list(removal['Remove unused import flint/string'])
+        for needle, skip in [('add(x', 0), ('add(x', 4), ('x, y', 3), ('same(x', 5), ('same(x', 0), ('wrap(s', 5), ('wrap(s', 2)]:
+            found = actions('refactor.rewrite', at(source, needle, skip))
+            edits += found['Add inferred type annotation']
+        # Every edit is disjoint; applying them all matches `lint --fix`.
+        def offset(p):
+            lines = source.split('\n')
+            prefix = '\n'.join(lines[:p['line']]) + ('\n' if p['line'] else '')
+            units = lines[p['line']].encode('utf-16-le')[:2 * p['character']].decode('utf-16-le')
+            return len(prefix) + len(units)
+        def apply(edits):
+            unique = {(offset(e['range']['start']), offset(e['range']['end']), e['newText']) for e in edits}
+            out = source
+            for start, end, text in sorted(unique, reverse=True):
+                out = out[:start] + text + out[end:]
+            return out
+        fixed = apply(edits)
+        self.assertEqual(fixed, expected)
+
+        # Fix all applies what the policy enables, as `lint --fix` does.
+        def fix_all(kind='source.fixAll'):
+            result = self.request('textDocument/codeAction', textDocument={'uri': main.as_uri()},
+                                  range={'start': at(source, 'fn add'), 'end': at(source, 'fn add')},
+                                  context={'diagnostics': [], 'only': [kind]})
+            self.assertEqual([(a['title'], a['kind']) for a in result], [('Apply safe lint fixes', 'source.fixAll.flint')])
+            edit = result[0]['edit']
+            self.assertEqual(edit['documentChanges'][0]['textDocument']['version'], 2)
+            return apply(edit['changes'][main.as_uri()])
+        self.assertIn('source.fixAll.flint', self.caps['codeActionProvider']['codeActionKinds'])
+        self.assertEqual(fix_all(), default_fixed)
+        manifest = self.project / 'flint.toml'
+        self.open(manifest, 1, 'name = "probe"\n[lint]\nmissing_annotation = "warn"\n')
+        self.assertIn('missing_annotation', [d['code'] for d in self.lint_report(main, 2)])
+        self.assertEqual(fix_all('source.fixAll.flint'), expected)
+        self.send('textDocument/didClose', {'textDocument': {'uri': manifest.as_uri()}})
+        self.assertNotIn('missing_annotation', [d['code'] for d in self.lint_report(main, 2)])
+        self.assertEqual(fix_all(), default_fixed)
+        # A second pass finds nothing to fix.
+        self.change(main, 3, fixed)
+        self.assertEqual(self.lint_report(main, 3), [])
+        self.assertEqual(actions('refactor.rewrite', at(fixed, 'add')), {})
+        self.assertEqual(actions('quickfix', {'line': 0, 'character': 0}, {'line': 20, 'character': 0}), {})
+        # After a type error, syntax rules still report and fix; typed ones wait.
+        broken = 'import flint/list\n' + fixed.replace('same(2))', 'same(2)) + True')
+        self.change(main, 4, broken)
+        report = self.lint_report(main, 4)
+        self.assertEqual([(d.get('source'), d['code']) for d in report][1:], [('flint lint', 'unused_import')])
+        self.assertEqual(report[0]['severity'], 1)
+        found = self.request('textDocument/codeAction', textDocument={'uri': main.as_uri()},
+                           range={'start': at(broken, 'flint/list'), 'end': at(broken, 'flint/list')},
+                           context={'diagnostics': [], 'only': ['quickfix']})
+        self.assertEqual([a['title'] for a in found], ['Remove unused import flint/list'])
+        self.assertEqual(found[0]['edit']['documentChanges'][0]['textDocument']['version'], 4)
+        # Like the CLI, wait for imports to resolve before suggesting removals.
+        self.change(main, 5, 'import unknown_module\n' + fixed)
+        report = self.lint_report(main, 5)
+        self.assertEqual([d['severity'] for d in report], [1], report)
+        self.assertIn('unknown_module', report[0]['message'])
+        self.change(main, 6, 'import flint/list\n' + fixed)
+        self.assertEqual([d['code'] for d in self.lint_report(main, 6)], ['unused_import'])
+
+    def test_lint_diagnostics(self):
+        main = self.src / 'main.fl'
+        dep = self.src / 'helper.fl'
+        manifest = self.project / 'flint.toml'
+        dep.write_text('pub fn value() -> Int { 1 }\n')
+        other = self.src / 'other.fl'
+        other.write_text('fn noisy() -> Result(Int, Nil) { Ok(1) }\npub fn run() -> Int {\n  noisy()\n  1\n}\n')
+        source = ('import flint/string\nimport helper\n'
+                  'fn parse(s: String) -> Result(Int, Nil) { Ok(1) }\n'
+                  'pub fn main() -> Int { let s = "🙂é" parse(s) helper.value() }\n')
+        self.open(main, 1, source)
+        items = self.lint_report(main, 1)
+        self.assertEqual([(d['code'], d['severity'], d['source']) for d in items],
+                         [('unused_import', 2, 'flint lint'), ('discarded_result', 2, 'flint lint')])
+        self.assertEqual(items[0]['range'], {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 19}})
+        # Columns count UTF-16 code units: the emoji takes two.
+        start = len('pub fn main() -> Int { let s = "') + 2 + 1 + len('" ')
+        self.assertEqual(items[1]['range'], {'start': {'line': 3, 'character': start},
+                                             'end': {'line': 3, 'character': start + len('parse(s)')}})
+        self.assertIn('Ok(value)', items[1]['message'])
+        # Unsaved edits clear the warning. A superseded revision never
+        # publishes after the newer one, and unchanged modules keep theirs.
+        fixed = source.replace('import flint/string\n', '').replace('parse(s) ', 'let _ = parse(s) ')
+        self.change(main, 2, source.replace('parse(s) ', ''))
+        self.change(main, 3, fixed)
+        self.assertEqual(self.lint_report(main, 3), [])
+        self.send('textDocument/hover', {'textDocument': {'uri': main.as_uri()}, 'position': {'line': 0, 'character': 0}}, 9)
+        for message in self.messages('hover after v3'):
+            if message.get('id') == 9:
+                break
+            params = message.get('params', {})
+            if message.get('method') == 'textDocument/publishDiagnostics' and params['uri'] == main.as_uri():
+                self.assertEqual(params.get('version'), 3, message)
+            if message.get('method') == 'textDocument/publishDiagnostics' and params['uri'] == other.as_uri():
+                self.assertEqual([d['code'] for d in params['diagnostics']], ['discarded_result'])
+        self.assertFalse(main.exists())
+        # A dependency's unsaved signature change affects its callers.
+        self.open(dep, 1, 'pub fn value() -> Result(Int, Nil) { Ok(1) }\n')
+        caller = fixed.replace('helper.value() }', 'helper.value()\n  0 }')
+        self.change(main, 4, caller)
+        self.assertEqual([d['code'] for d in self.lint_report(main, 4)], ['discarded_result'])
+        # Cached findings for an unchanged caller follow its dependency both ways.
+        for version, signature, codes in [(2, 'pub fn value() -> Int { 1 }\n', []),
+                                          (3, 'pub fn value() -> Result(Int, Nil) { Ok(1) }\n', ['discarded_result'])]:
+            self.change(dep, version, signature)
+            self.assertEqual([d['code'] for d in self.lint_report(main, 4)], codes, version)
+        # Manifest changes take effect without saving, including denial.
+        self.open(manifest, 1, 'name = "probe"\n[lint]\ncorrectness = "deny"\n')
+        self.change(main, 5, caller)
+        self.assertEqual([(d['code'], d['severity']) for d in self.lint_report(main, 5)], [('discarded_result', 1)])
+        self.change(manifest, 2, 'name = "probe"\n[lint]\ncorrectness = "loud"\n')
+        self.assertEqual([d['message'] for d in self.lint_report(manifest, 2)][0].split('\n')[0],
+                         "invalid lint level 'loud' for 'correctness'")
+        self.send('textDocument/didClose', {'textDocument': {'uri': manifest.as_uri()}})
+        self.change(main, 6, caller.replace('helper.value()\n', 'let _ = helper.value()\n'))
+        self.assertEqual(self.lint_report(main, 6), [])
+        self.assertEqual(manifest.read_text(), 'name = "probe"\n')
 
     def test_resident_result_types(self):
         main = self.src / 'main.fl'
@@ -1253,6 +1465,86 @@ class LanguageServer(unittest.TestCase):
         self.diagnostics(main, 2)
         self.assertFalse(main.exists())
         self.assertEqual(manifest.read_text(), 'name = "probe"\n')
+
+    def test_aliases_labels_and_patterns(self):
+        dep = self.src / 'dep.fl'
+        dep_src = (
+            'pub type Cents = Int\n'
+            'pub type Box { Box(value: Cents, tag: String) Empty }\n'
+            'pub fn add_fee(amount base: Cents, fee extra: Cents) -> Cents { base + extra }\n'
+        )
+        dep.write_text(dep_src)
+        main = self.src / 'main.fl'
+        main_src = (
+            'import dep.{type Cents as Money, type Box as Crate, Box as MakeBox, add_fee as with_fee} as d\n'
+            'pub fn work(item: Crate, limit: Money) -> Int {\n'
+            '  let amount = 10\n'
+            '  let fee = 2\n'
+            '  let total = with_fee(amount: // keep this comment\n'
+            '    , fee: fee)\n'
+            '  let updated = case item {\n'
+            '    MakeBox(value: v, tag:) as whole if v > limit -> {\n'
+            '      let copy = d.Box(..whole, value: v + total)\n'
+            '      copy.value\n'
+            '    }\n'
+            '    MakeBox(value: v, ..) -> v\n'
+            '    d.Empty -> 0\n'
+            '  }\n'
+            '  let #(left, right) = #(updated, total)\n'
+            '  let bits = case <<4:8, 1, 2, 3, 4>> {\n'
+            '    <<len:8, _body:bytes-size(len)>> -> len\n'
+            '    _ -> 0\n'
+            '  }\n'
+            '  left + right + bits\n'
+            '}\n'
+            'pub fn alt(x: Result(Int, Int)) -> Int {\n'
+            '  case x {\n'
+            '    Ok(item) | Error(item) -> item + 1\n'
+            '  }\n'
+            '}\n'
+            'pub fn main() -> Int { alt(Ok(1)) }\n'
+        )
+        self.open(main, 1, main_src)
+        self.diagnostics(main, 1)
+        self.open(dep, 1, dep_src)
+        self.diagnostics(dep, 1)
+
+        # Navigation and completion across module and selective aliases.
+        self.assertEqual(self.definition(main, token(main_src, 'Money', 1)), (dep.as_uri(), token(dep_src, 'Cents')))
+        self.assertEqual(self.definition(main, token(main_src, 'with_fee', 1)), (dep.as_uri(), token(dep_src, 'add_fee')))
+        self.assertEqual(self.definition(main, token(main_src, 'MakeBox', 1)), (dep.as_uri(), token(dep_src, 'Box', 1)))
+        items = {item['label'] for item in self.request(
+            'textDocument/completion', textDocument={'uri': main.as_uri()}, position=token(main_src, 'with_fee', 1)['start'])}
+        self.assertTrue({'Money', 'Crate', 'MakeBox', 'with_fee', 'd'}.issubset(items), items)
+
+        # Renaming a selectively aliased function updates the import list only.
+        self.assertIsNone(self.at('prepareRename', main, token(main_src, 'with_fee', 1)))
+        renamed_fn = self.at('rename', dep, token(dep_src, 'add_fee'), newName='plus_fee')['changes']
+        self.assertEqual(renamed_fn[dep.as_uri()], [{'range': token(dep_src, 'add_fee'), 'newText': 'plus_fee'}])
+        self.assertEqual(renamed_fn[main.as_uri()], [{'range': token(main_src, 'add_fee'), 'newText': 'plus_fee'}])
+
+        # Renaming locals used in shorthand calls or patterns expands the label.
+        amt_edits = self.at('rename', main, token(main_src, 'amount', 0), newName='base_amt')['changes'][main.as_uri()]
+        amt_end = token(main_src, 'amount:')['end']
+        self.assertIn({'range': {'start': amt_end, 'end': amt_end}, 'newText': ' base_amt'}, amt_edits)
+        tag_edits = self.at('rename', main, token(main_src, 'tag', 0), newName='label_val')['changes'][main.as_uri()]
+        tag_end = token(main_src, 'tag:')['end']
+        self.assertEqual(tag_edits, [{'range': {'start': tag_end, 'end': tag_end}, 'newText': ' label_val'}])
+
+        # Alternative patterns share one binding across branches and body.
+        alt_sites = [token(main_src, 'item', i) for i in (2, 3, 4)]
+        alt_edits = self.at('rename', main, alt_sites[0], newName='num')['changes'][main.as_uri()]
+        self.assertCountEqual(alt_edits, [{'range': span, 'newText': 'num'} for span in alt_sites])
+        alt_refs = self.at('references', main, alt_sites[2], context={'includeDeclaration': True})
+        self.assertCountEqual([r['range'] for r in alt_refs], alt_sites)
+
+        # Bit-array length binding and record-update constructor hover.
+        len_sites = [token(main_src, 'len', i) for i in (0, 1, 2)]
+        len_edits = self.at('rename', main, len_sites[0], newName='size_n')['changes'][main.as_uri()]
+        self.assertCountEqual(len_edits, [{'range': span, 'newText': 'size_n'} for span in len_sites])
+        box_hover = self.at('hover', main, token(main_src, 'Box', 4))
+        self.assertIn('Box', box_hover['contents']['value'])
+        self.assertNotIn('String', box_hover['contents']['value'].split('(')[0])
 
     def test_library(self):
         api = self.src / 'api.fl'

@@ -138,7 +138,8 @@ static Word launch(Word program, Word args, int replace) {
             err = errno;
         } else err = execute(argv, streams, &status);
         if (err) {
-            error = strerror(err);
+            // Callers match a stable name for a missing program (process_win.c).
+            error = err == ENOENT ? "FileNotFound" : strerror(err);
             // A C host can select a locale with non-UTF-8 diagnostics.
             if (!fl_valid_utf8((const unsigned char *)error, strlen(error)))
                 error = "subprocess error";
@@ -178,6 +179,15 @@ Word fl_process_host_target(void) {
     const char target[] = "x86_64-linux-gnu";
 #endif
     return fl_literal(target, sizeof target - 1);
+}
+
+Word fl_process_env(Word name) {
+    // getenv(3) never matches a name containing '='. Reject NUL explicitly.
+    const char *value = memchr(fl_bytes(name), 0, fl_length(name)) ? NULL : getenv(fl_bytes(name));
+    fl_drop(name);
+    if (!value || !fl_valid_utf8((const unsigned char *)value, strlen(value))) return fl_make(1, 1, 0, (Word[]){0});
+    Word text = fl_literal(value, strlen(value));
+    return fl_make(0, 1, 1, &text);
 }
 
 Word fl_process_stderr_color(void) {

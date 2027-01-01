@@ -1,10 +1,16 @@
 #include "rt.h"
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
 #include <unistd.h>
+#endif
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #elif defined(__aarch64__) && defined(__ARM_NEON)
@@ -37,6 +43,34 @@ static int short_read(Word wait) {
     return !wait && (error == EAGAIN || error == EWOULDBLOCK) ? BLOCKED : FAILED;
 }
 
+#ifdef _WIN32
+#ifdef __MINGW32__
+// UCRT exports this from ucrtbase.dll. MinGW headers omit the declaration.
+__declspec(dllimport) errno_t __cdecl _get_stream_buffer_pointers(FILE *, char ***, char ***, int **);
+#endif
+
+// Windows has no O_NONBLOCK for anonymous pipes. Count bytes stdio already
+// buffered, then bytes waiting in the pipe, so a read of at most that many
+// never blocks. Disk files never block. A console reports nothing ready.
+static uint64_t ready(void) {
+    char **base, **next;
+    int *count;
+    if (!_get_stream_buffer_pointers(stdin, &base, &next, &count) && count && *count > 0) return (uint64_t)*count;
+    HANDLE in = (HANDLE)_get_osfhandle(_fileno(stdin));
+    if (in == INVALID_HANDLE_VALUE) return 0;
+    switch (GetFileType(in)) {
+    case FILE_TYPE_DISK: return UINT64_MAX;
+    case FILE_TYPE_PIPE: {
+        DWORD available = 0;
+        // A closed writer fails the peek. Report one byte so the read sees EOF.
+        if (!PeekNamedPipe(in, NULL, 0, NULL, &available, NULL)) return GetLastError() == ERROR_BROKEN_PIPE;
+        return available;
+    }
+    default: return 0;
+    }
+}
+#endif
+
 // A power of two, as in fl_writer_write. Polls that add a few bytes each
 // then keep one allocation instead of copying the whole prefix every time.
 static uint64_t room(uint64_t len, Word limit) {
@@ -50,14 +84,23 @@ Word fl_bytes_read_stdin_part(Word prefix, Word limit, Word line, Word wait) {
     if (limit == fl_length(prefix)) return ok_owned(prefix);
     // poll alone misses bytes already buffered by stdio. Drain those too,
     // restoring blocking mode before returning to the caller.
+#ifdef _WIN32
+    uint64_t available = wait ? UINT64_MAX : ready();
+#else
     int flags = 0;
     if (!wait) {
         flags = fcntl(STDIN_FILENO, F_GETFL);
         if (flags < 0 || fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) < 0) return invalid(prefix);
     }
+#endif
     // Take the first byte before touching prefix, so a poll that finds
     // nothing returns it unchanged without allocating.
-    int status = MORE, c;
+    int status = MORE, c = EOF;
+#ifdef _WIN32
+    if (!available) status = BLOCKED;
+    else if (available != UINT64_MAX) available--;
+    if (status == MORE)
+#endif
     do {
         errno = 0;
         c = getc(stdin);
@@ -77,18 +120,33 @@ Word fl_bytes_read_stdin_part(Word prefix, Word limit, Word line, Word wait) {
             break;
         }
         errno = 0;
+#ifdef _WIN32
+        if (!available && !(available = ready())) {
+            status = BLOCKED;
+            break;
+        }
+#endif
         if (line) {
+#ifdef _WIN32
+            if (available != UINT64_MAX) available--;
+#endif
             c = getc(stdin);
             if (c != EOF) buffer.data[buffer.len++] = (char)c;
             else status = short_read(wait);
         } else {
             size_t want = buffer.cap - buffer.len;
+#ifdef _WIN32
+            if (want > available) want = (size_t)available;
+            if (available != UINT64_MAX) available -= want;
+#endif
             size_t n = fread(buffer.data + buffer.len, 1, want, stdin);
             buffer.len += n;
             if (n < want) status = short_read(wait);
         }
     }
+#ifndef _WIN32
     if (!wait && fcntl(STDIN_FILENO, F_SETFL, flags) < 0) status = FAILED;
+#endif
     if (status == FAILED) {
         free(buffer.storage);
         if (prefix) fl_drop(prefix);

@@ -4,18 +4,14 @@
 #include "../src/rt.h"
 #undef NDEBUG
 #include <assert.h>
-#include <pthread.h>
 #include <stdlib.h>
-#include <unistd.h>
+#include "compat.h"
 
 static FlHost *a, *b;
 static FlContext *nine, *seventeen, *worker;
-static pthread_barrier_t gate;
+static compat_barrier gate;
 
-static void meet(void) {
-    int rc = pthread_barrier_wait(&gate);
-    assert(rc == 0 || rc == PTHREAD_BARRIER_SERIAL_THREAD);
-}
+static void meet(void) { compat_barrier_wait(&gate); }
 
 static Word make(Word n) { return fl_make(0, 1, 0, &n); }
 static Word forbidden(Word n) { (void)n; abort(); }
@@ -41,15 +37,15 @@ static Word hold(Word box) {
     return hour(box);
 }
 
-static void *run(void *unused) {
-    (void)unused;
+static PAL_THREAD_FN(run) {
+    (void)arg;
     Word out = -1;
     assert(fl_host_call(a, nine, &out, forbidden) == 4 && out == -1);
     assert(fl_host_drop(a, nine) == 4);
     assert(fl_host_create(a, 23, &worker, make) == 0);
     assert(fl_host_call(a, worker, &out, hold) == 0 && out == 23);
     assert(fl_host_drop(a, worker) == 0);
-    return NULL;
+    return PAL_THREAD_RETURN;
 }
 
 static Word nested(Word box) {
@@ -64,8 +60,8 @@ static Word nested(Word box) {
     return hour(box);
 }
 
-static void *delayed_adapter(void *unused) {
-    (void)unused;
+static PAL_THREAD_FN(delayed_adapter) {
+    (void)arg;
     FlContext *ctx;
     assert(fl_host_create(a, 7, &ctx, make) == 0);
     // ROADMAP 0.9: pause after foreign dispatch, before runtime admission.
@@ -74,7 +70,7 @@ static void *delayed_adapter(void *unused) {
     Word out = -1;
     assert(fl_host_call(a, ctx, &out, forbidden) == 2 && out == -1);
     assert(fl_host_drop(a, ctx) == 0);
-    return NULL;
+    return PAL_THREAD_RETURN;
 }
 
 static Word shutdown(Word n) {
@@ -86,7 +82,7 @@ static Word shutdown(Word n) {
 int main(void) {
     alarm(15);
     assert(!fl_host_new(0));
-    assert(pthread_barrier_init(&gate, NULL, 2) == 0);
+    assert(compat_barrier_init(&gate, 2) == 0);
     b = fl_host_new(1);
     assert(b && fl_host_free(b) == 1);
     assert(fl_host_create(b, 17, &seventeen, make) == 0);
@@ -99,8 +95,8 @@ int main(void) {
         assert(fl_host_call(a, nine, &out, nested) == 0 && out == 9);
         assert(fl_host_call(b, seventeen, &out, hour) == 0 && out == 17);
 
-        pthread_t thread;
-        assert(pthread_create(&thread, NULL, run, NULL) == 0);
+        pal_thread thread;
+        assert(pal_thread_start(&thread, run, NULL) == 0);
         meet();
         assert(fl_host_active(a) == 1);
         FlContext *ctx = nine;
@@ -114,20 +110,20 @@ int main(void) {
         assert(fl_host_active(a) == 1 && fl_host_free(a) == 1);
         assert(fl_host_create(a, 7, &ctx, forbidden) == 2 && ctx == nine);
         meet();
-        assert(pthread_join(thread, NULL) == 0);
+        assert(pal_thread_join(thread) == 0);
         assert(fl_host_active(a) == 0 && fl_host_free(a) == 1);
         assert(fl_host_drop(a, nine) == 0 && fl_host_free(a) == 0);
     }
     a = fl_host_new(1);
-    pthread_t adapter;
-    assert(a && pthread_create(&adapter, NULL, delayed_adapter, NULL) == 0);
+    pal_thread adapter;
+    assert(a && pal_thread_start(&adapter, delayed_adapter, NULL) == 0);
     meet();
     assert(fl_host_active(a) == 0);
     fl_host_close(a);
     meet();
-    assert(pthread_join(adapter, NULL) == 0);
+    assert(pal_thread_join(adapter) == 0);
     assert(fl_host_free(a) == 0);
-    assert(pthread_barrier_destroy(&gate) == 0);
+    compat_barrier_destroy(&gate);
     assert(fl_host_drop(b, seventeen) == 0);
     // No existing registration protects b during this factory's shutdown.
     FlContext *last;

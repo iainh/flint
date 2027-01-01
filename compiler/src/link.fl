@@ -30,6 +30,40 @@ import syntax
   }
 }
 
+// Windows builds target x86_64-windows-msvc with Clang, lld-link and the
+// Windows SDK. There is no relocatable link, objcopy or POSIX shell, so
+// runtimes ship as llvm-lib archives and publication uses flint/fs.
+pub fn windows() -> Bool { string.ends_with(process.host_target(), "-windows-msvc") }
+
+// The published executable in build/.
+pub fn binary(name: String) -> String {
+  case windows() { True -> name <> ".exe" False -> name }
+}
+
+// Files a library build publishes in build/, as watch and clean expect.
+pub fn library_files(name: String, header: Bool) -> List(String) {
+  let h = case header { True -> [name <> ".h"] False -> [] }
+  case windows() {
+    True -> [name <> ".dll", name <> ".dll.lib", ..h]
+    False -> ["lib" <> name <> ".a", "lib" <> name <> ".so", ..h]
+  }
+}
+
+fn object_suffix() -> String {
+  case windows() { True -> ".obj" False -> ".o" }
+}
+
+// Clang's MSVC driver links with lld-link. COFF keeps unreferenced COMDAT
+// sections only without /OPT:REF. Reserve the 8 MiB main and worker
+// stacks Linux gives by default; Windows otherwise reserves 1 MiB.
+fn msvc() -> List(String) {
+  ["--target=x86_64-pc-windows-msvc", "-fuse-ld=lld"]
+}
+
+fn msvc_libraries() -> List(String) {
+  ["-Wl,/OPT:REF", "-Wl,/STACK:8388608", "-lbcrypt", "-lshell32"]
+}
+
 fn succeeds(tool: String, args: List(String)) -> Bool {
   case process.run(tool, args) { Ok(process.Output(0, _, _)) -> True _ -> False }
 }
@@ -64,11 +98,31 @@ fn partitioned(clang: String, input: String, output: String, inputs: List(String
   ok
 }
 
-fn sources(base: String) -> List(String) {
+fn runtime_files(base: String) -> List(String) {
+  let os = case windows() { True -> "_win.c" False -> "_posix.c" }
   let src = path.join(base, "src")
-  let runtime = list.map(["runtime.c", "bytes.c", "bit_array.c", "string.c", "fs.c", "path.c", "process.c",
+  let runtime = list.map(["runtime.c", "bytes.c", "bit_array.c", "string.c", "fs" <> os, "path.c", "process" <> os,
     "batch.c", "pool.c", "task_map.c", "task_scope.c", "reactor.c", "timer_service.c", "task_race.c", "blocking_pool.c"], fn(file) { path.join(src, file) })
-  ["-ffunction-sections", "-fdata-sections", "-I", src, path.join(base, "compiler/support.c"), ..runtime]
+  [path.join(base, "compiler/support.c"), ..runtime]
+}
+
+fn sources(base: String) -> List(String) {
+  ["-ffunction-sections", "-fdata-sections", "-I", path.join(base, "src"), ..runtime_files(base)]
+}
+
+// lld-link has no -r. Compile each library runtime file and archive the
+// objects, as compiler/build-runtime.ps1 does for a packaged toolchain.
+fn runtime_archive(base: String, dir: String) -> Result(String, String) {
+  let files = [path.join(base, "src/host.c"), ..runtime_files(base)]
+  let objects = list.index_map(files, fn(_, i) { path.join(dir, "runtime" <> int.to_string(i) <> ".obj") })
+  let compiled = list.try_each(list.zip(files, objects), fn(pair) {
+    let #(file, object) = pair
+    tool("clang", ["--target=x86_64-pc-windows-msvc", "-O2", "-DFLINT_NO_MAIN", "-ffunction-sections", "-fdata-sections", "-I", path.join(base, "src"), "-c", file, "-o", object])
+  })
+  let output = path.join(dir, "runtime.lib")
+  let archived = result.try(compiled, fn(_) { tool("llvm-lib", ["/out:" <> output, ..objects]) })
+  list.each(objects, fs.remove)
+  result.map(archived, fn(_) { output })
 }
 
 // The C toolchain for aarch64-linux-musl, as in src/target.zig.
@@ -118,24 +172,26 @@ fn compile(base: String, input: String, output: String, large: Bool, cross: Bool
   // compiler/build-runtime.sh packages one relocatable object. As in
   // src/compiler.zig, link it from the toolchain, never from the project.
   let dir = path.join(base, "build")
-  let packaged = !cross && case fs.entries_with_suffix(dir, ".o") {
-    Ok(files) -> list.fold(files, False, fn(found, file) { case file { "front-runtime.o" -> True _ -> found } })
+  let suffix = case windows() { True -> ".lib" False -> ".o" }
+  let packaged_name = "front-runtime" <> suffix
+  let packaged = !cross && case fs.entries_with_suffix(dir, suffix) {
+    Ok(files) -> list.contains(files, packaged_name)
     Error(_) -> False
   }
   let runtime = case packaged {
-    True -> [path.join(dir, "front-runtime.o")]
+    True -> [path.join(dir, packaged_name)]
     False -> sources(base)
   }
   let inputs = list.append(runtime, extra)
   // Both runtime builds separate functions and data so the final linker can
   // discard unused sections even from a single relocatable object. See
   // De Sutter et al., link-time compaction, doi:10.1145/1086642.1086645.
-  let object = input <> ".o"
+  let object = input <> object_suffix()
   // Missing or incompatible optional LLVM tools leave the original input
   // intact. Report the normal Clang diagnostic if that path fails too.
   // CC names the link driver. The partitioned path links with Clang and
   // LLD, so it runs only for the default driver.
-  let optimized = !cross && large && extra == [] && tools.cc == "" && partitioned(tools.clang, input, output, list.append(ldflags, inputs))
+  let optimized = !cross && !windows() && large && extra == [] && tools.cc == "" && partitioned(tools.clang, input, output, list.append(ldflags, inputs))
   case cross, optimized {
     True, _ -> {
       // Host objects and ThinLTO cache entries have the wrong ABI. Use
@@ -147,18 +203,25 @@ fn compile(base: String, input: String, output: String, large: Bool, cross: Bool
     False, False -> {
       let helper = packaged && !foreign && tools.clang == "clang" && succeeds("flint-llvm", [input, object])
       // CFLAGS and CPPFLAGS are C-only. Keep them out of the IR pass.
-      let ir = ["-Wno-override-module", "-fPIC", "-O2", "-c", input, "-o", object]
+      let ir = case windows() {
+        True -> ["--target=x86_64-pc-windows-msvc", "-Wno-override-module", "-O2", "-c", input, "-o", object]
+        False -> ["-Wno-override-module", "-fPIC", "-O2", "-c", input, "-o", object]
+      }
       use _ <- result.try(case helper {
         True -> Ok(Nil)
         False -> { cimport.trace(tools, tools.clang, ir) tool(tools.clang, ir) }
       })
       // The bootstrap PATH contains only Clang and ld. Fall back only
       // when cc is absent, never after a custom driver rejects the link.
+      // Windows has no cc: Clang drives lld-link directly.
       let driver = case tools.cc {
-        "" -> case !foreign && succeeds("/bin/sh", ["-c", "command -v cc"]) { True -> "cc" False -> tools.clang }
+        "" -> case !windows() && !foreign && succeeds("/bin/sh", ["-c", "command -v cc"]) { True -> "cc" False -> tools.clang }
         custom -> custom
       }
-      let args = list.flatten([ldflags, ["-pie", "-O2", "-pthread", "-Wl,--gc-sections", "-o", output, object], dependencies(recipe, path.dirname(input)), inputs])
+      let args = case windows() {
+        True -> list.flatten([msvc(), ldflags, ["-O2", "-o", output, object], inputs, msvc_libraries()])
+        False -> list.flatten([ldflags, ["-pie", "-O2", "-pthread", "-Wl,--gc-sections", "-o", output, object], dependencies(recipe, path.dirname(input)), inputs])
+      }
       cimport.trace(tools, driver, args)
       result.map_error(tool(driver, args), fn(e) { "LinkFailed: " <> e })
     }
@@ -201,8 +264,13 @@ fn tool(program: String, flags: List(String)) -> Result(Nil, String) {
     Error(e) -> Error(string.append("build: ", e))
     Ok(dir) -> {
       let input = path.join(dir, "program.ll")
-      let output = path.join(dir, "program")
-      let #(cc, flags) = case cross { True -> #("/usr/bin/env", musl()) False -> #(tools.clang, ["-fPIC", "-O2"]) }
+      let object = input <> object_suffix()
+      let output = path.join(dir, binary("program"))
+      let #(cc, flags) = case cross, windows() {
+        True, _ -> #("/usr/bin/env", musl())
+        False, True -> #(tools.clang, ["--target=x86_64-pc-windows-msvc", "-O2"])
+        False, False -> #(tools.clang, ["-fPIC", "-O2"])
+      }
       let status = case fs.write(input, bytes.from_string(ir)) {
         Error(e) -> Error(e)
         Ok(_) -> case adapters(dir, bindings, cc, flags, tools, fn(files, links) {
@@ -213,13 +281,16 @@ fn tool(program: String, flags: List(String)) -> Result(Nil, String) {
           Ok(_) -> projects.publish(fn() {
             use _ <- result.try(validate())
             // A partitioned link has no single program object.
-            use objects <- result.try(fs.entries_with_suffix(dir, ".o"))
-            use _ <- result.try(case list.contains(objects, "program.ll.o") {
-              True -> fs.rename(input <> ".o", path.join(dest, "program.o"))
+            use objects <- result.try(fs.entries_with_suffix(dir, object_suffix()))
+            use _ <- result.try(case list.contains(objects, path.basename(object)) {
+              True -> fs.rename(object, path.join(dest, "program" <> object_suffix()))
               False -> Ok(Nil)
             })
-            let binary = path.join(dest, name)
-            use _ <- result.try(fs.rename(output, binary))
+            let executable = path.join(dest, binary(name))
+            // fs_win.c moved images that were running at the last publish
+            // aside. Delete those no process maps any more.
+            case windows() { True -> remove_old_images(dest) False -> Nil }
+            use _ <- result.try(fs.rename(output, executable))
             build_cache.save(recipe, dir)
             case run {
               Error(_) -> Ok(Nil)
@@ -228,20 +299,32 @@ fn tool(program: String, flags: List(String)) -> Result(Nil, String) {
                 // can replace the binary between our rename and execve.
                 fs.remove(input)
                 fs.remove(dir <> "/link.d")
+                fs.remove(path.join(dir, "program.pdb"))
                 fs.remove(dir)
-                process.exec(binary, argv)
+                process.exec(executable, argv)
               }
             }
           })
         }
       }
-      fs.remove(input <> ".o")
+      fs.remove(object)
       fs.remove(dir <> "/link.d")
       fs.remove(input)
       fs.remove(output)
+      // LDFLAGS such as -g make lld-link write a PDB beside the image.
+      fs.remove(path.join(dir, "program.pdb"))
       fs.remove(dir)
       case status { Ok(_) -> Ok("") Error(e) -> Error(e) }
     }
+  }
+}
+
+fn remove_old_images(dir: String) -> Nil {
+  case fs.entries(dir) {
+    Ok(names) -> list.each(names, fn(name) {
+      case string.starts_with(name, ".flint-old-") { True -> { fs.remove(path.join(dir, name)) Nil } False -> Nil }
+    })
+    Error(_) -> Nil
   }
 }
 
@@ -304,12 +387,70 @@ fn archive(base: String, dir: String, runtime: String, ir: String, api: exports.
   Ok("")
 }
 
+// COFF has no partial link. Report the symbols the program, runtime and C
+// objects still import from other DLLs once their own definitions bind.
+// __imp_ names reach the same function through the import table.
+fn coff_imports(files: List(String)) -> Result(Set(String), String) {
+  use undefined <- result.try(capture("llvm-nm", ["--undefined-only", "--just-symbol-name", ..files]))
+  use defined <- result.try(capture("llvm-nm", ["--defined-only", "--just-symbol-name", ..files]))
+  let own = set.from_list(string.split(defined, "\n"))
+  let names = list.map(string.split(undefined, "\n"), fn(name) {
+    case string.starts_with(name, "__imp_") { True -> string.drop_start(name, 6) False -> name }
+  })
+  Ok(set.from_list(list.filter(names, fn(name) { !set.contains(own, name) })))
+}
+
+// lld-link /DLL exports exactly the .def file's names. COFF keeps every
+// other symbol, including the runtime's fl_*, private to the DLL.
+fn dll(base: String, dir: String, name: String, runtime: String, ir: String, api: exports.Api, files: List(String), links: List(String)) -> Result(String, String) {
+  let exports.Api(h, c, aliases, globals) = api
+  let input = path.join(dir, "program.ll")
+  let adapters = path.join(dir, "adapters.c")
+  let program = path.join(dir, "program.obj")
+  let adapter = path.join(dir, "adapters.obj")
+  let definitions = path.join(dir, "library.def")
+  use _ <- result.try(fs.write(input, bytes.from_string(ir <> aliases)))
+  use _ <- result.try(fs.write(adapters, bytes.from_string(c)))
+  use _ <- result.try(fs.write(path.join(dir, "library.h"), bytes.from_string(h)))
+  use _ <- result.try(capture("clang", ["--target=x86_64-pc-windows-msvc", "-Wno-override-module", "-O2", "-c", input, "-o", program]))
+  use _ <- result.try(capture("clang", ["--target=x86_64-pc-windows-msvc", "-O2", "-I", path.join(base, "src"), "-c", adapters, "-o", adapter]))
+  use imported <- result.try(coff_imports([program, runtime, ..files]))
+  use _ <- result.try(list.try_each(globals, fn(global) {
+    let #(name, clash) = global
+    case set.contains(imported, name) { True -> Error(clash) False -> Ok(Nil) }
+  }))
+  let names = list.map(globals, fn(global) { let #(name, _) = global "  " <> name <> "\n" })
+  use _ <- result.try(fs.write(definitions, bytes.from_string("LIBRARY " <> name <> ".dll\nEXPORTS\n" <> string.concat(names))))
+  use _ <- result.try(capture("clang", list.flatten([msvc(), ["-shared", "-O2", "-o", path.join(dir, "library.dll"),
+    "-Wl,/DEF:" <> definitions, "-Wl,/IMPLIB:" <> path.join(dir, "library.dll.lib"), program, adapter], files, [runtime], msvc_libraries(), links])))
+  Ok("")
+}
+
+// Replace each output with one rename. fs_win.c moves a DLL that a running
+// host still maps aside first. Keep an existing generated header current.
+fn publish_dll(dir: String, name: String, header: Bool) -> Result(String, String) {
+  let h = "build/" <> name <> ".h"
+  use staged <- result.try(fs.read(path.join(dir, "library.h")))
+  let emit = header || case fs.read_limit(h, 1024 * 1024) {
+    Ok(old) -> bytes.slice(old, 0, 34) == bytes.slice(staged, 0, 34)
+    Error(_) -> False
+  }
+  remove_old_images("build")
+  use _ <- result.try(fs.rename(path.join(dir, "library.dll"), "build/" <> name <> ".dll"))
+  use _ <- result.try(fs.rename(path.join(dir, "library.dll.lib"), "build/" <> name <> ".dll.lib"))
+  case emit {
+    True -> result.map(fs.rename(path.join(dir, "library.h"), h), fn(_) { "" })
+    False -> Ok("")
+  }
+}
+
 // Inspect the actual relocatable runtime: optimizers can introduce libc
 // references that would bind to a user adapter during the partial link.
 @native_only pub fn library(base: String, name: String, modules: List(syntax.Module), declarations: headers.Index, functions: List(core.Fun), ir: String, header: Bool, bindings: cimport.Bindings, validate: @native_only fn() -> Result(Nil, String), recipe: build_cache.Recipe, tools: cimport.Toolchain) -> Result(String, String) {
   let check = ir == ""
-  let packaged = case fs.entries_with_suffix(path.join(base, "build"), ".o") {
-    Ok(files) -> list.contains(files, "front-library.o")
+  let suffix = case windows() { True -> ".lib" False -> ".o" }
+  let packaged = case fs.entries_with_suffix(path.join(base, "build"), suffix) {
+    Ok(files) -> list.contains(files, "front-library" <> suffix)
     _ -> False
   }
   let stage = case check, packaged {
@@ -318,23 +459,34 @@ fn archive(base: String, dir: String, runtime: String, ir: String, api: exports.
     False, _ -> { fs.mkdir("build") fs.temp_dir("build/.front-") }
   }
   use dir <- result.try(stage)
-  let runtime = case packaged {
-    True -> Ok(path.join(base, "build/front-library.o"))
-    False -> {
+  let runtime = case packaged, windows() {
+    True, _ -> Ok(path.join(base, "build/front-library" <> suffix))
+    False, True -> runtime_archive(base, dir)
+    False, False -> {
       let output = path.join(dir, "runtime.o")
       result.map(capture("clang", ["-O2", "-fPIC", "-pthread", "-DFLINT_NO_MAIN", "-nostdlib", "-r", "-o", output, path.join(base, "src/host.c"), ..sources(base)]), fn(_) { output })
     }
   }
   let status = result.try(runtime, fn(object) {
-    use symbols <- result.try(capture("nm", ["-ju", object]))
-    use api <- result.try(exports.generate(name, modules, declarations, functions, set.from_list(string.split(symbols, "\n"))))
+    use symbols <- result.try(case windows() {
+      True -> coff_imports([object])
+      False -> result.map(capture("nm", ["-ju", object]), fn(text) { set.from_list(string.split(text, "\n")) })
+    })
+    use api <- result.try(exports.generate(name, modules, declarations, functions, symbols))
     case check {
       True -> Ok("")
       False -> {
-        use _ <- result.try(adapters(dir, bindings, "clang", ["-O2", "-fPIC"], tools, fn(files, links) { archive(base, dir, object, ir, api, files, list.append(dependencies(recipe, dir), links)) }))
+        let flags = case windows() { True -> ["--target=x86_64-pc-windows-msvc", "-O2"] False -> ["-O2", "-fPIC"] }
+        use _ <- result.try(adapters(dir, bindings, "clang", flags, tools, fn(files, links) {
+          case windows() {
+            True -> dll(base, dir, name, object, ir, api, files, links)
+            False -> archive(base, dir, object, ir, api, files, list.append(dependencies(recipe, dir), links))
+          }
+        }))
         result.map(projects.publish(fn() {
           use _ <- result.try(validate())
-          result.map(publish(dir, name, header), fn(_) { build_cache.save(recipe, dir) })
+          let published = case windows() { True -> publish_dll(dir, name, header) False -> publish(dir, name, header) }
+          result.map(published, fn(_) { build_cache.save(recipe, dir) })
         }), fn(_) { "" })
       }
     }
@@ -342,7 +494,8 @@ fn archive(base: String, dir: String, runtime: String, ir: String, api: exports.
   case dir {
     "" -> Nil
     _ -> {
-      list.each(["runtime.o", "program.ll", "adapters.c", "library.h", "internal.o", "library.o", "library.a", "library.so", "a.old", "so.old", "link.d"], fn(file) { fs.remove(path.join(dir, file)) })
+      list.each(["runtime.o", "program.ll", "adapters.c", "library.h", "internal.o", "library.o", "library.a", "library.so", "a.old", "so.old", "link.d",
+        "runtime.lib", "program.obj", "adapters.obj", "library.def", "library.dll", "library.dll.lib", "library.exp", "library.pdb"], fn(file) { fs.remove(path.join(dir, file)) })
       fs.remove(dir)
       Nil
     }

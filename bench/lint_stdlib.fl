@@ -1,0 +1,53 @@
+// Run from the repository root. See bench/lint.md for the build command.
+// Use the compiler's library loader: ordinary projects cannot declare
+// intrinsic functions or take over the reserved flint/ namespace.
+import check
+import flint/dict
+import flint/fs
+import flint/int
+import flint/io
+import flint/list
+import flint/process
+import flint/result
+import headers
+import library
+import lint
+import source
+import syntax
+
+@native_only fn audit() -> Result(Nil, String) {
+  use all <- result.try(library.load(".", [], []))
+  use index <- result.try(headers.build(all))
+  use solved <- result.try(check.bodies(index, all, dict.new(), False))
+  let check.Solved(_, bodies) = solved
+  let modules = list.filter(all, fn(m) {
+    let syntax.Module(name, _, _, _, _) = m
+    name != "flint/builtin"
+  })
+  use files <- result.try(list.try_map(modules, fn(m) {
+    let syntax.Module(name, _, _, _, _) = m
+    case name {
+      "flint/" <> file -> {
+        use data <- result.map(fs.read("src/" <> file <> ".fl"))
+        source.Source("src/" <> name <> ".fl", data)
+      }
+      _ -> Error("unexpected module: " <> name)
+    }
+  }))
+  let syntax_findings = lint.syntax_rules(modules, files)
+  let typed = lint.typed_rules(modules, all, check.ordered(all, bodies), files, syntax_findings)
+  use policy <- result.try(result.map_error(lint.set_level(lint.defaults(), "pedantic", lint.Warn), fn(_) { "unknown pedantic group" }))
+  let findings = lint.finish(policy, list.append(syntax_findings, typed))
+  list.each(findings, fn(f) {
+    io.println(f.path <> ":" <> int.to_string(f.line) <> ":" <> int.to_string(f.column) <> " " <> f.id <> " " <> f.message)
+  })
+  io.println(int.to_string(list.length(files)) <> " modules, " <> int.to_string(list.length(findings)) <> " findings")
+  Ok(Nil)
+}
+
+@native_only pub fn main() -> Nil {
+  case audit() {
+    Ok(_) -> Nil
+    Error(reason) -> { io.println_error(reason) process.set_exit_status(1) }
+  }
+}

@@ -2,7 +2,25 @@
 
 Both compilers cover **19/19 focused examples and 61/63 tour behaviours** for 0.20.0. They run 59 complete lessons and the portable fallback in lesson 63. They prove lesson 60’s assertion false during checking. Lessons 61 and 62 require a foreign runtime.
 
-`zig build test` runs the [offline suite](tests/gleam.py) with Zig and the stage 3 Flint compiler. Run `python3 tests/gleam.py zig-out/bin/flint` or `python3 tests/gleam.py compiler/build/front --front` for one compiler. Neither needs Gleam or a network connection.
+`zig build test` runs the [offline suite](tests/gleam.py) with Zig and the stage 3 Flint compiler. `zig build test-arm64` runs the same corpus cross-compiled for `aarch64-linux-musl` under `qemu-aarch64`. Run `python3 tests/gleam.py zig-out/bin/flint [--release] [--arm64]` or `python3 tests/gleam.py compiler/build/front --front` for one target. Neither needs Gleam or a network connection.
+
+## 0.20.0 release verification matrix
+
+| Target / compiler | Focused examples | Tour executed | Compile-time proven | Foreign-only rejected | Failures |
+|---|---:|---:|---:|---:|---:|
+| `flint` x86-64 development | 19/19 | 60/60 | 1 (`60_bool_assert`) | 2 (`61`, `62`) | 0 |
+| `flint` x86-64 release (`--release`) | 19/19 | 60/60 | 1 (`60_bool_assert`) | 2 (`61`, `62`) | 0 |
+| `flint` ARM64 development (GNU/Linux, QEMU) | 19/19 | 60/60 | 1 (`60_bool_assert`) | 2 (`61`, `62`) | 0 |
+| `flint` ARM64 static release (`--arm64`, QEMU) | 19/19 | 60/60 | 1 (`60_bool_assert`) | 2 (`61`, `62`) | 0 |
+| Self-hosted stage 3 `front` x86-64 release | 19/19 | 60/60 | 1 (`60_bool_assert`) | 2 (`61`, `62`) | 0 |
+| Self-hosted `front` ARM64 static release (`--front --arm64`, QEMU) | 19/19 | 60/60 | 1 (`60_bool_assert`) | 2 (`61`, `62`) | 0 |
+
+Native boundaries and explicit exceptions:
+- `--arm64` selects a static `aarch64-linux-musl` release build. Development builds target the host. For the ARM64 development run, we built the compiler with `zig build -Dtarget=aarch64-linux-gnu -Doptimize=fast`, ran it under `qemu-aarch64 -L /usr/aarch64-linux-gnu` with `aarch64-linux-gnu-gcc` as `cc`, then ran each generated program under the same emulator.
+- Lessons 61 (`61_externals`) and 62 (`62_multi_target_externals`) declare Erlang/JavaScript externals and are rejected as expected; lesson 63 (`63_external_gleam_fallbacks`) rejects `@external` and passes when exercising its portable Flint body.
+- Lesson 60 (`60_bool_assert`) is proven false during checking (`src/lesson.fl:8:3: assertion is always false`) rather than failing at runtime.
+- `flint interpret` evaluates the portable standard-library suite and deterministic tour lessons without linking; `28_deprecations` also prints its compile-time deprecation warning to stderr.
+- Both compilers passed `receipt`, `batch`, `directory`, `sales`, `lookup`, `clock` and `tiles` on x86-64 Linux. The `tiles` window test used raylib 5.5 and Xvfb (`zig build test-tiles`).
 
 | Check | What must match |
 |---|---|

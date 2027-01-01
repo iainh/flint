@@ -1,6 +1,6 @@
 # Flint roadmap
 
-**Flint 0.20 targets Gleam language behaviour in `.fl` files.** Use Gleam as the reference for syntax, types and execution. Keep Flint’s own project layout, `flint/` imports and native toolchain.
+**Flint 0.21 adds [lint checks and fixes](LINT.md) to the command line and both language servers.** Use Gleam as the reference for syntax, types and execution in `.fl` files. Keep Flint’s own project layout, `flint/` imports and native toolchain.
 
 Checked items have passed validation. Later versions are proposed release gates, not dates. Each version must compile and run its application from source. Update earlier examples as the language evolves.
 
@@ -422,12 +422,12 @@ Both [Zig](src/parser.zig) and [Flint](compiler/src/expr.fl) already lower simpl
 - [x] Lower direct `<>` and `string.append` chains to one sized allocation. Use bounds-checked, byte-aligned loads and stores for 8-, 16-, 32- and 64-bit numbers. [Measure both loops](bench/bootstrap.md#string-chains-and-aligned-bit-segments) and check shared strings, effect order, truncation and unaligned views.
 - [x] Eliminate intermediate results and tails in [fixed-width integer matches](bench/bootstrap.md#fixed-width-bit-matches). Check the prefix length once and keep the backing bytes alive when a tail escapes.
 - [x] Share [byte-length checks across distinct literals and prefixes](bench/bootstrap.md#shared-string-length-checks) in both LLVM backends. Preserve guard order and check embedded zeros and UTF-8.
-- [ ] Require matched before/after runs on both compilers. Record allocation counts, peak memory, runtime, code size, clean builds and edit latency. Include effectful and failing controls. Keep only measured wins that preserve behaviour, regardless of whether the source uses pipes or nested calls.
+- [x] Require matched before/after runs on both compilers. Record [allocation counts, peak memory, runtime, code size, clean builds](bench/bootstrap.md#0200-pipeline-and-nested-call-parity) and [edit latency](bench/editor.md#0200-measurements-across-four-projects). Include effectful and failing controls. Keep only measured wins that preserve behaviour, regardless of whether the source uses pipes or nested calls.
 
 ### 7. Ship both compilers and tools together
 
-- [ ] Extend the interpreter, native backends, both formatters and language servers, Tree-sitter and editor integrations alongside each feature. Check formatting round trips, diagnostics, completion, rename and navigation across aliases, labels and patterns. Test stale interfaces after unsaved edits.
-- [ ] Run the portable corpus in development and release builds on x86-64 and ARM64. Build the migrated compiler with the updated Zig compiler, then rebuild without Zig and compare stages 2 and 3. Run the migrated examples and publish the compatibility matrix with the release. Keep every native exception visible rather than counting skipped tests as passes.
+- [x] Extend the interpreter, native backends, both formatters and language servers, [Tree-sitter](tree-sitter-flint) and [editor integrations](editors) alongside each feature. Check [formatting round trips](tests/format.py), diagnostics, completion, rename and navigation across [aliases, labels and patterns](tests/lsp.py). Test stale interfaces after unsaved edits.
+- [x] Run the [portable corpus](tests/gleam.py) in development and release builds on x86-64 and ARM64. Build the migrated compiler with the updated Zig compiler, then rebuild without Zig and compare stages 2 and 3. Run the migrated examples and publish the [compatibility matrix](GLEAM_COMPATIBILITY.md#0200-release-verification-matrix) with the release. Keep every native exception visible rather than counting skipped tests as passes.
 
 ## 0.21.0 · Catch mistakes in Flint programs with `flint lint`
 
@@ -437,9 +437,9 @@ Use [Gleam’s conventions](https://gleam.run/documentation/conventions-patterns
 
 ### 1. Collect diagnostics without building an executable
 
-- [ ] Add `flint lint` and `flint lint --lib` to the [CLI](src/main.zig). Reuse [check-only compilation](src/compiler.zig) for project discovery, import resolution and type checking. Implement `front --lint` for projects the [self-hosted checker](compiler/src/check.fl) supports. Report findings only in project sources, once per source occurrence, regardless of how many callers or specializations use a function. Don’t link or publish build outputs.
-- [ ] Run syntax rules on source declarations. Collect resolved call targets, inferred types and pattern coverage during checking, before lowering loses the distinction between a discarded expression and a binding. Preserve source ranges through pipes and `use`. Skip rules that lack reliable facts after an error. Compare fresh and cached checks.
-- [ ] Give each rule a stable ID, group, default level and explanation. Report the file, range, level, ID, reason and suggested action. Sort by path, source position and ID. Return success for warnings alone and failure for denied findings, invalid configuration or compiler errors. Keep ordinary check and build behaviour unchanged.
+- [x] Add `flint lint` and `flint lint --lib` to the [CLI](src/main.zig). Reuse [check-only compilation](src/compiler.zig) for project discovery, import resolution and type checking. Implement `front --lint` for projects the [self-hosted checker](compiler/src/check.fl) supports. Report findings only in project sources, once per source occurrence, regardless of how many callers or specializations use a function. Don’t link or publish build outputs.
+- [x] Run syntax rules on source declarations. Collect resolved call targets, inferred types and pattern coverage during checking, before lowering loses the distinction between a discarded expression and a binding. Preserve source ranges through pipes and `use`. Skip rules that lack reliable facts after an error. Compare fresh and cached checks.
+- [x] Give each rule a stable ID, group, default level and explanation. Report the file, range, level, ID, reason and suggested action. Sort by path, source position and ID. Return success for warnings alone and failure for denied findings, invalid configuration or compiler errors. Keep ordinary check and build behaviour unchanged.
 
 ### 2. Start with mistakes the checker can identify precisely
 
@@ -452,23 +452,23 @@ Use [Gleam’s conventions](https://gleam.run/documentation/conventions-patterns
 | `missing_annotation` | Allow | Missing parameter or return types on module functions, including inferred public interfaces | Anonymous functions and signatures the compiler already rejects |
 | `unqualified_value_import` | Allow | Selective imports of functions or constants | Types, constructors and module aliases |
 
-- [ ] Test each rule with a triggering example and a similar valid program. Cover shadowing, renamed imports, nested blocks, callback returns and pipelines. For `wildcard_variant`, add a constructor after replacing `_` with an explicit arm and verify the compiler reports the missing case.
-- [ ] Evaluate library panics, check-then-assert, redundant matches and naming conventions separately. Document exceptions before enabling a rule. Require allocation or runtime measurements before recommending a performance rewrite. Don’t infer that a callback is pure or that the runtime can reuse a collection from syntax alone.
+- [x] Test each rule with a triggering example and a similar valid program. Cover shadowing, renamed imports, nested blocks, callback returns and pipelines. For `wildcard_variant`, add a constructor after replacing `_` with an explicit arm and verify the compiler reports the missing case.
+- [x] [Evaluate library panics, check-then-assert, redundant matches and naming conventions](bench/lint.md#four-candidate-rules-stay-disabled) separately. Document exceptions before enabling a rule. Require allocation or runtime measurements before recommending a performance rewrite. Don’t infer that a callback is pure or that the runtime can reuse a collection from syntax alone.
 
 ### 3. Make lint policy reproducible locally and in CI
 
-- [ ] Support `allow`, `warn` and `deny` for groups and rule IDs in `[lint]` in `flint.toml`. Apply defaults, manifest groups, manifest rules and then command-line overrides in order. Reject unknown names and levels with their location. Document each rule with a `.fl` example, a correction and a reason to allow it.
-- [ ] Test `flint lint --warn pedantic` with the opt-in rules above. Make `flint lint --deny warnings` fail on every enabled warning without enabling allowed rules. Run both commands against the same fixture and check output, exit status and unchanged source files.
+- [x] Support `allow`, `warn` and `deny` for groups and rule IDs in `[lint]` in `flint.toml`. Apply defaults, manifest groups, manifest rules and then command-line overrides in order. Reject unknown names and levels with their location. Document each rule with a `.fl` example, a correction and a reason to allow it.
+- [x] Test `flint lint --warn pedantic` with the opt-in rules above. Make `flint lint --deny warnings` fail on every enabled warning without enabling allowed rules. Run both commands against the same fixture and check output, exit status and unchanged source files.
 
 ### 4. Share findings and safe fixes with editors
 
-- [ ] Publish the same IDs and ranges from both language servers. Recheck unsaved sources, affected callers and manifest changes. Extend [editor tests](tests/lsp.py) to cover stale diagnostics, cancellation, UTF-16 positions and clearing a warning without saving.
-- [ ] Share edits between `flint lint --fix` and editor actions. Start with [unused import removal](src/quickfix.zig) and [inferred annotations](src/refactor.zig) where the type can be written in scope. Skip overlapping edits and edits that lose comments. Recheck proposed changes before writing, refuse stale files and verify a second pass changes nothing. Never guess how to handle an error or silently discard it.
+- [x] Publish the same IDs and ranges from both language servers. Recheck unsaved sources, affected callers and manifest changes. Extend [editor tests](tests/lsp.py) to cover stale diagnostics, cancellation, UTF-16 positions and clearing a warning without saving.
+- [x] Share edits between `flint lint --fix` and editor actions. Start with [unused import removal](src/quickfix.zig) and [inferred annotations](src/refactor.zig) where the type can be written in scope. Skip overlapping edits and edits that lose comments. Recheck proposed changes before writing, refuse stale files and verify a second pass changes nothing. Never guess how to handle an error or silently discard it.
 
 ### 5. Validate defaults on real Flint code
 
-- [ ] Run shared fixtures through Zig and the [bootstrap stages](tests/bootstrap.py). Compare IDs, levels, ranges, exit status and fixed sources on supported projects. Test native-only boundaries separately, including `flint lint --lib` on [clock](examples/clock). List unsupported cases explicitly.
-- [ ] Lint the self-hosted compiler, standard library and examples. Report findings by rule, review false positives and narrow noisy rules or keep them opt-in. Compare cold lint time with `flint check` and measure warm edit latency and peak memory on the [editor workloads](bench/editor.md). Publish the results before making warnings a CI gate.
+- [x] Run shared fixtures through Zig and the [bootstrap stages](tests/bootstrap.py). Compare IDs, levels, ranges, exit status and fixed sources on supported projects. Test native-only boundaries separately, including `flint lint --lib` on [clock](examples/clock). List unsupported cases explicitly.
+- [x] Lint the self-hosted compiler, standard library and examples. [Report findings by rule](bench/lint.md), review false positives and narrow noisy rules or keep them opt-in. Compare cold lint time with `flint check` and measure warm edit latency and peak memory on the [editor workloads](bench/editor.md). Publish the results before making warnings a CI gate.
 
 ## 0.22.0 · Run Flint natively on Windows 10 and 11
 
@@ -478,21 +478,25 @@ The release target is bootstrapping `flint.exe` from Linux-emitted `front.ll` on
 
 ### 1. Build the Win32 C runtime PAL and bootstrap stage 1 without Zig
 
-- [ ] Keep portable C17 runtime files shared ([bit_array.c](src/bit_array.c), [string.c](src/string.c), [task_map.c](src/task_map.c), [task_scope.c](src/task_scope.c), [support.c](compiler/support.c)) and port the OS-dependent core runtime cleanly: `BCryptGenRandom`, `_lock_file`/`_unlock_file`, shared `fl_getline`, `FlBuffer`-backed `fl_inspect`/`fl_echo` (removing `open_memstream`), UTF-8 `CommandLineToArgvW` + `_O_BINARY` stdio startup in [runtime.c](src/runtime.c) and [batch.c](src/batch.c), `PeekNamedPipe` in [bytes.c](src/bytes.c), and a ~70-line `src/pal_thread.h` (`SRWLOCK`, `CONDITION_VARIABLE`, `INIT_ONCE`, `_beginthreadex`, `GetCurrentThreadId`, `GetActiveProcessorCount`) shared by [pool.c](src/pool.c) and [host.c](src/host.c).
-- [ ] Split [fs.c](src/fs.c) into `src/fs_posix.c` and `src/fs_win.c` (UTF-16 Win32 APIs without fixed `MAX_PATH` buffers) and [process.c](src/process.c) into `src/process_posix.c` and `src/process_win.c` (`CreateProcessW` with Win32 quoting, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, stderr reader thread, `QueryPerformanceCounter`, `Sleep`, `x86_64-windows-msvc` host target, and `process.env` replacing `/usr/bin/env -0`). Extend [path.c](src/path.c) for `\`/`/` separators, drive roots and UNC paths on Windows, remove the Linux-only `/proc/<pid>/fd` leak from [fs.fl](src/fs.fl), and replace glibc-specific error-message matching with stable `"FileNotFound"` checks in [main.fl](compiler/src/main.fl) and [projects.fl](compiler/src/projects.fl).
-- [ ] Update [link.fl](compiler/src/link.fl), [cimport.fl](compiler/src/cimport.fl), [projects.fl](compiler/src/projects.fl), [main.fl](compiler/src/main.fl) and [build_cache.fl](compiler/src/build_cache.fl) for `x86_64-windows-msvc`: `llvm-lib` host runtime archives (`build/front-runtime.lib`, `build/front-library.lib`), Clang/`lld-link` flags (`-fuse-ld=lld`, `-Wl,/OPT:REF`, `-lbcrypt`), spawn-under-lock `run` and NTFS locked-`.exe` rename handling, LLP64 32-bit `long` and `_WIN64` ABI macro checks, stripping `__attribute__((cdecl|stdcall))`, `"-"` stdin instead of `/dev/null`, `path.dirname(dir) == dir` root termination and PE/COFF magic checks in `clean`.
-- [ ] Emit `front.ll` on Linux, compile stage 1 `flint.exe` on Windows with Clang against `build/front-runtime.lib`, rebuild stages 2 and 3 natively and verify stage 2/3 LLVM parity plus `new`, `check`, `fmt`, `clean`, `build`, `run`, `receipt`, `batch`, `directory` (updating [examples/directory/c/sqlite_shim.c](examples/directory/c/sqlite_shim.c) temp-file creation for Windows) and the C runtime tests.
+The [native Windows run](https://github.com/iainh/flint/actions/runs/53073051966) passed all workflow checks on the Windows port before integration with 0.21. Repeat the workflow on the combined sources before tagging 0.22.0.
+
+- [x] Share the C17 runtime and use [Windows thread primitives](src/pal_thread.h), UTF-8 arguments, binary stdio, system randomness and non-blocking pipe reads. Exercise these paths in the [Win32 runtime tests](tests/windows.c).
+- [x] Separate the [Windows filesystem](src/fs_win.c) and [process](src/process_win.c) implementations from [POSIX file operations](src/fs_posix.c) and [process launch](src/process_posix.c). Test long Unicode paths, drive and UNC roots, argument quoting, handle inheritance, environment access and stable `FileNotFound` errors.
+- [x] Package [runtime archives](compiler/build-runtime.ps1) with `llvm-lib`, check the Windows C ABI and [link](compiler/src/link.fl) with Clang and `lld-link`. Start programs under the build lock, replace running executables and clean only recognized build outputs.
+- [x] Emit `front.ll` on Linux and [bootstrap all three stages](.github/workflows/windows.yml) on Windows without Zig. Compare each stage’s LLVM byte for byte. Run the C tests and [exercise `new`, `check`, `fmt`, `clean`, `build`, `run`, `receipt`, `batch` and `directory`](tests/windows.py).
 
 ### 2. Support Windows LSP, editors and `watch`
 
-- [ ] Update [editor_path.fl](compiler/src/editor_path.fl) to decode `file:///c%3A/...` and `file:///C:/...` to canonical forward-slash Windows paths (normalizing drive-letter case) and encode Windows drive and UNC paths back to valid `file:///` URIs.
-- [ ] Update [lsp.fl](compiler/src/lsp.fl) to stop project root discovery at `path.dirname(dir) == dir` and handle drive-root prefixes cleanly, and update `watch` in [main.fl](compiler/src/main.fl) for `.exe`, `.dll` and `.dll.lib` outputs. Verify `tests/lsp.py`, `flint watch`, and live diagnostics, hover, completion, formatting and cross-file rename in VS Code ([editors/vscode](editors/vscode)) and Zed ([editors/zed](editors/zed)) on Windows.
+- [x] Normalize `file:///c%3A/...` and `file:///C:/...` to the same drive path in [editor_path.fl](compiler/src/editor_path.fl). [Test](tests/bootstrap.py) drive and UNC paths, escaped separators, Unicode and Linux paths independently of the host OS.
+- [x] Stop [project discovery](compiler/src/lsp.fl) at drive roots, recognize `.exe`, `.dll` and `.dll.lib` outputs in [watch mode](compiler/src/main.fl) and run [language server](tests/lsp.py) and [watch](tests/windows.py) checks on Windows.
+- [ ] Verify live diagnostics, hover, completion, formatting and cross-file rename in [VS Code](editors/vscode) and [Zed](editors/zed) on Windows.
 
 ### 3. Export Windows DLLs, port example networking and add Windows CI
 
-- [ ] Replace the POSIX shell publication script and `ld -r` + `objcopy -L` steps in [link.fl](compiler/src/link.fl) on Windows with direct `flint/fs` publication, `llvm-nm` symbol inspection on `build/front-library.lib`, and `lld-link /DLL /DEF:... /IMPLIB:...` emitting `<name>.dll` and `<name>.dll.lib`. Add a Windows build recipe alongside [examples/clock/Makefile](examples/clock/Makefile) and verify DLL unload/reload and `SQLITE_ABORT` behaviour on Windows.
-- [ ] Port [examples/lookup/c/reactor.h](examples/lookup/c/reactor.h), [reactor.c](examples/lookup/c/reactor.c), [loopback.c](examples/lookup/c/loopback.c), [owner.c](examples/lookup/c/owner.c) and [lookup_shim.c](examples/lookup/c/lookup_shim.c) to Winsock2 (`ws2_32.lib`, `select()` with raised `FD_SETSIZE`, loopback wake socket, `pal_thread.h`, portable endian helpers) and verify `examples/lookup` (`ok=9 cancelled=1 live_statements=0`) and `examples/tiles` natively on Windows.
-- [ ] Update [compiler/emit.cpp](compiler/emit.cpp) (`_setmode(_fileno(stdout), _O_BINARY)` and `LLVMRelocDefault` on `_WIN32`) for optional `flint-llvm.exe`, adapt [tests/](tests) for `.exe` and PE/COFF outputs, and add a `windows-latest` CI workflow running the C runtime tests, stage 1–3 bootstrap, `tests/bootstrap.py`, `tests/lsp.py`, `tests/gleam.py` and examples.
+- [x] Inspect symbols with `llvm-nm`, [link and publish](compiler/src/link.fl) the DLL and import library without a POSIX shell. Build the [clock host](examples/clock/build.ps1) and verify DLL unload, reload and `SQLITE_ABORT` behaviour.
+- [x] Port [lookup](examples/lookup/c) to Winsock2. Verify `ok=9 cancelled=1 live_statements=0` and run [tiles](examples/tiles) with software OpenGL on Windows.
+- [x] Run C runtime tests, three bootstrap stages, conformance, LSP, Gleam compatibility and examples in the [Windows workflow](.github/workflows/windows.yml). Check `.exe` and PE/COFF outputs.
+- [ ] Verify binary stdout and `LLVMRelocDefault` in the optional [flint-llvm.exe helper](compiler/emit.cpp) on Windows. The bootstrap workflow uses Clang directly.
 
 ## 0.23.0 · Add channels, actors and supervision inside task scopes
 
@@ -520,6 +524,18 @@ The release target is migrating [lookup](examples/lookup/src/main.fl)’s SQLite
 
 - [ ] Implement `flint/supervisor` with supervisor-owned single-primary `ChildScope` generations (`start_child_receiver`/`start_child_server`/`start_child_native` returning paired `ChildHandle(err)` and `actor.StartError(err)`), `OneForOne`/`RestForOne`/`OneForAll` batch restart and collateral `Temporary` exclusion, startup rollback, `started_replacements` reverse-order partial-restart rollback across all three strategies, non-recursive teardown-report recording during intentional stop/rollback/shutdown, intensity escalation, cancellable backoff, typed `Factory` `spawn_child`/`stop_child` (with factory-scoped `FactoryChildId`), and explicit `named_worker` bindings over `slot_lock -> mailbox_lock` generation-revalidated `Name` slots. Restart only independent recoverable exits, independent post-readiness native-owner teardown errors and verified-cleanup stack refusals; keep guard faults and native memory corruption process-fatal.
 - [ ] Test concurrent `actor.call` traffic across child restarts and reverse-order scope shutdown with zero stale-generation commits. Benchmark [pool.c](src/pool.c) on eligible unstarted CPU jobs (keeping pinned continuations non-stealable) before deciding whether to adopt per-worker Chase–Lev work-stealing deques.
+
+## 0.24.0 · Integrate and validate compiler performance improvements
+
+Reuse the changes from the separate performance checkout, including its `bench/bootstrap.py` harness, `bench/llvm-pipeline.md` measurements and regression tests. Compare the integrated compiler with its immediate predecessor on the same sources and hardware.
+
+- [ ] Integrate numeric and length lowering, LLVM attributes and metadata in both backends. Check boundary values, overflow and generated code with both compilers.
+- [ ] Remove redundant reference-count updates for borrowed reads, dictionary lookups, automatic list traversal and moves from uniquely owned fields. Check ownership with shared snapshots, final releases and cancellation paths.
+- [ ] Integrate faster diagnostics, contract imports and recursive type comparisons. Compare clean and incremental results after edits, errors and reversions.
+- [ ] Install and discover the optional ThinLTO helper and stream LLVM output from the self-hosted compiler. Verify fallback without the helper, small builds that bypass ThinLTO and byte-identical LLVM across all three bootstrap stages. Keep release ThinLTO at `-O2`.
+- [ ] Repeat clean build time, peak RSS, reference-count and application runtime measurements. Use the same fixed input with the helper and streaming each on and off. Publish the results with the bitwise, floating-point and immutable-data workloads.
+
+The original Linux x86-64 experiments reduced self-compilation reference-count updates from about 123.6 million to 73.6 million. In a separate comparison, the helper and streaming together reduced median clean self-build time from 11.431 s to 9.272 s with identical IR and executables. `-O1` saved 6.9% on clean self-builds but slowed the forced-ThinLTO floating-point workload by 38%. These are reference measurements, not release results.
 
 ## What measurements can change
 

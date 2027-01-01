@@ -22,10 +22,12 @@ static int check_path(Word path) {
 }
 
 // Result owns its payload except for Ok(Nil). A localized system message
-// need not use UTF-8, even when all the caller's paths do.
+// need not use UTF-8, even when all the caller's paths do. fs_win.c
+// returns the same names for the errors callers handle.
 static Word result(int error, Word value) {
     if (error) {
-        const char *message = strerror(error);
+        // Callers match a stable name, not a C library's wording.
+        const char *message = error == ENOENT ? "FileNotFound" : strerror(error);
         if (!fl_valid_utf8((const unsigned char *)message, strlen(message)))
             message = "filesystem error";
         value = fl_literal(message, strlen(message));
@@ -309,12 +311,6 @@ Word fl_fs_absolute_dir(Word fd) {
     }
     if (!fl_valid_utf8((const unsigned char *)path, n)) return result(EILSEQ, 0);
     return result(0, fl_literal(path, n));
-}
-
-Word fl_fs_descriptor_path(Word fd) {
-    char path[64];
-    int n = snprintf(path, sizeof path, "/proc/%d/fd/%d", getpid(), descriptor(fd));
-    return fl_literal(path, n);
 }
 
 Word fl_fs_mkdir_at(Word parent, Word path) {

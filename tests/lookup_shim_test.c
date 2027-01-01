@@ -3,45 +3,50 @@
 //   cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread
 //      -I$n $n/owner.c $n/loopback.c $n/reactor.c $n/lookup_shim.c
 //      tests/lookup_shim_test.c -lsqlite3 -o /tmp/lookup_shim_test
+// On Windows, drop the sanitizers and -pthread and link sqlite3 and ws2_32.
 #define _GNU_SOURCE
+#include "../examples/lookup/c/platform.h"
 #include "../examples/lookup/c/lookup_shim.h"
-#include <dirent.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
+#ifndef _WIN32
+#include <dirent.h>
+#endif
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #c); failures++; } } while (0)
 
+// Sockets are kernel handles on Windows, so the handle count catches leaks.
 static int open_fds(void) {
+#ifdef _WIN32
+    DWORD n = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &n);
+    return (int)n;
+#else
     DIR *d = opendir("/proc/self/fd");
     int n = 0;
     for (struct dirent *e; (e = readdir(d));) n += e->d_name[0] != '.';
     closedir(d);
     return n;
+#endif
 }
 
-static double seconds(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec / 1e9;
-}
+static double seconds(void) { return fl_now_ns() / 1e9; }
 
 // Stand-in for task.map with FLINT_WORKERS=1: one worker thread converts
 // while the SQLite owner thread may still be blocked inside gate().
 typedef struct { int64_t *items; int n, offset; } Batch;
-static void *convert(void *data) {
+FL_THREAD_FN(convert) {
     Batch *b = data;
     for (int i = 0; i < b->n; i++) b->items[i] += b->offset;
-    return NULL;
+    return FL_THREAD_RETURN;
 }
 static void map_on_worker(int64_t *items, int n, int offset) {
-    pthread_t worker;
+    fl_thread worker;
     Batch b = {items, n, offset};
-    if (pthread_create(&worker, NULL, convert, &b)) abort();
-    pthread_join(worker, NULL);
+    if (fl_thread_start(&worker, convert, &b)) abort();
+    fl_thread_join(worker);
 }
 
 enum { Received = 1, Submitted, Converted, Finished };
@@ -106,10 +111,10 @@ static void self_test(void) {
     CHECK(lookup_reply_count(h) == -1 && lookup_live(h) == -1);
 }
 
-static void *parallel_self_test(void *unused) {
-    (void)unused;
+FL_THREAD_FN(parallel_self_test) {
+    (void)data;
     for (int i = 0; i < 5; i++) self_test();
-    return NULL;
+    return FL_THREAD_RETURN;
 }
 
 static void alternate_cancel(void) {
@@ -197,27 +202,47 @@ static void misuse(void) {
     lookup_free(h);
 }
 
+static void parallel(void) {
+    fl_thread threads[4];
+    for (int i = 0; i < 4; i++) CHECK(!fl_thread_start(&threads[i], parallel_self_test, NULL));
+    for (int i = 0; i < 4; i++) fl_thread_join(threads[i]);
+}
+
+#ifdef _WIN32
+// Windows counts handles the system opens on first use of threads and
+// Winsock, and its thread pool grows and shrinks on its own. Take the
+// baseline after warming both up and allow a little drift: a leaked
+// exchange leaves several sockets per request, far more than the slack.
+enum { Slack = 16 };
+#define SAME_FDS() do { int now = open_fds(); if (now > fds + Slack || now < fds - Slack) \
+    fprintf(stderr, "handles: %d, baseline %d\n", now, fds); CHECK(now <= fds + Slack && now >= fds - Slack); } while (0)
+#else
+#define SAME_FDS() CHECK(open_fds() == fds)
+#endif
+
 int main(void) {
+#ifdef _WIN32
+    self_test();
+    parallel();
+#endif
     int fds = open_fds();
     for (int i = 0; i < 10; i++) self_test();
-    CHECK(open_fds() == fds);
+    SAME_FDS();
 
-    pthread_t threads[4];
-    for (int i = 0; i < 4; i++) CHECK(!pthread_create(&threads[i], NULL, parallel_self_test, NULL));
-    for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
-    CHECK(open_fds() == fds);
+    parallel();
+    SAME_FDS();
 
     for (int i = 0; i < 5; i++) alternate_cancel();
-    CHECK(open_fds() == fds);
+    SAME_FDS();
 
     rejected((int64_t[]){6, 99, 2}, 3, Received); // held row missing
     rejected((int64_t[]){6, 0, 99}, 3, Converted); // regular row missing
     rejected((int64_t[]){6}, 1, 0);                // cancel_index >= count
-    CHECK(open_fds() == fds);
+    SAME_FDS();
 
     abandon_inside_gate();
     misuse();
-    CHECK(open_fds() == fds);
+    SAME_FDS();
 
     // Never freed: the atexit reaper must open gate() so exit does not hang.
     int64_t h = lookup_begin(0);

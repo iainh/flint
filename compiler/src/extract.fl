@@ -200,8 +200,8 @@ fn edits(sites: List(navigation.Site), uri: String, text: String, selection: spa
 
 pub fn collect(files: List(navigation.File), uri: String, file: String, text: String, selection: spans.Span) -> List(String) {
   case selection { spans.Span(a, b, c, d) -> {
-    let start = actions.offset(text, a, b)
-    let end = actions.offset(text, c, d)
+    let start = spans.offset(text, a, b)
+    let end = spans.offset(text, c, d)
     case start < end {
       False -> []
       True -> case string.byte_slice(text, start, end - start) {
@@ -214,7 +214,7 @@ pub fn collect(files: List(navigation.File), uri: String, file: String, text: St
               Error(_) -> []
               Ok(syntax.Module(_, _, _, functions, _)) -> case selectable(w, functions) {
                 False -> []
-                True -> list.fold(files, [], fn(acc, f) { case f { navigation.File(path, _, sites, _) -> case path == uri {
+                True -> list.fold(files, [], fn(acc, f) { case f { navigation.File(path, _, sites, _, _) -> case path == uri {
                   True -> edits(sites, uri, text, selection, value) False -> acc
                 } } })
               }

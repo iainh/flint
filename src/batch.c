@@ -3,6 +3,21 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#define lock_stream _lock_file
+#define unlock_stream _unlock_file
+#else
+#define lock_stream flockfile
+#define unlock_stream funlockfile
+#endif
+
+// Lock per record, as getline(3) does, so a trap never holds stdin.
+static int64_t next_line(char **line, size_t *size) {
+    lock_stream(stdin);
+    int64_t n = fl_getline(line, size, stdin);
+    unlock_stream(stdin);
+    return n;
+}
 
 // DESIGN §17: finish native stdin work before admitting any CPU work.
 Word fl_task_read_ints(void) {
@@ -10,15 +25,15 @@ Word fl_task_read_ints(void) {
     size_t len = 0, capacity = 0;
     char *line = NULL;
     size_t size = 0;
-    ssize_t n;
-    while ((n = getline(&line, &size, stdin)) >= 0) {
+    int64_t n;
+    while ((n = next_line(&line, &size)) >= 0) {
         // Keep explicit lengths so an embedded NUL cannot hide a suffix.
-        for (ssize_t i = 0; i < n;) {
+        for (int64_t i = 0; i < n;) {
             if (isspace((unsigned char)line[i])) {
                 i++;
                 continue;
             }
-            ssize_t start = i;
+            int64_t start = i;
             while (i < n && !isspace((unsigned char)line[i])) i++;
             Word parsed = fl_parse(fl_literal(line + start, i - start));
             if (fl_tag(parsed)) {

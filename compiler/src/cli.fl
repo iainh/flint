@@ -29,6 +29,12 @@ pub fn defaults() -> Options {
   Options(False, False, False, False, False, False, False, diagnostics.Human, diagnostics.Auto, False, False, [])
 }
 
+// The ARM64 cross-build drives zig cc through /usr/bin/env, so Windows
+// hosts build only for themselves.
+fn cross_target() -> String {
+  case string.ends_with(process.host_target(), "-windows-msvc") { True -> "" False -> "|aarch64-linux-musl" }
+}
+
 fn c_flags() -> String { " [--verbose] [--system-libs] [--c-provider <name>=system|bundled]" }
 
 pub fn help(command: String) -> String {
@@ -37,13 +43,14 @@ pub fn help(command: String) -> String {
     "new" -> " <path> [--bin|--lib] [--name <name>] [--vcs git|none]"
     "init" -> " [path] [--bin|--lib] [--name <name>] [--vcs git|none]"
     "fmt" -> " [--check]" <> diag
-    "build" -> " [--release] [--target " <> process.host_target() <> "|aarch64-linux-musl] [--lib [--header]] [--timings]" <> c_flags() <> diag
+    "build" -> " [--release] [--target " <> process.host_target() <> cross_target() <> "] [--lib [--header]] [--timings]" <> c_flags() <> diag
     "run" -> " [--release]" <> c_flags() <> diag <> " [-- args...]"
     "watch" -> " [--stdio] [--lib [--header]]" <> c_flags() <> diag
     "check" -> " [--lib]" <> c_flags() <> diag
+    "lint" -> " [--lib] [--fix] [--allow|--warn|--deny <rule or group>]..." <> c_flags() <> diag
     "editor" -> " [--lib]"
     "clean" | "interpret" | "core" | "owned" -> diag
-    "" -> "<command> [options]\n\n  new init fmt check build run clean watch editor lsp interpret core owned\n  --serial --parallel --tokens --tree --llvm\n\nUse 'front <command> --help' for usage or 'front --version' for the compiler version."
+    "" -> "<command> [options]\n\n  new init fmt check lint build run clean watch editor lsp interpret core owned\n  --serial --parallel --tokens --tree --llvm\n\nUse 'front <command> --help' for usage or 'front --version' for the compiler version."
     _ -> ""
   }
   "usage: flint " <> command <> args
@@ -76,7 +83,7 @@ pub fn options(command: String, flags: List(String)) -> Result(Options, Nil) {
     "build" -> ["--release", "--lib", "--header", "--timings", "--target", ..c]
     "watch" -> ["--stdio", "--lib", "--header", ..c]
     "editor" -> ["--lib"]
-    "check" -> ["--lib", ..c]
+    "check" | "lint" -> ["--lib", ..c]
     "run" -> ["--release", ..c]
     "fmt" -> ["--check", ..diag]
     "clean" | "interpret" | "core" | "owned" | "llvm" -> diag
@@ -128,7 +135,7 @@ fn parse(
     [flag, ..rest] -> case flag != "--c-provider" && !has(flag) && list.any(allowed, fn(x) { x == flag }) {
       False -> Error(Nil)
       True -> case flag, rest {
-        "--target", [value, ..more] -> case value == process.host_target() || value == "aarch64-linux-musl" {
+        "--target", [value, ..more] -> case value == process.host_target() || { value == "aarch64-linux-musl" && cross_target() != "" } {
           True -> parse(more, allowed, [flag, ..seen], value, format, color, providers)
           False -> Error(Nil)
         }

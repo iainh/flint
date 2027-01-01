@@ -19,49 +19,73 @@ fn wants(only: ?[]const Str, kind: Str) bool {
     return false;
 }
 
-pub fn collect(a: A, idx: *nav.Index, file: *nav.File, range: nav.Range, only: ?[]const Str) ![]const actions.Action {
+/// A `flint lint --fix` edit from the last completed check of an open
+/// document, with every rule enabled. Actions use it only while the buffer
+/// still has that version.
+pub const LintFix = struct {
+    path: Str,
+    id: flint.lint.Id,
+    version: i64,
+    range: nav.Range,
+    edit: actions.Edit,
+    // The removed import, for the action's title.
+    name: Str = "",
+    // The project's lint policy enables the rule, so `--fix` applies it.
+    enabled: bool = false,
+};
+
+pub fn collect(a: A, idx: *nav.Index, file: *nav.File, range: nav.Range, only: ?[]const Str, fixes: []const LintFix) ![]const actions.Action {
     var out: List = .empty;
     const start = actions.offset(file.text, range.start) orelse return &.{};
     const end = actions.offset(file.text, range.end) orelse return &.{};
     if (end < start) return &.{};
-    if (wants(only, "quickfix")) try @import("quickfix.zig").collect(a, idx, file, range, &out);
+    if (wants(only, "quickfix")) {
+        try @import("quickfix.zig").collect(a, idx, file, range, &out);
+        try lint(a, file, range, fixes, .unused_import, &out);
+    }
     if (wants(only, "refactor.rewrite")) {
-        try annotation(a, idx, file, range, &out);
+        try lint(a, file, range, fixes, .missing_annotation, &out);
         if (start < end) try pipeline(a, file, range, start, end, &out);
     }
     if (start < end and wants(only, "refactor.extract")) try @import("extract.zig").collect(a, idx, file, range, &out);
+    if (wants(only, "source.fixAll.flint")) try fixAll(a, file, fixes, &out);
     return out.items;
 }
 
-// A let binding or case pattern can have an inlay hint but cannot carry a
-// source annotation. Only insert types into a function signature.
-fn annotation(a: A, idx: *nav.Index, file: *nav.File, range: nav.Range, out: *List) !void {
-    for (idx.symbols.items) |s| {
-        if (!s.location.range.contains(range.start) or !std.mem.eql(u8, s.location.uri, file.uri)) continue;
-        const ty = s.ty orelse continue;
-        if (std.mem.findAny(u8, ty, "?./$") != null or std.mem.find(u8, ty, "fn(") != null) continue;
-        var pos = s.location.range.end;
-        const prefix: Str = switch (s.kind) {
-            .function => result: {
-                for (file.mod.functions) |f| {
-                    if (f.name.ptr != s.name.ptr or f.result != null) continue;
-                    const body = file.offsets.get(.{ f.body.loc.line, f.body.loc.column }) orelse return;
-                    if (body == 0) return;
-                    pos = file.tokens.items[body - 1].range.end;
-                    break :result " -> ";
-                }
-                return;
-            },
-            .variable => param: {
-                for (file.mod.functions) |f| for (f.params) |p| {
-                    if (p.name.ptr == s.name.ptr and p.ty == null) break :param ": ";
-                };
-                return;
-            },
-            else => continue,
-        };
-        try actions.add(a, out, "Add inferred type annotation", "refactor.rewrite", file.uri, &.{.{ .range = .{ .start = pos, .end = pos }, .newText = try fmt(a, "{s}{s}", .{ prefix, ty }) }});
-        return;
+// Every enabled fix in the file at once, as `flint lint --fix` applies
+// them: in order, skipping any edit that overlaps an earlier one.
+fn fixAll(a: A, file: *nav.File, fixes: []const LintFix, out: *List) !void {
+    var chosen: std.ArrayList(LintFix) = .empty;
+    for (fixes) |fix| if (fix.enabled) try chosen.append(a, fix);
+    std.mem.sort(LintFix, chosen.items, {}, struct {
+        fn less(_: void, x: LintFix, y: LintFix) bool {
+            return before(x.edit.range.start, y.edit.range.start) or (!before(y.edit.range.start, x.edit.range.start) and before(x.edit.range.end, y.edit.range.end));
+        }
+    }.less);
+    var edits: std.ArrayList(actions.Edit) = .empty;
+    for (chosen.items) |fix| {
+        if (edits.getLastOrNull()) |prev| if (before(fix.edit.range.start, prev.range.end)) continue;
+        try edits.append(a, fix.edit);
+    }
+    if (edits.items.len == 0) return;
+    try actions.addVersioned(a, out, "Apply safe lint fixes", "source.fixAll.flint", file.uri, chosen.items[0].version, edits.items);
+}
+
+fn before(x: nav.Position, y: nav.Position) bool {
+    return x.line < y.line or (x.line == y.line and x.character < y.character);
+}
+
+// The same edits as `flint lint --fix`. Inferred annotations come from the
+// checker, spelled as the module can write them; a cursor gets the first.
+fn lint(a: A, file: *nav.File, range: nav.Range, fixes: []const LintFix, id: flint.lint.Id, out: *List) !void {
+    for (fixes) |fix| {
+        if (fix.id != id) continue;
+        // A cursor touching either end counts; a selection must overlap.
+        const cursor = !before(range.start, range.end);
+        if (if (cursor) before(range.start, fix.range.start) or before(fix.range.end, range.start) else !before(range.start, fix.range.end) or !before(fix.range.start, range.end)) continue;
+        const title = if (id == .unused_import) try fmt(a, "Remove unused import {s}", .{fix.name}) else "Add inferred type annotation";
+        try actions.addVersioned(a, out, title, if (id == .unused_import) "quickfix" else "refactor.rewrite", file.uri, fix.version, &.{fix.edit});
+        if (id == .missing_annotation) return;
     }
 }
 

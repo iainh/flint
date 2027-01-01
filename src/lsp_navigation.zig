@@ -210,7 +210,11 @@ fn dispatch(a: A, w: *Writer, id: Value, method: Method, params: Params, idx: *n
                     if (ref.symbol != s or ref.aliased) continue;
                     const group = try groups.getOrPut(a, ref.location.uri);
                     if (!group.found_existing) group.value_ptr.* = .empty;
-                    try group.value_ptr.append(a, .{ .range = ref.location.range, .newText = params.newName });
+                    const edit: Edit = if (ref.shorthand_end) |end| .{
+                        .range = .{ .start = end, .end = end },
+                        .newText = if (eql(u8, params.newName, s.name)) "" else try std.fmt.allocPrint(a, " {s}", .{params.newName}),
+                    } else .{ .range = ref.location.range, .newText = params.newName };
+                    try group.value_ptr.append(a, edit);
                 }
                 var changes: std.json.ArrayHashMap([]const Edit) = .{};
                 for (groups.keys(), groups.values()) |file, edits| try changes.map.put(a, file, edits.items);

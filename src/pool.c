@@ -1,12 +1,13 @@
 #define _GNU_SOURCE
 #include "pool.h"
-#include <pthread.h>
+#include "pal_thread.h"
+#ifdef __linux__
 #include <sched.h>
+#endif
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 
 // DESIGN §§17–18: the parent's job remains live through every nested join.
 // Follow that logical ancestry, not the stack of a thread helping a waiter.
@@ -28,9 +29,9 @@ struct Job {
 };
 
 static _Thread_local Job *current;
-static pthread_once_t once = PTHREAD_ONCE_INIT;
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static pal_once once = PAL_ONCE_INIT;
+static pal_mutex lock = PAL_MUTEX_INIT;
+static pal_cond changed = PAL_COND_INIT;
 static Job *ready, **tail = &ready;
 static int width, active, outstanding;
 static unsigned long returning, turn;
@@ -71,9 +72,9 @@ static void execute(Job *job) {
     if (!job_cancelled(job)) {
         Job *saved = current;
         current = job;
-        pthread_mutex_unlock(&lock);
+        pal_mutex_unlock(&lock);
         job->run(job->ctx);
-        pthread_mutex_lock(&lock);
+        pal_mutex_lock(&lock);
         current = saved;
     }
 
@@ -81,24 +82,24 @@ static void execute(Job *job) {
     if (job->sibling) job->sibling->link = job->link;
     outstanding--;
     free(job);
-    pthread_cond_broadcast(&changed);
+    pal_cond_broadcast(&changed);
 }
 
-static void *worker(void *unused) {
-    (void)unused;
-    pthread_mutex_lock(&lock);
+static PAL_THREAD_FN(worker) {
+    (void)arg;
+    pal_mutex_lock(&lock);
     for (;;) {
         while (!ready || active == width || turn != returning)
-            pthread_cond_wait(&changed, &lock);
+            pal_cond_wait(&changed, &lock);
         active++;
         execute(ready);
         active--;
     }
-    return NULL;
+    return PAL_THREAD_RETURN;
 }
 
 static void init(void) {
-    long count = sysconf(_SC_NPROCESSORS_ONLN);
+    long count = pal_processor_count();
 #ifdef __linux__
     cpu_set_t mask;
     if (!sched_getaffinity(0, sizeof mask, &mask)) count = CPU_COUNT(&mask);
@@ -124,26 +125,26 @@ static void init(void) {
     // One spare stack can use a lent permit. Never create a thread per wait.
     // Fall back to fewer workers on resource pressure, or refuse creation.
     for (int i = 0; i <= width; i++) {
-        pthread_t thread;
-        if (pthread_create(&thread, NULL, worker, NULL)) {
-            pthread_mutex_lock(&lock);
+        pal_thread thread;
+        if (pal_thread_start(&thread, worker, NULL)) {
+            pal_mutex_lock(&lock);
             width = i;
-            pthread_mutex_unlock(&lock);
+            pal_mutex_unlock(&lock);
             break;
         }
         // Process lifetime: an atexit join could wait on the worker that
         // called fl_trap (runtime.c) or on a parent waiting for that worker.
-        pthread_detach(thread);
+        pal_thread_detach(thread);
     }
 }
 
 int fl_workers(void) {
-    pthread_once(&once, init);
+    pal_call_once(&once, init);
     return width ? width : 1;
 }
 
 FlGroup *fl_group_new(void) {
-    pthread_once(&once, init);
+    pal_call_once(&once, init);
     if (!width) return NULL;
     FlGroup *g = calloc(1, sizeof *g);
     if (g) {
@@ -154,7 +155,7 @@ FlGroup *fl_group_new(void) {
 }
 
 int fl_group_start(FlGroup *g, void (*run)(void *), void *ctx) {
-    pthread_mutex_lock(&lock);
+    pal_mutex_lock(&lock);
     Job *job = NULL;
     if (!g->closed && !fl_group_cancelled(g) && outstanding < MaxJobs)
         job = malloc(sizeof *job);
@@ -171,8 +172,8 @@ int fl_group_start(FlGroup *g, void (*run)(void *), void *ctx) {
         outstanding++;
     }
     int admitted = job != NULL;
-    pthread_cond_broadcast(&changed);
-    pthread_mutex_unlock(&lock);
+    pal_cond_broadcast(&changed);
+    pal_mutex_unlock(&lock);
     return admitted;
 }
 
@@ -182,7 +183,7 @@ int fl_group_start(FlGroup *g, void (*run)(void *), void *ctx) {
 static _Thread_local int yielding;
 
 void fl_group_yield(void) {
-    pthread_mutex_lock(&lock);
+    pal_mutex_lock(&lock);
     int ran = 0;
     if (current && !yielding && ready && turn == returning) {
         yielding = 1;
@@ -190,23 +191,23 @@ void fl_group_yield(void) {
         yielding = 0;
         ran = 1;
     }
-    pthread_mutex_unlock(&lock);
+    pal_mutex_unlock(&lock);
     if (!ran) sched_yield();
 }
 
 void fl_group_cancel_child(FlGroup *g, void *ctx) {
-    pthread_mutex_lock(&lock);
+    pal_mutex_lock(&lock);
     for (Job *job = g->children; job; job = job->sibling)
         if (job->ctx == ctx) atomic_store(&job->cancelled, 1);
-    pthread_cond_broadcast(&changed);
-    pthread_mutex_unlock(&lock);
+    pal_cond_broadcast(&changed);
+    pal_mutex_unlock(&lock);
 }
 
 void fl_group_cancel(FlGroup *g) {
-    pthread_mutex_lock(&lock);
+    pal_mutex_lock(&lock);
     atomic_store(&g->cancelled, 1);
-    pthread_cond_broadcast(&changed);
-    pthread_mutex_unlock(&lock);
+    pal_cond_broadcast(&changed);
+    pal_mutex_unlock(&lock);
 }
 
 // DESIGN §18, “A join should run the work it needs”. A single-child wait
@@ -241,40 +242,40 @@ static void drain(FlGroup *g, int single, void *ctx) {
                 continue;
             }
         }
-        // POSIX pthread_cond_wait atomically releases lock and registers the
+        // POSIX pal_cond_wait atomically releases lock and registers the
         // waiter. No completion or enqueue can slip between check and sleep.
         if (held) {
             held = 0;
             active--;
-            pthread_cond_broadcast(&changed);
+            pal_cond_broadcast(&changed);
         }
-        pthread_cond_wait(&changed, &lock);
+        pal_cond_wait(&changed, &lock);
     }
     // Native drivers need a permit only while helping. Resume parked Flint
     // frames in ticket order before admitting fresh work.
     if (current && !held) {
         unsigned long ticket = returning++;
-        while (ticket != turn || active == width) pthread_cond_wait(&changed, &lock);
+        while (ticket != turn || active == width) pal_cond_wait(&changed, &lock);
         active++;
         turn++;
-        pthread_cond_broadcast(&changed);
+        pal_cond_broadcast(&changed);
     }
 }
 
 void fl_group_wait(FlGroup *g, void *ctx) {
-    pthread_mutex_lock(&lock);
+    pal_mutex_lock(&lock);
     drain(g, 1, ctx);
-    pthread_mutex_unlock(&lock);
+    pal_mutex_unlock(&lock);
 }
 
 int fl_group_join_status(FlGroup *g) {
-    pthread_mutex_lock(&lock);
+    pal_mutex_lock(&lock);
     g->closed = 1;
     drain(g, 0, NULL);
     int status = g->parent && job_cancelled(g->parent)              ? FL_GROUP_OUTER_CANCELLED
                  : atomic_load(&g->cancelled)                     ? FL_GROUP_CANCELLED
                                                                   : FL_GROUP_OK;
-    pthread_mutex_unlock(&lock);
+    pal_mutex_unlock(&lock);
     free(g);
     return status;
 }
@@ -282,24 +283,24 @@ int fl_group_join_status(FlGroup *g) {
 // Give up this worker's CPU permit around a passive wait, and take one back
 // in ticket order, as a join does after it stops helping.
 void fl_group_lend_permit(void) {
-    pthread_mutex_lock(&lock);
+    pal_mutex_lock(&lock);
     if (current) {
         active--;
-        pthread_cond_broadcast(&changed);
+        pal_cond_broadcast(&changed);
     }
-    pthread_mutex_unlock(&lock);
+    pal_mutex_unlock(&lock);
 }
 
 void fl_group_reclaim_permit(void) {
-    pthread_mutex_lock(&lock);
+    pal_mutex_lock(&lock);
     if (current) {
         unsigned long ticket = returning++;
-        while (ticket != turn || active == width) pthread_cond_wait(&changed, &lock);
+        while (ticket != turn || active == width) pal_cond_wait(&changed, &lock);
         active++;
         turn++;
-        pthread_cond_broadcast(&changed);
+        pal_cond_broadcast(&changed);
     }
-    pthread_mutex_unlock(&lock);
+    pal_mutex_unlock(&lock);
 }
 
 int fl_group_join(FlGroup *g) { return fl_group_join_status(g) == FL_GROUP_OK; }

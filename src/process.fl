@@ -39,8 +39,14 @@ pub type Output {
 ///
 /// Searches `PATH` when `program` is a bare name, reads stdin from
 /// `/dev/null`, and waits for both stdout and stderr to close and the child
-/// to exit. Returns `Error` only if launching the child fails; a non-zero
-/// exit code or signal termination is returned inside `Ok(Output(...))`.
+/// to exit. Returns `Error` only if launching the child fails, with
+/// `Error("FileNotFound")` for a missing program; a non-zero exit code or
+/// signal termination is returned inside `Ok(Output(...))`.
+///
+/// On Windows, a bare name is searched only on `PATH` (adding `.exe`), never
+/// in the working directory. Stdin reads from `NUL`, arguments are quoted
+/// for the Microsoft C runtime without a shell, and an abnormal exit status
+/// such as `0xC0000005` is negative.
 ///
 /// ```flint
 /// import flint/bytes
@@ -62,6 +68,10 @@ pub fn run(program: String, args: List(String)) -> Result(Output, String) {}
 /// Uses `path.basename(path)` as `argv[0]`. `path` is passed literally and is
 /// never searched on `PATH`. Returns only if `execve` fails.
 ///
+/// Windows cannot replace a process image. There, `exec` starts `path` with
+/// this process's standard handles, releases every `fs.lock_exclusive` lock
+/// as `execve` would, waits and exits with the child's status.
+///
 /// ```flint no_run
 /// import flint/process
 ///
@@ -81,7 +91,7 @@ pub fn exec(path: String, args: List(String)) -> Result(Nil, String) {}
 pub fn sleep_ms(milliseconds: Int) -> Nil {}
 
 /// Returns the target triple of the host platform (for example
-/// `"x86_64-linux-gnu"` or `"aarch64-linux-musl"`).
+/// `"x86_64-linux-gnu"`, `"aarch64-linux-musl"` or `"x86_64-windows-msvc"`).
 ///
 /// ```flint
 /// import flint/process
@@ -91,6 +101,18 @@ pub fn sleep_ms(milliseconds: Int) -> Nil {}
 /// ```
 @no_suspend
 pub fn host_target() -> String {}
+
+/// Reads environment variable `name`, or returns `Error(Nil)` when it is
+/// unset or its value is not valid UTF-8. Windows reads the UTF-16
+/// environment, so values outside the ANSI code page survive.
+///
+/// ```flint
+/// import flint/process
+///
+/// assert process.env("FLINT_DOC_SURELY_UNSET") == Error(Nil)
+/// ```
+@native_only @no_suspend
+pub fn env(name: String) -> Result(String, Nil) {}
 
 /// Reads a monotonic clock in nanoseconds.
 ///

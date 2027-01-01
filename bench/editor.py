@@ -53,10 +53,11 @@ def diagnostic(proc, uri, version, kind='valid'):
         message = receive(proc)
         assert message.get('method') == 'textDocument/publishDiagnostics', message
         report = message['params']
+        # Lint warnings on the compiler's own sources are expected and timed.
+        errors = [d for d in report['diagnostics'] if d.get('source') != 'flint lint']
         if (report['uri'], report.get('version')) != (uri, version):
-            assert not report['diagnostics'], report
+            assert not errors, report
             continue  # An edit can also republish a dependent file's diagnostics.
-        errors = report['diagnostics']
         if kind == 'type-error':
             assert len(errors) == 1 and 'type mismatch' in errors[0]['message'], report
         elif kind == 'incomplete':
@@ -323,8 +324,7 @@ def measure(compiler, project, command, target):
         send(proc, 'initialized', {})
         send(proc, 'textDocument/didOpen', {'textDocument': {
             'uri': uri, 'languageId': 'flint', 'version': 1, 'text': source}})
-        report = receive(proc)['params']
-        assert report['uri'] == uri and not report['diagnostics'], report
+        diagnostic(proc, uri, 1)
         print(f'launch to first check: {(perf_counter_ns() - start) / 1e6:.2f} ms')
         samples = {'error': [], 'repair': []}
         for version in range(2, 44):
@@ -334,14 +334,8 @@ def measure(compiler, project, command, target):
             start = perf_counter_ns()
             send(proc, 'textDocument/didChange', {'textDocument': {'uri': uri, 'version': version},
                                                   'contentChanges': [{'text': text}]})
-            report = receive(proc)['params']
+            diagnostic(proc, uri, version, 'type-error' if kind == 'error' else 'valid')
             elapsed = (perf_counter_ns() - start) / 1e6
-            assert (report['uri'], report['version']) == (uri, version), report
-            errors = report['diagnostics']
-            if kind == 'error':
-                assert len(errors) == 1 and 'type mismatch' in errors[0]['message'], report
-            else:
-                assert not errors, report
             if version >= 4:
                 samples[kind].append(elapsed)
         # Keep lazy indexing out of the edit loop and measure its first use.
@@ -421,9 +415,9 @@ if __name__ == '__main__':
             else:
                 shutil.copy(ROOT / case / 'flint.toml', project)
                 shutil.copytree(ROOT / case / 'src', project / 'src')
+                if (ROOT / case / 'c').is_dir():
+                    shutil.copytree(ROOT / case / 'c', project / 'c')
             for compiler, command in servers:
-                if case == 'examples/directory' and command == '--lsp':
-                    continue  # front rejects C imports before type checking.
                 print(compiler.name, command)
                 measure(compiler, project, command, target)
                 measure_after_edits(compiler, project, command, target)

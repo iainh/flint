@@ -447,6 +447,19 @@
         }
       ]
     },
+    "scoped": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "@"
+        },
+        {
+          "type": "STRING",
+          "value": "scoped"
+        }
+      ]
+    },
     "type_declaration": {
       "type": "SEQ",
       "members": [
@@ -462,6 +475,10 @@
               {
                 "type": "SYMBOL",
                 "name": "deprecated"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "scoped"
               }
             ]
           }
