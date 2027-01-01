@@ -328,6 +328,8 @@ static void check_path(void) {
     assert(equal(fl_path_join(LIT("C:/a"), LIT("D:/b")), "D:/b", 4));
     assert(equal(fl_path_join(LIT("C:/a"), LIT("\\b")), "\\b", 2));
     assert(equal(fl_path_join(LIT("C:"), LIT("b")), "C:b", 3));
+    assert(equal(fl_path_join(LIT("//server/share"), LIT("b")), "//server/share/b", 16));
+    assert(equal(fl_path_join(LIT("\\\\server\\share"), LIT("b")), "\\\\server\\share/b", 16));
 }
 
 // LSP edit coalescing: a non-blocking read returns what is ready, never waits.

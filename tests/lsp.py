@@ -1216,7 +1216,7 @@ class LanguageServer(unittest.TestCase):
         data += self.frame('textDocument/didChange', {
             'textDocument': {'uri': main.as_uri(), 'version': 2}, 'contentChanges': [{'text': source}]})
         fd = self.server.stdin.fileno()
-        self.assertLessEqual(len(data), os.fpathconf(fd, 'PC_PIPE_BUF'))
+        self.assertLessEqual(len(data), pipe_buf(fd))
         self.assertEqual(os.write(fd, data), len(data))
         for message in self.messages('main v2 lint'):
             params = message.get('params', {})

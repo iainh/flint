@@ -56,7 +56,8 @@ pub fn decode_on(windows: Bool, uri: String) -> Result(String, Nil) {
 fn letter(b: Int) -> Bool { between(lower(b), 97, 122) }
 
 // "/c:/x" becomes "C:/x". One drive spelling keeps one workspace entry.
-fn local(windows: Bool, path: String) -> String {
+fn local(windows: Bool, decoded: String) -> String {
+  let path = case windows { True -> string.replace(decoded, "\\", "/") False -> decoded }
   let data = bytes.from_string(path)
   case windows && letter(bytes.get_or(data, 1, -1)) && bytes.get_or(data, 2, -1) == 58 {
     True -> {
@@ -69,7 +70,7 @@ fn local(windows: Bool, path: String) -> String {
 
 // "//server/share/rest": dot segments never climb above the share.
 fn share(path: String) -> Result(String, Nil) {
-  case string.split(path, "/") {
+  case string.split(string.replace(path, "\\", "/"), "/") {
     ["", "", server, name, ..rest] if server != "" && name != "" ->
       Ok("//" <> server <> "/" <> name <> normalize("/" <> string.join(rest, "/")))
     _ -> Error(Nil)
@@ -144,7 +145,8 @@ fn hex(n: Int) -> String {
 
 // Encode each UTF-8 byte exactly once. Invalid paths have no file URI.
 // Windows drive paths keep the colon unescaped, as RFC 8089 writes them.
-pub fn encode_on(windows: Bool, path: String) -> String {
+pub fn encode_on(windows: Bool, input: String) -> String {
+  let path = case windows { True -> string.replace(input, "\\", "/") False -> input }
   let data = bytes.from_string(path)
   case windows && letter(bytes.get_or(data, 0, -1)) && bytes.get_or(data, 1, -1) == 58 && bytes.get_or(data, 2, -1) == 47 {
     True -> {

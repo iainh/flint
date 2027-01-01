@@ -43,9 +43,11 @@ Word fl_path_join(Word left, Word right) {
         fl_drop(right);
         return left;
     }
-    // A drive-relative "C:" joins as "C:name", as ntpath.join does.
-    if (!separator(fl_bytes(left)[n - 1]) && root(fl_bytes(left), n) != n)
-        left = fl_concat(left, fl_literal("/", 1));
+#ifdef _WIN32
+    // Only a bare drive joins without a separator. A UNC share needs one.
+    if (n == 2 && drive(fl_bytes(left), n)) return fl_concat(left, right);
+#endif
+    if (!separator(fl_bytes(left)[n - 1])) left = fl_concat(left, fl_literal("/", 1));
     return fl_concat(left, right);
 }
 

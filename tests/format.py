@@ -37,6 +37,8 @@ class Formatter(unittest.TestCase):
             path.write_bytes(data)
         self.main.chmod(0o600)
         nested.chmod(0o664)
+        # Windows keeps only a read-only flag, so compare with what chmod set.
+        modes = [p.stat().st_mode & 0o777 for p in (self.main, nested)]
         # Detect a rewrite even if the bytes are identical.
         os.utime(clean, (1000000000, 1000000000))
         stamp = clean.stat().st_mtime_ns
@@ -44,8 +46,7 @@ class Formatter(unittest.TestCase):
         self.assertCountEqual(self.invoke('--check', status=1), changed)
         self.assertEqual({p: p.read_bytes() for p in original}, original)
         self.assertCountEqual(self.invoke(), changed)
-        self.assertEqual(self.main.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(nested.stat().st_mode & 0o777, 0o664)
+        self.assertEqual([p.stat().st_mode & 0o777 for p in (self.main, nested)], modes)
         expected = {**original, self.main: b'pub fn main() -> Int { 42 }\n',
                     nested: b'pub fn answer() -> Int { 40 + 2 }\n'}
         self.assertEqual({p: p.read_bytes() for p in expected}, expected)

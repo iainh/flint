@@ -91,6 +91,26 @@ class Bootstrap(unittest.TestCase):
                 p = self.invoke(project, project / 'build' / name, stdin=stdin, status=status)
                 self.assertEqual((p.stdout, p.stderr), (stdout, stderr))
 
+    def test_editor_file_uris(self):
+        # Exercise both path conventions without a network share or a second OS.
+        project = self.project()
+        shutil.copy(ROOT / 'compiler/src/editor_path.fl', project / 'src')
+        (project / 'src/main.fl').write_text(r'''import editor_path as uri
+pub fn main() -> Nil {
+  assert uri.decode_on(True, "file:///c%3A/proj/src/main.fl") == Ok("C:/proj/src/main.fl")
+  assert uri.decode_on(True, "file:///C:/proj/src/main.fl") == Ok("C:/proj/src/main.fl")
+  assert uri.decode_on(False, "file:///c%3A/proj/src/main.fl") == Ok("/c:/proj/src/main.fl")
+  assert uri.encode_on(True, "c:\\a b\\main.fl") == "file:///C:/a%20b/main.fl"
+  assert uri.decode_on(True, "file:///C:/a%5Cb.fl") == Ok("C:/a/b.fl")
+  assert uri.decode_on(False, "file:///a%5Cb.fl") == Ok("/a\\b.fl")
+  assert uri.encode_on(True, "\\\\server\\share\\café.fl") == "file://server/share/caf%C3%A9.fl"
+  assert uri.decode_on(True, "file://server/share/../caf%C3%A9.fl") == Ok("//server/share/café.fl")
+  assert uri.decode_on(False, "file://server/share/a.fl") == Error(Nil)
+  Nil
+}
+''', encoding='utf-8')
+        self.build(FRONT, project, 'probe', [(b'', 0, b'', b'')])
+
     def test_examples(self):
         # tests/batch.py: ordered joins, empty input and failure before output.
         batch = (

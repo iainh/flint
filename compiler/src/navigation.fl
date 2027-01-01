@@ -9,6 +9,7 @@ import flint/fs
 import flint/int
 import flint/list
 import flint/path
+import flint/process
 import flint/set
 import flint/string
 import headers
@@ -468,11 +469,15 @@ pub fn project(root: String, cache: editor.Cache, stdlib: List(syntax.Module), p
     let col = syntax.column(at) - 1
     let span = spans.Span(row, col, row, col + string.byte_length(name))
     let site = Site(headers.qualify(owner, name), span, Definition(name, 12, span, "", False), unknown(), dict.new())
+    // Clang on Windows spells locations with backslashes, such as .\nested.h.
+    let file = case windows() { True -> string.replace(file, "\\", "/") False -> file }
     let target = case file { "/" <> _ -> file "./" <> rest -> path.join(root, rest) _ -> path.join(root, file) }
     [File(editor_path.encode(target), owner, [site], [], RenameIndex(dict.new(), dict.new())), ..acc]
   })
   Snapshot(root, docs, current, index, files)
 }
+
+fn windows() -> Bool { string.ends_with(process.host_target(), "-windows-msvc") }
 
 fn materialize(root: String, d: editor.Document, index: Result(check.Solved, String)) -> File {
   case d { editor.Document(name, text, m) -> {
