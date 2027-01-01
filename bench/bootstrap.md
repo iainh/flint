@@ -304,6 +304,18 @@ When a match is the last use of a box, both compilers load the fields it needs, 
 
 The last two rows are a loop that does nothing else, about 2.5 ns more per match with `front`. Its parser reads both kinds of box and still gains.
 
+## Readers borrow what the caller keeps
+
+Small functions often read one field of a record that their caller goes on using, as `syntax.text(cursor)` does. Release builds find the parameters that a function only reads and compile a [second version that borrows them](../src/borrow.zig). A call uses it when the caller needs the value afterwards. If any borrowed argument is at its last use, the call keeps the ordinary version, which can take fields out of the box and update them in place. The [self-hosted compiler](../compiler/src/lend.fl) adds only the versions that something calls, and keeps the ordinary call if one of the borrowed arguments is a new value.
+
+| `front serial`, 30 pairs | `flint` | Self-built `front` |
+|---|---:|---:|
+| Retains, before → after | 3,707,332 → 2,378,585 | 4,220,354 → 2,776,183 |
+| Median pair | 11.3% faster | 12.3% faster |
+| Executable text, bytes | 1,664,380 → 1,734,780 | 1,725,924 → 1,805,732 |
+
+Functions above 60 instructions keep one version. Raising that limit to 250 in `flint` removed only about 2,800 more retains and added 64 KB of code.
+
 ## Known callbacks and safe list fusion
 
 For `list.fold` and `list.map_reduce`, both compilers can call a project function or inline lambda directly. The worker passes captured `Int` and `Bool` values as arguments. Dynamic callbacks and managed captures still use closures. This alone changes no callback order: `map_reduce` already interleaves its two callbacks.

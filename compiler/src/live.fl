@@ -52,11 +52,29 @@ fn added(log: List(String), live: Dict(String, core.Expr), base: Dict(String, co
   }
 }
 
-// Evaluation runs left to right, so visit operands right to left.
+fn plain(x: core.Expr) -> Bool { case x { core.Expr(_, _, core.Local(_)) -> True _ -> False } }
+
+// Evaluation runs left to right, so visit operands right to left. Naming a
+// local runs no code: its owner can stay until the operation itself, so that
+// operands on either side still borrow it. Visit those first.
 fn operands(xs: List(core.Expr), live: Live) -> Owned(List(core.Expr)) {
-  list.fold_right(xs, Owned([], live), fn(acc, x) {
-    case acc { Owned(ys, after) -> case expr(x, after) { Owned(y, before) -> Owned([y, ..ys], before) } }
-  })
+  let visit = fn(ys, start, locals) {
+    list.fold_right(ys, Owned([], start), fn(acc, x) {
+      let Owned(done, after) = acc
+      case plain(x) == locals {
+        True -> { let Owned(y, before) = expr(x, after) Owned([y, ..done], before) }
+        False -> Owned([x, ..done], after)
+      }
+    })
+  }
+  let Owned(ys, middle) = visit(xs, live, True)
+  case list.all(xs, plain) {
+    True -> Owned(ys, middle)
+    False -> {
+      let Owned(zs, before) = visit(xs, middle, False)
+      Owned(list.map2(ys, zs, fn(y, z) { case z { core.Expr(_, _, core.Local(_)) -> y _ -> z } }), before)
+    }
+  }
 }
 
 // A let can hide a name that is still live outside its block. Remember
@@ -263,4 +281,16 @@ pub fn function(f: core.Fun) -> core.Fun {
   case f { core.Fun(name, params, result, body) -> case abstraction(params, body, none()) {
     Function(ps, x, _) -> core.Fun(name, ps, result, x)
   } }
+}
+
+// The caller keeps the lent parameters. They stay live past the result, so
+// every use reads or copies them and nothing here releases them.
+pub fn lend(f: core.Fun, lent: List(Bool)) -> core.Fun {
+  let core.Fun(name, params, result, core.Expr(at, _, _) as body) = f
+  let after = list.fold(list.zip(params, lent), none(), fn(acc, pair) { case pair {
+    #(core.Param(n, t), True) -> restore(acc, n, Ok(core.Expr(at, t, core.Local(n))))
+    _ -> acc
+  } })
+  let Function(ps, x, _) = abstraction(params, body, after)
+  core.Fun(name, ps, result, x)
 }

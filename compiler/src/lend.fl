@@ -1,0 +1,183 @@
+import core
+import flint/dict
+import flint/list
+import flint/result
+import flint/string
+import joins
+import live
+import syntax
+
+// Borrowed parameters, as in src/borrow.zig. Ullrich and de Moura
+// (doi:10.1145/3412932.3412935 §4) infer which parameters a function only
+// reads. Brandon et al. (doi:10.1145/3798221) show why calls of the same
+// function need different modes, so keep the owning version for last uses:
+// it can move fields out of its argument. Release builds only, since an
+// edit to a callee could change the modes that its callers depend on.
+
+// For each private reader, which parameters it leaves with the caller.
+pub type Readers { Readers(Dict(String, List(Bool))) }
+
+// A second copy must cost less than the count updates it saves.
+const limit = 60
+
+pub fn name(f: String) -> String { f <> "$borrow" }
+pub fn is_reader(f: String) -> Bool { string.ends_with(f, "$borrow") }
+pub fn has(readers: Readers, f: String) -> Bool { let Readers(table) = readers dict.has_key(table, f) }
+
+// Operations that llvm.fl can run on a borrowed operand.
+fn reads(readers: Dict(String, List(Bool)), f: String, i: Int) -> Bool {
+  case f, i {
+    "flint/string.byte_length", 0 | "flint/bytes.length", 0 | "flint/bytes.get_or", 0 | "flint/bytes.skip_ascii_word", 0
+    | "flint/string.starts_with", _ | "dict_get$", 0 | "dict_get$", 1 -> True
+    _, _ -> case dict.get(readers, f) {
+      Ok(lent) -> result.unwrap(list.first(list.drop(lent, i)), False)
+      Error(_) -> False
+    }
+  }
+}
+
+fn keeps(p: core.Pat) -> Bool {
+  case p { core.Bind("_", _) -> False core.Bind(_, _) | core.Alias(_, _) -> True _ -> False }
+}
+
+// The names that some use takes over. A closure takes all that it reads.
+fn taken(readers: Dict(String, List(Bool)), e: core.Expr, captured: Bool, acc: Dict(String, Bool)) -> Dict(String, Bool) {
+  let core.Expr(_, _, node) = e
+  let arms_taken = fn(arms, seen) { list.fold(arms, seen, fn(out, arm) { let core.Arm(_, body) = arm taken(readers, body, captured, out) }) }
+  let all = fn(xs) { list.fold(xs, acc, fn(out, x) { taken(readers, x, captured, out) }) }
+  case node {
+    core.Local(n) -> dict.insert(acc, n, True)
+    core.Match(core.Expr(_, _, core.Local(n)), arms) -> {
+      let whole = captured || list.any(arms, fn(arm) { let core.Arm(p, _) = arm keeps(p) })
+      arms_taken(arms, case whole { True -> dict.insert(acc, n, True) False -> acc })
+    }
+    core.Match(x, arms) -> arms_taken(arms, taken(readers, x, captured, acc))
+    core.Direct(f, args) -> list.index_fold(args, acc, fn(out, x, i) { case x {
+      core.Expr(_, _, core.Local(_)) if !captured -> case reads(readers, f, i) { True -> out False -> taken(readers, x, captured, out) }
+      _ -> taken(readers, x, captured, out)
+    } })
+    core.Binary(op, a, b) -> {
+      let text = case op, core.ty(a) { syntax.Eq, core.Con("String", _) | syntax.Ne, core.Con("String", _) -> !captured _, _ -> False }
+      list.fold([a, b], acc, fn(out, x) { case x {
+        core.Expr(_, _, core.Local(_)) if text -> out
+        _ -> taken(readers, x, captured, out)
+      } })
+    }
+    core.Make(_, xs) | core.Jump(_, xs) -> all(xs)
+    core.Apply(f, xs) -> all([f, ..xs])
+    core.Neg(a) -> taken(readers, a, captured, acc)
+    core.Let(_, a, b) -> taken(readers, b, captured, taken(readers, a, captured, acc))
+    core.Join(_, _, a, b) -> taken(readers, b, captured, taken(readers, a, captured, acc))
+    core.Lambda(_, body) -> taken(readers, body, True, acc)
+    _ -> acc
+  }
+}
+
+// Start from every managed parameter and remove the ones that a body takes,
+// until the recursive calls agree.
+fn settle(functions: List(core.Fun), readers: Dict(String, List(Bool))) -> Dict(String, List(Bool)) {
+  let #(next, changed) = list.fold(functions, #(readers, False), fn(acc, f) {
+    let #(table, changed) = acc
+    let core.Fun(id, ps, _, body) = f
+    case dict.get(table, id) {
+      Error(_) -> acc
+      Ok(old) -> {
+        let gone = taken(table, body, False, dict.new())
+        let lent = list.map2(ps, old, fn(p, x) { let core.Param(n, _) = p x && !dict.has_key(gone, n) })
+        case lent == old, list.any(lent, fn(x) { x }) {
+          True, _ -> acc
+          _, True -> #(dict.insert(table, id, lent), True)
+          _, False -> #(dict.delete(table, id), True)
+        }
+      }
+    }
+  })
+  case changed { True -> settle(functions, next) False -> next }
+}
+
+pub fn infer(functions: List(core.Fun)) -> Readers {
+  let small = list.filter(functions, fn(f) { let core.Fun(_, _, _, body) = f joins.size(body, limit) > 0 })
+  Readers(settle(small, list.fold(small, dict.new(), fn(acc, f) {
+    let core.Fun(id, ps, _, _) = f
+    let lent = list.map(ps, fn(p) { let core.Param(n, t) = p n != "_" && live.managed(t) })
+    case list.any(lent, fn(x) { x }) { True -> dict.insert(acc, id, lent) False -> acc }
+  })))
+}
+
+// The version that leaves its arguments with the caller.
+pub fn reader(readers: Readers, f: core.Fun) -> Result(core.Fun, Nil) {
+  let Readers(table) = readers
+  let core.Fun(id, ps, t, body) = f
+  result.map(dict.get(table, id), fn(lent) { live.lend(core.Fun(name(id), ps, t, body), lent) })
+}
+
+// Whether evaluating e gives up n's reference.
+fn gives(e: core.Expr, n: String) -> Bool {
+  let core.Expr(_, _, node) = e
+  let any = fn(xs) { list.any(xs, fn(x) { gives(x, n) }) }
+  case node {
+    core.Local(x) -> x == n
+    core.Direct(_, xs) | core.Make(_, xs) | core.Jump(_, xs) -> any(xs)
+    core.Apply(f, xs) -> any([f, ..xs])
+    core.Binary(_, a, b) | core.Let(_, a, b) | core.Join(_, _, a, b) -> gives(a, n) || gives(b, n)
+    core.Neg(a) -> gives(a, n)
+    core.Match(x, arms) -> gives(x, n) || list.any(arms, fn(arm) { let core.Arm(_, body) = arm gives(body, n) })
+    core.Drop(xs, body) -> any(xs) || gives(body, n)
+    core.Closure(xs, _, _) -> any(xs)
+    _ -> False
+  }
+}
+
+// Lend every argument that the reader expects, or none of them: a value
+// made for the call would need a release after it.
+fn lend(lent: List(Bool), args: List(core.Expr), acc: List(core.Expr)) -> Result(List(core.Expr), Nil) {
+  case lent, args {
+    [True, ..more], [core.Expr(at, t, core.Copy(n)), ..rest] -> case list.any(rest, fn(x) { gives(x, n) }) {
+      True -> Error(Nil)
+      False -> lend(more, rest, [core.Expr(at, t, core.Borrow(n)), ..acc])
+    }
+    [True, .._], _ -> Error(Nil)
+    [False, ..more], [x, ..rest] -> lend(more, rest, [x, ..acc])
+    _, _ -> Ok(list.reverse(acc))
+  }
+}
+
+fn block(table: Dict(String, List(Bool)), e: core.Expr, steps: List(core.Step)) -> core.Expr {
+  case e {
+    core.Expr(at, _, core.Let(n, value, body)) -> block(table, body, [core.Step(at, n, expr(table, value)), ..steps])
+    _ -> core.sequence(steps, expr(table, e))
+  }
+}
+
+fn expr(table: Dict(String, List(Bool)), e: core.Expr) -> core.Expr {
+  let core.Expr(at, t, node) = e
+  let go = fn(x) { expr(table, x) }
+  let all = fn(xs) { list.map(xs, go) }
+  case node {
+    core.Let(_, _, _) -> block(table, e, [])
+    _ -> core.Expr(at, t, case node {
+      core.Direct(f, args) -> {
+        let xs = all(args)
+        let borrowed = result.try(dict.get(table, f), fn(lent) { lend(lent, xs, []) })
+        case borrowed { Ok(ys) -> core.Direct(name(f), ys) Error(_) -> core.Direct(f, xs) }
+      }
+      core.Make(tag, xs) -> core.Make(tag, all(xs))
+      core.Jump(j, xs) -> core.Jump(j, all(xs))
+      core.Apply(f, xs) -> core.Apply(go(f), all(xs))
+      core.Binary(op, a, b) -> core.Binary(op, go(a), go(b))
+      core.Neg(a) -> core.Neg(go(a))
+      core.Match(x, arms) -> core.Match(go(x), list.map(arms, fn(arm) { let core.Arm(p, body) = arm core.Arm(p, go(body)) }))
+      core.Drop(xs, body) -> core.Drop(xs, go(body))
+      core.Closure(xs, ps, body) -> core.Closure(xs, ps, go(body))
+      core.Join(j, ps, body, start) -> core.Join(j, ps, go(body), go(start))
+      _ -> node
+    })
+  }
+}
+
+// Calls in a function that live.fl has finished.
+pub fn calls(readers: Readers, f: core.Fun) -> core.Fun {
+  let Readers(table) = readers
+  let core.Fun(id, ps, t, body) = f
+  core.Fun(id, ps, t, expr(table, body))
+}

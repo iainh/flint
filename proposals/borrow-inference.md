@@ -1,6 +1,8 @@
 # Automatic borrowing across Flint functions
 
-**Proposal.** Infer which arguments a private function only reads. Start with direct calls that return scalars. Keep the existing owning convention when the compiler can't prove a borrow safe. Developers should be able to extract a helper without adding annotations or paying for a reference count update on every call.
+**Proposal, implemented in 0.24 for release builds.** Each small reader gets a second version that borrows, and a call uses it only when the caller still needs the value. So a release never moves, and a reader can return an owned child as well as a scalar.
+
+Infer which arguments a private function only reads. Start with direct calls that return scalars. Keep the existing owning convention when the compiler can't prove a borrow safe. Developers should be able to extract a helper without adding annotations or paying for a reference count update on every call.
 
 Start with [field reads in the lexer](field-projection-borrowing.md) and [transfers from discarded records](field-transfer.md). Neither requires changing a function signature. Then extend the same reasoning across private byte readers. Defer borrowed return values, references stored in the heap and specialization by ownership mode until a profile shows what the simpler approach missed.
 

@@ -252,7 +252,7 @@ fn leaves(site: Site, e: core.Expr, steps: List(core.Step)) -> core.Expr {
 // that a match may open up come from the whole program, or from nowhere.
 type State { State(Int, Dict(String, core.Fun), String) }
 
-fn size(e: core.Expr, left: Int) -> Int {
+pub fn size(e: core.Expr, left: Int) -> Int {
   let each = fn(xs, rest) { list.fold(xs, rest, fn(acc, x) { size(x, acc) }) }
   let core.Expr(_, _, node) = e
   case left <= 0, node {

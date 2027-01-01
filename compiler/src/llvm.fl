@@ -10,6 +10,7 @@ import flint/string
 import flint/writer
 import intrinsic
 import joins
+import lend
 import live
 import ranges
 import recursion
@@ -121,6 +122,12 @@ fn operand(g: Gen, s: Scope, name: String) -> Value {
   }
 }
 
+// Note a call to a reader, so that emit adds just the ones in use.
+fn wanted(g: Gen, name: String) -> Gen {
+  let Gen(i, n, code, data, jobs, decls, err) = g
+  Gen(i, n, code, data, jobs, dict.insert(decls, name, name), err)
+}
+
 // Emit a declaration or shared constant the first time a body needs it.
 fn once(g: Gen, name: String, text: String) -> Gen {
   case g { Gen(i, n, code, data, jobs, decls, err) -> {
@@ -147,7 +154,7 @@ pub fn symbol(name: String) -> String {
 fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) -> Value {
   case s {
     Scope(names, _, _, _) -> case dict.get(names, name) {
-      Ok(_) -> Value(g, symbol(name))
+      Ok(_) -> Value(case lend.is_reader(name) { True -> wanted(g, name) False -> g }, symbol(name))
       Error(_) -> case intrinsic.symbol(name, args, result) {
         Error(e) -> Value(fail(g, e), "")
         Ok(c) -> case worker(c) {
@@ -1097,8 +1104,8 @@ fn periodic(g: Gen, fast: String, args: String, count: String, period: String, c
 
 // Ghodrat et al., doi:10.1007/s10617-009-9043-5. Dispatch once, outside
 // both loops. Calls through the original symbol still take this guard.
-fn version(g: Gen, names: Dict(String, core.Fun), f: core.Fun, path: String) -> Gen {
-  case live.function(joins.function(f, names)) { core.Fun(name, params, _, body) -> case ranges.countdown(names, f) {
+fn version(g: Gen, names: Dict(String, core.Fun), f: core.Fun, owned: core.Fun, path: String) -> Gen {
+  case owned { core.Fun(name, params, _, body) -> case ranges.countdown(names, f) {
     Error(_) -> function(g, names, name, Job(symbol(name), path, [], params, body), "")
     Ok(#(counter, slot, reduction)) -> {
       let args = comma(inputs(params, 0), fn(w, item) { case item { Local(_, _, v) -> writer.write(w, "i64 noundef " <> v) } })
@@ -1202,11 +1209,37 @@ fn index(functions: List(core.Fun)) -> Dict(String, core.Fun) {
   })
 }
 
+// Readers can call more readers, so repeat until none is new.
+fn added(g: Gen, names: Dict(String, core.Fun), readers: lend.Readers, left: List(core.Fun)) -> Gen {
+  let Gen(_, _, _, _, _, decls, _) = g
+  let #(now, later) = list.partition(left, fn(f) { let core.Fun(name, _, _, _) = f dict.has_key(decls, lend.name(name)) })
+  case now {
+    [] -> g
+    _ -> added(list.fold(now, g, fn(acc, f) {
+      let core.Fun(name, _, _, _) = f
+      case lend.reader(readers, f), constant(acc, source_path(name), False) {
+        Ok(second), Value(out, path) -> {
+          let core.Fun(other, ps, _, body) = lend.calls(readers, second)
+          lifted(function(out, names, other, Job(symbol(other), path, [], ps, body), ""), names)
+        }
+        Error(_), _ -> acc
+      }
+    }), names, readers, later)
+  }
+}
+
 pub fn emit(input: List(core.Fun)) -> Result(String, String) {
   let functions = list.flat_map(state.split_all(input), recursion.versions)
-  let names = index(functions)
+  let plain = index(functions)
+  let joined = list.map(functions, fn(f) { joins.function(f, plain) })
+  let readers = lend.infer(joined)
+  let names = list.fold(joined, plain, fn(acc, f) {
+    let core.Fun(name, _, _, _) = f
+    case lend.has(readers, name) { True -> dict.insert(acc, lend.name(name), f) False -> acc }
+  })
   let start = initial(0, runtime())
-  let generated = list.fold(functions, start, fn(g, f) {
+  let generated = list.fold(list.zip(functions, joined), start, fn(g, pair) {
+    let #(f, ready) = pair
     case f {
       core.Fun(name, params, result_type, _) -> {
         let path = source_path(name)
@@ -1215,12 +1248,12 @@ pub fn emit(input: List(core.Fun)) -> Result(String, String) {
           _, _ -> g
         }
         case constant(entry, path, False) {
-          Value(out, id) -> lifted(version(out, names, f, id), names)
+          Value(out, id) -> lifted(version(out, names, f, lend.calls(readers, live.function(ready)), id), names)
         }
       }
     }
   })
-  case generated {
+  case added(generated, names, readers, joined) {
     Gen(_, _, code, data, _, _, "") -> {
       // Otherwise Clang embeds the random staging path in every module hash.
       let prefix = list.fold(data, write(writer.new(), "source_filename = \"flint\""), write)
