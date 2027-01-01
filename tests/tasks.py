@@ -140,6 +140,41 @@ import flint/task
                      'ok\nok\nok\n8\n2\nok\n8\n2\nchild\n107\nchild\n102\nok\n10\n4\n16\n'
                      'ok\n16\n3\n1\n4\n6\n8\n9\n0\n2\n14\nchild\n105\nok\n6\n8\n')
 
+    def test_failure_payloads_across_workers(self):
+        self.main.write_text('''import flint/io
+import flint/option.{None, Some}
+import flint/string
+import flint/task
+
+fn failures(name: String) -> #(task.TryTaskFailure(String), task.RaceOkFailure(String)) {
+  let report = task.TeardownReport(3, name, "close", "sqlite", 5)
+  let cause = task.TaskSupervisorEscalated(name)
+  #(task.TryRuntimeFailed(task.TaskFailure(Some(cause), [report])),
+    task.AllBranchesFailed([name, "second"], [report]))
+}
+@native_only pub fn main() -> Nil {
+  let name = string.append("db", "-owner")
+  let reports = [task.TeardownReport(7, name, "finish", "driver", 23)]
+  let cleanup = task.TaskFailure(None, reports)
+  case task.all {
+    failures(name), task.TryChildFailed(name, reports), task.RaceRuntimeFailure(cleanup),
+    task.TaskChildRuntimeFailed(9), task.TaskLaunchFailed,
+  } {
+    Ok(#(#(task.TryRuntimeFailed(task.TaskFailure(Some(task.TaskSupervisorEscalated(a)), [task.TeardownReport(3, b, "close", "sqlite", 5)])),
+          task.AllBranchesFailed([c, "second"], [task.TeardownReport(3, d, "close", "sqlite", 5)])),
+        task.TryChildFailed(e, [task.TeardownReport(7, f, "finish", "driver", 23)]),
+        task.RaceRuntimeFailure(task.TaskFailure(None, [task.TeardownReport(7, g, "finish", "driver", 23)])),
+        task.TaskChildRuntimeFailed(9), task.TaskLaunchFailed)) -> {
+      assert [a, b, c, d, e, f, g] == [name, name, name, name, name, name, name]
+      io.println(name)
+    }
+    _ -> panic as "wrong task failure payload"
+  }
+}
+''')
+        self.compare('db-owner\n')
+        self.leak_check('db-owner\n')
+
     def test_groups(self):
         # DESIGN §17: each expression keeps its own type and its position in
         # the tuple. try_all needs one error type and reports the first Error.
