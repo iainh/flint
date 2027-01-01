@@ -542,6 +542,18 @@ The two `--build` commands build stages 2 and 3 natively. Each stage’s `--llvm
 
 Build caches are off on Windows, so every build starts from source. Pass `CPPFLAGS` and `LDFLAGS` to locate C libraries, for example from vcpkg. Flint finds tools such as `pkg-config` by searching `PATH` for `.exe` files, so a `.bat` wrapper won't work. `examples/clock/build.ps1` replaces the Makefile, and `examples/lookup` uses Winsock2. Run `python tests/windows.py compiler/build/front.exe` for the project command checks. Add `--examples` to also run `directory`, `lookup`, `clock` and `tiles`. `python tests/bootstrap.py --windows compiler/build/front.exe` runs the conformance suite with the one native compiler.
 
+### Optional Windows LLVM helper
+
+For `flint-llvm.exe`, use the full [LLVM 20.1.8 Windows x64 SDK](https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/clang%2Bllvm-20.1.8-x86_64-pc-windows-msvc.tar.xz). Set `LLVM_ROOT` to the extracted directory containing `include`, `lib` and `bin`. From the repository root in PowerShell:
+
+```powershell
+clang++ -std=c++17 -O2 "-I$env:LLVM_ROOT/include" compiler/emit.cpp "$env:LLVM_ROOT/lib/LLVM-C.lib" -o compiler/build/flint-llvm.exe
+Copy-Item "$env:LLVM_ROOT/bin/LLVM-C.dll" compiler/build/ -Force
+python tests/llvm_emit.py compiler/build/flint-llvm.exe
+```
+
+Keep `LLVM-C.dll` beside the helper. The test compares the COFF object written to disk with the binary output from a pipe, then links and runs it. If the helper is absent or fails, Flint uses Clang.
+
 ## Validate the compiler
 
 The tests need Python 3, Clang, SQLite development files and GNU binutils (`ar`, `nm` and `objcopy`). The benchmark also needs GNU time at `/usr/bin/time`. Run these commands at the repository root:

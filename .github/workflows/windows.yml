@@ -14,6 +14,31 @@ permissions:
   contents: read
 
 jobs:
+  llvm-helper:
+    name: Emit and run a COFF object with flint-llvm.exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The standalone Clang installer doesn't supply the full C API SDK.
+      # Keep the helper off the bootstrap job's PATH to exercise both routes.
+      - name: Extract the LLVM C headers, import library and DLL
+        shell: pwsh
+        run: |
+          $sdk = 'clang+llvm-20.1.8-x86_64-pc-windows-msvc'
+          $archive = "$env:RUNNER_TEMP/llvm.tar.xz"
+          curl.exe -fsSL --retry 3 "https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/$sdk.tar.xz" -o $archive
+          if ($LASTEXITCODE) { throw 'LLVM download failed' }
+          if ((Get-FileHash $archive).Hash -ne 'f229769f11d6a6edc8ada599c0cda964b7dee6ab1a08c6cf9dd7f513e85b107f') { throw 'LLVM checksum mismatch' }
+          New-Item -ItemType Directory -Force build | Out-Null
+          tar -xf $archive -C build --strip-components 1 "$sdk/include/llvm-c" "$sdk/include/llvm/Config" "$sdk/lib/LLVM-C.lib" "$sdk/bin/LLVM-C.dll"
+          if ($LASTEXITCODE) { throw 'LLVM extraction failed' }
+      - name: Compare binary stdout with file output and link the result
+        shell: pwsh
+        run: |
+          clang++ -std=c++17 -O2 -Ibuild/include compiler/emit.cpp build/lib/LLVM-C.lib -o build/bin/flint-llvm.exe
+          if ($LASTEXITCODE) { throw 'flint-llvm build failed' }
+          python tests/llvm_emit.py build/bin/flint-llvm.exe
+
   front-ll:
     name: Emit front.ll on Linux
     runs-on: ubuntu-latest
