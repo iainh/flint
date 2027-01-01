@@ -594,6 +594,104 @@ fn keep(state: List(Link), msg: Link) -> actor.Next(List(Link), String) { actor.
 ''')
         self.compare('ok\n')
 
+    def test_native_children_restart_as_collateral_and_report_teardown(self):
+        # Each owner generation fails to close its connection with its own
+        # code. The collateral restart and the final shutdown both record
+        # their report, and neither starts another generation: a third
+        # start would find no code and fail its let assert.
+        self.main.write_text(PRELUDE.replace('import flint/io\n', 'import flint/int\nimport flint/io\n') + '''
+@native_only @no_suspend
+fn double(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, String) { actor.DispatchCompleted(n * 2) }
+
+@native_only @no_suspend
+fn connect(code: Int, loop: actor.NativeLoop(Int, Int, String)) -> actor.NativeExit(String) {
+  actor.dispatch_loop(loop, double)
+  actor.NativeTeardownFailed(task.TeardownReport(0, "db", "close", "sqlite", code), [], None)
+}
+
+@native_only @no_suspend
+fn refuse(_: Int, _: actor.NativeLoop(Int, Int, String)) -> actor.NativeExit(String) {
+  actor.NativeSetupFailed("no db")
+}
+
+@native_only @no_suspend
+fn wait(owner: actor.NativeOwner(Int, Int, String)) -> actor.DispatchOutcome(Int, String) {
+  case actor.take_completed(from: owner) {
+    Ok(actor.Completion(_, outcome)) -> outcome
+    Error(channel.TryReceiveEmpty) -> wait(owner)
+    Error(channel.TryReceiveClosed) -> actor.DispatchInterrupted
+  }
+}
+
+fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner(Int, Int, String))) -> supervisor.ChildSpec(String) {
+  supervisor.worker(fn(scope) {
+    let assert Ok(code) = channel.try_receive(codes)
+    case supervisor.start_child_native(code, capacity: 2, setup: connect, in: scope) {
+      Ok(#(owner, handle)) -> {
+        let assert Ok(Nil) = channel.try_send(owners, owner)
+        Ok(handle)
+      }
+      Error(cause) -> Error(cause)
+    }
+  })
+}
+
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(sink, owners)) = channel.bounded(capacity: 4)
+  let assert Ok(#(supply, codes)) = channel.bounded(capacity: 4)
+  fill(supply, [5, 6])
+  let crashy = supervisor.new_name("crashy")
+  let early = supervisor.new_name("early")
+  let result = task.scope(fn(s) {
+    // A refused owner rolls back the server started before it.
+    let refused = supervisor.new(supervisor.OneForOne)
+      |> supervisor.add(supervisor.named_worker(early, fn(scope) {
+        actor.server(7, on_message: ignore, on_call: serve) |> supervisor.start_child_server(in: scope)
+      }))
+      |> supervisor.add(supervisor.worker(fn(scope) {
+        case supervisor.start_child_native(0, capacity: 1, setup: refuse, in: scope) {
+          Ok(#(_, handle)) -> Ok(handle)
+          Error(cause) -> Error(cause)
+        }
+      }))
+      |> supervisor.start(in: s)
+    assert refused == Error(supervisor.SupChildStartFailed(1, actor.InitFailed("no db")))
+    assert actor.call(to: supervisor.address(early), request: Gen, within: 1000) == Error(actor.CallStopped)
+    // A second primary is refused; the live first owner is reaped.
+    let assert Error(supervisor.SupChildStartFailed(0, actor.AdmissionFailed)) = supervisor.new(supervisor.OneForOne)
+      |> supervisor.add(supervisor.worker(fn(scope) {
+        let assert Ok(_) = supervisor.start_child_native(0, capacity: 1, setup: connect, in: scope)
+        case supervisor.start_child_native(0, capacity: 1, setup: connect, in: scope) {
+          Ok(#(_, handle)) -> Ok(handle)
+          Error(cause) -> Error(cause)
+        }
+      }))
+      |> supervisor.start(in: s)
+    // OneForAll restarts the owner when its sibling fails.
+    let assert Ok(Nil) = supervisor.new(supervisor.OneForAll)
+      |> supervisor.add(supervisor.named_worker(crashy, fn(scope) {
+        actor.server(0, on_message: ignore, on_call: serve) |> supervisor.start_child_server(in: scope)
+      }))
+      |> supervisor.add(native(codes, sink))
+      |> supervisor.start(in: s)
+    let assert Ok(first) = channel.receive(owners)
+    let assert Ok(_) = actor.try_submit_native(to: first, request: 1)
+    assert wait(first) == actor.DispatchCompleted(2)
+    assert actor.call(to: supervisor.address(crashy), request: Crash, within: 1000) == Error(actor.CallStopped)
+    let assert Ok(second) = channel.receive(owners)
+    let assert Error(actor.NativeOwnerStopped(1)) = actor.try_submit_native(to: first, request: 1)
+    let assert Ok(_) = actor.try_submit_native(to: second, request: 21)
+    assert wait(second) == actor.DispatchCompleted(42)
+  })
+  let assert Error(task.TaskFailure(None, reports)) = result
+  io.println(string.join(list.map(reports, fn(r) {
+    let task.TeardownReport(_, resource, operation, domain, code) = r
+    resource <> ":" <> operation <> ":" <> domain <> ":" <> int.to_string(code)
+  }), " "))
+}
+''')
+        self.compare('db:close:sqlite:0 db:close:sqlite:5 db:close:sqlite:6\n')
+
     def test_child_scope_rights(self):
         cases = [
             ('task scope as child scope', 'supervisor.start_child_receiver(actor.receiver(0, on_message: ignore), in: s)', 'ChildScope'),
@@ -601,6 +699,9 @@ fn keep(state: List(Link), msg: Link) -> actor.Next(List(Link), String) { actor.
             ('escaping child scope', 'supervisor.worker(fn(child) { let c = child supervisor.start_child_receiver(actor.receiver(0, on_message: ignore), in: c) })', 'cannot escape|ChildScope'),
             ('captured child scope', 'supervisor.worker(fn(child) { let f = fn() { supervisor.start_child_receiver(actor.receiver(0, on_message: ignore), in: child) } f() })', 'captur'),
             ('first-class launcher', 'supervisor.start_child_receiver', 'called directly'),
+            ('task scope as native child scope', 'supervisor.start_child_native(0, capacity: 1, setup: fn(_, _) { actor.NativeExitedOk }, in: s)', 'ChildScope'),
+            ('child scope as native task scope', 'supervisor.worker(fn(child) { let _ = actor.start_native(0, capacity: 1, setup: fn(_, _) { actor.NativeExitedOk }, in: child) Error(actor.AdmissionFailed) })', 'owning task.scope'),
+            ('first-class native launcher', 'supervisor.start_child_native', 'called directly'),
             ('first-class start', 'supervisor.start', 'called directly'),
         ]
         for name, body, reject in cases:

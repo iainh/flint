@@ -38,7 +38,7 @@ typedef struct {
     void (*interrupt)(void *);
     void *context;
     int in_flight, state;
-    _Bool registered, active, entered, published, exited, join_claimed, retired;
+    _Bool registered, active, entered, published, exited, join_claimed, retired, stopped;
     FlInvokeStatus status;
     Word exit;
 } Owner;
@@ -76,9 +76,10 @@ static void shutdown_owner(FlActorLink *link) {
     void (*interrupt)(void *) = NULL;
     void *context = NULL;
     pal_mutex_lock(&o->lock);
-    if (o->state == STARTING) o->state = STOPPING;
+    if (o->state == STARTING) o->state = STOPPING, o->stopped = 1;
     else if (o->state == LIVE) {
         o->state = STOPPING;
+        o->stopped = 1;
         cancel_pending(o);
         if (o->registered) {
             interrupt = o->interrupt;
@@ -167,8 +168,18 @@ static PAL_THREAD_FN(trampoline) {
     o->status = status;
     o->exit = status == FL_OK ? exit : 0;
     o->exited = 1;
+    // A supervisor's ChildScope restarts an owner that left on its own
+    // after it went live. Before then the launcher reports the failure.
+    int notify = o->published && !o->stopped && o->link.finished;
     pal_cond_broadcast(&o->changed);
     pal_mutex_unlock(&o->lock);
+    if (notify) {
+        // NativeExit: NativeExitedOk = 0, NativeSetupFailed = 1, NativeTeardownFailed = 2.
+        o->link.exit = status != FL_OK ? FL_EXIT_ABNORMAL : fl_tag(exit) == 0 ? FL_EXIT_NORMAL : FL_EXIT_ERROR;
+        // The coordinator's join waits for this return, so the ChildScope
+        // is still alive here.
+        o->link.finished(&o->link);
+    }
     return PAL_THREAD_RETURN;
 }
 

@@ -1903,6 +1903,8 @@ When a child fails to start, `supervisor.start` stops the children already start
 
 For a pool of similar children, `supervisor.start_factory(fn(scope, arg) { ... }, max_children: 8, in: s)` starts one on each `spawn_child(in: factory, arg: arg)`. The returned address follows that child’s restarts. `stop_child` stops it for good without using the restart budget.
 
+A native owner can be a child too: `supervisor.start_child_native(path, capacity: 1, setup: connection, in: scope)` returns the owner and its `ChildHandle`. Pass the owner out through a channel, because a name only follows actors. The owner restarts with its siblings under `RestForOne` and `OneForAll`, and a refused setup rolls back the tree like any failed start. Each `NativeTeardownFailed` report, from a restart or from the final shutdown, still reaches the enclosing scope.
+
 A handler that calls or waits to send to its own name gets `CallSelfDeadlock`, `SendSelfDeadlock` or `TimedSendSelfDeadlock`, just as with its direct address. Supervisors recover only from failures Flint can clean up after. A crash inside native code still ends the process.
 
 ## C interoperability

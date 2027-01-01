@@ -113,7 +113,8 @@ const Check = struct {
             c.operation("flint/actor", name, "start") or c.operation("flint/actor", name, "start_server") or
             c.nativeLauncher(name) != null or
             c.supervisor(name, "start") or c.supervisor(name, "start_factory") or
-            c.supervisor(name, "start_child_receiver") or c.supervisor(name, "start_child_server"))
+            c.supervisor(name, "start_child_receiver") or c.supervisor(name, "start_child_server") or
+            c.supervisor(name, "start_child_native"))
             return c.d.fail(loc, "'{s}' must be called directly", .{name});
         if (c.find(name)) |i| {
             try c.setOriginLabel(c.rights.items[i]);
@@ -284,6 +285,11 @@ const Check = struct {
                     if (args.len != 2) return c.d.fail(e.loc, "expected {s}(builder, in: scope)", .{launcher});
                     try c.expr(args[0]);
                     return c.useOwner(args[1], launcher, .child);
+                }
+                if (c.supervisor(call.name, "start_child_native")) {
+                    if (args.len != 4) return c.d.fail(e.loc, "expected supervisor.start_child_native(..., in: scope)", .{});
+                    for (args[0..3]) |arg| try c.expr(arg);
+                    return c.useOwner(args[3], "supervisor.start_child_native", .child);
                 }
                 if (c.supervisor(call.name, "worker") or c.supervisor(call.name, "named_worker")) {
                     for (args) |arg| try c.starter(arg, true);

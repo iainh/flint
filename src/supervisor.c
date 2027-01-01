@@ -217,7 +217,9 @@ static void stop_slot(Sup *s, Slot *slot, int final) {
     while (c->links) {
         FlActorLink *a = c->links;
         c->links = a->next;
-        fl_group_join(a->group);
+        // Native owners join their OS thread and record teardown reports.
+        if (a->join) a->join(a);
+        else fl_group_join(a->group);
         fl_drop(a->mailbox);
     }
     free(c);

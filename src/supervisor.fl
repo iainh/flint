@@ -350,6 +350,49 @@ pub fn start_child_server(builder: actor.ServerBuilder(s, m, q, r, e), in scope:
   }
 }
 
+/// Start a native owner as this generation's only child. The owner
+/// handle reaches this generation only. A failed `setup` after the owner
+/// went live, a `NativeTeardownFailed` exit or an abnormal return counts
+/// as a failure; `NativeExitedOk` is a normal exit. Teardown reports from
+/// every generation reach the enclosing scope.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/supervisor
+/// import flint/task
+/// @native_only @no_suspend
+/// fn double(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, Nil) { actor.DispatchCompleted(n * 2) }
+/// @native_only @no_suspend
+/// fn setup(_: Nil, loop: actor.NativeLoop(Int, Int, Nil)) -> actor.NativeExit(Nil) {
+///   actor.dispatch_loop(loop, double)
+///   actor.NativeExitedOk
+/// }
+/// let assert Ok(Ok(Nil)) = task.scope(fn(s) {
+///   supervisor.new(supervisor.OneForOne)
+///   |> supervisor.add(supervisor.worker(fn(scope) {
+///     case supervisor.start_child_native(Nil, capacity: 1, setup: setup, in: scope) {
+///       Ok(#(_, handle)) -> Ok(handle)
+///       Error(cause) -> Error(cause)
+///     }
+///   }))
+///   |> supervisor.start(in: s)
+/// })
+/// ```
+pub fn start_child_native(
+  init_arg: a,
+  capacity capacity: Int,
+  setup setup: @native_only @no_suspend fn(a, actor.NativeLoop(q, p, e)) -> actor.NativeExit(e),
+  in scope: ChildScope,
+) -> Result(#(actor.NativeOwner(q, p, e), ChildHandle(e)), actor.StartError(e)) {
+  case sup_claim(scope) {
+    False -> Error(actor.AdmissionFailed)
+    True -> case actor.start_native(init_arg, capacity: capacity, setup: setup, in: scope) {
+      Ok(owner) -> Ok(#(owner, ChildHandle(sup_child_id(scope))))
+      Error(cause) -> Error(cause)
+    }
+  }
+}
+
 /// Start every child in order. If child k fails, stop children k-1 to 0
 /// in reverse order and return `SupChildStartFailed(k, cause)`.
 ///

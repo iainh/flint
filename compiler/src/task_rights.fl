@@ -45,6 +45,10 @@ pub fn direct(name: String, args: List(syntax.Expr)) -> Result(Nil, String) {
       [_, _, syntax.Name(_, _)] -> Ok(Nil)
       _ -> Error("supervisor.start_factory requires the owning task.scope parameter")
     }
+    "flint/supervisor.start_child_native" -> case list.last(args) {
+      Ok(syntax.Name(_, _)) -> Ok(Nil)
+      _ -> Error(name <> " requires the ChildScope parameter of its start callback")
+    }
     "flint/supervisor.start_child_receiver" | "flint/supervisor.start_child_server" -> case args {
       [_, syntax.Name(_, _)] -> Ok(Nil)
       _ -> Error(name <> " requires the ChildScope parameter of its start callback")
@@ -223,7 +227,8 @@ fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String
     core.Global(name) -> case name {
       "flint/task.scope" | "flint/task.start" | "flint/task.await" | "flint/task.discard" | "flint/actor.start" | "flint/actor.start_server"
       | "flint/actor.start_native" | "flint/actor.start_native_with_wake"
-      | "flint/supervisor.start" | "flint/supervisor.start_factory" | "flint/supervisor.start_child_receiver" | "flint/supervisor.start_child_server" ->
+      | "flint/supervisor.start" | "flint/supervisor.start_factory" | "flint/supervisor.start_child_receiver" | "flint/supervisor.start_child_server"
+      | "flint/supervisor.start_child_native" ->
         Error(headers.issue(scope, at, name <> " must be called directly"))
       _ -> Ok(rs)
     }
@@ -237,8 +242,9 @@ fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String
       use_right(scope, next, owner, Launch("actor.start"))
     }
     // The scope is the last argument once labels are ordered.
-    core.Direct("flint/actor.start_native", args) -> native_launch(scope, rs, at, "actor.start_native", args)
-    core.Direct("flint/actor.start_native_with_wake", args) -> native_launch(scope, rs, at, "actor.start_native_with_wake", args)
+    core.Direct("flint/actor.start_native", args) -> native_launch(scope, rs, at, Launch("actor.start_native"), args)
+    core.Direct("flint/actor.start_native_with_wake", args) -> native_launch(scope, rs, at, Launch("actor.start_native_with_wake"), args)
+    core.Direct("flint/supervisor.start_child_native", args) -> native_launch(scope, rs, at, LaunchChild("supervisor.start_child_native"), args)
     core.Direct("flint/supervisor.start", [builder, owner]) -> {
       use next <- result.try(expr(scope, rs, builder))
       use_right(scope, next, owner, Launch("supervisor.start"))
@@ -295,13 +301,17 @@ fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String
   }
 }
 
-fn native_launch(scope: headers.Scope, rs: Rights, at: syntax.Loc, launcher: String, args: List(core.Expr)) -> Result(Rights, String) {
+fn native_launch(scope: headers.Scope, rs: Rights, at: syntax.Loc, launch: Operation, args: List(core.Expr)) -> Result(Rights, String) {
   case list.reverse(args) {
     [owner, ..inputs] -> {
       use next <- result.try(arguments(scope, rs, list.reverse(inputs)))
-      use_right(scope, next, owner, Launch(launcher))
+      use_right(scope, next, owner, launch)
     }
-    [] -> Error(headers.issue(scope, at, launcher <> " requires the owning task.scope parameter"))
+    [] -> Error(headers.issue(scope, at, case launch {
+      LaunchChild(id) -> id <> " requires the ChildScope parameter of its start callback"
+      Launch(id) -> id <> " requires the owning task.scope parameter"
+      Consume -> "expected a scope argument"
+    }))
   }
 }
 

@@ -1040,6 +1040,7 @@ fn restricted(target: Target) -> Bool {
     }
     // src/contracts.zig nativeLauncher: setup runs on the owner's own thread.
     Target("flint/actor", "start_native", _, _, _) | Target("flint/actor", "start_native_with_wake", _, _, _) -> True
+    Target("flint/supervisor", "start_child_native", _, _, _) -> True
     _ -> False
   }
 }

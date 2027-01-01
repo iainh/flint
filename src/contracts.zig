@@ -134,7 +134,8 @@ const Function = struct {
 
     // setup runs on the owner's own OS thread, never on a pool worker.
     fn nativeLauncher(f: Function) bool {
-        return f.actor() and (eq(f.decl.name, "start_native") or eq(f.decl.name, "start_native_with_wake"));
+        return (f.actor() and (eq(f.decl.name, "start_native") or eq(f.decl.name, "start_native_with_wake"))) or
+            (f.supervisor() and eq(f.decl.name, "start_child_native"));
     }
 
     fn launches(f: Function) bool {
