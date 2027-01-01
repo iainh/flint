@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .link_libc = true,
         }) });
-        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c", "src/reactor.c" } });
+        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/batch.c", "src/reactor.c", "src/timer_service.c" } });
         compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{
@@ -134,6 +134,14 @@ pub fn build(b: *std.Build) void {
         run.setEnvironmentVariable("FLINT_WORKERS", "4");
         tests.dependOn(&run.step);
     }
+    const timer_tests = b.addExecutable(.{ .name = "timer-service-tests", .root_module = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    }) });
+    timer_tests.root_module.addIncludePath(b.path("src"));
+    timer_tests.root_module.addCSourceFiles(.{ .files = &.{ "tests/timer_service.c", "src/timer_service.c", "src/reactor.c" } });
+    tests.dependOn(&b.addRunArtifact(timer_tests).step);
     inline for (.{ "loopback", "reactor", "owner" }) |name| {
         const suite = b.addExecutable(.{ .name = name ++ "-tests", .root_module = b.createModule(.{
             .target = target,
