@@ -44,8 +44,10 @@ static int short_read(Word wait) {
 }
 
 #ifdef _WIN32
+#ifdef __MINGW32__
 // UCRT exports this from ucrtbase.dll. MinGW headers omit the declaration.
 __declspec(dllimport) errno_t __cdecl _get_stream_buffer_pointers(FILE *, char ***, char ***, int **);
+#endif
 
 // Windows has no O_NONBLOCK for anonymous pipes. Count bytes stdio already
 // buffered, then bytes waiting in the pipe, so a read of at most that many

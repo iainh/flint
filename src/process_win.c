@@ -1,6 +1,8 @@
 // flint/process on Windows. process_posix.c is the reference for each
 // Result shape. Arguments are quoted for CommandLineToArgvW and the
 // Microsoft C runtime, never passed through cmd.exe.
+// wcscat and getenv stay within bounds checked here.
+#define _CRT_SECURE_NO_WARNINGS
 #include "win_text.h"
 #include <stdio.h>
 #include <string.h>
