@@ -478,7 +478,7 @@ The release target is bootstrapping `flint.exe` from Linux-emitted `front.ll` on
 
 ### 1. Build the Win32 C runtime PAL and bootstrap stage 1 without Zig
 
-The [integrated Windows run](https://github.com/iainh/flint/actions/runs/53074666318) passed on the combined Windows and 0.21 sources. The live Zed check remains open.
+The [integrated Windows run](https://github.com/iainh/flint/actions/runs/53074666318) passed on the combined Windows and 0.21 sources. The [live Zed check](#deferred-editor-checks) is deferred beyond 0.22.0.
 
 - [x] Share the C17 runtime and use [Windows thread primitives](src/pal_thread.h), UTF-8 arguments, binary stdio, system randomness and non-blocking pipe reads. Exercise these paths in the [Win32 runtime tests](tests/windows.c).
 - [x] Separate the [Windows filesystem](src/fs_win.c) and [process](src/process_win.c) implementations from [POSIX file operations](src/fs_posix.c) and [process launch](src/process_posix.c). Test long Unicode paths, drive and UNC roots, argument quoting, handle inheritance, environment access and stable `FileNotFound` errors.
@@ -490,7 +490,6 @@ The [integrated Windows run](https://github.com/iainh/flint/actions/runs/5307466
 - [x] Normalize `file:///c%3A/...` and `file:///C:/...` to the same drive path in [editor_path.fl](compiler/src/editor_path.fl). [Test](tests/bootstrap.py) drive and UNC paths, escaped separators, Unicode and Linux paths independently of the host OS.
 - [x] Stop [project discovery](compiler/src/lsp.fl) at drive roots, recognize `.exe`, `.dll` and `.dll.lib` outputs in [watch mode](compiler/src/main.fl) and run [language server](tests/lsp.py) and [watch](tests/windows.py) checks on Windows.
 - [x] Verify live diagnostics, hover, completion, formatting and cross-file rename in [VS Code](editors/vscode) on Windows. The [extension host test](tests/vscode.js) edits two unsaved files in a temporary copy of receipt.
-- [ ] Verify the same operations in [Zed on Windows](editors/zed/README.md#check-the-receipt-project).
 
 ### 3. Export Windows DLLs, port example networking and add Windows CI
 
@@ -537,6 +536,10 @@ Reuse the changes from the separate performance checkout, including its `bench/b
 - [ ] Repeat clean build time, peak RSS, reference-count and application runtime measurements. Use the same fixed input with the helper and streaming each on and off. Publish the results with the bitwise, floating-point and immutable-data workloads.
 
 The original Linux x86-64 experiments reduced self-compilation reference-count updates from about 123.6 million to 73.6 million. In a separate comparison, the helper and streaming together reduced median clean self-build time from 11.431 s to 9.272 s with identical IR and executables. `-O1` saved 6.9% on clean self-builds but slowed the forced-ThinLTO floating-point workload by 38%. These are reference measurements, not release results.
+
+## Deferred editor checks
+
+- [ ] Verify live diagnostics, hover, completion, formatting and cross-file rename in [Zed on Windows](editors/zed/README.md#check-the-receipt-project) using the receipt project. Record the Zed and Flint versions tested.
 
 ## What measurements can change
 

@@ -140,8 +140,29 @@ jobs:
             if ((Get-FileHash front.ll).Hash -ne (Get-FileHash $stage).Hash) { throw "$stage differs from Linux front.ll" }
           }
 
-      - name: Run project commands and examples
-        run: python tests/windows.py compiler/build/front.exe
+      - name: Package stage 3 and test the extracted Windows distribution
+        run: |
+          $dist = "$env:RUNNER_TEMP/dist"
+          $check = "$env:RUNNER_TEMP/extracted"
+          git archive -o "$env:RUNNER_TEMP/source.zip" HEAD
+          if ($LASTEXITCODE) { throw 'Source archive failed' }
+          Expand-Archive "$env:RUNNER_TEMP/source.zip" $dist
+          New-Item -ItemType Directory "$dist/compiler/build", "$dist/build" | Out-Null
+          Copy-Item compiler/build/front.exe "$dist/compiler/build/flint.exe"
+          Copy-Item build/front-runtime.lib, build/front-library.lib "$dist/build"
+          tar -acf flint-windows-x86_64.zip -C $dist .
+          if ($LASTEXITCODE) { throw 'Windows archive failed' }
+          Expand-Archive flint-windows-x86_64.zip $check
+          $compiler = "$check/compiler/build/flint.exe"
+          $version = (Get-Content editors/vscode/package.json -Raw | ConvertFrom-Json).version
+          if ((& $compiler --version) -ne "flint $version") { throw 'Version mismatch' }
+          python "$check/tests/windows.py" $compiler
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flint-windows-x86_64
+          path: flint-windows-x86_64.zip
+          if-no-files-found: error
 
       # Conformance, directory, lookup and clock use SQLite; tiles uses raylib. Flint
       # spawns tools by PATH search for .exe files, so install pkgconfiglite

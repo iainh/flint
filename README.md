@@ -6,7 +6,7 @@ New to Flint? Follow [Writing Flint](WRITING_FLINT.md) to build a command-line p
 
 ## Create your first project
 
-Install Git, a C compiler available as `cc` and the libc development files. On x86-64 Linux, put the [released `flint` binary](https://github.com/iainh/flint/releases/latest) on your `PATH`. On ARM64 Linux, [build Flint from source](#run-the-receipt-calculator). Install Clang 15 or later for release builds and C imports.
+On Windows, [install Flint and the Windows toolchain](#bootstrap-flint-on-windows). On Linux, install Git, a C compiler available as `cc` and the libc development files. On x86-64 Linux, put the [released `flint` binary](https://github.com/iainh/flint/releases/latest) on your `PATH`. On ARM64 Linux, [build Flint from source](#run-the-receipt-calculator). Install Clang 15 or later for release builds and C imports.
 
 ```sh
 flint new hello
@@ -519,7 +519,20 @@ The parser reads tokens on demand from a snapshot of each file. It can reject a 
 
 ## Bootstrap Flint on Windows
 
-Flint's Windows port targets `x86_64-windows-msvc` on Windows 10 and 11 through `front` alone, installed as `flint.exe`. It needs no Zig: Windows builds use Clang, `lld-link`, `llvm-lib` and `llvm-nm` from [LLVM for Windows](https://github.com/llvm/llvm-project/releases), plus the Windows SDK from Visual Studio Build Tools. The [Windows workflow](.github/workflows/windows.yml) tests the native compiler and examples. See the [roadmap](ROADMAP.md#0220--run-flint-natively-on-windows-10-and-11) for outstanding release checks.
+Flint targets `x86_64-windows-msvc` on Windows 10 and 11 through the self-hosted compiler, installed as `flint.exe`. Install [LLVM for Windows](https://github.com/llvm/llvm-project/releases) with Clang, `lld-link`, `llvm-lib` and `llvm-nm`, plus the C++ build tools and Windows SDK from Visual Studio Build Tools. You don’t need Zig.
+
+Download `flint-v0.22.0-windows-x86_64.zip` from [GitHub Releases](https://github.com/iainh/flint/releases/tag/v0.22.0) and extract the whole archive. From the extracted directory in PowerShell, run:
+
+```powershell
+$env:Path = "$PWD\compiler\build;$env:Path"
+flint --version
+cd examples/receipt
+echo 200 | flint run
+```
+
+Expect `flint 0.22.0` and `tax=26 total=226`. Keep `compiler/build/flint.exe` in place so it can find `src/` and the runtime archives. The [Windows workflow](.github/workflows/windows.yml) tests the extracted compiler, native examples and VS Code. Live Zed verification on Windows is [deferred](ROADMAP.md#deferred-editor-checks).
+
+### Build the Windows compiler from source
 
 Emit the compiler's LLVM on Linux with `(cd compiler && ./build/front --llvm) > front.ll`, then copy `front.ll` to a checkout on Windows. In PowerShell at the repository root, package the runtime and link stage 1:
 
