@@ -31,8 +31,11 @@ static pal_mutex lock = PAL_MUTEX_INIT;
 static pal_cond changed = PAL_COND_INIT;
 static Job *ready, **tail = &ready;
 static int width, active, outstanding;
+// DESIGN §18: threads counts every worker; parked counts those blocked
+// outside the pool (channel, reply and select waits) by fl_group_park_begin.
+static int threads, parked, max_parked;
 static unsigned long returning, turn;
-enum { MaxWorkers = 256, MaxJobs = 65536 };
+enum { MaxWorkers = 256, MaxJobs = 65536, MaxParked = 4096 };
 
 // Parent and group links are immutable and live through the nested join.
 // Poll without taking the queue lock on every map item. Writers still hold
@@ -104,6 +107,13 @@ static void init(void) {
         if (n > 0 && !*end) count = n;
     }
     width = count < 1 ? 1 : count > MaxWorkers ? MaxWorkers : (int)count;
+    max_parked = 64;
+    const char *waits = getenv("FLINT_MAX_WAIT_THREADS");
+    if (waits) {
+        char *end;
+        long n = strtol(waits, &end, 10);
+        if (n >= 0 && !*end) max_parked = n > MaxParked ? MaxParked : (int)n;
+    }
 
     // One spare stack can use a lent permit. Never create a thread per wait.
     // Fall back to fewer workers on resource pressure, or refuse creation.
@@ -115,6 +125,7 @@ static void init(void) {
             pal_mutex_unlock(&lock);
             break;
         }
+        threads = i + 1;
         // Process lifetime: an atexit join could wait on the worker that
         // called fl_trap (runtime.c) or on a parent waiting for that worker.
         pal_thread_detach(thread);
@@ -237,3 +248,44 @@ int fl_group_join_status(FlGroup *g) {
 }
 
 int fl_group_join(FlGroup *g) { return fl_group_join_status(g) == FL_GROUP_OK; }
+
+// DESIGN §18: a parked worker keeps its stack, so replace it before it
+// sleeps. Keep width + 1 unparked threads, as init does, and lend the
+// permit. Mandatory joins never come here: they help or wait inside the
+// pool and take nothing from this budget.
+int fl_group_park_begin(void) {
+    if (!current) return 1;
+    pal_mutex_lock(&lock);
+    if (parked >= max_parked) {
+        pal_mutex_unlock(&lock);
+        return 0;
+    }
+    parked++;
+    while (threads - parked < width + 1) {
+        pal_thread thread;
+        if (pal_thread_start(&thread, worker, NULL)) {
+            parked--;
+            pal_mutex_unlock(&lock);
+            return 0;
+        }
+        pal_thread_detach(thread);
+        threads++;
+    }
+    active--;
+    pal_cond_broadcast(&changed);
+    pal_mutex_unlock(&lock);
+    return 2;
+}
+
+void fl_group_park_end(void) {
+    if (!current) return;
+    pal_mutex_lock(&lock);
+    parked--;
+    // Resume in the same ticket order as a returning join.
+    unsigned long ticket = returning++;
+    while (ticket != turn || active == width) pal_cond_wait(&changed, &lock);
+    active++;
+    turn++;
+    pal_cond_broadcast(&changed);
+    pal_mutex_unlock(&lock);
+}

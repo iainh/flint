@@ -33,4 +33,15 @@ int fl_group_join(FlGroup *group);
 enum { FL_GROUP_OK, FL_GROUP_CANCELLED, FL_GROUP_OUTER_CANCELLED };
 int fl_group_join_status(FlGroup *group);
 
+// DESIGN §18: call before a thread parks outside the pool, for example on
+// a channel. On a pool job, 2 lends this worker's CPU permit and keeps
+// width + 1 other threads able to run ready jobs, spawning up to
+// FLINT_MAX_WAIT_THREADS (default 64) replacements; 0 means
+// WaitCapacityFull and changes nothing. Any other thread gets 1: it holds
+// no permit and cannot be cancelled.
+int fl_group_park_begin(void);
+// After waking from a park_begin that returned 2: reacquire a permit in
+// the same ticket order as a returning join.
+void fl_group_park_end(void);
+
 #endif
