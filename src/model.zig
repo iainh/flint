@@ -456,7 +456,22 @@ pub fn managed(t: Ty) bool {
 pub const Type = struct { name: Str, variants: []const []const Ty = &.{} };
 pub const Program = struct { types: []const Type, functions: []const Function, stage: enum { core, owned } = .core };
 pub const Value = u32;
-pub const Function = struct { symbol: Str, public: bool = false, result: Ty, values: []const Ty, blocks: []const Block };
+pub const Function = struct {
+    symbol: Str,
+    public: bool = false,
+    result: Ty,
+    values: []const Ty,
+    blocks: []const Block,
+    // borrow.zig: parameters whose reference stays with the caller, and the
+    // index of the version of this function that has some.
+    borrowed: []const bool = &.{},
+    reader: ?u32 = null,
+
+    pub fn lent(f: Function, v: Value) bool {
+        for (f.borrowed, 0..) |x, i| if (x and f.blocks[0].params[i] == v) return true;
+        return false;
+    }
+};
 // Block 0 parameters are the function arguments. IDs are unique within a
 // function. Dominating definitions are visible in successors. No CFG loops
 // yet: recursion uses calls. Edge arguments move simultaneously.

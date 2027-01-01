@@ -34,7 +34,7 @@ pub fn forwardingTarget(f: m.Function) ?m.Target {
     return if (std.mem.eql(V, call.args, b.params)) call.target else null;
 }
 
-fn readTarget(p: m.Program, target: m.Target) ?m.Str {
+pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (target == .foreign and std.mem.eql(u8, target.foreign, dict_read)) return dict_read;
     if (target == .builtin and target.builtin == .str_eq) return eq_read;
     if (target == .foreign and std.mem.eql(u8, target.foreign, "fl_string_starts_with")) return prefix_read;
@@ -56,7 +56,7 @@ fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     return null;
 }
 
-fn edges(t: m.Term) [2]?m.Edge {
+pub fn edges(t: m.Term) [2]?m.Edge {
     return switch (t) {
         .jump => |e| .{ e, null },
         .branch => |b| .{ b.yes, b.no },
@@ -98,7 +98,7 @@ pub fn order(a: Allocator, f: m.Function) ![]usize {
 // Recompute this proof in the verifier rather than trusting an IR flag.
 fn countedValues(a: Allocator, f: m.Function, ids: []const usize) !Set {
     var counted = try Set.initEmpty(a, f.values.len);
-    for (f.blocks[0].params) |v| if (m.managed(f.values[v])) {
+    for (f.blocks[0].params) |v| if (m.managed(f.values[v]) and !f.lent(v)) {
         counted.set(v);
     };
     for (ids) |id| {
@@ -254,6 +254,8 @@ const Check = struct {
     fn use(c: *Check, v: V, consume: bool) !Ty {
         if (v >= c.f.values.len or !c.available.isSet(v)) return invalid;
         if (c.lender(v)) |base| if (consume or !c.available.isSet(base)) return invalid;
+        // The caller still owns a borrowed parameter.
+        if (consume and c.p.stage == .owned and c.f.lent(v)) return invalid;
         const t = c.f.values[v];
         if (consume and c.p.stage == .owned and c.counted.isSet(v)) c.available.unset(v);
         return t;
@@ -440,7 +442,10 @@ const Check = struct {
                     const f = c.p.functions[id];
                     const params = f.blocks[0].params;
                     if (ty != f.result or x.args.len != params.len) return invalid;
-                    for (x.args, params) |arg, v| try c.expect(arg, f.values[v], true);
+                    // Read the loans last. An owner that the same call
+                    // consumes can't also lend.
+                    for (x.args, params) |arg, v| if (!f.lent(v)) try c.expect(arg, f.values[v], true);
+                    for (x.args, params) |arg, v| if (f.lent(v)) try c.expect(arg, f.values[v], false);
                 },
                 .builtin => |b| {
                     try c.args(x.args, switch (b) {
@@ -594,15 +599,23 @@ fn foldProducts(a: Allocator, types: []const m.Type, f: *m.Function, ids: []cons
     f.blocks = blocks;
 }
 
+// specialize.zig names every closure dispatcher with this prefix.
+pub const dispatcher = std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"});
+
+// Remove the boxes that one function builds and takes apart.
+pub fn simplify(a: Allocator, types: []const m.Type, f: *m.Function) !void {
+    try @import("joins.zig").run(a, types, f);
+    try foldProducts(a, types, f, try order(a, f.*));
+}
+
 pub fn own(a: Allocator, p: m.Program) !m.Program {
     if (p.stage != .core) return invalid;
     try verify(a, p);
     const functions = try a.dupe(m.Function, p.functions);
     for (functions) |*f| {
-        try @import("joins.zig").run(a, p.types, f);
+        try simplify(a, p.types, f);
         const ids = try order(a, f.*);
-        try foldProducts(a, p.types, f, ids);
-        var pass = Pass{ .a = a, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(a, f.values.len), .counted = try countedValues(a, f.*, ids) };
+        var pass = Pass{ .a = a, .f = f.*, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(a, f.values.len), .counted = try countedValues(a, f.*, ids) };
         try pass.types.appendSlice(a, f.values);
         try pass.blocks.appendSlice(a, f.blocks);
         std.mem.reverse(usize, ids);
@@ -640,6 +653,12 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
                             try rev.insert(a, index, drop(inst.loc, v));
                             pass.observe(v);
                         };
+                    } else if (pass.reader(p, x)) |target| {
+                        const args = try a.dupe(V, x.args);
+                        for (args, p.functions[target].borrowed) |*v, loan| if (!loan) {
+                            v.* = (try pass.move(&rev, inst.loc, &.{v.*}))[0];
+                        };
+                        rev.items[index].op.call = .{ .target = .{ .function = target }, .args = args };
                     } else {
                         const args = try pass.move(&rev, inst.loc, x.args);
                         rev.items[index].op.call.args = args;
@@ -724,7 +743,7 @@ pub fn observations(a: Allocator, f: m.Function, ids: []const usize) !struct { l
                     // path. Require its outermost box to be present through
                     // this discharge, including failure-edge cleanup blocks.
                     const s = source[v];
-                    if (live[root[s]] != id) loans.unset(s);
+                    if (live[root[s]] != id and !f.lent(root[s])) loans.unset(s);
                     live[s] = f.blocks.len;
                 },
                 .copy => |v| {
@@ -814,11 +833,25 @@ fn drop(loc: m.Loc, v: V) m.Inst {
 
 const Pass = struct {
     a: Allocator,
+    f: m.Function,
     types: std.ArrayList(Ty),
     blocks: std.ArrayList(m.Block),
     live: Set,
     counted: Set,
 
+    // Borrow when the caller keeps the values, or has only a loan. A last
+    // use must give up its owner: the callee can take fields out of the box
+    // and update them in place, where a loan would make it copy them.
+    fn reader(s: *Pass, p: m.Program, call: anytype) ?u32 {
+        if (call.target != .function) return null;
+        const id = p.functions[call.target.function].reader orelse return null;
+        var kept = false;
+        for (call.args, p.functions[id].borrowed) |v, loan| if (loan) {
+            if (s.counted.isSet(v) and !s.live.isSet(v)) return null;
+            kept = kept or s.counted.isSet(v) or s.f.lent(v);
+        };
+        return if (kept) id else null;
+    }
     fn fresh(s: *Pass, v: V) !V {
         const id: V = @intCast(s.types.items.len);
         try s.types.append(s.a, s.types.items[v]);
@@ -834,7 +867,7 @@ const Pass = struct {
     fn move(s: *Pass, rev: *std.ArrayList(m.Inst), loc: m.Loc, args: []const V) ![]V {
         const result = try s.a.dupe(V, args);
         for (result) |*v| {
-            if (s.live.isSet(v.*)) {
+            if (s.live.isSet(v.*) or s.f.lent(v.*)) {
                 const out = try s.fresh(v.*);
                 try rev.append(s.a, .{ .loc = loc, .out = out, .op = .{ .copy = v.* } });
                 v.* = out;

@@ -648,6 +648,118 @@ pub fn main() {
                     # Shared steps add 4 items and 2, exclusive ones 3 and 5.
                     self.assertEqual(p.stdout, b'1400000\nkv\n')
 
+    def test_calls_borrow_what_the_caller_keeps(self):
+        # A call can read a value that its caller still needs without taking
+        # a reference. The caller must release it exactly once, never before
+        # the read ends, and long recursion must not wait to release anything.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                source = '''import flint/bytes
+import flint/int
+import flint/io
+import flint/list
+import flint/string
+type Token { Token(kind: Int, text: String) }
+type Cursor { Cursor(Token, rest: List(String), at: Int) Done }
+fn text(c: Cursor) -> String { case c { Cursor(Token(_, t), _, _) -> t Done -> "end" } }
+fn at(c: Cursor) -> Int { case c { Cursor(_, _, n) -> n Done -> -1 } }
+fn label(c: Cursor) -> String { text(c) <> int.to_string(at(c)) }
+fn next(c: Cursor) -> Cursor {
+  case c { Cursor(_, [t, ..rest], n) -> Cursor(Token(1, t), rest, n + 1) _ -> Done }
+}
+fn read(d: bytes.Bytes, i: Int) -> Int { bytes.get_or(d, i, -1) }
+fn sum(d: bytes.Bytes, i: Int, acc: Int) -> Int { case i { 0 -> acc _ -> sum(d, i - 1, acc + read(d, i - 1)) } }
+fn both(a: Cursor, b: Cursor) -> String { text(a) <> "+" <> text(b) }
+fn store(c: Cursor, all: List(Cursor), keep: Bool) -> List(Cursor) { case keep { True -> [c, ..all] False -> [Done, ..all] } }
+fn lend_and_give(read: Cursor, all: List(Cursor)) -> String { text(read) <> int.to_string(list.length(all)) }
+fn pair(a: String, b: Cursor) -> #(String, Int) { #(a, at(b)) }
+fn walk(keep: Cursor, moving: Cursor, n: Int, size: Int) -> Int {
+  case n {
+    0 -> size + string.byte_length(text(keep))
+    _ -> walk(keep, case n % 3 { 0 -> next(moving) _ -> Cursor(Token(n, int.to_string(n)), ["a", "b"], n) }, n - 1, size + string.byte_length(text(moving)))
+  }
+}
+fn even(c: Cursor, x: String, n: Int) -> String { case n { 0 -> text(c) <> x _ -> odd(c, int.to_string(n), n - 1) } }
+fn odd(c: Cursor, x: String, n: Int) -> String { case n { 0 -> x <> text(c) _ -> even(c, x <> "", n - 1) } }
+fn same(s: String, t: String, n: Int) -> Int { case s == t { True -> n False -> string.byte_length(s) } }
+fn apply(f: fn(Cursor) -> String, c: Cursor) -> String { f(c) <> f(c) }
+pub fn main() {
+  let word = "w" <> int.to_string(1)
+  let c = Cursor(Token(0, word), ["x" <> word, "y"], 5)
+  assert label(c) == "w15"
+  assert label(next(c)) == "xw16"
+  assert label(next(next(next(c)))) == "end-1"
+  assert both(c, c) == "w1+w1"
+  assert both(next(c), c) == "xw1+w1"
+  assert lend_and_give(c, [c, Done]) == "w12"
+  assert lend_and_give(c, store(c, store(c, [], False), True)) == "w12"
+  assert list.map(store(c, [], True), text) == ["w1"]
+  assert pair(text(c), c) == #("w1", 5)
+  assert pair(text(next(c)), next(c)) == #("xw1", 6)
+  let data = bytes.from_string("abc" <> word)
+  assert sum(data, bytes.length(data), 0) == 97 + 98 + 99 + 119 + 49
+  assert read(data, bytes.length(data) - 1) == 49
+  assert read(bytes.from_string("z" <> word), 0) == 122
+  assert same(word, word, 9) == 9
+  assert same(word <> "", text(c) <> "2", 9) == 2
+  assert even(c, "", 100001) == "1w1"
+  assert even(c, "", 100000) == "w12"
+  assert apply(fn(x) { text(x) <> word }, c) == "w1w1w1w1"
+  io.println_int(walk(c, next(c), 300000, 0))
+  assert c == Cursor(Token(0, "w1"), ["xw1", "y"], 5)
+  io.println(label(c))
+}
+'''
+                # Each step measures the value that the step before it made.
+                made = [3] + [1 if n % 3 == 0 else len(str(n)) for n in range(300000, 1, -1)]
+                expected = b'%d\nw15\n' % (sum(made) + 2)
+                # Only release builds turn calls between two functions into jumps.
+                for release, depth in (((), 1000), (('--release',), 100000)):
+                    text = source.replace('100001', str(depth + 1)).replace('100000)', f'{depth})')
+                    (project / 'src/main.fl').write_text(text)
+                    self.invoke(project, compiler, 'build', *release)
+                    p = self.invoke(project, project / 'build/probe')
+                    self.assertEqual(p.stdout, expected)
+
+    def test_last_use_updates_in_place(self):
+        # run keeps the closure between its two calls, but each call is the
+        # last use of an entry. Lending the entry too would make every append
+        # copy the whole log, which takes far longer than invoke allows.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/int
+import flint/io
+import flint/string
+import flint/writer
+type Log { Log(text: writer.Writer, lines: Int) }
+type Entry { Entry(Log, String) }
+fn write(log: Log, line: String) -> Log { let Log(w, n) = log Log(writer.write(w, line), n + 1) }
+fn step(log: Log, n: Int) -> Entry {
+  case n % 3 { 0 -> Entry(write(log, "a"), int.to_string(n)) 1 -> Entry(log, "b") _ -> step(write(log, "c"), n - 1) }
+}
+fn run(n: Int, log: Log, loud: Bool) -> Log {
+  let finish = fn(entry) {
+    let Entry(log, text) = entry
+    case loud { True -> write(log, text <> "!") False -> log }
+  }
+  case n { 0 -> log _ -> {
+    let first = finish(step(log, n))
+    run(n - 1, finish(step(first, n + 1)), loud)
+  } }
+}
+pub fn main() {
+  let Log(w, n) = run(400000, Log(writer.new(), 0), string.byte_length(int.to_string(7)) == 1)
+  io.println_int(n)
+  io.println_int(string.byte_length(writer.finish(w)))
+}
+''')
+                for release in ((), ('--release',)):
+                    self.invoke(project, compiler, 'build', *release)
+                    p = self.invoke(project, project / 'build/probe')
+                    self.assertEqual(p.stdout, b'1333333\n3392593\n')
+
     def test_match_fallthrough_and_projected_fields(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):

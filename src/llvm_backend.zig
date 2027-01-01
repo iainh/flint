@@ -139,30 +139,8 @@ const Emitter = struct {
     checks: usize = 0,
     proofs: []const ranges.Proof = &.{},
     names: []m.Value = &.{},
-    borrow_apply: std.DynamicBitSetUnmanaged = .{},
     shared_tests: std.DynamicBitSetUnmanaged = .{},
     raw_lines: std.DynamicBitSetUnmanaged = .{},
-
-    // Only the generated dispatcher gets a private borrowing entry point.
-    // Require one source of the environment type, so all block parameters
-    // of that type are forwards of it. It may be inspected but never escape.
-    fn canBorrow(f: m.Function) bool {
-        if (f.public or !std.mem.startsWith(u8, f.symbol, std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"}))) return false;
-        const params = f.blocks[0].params;
-        const env = f.values[params[0]];
-        if (env <= m.float or f.result == env) return false;
-        for (params[1..]) |v| if (f.values[v] == env) return false;
-        for (f.blocks) |b| for (b.insts) |inst| {
-            if (inst.out) |v| if (f.values[v] == env) return false;
-            const args = switch (inst.op) {
-                .call => |c| c.args,
-                .make => |box| box.args,
-                else => continue,
-            };
-            for (args) |v| if (f.values[v] == env) return false;
-        };
-        return true;
-    }
 
     // Reads of one box, then its last use. Load every field while the box
     // is live and let it hand over the managed ones. Reading a slot twice
@@ -182,13 +160,6 @@ const Emitter = struct {
             else => return null,
         };
         return null;
-    }
-
-    fn copiedCall(pair: []const m.Inst) ?u32 {
-        if (pair.len < 2 or pair[0].op != .copy or pair[1].op != .call) return null;
-        const call = pair[1].op.call;
-        if (call.target != .function or call.args.len == 0 or call.args[0] != pair[0].out) return null;
-        return call.target.function;
     }
 
     fn string(e: *Emitter, bytes: Str) !usize {
@@ -236,13 +207,6 @@ const Emitter = struct {
             \\!10 = !{}
             \\
         );
-        e.borrow_apply = try .initEmpty(e.a, e.p.functions.len);
-        for (e.p.functions) |f| for (f.blocks) |b| for (0..b.insts.len) |i| {
-            if (copiedCall(b.insts[i..])) |id| e.borrow_apply.set(id);
-        };
-        for (e.p.functions, 0..) |f, id| {
-            if (e.borrow_apply.isSet(id) and !canBorrow(f)) e.borrow_apply.unset(id);
-        }
         var scratch = std.heap.ArenaAllocator.init(e.a);
         defer scratch.deinit();
         for (e.p.functions, 0..) |f, id| {
@@ -251,7 +215,6 @@ const Emitter = struct {
             e.names = try scratch.allocator().alloc(m.Value, f.values.len);
             for (e.names, 0..) |*name, i| name.* = @intCast(i);
             const general = try ranges.analyze(scratch.allocator(), f, null);
-            if (e.borrow_apply.isSet(id)) try e.function(scratch.allocator(), f, id, general, ".borrow");
             if (countdown.counter(e.p, id)) |counter| {
                 const fast = try ranges.analyze(scratch.allocator(), f, counter);
                 // A safe decrement alone rarely pays for a second body.
@@ -795,7 +758,6 @@ const Emitter = struct {
 
     fn body(e: *Emitter, a: Allocator, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str, next_level: ?Str) !void {
         e.proofs = proofs;
-        const loan: ?m.Ty = if (std.mem.eql(u8, suffix, ".borrow")) f.values[f.blocks[0].params[0]] else null;
         const ids = try @import("ir.zig").order(a, f);
         const observations = try @import("ir.zig").observations(a, f, ids);
         var borrowed = observations.loans;
@@ -860,24 +822,12 @@ const Emitter = struct {
             var pos: usize = 0;
             while (pos < b.insts.len) : (pos += 1) {
                 var inst = b.insts[pos];
-                if (inst.op == .drop and (f.values[inst.op.drop] == loan or borrowed.isSet(inst.op.drop))) continue;
+                if (inst.op == .drop and borrowed.isSet(inst.op.drop)) continue;
                 if (inst.op == .field) {
                     if (inst.op.field.borrowed) borrowed.set(inst.out.?);
                     inst.op.field.borrowed = borrowed.isSet(inst.out.?);
                 }
-                if (copiedCall(b.insts[pos..])) |callee| {
-                    if (e.borrow_apply.isSet(callee) and !borrowed.isSet(inst.op.copy)) {
-                        // The caller still owns the source throughout this
-                        // synchronous call. All other arguments still move.
-                        pos += 1;
-                        const call = b.insts[pos];
-                        try w.print("%v{d} = call i64 @{s}.borrow(i64 %v{d}", .{ call.out.?, e.p.functions[callee].symbol, e.names[inst.op.copy] });
-                        for (call.op.call.args[1..]) |arg| try w.print(",i64 %v{d}", .{e.names[arg]});
-                        try w.writeAll(")\n");
-                        continue;
-                    }
-                }
-                if (inst.op == .field and f.values[inst.op.field.base] != loan and !borrowed.isSet(inst.op.field.base)) {
+                if (inst.op == .field and !borrowed.isSet(inst.op.field.base)) {
                     const base = inst.op.field.base;
                     if (handover(f, b.insts[pos..], borrowed)) |run| {
                         pos += run.len;
@@ -961,16 +911,19 @@ test "only a copied apply borrows the environment; the final call takes its capt
     const modules = try @import("specialize.zig").lower(a, &d, &.{ mod, numbers });
     const core = try @import("sema.zig").lower(a, &d, modules);
     var text = std.Io.Writer.Allocating.init(a);
-    var e = Emitter{ .a = a, .w = &text.writer, .p = try @import("ir.zig").own(a, core) };
+    var e = Emitter{ .a = a, .w = &text.writer, .p = try @import("ir.zig").own(a, try @import("borrow.zig").run(a, core)) };
     try e.module(.x86_64_linux_gnu);
     const ir = text.written();
-    try std.testing.expectEqual(2, std.mem.count(u8, ir, ".borrow("));
     try std.testing.expectEqual(0, std.mem.count(u8, ir, "call i64 @fl_copy("));
-    try std.testing.expectEqual(2, std.mem.count(u8, ir, "call void @fl_take_fields("));
-    try std.testing.expect(std.mem.find(u8, ir, "call i64 @fl_field(") != null);
-    try std.testing.expect(std.mem.find(u8, ir, "load i32, ptr %slot") != null);
+    const start = std.mem.find(u8, ir, "@fl_main_twice(i64 noundef %v0) ").?;
+    const body = ir[start..][0..std.mem.find(u8, ir[start..], "\n}\n").?];
+    try std.testing.expectEqual(1, std.mem.count(u8, body, "_.borrow("));
+    // One call lends the environment and the next gives it away.
+    try std.testing.expect(std.mem.findLast(u8, body, "_(i64 noundef %v0").? > std.mem.find(u8, body, "_.borrow(").?);
+    try std.testing.expectEqual(1, std.mem.count(u8, body, "call void @fl_take_fields("));
     // One borrowed Pair and its two scalar projections across both calls.
-    try std.testing.expectEqual(3, std.mem.count(u8, ir, "load i64, ptr %slot"));
+    try std.testing.expectEqual(1, std.mem.count(u8, body, "call i64 @fl_field("));
+    try std.testing.expect(std.mem.find(u8, body, "load i32, ptr %slot") != null);
     const run = try runObject(a, try emit(a, std.testing.io, &d, e.p, Target.host, try reachable(a, e.p), "clang"));
     try std.testing.expect(run.term.success());
 }

@@ -488,12 +488,11 @@ pub fn open(a: A, p: m.Program) !m.Program {
 fn spread(a: A, types: []const m.Type, functions: []m.Function) !void {
     const Plan = struct { fields: std.AutoArrayHashMapUnmanaged(u32, void) = .empty, ok: bool = false, fresh: bool = false };
     const plans = try a.alloc([]Plan, functions.len);
-    const dispatcher = std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"});
     for (functions, plans) |f, *plan| {
         const params = f.blocks[0].params;
         plan.* = try a.alloc(Plan, params.len);
         // The scheduler calls a dispatcher through its code pointer.
-        const open_to_all = f.public or std.mem.startsWith(u8, f.symbol, dispatcher) or
+        const open_to_all = f.public or std.mem.startsWith(u8, f.symbol, ir.dispatcher) or
             (if (ir.forwardingTarget(f)) |t| t == .foreign else false);
         for (params, plan.*) |v, *x| {
             const variants = types[f.values[v]].variants;
