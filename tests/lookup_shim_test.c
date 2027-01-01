@@ -202,27 +202,47 @@ static void misuse(void) {
     lookup_free(h);
 }
 
-int main(void) {
-    int fds = open_fds();
-    for (int i = 0; i < 10; i++) self_test();
-    CHECK(open_fds() == fds);
-
+static void parallel(void) {
     fl_thread threads[4];
     for (int i = 0; i < 4; i++) CHECK(!fl_thread_start(&threads[i], parallel_self_test, NULL));
     for (int i = 0; i < 4; i++) fl_thread_join(threads[i]);
-    CHECK(open_fds() == fds);
+}
+
+#ifdef _WIN32
+// Windows counts handles the system opens on first use of threads and
+// Winsock, and its thread pool grows and shrinks on its own. Take the
+// baseline after warming both up and allow a little drift: a leaked
+// exchange leaves several sockets per request, far more than the slack.
+enum { Slack = 16 };
+#define SAME_FDS() do { int now = open_fds(); if (now > fds + Slack || now < fds - Slack) \
+    fprintf(stderr, "handles: %d, baseline %d\n", now, fds); CHECK(now <= fds + Slack && now >= fds - Slack); } while (0)
+#else
+#define SAME_FDS() CHECK(open_fds() == fds)
+#endif
+
+int main(void) {
+#ifdef _WIN32
+    self_test();
+    parallel();
+#endif
+    int fds = open_fds();
+    for (int i = 0; i < 10; i++) self_test();
+    SAME_FDS();
+
+    parallel();
+    SAME_FDS();
 
     for (int i = 0; i < 5; i++) alternate_cancel();
-    CHECK(open_fds() == fds);
+    SAME_FDS();
 
     rejected((int64_t[]){6, 99, 2}, 3, Received); // held row missing
     rejected((int64_t[]){6, 0, 99}, 3, Converted); // regular row missing
     rejected((int64_t[]){6}, 1, 0);                // cancel_index >= count
-    CHECK(open_fds() == fds);
+    SAME_FDS();
 
     abandon_inside_gate();
     misuse();
-    CHECK(open_fds() == fds);
+    SAME_FDS();
 
     // Never freed: the atexit reaper must open gate() so exit does not hang.
     int64_t h = lookup_begin(0);
