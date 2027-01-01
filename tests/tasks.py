@@ -593,6 +593,74 @@ import flint/task
         self.compare(expected)
         self.leak_check(expected)
 
+    def test_checked_indirect_returns(self):
+        # A blocking callback cannot park. Its caller can still time out
+        # before submission or while the callback owns its captures.
+        self.main.write_text('''import flint/channel
+import flint/string
+import flint/task
+
+@no_suspend fn invoke_now(work: @no_suspend fn() -> String) -> String {
+  string.append("held!", work())
+}
+@no_suspend fn wait_cancel() -> Nil {
+  case task.is_cancelled() { True -> Nil False -> wait_cancel() }
+}
+@no_suspend fn wait_release(rx: channel.Receiver(Nil)) -> Nil {
+  case channel.try_receive(rx) { Error(channel.TryReceiveEmpty) -> wait_release(rx) _ -> Nil }
+}
+fn invoke(f: fn(String) -> String, s: String) -> String {
+  let extra = string.append("a", "b")
+  string.append(f(s), extra)
+}
+@no_suspend fn plain(s: String) -> String { s }
+fn pause(s: String) -> String { task.yield() s }
+
+@native_only pub fn main() -> Nil {
+  let text = string.append("cap", "ture")
+  assert task.blocking(fn() { invoke_now(fn() { text }) }) == Ok("held!capture")
+  assert invoke(plain, text) == "captureab"
+  assert invoke(pause, text) == "captureab"
+  let assert Ok(#(mark, seen)) = channel.bounded(capacity: 2)
+  let before = task.with_timeout(fn() {
+    wait_cancel()
+    let assert Ok(Nil) = channel.try_send(mark, "refusing")
+    let _ = task.blocking(fn() { invoke_now(fn() { panic as text }) })
+    panic as "refused callback resumed"
+    Nil
+  }, within: 100)
+  let assert Ok(task.TimedOut) = before
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+  let assert Ok(#(release, gate)) = channel.bounded(capacity: 1)
+  let result = task.with_timeout(fn() {
+    task.scope(fn(s) {
+      let child = task.start(s, fn() {
+        let _ = task.blocking(fn() {
+          invoke_now(fn() {
+            let assert Ok(Nil) = channel.try_send(tx, Nil)
+            wait_release(gate)
+            let assert Ok(Nil) = channel.try_send(mark, text)
+            string.append(text, "!")
+          })
+        })
+        panic as "cancelled callback resumed"
+        Nil
+      })
+      task.discard(child)
+      let assert Ok(Nil) = channel.receive(rx)
+      wait_cancel()
+      let assert Ok(Nil) = channel.try_send(release, Nil)
+      Nil
+    })
+  }, within: 100)
+  let assert Ok(task.TimedOut) = result
+  assert channel.try_receive(seen) == Ok("refusing")
+  assert channel.try_receive(seen) == Ok(text)
+}
+''')
+        self.compare()
+        self.leak_check('')
+
     def test_blocking_capture_budget(self):
         self.main.write_text('''import flint/io
 import flint/option.{Some}

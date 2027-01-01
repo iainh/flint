@@ -1,4 +1,4 @@
-// cc -DFLINT_NO_MAIN -Isrc -pthread tests/task_map.c src/{runtime,pool,task_map}.c
+// cc -DFLINT_NO_MAIN -Isrc -pthread tests/task_map.c src/{runtime,pool,task_scope,task_map}.c -lm
 #include "rt.h"
 #include "pool.h"
 #include "task_failure.h"
@@ -15,7 +15,12 @@ static pal_mutex lock = PAL_MUTEX_INIT;
 static pal_cond changed = PAL_COND_INIT;
 static int gated, first, third, active, peak, calls;
 
-static Word tax_map(Word callback, Word item) {
+static Word returned(Word call) {
+    assert(fl_tag(call) == FL_CALL_OK && fl_field_owned(call, 0));
+    return fl_take_field(call, 0);
+}
+
+static Word tax_value(Word callback, Word item) {
     pal_mutex_lock(&lock);
     calls++;
     if (++active > peak) peak = active;
@@ -39,15 +44,19 @@ static Word tax_map(Word callback, Word item) {
     return tax;
 }
 
+static Word tax_map(Word callback, Word item) {
+    return fl_task_call_ok(tax_value(callback, item), 0);
+}
+
 static Word try_tax(Word callback, Word item) {
-    Word tax = tax_map(callback, item);
-    if (item == -1) return fl_make(1, 1, 0, (Word[]){-73});
-    return fl_make(0, 1, 0, &tax);
+    Word tax = tax_value(callback, item);
+    if (item == -1) return fl_task_call_ok(fl_make1(1, 0, -73), 1);
+    return fl_task_call_ok(fl_make1(0, 0, tax), 1);
 }
 
 static Word map(Word items, Word callback, Word limit, int fallible) {
-    return fl_task_map_run(items, fl_copy(callback), limit, fallible ? try_tax : tax_map,
-                           fallible, 0, 0, 0);
+    return returned(fl_task_map_run(items, fl_copy(callback), limit, fallible ? try_tax : tax_map,
+                                    fallible, 0, 0, 0));
 }
 
 static Word list(const Word *values, int n) {
@@ -94,22 +103,19 @@ static Word child_error(Word result) {
 
 static Word box(Word callback, Word item) {
     fl_drop(callback);
-    return fl_make(0, 1, 0, &item);
+    return fl_task_call_ok(fl_make1(0, 0, item), 1);
 }
 
 static Word try_box(Word callback, Word item) {
-    if (item < 0) {
-        fl_drop(callback);
-        return fl_make(1, 1, 0, &item);
-    }
-    Word value = box(callback, item);
-    return fl_make(0, 1, 1, &value);
+    fl_drop(callback);
+    if (item < 0) return fl_task_call_ok(fl_make1(1, 0, item), 1);
+    return fl_task_call_ok(fl_make1(0, 1, fl_make1(0, 0, item)), 1);
 }
 
 static Word fail_second(Word callback, Word item) {
     fl_drop(callback);
     if (item == 200) return fl_task_abandon();
-    return fl_make1(0, 0, item);
+    return fl_task_call_ok(fl_make1(0, 0, item), 1);
 }
 
 static Word try_unbox(Word callback, Word item) {
@@ -123,14 +129,14 @@ static Word try_unbox(Word callback, Word item) {
         pal_cond_broadcast(&changed);
         while (gated && calls < 2) pal_cond_wait(&changed, &lock);
         pal_mutex_unlock(&lock);
-        return fl_make(1, 1, 1, &item);
+        return fl_task_call_ok(fl_make1(1, 1, item), 1);
     }
     fl_drop(item);
-    return fl_make(0, 1, 0, &value);
+    return fl_task_call_ok(fl_make1(0, 0, value), 1);
 }
 
 static Word boxed_list(Word callback, const Word *values, int n) {
-    Word result = fl_task_map_run(list(values, n), fl_copy(callback), INT64_MAX, box, 0, 0, 1, 0);
+    Word result = returned(fl_task_map_run(list(values, n), fl_copy(callback), INT64_MAX, box, 0, 0, 1, 0));
     assert(fl_tag(result) == 0);
     Word boxes = fl_field(result, 0);
     fl_drop(result);
@@ -227,7 +233,7 @@ int main(void) {
         // managed box for map and an Ok(Int) wrapper for try_map.
         Word failed = fl_task_map_run(list((Word[]){100, 200, 300}, 3), fl_copy(callback), 1,
                                       fail_second, fallible, 0, !fallible, 0);
-        check_runtime(failed, fallible, FL_TASK_CHILD_RUNTIME_FAILED, 1);
+        check_runtime(returned(failed), fallible, FL_TASK_CHILD_RUNTIME_FAILED, 1);
         Word empty = map(list(NULL, 0), callback, INT64_MAX, fallible);
         assert(!calls && fl_tag(empty) == 0);
         Word nil = fl_field(empty, 0);
@@ -257,11 +263,11 @@ int main(void) {
     assert(child_error(map(list(batch, 64), callback, 1, 1)) == -73);
     assert(calls == 2 && peak == 1 && !active);
     // Discard the completed managed output without dropping untouched Ints.
-    assert(child_error(fl_task_map_run(list(batch, 64), fl_copy(callback), 1, try_box, 1, 0, 1, 0)) == -1);
+    assert(child_error(returned(fl_task_map_run(list(batch, 64), fl_copy(callback), 1, try_box, 1, 0, 1, 0))) == -1);
 
     Word boxes = boxed_list(callback, (Word[]){37, 8}, 2);
-    check_runtime(fl_task_map_run(fl_copy(boxes), fl_copy(callback), -3, try_unbox, 1, 1, 0, 1), 1, FL_TASK_INVALID_CONCURRENCY, -3);
-    Word result = fl_task_map_run(boxes, fl_copy(callback), INT64_MAX, try_unbox, 1, 1, 0, 1);
+    check_runtime(returned(fl_task_map_run(fl_copy(boxes), fl_copy(callback), -3, try_unbox, 1, 1, 0, 1)), 1, FL_TASK_INVALID_CONCURRENCY, -3);
+    Word result = returned(fl_task_map_run(boxes, fl_copy(callback), INT64_MAX, try_unbox, 1, 1, 0, 1));
     assert(fl_tag(result) == 0);
     Word values = fl_field(result, 0);
     Word tail = fl_field(values, 1);
@@ -274,7 +280,7 @@ int main(void) {
         gated = limit == 2;
         calls = 0;
         boxes = boxed_list(callback, (Word[]){7, -1, -2, 9}, 4);
-        result = fl_task_map_run(boxes, fl_copy(callback), limit, try_unbox, 1, 1, 0, 1);
+        result = returned(fl_task_map_run(boxes, fl_copy(callback), limit, try_unbox, 1, 1, 0, 1));
         assert(calls == limit);
         Word detail = child_error(result);
         Word code = fl_field(detail, 0);

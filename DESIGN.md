@@ -2091,6 +2091,10 @@ Give [the ownership verifier](#insert-ownership-backwards-and-verify-it-forwards
 
 **Never forward a refusal unchanged through an entered frame.** A successful retry after growth must neither evaluate arguments again nor transfer them twice. Both native backends must preserve the distinction for indirect calls and hidden return buffers. A tail jump that removes the caller needs a forwarding stub or proof that the refusal path still discharges its obligations. Disable that optimization until the compiler can provide one.
 
+The [Zig compiler](src/task_cancel.zig) and [self-hosted compiler](compiler/src/task_await.fl) use a tagged box for checked task calls. Only `FL_CALL_OK` (0) carries a field. That field can hold any scalar, a managed value or an ordinary `Error`. `FL_CALL_REFUSED` (1) and `FL_CALL_ABNORMAL` (2) have no fields. Both compilers branch before extracting the value so ownership lowering can release live inputs on the failure path. Unrelated calls keep their ordinary return type.
+
+Today only the [runtime entry shim](src/task_scope.c) checks admission. It drops prepared inputs on refusal and writes the output only on success. Both failure paths return `FL_ABNORMAL` to the scheduler. Once entered, generated functions can return success or abnormal failure, so a tail call can forward the box. Adding stack admission inside generated code will require handling refusal at that call site first.
+
 ### Cleanup stops at the frame the worker still borrows
 
 We ran a SQLite 3.46.1 query on a worker thread. Its callback held a pointer to an integer in the first or deepest recursive fibre frame and waited at a barrier. In the interrupt case, we made the callback read the integer **after** the fibre ran out of room and the driver requested cancellation. The owner had to keep the integer alive until the worker finished.

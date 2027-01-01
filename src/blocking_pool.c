@@ -115,7 +115,7 @@ Word fl_task_blocking_run(Word work, Word (*invoke)(Word), Word managed) {
     if (!parked || !fl_task_blocking_submit(&job)) {
         if (parked == 2) fl_group_park_end();
         fl_drop(work);
-        return fl_task_error(fl_task_failure(FL_TASK_WAIT_CAPACITY_FULL, 0));
+        return fl_task_call_error(fl_task_failure(FL_TASK_WAIT_CAPACITY_FULL, 0));
     }
     fl_task_blocking_wait(&job);
     if (parked == 2) fl_group_park_end();
@@ -123,6 +123,6 @@ Word fl_task_blocking_run(Word work, Word (*invoke)(Word), Word managed) {
         if (c.status == FL_OK && managed) fl_drop(c.value);
         return fl_task_abandon();
     }
-    if (c.status != FL_OK) return fl_task_error(fl_task_failure(FL_TASK_CHILD_RUNTIME_FAILED, 0));
-    return fl_make(0, 1, managed, &c.value);
+    if (c.status != FL_OK) return fl_task_call_error(fl_task_failure(FL_TASK_CHILD_RUNTIME_FAILED, 0));
+    return fl_task_call_ok(fl_make1(0, managed, c.value), 1);
 }

@@ -72,32 +72,37 @@ static Word gated_work(Word env) {
     atomic_fetch_add(&work_entered, 1);
     char byte;
     assert(read(gate[0], &byte, 1) == 1);
-    return fl_literal("result", 6);
+    return fl_task_call_ok(fl_literal("result", 6), 1);
 }
 
 Word fl_task_blocking_run(Word work, Word (*invoke)(Word), Word managed);
 static Word blocking(Word work) { return fl_task_blocking_run(work, gated_work, 1); }
 
-static Word echo(Word work) { return work; }
+static Word echo(Word work) { return fl_task_call_ok(work, 1); }
+
+static Word returned(Word call) {
+    assert(fl_tag(call) == FL_CALL_OK && fl_field_owned(call, 0));
+    return fl_take_field(call, 0);
+}
 
 static void capture_limit(void) {
     // One job slot remains, but a 32-byte closure with a 64-byte capture
     // exceeds the remaining 95 bytes. Completion restores the whole budget.
     FlBlockingJob held = {.run = blocking_read, .capture_bytes = 1};
     assert(fl_task_blocking_submit(&held));
-    Word out = fl_task_blocking_run(closure(), echo, 1);
+    Word out = returned(fl_task_blocking_run(closure(), echo, 1));
     assert(fl_tag(out) == 1);
     fl_drop(out);
     writer(NULL);
     fl_task_blocking_wait(&held);
-    out = fl_task_blocking_run(closure(), echo, 1);
+    out = returned(fl_task_blocking_run(closure(), echo, 1));
     assert(fl_tag(out) == 0);
     fl_drop(out);
 
     // A managed array's slots retain their contents, including aliases.
     Word items = fl_array_new_managed(40, fl_literal("x", 1));
     assert(fl_task_capture_bytes(items, 512 + 40 * 64) == 512 + 40 * 64);
-    out = fl_task_blocking_run(fl_make1(0, 1, items), echo, 1);
+    out = returned(fl_task_blocking_run(fl_make1(0, 1, items), echo, 1));
     assert(fl_tag(out) == 1);
     fl_drop(out);
 }
@@ -113,7 +118,7 @@ static void full(void *unused) {
     assert(fl_task_blocking_submit(&first));
     assert(fl_task_blocking_submit(&second));
     while (atomic_load(&entered) != 2) compat_sleep_us(100);
-    Word out = fl_task_blocking_run(closure(), gated_work, 1);
+    Word out = returned(fl_task_blocking_run(closure(), gated_work, 1));
     assert(atomic_load(&work_entered) == 0);
     assert(fl_tag(out) == 1);
     Word failure = fl_field_borrow(out, 0);

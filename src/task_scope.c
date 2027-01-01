@@ -38,23 +38,11 @@ struct Scope {
 // Not a RuntimeCause: a child's application Error reported by fail_fast.
 enum { CHILD_ERROR = 100 };
 
-// src/task.fl abandon: the compiler calls it in tail position on the failure
-// path of a rewritten await (src/task_await.zig), and after a call that can
-// leave abnormally (src/task_cancel.zig) once fl_task_abandoned reports it.
-// Its word is a placeholder that no one reads: an immortal box (rt.h), so
-// ownership can drop it on any path. The entry shims check the flag instead.
-static _Thread_local int abandoned;
-static const Word placeholder[3] = {(Word)UINT64_MAX, 0, 0};
 // The child this thread is running, for fail_fast. Helping a join can run
 // other children on the same stack, so each entry restores the previous one.
 static _Thread_local Child *running;
 
-Word fl_task_abandon(void) {
-    abandoned = 1;
-    return (Word)placeholder;
-}
-
-Word fl_task_abandoned(void) { return abandoned; }
+Word fl_task_abandon(void) { return fl_make(FL_CALL_ABNORMAL, 0, 0, NULL); }
 
 Word fl_task_is_cancelled(void) { return fl_group_current_cancelled(); }
 
@@ -64,52 +52,34 @@ Word fl_task_yield(void) {
     fl_group_yield();
     // The job run meanwhile may have cancelled this one, e.g. a race winner.
     if (fl_group_current_cancelled()) return fl_task_abandon();
-    return 0;
+    return fl_task_call_ok(0, 0);
 }
 
 // A job can be cancelled after the pool claims it. Only refusal leaves the
 // arguments with the shim. An entered callee has consumed them even when
-// it exits abnormally. Never use the result word to distinguish the two.
-typedef enum { FL_CALL_OK, FL_CALL_REFUSED, FL_CALL_ABNORMAL } FlCallStatus;
-
-static FlInvokeStatus finish_call(FlCallStatus status, Word closure, Word item, int item_managed) {
+// it exits abnormally.
+static FlInvokeStatus finish_call(Word call, Word closure, Word item, int item_managed, Word *out) {
+    FlCallStatus status = fl_tag(call);
+    if (status == FL_CALL_OK) {
+        *out = fl_take_field(call, 0);
+        return FL_OK;
+    }
+    fl_drop(call);
     if (status == FL_CALL_REFUSED) {
         fl_drop(closure);
         if (item_managed) fl_drop(item);
     }
-    return status == FL_CALL_OK ? FL_OK : FL_ABNORMAL;
-}
-
-static FlCallStatus call1(Word (*apply)(Word), Word arg, Word *out) {
-    if (fl_group_current_cancelled()) return FL_CALL_REFUSED;
-    int saved = abandoned;
-    abandoned = 0;
-    Word value = apply(arg);
-    int failed = abandoned;
-    abandoned = saved;
-    if (failed) return FL_CALL_ABNORMAL;
-    *out = value;
-    return FL_CALL_OK;
+    return FL_ABNORMAL;
 }
 
 FlInvokeStatus fl_task_enter1(Word (*apply)(Word), Word arg, Word *out) {
-    return finish_call(call1(apply, arg, out), arg, 0, 0);
-}
-
-static FlCallStatus call2(Word (*apply)(Word, Word), Word a, Word b, Word *out) {
-    if (fl_group_current_cancelled()) return FL_CALL_REFUSED;
-    int saved = abandoned;
-    abandoned = 0;
-    Word value = apply(a, b);
-    int failed = abandoned;
-    abandoned = saved;
-    if (failed) return FL_CALL_ABNORMAL;
-    *out = value;
-    return FL_CALL_OK;
+    Word call = fl_group_current_cancelled() ? fl_make(FL_CALL_REFUSED, 0, 0, NULL) : apply(arg);
+    return finish_call(call, arg, 0, 0, out);
 }
 
 FlInvokeStatus fl_task_enter2(Word (*apply)(Word, Word), Word closure, Word item, int item_managed, Word *out) {
-    return finish_call(call2(apply, closure, item, out), closure, item, item_managed);
+    Word call = fl_group_current_cancelled() ? fl_make(FL_CALL_REFUSED, 0, 0, NULL) : apply(closure, item);
+    return finish_call(call, closure, item, item_managed, out);
 }
 
 static void fail(Scope *scope, long cause, long detail) {
@@ -198,12 +168,10 @@ Word fl_task_fail_fast(Word result, Word error_managed) {
     return result;
 }
 
-// Compiled code calls the scope as an ordinary function returning a Result.
-// Outer cancellation is not that Result: leave abnormally, and let the
-// caller's check (src/task_cancel.zig) carry it to the issuing boundary.
+// Outer cancellation leaves abnormally instead of returning a local Result.
 Word fl_task_scope_enter(Word body, Word (*apply)(Word, Word), Word result_managed) {
     Word result;
-    if (fl_task_scope_run(body, apply, result_managed, &result) == FL_OK) return result;
+    if (fl_task_scope_run(body, apply, result_managed, &result) == FL_OK) return fl_task_call_ok(result, 1);
     return fl_task_abandon();
 }
 

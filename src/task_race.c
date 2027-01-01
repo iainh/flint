@@ -110,8 +110,8 @@ Word fl_task_race_run(Word first, Word second, Word (*invoke)(Word), Word manage
     for (int i = 0; i < 2; i++)
         if (i != w) release(&b[i], managed);
     if (outcome == OUTER) return fl_task_abandon();
-    if (w >= 0) return fl_make(0, 1, managed, &b[w].value);
-    return fl_task_error(failed_start ? fl_task_failure(FL_TASK_LAUNCH_FAILED, 0) : child_failure(b));
+    if (w >= 0) return fl_task_call_ok(fl_make1(0, managed, b[w].value), 1);
+    return fl_task_call_error(failed_start ? fl_task_failure(FL_TASK_LAUNCH_FAILED, 0) : child_failure(b));
 }
 
 // src/task.fl race_ok: the first Ok wins. An Error doesn't stop the other
@@ -132,15 +132,15 @@ Word fl_task_race_ok_run(Word first, Word second, Word (*invoke)(Word), Word err
         for (int i = 1; i >= 0; i--)
             errors = fl_make(1, 2, 2 | (error_managed ? 1 : 0), (Word[]){fl_take_field(b[i].value, 0), errors});
         Word failed = fl_make(0, 2, 3, (Word[]){errors, fl_make(0, 0, 0, NULL)});
-        return fl_make(1, 1, 1, &failed);
+        return fl_task_call_error(failed);
     }
     for (int i = 0; i < 2; i++)
         if (i != w) release(&b[i], 1);
     if (outcome == OUTER) return fl_task_abandon();
-    if (w >= 0) return b[w].value;
+    if (w >= 0) return fl_task_call_ok(b[w].value, 1);
     Word failure = failed_start ? fl_task_failure(FL_TASK_LAUNCH_FAILED, 0) : child_failure(b);
     Word runtime = fl_make(1, 1, 1, &failure);
-    return fl_make(1, 1, 1, &runtime);
+    return fl_task_call_error(runtime);
 }
 
 typedef struct {
@@ -162,7 +162,7 @@ static void expire(void *ctx) {
 Word fl_task_with_timeout_run(Word body, Word ms, Word (*invoke)(Word), Word managed) {
     if (ms < 0) {
         fl_drop(body);
-        return fl_task_error(fl_task_failure(FL_TASK_INVALID_TIMEOUT, ms));
+        return fl_task_call_error(fl_task_failure(FL_TASK_INVALID_TIMEOUT, ms));
     }
     Branch b = {.invoke = invoke, .work = body};
     atomic_init(&b.state, UNSTARTED);
@@ -170,7 +170,7 @@ Word fl_task_with_timeout_run(Word body, Word ms, Word (*invoke)(Word), Word man
     atomic_init(&d.expired, 0);
     if (!d.group) {
         fl_drop(body);
-        return fl_task_error(fl_task_failure(FL_TASK_LAUNCH_FAILED, 0));
+        return fl_task_call_error(fl_task_failure(FL_TASK_LAUNCH_FAILED, 0));
     }
     if (fl_group_cancelled(d.group)) {
         fl_drop(body);
@@ -197,15 +197,15 @@ Word fl_task_with_timeout_run(Word body, Word ms, Word (*invoke)(Word), Word man
     }
     if (state == COMPLETED) {
         Word completed = fl_make(0, 1, managed, &b.value);
-        return fl_make(0, 1, 1, &completed);
+        return fl_task_call_ok(fl_make1(0, 1, completed), 1);
     }
     release(&b, managed);
     // After admission only expiry can cancel this private group locally.
     // A channel wait can observe that deadline before the poller does.
     if (atomic_load(&d.expired) || (started && timed && status == FL_GROUP_CANCELLED)) {
         Word timed_out = fl_make(1, 0, 0, NULL);
-        return fl_make(0, 1, 1, &timed_out);
+        return fl_task_call_ok(fl_make1(0, 1, timed_out), 1);
     }
-    if (!started) return fl_task_error(fl_task_failure(FL_TASK_LAUNCH_FAILED, 0));
-    return fl_task_error(fl_task_failure(FL_TASK_CHILD_RUNTIME_FAILED, 0));
+    if (!started) return fl_task_call_error(fl_task_failure(FL_TASK_LAUNCH_FAILED, 0));
+    return fl_task_call_error(fl_task_failure(FL_TASK_CHILD_RUNTIME_FAILED, 0));
 }

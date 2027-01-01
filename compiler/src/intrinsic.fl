@@ -210,7 +210,6 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     // compiler/src/task_await.fl replaces every await with these two calls.
     "flint/task.await_status" -> Ok("fl_task_await_status")
     "flint/task.abandon" -> Ok("fl_task_abandon")
-    "flint/task.abandoned" -> Ok("fl_task_abandoned")
     "flint/task.is_cancelled" -> Ok("fl_task_is_cancelled")
     "flint/task.yield" -> Ok("fl_task_yield")
     "flint/task.fail_fast" -> case args {

@@ -46,37 +46,41 @@ pub fn dispatch(p: m.Program, f: m.Function, call: @FieldType(@FieldType(m.Inst,
         const params = apply.blocks[0].params;
         if (params.len == 0 or apply.values[params[0]] != closure or
             !std.mem.startsWith(u8, apply.symbol, std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"}))) continue;
+        // task_cancel discovers callbacks before wrapping their results.
+        // After lowering, the scheduler still owns only the success payload.
+        const ty = p.types[apply.result];
+        const result = if (std.mem.eql(u8, ty.name, "0CallStatus")) ty.variants[0][0] else apply.result;
         // race_ok needs its error's layout to build AllBranchesFailed;
         // the others drop or wrap the value itself.
         if (leading) |l| return .{
             .name = l.runtime,
             .apply = apply.symbol,
-            .flags = .{ @intFromBool(m.managed(if (std.mem.eql(u8, l.suffix, "_race_ok")) p.types[apply.result].variants[1][0] else apply.result)), 0, 0, 0 },
+            .flags = .{ @intFromBool(m.managed(if (std.mem.eql(u8, l.suffix, "_race_ok")) p.types[result].variants[1][0] else result)), 0, 0, 0 },
             .count = 1,
         };
         // The scope drops a body result displaced by a late failure.
         if (scope) return .{
             .name = "fl_task_scope_enter",
             .apply = apply.symbol,
-            .flags = .{ @intFromBool(m.managed(apply.result)), 0, 0, 0 },
+            .flags = .{ @intFromBool(m.managed(result)), 0, 0, 0 },
             .count = 1,
         };
         if (std.mem.endsWith(u8, name, "_start")) return .{
             .name = "fl_task_start_run",
             .apply = apply.symbol,
-            .flags = .{ @intFromBool(m.managed(apply.result)), 0, 0, 0 },
+            .flags = .{ @intFromBool(m.managed(result)), 0, 0, 0 },
             .count = 1,
         };
         const fallible = std.mem.endsWith(u8, name, "_try_map") or std.mem.endsWith(u8, name, "_try_map_limit");
-        const variants = p.types[apply.result].variants;
+        const variants = p.types[result].variants;
         return .{
             .name = "fl_task_map_run",
             .apply = apply.symbol,
             .unlimited = call.args.len == 2,
             .count = 4,
             .flags = .{
-                @intFromBool(fallible),                                                  @intFromBool(m.managed(apply.values[params[1]])),
-                @intFromBool(m.managed(if (fallible) variants[0][0] else apply.result)), @intFromBool(fallible and m.managed(variants[1][0])),
+                @intFromBool(fallible),                                            @intFromBool(m.managed(apply.values[params[1]])),
+                @intFromBool(m.managed(if (fallible) variants[0][0] else result)), @intFromBool(fallible and m.managed(variants[1][0])),
             },
         };
     }

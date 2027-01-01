@@ -37,6 +37,11 @@ static void count_release(void *data) {
 static Word payload(Word id) { return fl_external_new(id, count_release, NULL); }
 static Word id_of(Word value) { return fl_field_borrow(value, 0); }
 
+static Word returned(Word call) {
+    CHECK(fl_tag(call) == FL_CALL_OK && fl_field_owned(call, 0));
+    return fl_take_field(call, 0);
+}
+
 static int is_ok(Word r) { return fl_tag(r) == 0; }
 static Word err_tag(Word r) { return fl_tag(fl_field_borrow(r, 0)); }
 // Error(variant(x)): the payload handed back.
@@ -129,14 +134,14 @@ static Word join(Job *j) {
 }
 
 typedef struct { Word endpoint, value, ms; } Args;
-static Word op_receive(void *a) { return fl_chan_receive(fl_copy(((Args *)a)->endpoint)); }
-static Word op_send(void *a) { return fl_chan_send_value_m(fl_copy(((Args *)a)->endpoint), ((Args *)a)->value); }
+static Word op_receive(void *a) { return returned(fl_chan_receive(fl_copy(((Args *)a)->endpoint))); }
+static Word op_send(void *a) { return returned(fl_chan_send_value_m(fl_copy(((Args *)a)->endpoint), ((Args *)a)->value)); }
 static Word op_send_within(void *a) {
     Args *x = a;
-    return fl_chan_send_within_value_m(fl_copy(x->endpoint), x->ms, x->value);
+    return returned(fl_chan_send_within_value_m(fl_copy(x->endpoint), x->ms, x->value));
 }
 static Word op_close_sender(void *a) { return fl_chan_close_sender(fl_copy(((Args *)a)->endpoint)); }
-static Word op_await(void *a) { return fl_chan_await_reply(fl_copy(((Args *)a)->endpoint), ((Args *)a)->ms); }
+static Word op_await(void *a) { return returned(fl_chan_await_reply(fl_copy(((Args *)a)->endpoint), ((Args *)a)->ms)); }
 
 // ---- Channels --------------------------------------------------------------
 
@@ -153,13 +158,13 @@ static void test_limits(void) {
 
     // capacity > 0 with no waiters: blocking waits refuse, try_* works.
     Pair p = bounded(1, 0);
-    r = fl_chan_receive(fl_copy(p.rx));
+    r = returned(fl_chan_receive(fl_copy(p.rx)));
     CHECK(!is_ok(r) && err_tag(r) == 1); // ReceiveWaitersFull
     fl_drop(r);
-    r = fl_chan_send_value_s(fl_copy(p.tx), 5);
+    r = returned(fl_chan_send_value_s(fl_copy(p.tx), 5));
     CHECK(is_ok(r));
     fl_drop(r);
-    r = fl_chan_send_value_s(fl_copy(p.tx), 6);
+    r = returned(fl_chan_send_value_s(fl_copy(p.tx), 6));
     CHECK(!is_ok(r) && err_tag(r) == 1 && err_field(r) == 6); // SendWaitersFull(6)
     fl_drop(r);
     r = fl_chan_try_receive(fl_copy(p.rx));
@@ -180,12 +185,12 @@ static void test_fifo_and_close(void) {
     Word r = fl_chan_try_send_value_m(fl_copy(p.tx), payload(4));
     CHECK(!is_ok(r) && err_tag(r) == 0 && id_of(err_field(r)) == 4); // TrySendFull(4)
     fl_drop(r);
-    r = fl_chan_receive(fl_copy(p.rx));
+    r = returned(fl_chan_receive(fl_copy(p.rx)));
     CHECK(is_ok(r) && id_of(fl_field_borrow(r, 0)) == 1);
     fl_drop(r);
     // Dropping the last Sender closes sending after the buffer drains.
     fl_drop(p.tx);
-    r = fl_chan_receive(fl_copy(p.rx));
+    r = returned(fl_chan_receive(fl_copy(p.rx)));
     CHECK(is_ok(r) && id_of(fl_field_borrow(r, 0)) == 2);
     fl_drop(r);
     // Dropping the last Receiver releases what is still buffered.
@@ -249,7 +254,7 @@ static void test_validation_to_commit(void) {
     pause_point = FL_PAUSE_VALIDATED;
     at_pause = release_pause;
     pause_hold_ms = 1;
-    Word got = fl_chan_receive(fl_copy(p.rx));
+    Word got = returned(fl_chan_receive(fl_copy(p.rx)));
     pause_hold_ms = 0;
     Word sent = join(&sender);
     CHECK(is_ok(got) && id_of(fl_field_borrow(got, 0)) == 31);
@@ -268,7 +273,7 @@ static void test_timer_drain(void) {
     Job sender;
     spawn(&sender, op_send_within, &sa, FL_PAUSE_TIMER, 0);
     await_pause();
-    Word got = fl_chan_receive(fl_copy(p.rx));
+    Word got = returned(fl_chan_receive(fl_copy(p.rx)));
     release_pause();
     Word sent = join(&sender);
     CHECK(is_ok(got) && id_of(fl_field_borrow(got, 0)) == 41);
@@ -300,7 +305,7 @@ static void test_notifier_vs_retire(void) {
     sleep_ms(5);
     pause_point = FL_PAUSE_NOTIFY;
     pause_hold_ms = 30;
-    Word sent = fl_chan_send_value_m(fl_copy(p.tx), payload(51));
+    Word sent = returned(fl_chan_send_value_m(fl_copy(p.tx), payload(51)));
     pause_hold_ms = 0;
     Word got = join(&receiver);
     CHECK(is_ok(sent) && is_ok(got) && id_of(fl_field_borrow(got, 0)) == 51);
@@ -341,7 +346,7 @@ static Cell oneshot(void) {
     return out;
 }
 static Word await_tag(Word wait, Word ms) {
-    Word r = fl_chan_await_reply(fl_copy(wait), ms);
+    Word r = returned(fl_chan_await_reply(fl_copy(wait), ms));
     Word tag = is_ok(r) ? -1 : err_tag(r);
     fl_drop(r);
     return tag;
@@ -458,7 +463,8 @@ static Word list2(Word a, Word b) { return cons(a, cons(b, nil())); }
 enum { EMPTY_SELECTION, ALL_CLOSED, SELECT_TIMED_OUT, SELECT_INVALID_TIMEOUT, SELF_RENDEZVOUS, SELECT_WAITERS_FULL, SELECT_WAIT_CAPACITY_FULL };
 
 // Ok(index) or -1 - error tag. Drops the result and any received value.
-static Word chosen(Word r, Word *received) {
+static Word chosen(Word call, Word *received) {
+    Word r = returned(call);
     if (!is_ok(r)) {
         Word tag = -1 - err_tag(r);
         fl_drop(r);
@@ -482,10 +488,10 @@ static Word op_select(void *a) {
 static void test_select_validation(void) {
     Pair p = bounded(0, 4), q = bounded(1, 1);
     CHECK(chosen(fl_chan_select(nil(), 0, 1), NULL) == -1 - EMPTY_SELECTION);
-    Word r = fl_chan_select(cons(after(-4), nil()), 0, 0);
+    Word r = returned(fl_chan_select(cons(after(-4), nil()), 0, 0));
     CHECK(!is_ok(r) && err_tag(r) == SELECT_INVALID_TIMEOUT && err_field(r) == -4);
     fl_drop(r);
-    r = fl_chan_select(cons(on_receive(p.rx), nil()), -2, 1);
+    r = returned(fl_chan_select(cons(on_receive(p.rx), nil()), -2, 1));
     CHECK(!is_ok(r) && err_tag(r) == SELECT_INVALID_TIMEOUT && err_field(r) == -2);
     fl_drop(r);
     CHECK(chosen(fl_chan_select(list2(on_send(p.tx, payload(1)), on_receive(p.rx)), 0, 1), NULL) == -1 - SELF_RENDEZVOUS);
@@ -601,7 +607,7 @@ static void test_select_validation_to_commit(void) {
     pause_hold_ms = 1;
     cancel_args.token = token;
     at_pause = start_canceller; // it then blocks on the arbiter we hold
-    Word sent = fl_chan_send_value_m(fl_copy(p.tx), payload(90));
+    Word sent = returned(fl_chan_send_value_m(fl_copy(p.tx), payload(90)));
     pause_hold_ms = 0;
     Word received = 0;
     CHECK(chosen(join(&selector), &received) == 0 && id_of(received) == 90);
@@ -624,7 +630,7 @@ static void test_select_timer_drain(void) {
     Job selector;
     spawn(&selector, op_select, &sel, FL_PAUSE_TIMER, 0);
     await_pause();
-    Word sent = fl_chan_send_value_m(fl_copy(p.tx), payload(95));
+    Word sent = returned(fl_chan_send_value_m(fl_copy(p.tx), payload(95)));
     release_pause();
     Word received = 0;
     CHECK(chosen(join(&selector), &received) == 0 && id_of(received) == 95);
@@ -645,9 +651,9 @@ typedef struct {
 
 static void pool_send(void *p) {
     PoolSend *s = p;
-    s->result = fl_chan_send_value_m(fl_copy(s->tx), payload(61));
-    s->abandoned = (int)fl_task_abandoned();
-    if (s->abandoned) s->result = 0;
+    Word call = fl_chan_send_value_m(fl_copy(s->tx), payload(61));
+    s->abandoned = fl_tag(call) == FL_CALL_ABNORMAL;
+    fl_drop(call);
 }
 
 static Word timed_send(Word tx) {
@@ -688,7 +694,7 @@ static void test_cancel_after_commit(void) {
     pause_hold_ms = 30;
     cancel_at_pause = g; // lands while the receiver holds the commit
     int before = atomic_load(&released);
-    Word got = fl_chan_receive(fl_copy(p.rx));
+    Word got = returned(fl_chan_receive(fl_copy(p.rx)));
     pause_hold_ms = 0;
     fl_group_join(g);
     CHECK(is_ok(got) && id_of(fl_field_borrow(got, 0)) == 61);
@@ -705,9 +711,9 @@ typedef struct {
 
 static void pool_receive(void *p) {
     PoolRecv *r = p;
-    Word got = fl_chan_receive(fl_copy(r->endpoint));
-    r->abandoned = (int)fl_task_abandoned();
-    if (!r->abandoned) fl_drop(got);
+    Word call = fl_chan_receive(fl_copy(r->endpoint));
+    r->abandoned = fl_tag(call) == FL_CALL_ABNORMAL;
+    fl_drop(call);
 }
 
 static void cancel_receiving_peer(void *p) {
@@ -772,7 +778,7 @@ typedef struct {
 
 static void produce(void *p) {
     Producer *x = p;
-    x->result = fl_chan_send_value_m(fl_copy(x->tx), payload(x->id));
+    x->result = returned(fl_chan_send_value_m(fl_copy(x->tx), payload(x->id)));
     atomic_store_explicit(&x->done, 1, memory_order_release);
 }
 
@@ -789,7 +795,7 @@ static void test_more_waiters_than_stacks(void) {
     CHECK(atomic_load(&probed) == Producers);
     long seen = 0;
     for (int i = 0; i < Producers; i++) {
-        Word got = fl_chan_receive(fl_copy(p.rx));
+        Word got = returned(fl_chan_receive(fl_copy(p.rx)));
         CHECK(is_ok(got));
         if (is_ok(got)) seen += id_of(fl_field_borrow(got, 0));
         fl_drop(got);
@@ -815,7 +821,7 @@ typedef struct {
 
 static void await_refused(void *p) {
     Refused *r = p;
-    r->result = fl_chan_await_reply(fl_copy(r->endpoint), 10000);
+    r->result = returned(fl_chan_await_reply(fl_copy(r->endpoint), 10000));
 }
 
 typedef struct {
@@ -844,7 +850,7 @@ static int capacity_child(void) {
     }
     CHECK(refused == 2);
     for (int i = 0; i < 2; i++) {
-        Word got = fl_chan_receive(fl_copy(p.rx));
+        Word got = returned(fl_chan_receive(fl_copy(p.rx)));
         CHECK(is_ok(got));
         fl_drop(got);
     }
@@ -869,7 +875,7 @@ static int capacity_child(void) {
     CHECK(respond_tag(c.reply, payload(9)) == -1);
     CHECK(await_tag(c.wait, 0) == -1);
     for (int i = 0; i < 2; i++) {
-        Word got = fl_chan_receive(fl_copy(hold.rx));
+        Word got = returned(fl_chan_receive(fl_copy(hold.rx)));
         fl_drop(got);
     }
     fl_group_join(g);

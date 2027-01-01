@@ -5,15 +5,14 @@
 //
 // task_rights.fl confines each await to its own scope callback, so abandon()
 // in tail position leaves only that function. Ownership (live.fl) then
-// drops every live value on the failure path, and src/task_scope.c reads the
-// abandoned flag instead of the placeholder result.
+// drops every live value on the failure path.
 //
 // After specialization, `checked` uses the same machinery for calls that
 // can leave abnormally (src/task_cancel.zig): a nested scope or map that
 // observed outer cancellation, yield, and any function or closure that can
-// reach one. After each such call outside tail position it inserts
-//
-//   let v = call  case abandoned() { 1 -> abandon() _ -> <rest> }
+// reach one. Checked calls return a managed box. Forward it in tail position;
+// otherwise continue with field zero of tag 0 or propagate tag 2. Only the
+// runtime shim can refuse entry (tag 1), never the generated function.
 //
 // A continuation can mention outer names. It never moves under a binding
 // unless it is closed: a leaving expression inside a let or case arm with
@@ -51,16 +50,57 @@ pub fn checked(functions: List(core.Fun)) -> Result(List(core.Fun), String) {
   let #(leaving, types) = fixpoint(functions, set.new(), [])
   case set.is_empty(leaving) && types == [] {
     True -> Ok(functions)
-    False -> list.try_map(functions, fn(f) {
-      let core.Fun(name, params, t, body) = f
-      let ctx = Ctx(module_of(name), Calls(leaving, types))
-      use #(body, n) <- result.try(lambdas(ctx, body, 0))
-      use #(body, _) <- result.map(case has(ctx, body) {
-        False -> Ok(#(body, n))
-        True -> cps(ctx, body, identity(t), Abandon, n)
-      })
-      core.Fun(name, params, t, body)
-    })
+    False -> checked_functions(functions, leaving, types)
+  }
+}
+
+fn checked_functions(functions: List(core.Fun), leaving: Set(String), types: List(core.Ty)) -> Result(List(core.Fun), String) {
+  use groups <- result.map(list.try_map(functions, fn(f) {
+    let core.Fun(name, params, t, body) = f
+    let ctx = Ctx(module_of(name), Calls(leaving, types))
+    use #(body, n) <- result.try(lambdas(ctx, body, 0))
+    case set.contains(leaving, name) {
+      False -> Ok([core.Fun(name, params, t, body)])
+      True -> {
+        use #(body, _) <- result.map(cps(ctx, body, returning(t), Abandon, n))
+        let worker = core.Fun(target(name), params, box(t), body)
+        case name {
+          // The process has no enclosing group to cancel it. Internal calls
+          // (including recursion) still use the checked worker.
+          "main.main" -> {
+            let core.Expr(at, _, _) = body
+            let call = core.Expr(at, box(t), core.Direct(target(name), []))
+            let ok = core.Arm(core.Tag(0, [core.Bind("0main", t)]), core.Expr(at, t, core.Local("0main")))
+            [core.Fun(name, [], t, core.Expr(at, t, core.Match(call, [ok]))), worker]
+          }
+          _ -> [worker]
+        }
+      }
+    }
+  }))
+  list.flatten(groups)
+}
+
+fn target(name: String) -> String {
+  case name { "main.main" -> "main.main$checked" _ -> name }
+}
+
+fn box(t: core.Ty) -> core.Ty { core.Con("Checked$", [t]) }
+
+fn success(v: core.Expr) -> core.Expr {
+  let core.Expr(at, t, _) = v
+  core.Expr(at, box(t), core.Make(0, [v]))
+}
+
+fn returning(t: core.Ty) -> K {
+  K(fn(v, n) { Ok(#(success(v), n)) }, True, box(t), True)
+}
+
+fn callbacks(name: String) -> Bool {
+  case name {
+    "flint/task.start" -> True
+    "flint/task." <> _ -> root(name)
+    _ -> False
   }
 }
 
@@ -88,8 +128,7 @@ fn root(name: String) -> Bool {
   }
 }
 
-// A call that can leave abnormally. abandon itself always sits in tail
-// position, so only its callers need a check.
+// A call that can leave abnormally.
 fn leaving(s: Set(String), ts: List(core.Ty), node: core.Node) -> Bool {
   case node {
     core.Direct(name, _) -> root(name) || set.contains(s, name)
@@ -116,8 +155,21 @@ fn leaves_in(s: Set(String), ts: List(core.Ty), e: core.Expr) -> Bool {
   leaving(s, ts, node) || list.any(children(node), fn(x) { leaves_in(s, ts, x) })
 }
 
-// Function types whose closures can leave: lambdas whose body can, and
-// references to leaving functions used as values.
+// All closures of one arrow share the same indirect ABI. Include runtime
+// callbacks even when the particular body can't suspend or fail. Keep the
+// source type so intrinsic.fl selects the success payload's layout.
+fn callback_types(name: String, args: List(core.Ty), acc: List(core.Ty)) -> List(core.Ty) {
+  case callbacks(name) {
+    False -> acc
+    True -> list.fold(args, acc, fn(acc, t) {
+      case t {
+        core.Fn(_, _) -> case list.contains(acc, t) { True -> acc False -> [t, ..acc] }
+        _ -> acc
+      }
+    })
+  }
+}
+
 fn types_in(s: Set(String), ts: List(core.Ty), e: core.Expr, acc: List(core.Ty)) -> List(core.Ty) {
   let core.Expr(_, t, node) = e
   let add = fn(acc) { case list.contains(acc, t) { True -> acc False -> [t, ..acc] } }
@@ -126,7 +178,14 @@ fn types_in(s: Set(String), ts: List(core.Ty), e: core.Expr, acc: List(core.Ty))
       let acc = types_in(s, ts, body, acc)
       case leaves_in(s, ts, body) { True -> add(acc) False -> acc }
     }
-    core.Global(name) -> case set.contains(s, name) { True -> add(acc) False -> acc }
+    core.Global(name) -> {
+      let acc = case t { core.Fn(inputs, _) -> callback_types(name, inputs, acc) _ -> acc }
+      case root(name) || set.contains(s, name) { True -> add(acc) False -> acc }
+    }
+    core.Direct(name, args) -> {
+      let acc = list.fold(args, acc, fn(acc, x) { types_in(s, ts, x, acc) })
+      case callbacks(name) { True -> callback_types(name, list.map(args, core.ty), acc) False -> acc }
+    }
     _ -> list.fold(children(node), acc, fn(acc, x) { types_in(s, ts, x, acc) })
   }
 }
@@ -156,16 +215,9 @@ fn has(ctx: Ctx, e: core.Expr) -> Bool {
   let core.Expr(_, _, node) = e
   let here = case ctx {
     Ctx(_, Awaits) -> case node { core.Direct("flint/task.await", _) -> True _ -> False }
-    Ctx(_, Calls(s, ts)) -> checks(s, ts, node)
+    Ctx(_, Calls(s, ts)) -> leaving(s, ts, node)
   }
   here || list.any(children(node), fn(x) { has(ctx, x) })
-}
-
-fn checks(s: Set(String), ts: List(core.Ty), node: core.Node) -> Bool {
-  case node {
-    core.Direct("flint/task.abandon", _) -> False
-    _ -> leaving(s, ts, node)
-  }
 }
 
 fn walk_all(ctx: Ctx, es: List(core.Expr), n: Int, step: fn(Ctx, core.Expr, Int) -> Result(#(core.Expr, Int), String)) -> Result(#(List(core.Expr), Int), String) {
@@ -214,15 +266,26 @@ fn walk(ctx: Ctx, e: core.Expr, n: Int) -> Result(#(core.Expr, Int), String) {
   }
 }
 
-// Rewrite every lambda body, innermost first.
+// Rewrite every lambda body, innermost first. A named function can keep
+// its ordinary direct ABI even when its value shares a checked arrow.
 fn lambdas(ctx: Ctx, e: core.Expr, n: Int) -> Result(#(core.Expr, Int), String) {
   let core.Expr(at, t, node) = e
+  let ts = case ctx { Ctx(_, Calls(_, types)) -> types _ -> [] }
   case node {
+    core.Global(name) -> case t, list.contains(ts, t) || callbacks(name) {
+      core.Fn(inputs, output), True -> {
+        let params = list.index_map(inputs, fn(t, i) { core.Param("0param" <> int.to_string(i), t) })
+        let args = list.map(params, fn(p) { let core.Param(name, t) = p core.Expr(at, t, core.Local(name)) })
+        let call = core.Expr(at, output, core.Direct(name, args))
+        lambdas(ctx, core.Expr(at, t, core.Lambda(params, call)), n)
+      }
+      _, _ -> Ok(#(e, n))
+    }
     core.Lambda(params, b) -> {
       use #(b, n) <- result.try(lambdas(ctx, b, n))
-      use #(b, n) <- result.map(case has(ctx, b) {
+      use #(b, n) <- result.map(case list.contains(ts, t) {
         False -> Ok(#(b, n))
-        True -> cps(ctx, b, identity(core.ty(b)), Abandon, n)
+        True -> cps(ctx, b, returning(core.ty(b)), Abandon, n)
       })
       #(core.Expr(at, t, core.Lambda(params, b)), n)
     }
@@ -268,20 +331,22 @@ fn wrap(ctx: Ctx, e: core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr,
   #(branch(at, inner, t, et, success, fail, kt), n)
 }
 
-// let v = call  case abandoned() { 1 -> leave _ -> k(v) }
 fn check(call: core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr, Int), String) {
-  let core.Expr(at, t, _) = call
+  let core.Expr(at, t, node) = call
+  let checked = core.Expr(at, box(t), case node {
+    core.Direct(name, args) -> core.Direct(target(name), args)
+    _ -> node
+  })
   let K(_, _, kt, tail) = k
   case tail {
-    True -> apply(k, call, n)
+    True -> Ok(#(checked, n))
     False -> {
       let v = "0call" <> int.to_string(n)
-      let flag = core.Expr(at, core.Con("Bool", []), core.Direct("flint/task.abandoned", []))
       use #(success, n) <- result.map(apply(k, core.Expr(at, t, core.Local(v)), n + 1))
-      #(core.Expr(at, kt, core.Let(v, call, core.Expr(at, kt, core.Match(flag, [
-        core.Arm(core.Exact(1), failure(at, kt, fail)),
-        core.Arm(core.Bind("_", core.Con("Bool", [])), success),
-      ])))), n)
+      #(core.Expr(at, kt, core.Match(checked, [
+        core.Arm(core.Tag(0, [core.Bind(v, t)]), success),
+        core.Arm(core.Tag(2, []), failure(at, kt, fail)),
+      ])), n)
     }
   }
 }
@@ -289,7 +354,7 @@ fn check(call: core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr, Int),
 fn cps(ctx: Ctx, e: core.Expr, k: K, fail: Fail, n: Int) -> Result(#(core.Expr, Int), String) {
   let core.Expr(at, t, node) = e
   let K(_, closed, kt, _) = k
-  let here = case ctx { Ctx(_, Calls(s, ts)) -> checks(s, ts, node) _ -> False }
+  let here = case ctx { Ctx(_, Calls(s, ts)) -> leaving(s, ts, node) _ -> False }
   case has(ctx, e), here {
     False, _ -> apply(k, e, n)
     True, True -> {

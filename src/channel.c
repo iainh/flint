@@ -605,11 +605,11 @@ static Word send_value(Word tx, Word ms, Word value, int managed, int mode) {
     Done done;
     if (mode == 1 && ms < 0) {
         fl_drop(tx);
-        return error(fl_make(TIMED_INVALID_TIMEOUT, 2, managed ? 1 : 0, (Word[]){value, ms}));
+        return fl_task_call_ok(error(fl_make2(TIMED_INVALID_TIMEOUT, managed, value, ms)), 1);
     }
     int r = synchronize(&b, 1, mode == 0 ? -1 : mode == 1 ? ms : 0, &done);
     fl_drop(tx);
-    if (r == R_COMMIT) return ok_nil();
+    if (r == R_COMMIT) return mode == 2 ? ok_nil() : fl_task_call_ok(ok_nil(), 1);
     if (r == R_CANCELLED) drop_slot(b.payload);
     if (r == R_CANCELLED || r == R_COMMITTED_CANCELLED) return fl_task_abandon();
     Word tag;
@@ -617,7 +617,8 @@ static Word send_value(Word tx, Word ms, Word value, int managed, int mode) {
     else if (mode == 1) tag = r == R_ALL_CLOSED ? TIMED_CLOSED : r == R_WAITERS_FULL ? TIMED_WAITERS_FULL
                             : r == R_CAPACITY_FULL ? TIMED_WAIT_CAPACITY_FULL : TIMED_TIMEOUT;
     else tag = r == R_ALL_CLOSED ? SEND_CLOSED : r == R_WAITERS_FULL ? SEND_WAITERS_FULL : SEND_WAIT_CAPACITY_FULL;
-    return error(variant1(tag, value, managed));
+    Word result = error(variant1(tag, value, managed));
+    return mode == 2 ? result : fl_task_call_ok(result, 1);
 }
 
 Word fl_chan_send_value_s(Word tx, Word value) { return send_value(tx, -1, value, 0, 0); }
@@ -632,10 +633,14 @@ static Word receive(Word rx, int blocking) {
     Done done;
     int r = synchronize(&b, 1, blocking ? -1 : 0, &done);
     fl_drop(rx);
-    if (r == R_COMMIT) return ok(done.value.value, done.value.managed);
+    if (r == R_COMMIT) {
+        Word result = ok(done.value.value, done.value.managed);
+        return blocking ? fl_task_call_ok(result, 1) : result;
+    }
     if (r == R_CANCELLED || r == R_COMMITTED_CANCELLED) return fl_task_abandon();
     if (!blocking) return error(variant(r == R_ALL_CLOSED ? TRY_RECEIVE_CLOSED : TRY_RECEIVE_EMPTY));
-    return error(variant(r == R_ALL_CLOSED ? RECEIVE_CLOSED : r == R_WAITERS_FULL ? RECEIVE_WAITERS_FULL : RECEIVE_WAIT_CAPACITY_FULL));
+    Word tag = r == R_ALL_CLOSED ? RECEIVE_CLOSED : r == R_WAITERS_FULL ? RECEIVE_WAITERS_FULL : RECEIVE_WAIT_CAPACITY_FULL;
+    return fl_task_call_ok(error(variant(tag)), 1);
 }
 
 Word fl_chan_receive(Word rx) { return receive(rx, 1); }
@@ -814,7 +819,7 @@ Word fl_chan_await_reply(Word wait, Word ms) {
     Cell *c = cell_of(wait);
     if (ms < 0) {
         fl_drop(wait);
-        return error(variant1(REPLY_INVALID_TIMEOUT, ms, 0));
+        return fl_task_call_ok(error(variant1(REPLY_INVALID_TIMEOUT, ms, 0)), 1);
     }
     int64_t deadline = fl_task_timer_deadline(ms), outer = fl_group_current_deadline();
     Slot value = {0};
@@ -864,8 +869,7 @@ Word fl_chan_await_reply(Word wait, Word ms) {
         if (outcome == -2) drop_slot(value);
         return fl_task_abandon();
     }
-    if (outcome == -2) return ok(value.value, value.managed);
-    return error(variant(outcome));
+    return fl_task_call_ok(outcome == -2 ? ok(value.value, value.managed) : error(variant(outcome)), 1);
 }
 
 int fl_chan_try_take(Word awaiter, Word *value, Word *managed) {
@@ -975,10 +979,10 @@ Word fl_chan_select(Word specs, Word ms, Word timed) {
     if (r == R_CANCELLED || r == R_COMMITTED_CANCELLED) return fl_task_abandon();
     if (r == R_COMMIT) {
         Word packed = fl_make(0, 1, done.has_value && done.value.managed ? 1 : 0, (Word[]){done.has_value ? done.value.value : 0});
-        return ok(fl_make(0, 2, 2, (Word[]){done.index, packed}), 1);
+        return fl_task_call_ok(ok(fl_make2(0, 2, done.index, packed), 1), 1);
     }
-    if (failure == SELECT_INVALID_TIMEOUT) return error(variant1(failure, detail, 0));
-    if (failure >= 0) return error(variant(failure));
-    return error(variant(r == R_ALL_CLOSED ? ALL_CLOSED_ERROR : r == R_TIMED_OUT ? SELECT_TIMED_OUT
-                         : r == R_WAITERS_FULL ? SELECT_WAITERS_FULL : SELECT_WAIT_CAPACITY_FULL));
+    if (failure == SELECT_INVALID_TIMEOUT) return fl_task_call_ok(error(variant1(failure, detail, 0)), 1);
+    if (failure < 0) failure = r == R_ALL_CLOSED ? ALL_CLOSED_ERROR : r == R_TIMED_OUT ? SELECT_TIMED_OUT
+                              : r == R_WAITERS_FULL ? SELECT_WAITERS_FULL : SELECT_WAIT_CAPACITY_FULL;
+    return fl_task_call_ok(error(variant(failure)), 1);
 }

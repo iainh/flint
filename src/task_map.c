@@ -132,7 +132,7 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
     free(map.state);
     free(map.items);
     fl_drop(callback);
-    return fl_make(0, 1, 1, &items);
+    return fl_task_call_ok(fl_make1(0, 1, items), 1);
 
 fail:
     // Allocation may have failed while collecting the original inputs.
@@ -155,7 +155,7 @@ fail:
     }
     // DESIGN §§17–18: a child Error(e) is an application failure. Every
     // other cause is a runtime failure, wrapped for the try_ variants.
-    if (atomic_load(&map.failed) == MAP_ERROR) return fl_task_error(fl_task_try_child(map.error, error_managed));
+    if (atomic_load(&map.failed) == MAP_ERROR) return fl_task_call_error(fl_task_try_child(map.error, error_managed));
     Word failure = fl_task_failure(cause, detail);
-    return fl_task_error(fallible ? fl_task_try_runtime(failure) : failure);
+    return fl_task_call_error(fallible ? fl_task_try_runtime(failure) : failure);
 }

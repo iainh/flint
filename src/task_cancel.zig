@@ -1,25 +1,13 @@
-//! DESIGN §17: cancellation from an outer scope is not a value. A nested
-//! task.scope or task.map that observes it, and the failure path of a
-//! rewritten await (task_await.zig), leave their function through abandon,
-//! which sets a thread-local flag and returns an immortal placeholder
-//! (src/task_scope.c). Every caller of such a function must then leave too,
-//! releasing what it holds, until the runtime entry shim that invoked the
-//! outermost callback reads the flag.
-//!
-//! Core IR calls are all direct: closures reach their bodies through
-//! generated apply functions. So collect every function that can reach one
-//! of the task thunks below, and after each call to one of them that is not
-//! already in tail position, branch on fl_task_abandoned to a block that
-//! returns a fresh placeholder. ir.own then drops every live value there.
+//! DESIGN §§17, 21. Checked calls return a tagged FlCallStatus. Only OK
+//! carries a field. Split before ownership lowering so ir.own releases live
+//! owners on failure without ever defining a fictitious result there.
 const std = @import("std");
 const m = @import("model.zig");
+const tasks = @import("task_abi.zig");
 
-// The thunks sema emits for these flint/task members (task_abi.zig), and
-// the src/channel.c operations that can park: a cancelled waiter leaves.
 fn leaves(name: m.Str) bool {
-    if (std.mem.eql(u8, name, "fl_task_yield")) return true;
-    for ([_]m.Str{ "fl_chan_send_value_", "fl_chan_send_within_value_", "fl_chan_receive", "fl_chan_await_reply", "fl_chan_select" }) |parks| {
-        if (std.mem.startsWith(u8, name, parks) and (name.len == parks.len or parks[parks.len - 1] == '_')) return true;
+    for ([_]m.Str{ "fl_task_yield", "fl_chan_send_value_s", "fl_chan_send_value_m", "fl_chan_send_within_value_s", "fl_chan_send_within_value_m", "fl_chan_receive", "fl_chan_await_reply", "fl_chan_select" }) |parks| {
+        if (std.mem.eql(u8, name, parks)) return true;
     }
     if (!std.mem.startsWith(u8, name, "fl_task_0spec")) return false;
     for ([_]m.Str{ "_scope", "_map", "_map_limit", "_abandon", "_race", "_race_ok", "_with_timeout", "_blocking" }) |suffix| {
@@ -28,15 +16,18 @@ fn leaves(name: m.Str) bool {
     return false;
 }
 
-fn tail(b: m.Block, i: usize) bool {
-    return i + 1 == b.insts.len and b.term == .ret and b.term.ret == b.insts[i].out.?;
-}
-
 pub fn check(a: std.mem.Allocator, p: m.Program) !m.Program {
-    const n = p.functions.len;
-    var may = try std.DynamicBitSetUnmanaged.initEmpty(a, n);
+    var may = try std.DynamicBitSetUnmanaged.initEmpty(a, p.functions.len);
     for (p.functions, 0..) |f, i| for (f.blocks) |b| for (b.insts) |inst| {
-        if (inst.op == .call and inst.op.call.target == .foreign and leaves(inst.op.call.target.foreign)) may.set(i);
+        if (inst.op != .call or inst.op.call.target != .foreign) continue;
+        if (leaves(inst.op.call.target.foreign)) may.set(i);
+        // Even a non-suspending leaf must match the runtime's apply ABI.
+        const d = tasks.dispatch(p, f, inst.op.call) orelse continue;
+        const symbol = d.apply orelse continue;
+        for (p.functions, 0..) |apply, j| if (std.mem.eql(u8, apply.symbol, symbol)) {
+            may.set(j);
+            break;
+        };
     };
     if (may.count() == 0) return p;
     var changed = true;
@@ -53,43 +44,82 @@ pub fn check(a: std.mem.Allocator, p: m.Program) !m.Program {
             };
         }
     }
+    var types: std.ArrayList(m.Type) = .empty;
+    try types.appendSlice(a, p.types);
+    const checked = try a.alloc(m.Ty, p.types.len);
+    @memset(checked, 0);
     const functions = try a.dupe(m.Function, p.functions);
-    for (functions) |*f| {
+    for (functions, 0..) |*f, i| {
+        if (!may.isSet(i)) continue;
+        // The process wrapper discards main's entire return, including any
+        // success payload. Its own C signature stays unchanged.
+        if (std.mem.eql(u8, f.symbol, "fl_entry")) continue;
+        const t = &checked[f.result];
+        if (t.* == 0) {
+            t.* = @intCast(types.items.len);
+            const payload = try a.dupe(m.Ty, &.{f.result});
+            try types.append(a, .{ .name = "0CallStatus", .variants = try a.dupe([]const m.Ty, &.{ payload, &.{}, &.{} }) });
+        }
+        f.result = t.*;
+    }
+    for (functions, 0..) |*f, i| {
+        if (!may.isSet(i)) continue;
+        const entry = std.mem.eql(u8, f.symbol, "fl_entry");
         var blocks: std.ArrayList(m.Block) = .empty;
         try blocks.appendSlice(a, f.blocks);
         var values: std.ArrayList(m.Ty) = .empty;
         try values.appendSlice(a, f.values);
-        var id: usize = 0;
-        while (id < blocks.items.len) : (id += 1) {
-            const b = blocks.items[id];
-            const k = for (b.insts, 0..) |inst, i| {
-                if (inst.op != .call or inst.op.call.target != .function) continue;
-                if (may.isSet(inst.op.call.target.function) and !tail(b, i)) break i;
-            } else continue;
-            const loc = b.insts[k].loc;
-            const flag: m.Value = @intCast(values.items.len);
-            try values.append(a, m.boolean);
-            const placeholder: m.Value = @intCast(values.items.len);
-            try values.append(a, f.result);
-            const head = try a.alloc(m.Inst, k + 2);
-            @memcpy(head[0 .. k + 1], b.insts[0 .. k + 1]);
-            head[k + 1] = .{ .loc = loc, .out = flag, .op = .{ .call = .{ .target = .{ .foreign = "fl_task_abandoned" }, .args = &.{} } } };
-            const leave: u32 = @intCast(blocks.items.len);
-            blocks.items[id] = .{ .params = b.params, .insts = head, .loc = b.loc, .term = .{ .branch = .{
-                .cond = flag,
-                .yes = .{ .block = leave },
-                .no = .{ .block = leave + 1 },
-            } } };
-            try blocks.append(a, .{ .insts = try a.dupe(m.Inst, &.{.{ .loc = loc, .out = placeholder, .op = .{ .call = .{
-                .target = .{ .foreign = "fl_task_abandon" },
-                .args = &.{},
-            } } }}), .loc = loc, .term = .{ .ret = placeholder } });
-            // The rest of the block may hold another call to check.
-            try blocks.append(a, .{ .insts = b.insts[k + 1 ..], .loc = b.loc, .term = b.term });
+        for (f.blocks, 0..) |b, original| {
+            var id = original;
+            var insts: std.ArrayList(m.Inst) = .empty;
+            var forward = false;
+            for (b.insts, 0..) |inst, k| {
+                try insts.append(a, inst);
+                if (inst.op != .call) continue;
+                switch (inst.op.call.target) {
+                    .function => |callee| if (!may.isSet(callee)) continue,
+                    .foreign => |name| if (!leaves(name)) continue,
+                    .builtin => continue,
+                }
+                const v = inst.out.?;
+                const status = checked[values.items[v]];
+                // Admission happens only at the runtime shim. Once entered,
+                // generated callees and parking primitives cannot refuse.
+                forward = k + 1 == b.insts.len and b.term == .ret and b.term.ret == v;
+                if (forward or entry) {
+                    values.items[v] = status;
+                    continue;
+                }
+                const loc = inst.loc;
+                const box: m.Value = @intCast(values.items.len);
+                try values.appendSlice(a, &.{ status, m.int, m.int, m.boolean, f.result });
+                insts.items[insts.items.len - 1].out = box;
+                try insts.appendSlice(a, &.{
+                    .{ .loc = loc, .out = box + 1, .op = .{ .tag = box } },
+                    .{ .loc = loc, .out = box + 2, .op = .{ .constant = 0 } },
+                    .{ .loc = loc, .out = box + 3, .op = .{ .binary = .{ .op = .eq, .lhs = box + 1, .rhs = box + 2 } } },
+                });
+                const leave: u32 = @intCast(blocks.items.len);
+                blocks.items[id].insts = insts.items;
+                blocks.items[id].term = .{ .branch = .{ .cond = box + 3, .yes = .{ .block = leave + 1 }, .no = .{ .block = leave } } };
+                const abnormal = m.Inst{ .loc = loc, .out = box + 4, .op = .{ .make = .{ .tag = 2, .args = &.{} } } };
+                try blocks.append(a, .{ .loc = loc, .insts = try a.dupe(m.Inst, &.{abnormal}), .term = .{ .ret = box + 4 } });
+                id = leave + 1;
+                try blocks.append(a, .{ .loc = loc, .insts = &.{}, .term = b.term });
+                insts = .empty;
+                try insts.append(a, .{ .loc = loc, .out = v, .op = .{ .field = .{ .base = box, .tag = 0, .index = 0 } } });
+            }
+            if (!entry and !forward and b.term == .ret) {
+                const ok: m.Value = @intCast(values.items.len);
+                try values.append(a, f.result);
+                const args = try a.dupe(m.Value, &.{b.term.ret});
+                try insts.append(a, .{ .loc = b.loc, .out = ok, .op = .{ .make = .{ .tag = 0, .args = args } } });
+                blocks.items[id].term = .{ .ret = ok };
+            }
+            blocks.items[id].insts = insts.items;
         }
-        if (blocks.items.len == f.blocks.len) continue;
         f.blocks = blocks.items;
         f.values = values.items;
     }
-    return .{ .types = p.types, .functions = functions, .stage = p.stage };
+    return .{ .types = types.items, .functions = functions, .stage = p.stage };
 }

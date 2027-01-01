@@ -4,8 +4,9 @@
 Word fl_println_int(Word value) { return fl_println(fl_to_string(value)); }
 
 // src/task_map.c gives invoke an owned copy of the closure and one item.
-// Field zero is the uncounted code pointer. Its callee consumes both words
-// and can read the captured environment from the remaining fields.
+// Field zero is the uncounted code pointer. Both adapters forward the
+// checked box unchanged. Only fl_task_enter1/2 may take its success field
+// or release prepared arguments on refusal (src/task_failure.h).
 static Word invoke(Word closure, Word item) {
     Word (*code)(Word, Word) = (Word (*)(Word, Word))fl_field_borrow(closure, 0);
     return code(closure, item);

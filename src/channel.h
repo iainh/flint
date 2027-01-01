@@ -20,7 +20,9 @@ enum { FL_TAKE_OK, FL_TAKE_PENDING, FL_TAKE_ABANDONED, FL_TAKE_CANCELLED, FL_TAK
 int fl_chan_try_take(Word awaiter, Word *value, Word *managed);
 
 // Entry points named by src/channel.fl and src/select.fl. A _s or _m
-// suffix gives the payload layout: scalar or managed.
+// suffix gives the payload layout: scalar or managed. Send, send_within,
+// receive, await_reply and select return checked boxes (task_failure.h);
+// the nonparking try operations return their ordinary values directly.
 Word fl_chan_bounded(Word capacity, Word max_waiters);
 Word fl_chan_close_sender(Word tx);
 Word fl_chan_close_receiver(Word rx);

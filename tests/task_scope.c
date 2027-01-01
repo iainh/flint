@@ -15,7 +15,7 @@ Word fl_task_start_run(Word owner, Word work, Word (*invoke)(Word), Word managed
 FlInvokeStatus fl_task_await_run(Word handle, Word *out_value);
 Word fl_task_await_status(Word handle);
 Word fl_task_discard_run(Word handle);
-Word fl_task_abandon(void);
+Word fl_task_yield(void);
 Word fl_task_fail_fast(Word result, Word error_managed);
 
 static const Word untouched = 0x5eed;
@@ -41,14 +41,12 @@ static Word capture(Word array) { return fl_make(0, 1, 1, &array); }
 static void exclusive(Word array) { assert(fl_array_set_or_keep(array, 0, 23) == array); }
 
 static Word unpack(Word work) {
-    Word array = fl_field(work, 0);
-    fl_drop(work);
-    return array;
+    return fl_task_call_ok(fl_take_field(work, 0), 1);
 }
 
 static Word scalar(Word work) {
     fl_drop(work);
-    return -37;
+    return fl_task_call_ok(-37, 0);
 }
 
 static int discarded;
@@ -74,7 +72,7 @@ static Word mixed(Word body, Word owner) {
     assert(fl_tag(status) == 0);
     Word result = fl_field(status, 0);
     fl_drop(status);
-    return result;
+    return fl_task_call_ok(result, 1);
 }
 
 // src/task_await.zig: the body stops at the failed await, releases what it
@@ -99,14 +97,35 @@ static Word late(Word body, Word owner) {
     return unpack(body);
 }
 
-// Initialization comes from the entry status, not from the word: an
-// abandoned body's placeholder is never dropped, even if it looks owned.
-static Word leaked;
-static Word placeholder(Word body, Word owner) {
-    fl_drop(owner);
-    leaked = unpack(body);
-    fl_task_abandon();
-    return leaked;
+// A callback can refuse before taking ownership even without cancellation.
+static Word refuse(Word work) {
+    (void)work;
+    return fl_make(FL_CALL_REFUSED, 0, 0, NULL);
+}
+
+static Word refuse_pair(Word body, Word item) {
+    (void)item;
+    return refuse(body);
+}
+
+static Word abnormal_pair(Word body, Word item) {
+    fl_drop(item);
+    return abnormal(body);
+}
+
+static void checked_returns(Word value) {
+    Word out = untouched;
+    assert(fl_task_enter1(refuse, capture(fl_copy(value)), &out) == FL_ABNORMAL && out == untouched);
+    exclusive(value);
+    assert(fl_task_enter2(refuse_pair, capture(fl_copy(value)), fl_copy(value), 1, &out) == FL_ABNORMAL && out == untouched);
+    exclusive(value);
+    assert(fl_task_enter1(abnormal, capture(fl_copy(value)), &out) == FL_ABNORMAL && out == untouched);
+    exclusive(value);
+    assert(fl_task_enter2(abnormal_pair, capture(fl_copy(value)), fl_copy(value), 1, &out) == FL_ABNORMAL && out == untouched);
+    exclusive(value);
+    Word call = fl_task_yield();
+    assert(fl_tag(call) == FL_CALL_OK && !fl_field_owned(call, 0));
+    assert(fl_take_field(call, 0) == 0);
 }
 
 static FlGroup *parent;
@@ -143,8 +162,8 @@ static void nested(void *ctx) {
 // try_all: the first child Error stops admission. The queued sibling never
 // runs, and the scope hands the error back as the body's own Error.
 static Word erroring(Word work) {
-    Word array = unpack(work);
-    return fl_task_fail_fast(fl_make(1, 1, 1, &array), 1);
+    Word array = fl_take_field(work, 0);
+    return fl_task_call_ok(fl_task_fail_fast(fl_make1(1, 1, array), 1), 1);
 }
 
 static Word fails_fast(Word body, Word owner) {
@@ -220,9 +239,8 @@ int main(void) {
     failed(status, result, FL_TASK_CHILD_RUNTIME_FAILED, 0);
     exclusive(value);
 
-    status = fl_task_scope_run(capture(fl_copy(value)), placeholder, 1, &result);
-    assert(leaked == value);
-    fl_drop(leaked);
+    checked_returns(value);
+    status = fl_task_scope_run(capture(fl_copy(value)), abnormal_pair, 1, &result);
     failed(status, result, FL_TASK_LAUNCH_FAILED, 0);
     exclusive(value);
 

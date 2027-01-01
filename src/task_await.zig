@@ -6,8 +6,8 @@
 //!     case await_status(h) { Ok(v) -> <rest of the body> Error(_) -> abandon() }
 //!
 //! so `abandon()` always sits in tail position. Ordinary ownership then drops
-//! every live value on that path, and the runtime adapter reads the abandoned
-//! flag instead of the placeholder result (src/task_scope.c).
+//! every live value on that path. The runtime adapter receives an abnormal
+//! status without a payload (src/task_scope.c).
 //!
 //! The continuation ("rest of the body") is an expression with one hole. It
 //! may mention outer names, so it must never move under a binding that could
