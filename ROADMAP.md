@@ -478,7 +478,7 @@ The release target is bootstrapping `flint.exe` from Linux-emitted `front.ll` on
 
 ### 1. Build the Win32 C runtime PAL and bootstrap stage 1 without Zig
 
-The [native Windows run](https://github.com/iainh/flint/actions/runs/53073051966) passed all workflow checks on the Windows port before integration with 0.21. Repeat the workflow on the combined sources before tagging 0.22.0.
+The [integrated Windows run](https://github.com/iainh/flint/actions/runs/53074666318) passed on the combined Windows and 0.21 sources. The live Zed check remains open.
 
 - [x] Share the C17 runtime and use [Windows thread primitives](src/pal_thread.h), UTF-8 arguments, binary stdio, system randomness and non-blocking pipe reads. Exercise these paths in the [Win32 runtime tests](tests/windows.c).
 - [x] Separate the [Windows filesystem](src/fs_win.c) and [process](src/process_win.c) implementations from [POSIX file operations](src/fs_posix.c) and [process launch](src/process_posix.c). Test long Unicode paths, drive and UNC roots, argument quoting, handle inheritance, environment access and stable `FileNotFound` errors.
@@ -489,14 +489,15 @@ The [native Windows run](https://github.com/iainh/flint/actions/runs/53073051966
 
 - [x] Normalize `file:///c%3A/...` and `file:///C:/...` to the same drive path in [editor_path.fl](compiler/src/editor_path.fl). [Test](tests/bootstrap.py) drive and UNC paths, escaped separators, Unicode and Linux paths independently of the host OS.
 - [x] Stop [project discovery](compiler/src/lsp.fl) at drive roots, recognize `.exe`, `.dll` and `.dll.lib` outputs in [watch mode](compiler/src/main.fl) and run [language server](tests/lsp.py) and [watch](tests/windows.py) checks on Windows.
-- [ ] Verify live diagnostics, hover, completion, formatting and cross-file rename in [VS Code](editors/vscode) and [Zed](editors/zed) on Windows.
+- [x] Verify live diagnostics, hover, completion, formatting and cross-file rename in [VS Code](editors/vscode) on Windows. The [extension host test](tests/vscode.js) edits two unsaved files in a temporary copy of receipt.
+- [ ] Verify the same operations in [Zed on Windows](editors/zed/README.md#check-the-receipt-project).
 
 ### 3. Export Windows DLLs, port example networking and add Windows CI
 
 - [x] Inspect symbols with `llvm-nm`, [link and publish](compiler/src/link.fl) the DLL and import library without a POSIX shell. Build the [clock host](examples/clock/build.ps1) and verify DLL unload, reload and `SQLITE_ABORT` behaviour.
 - [x] Port [lookup](examples/lookup/c) to Winsock2. Verify `ok=9 cancelled=1 live_statements=0` and run [tiles](examples/tiles) with software OpenGL on Windows.
 - [x] Run C runtime tests, three bootstrap stages, conformance, LSP, Gleam compatibility and examples in the [Windows workflow](.github/workflows/windows.yml). Check `.exe` and PE/COFF outputs.
-- [ ] Verify binary stdout and `LLVMRelocDefault` in the optional [flint-llvm.exe helper](compiler/emit.cpp) on Windows. The bootstrap workflow uses Clang directly.
+- [x] Verify binary stdout and `LLVMRelocDefault` in the optional [flint-llvm.exe helper](compiler/emit.cpp) on Windows. The [native helper test](https://github.com/iainh/flint/actions/runs/53074666318/job/164350060644) compared file and pipe output, then linked and ran the COFF object. Bootstrap uses Clang directly.
 
 ## 0.23.0 · Add channels, actors and supervision inside task scopes
 

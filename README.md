@@ -544,10 +544,10 @@ Build caches are off on Windows, so every build starts from source. Pass `CPPFLA
 
 ### Optional Windows LLVM helper
 
-For `flint-llvm.exe`, use the full [LLVM 20.1.8 Windows x64 SDK](https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/clang%2Bllvm-20.1.8-x86_64-pc-windows-msvc.tar.xz). Set `LLVM_ROOT` to the extracted directory containing `include`, `lib` and `bin`. From the repository root in PowerShell:
+For `flint-llvm.exe`, use the full [LLVM 20.1.8 Windows x64 SDK](https://github.com/llvm/llvm-project/releases/download/llvmorg-20.1.8/clang%2Bllvm-20.1.8-x86_64-pc-windows-msvc.tar.xz). Set `LLVM_ROOT` to the extracted directory containing `include`, `lib` and `bin`. Open Visual Studio’s x64 Developer PowerShell so `cl.exe` matches the installed C++ headers. From the repository root, run:
 
 ```powershell
-clang++ -std=c++17 -O2 "-I$env:LLVM_ROOT/include" compiler/emit.cpp "$env:LLVM_ROOT/lib/LLVM-C.lib" -o compiler/build/flint-llvm.exe
+cl.exe /std:c++17 /O2 "/I$env:LLVM_ROOT/include" compiler/emit.cpp "$env:LLVM_ROOT/lib/LLVM-C.lib" /Fe:compiler/build/flint-llvm.exe /Focompiler/build/emit.obj
 Copy-Item "$env:LLVM_ROOT/bin/LLVM-C.dll" compiler/build/ -Force
 python tests/llvm_emit.py compiler/build/flint-llvm.exe
 ```
