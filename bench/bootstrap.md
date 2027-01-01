@@ -279,6 +279,18 @@ The chain can end in another map, `unwrap`, `lazy_unwrap`, `result.try`, `result
 
 With an inline callback, none of these calls needs a `map` in front. [Standalone calls](../proposals/closure-elimination.md), including `use`, match the input and call the callback’s body directly, so its captures never move into a closure.
 
+## Fields cross branches and loops without a box
+
+When each branch builds a value that the next `case` takes apart, [Zig](../src/joins.zig) and [Flint](../compiler/src/joins.fl) pass its fields to the chosen arm. Release builds also open a small function for the match around its call. A loop that only takes its record apart [passes the fields](../compiler/src/state.fl) to the next step. Using the whole record anywhere in the loop keeps the box, and so does a worker with more than ten arguments.
+
+| At 4,096 steps, either compiler | Before | After |
+|---|---:|---:|
+| Two `Int` fields, allocations | 4,096 | 0 |
+| A `Bytes` field and two `Int`s, allocations | 4,096 | 0 |
+| The same loop, retains in `flint` | 4,096 | 0 |
+
+The compiler's own parser has no such loop, so these savings don't appear in its counts. Branches and small producers do: together they remove 234,642 of its allocations with `flint` and 169,472 with `front`.
+
 ## Known callbacks and safe list fusion
 
 For `list.fold` and `list.map_reduce`, both compilers can call a project function or inline lambda directly. The worker passes captured `Int` and `Bool` values as arguments. Dynamic callbacks and managed captures still use closures. This alone changes no callback order: `map_reduce` already interleaves its two callbacks.

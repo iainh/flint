@@ -1,0 +1,277 @@
+import core
+import flint/dict
+import flint/int
+import flint/list
+import flint/result
+import flint/string
+import joins
+
+// Constructor specialization: Peyton Jones, Call-pattern Specialisation for
+// Haskell Programs, doi:10.1145/1291151.1291200. When a loop only takes a
+// record apart and builds the next one for its own call, a worker takes the
+// fields instead and builds nothing. The original function stays as the way
+// in for exports, function values and callers that hold a record. A use of
+// the whole record keeps the box: GHC 9.12.2's SpecConstr.hs explains how
+// reboxing loses. This runs on closed release programs, after verification.
+
+// What a name stands for in the worker: one parameter per field.
+type Split { Split(Int, List(core.Param)) }
+// The function, its split parameters and the ones that some use needs whole,
+// by position. Scope lives apart from this: a binding can hide a parameter.
+type Walk { Walk(String, Dict(Int, Split), Dict(Int, Bool)) }
+
+// GHC's -fmax-worker-args default. More arguments only move to the stack.
+const most = 10
+
+fn children(e: core.Expr) -> List(core.Expr) {
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Direct(_, xs) | core.Make(_, xs) -> xs
+    core.Apply(f, xs) -> [f, ..xs]
+    core.Binary(_, a, b) | core.Let(_, a, b) -> [a, b]
+    core.Neg(a) | core.Lambda(_, a) -> [a]
+    core.Match(x, arms) -> [x, ..list.map(arms, fn(arm) { let core.Arm(_, body) = arm body })]
+    _ -> []
+  }
+}
+
+// Find the records that the function's own calls build.
+fn built(pending: List(core.Expr), self: String, found: Dict(Int, Split)) -> Dict(Int, Split) {
+  case pending {
+    [] -> found
+    [e, ..rest] -> {
+      let next = case e {
+        core.Expr(_, _, core.Direct(name, args)) if name == self -> list.index_fold(args, found, fn(acc, x, i) { case x {
+          core.Expr(_, _, core.Make(0, [_, ..] as xs)) -> dict.insert(acc, i, Split(i, list.index_map(xs, fn(y, k) {
+            core.Param("state$" <> int.to_string(i) <> "$" <> int.to_string(k), core.ty(y))
+          })))
+          _ -> acc
+        } })
+        _ -> found
+      }
+      built(list.fold(children(e), rest, fn(acc, x) { [x, ..acc] }), self, next)
+    }
+  }
+}
+
+fn bound(p: core.Pat) -> List(String) {
+  case p {
+    core.Bind(n, _) | core.Prefix(_, n) -> [n]
+    core.Tag(_, ps) -> list.flat_map(ps, bound)
+    core.Alias(a, b) -> list.append(bound(a), bound(b))
+    _ -> []
+  }
+}
+
+fn hide(env: Dict(String, Split), names: List(String)) -> Dict(String, Split) {
+  list.fold(names, env, fn(acc, n) { dict.delete(acc, n) })
+}
+
+fn plain(p: core.Pat) -> Bool { case p { core.Bind(_, _) -> True _ -> False } }
+
+fn guarded(body: core.Expr) -> Bool {
+  case body { core.Expr(_, _, core.Let("guard$", _, _)) -> True _ -> False }
+}
+
+// Read the other fields by their parameters' names, which no source name
+// can hide.
+fn read(ps: List(core.Pat), fields: List(core.Param), body: core.Expr, kept: Int) -> core.Expr {
+  let names = list.index_fold(list.zip(ps, fields), dict.new(), fn(acc, pair, i) { case pair {
+    #(core.Bind(n, _), core.Param(field, _)) if i != kept && n != "_" -> dict.insert(acc, n, field)
+    _ -> acc
+  } })
+  case dict.size(names) { 0 -> body _ -> joins.rename(body, names, "") }
+}
+
+// Test the fields where they are. One unguarded arm can take several apart
+// in turn. Several arms must share the one field that they test, because a
+// miss goes on to the next arm.
+fn fields_match(e: core.Expr, fields: List(core.Param), arms: List(core.Arm)) -> Result(core.Expr, Nil) {
+  let core.Expr(at, t, _) = e
+  let local = fn(p) { let core.Param(n, ty) = p core.Expr(at, ty, core.Local(n)) }
+  let usable = list.all(arms, fn(arm) { case arm {
+    core.Arm(core.Tag(0, ps), _) -> list.length(ps) == list.length(fields)
+    _ -> False
+  } })
+  let guards = list.any(arms, fn(arm) { let core.Arm(_, body) = arm guarded(body) })
+  case usable, guards, arms {
+    True, False, [core.Arm(core.Tag(_, ps), body)] -> {
+      let inner = read(ps, fields, body, -1)
+      Ok(list.fold_right(list.zip(ps, fields), inner, fn(rest, pair) {
+        let #(p, field) = pair
+        case plain(p) { True -> rest False -> core.Expr(at, t, core.Match(local(field), [core.Arm(p, rest)])) }
+      }))
+    }
+    True, _, [_, .._] -> {
+      let tested = list.fold(arms, dict.new(), fn(acc, arm) { case arm {
+        core.Arm(core.Tag(_, ps), _) -> list.index_fold(ps, acc, fn(seen, p, i) { case plain(p) { True -> seen False -> dict.insert(seen, i, True) } })
+        _ -> acc
+      } })
+      let columns = list.index_fold(fields, [], fn(acc, _, i) { case dict.has_key(tested, i) { True -> [i, ..acc] False -> acc } })
+      use column <- result.try(case columns { [] -> Ok(0) [i] -> Ok(i) _ -> Error(Nil) })
+      use field <- result.try(list.first(list.drop(fields, column)))
+      use cases <- result.map(list.try_map(arms, fn(arm) { case arm {
+        core.Arm(core.Tag(_, ps), body) -> result.map(list.first(list.drop(ps, column)), fn(p) { core.Arm(p, read(ps, fields, body, column)) })
+        _ -> Error(Nil)
+      } }))
+      core.Expr(at, t, core.Match(local(field), cases))
+    }
+    _, _, _ -> Error(Nil)
+  }
+}
+
+fn stop(w: Walk, i: Int) -> Walk {
+  let Walk(self, splits, seen) = w
+  Walk(self, splits, dict.insert(seen, i, True))
+}
+
+fn all(w: Walk, env: Dict(String, Split), xs: List(core.Expr)) -> #(Walk, List(core.Expr)) {
+  list.map_fold(xs, w, fn(acc, x) { expr(acc, env, x) })
+}
+
+fn block(w: Walk, env: Dict(String, Split), e: core.Expr, steps: List(core.Step)) -> #(Walk, core.Expr) {
+  case e {
+    core.Expr(at, _, core.Let(n, value, body)) -> {
+      let #(next, x) = expr(w, env, value)
+      block(next, dict.delete(env, n), body, [core.Step(at, n, x), ..steps])
+    }
+    _ -> {
+      let #(next, last) = expr(w, env, e)
+      #(next, core.sequence(steps, last))
+    }
+  }
+}
+
+// The function's own call, with each split record spread in place. Operands
+// keep their order, and a field that the next step ignores still runs.
+fn again(w: Walk, env: Dict(String, Split), args: List(core.Expr)) -> #(Walk, List(core.Expr)) {
+  let Walk(_, splits, _) = w
+  let #(end, groups) = list.map_fold(list.index_map(args, fn(x, i) { #(x, i) }), w, fn(acc, item) {
+    let #(x, i) = item
+    let core.Expr(at, _, node) = x
+    case dict.get(splits, i), node {
+      Ok(_), core.Make(0, xs) -> all(acc, env, xs)
+      Ok(_), core.Local(n) -> case dict.get(env, n) {
+        Ok(Split(j, fields)) if i == j -> #(acc, list.map(fields, fn(p) { let core.Param(field, t) = p core.Expr(at, t, core.Local(field)) }))
+        _ -> #(stop(acc, i), [])
+      }
+      Ok(_), _ -> #(stop(acc, i), [])
+      Error(_), _ -> {
+        let #(next, y) = expr(acc, env, x)
+        #(next, [y])
+      }
+    }
+  })
+  #(end, list.flatten(groups))
+}
+
+fn branches(w: Walk, env: Dict(String, Split), e: core.Expr, x: core.Expr, arms: List(core.Arm)) -> #(Walk, core.Expr) {
+  let core.Expr(at, t, _) = e
+  let #(middle, y) = expr(w, env, x)
+  let #(next, cases) = list.map_fold(arms, middle, fn(acc, arm) {
+    let core.Arm(p, body) = arm
+    let #(after, z) = expr(acc, hide(env, bound(p)), body)
+    #(after, core.Arm(p, z))
+  })
+  #(next, core.Expr(at, t, core.Match(y, cases)))
+}
+
+fn expr(w: Walk, env: Dict(String, Split), e: core.Expr) -> #(Walk, core.Expr) {
+  let core.Expr(at, t, node) = e
+  let done = fn(next, x) { #(next, core.Expr(at, t, x)) }
+  let Walk(self, _, _) = w
+  case node {
+    core.Local(n) -> #(case dict.get(env, n) { Ok(Split(i, _)) -> stop(w, i) Error(_) -> w }, e)
+    core.Let(_, _, _) -> block(w, env, e, [])
+    core.Match(core.Expr(_, _, core.Local(n)) as x, arms) -> case dict.get(env, n) {
+      Ok(Split(i, fields)) -> case fields_match(e, fields, arms) {
+        Ok(y) -> expr(w, env, y)
+        Error(_) -> #(stop(w, i), e)
+      }
+      Error(_) -> branches(w, env, e, x, arms)
+    }
+    core.Match(x, arms) -> branches(w, env, e, x, arms)
+    core.Lambda(ps, body) -> {
+      let #(next, x) = expr(w, hide(env, list.map(ps, fn(p) { let core.Param(n, _) = p n })), body)
+      done(next, core.Lambda(ps, x))
+    }
+    core.Direct(n, args) if n == self -> {
+      let #(next, xs) = again(w, env, args)
+      done(next, core.Direct(joins.worker(n), xs))
+    }
+    core.Direct(n, args) -> {
+      let #(next, xs) = all(w, env, args)
+      done(next, core.Direct(n, xs))
+    }
+    core.Make(tag, args) -> {
+      let #(next, xs) = all(w, env, args)
+      done(next, core.Make(tag, xs))
+    }
+    core.Apply(f, args) -> {
+      let #(middle, g) = expr(w, env, f)
+      let #(next, xs) = all(middle, env, args)
+      done(next, core.Apply(g, xs))
+    }
+    core.Binary(op, a, b) -> {
+      let #(middle, x) = expr(w, env, a)
+      let #(next, y) = expr(middle, env, b)
+      done(next, core.Binary(op, x, y))
+    }
+    core.Neg(a) -> {
+      let #(next, x) = expr(w, env, a)
+      done(next, core.Neg(x))
+    }
+    _ -> #(w, e)
+  }
+}
+
+// Drop the parameters that turn out to need a box and start again.
+fn attempt(f: core.Fun, splits: Dict(Int, Split)) -> Result(#(Dict(Int, Split), core.Expr), Nil) {
+  let core.Fun(name, ps, _, body) = f
+  case dict.size(splits) {
+    0 -> Error(Nil)
+    _ -> {
+      let env = list.index_fold(ps, dict.new(), fn(acc, p, i) {
+        let core.Param(n, _) = p
+        case dict.get(splits, i) { Ok(s) -> dict.insert(acc, n, s) Error(_) -> acc }
+      })
+      let #(Walk(_, _, seen), x) = expr(Walk(name, splits, dict.new()), env, body)
+      case dict.size(seen) { 0 -> Ok(#(splits, x)) _ -> attempt(f, dict.drop(splits, dict.keys(seen))) }
+    }
+  }
+}
+
+fn split(f: core.Fun) -> List(core.Fun) {
+  let core.Fun(name, ps, t, body) = f
+  let core.Expr(at, _, _) = body
+  let found = built([body], name, dict.new())
+  let #(_, fitting) = list.index_fold(ps, #(list.length(ps), dict.new()), fn(acc, p, i) {
+    let #(count, kept) = acc
+    let core.Param(n, _) = p
+    case dict.get(found, i) {
+      Ok(Split(_, fields) as s) -> {
+        let total = count - 1 + list.length(fields)
+        case n != "_" && total <= most { True -> #(total, dict.insert(kept, i, s)) False -> acc }
+      }
+      Error(_) -> acc
+    }
+  })
+  case attempt(f, fitting) {
+    Error(_) -> [f]
+    Ok(#(splits, x)) -> {
+      let local = fn(p) { let core.Param(n, ty) = p core.Expr(at, ty, core.Local(n)) }
+      let params = list.flatten(list.index_map(ps, fn(p, i) { case dict.get(splits, i) { Ok(Split(_, fields)) -> fields Error(_) -> [p] } }))
+      let call = core.Expr(at, t, core.Direct(joins.worker(name), list.map(params, local)))
+      let entry = list.index_fold(ps, call, fn(rest, p, i) { case dict.get(splits, i) {
+        Ok(Split(_, fields)) -> {
+          let whole = core.Tag(0, list.map(fields, fn(q) { let core.Param(n, ty) = q core.Bind(n, ty) }))
+          core.Expr(at, t, core.Match(local(p), [core.Arm(whole, rest)]))
+        }
+        Error(_) -> rest
+      } })
+      [core.Fun(name, ps, t, entry), core.Fun(joins.worker(name), params, t, x)]
+    }
+  }
+}
+
+pub fn split_all(functions: List(core.Fun)) -> List(core.Fun) { list.flat_map(functions, split) }

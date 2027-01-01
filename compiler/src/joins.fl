@@ -113,7 +113,7 @@ fn rename_block(e: core.Expr, env: Dict(String, String), suffix: String, steps: 
   }
 }
 
-fn rename(e: core.Expr, env: Dict(String, String), suffix: String) -> core.Expr {
+pub fn rename(e: core.Expr, env: Dict(String, String), suffix: String) -> core.Expr {
   let core.Expr(at, t, node) = e
   let all = fn(xs) { list.map(xs, fn(x) { rename(x, env, suffix) }) }
   core.Expr(at, t, case node {
@@ -301,6 +301,29 @@ fn open(state: State, x: core.Expr) -> Result(#(State, core.Expr), Nil) {
 
 const limit = 60
 
+// state.fl names the version of a loop that takes a record's fields.
+pub fn worker(name: String) -> String { name <> "$state" }
+
+// A caller that builds the record passes its fields to the worker. The
+// worker's parameters say which arguments it takes apart.
+fn call(functions: Dict(String, core.Fun), name: String, args: List(core.Expr)) -> Result(core.Node, Nil) {
+  let id = worker(name)
+  use core.Fun(_, ps, _, _) <- result.try(dict.get(functions, id))
+  result.map(spread(ps, args, 0, []), fn(xs) { core.Direct(id, xs) })
+}
+
+fn spread(ps: List(core.Param), args: List(core.Expr), i: Int, acc: List(core.Expr)) -> Result(List(core.Expr), Nil) {
+  case args, ps {
+    [], _ -> Ok(list.reverse(acc))
+    [x, ..rest], [core.Param(n, _), ..more] -> case string.starts_with(n, "state$" <> int.to_string(i) <> "$"), x {
+      False, _ -> spread(more, rest, i + 1, [x, ..acc])
+      True, core.Expr(_, _, core.Make(0, xs)) -> spread(list.drop(ps, list.length(xs)), rest, i + 1, list.fold(xs, acc, fn(out, y) { [y, ..out] }))
+      True, _ -> Error(Nil)
+    }
+    _, [] -> Error(Nil)
+  }
+}
+
 fn split(state: State, at, out: core.Ty, x: core.Expr, arms: List(core.Arm)) -> Result(#(State, core.Expr), Nil) {
   let usable = list.all(arms, fn(arm) { case arm {
     core.Arm(core.Tag(_, _), body) -> !guarded(body)
@@ -377,8 +400,8 @@ fn expr(state: State, e: core.Expr) -> #(State, core.Expr) {
       done(next, core.Lambda(ps, x))
     }
     core.Direct(n, args) -> {
-      let #(next, xs) = list.map_fold(args, state, expr)
-      done(next, core.Direct(n, xs))
+      let #(State(_, functions, _) as next, xs) = list.map_fold(args, state, expr)
+      done(next, result.unwrap(call(functions, n, xs), core.Direct(n, xs)))
     }
     core.Make(tag, args) -> {
       let #(next, xs) = list.map_fold(args, state, expr)

@@ -1,6 +1,6 @@
 # Carry fields across branches and calls
 
-**Proposal.** Start with two ideas from GHC: let branches pass several values to shared code and specialize recursive calls that repeatedly build the same kind of record. Both extend optimizations Flint already has. Developers keep writing tuples, records, `case` and `use`. Neither change needs new syntax, a public calling convention or a C helper.
+**Proposal, implemented in 0.24 for branches, small producers and recursive records.** Start with two ideas from GHC: let branches pass several values to shared code and specialize recursive calls that repeatedly build the same kind of record. Both extend optimizations Flint already has. Developers keep writing tuples, records, `case` and `use`. Neither change needs new syntax, a public calling convention or a C helper.
 
 In a scratch copy of the self-hosted parser, eliminating two kinds of temporary values saved 123,268 allocations (5.18%) and 123,268 retain/release pairs. Serial parsing took 2.63% less time in the median pair. This was a hand transformation at two sites, not an automatic pass or a compiler-wide speedup.
 

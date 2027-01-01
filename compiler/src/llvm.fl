@@ -13,6 +13,7 @@ import joins
 import live
 import ranges
 import recursion
+import state
 import syntax
 
 // rt.h: every value crosses a call as a Word. A local names an SSA
@@ -1197,7 +1198,7 @@ fn index(functions: List(core.Fun)) -> Dict(String, core.Fun) {
 }
 
 pub fn emit(input: List(core.Fun)) -> Result(String, String) {
-  let functions = list.flat_map(input, recursion.versions)
+  let functions = list.flat_map(state.split_all(input), recursion.versions)
   let names = index(functions)
   let start = initial(0, runtime())
   let generated = list.fold(functions, start, fn(g, f) {
