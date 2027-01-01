@@ -248,6 +248,14 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
         }, "wrong inspect signature"))
         arguments(scope, xs)
       }
+      core.Direct("dict_get$", xs) -> {
+        use _ <- result.try(require(case xs {
+          [core.Expr(_, core.Con("Dict", [k, v]), _), key, core.Expr(_, core.Con("String", []), core.Text(_))] ->
+            same(k, core.ty(key)) && same(t, core.Con("Result", [v, core.Con("Nil", [])]))
+          _ -> False
+        }, "wrong dictionary lookup signature"))
+        arguments(scope, xs)
+      }
       core.Direct("hash$", xs) -> {
         use _ <- result.try(require(case xs {
           [core.Expr(_, core.Con(_, _), _), core.Expr(_, core.Con("String", []), core.Text(_))] -> same(t, core.Con("Int", []))

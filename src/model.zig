@@ -380,8 +380,8 @@ pub const Expr = struct {
             piped: bool = false,
             // After specialization, project from this concrete constructor.
             projection: ?struct { index: u32, check_tag: bool } = null,
-            // A discarded panic has no other constraint in Core.
-            failure_result: ?TypeRef = null,
+            // Intrinsics whose result cannot be inferred from their operands.
+            intrinsic_result: ?TypeRef = null,
         },
         neg: *const Expr,
         binary: struct {

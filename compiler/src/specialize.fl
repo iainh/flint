@@ -453,6 +453,15 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
         use checked <- result.try(expr(ctx, work, item))
         case checked { Step(value, w) -> done(core.Direct("inspect$", [value, inspection_schema(ctx, w, loc, core.ty(value))]), w) }
       }
+      core.Direct("flint/dict.get", [d, item]) -> {
+        use table <- result.try(expr(ctx, work, d))
+        let Step(map, next) = table
+        use checked <- result.try(expr(ctx, next, item))
+        let Step(key, w) = checked
+        use description <- result.try(comparison(ctx, loc, core.ty(key)))
+        let text = core.Expr(loc, core.Con("String", []), core.Text(description))
+        done(core.Direct("dict_get$", [map, key, text]), trace(w, loc, "equal$", core.ty(key)))
+      }
       core.Direct("flint/dict.hash", [item]) -> {
         use checked <- result.try(expr(ctx, work, item))
         case checked { Step(value, w) -> {

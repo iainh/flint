@@ -43,6 +43,10 @@ pub fn main() -> Nil {
   assert int.bitwise_shift_left(-7, -1) == -4
   assert int.bitwise_shift_right(3, -1) == 6
   assert int.bitwise_shift_right(-7, 64) == -1
+  assert int.bitwise_shift_left(-7, least) == -1
+  assert int.bitwise_shift_right(-7, least) == 0
+  assert int.bitwise_shift_right(1, -63) == least
+  assert int.bitwise_shift_left(-1, 65) == 0
   assert int.range(from: 3, to: 0, with: [], run: fn(xs, i) { [i, ..xs] }) == [1, 2, 3]
   assert int.range(1, 4, 10, int.subtract) == 4
   assert int.range(1, 1, 10, int.add) == 10
@@ -77,6 +81,11 @@ pub fn main() -> Nil {
   assert float.loosely_equals(float.exponential(1.0), 2.718281828459045, 1.0e-14)
   assert float.divide(1.0, -0.0) == Error(Nil)
   assert float.divide(1.0, by: 2.0) == Ok(0.5)
+  assert float.to_string(-1.0 /. -0.0) == "0.0"
+  assert float.truncate(int.to_float(least)) == least
+  let infinity = 1.0e308 *. 2.0
+  let nan = infinity -. infinity
+  assert nan != nan && !(nan <. 1.0) && !(nan >=. 1.0)
   assert float.modulo(-2.5, 2.0) == Ok(1.5)
   assert float.modulo(1.0, 0.0) == Error(Nil)
   assert float.add(1.0, float.subtract(3.0, float.multiply(2.0, 0.5))) == 3.0

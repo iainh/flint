@@ -318,7 +318,7 @@ const Uses = struct {
             .name => |n| try u.name(n),
             .call => |k| {
                 try u.name(k.name);
-                if (k.failure_result) |r| try u.typeRef(r);
+                if (k.intrinsic_result) |r| try u.typeRef(r);
                 for (k.args) |arg| try u.expr(arg);
             },
             .neg, .unsafe_block => |x| try u.expr(x),

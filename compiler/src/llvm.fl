@@ -20,8 +20,8 @@ type Local { Local(String, core.Ty, String) }
 type Frame { Frame(String, String, String) }
 type Scope { Scope(Dict(String, core.Fun), Frame, String, Dict(String, Local)) }
 type Job { Job(String, String, List(Local), List(core.Param), core.Expr) }
-// Instructions accumulate in reverse order. Keep globals separate so a
-// literal or a lifted lambda can be discovered in the middle of a block.
+// Stream instructions in order. Keep globals as whole definitions: a
+// literal can appear mid-block and incremental builds deduplicate them.
 // Separate local and global IDs. An extra SSA instruction must not rename
 // every later literal and lifted function in unrelated ThinLTO partitions.
 type Gen { Gen(Int, Int, List(String), List(String), List(Job), Dict(String, String), String) }
@@ -37,11 +37,15 @@ fn join(parts: List(String)) -> String {
 }
 
 fn comma(parts: List(a), emit: fn(writer.Writer, a) -> writer.Writer) -> String {
+  writer.finish(write_comma(writer.new(), parts, emit))
+}
+
+fn write_comma(out: writer.Writer, parts: List(a), emit: fn(writer.Writer, a) -> writer.Writer) -> writer.Writer {
   case parts {
-    [] -> ""
-    [x, ..xs] -> writer.finish(list.fold(xs, emit(writer.new(), x), fn(w, item) {
+    [] -> out
+    [x, ..xs] -> list.fold(xs, emit(out, x), fn(w, item) {
       emit(writer.write(w, ", "), item)
-    }))
+    })
   }
 }
 
@@ -81,7 +85,11 @@ fn assign(g: Gen, rhs: String) -> Value {
 }
 
 fn call(g: Gen, callee: String, args: List(String)) -> Value {
-  assign(g, join(["call i64 ", callee, "(", comma(args, word), ")"]))
+  let bounds = case callee {
+    "@fl_str_eq" | "@fl_str_eq_borrow" | "@fl_prefix_borrow" | "@fl_array_get_tag" | "@fl_array_get_tag_borrow" -> ", !range !9"
+    _ -> ""
+  }
+  assign(g, join(["call i64 ", callee, "(", comma(args, word), ")", bounds]))
 }
 
 fn drop(g: Gen, t: core.Ty, v: String) -> Gen {
@@ -89,7 +97,7 @@ fn drop(g: Gen, t: core.Ty, v: String) -> Gen {
 }
 
 fn drop_owned(g: Gen, owned: Bool, v: String) -> Gen {
-  case owned { False -> g True -> line(g, join(["call void @fl_drop(i64 ", v, ")"])) }
+  case owned { False -> g True -> line(g, "call void @fl_drop(i64 " <> v <> ")") }
 }
 
 fn copy(g: Gen, t: core.Ty, v: String) -> Value {
@@ -133,11 +141,27 @@ fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) 
       Ok(_) -> Value(g, symbol(name))
       Error(_) -> case intrinsic.symbol(name, args, result) {
         Error(e) -> Value(fail(g, e), "")
-        Ok(c) -> {
-          let callee = string.append("@", c)
-          let types = comma(args, fn(w, _) { writer.write(w, "i64") })
-          let declaration = join(["declare i64 ", callee, "(", types, ")"])
-          Value(once(g, c, declaration), callee)
+        Ok(c) -> case worker(c) {
+          "" -> {
+            let callee = string.append("@", c)
+            let types = comma(args, fn(w, _) { writer.write(w, "i64") })
+            let attrs = case c {
+              "fl_panic" | "fl_assert_fail" -> " cold noreturn nounwind"
+              "fl_array_get_tag_borrow" | "fl_array_get_scalar_borrow" -> " readonly nounwind willreturn"
+              _ -> ""
+            }
+            let declaration = case c {
+              "fl_bytes_from_string" -> "declare i64 @fl_bytes_from_string(i64 returned) readnone nounwind willreturn"
+              _ -> join(["declare i64 ", callee, "(", types, ")", attrs])
+            }
+            Value(once(g, c, declaration), callee)
+          }
+          body -> {
+            let id = join(["@", c, ".inline"])
+            let params = case args { [_] -> "i64 %x" _ -> "i64 %x, i64 %y" }
+            let definition = join(["define internal noundef i64 ", id, "(", params, ") alwaysinline nounwind {\n", body, "\nret i64 %r\n}"])
+            Value(once(g, c, definition), id)
+          }
         }
       }
     }
@@ -254,7 +278,7 @@ fn arithmetic(op: syntax.Op) -> String {
 fn check(g: Gen, s: Scope, loc: syntax.Loc, bad: String, reason: String) -> Gen {
   case s { Scope(_, _, path, _) -> case fresh(g, "trap") {
     Value(out, trap) -> case fresh(out, "ok") {
-      Value(end, ok) -> line(end, join(["br i1 ", bad, ", label %", trap, ", label %", ok, "\n", trap,
+      Value(end, ok) -> line(end, join(["br i1 ", bad, ", label %", trap, ", label %", ok, ", !prof !0\n", trap,
         ":\ncall void @fl_trap(ptr ", path, ", i64 ", num(syntax.line(loc)), ", i64 ", num(syntax.column(loc)), ", ptr ", reason,
         ")\nunreachable\n", ok, ":"]))
     }
@@ -333,17 +357,58 @@ fn binary(g: Gen, s: Scope, loc: syntax.Loc, op: syntax.Op, a: String, b: String
   }
 }
 
-fn float_binary(g: Gen, op: syntax.Op, a: String, b: String) -> Value {
-  let name = case op {
-    syntax.FAdd -> "fl_float_add" syntax.FSub -> "fl_float_sub"
-    syntax.FMul -> "fl_float_mul" syntax.FDiv -> "fl_float_div"
-    syntax.FLt -> "fl_float_lt" syntax.FLe -> "fl_float_le"
-    syntax.FGt -> "fl_float_gt" syntax.FGe -> "fl_float_ge"
-    syntax.Eq -> "fl_float_eq" syntax.Ne -> "fl_float_ne"
+// Keep the Word ABI at call boundaries. The workers inline before ThinLTO
+// splits the module.
+fn worker(c: String) -> String {
+  case c {
+    "fl_int_to_float" | "fl_float_from_int" -> "%f = sitofp i64 %x to double\n%r = bitcast double %f to i64"
+    // Ordered comparisons also reject NaN before fptosi, which returns
+    // poison for a value that doesn't fit:
+    // https://llvm.org/docs/LangRef.html#fptosi-to-instruction
+    // The runtime reports this failure at float.truncate:0:0, not at the caller.
+    "fl_float_truncate" -> join(["%f = bitcast i64 %x to double\n%lo = fcmp oge double %f, 0xC3E0000000000000\n",
+      "%hi = fcmp olt double %f, 0x43E0000000000000\n%fits = and i1 %lo, %hi\n%bad = xor i1 %fits, true\n",
+      "br i1 %bad, label %trap, label %ok, !prof !0\ntrap:\ncall void @fl_trap(ptr @.truncate, i64 0, i64 0, ptr @.overflow)\n",
+      "unreachable\nok:\n%r = fptosi double %f to i64"])
+    "fl_int_bitwise_and" -> "%r = and i64 %x, %y"
+    "fl_int_bitwise_or" -> "%r = or i64 %x, %y"
+    "fl_int_bitwise_exclusive_or" -> "%r = xor i64 %x, %y"
+    "fl_int_bitwise_not" -> "%r = xor i64 %x, -1"
+    "fl_int_bitwise_shift_left" | "fl_int_bitwise_shift_right" -> {
+      // Unsigned magnitude also handles MIN. Clamp before shifting: a
+      // right shift saturates at 63 and an oversized left shift is zero.
+      // A count of 64 or more is poison in LLVM:
+      // https://llvm.org/docs/LangRef.html#shl-instruction
+      let direction = case c { "fl_int_bitwise_shift_left" -> "%right, i64 %left" _ -> "%left, i64 %right" }
+      join(["%neg = icmp slt i64 %y, 0\n%rev = sub i64 0, %y\n%mag = select i1 %neg, i64 %rev, i64 %y\n",
+        "%big = icmp uge i64 %mag, 64\n%n = select i1 %big, i64 63, i64 %mag\n%right = ashr i64 %x, %n\n",
+        "%bits = shl i64 %x, %n\n%left = select i1 %big, i64 0, i64 %bits\n%r = select i1 %neg, i64 ", direction])
+    }
+    // Reverse the low nibble, as in runtime.c's CHAMP slot table.
+    "fl_champ_slot" -> "%n = and i64 %y, 63\n%part = lshr i64 %x, %n\n%b = trunc i64 %part to i4\n%rev = call i4 @llvm.bitreverse.i4(i4 %b)\n%i = zext i4 %rev to i64\n%r = shl i64 1, %i"
     _ -> ""
   }
-  let callee = string.append("@", name)
-  call(once(g, name, join(["declare i64 ", callee, "(i64, i64)"])), callee, [a, b])
+}
+
+fn float_binary(g: Gen, op: syntax.Op, a: String, b: String) -> Value {
+  let Value(first, x) = assign(g, join(["bitcast i64 ", a, " to double"]))
+  let Value(next, y) = assign(first, join(["bitcast i64 ", b, " to double"]))
+  let code = case op {
+    syntax.FAdd -> "fadd" syntax.FSub -> "fsub" syntax.FMul -> "fmul" syntax.FDiv -> "fdiv"
+    syntax.FLt -> "fcmp olt" syntax.FLe -> "fcmp ole" syntax.FGt -> "fcmp ogt" syntax.FGe -> "fcmp oge"
+    syntax.Eq -> "fcmp oeq" syntax.Ne -> "fcmp une"
+    _ -> ""
+  }
+  let Value(out, v) = assign(next, join([code, " double ", x, ", ", y]))
+  case op {
+    syntax.FDiv -> {
+      let Value(checked, zero) = assign(out, join(["fcmp oeq double ", y, ", 0.0"]))
+      let Value(done, q) = assign(checked, join(["select i1 ", zero, ", double 0.0, double ", v]))
+      assign(done, join(["bitcast double ", q, " to i64"]))
+    }
+    syntax.FAdd | syntax.FSub | syntax.FMul -> assign(out, join(["bitcast double ", v, " to i64"]))
+    _ -> assign(out, join(["zext i1 ", v, " to i64"]))
+  }
 }
 
 fn guard(g: Gen, x: String, expected: String, miss: String) -> Gen {
@@ -590,8 +655,7 @@ fn captured(names: List(core.Expr), vs: List(String)) -> List(Local) {
   case names {
     [core.Expr(_, t, node), ..rest] -> case vs {
       [v, ..more] -> case node {
-        core.Local(name) -> [Local(name, t, v), ..captured(rest, more)]
-        core.Copy(name) -> [Local(name, t, v), ..captured(rest, more)]
+        core.Local(name) | core.Copy(name) -> [Local(name, t, v), ..captured(rest, more)]
         _ -> []
       }
       [] -> []
@@ -613,19 +677,85 @@ fn parts(e: core.Expr, rest: List(core.Expr)) -> List(core.Expr) {
 // rt.h: length follows the three header words. Unsigned bounds tests
 // exclude negative offsets too, before any byte is loaded.
 fn byte_worker(scan: Bool) -> String {
-  let layout = "%p = inttoptr i64 %s to ptr\n%lp = getelementptr i64, ptr %p, i64 3\n%len = load i64, ptr %lp\n%data = getelementptr i64, ptr %p, i64 4\n"
-  let read = "%addr = getelementptr i8, ptr %data, i64 %i\n%b = load i8, ptr %addr\n"
+  let layout = "%p = inttoptr i64 %s to ptr\n%lp = getelementptr i64, ptr %p, i64 3\n%len = load i64, ptr %lp, !range !2, !noundef !1, !tbaa !7\n%data = getelementptr i64, ptr %p, i64 4\n"
+  let read = "%addr = getelementptr i8, ptr %data, i64 %i\n%b = load i8, ptr %addr, !noundef !1, !tbaa !7\n"
   case scan {
     False -> join(["define internal i64 @fl_bytes_get_or.inline(i64 %s, i64 %i, i64 %fallback) alwaysinline {\n", layout,
-      "%ok = icmp ult i64 %i, %len\nbr i1 %ok, label %get, label %miss\nget:\n", read,
+      "%ok = icmp ult i64 %i, %len\nbr i1 %ok, label %get, label %miss, !prof !8\nget:\n", read,
       "%value = zext i8 %b to i64\nret i64 %value\nmiss:\nret i64 %fallback\n}"])
     True -> join(["define internal i64 @fl_bytes_skip_ascii_word.inline(i64 %s, i64 %start) alwaysinline {\nentry:\n", layout,
       "br label %loop\nloop:\n%i = phi i64 [ %start, %entry ], [ %next, %test ]\n",
-      "%ok = icmp ult i64 %i, %len\nbr i1 %ok, label %test, label %exit\ntest:\n", read,
+      "%ok = icmp ult i64 %i, %len\nbr i1 %ok, label %test, label %exit, !prof !8\ntest:\n", read,
       "%lower = or i8 %b, 32\n%a = sub i8 %lower, 97\n%letter = icmp ult i8 %a, 26\n",
       "%d = sub i8 %b, 48\n%digit = icmp ult i8 %d, 10\n%underscore = icmp eq i8 %b, 95\n",
       "%alnum = or i1 %letter, %digit\n%word = or i1 %alnum, %underscore\n%next = add i64 %i, 1\n",
       "br i1 %word, label %loop, label %exit\nexit:\nret i64 %i\n}"])
+  }
+}
+
+// records.access lowers a field to a match. Only bypass a single flat,
+// exhaustive projection with no guard, cleanup or other live binding.
+fn projected_slot(fields: List(core.Pat), name: String, i: Int, found: Int) -> Int {
+  case fields {
+    [] -> found
+    [core.Bind("_", _), ..rest] -> projected_slot(rest, name, i + 1, found)
+    [core.Bind(n, _), ..rest] -> case n == name && found == -1 {
+      True -> projected_slot(rest, name, i + 1, i)
+      False -> -1
+    }
+    _ -> -1
+  }
+}
+
+fn observe(g: Gen, s: Scope, a: core.Expr) -> #(Value, Bool) {
+  case a {
+    core.Expr(_, _, core.Match(core.Expr(_, _, core.Copy(parent)),
+      [core.Arm(core.Tag(_, fields), core.Expr(_, _, core.Drop([], core.Expr(_, _, core.Local(name)))))])) -> {
+      case projected_slot(fields, name, 0, -1) {
+        -1 -> #(expr(g, s, a, False), True)
+        i -> {
+          let Value(out, x) = operand(g, s, parent)
+          #(call(out, "@fl_field_borrow.inline", [x, num(i)]), False)
+        }
+      }
+    }
+    _ -> #(read_operand(g, s, a, True), !borrowable(a))
+  }
+}
+
+// Borrowed operands, as in Ullrich & de Moura, doi:10.1145/3412932.3412935.
+// An arbitrary right operand can consume the left owner. Keep the
+// consuming ABI in that case, even if the left operand is a projection.
+fn string_read(g: Gen, s: Scope, a: core.Expr, b: core.Expr, prefix: Bool) -> Value {
+  case borrowable(b) {
+    True -> {
+      let #(Value(out, x), owned) = observe(g, s, a)
+      let Value(next, y) = read_operand(out, s, b, True)
+      let callee = case prefix { True -> "@fl_prefix_borrow" False -> "@fl_str_eq_borrow" }
+      let Value(end, v) = call(next, callee, [x, y])
+      Value(drop_owned(end, owned, x), v)
+    }
+    False -> {
+      let Args(out, vs) = arguments(g, s, [a, b])
+      case prefix {
+        True -> call(once(out, "fl_string_starts_with", "declare i64 @fl_string_starts_with(i64, i64)"), "@fl_string_starts_with", vs)
+        False -> call(out, "@fl_str_eq", vs)
+      }
+    }
+  }
+}
+
+// A projected byte buffer can stay on loan across integer arithmetic,
+// but a call in the index or fallback could release the enclosing record.
+fn scalar_index(e: core.Expr) -> Bool {
+  case e {
+    core.Expr(_, core.Con("Int", []), node) -> case node {
+      core.Number(_) | core.Local(_) | core.Copy(_) -> True
+      core.Binary(_, x, y) -> scalar_index(x) && scalar_index(y)
+      core.Neg(x) -> scalar_index(x)
+      _ -> False
+    }
+    _ -> False
   }
 }
 
@@ -634,7 +764,7 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
     core.Expr(loc, t, node) -> case node {
       core.Number(n) -> Value(g, num(n))
       core.Text(text) -> constant(g, text, True)
-      core.Local(name) -> operand(g, s, name)
+      core.Local(name) | core.Borrow(name) -> operand(g, s, name)
       core.Copy(name) -> case operand(g, s, name) { Value(out, v) -> copy(out, t, v) }
       core.Global(name) -> wrapper(g, s, loc, name, t)
       core.Closure(captures, params, body) -> case arguments(g, s, captures) {
@@ -644,21 +774,46 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         core.Expr(_, _, core.Borrow(name)) -> operand(g, s, name)
         _ -> expr(g, s, f, False)
       } |> invoke(s, f, args)
+      core.Direct("flint/string.starts_with", [a, b]) -> string_read(g, s, a, b, True)
+      core.Direct("dict_get$", [d, key, layout]) -> {
+        // A computed key may consume the record that owns a projected map.
+        let #(Value(out, table), owned) = case d {
+          core.Expr(_, _, core.Borrow(n)) -> #(operand(g, s, n), False)
+          _ -> case borrowable(key) || scalar_index(key) {
+            True -> observe(g, s, d)
+            False -> #(expr(g, s, d, False), True)
+          }
+        }
+        let #(Value(next, item), release) = observe(out, s, key)
+        let Value(ready, schema) = expr(next, s, layout, False)
+        let id = "@fl_dict_get_borrow"
+        let Value(end, result) = call(once(ready, id, "declare i64 @fl_dict_get_borrow(i64, i64, i64)"), id, [table, item, schema])
+        Value(drop_owned(drop_owned(end, release && live.managed(core.ty(key)), item), owned, table), result)
+      }
+      core.Direct("flint/string.byte_length", [a]) | core.Direct("flint/bytes.length", [a])
+      | core.Direct("flint/array.array_length", [a]) | core.Direct("flint/array.length$" <> _, [a]) -> {
+        let #(Value(out, x), owned) = observe(g, s, a)
+        let invariant = case core.ty(a) { core.Con("Array", _) -> ", !invariant.load !1" _ -> "" }
+        let Value(next, p) = assign(out, join(["inttoptr i64 ", x, " to ptr"]))
+        let Value(ready, lp) = assign(next, join(["getelementptr i64, ptr ", p, ", i64 3"]))
+        let Value(end, len) = assign(ready, join(["load i64, ptr ", lp, ", !range !2, !noundef !1, !tbaa !7", invariant]))
+        Value(drop_owned(end, owned, x), len)
+      }
       core.Direct("flint/bytes.get_or" as name, [a, ..rest])
       | core.Direct("flint/bytes.skip_ascii_word" as name, [a, ..rest]) -> {
         let scan = name == "flint/bytes.skip_ascii_word"
         let id = case scan { True -> "@fl_bytes_skip_ascii_word.inline" False -> "@fl_bytes_get_or.inline" }
-        let first = case a {
-          core.Expr(_, _, core.Borrow(n)) -> operand(g, s, n)
-          _ -> expr(g, s, a, False)
+        let #(Value(out, bytes), owned) = case a {
+          core.Expr(_, _, core.Borrow(n)) -> #(operand(g, s, n), False)
+          core.Expr(_, _, core.Match(_, _)) -> case list.all(rest, scalar_index) {
+            True -> observe(g, s, a)
+            False -> #(expr(g, s, a, False), True)
+          }
+          _ -> #(expr(g, s, a, False), True)
         }
-        let Value(out, bytes) = first
         let Args(next, vs) = arguments(out, s, rest)
         let Value(end, v) = call(once(next, id, byte_worker(scan)), id, [bytes, ..vs])
-        case a {
-          core.Expr(_, _, core.Borrow(_)) -> Value(end, v)
-          _ -> Value(drop(end, core.ty(a), bytes), v)
-        }
+        Value(drop_owned(end, owned, bytes), v)
       }
       core.Direct("flint/string.append", [a, b]) -> case arguments(g, s, parts(a, parts(b, []))) {
         Args(out, [x, y]) -> call(once(out, "fl_concat", "declare i64 @fl_concat(i64, i64)"), "@fl_concat", [x, y])
@@ -668,35 +823,22 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
           }
         }
       }
-      core.Direct(name, args) -> case arguments(g, s, args) {
-        Args(out, vs) -> case target(out, s, name, list.map(args, core.ty), t) {
-          Value(end, id) -> case s {
-            Scope(_, Frame(self, current, _), _, _) -> {
-              // DESIGN §14: evaluate all arguments before replacing the
-              // frame. musttail makes this stack bound independent of -O.
-              let recur = case tail { True -> self == name False -> False }
-              case recur {
-                True -> assign(end, join(["musttail call i64 ", current, "(", comma(vs, word), ")"]))
-                False -> call(end, id, vs)
-              }
-            }
-          }
+      core.Direct(name, args) -> {
+        let Scope(_, Frame(self, current, _), _, _) = s
+        let recur = tail && self == name
+        // Evaluate every operand before replacing the frame (DESIGN §14).
+        let Args(out, vs) = arguments(g, s, args)
+        case recur {
+          True -> assign(out, join(["musttail call i64 ", current, "(", comma(vs, word), ")"]))
+          False -> case target(out, s, name, list.map(args, core.ty), t) { Value(end, id) -> call(end, id, vs) }
         }
       }
       core.Make(tag, fields) -> case arguments(g, s, fields) {
         Args(out, vs) -> box(out, tag, list.map(fields, core.ty), vs)
       }
       core.Binary(op, a, b) -> case core.ty(a) {
-        core.Con("String", _) -> {
-          let borrow = case borrowable(a) { True -> borrowable(b) False -> False }
-          let callee = case borrow { True -> "@fl_str_eq_borrow" False -> "@fl_str_eq" }
-          case read_operand(g, s, a, borrow) {
-            Value(out, x) -> case read_operand(out, s, b, borrow) {
-              Value(next, y) -> case call(next, callee, [x, y]) {
-                Value(end, v) -> case op { syntax.Ne -> assign(end, join(["xor i64 ", v, ", 1"])) _ -> Value(end, v) }
-              }
-            }
-          }
+        core.Con("String", _) -> case string_read(g, s, a, b, False) {
+          Value(end, v) -> case op { syntax.Ne -> assign(end, join(["xor i64 ", v, ", 1"])) _ -> Value(end, v) }
         }
         _ -> case expr(g, s, a, False) {
           Value(out, x) -> case expr(out, s, b, False) {
@@ -718,7 +860,7 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
       }
       core.Neg(a) -> case expr(g, s, a, False) {
         Value(out, x) -> case t {
-          core.Con("Float", []) -> call(once(out, "fl_float_neg", "declare i64 @fl_float_neg(i64)"), "@fl_float_neg", [x])
+          core.Con("Float", []) -> assign(out, join(["xor i64 ", x, ", -9223372036854775808"]))
           _ -> binary(out, s, loc, syntax.Sub, "0", x)
         }
       }
@@ -760,7 +902,7 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
           let Value(next, tag) = assign(out, join(["and i64 ", raw, ", 1"]))
           let Value(end, text) = assign(next, join(["and i64 ", raw, ", -2"]))
           let scope = extend(s, Local("line$", core.Con("String", []), text))
-          match_arms(end, scope, tag, [left, right], False, tail)
+          match_arms(end, scope, tag, [left, right], dict.new(), False, tail)
         }
         _, _ -> match_value(g, s, value, [a, b], tail)
       }
@@ -778,15 +920,24 @@ fn match_value(g: Gen, s: Scope, value: core.Expr, items: List(core.Arm), tail: 
   let borrow = borrowable(value)
   let owned = !borrow && live.managed(core.ty(value))
   let Value(out, x) = read_operand(g, s, value, borrow)
-  match_arms(out, s, x, items, owned, tail)
+  // Only these built-in layouts guarantee a binary tag. A wildcard or
+  // guard can hide constructors, so never infer the range from arm count.
+  case core.ty(value), items {
+    core.Con("Result", _), [core.Arm(core.Tag(_, _), _), ..]
+    | core.Con("List", _), [core.Arm(core.Tag(_, _), _), ..] -> {
+      let Value(next, tag) = assign(out, join(["call i64 @fl_tag.inline(i64 ", x, "), !range !9"]))
+      match_arms(next, s, x, items, dict.insert(dict.new(), "tag", tag), owned, tail)
+    }
+    _, _ -> match_arms(out, s, x, items, dict.new(), owned, tail)
+  }
 }
 
-fn match_arms(g: Gen, s: Scope, x: String, items: List(core.Arm), owned: Bool, tail: Bool) -> Value {
+fn match_arms(g: Gen, s: Scope, x: String, items: List(core.Arm), seen: Dict(String, String), owned: Bool, tail: Bool) -> Value {
   case tail {
-    True -> branches(g, s, items, x, dict.new(), owned, "", "", False)
+    True -> branches(g, s, items, x, seen, owned, "", "", False)
     False -> case assign(g, "alloca i64") {
       Value(next, slot) -> case fresh(next, "done") {
-        Value(end, done) -> branches(end, s, items, x, dict.new(), owned, slot, done, False)
+        Value(end, done) -> branches(end, s, items, x, seen, owned, slot, done, False)
       }
     }
   }
@@ -839,13 +990,13 @@ fn function(g: Gen, names: Dict(String, core.Fun), self: String, job: Job, count
   case job {
     Job(id, path, captures, params, body) -> {
       let args = inputs(params, 0)
-      let signature = comma(args, fn(w, item) { case item { Local(_, _, v) -> word(w, v) } })
+      let signature = comma(args, fn(w, item) { case item { Local(_, _, v) -> writer.write(w, "i64 noundef " <> v) } })
       let prefix = case self {
         "" -> case args { [] -> "i64 %env" _ -> "i64 %env, " }
         _ -> ""
       }
       // Library adapters reach internal functions via aliases in this module.
-      let linkage = case self { "main.main" -> "define i64 " _ -> "define internal i64 " }
+      let linkage = case self { "main.main" -> "define noundef i64 " _ -> "define internal noundef i64 " }
       let policy = case recursion.clone(self) { True -> " alwaysinline" False -> inline_policy(body) }
       let head = line(g, join([linkage, id, "(", prefix, signature, ")", policy, " {"]))
       let bound = list.fold(args, dict.new(), define)
@@ -873,7 +1024,7 @@ fn function(g: Gen, names: Dict(String, core.Fun), self: String, job: Job, count
 // live residue is in [0, period); -1 never takes the back edge.
 fn periodic(g: Gen, fast: String, args: String, count: String, period: String, code: List(String), operand: String) -> Gen {
   let start = once(g, "llvm.assume", "declare void @llvm.assume(i1)")
-  let inner = line(start, join(["define internal i64 ", fast, "(", args, ") {\nentry:\n",
+  let inner = line(start, join(["define internal noundef i64 ", fast, "(", args, ") nounwind {\nentry:\n",
     "%empty = icmp eq i64 ", count, ", 0\nbr i1 %empty, label %zero, label %outer\nzero:\nret i64 0\nouter:\n",
     "%left = phi i64 [", count, ", %entry], [%rem, %end]\n",
     "%subtotal = phi i64 [0, %entry], [%next, %end]\n",
@@ -885,9 +1036,9 @@ fn periodic(g: Gen, fast: String, args: String, count: String, period: String, c
     "%range = icmp ult i64 %residue, ", period, "\ncall void @llvm.assume(i1 %range)"]))
   line(list.fold(code, inner, line), join(["%next = add nuw nsw i64 %total, ", operand, "\n",
     "%minus = sub nsw i64 %residue, 1\n%dec = sub nuw nsw i64 %count, 1\n",
-    "%last = icmp eq i64 %dec, 0\nbr i1 %last, label %end, label %loop\nend:\n",
+    "%last = icmp eq i64 %dec, 0\nbr i1 %last, label %end, label %loop, !prof !10\nend:\n",
     "%rem = sub nuw nsw i64 %left, %take\n%finish = icmp eq i64 %rem, 0\n",
-    "br i1 %finish, label %done, label %outer\ndone:\nret i64 %next\n}"]))
+    "br i1 %finish, label %done, label %outer, !prof !10\ndone:\nret i64 %next\n}"]))
 }
 
 // Ghodrat et al., doi:10.1007/s10617-009-9043-5. Dispatch once, outside
@@ -896,7 +1047,7 @@ fn version(g: Gen, names: Dict(String, core.Fun), f: core.Fun, path: String) -> 
   case live.function(f) { core.Fun(name, params, _, body) -> case ranges.countdown(names, f) {
     Error(_) -> function(g, names, name, Job(symbol(name), path, [], params, body), "")
     Ok(#(counter, slot, reduction)) -> {
-      let args = comma(inputs(params, 0), fn(w, item) { case item { Local(_, _, v) -> word(w, v) } })
+      let args = comma(inputs(params, 0), fn(w, item) { case item { Local(_, _, v) -> writer.write(w, "i64 noundef " <> v) } })
       let fast = symbol(name <> ".fast")
       let slow = symbol(name <> ".slow")
       let count = "%a" <> num(slot)
@@ -907,8 +1058,8 @@ fn version(g: Gen, names: Dict(String, core.Fun), f: core.Fun, path: String) -> 
         ranges.Periodic(_, limit, _, _) -> join(["%fits = icmp ule i64 ", count, ", ", num(limit),
           "\n%zero = icmp eq i64 %a", num(1 - slot), ", 0\n%ok = and i1 %fits, %zero"])
       }
-      let guard = line(g, join(["define internal i64 ", symbol(name), "(", args, ") {\n",
-        check, "\nbr i1 %ok, label %fast, label %slow\n",
+      let guard = line(g, join(["define internal noundef i64 ", symbol(name), "(", args, ") {\n",
+        check, "\nbr i1 %ok, label %fast, label %slow, !prof !8\n",
         "fast:\n%quick = musttail call i64 ", fast, "(", args, ")\nret i64 %quick\n",
         "slow:\n%orig = musttail call i64 ", slow, "(", args, ")\nret i64 %orig\n}"]))
       let next = case reduction {
@@ -939,7 +1090,7 @@ fn string_test(name: String, predicate: String) -> String {
   join(["define internal i64 @", name, "(i64 %a, i64 %b) alwaysinline {\n",
     "%x = inttoptr i64 %a to ptr\n%y = inttoptr i64 %b to ptr\n",
     "%xp = getelementptr i64, ptr %x, i64 3\n%yp = getelementptr i64, ptr %y, i64 3\n",
-    "%n = load i64, ptr %xp\n%m = load i64, ptr %yp\n",
+    "%n = load i64, ptr %xp, !range !2, !noundef !1, !tbaa !7\n%m = load i64, ptr %yp, !range !2, !noundef !1, !tbaa !7\n",
     "%fits = icmp ", predicate, " i64 %n, %m\nbr i1 %fits, label %compare, label %miss\n",
     "compare:\n%xs = getelementptr i64, ptr %x, i64 4\n%ys = getelementptr i64, ptr %y, i64 4\n",
     "%cmp = call i32 @memcmp(ptr %xs, ptr %ys, i64 %m)\n%same = icmp eq i32 %cmp, 0\n",
@@ -947,20 +1098,30 @@ fn string_test(name: String, predicate: String) -> String {
 }
 
 fn runtime() -> List(String) {
-  ["declare i64 @fl_copy(i64)", "declare void @fl_drop(i64)",
-    "declare i64 @fl_make(i64, i64, i64, ptr)", "declare i64 @fl_take_field(i64, i64)",
-    "declare i64 @fl_concat_many(i64, ptr nocapture readonly)",
-    "declare i64 @fl_make1(i64, i64, i64)", "declare i64 @fl_make2(i64, i64, i64, i64)",
-    "declare i64 @fl_make3(i64, i64, i64, i64, i64)", "declare i64 @fl_make4(i64, i64, i64, i64, i64, i64)",
+  // Tags and fixed array lengths never change, as !invariant.load requires
+  // (https://llvm.org/docs/LangRef.html#load-instruction). List tails and
+  // byte buffers can be reused in place, so only distinguish their payload
+  // from the tag (#tbaa-metadata). Branch weights are estimates, not
+  // profiles (https://llvm.org/docs/BranchWeightMetadata.html).
+  ["!0 = !{!\"branch_weights\", i32 1, i32 2000}", "!1 = !{}", "!2 = !{i64 0, i64 -9223372036854775808}",
+    "!3 = !{!\"Flint\"}", "!4 = !{!\"tag\", !3}", "!5 = !{!\"payload\", !3}",
+    "!6 = !{!4, !4, i64 0}", "!7 = !{!5, !5, i64 0}", "!8 = !{!\"branch_weights\", i32 16, i32 1}",
+    "!9 = !{i64 0, i64 2}", "!10 = !{!\"branch_weights\", i32 1, i32 16}", "declare i4 @llvm.bitreverse.i4(i4)",
+    "@.truncate = private unnamed_addr constant [15 x i8] c\"float.truncate\\00\"",
+    "declare i64 @fl_copy(i64 returned) nounwind", "declare void @fl_drop(i64) nounwind",
+    "declare i64 @fl_make(i64, i64, i64, ptr nocapture readonly) nounwind", "declare i64 @fl_take_field(i64, i64) nounwind",
+    "declare i64 @fl_concat_many(i64, ptr nocapture readonly) nounwind",
+    "declare i64 @fl_make1(i64, i64, i64) nounwind", "declare i64 @fl_make2(i64, i64, i64, i64) nounwind",
+    "declare i64 @fl_make3(i64, i64, i64, i64, i64) nounwind", "declare i64 @fl_make4(i64, i64, i64, i64, i64, i64) nounwind",
     // llvm-split promotes local symbols. Keep these names distinct from
     // the public functions in src/runtime.c, which asserts both offsets.
-    "define internal i64 @fl_tag.inline(i64 %x) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%q = getelementptr i64, ptr %p, i64 2\n%t = load i32, ptr %q\n%r = zext i32 %t to i64\nret i64 %r\n}",
-    "declare i64 @fl_field(i64, i64)",
-    "define internal i64 @fl_field_borrow.inline(i64 %x, i64 %i) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%j = add i64 %i, 3\n%q = getelementptr i64, ptr %p, i64 %j\n%r = load i64, ptr %q\nret i64 %r\n}",
-    "declare i32 @memcmp(ptr, ptr, i64)", "declare i64 @fl_str_eq(i64, i64)",
-    "declare i64 @fl_str_eq_borrow(i64, i64)", "declare i64 @fl_prefix_borrow(i64, i64)",
+    "define internal i64 @fl_tag.inline(i64 %x) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%q = getelementptr i64, ptr %p, i64 2\n%t = load i32, ptr %q, !invariant.load !1, !noundef !1, !tbaa !6\n%r = zext i32 %t to i64\nret i64 %r\n}",
+    "declare i64 @fl_field(i64, i64) nounwind",
+    "define internal i64 @fl_field_borrow.inline(i64 %x, i64 %i) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%j = add i64 %i, 3\n%q = getelementptr i64, ptr %p, i64 %j\n%r = load i64, ptr %q, !noundef !1, !tbaa !7\nret i64 %r\n}",
+    "declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i64) readonly nounwind willreturn", "declare i64 @fl_str_eq(i64, i64) nounwind",
+    "declare i64 @fl_str_eq_borrow(i64, i64) readonly nounwind willreturn", "declare i64 @fl_prefix_borrow(i64, i64) readonly nounwind willreturn",
     string_test("fl_str_eq_borrow.match", "eq"), string_test("fl_prefix_borrow.match", "uge"), "declare i64 @fl_suffix(i64, i64)",
-    "declare void @fl_trap(ptr, i64, i64, ptr) cold noreturn",
+    "declare void @fl_trap(ptr, i64, i64, ptr) cold noreturn nounwind",
     "@.overflow = private unnamed_addr constant [17 x i8] c\"integer overflow\\00\"",
     ..list.map(["add", "sub", "mul"], fn(op) { join(["declare {i64,i1} @llvm.s", op, ".with.overflow.i64(i64, i64)"]) })]
 }
@@ -1083,9 +1244,12 @@ fn layout(previous: List(String), input: List(core.Fun), names: Dict(String, cor
   list.append(slots, extra)
 }
 
-fn lifted_names(name: String, code: List(String)) -> List(String) {
-  let jobs = list.filter(code, fn(line) { string.starts_with(line, "define internal i64 @lambda") })
-  list.index_map(jobs, fn(_, i) { join(["0lambda", num(i), "_", name]) })
+fn lifted_names(name: String, code: String) -> List(String) {
+  // The fragment's own definition precedes all its lifted definitions.
+  case string.split(code, "\ndefine internal noundef i64 @lambda") {
+    [_, ..jobs] -> list.index_map(jobs, fn(_, i) { "0lambda" <> num(i) <> "_" <> name })
+    [] -> []
+  }
 }
 
 fn fragment(saved: Dict(String, Fragment), key: String, name: String, slot: Int, generate: fn(Gen) -> Gen) -> Result(Fragment, String) {
@@ -1097,7 +1261,11 @@ fn fragment(saved: Dict(String, Fragment), key: String, name: String, slot: Int,
       let base = slot * 4294967296
       case generate(initial(base, [])) {
         Gen(_, next, code, data, [], _, "") -> case next - base <= 4294967296 {
-          True -> Ok(Fragment(key, string.join(list.reverse(code), "\n"), data, [name, ..lifted_names(name, code)]))
+          True -> {
+            // Fragment assembly supplies the final newline, including on cache hits.
+            let body = string.join(list.reverse(code), "\n")
+            Ok(Fragment(key, body, data, [name, ..lifted_names(name, body)]))
+          }
           False -> Error("LLVM fragment exceeds global ID range")
         }
         Gen(_, _, _, _, _, _, "") -> Error("unfinished LLVM fragment")

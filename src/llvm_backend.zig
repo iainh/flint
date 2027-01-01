@@ -178,6 +178,10 @@ const Emitter = struct {
     fn module(e: *Emitter, target: Target) !void {
         const w = e.w;
         try w.print("source_filename = \"flint\"\ntarget triple = \"{s}\"\n", .{target.triple()});
+        // Metadata 1 to 4 give tags and payloads separate alias classes
+        // (https://llvm.org/docs/LangRef.html#tbaa-metadata). 5 and 6 bound
+        // lengths and Bools (#range-metadata). 7 to 9 are estimates, not
+        // profiles (https://llvm.org/docs/BranchWeightMetadata.html).
         // LLVM LangRef, parameter attributes: returned describes identity,
         // not purity. fl_copy writes the count.
         try w.writeAll(
@@ -185,18 +189,31 @@ const Emitter = struct {
             \\declare {i64,i1} @llvm.ssub.with.overflow.i64(i64,i64)
             \\declare {i64,i1} @llvm.smul.with.overflow.i64(i64,i64)
             \\declare void @llvm.assume(i1)
-            \\declare void @fl_trap(ptr,i64,i64,ptr) cold noreturn
-            \\declare i64 @fl_make(i64,i64,i64,ptr nocapture readonly)
-            \\declare i64 @fl_concat_many(i64,ptr nocapture readonly)
-            \\declare i64 @fl_make1(i64,i64,i64)
-            \\declare i64 @fl_make2(i64,i64,i64,i64)
-            \\declare i64 @fl_make3(i64,i64,i64,i64,i64)
-            \\declare i64 @fl_make4(i64,i64,i64,i64,i64,i64)
-            \\declare i64 @fl_field(i64,i64)
-            \\declare i64 @fl_take_field(i64,i64)
-            \\declare i64 @fl_copy(i64 returned)
-            \\declare void @fl_drop(i64)
-            \\declare i32 @memcmp(ptr, ptr, i64)
+            \\declare i64 @llvm.abs.i64(i64,i1 immarg)
+            \\declare i4 @llvm.bitreverse.i4(i4)
+            \\declare void @fl_trap(ptr,i64,i64,ptr) cold noreturn nounwind
+            \\declare noundef i64 @fl_make(i64,i64,i64,ptr nocapture readonly) nounwind
+            \\declare noundef i64 @fl_concat_many(i64,ptr nocapture readonly) nounwind
+            \\declare noundef i64 @fl_make1(i64,i64,i64) nounwind
+            \\declare noundef i64 @fl_make2(i64,i64,i64,i64) nounwind
+            \\declare noundef i64 @fl_make3(i64,i64,i64,i64,i64) nounwind
+            \\declare noundef i64 @fl_make4(i64,i64,i64,i64,i64,i64) nounwind
+            \\declare noundef i64 @fl_field(i64,i64) nounwind
+            \\declare noundef i64 @fl_take_field(i64,i64) nounwind
+            \\declare noundef i64 @fl_copy(i64 returned) nounwind
+            \\declare void @fl_drop(i64) nounwind
+            \\declare noundef i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i64) readonly nounwind willreturn
+            \\!0 = !{!"Flint"}
+            \\!1 = !{!"header", !0, i64 0}
+            \\!2 = !{!"payload", !0, i64 0}
+            \\!3 = !{!1, !1, i64 0}
+            \\!4 = !{!2, !2, i64 0}
+            \\!5 = !{i64 0, i64 -9223372036854775808}
+            \\!6 = !{i64 0, i64 2}
+            \\!7 = !{!"branch_weights", i32 1, i32 2000}
+            \\!8 = !{!"branch_weights", i32 16, i32 1}
+            \\!9 = !{!"branch_weights", i32 1, i32 16}
+            \\!10 = !{}
             \\
         );
         e.borrow_apply = try .initEmpty(e.a, e.p.functions.len);
@@ -229,7 +246,7 @@ const Emitter = struct {
                 // copies recurse directly, so neither repeats the sign test.
                 // Dots cannot occur in Flint identifiers or C import names.
                 const params = f.blocks[0].params;
-                try w.print("define {s}i64 @{s}(", .{ e.linkage(f), f.symbol });
+                try w.print("define {s}noundef i64 @{s}(", .{ e.linkage(f), f.symbol });
                 try e.arguments(params);
                 const reduction = countdown.periodic(e.p, id, counter);
                 if (reduction) |plan| {
@@ -239,7 +256,7 @@ const Emitter = struct {
                     const bound = @divTrunc(std.math.maxInt(i64), @max(plan.upper, 1));
                     try w.print(") {{\n%fits = icmp ule i64 %v{d}, {d}\n%zero = icmp eq i64 %v{d}, 0\n%ok = and i1 %fits, %zero\n", .{ counter, bound, plan.seed });
                 } else try w.print(") {{\n%ok = icmp sge i64 %v{d}, 0\n", .{counter});
-                try w.writeAll("br i1 %ok, label %fast, label %slow\n");
+                try w.writeAll("br i1 %ok, label %fast, label %slow, !prof !8\n");
                 inline for (.{ "fast", "slow" }) |path| {
                     try w.print(path ++ ":\n%result." ++ path ++ " = musttail call i64 @{s}." ++ path ++ "(", .{f.symbol});
                     try e.arguments(params);
@@ -258,11 +275,11 @@ const Emitter = struct {
             const scan = std.mem.eql(u8, name, "fl_bytes_skip_ascii_word.inline");
             if (scan or std.mem.eql(u8, name, "fl_bytes_get_or.inline")) {
                 try w.print(
-                    \\define internal i64 @{s}(i64 %s, {s}) alwaysinline {{
+                    \\define internal noundef i64 @{s}(i64 %s, {s}) alwaysinline readonly nounwind willreturn {{
                     \\entry:
                     \\  %p = inttoptr i64 %s to ptr
                     \\  %lp = getelementptr i64, ptr %p, i64 3
-                    \\  %len = load i64, ptr %lp
+                    \\  %len = load i64, ptr %lp, !range !5, !noundef !10, !tbaa !4
                     \\  %data = getelementptr i64, ptr %p, i64 4
                     \\
                 , .{ name, if (scan) "i64 %start" else "i64 %i, i64 %fallback" });
@@ -274,10 +291,10 @@ const Emitter = struct {
                 );
                 try w.writeAll(
                     \\  %ok = icmp ult i64 %i, %len
-                    \\  br i1 %ok, label %get, label %exit
+                    \\  br i1 %ok, label %get, label %exit, !prof !8
                     \\get:
                     \\  %addr = getelementptr i8, ptr %data, i64 %i
-                    \\  %b = load i8, ptr %addr
+                    \\  %b = load i8, ptr %addr, !noundef !10, !tbaa !4
                     \\
                 );
                 if (scan) try w.writeAll(
@@ -290,7 +307,7 @@ const Emitter = struct {
                     \\  %alnum = or i1 %letter, %digit
                     \\  %word = or i1 %alnum, %underscore
                     \\  %next = add i64 %i, 1
-                    \\  br i1 %word, label %loop, label %exit
+                    \\  br i1 %word, label %loop, label %exit, !prof !8
                     \\exit:
                     \\  ret i64 %i
                     \\}
@@ -312,13 +329,13 @@ const Emitter = struct {
             const prefix = std.mem.eql(u8, name, "fl_prefix_borrow.match");
             if (prefix or std.mem.eql(u8, name, "fl_str_eq_borrow.match")) {
                 try w.print(
-                    \\define internal i64 @{s}(i64 %a, i64 %b) alwaysinline {{
+                    \\define internal noundef i64 @{s}(i64 %a, i64 %b) alwaysinline readonly nounwind willreturn {{
                     \\  %x = inttoptr i64 %a to ptr
                     \\  %y = inttoptr i64 %b to ptr
                     \\  %xp = getelementptr i64, ptr %x, i64 3
                     \\  %yp = getelementptr i64, ptr %y, i64 3
-                    \\  %n = load i64, ptr %xp
-                    \\  %m = load i64, ptr %yp
+                    \\  %n = load i64, ptr %xp, !range !5, !noundef !10, !tbaa !4
+                    \\  %m = load i64, ptr %yp, !range !5, !noundef !10, !tbaa !4
                     \\  %fits = icmp {s} i64 %n, %m
                     \\  br i1 %fits, label %compare, label %miss
                     \\compare:
@@ -335,7 +352,7 @@ const Emitter = struct {
                 , .{ name, if (prefix) "uge" else "eq" });
                 continue;
             }
-            try w.print("declare i64 @{s}(", .{name});
+            try w.print("declare noundef i64 @{s}(", .{name});
             // bytes.c shares the String representation without examining it.
             // The borrowed readers inspect memory behind integer handles,
             // so neither readnone nor argmemonly would be valid for them.
@@ -343,9 +360,11 @@ const Emitter = struct {
                 try w.writeAll("i64 returned) readnone nounwind willreturn\n");
                 continue;
             }
-            for (0..arity) |i| try w.writeAll(if (i == 0) "i64" else ",i64");
-            const read = std.mem.eql(u8, name, "fl_str_eq_borrow") or std.mem.eql(u8, name, "fl_prefix_borrow");
-            try w.writeAll(if (read) ") readonly nounwind willreturn\n" else ")\n");
+            for (0..arity) |i| try w.writeAll(if (i == 0) "i64 noundef" else ",i64 noundef");
+            const read = std.mem.eql(u8, name, "fl_str_eq_borrow") or std.mem.eql(u8, name, "fl_prefix_borrow") or
+                std.mem.eql(u8, name, "fl_array_get_tag_borrow") or std.mem.eql(u8, name, "fl_array_get_scalar_borrow");
+            const fatal = std.mem.eql(u8, name, "fl_panic") or std.mem.eql(u8, name, "fl_assert_fail");
+            try w.writeAll(if (read) ") readonly nounwind willreturn\n" else if (fatal) ") cold noreturn nounwind\n" else ")\n");
         }
         // fl_trap takes C strings, not pointers to Flint headers.
         for (e.strings.keys(), 0..) |bytes, i| {
@@ -374,7 +393,7 @@ const Emitter = struct {
     // and 0 <= x < modulus. Only the unused last decrement can produce -1.
     fn periodic(e: *Emitter, f: m.Function, counter: m.Value, plan: countdown.Periodic) !void {
         const w = e.w;
-        try w.print("define internal i64 @{s}.fast(", .{f.symbol});
+        try w.print("define internal noundef i64 @{s}.fast(", .{f.symbol});
         try e.arguments(f.blocks[0].params);
         try w.print(
             \\) {{
@@ -411,11 +430,11 @@ const Emitter = struct {
             \\%newx = sub nsw i64 %x0, 1
             \\%dec = sub nuw nsw i64 %count, 1
             \\%last = icmp eq i64 %dec, 0
-            \\br i1 %last, label %end, label %loop
+            \\br i1 %last, label %end, label %loop, !prof !9
             \\end:
             \\%rem = sub nuw nsw i64 %left, %take
             \\%finish = icmp eq i64 %rem, 0
-            \\br i1 %finish, label %done, label %outer
+            \\br i1 %finish, label %done, label %outer, !prof !9
             \\done:
             \\%answer = phi i64 [0, %start], [%next, %end]
             \\ret i64 %answer
@@ -443,7 +462,7 @@ const Emitter = struct {
     fn guard(e: *Emitter, loc: m.Loc, reason: Str) !void {
         const n = e.checks;
         e.checks += 1;
-        try e.w.print("br i1 %bad{0d}, label %trap{0d}, label %ok{0d}\ntrap{0d}:\n", .{n});
+        try e.w.print("br i1 %bad{0d}, label %trap{0d}, label %ok{0d}, !prof !7\ntrap{0d}:\n", .{n});
         try e.trap(loc, reason);
         try e.w.print("ok{d}:\n", .{n});
     }
@@ -507,7 +526,7 @@ const Emitter = struct {
     }
 
     fn arguments(e: *Emitter, args: []const m.Value) !void {
-        for (args, 0..) |x, i| try e.w.print("{s}i64 %v{d}", .{ if (i == 0) "" else ",", e.names[x] });
+        for (args, 0..) |x, i| try e.w.print("{s}i64 noundef %v{d}", .{ if (i == 0) "" else ",", e.names[x] });
     }
 
     fn storeFields(e: *Emitter, v: m.Value, args: []const m.Value) !void {
@@ -515,6 +534,115 @@ const Emitter = struct {
             try e.w.print("%field{d}_{d} = getelementptr i64, ptr %fields, i64 {d}\n", .{ v, i, i });
             try e.w.print("store i64 %v{d}, ptr %field{d}_{d}\n", .{ e.names[x], v, i });
         }
+    }
+
+    // Keep the one-word ABI at both ends, including for Float. This is an
+    // exact list of runtime imports, never a match on a user's function.
+    const Direct = enum {
+        fl_float_add,
+        fl_float_sub,
+        fl_float_mul,
+        fl_float_div,
+        fl_float_neg,
+        fl_float_eq,
+        fl_float_ne,
+        fl_float_lt,
+        fl_float_le,
+        fl_float_gt,
+        fl_float_ge,
+        fl_int_to_float,
+        fl_float_from_int,
+        fl_float_truncate,
+        fl_int_bitwise_and,
+        fl_int_bitwise_or,
+        fl_int_bitwise_exclusive_or,
+        fl_int_bitwise_not,
+        fl_int_bitwise_shift_left,
+        fl_int_bitwise_shift_right,
+        fl_champ_slot,
+        fl_string_byte_length,
+        fl_bytes_length,
+        fl_array_length,
+        fl_length,
+        fl_array_length_borrow,
+    };
+
+    fn direct(e: *Emitter, op: Direct, v: m.Value, args: []const m.Value) !void {
+        const w = e.w;
+        const a = e.names[args[0]];
+        const b = if (args.len == 2) e.names[args[1]] else undefined;
+        switch (op) {
+            .fl_string_byte_length, .fl_bytes_length, .fl_array_length, .fl_length, .fl_array_length_borrow => {
+                // Arrays never resize. Strings and Bytes can become writable
+                // buffers again when consumed by fl_buffer_reuse. An
+                // !invariant.load must see one value for as long as the
+                // memory exists: https://llvm.org/docs/LangRef.html#load-instruction
+                try w.print("%box{0d} = inttoptr i64 %v{1d} to ptr\n%lp{0d} = getelementptr i64, ptr %box{0d}, i64 3\n", .{ v, a });
+                const array = op == .fl_array_length or op == .fl_array_length_borrow;
+                try w.print("%v{0d} = load i64, ptr %lp{0d}, align 8, !range !5, !noundef !10, !tbaa !4{1s}\n", .{ v, if (array) ", !invariant.load !10" else "" });
+                if (op == .fl_length or op == .fl_array_length_borrow) return;
+                return w.print("call void @fl_drop(i64 %v{d})\n", .{a});
+            },
+            .fl_int_bitwise_not => return w.print("%v{d} = xor i64 %v{d}, -1\n", .{ v, a }),
+            .fl_int_bitwise_and, .fl_int_bitwise_or, .fl_int_bitwise_exclusive_or => {
+                const instruction_name: Str = if (op == .fl_int_bitwise_and) "and" else if (op == .fl_int_bitwise_or) "or" else "xor";
+                return w.print("%v{d} = {s} i64 %v{d}, %v{d}\n", .{ v, instruction_name, a, b });
+            },
+            .fl_int_bitwise_shift_left, .fl_int_bitwise_shift_right => {
+                // abs(MIN, false) is 2^63 unsigned. Both shifts must use a
+                // valid count, even when the requested magnitude is >= 64:
+                // https://llvm.org/docs/LangRef.html#shl-instruction makes the
+                // result poison otherwise, and a select can't undo that.
+                return w.print(
+                    \\%mag{0d} = call i64 @llvm.abs.i64(i64 %v{2d}, i1 false)
+                    \\%wide{0d} = icmp uge i64 %mag{0d}, 64
+                    \\%count{0d} = select i1 %wide{0d}, i64 63, i64 %mag{0d}
+                    \\%shl{0d} = shl i64 %v{1d}, %count{0d}
+                    \\%left{0d} = select i1 %wide{0d}, i64 0, i64 %shl{0d}
+                    \\%right{0d} = ashr i64 %v{1d}, %count{0d}
+                    \\%goLeft{0d} = icmp {3s} i64 %v{2d}, 0
+                    \\%v{0d} = select i1 %goLeft{0d}, i64 %left{0d}, i64 %right{0d}
+                    \\
+                , .{ v, a, b, if (op == .fl_int_bitwise_shift_left) "sge" else "slt" });
+            },
+            .fl_champ_slot => return w.print(
+                \\%shift{0d} = and i64 %v{2d}, 63
+                \\%hash{0d} = lshr i64 %v{1d}, %shift{0d}
+                \\%nibble{0d} = trunc i64 %hash{0d} to i4
+                \\%rev{0d} = call i4 @llvm.bitreverse.i4(i4 %nibble{0d})
+                \\%bit{0d} = zext i4 %rev{0d} to i64
+                \\%v{0d} = shl i64 1, %bit{0d}
+                \\
+            , .{ v, a, b }),
+            .fl_int_to_float, .fl_float_from_int => try w.print("%fp{d} = sitofp i64 %v{d} to double\n", .{ v, a }),
+            else => {
+                try w.print("%fa{d} = bitcast i64 %v{d} to double\n", .{ v, a });
+                if (args.len == 2) try w.print("%fb{d} = bitcast i64 %v{d} to double\n", .{ v, b });
+                switch (op) {
+                    .fl_float_truncate => {
+                        // Ordered bounds reject NaN and values that don't fit
+                        // before fptosi can produce poison:
+                        // https://llvm.org/docs/LangRef.html#fptosi-to-instruction
+                        try w.print("%lo{0d} = fcmp oge double %fa{0d}, 0xC3E0000000000000\n%hi{0d} = fcmp olt double %fa{0d}, 0x43E0000000000000\n%fits{0d} = and i1 %lo{0d}, %hi{0d}\n%bad{1d} = xor i1 %fits{0d}, true\n", .{ v, e.checks });
+                        try e.guard(.{ .path = "float.truncate", .line = 0, .column = 0 }, "integer overflow");
+                        return w.print("%v{0d} = fptosi double %fa{0d} to i64\n", .{v});
+                    },
+                    .fl_float_neg => try w.print("%fp{0d} = fneg double %fa{0d}\n", .{v}),
+                    .fl_float_div => try w.print(
+                        \\%zero{0d} = fcmp oeq double %fb{0d}, 0.0
+                        \\%quot{0d} = fdiv double %fa{0d}, %fb{0d}
+                        \\%fp{0d} = select i1 %zero{0d}, double 0.0, double %quot{0d}
+                        \\
+                    , .{v}),
+                    .fl_float_add, .fl_float_sub, .fl_float_mul => try w.print("%fp{0d} = f{1s} double %fa{0d}, %fb{0d}\n", .{ v, @tagName(op)["fl_float_".len..] }),
+                    else => {
+                        const predicate = if (op == .fl_float_ne) "u" else "o";
+                        return w.print("%cmp{0d} = fcmp {1s}{2s} double %fa{0d}, %fb{0d}\n%v{0d} = zext i1 %cmp{0d} to i64\n", .{ v, predicate, @tagName(op)["fl_float_".len..] });
+                    },
+                }
+            },
+        }
+        try w.print("%v{0d} = bitcast double %fp{0d} to i64\n", .{v});
     }
 
     fn instruction(e: *Emitter, f: m.Function, inst: m.Inst, tail: bool, call_suffix: Str) !void {
@@ -536,7 +664,10 @@ const Emitter = struct {
             .tag => |x| {
                 if (e.raw_lines.isSet(e.names[x])) return w.print("%v{d} = and i64 %raw{d}, 1\n", .{ v, e.names[x] });
                 try w.print("%box{d} = inttoptr i64 %v{d} to ptr\n", .{ v, e.names[x] });
-                try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 2\n%tag{0d} = load i32, ptr %slot{0d}, align 4\n%v{0d} = zext i32 %tag{0d} to i64\n", .{v});
+                try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 2\n%tag{0d} = load i32, ptr %slot{0d}, align 4, !tbaa !3, !invariant.load !10, !noundef !10", .{v});
+                const variants = e.p.types[f.values[x]].variants.len;
+                if (variants != 0) try w.print(", !range !{{i32 0, i32 {d}}}", .{variants});
+                try w.print("\n%v{0d} = zext i32 %tag{0d} to i64\n", .{v});
             },
             .field => |x| {
                 if (e.raw_lines.isSet(e.names[x.base])) {
@@ -545,7 +676,8 @@ const Emitter = struct {
                 }
                 if (!x.borrowed and m.managed(f.values[v])) return w.print("%v{d} = call i64 @fl_field(i64 %v{d}, i64 {d})\n", .{ v, e.names[x.base], x.index });
                 try w.print("%box{d} = inttoptr i64 %v{d} to ptr\n", .{ v, e.names[x.base] });
-                try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 {1d}\n%v{0d} = load i64, ptr %slot{0d}, align 8\n", .{ v, 3 + x.index });
+                // fl_list_restore and fl_list_push can rewrite unique fields.
+                try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 {1d}\n%v{0d} = load i64, ptr %slot{0d}, align 8, !noundef !10, !tbaa !4{2s}\n", .{ v, 3 + x.index, if (f.values[v] == m.boolean) ", !range !6" else "" });
             },
             .make => |box| {
                 if (box.args.len == 0) {
@@ -588,6 +720,7 @@ const Emitter = struct {
                 const name = switch (c.target) {
                     .function => |id| e.p.functions[id].symbol,
                     .foreign => |s| blk: {
+                        if (std.meta.stringToEnum(Direct, s)) |op| return e.direct(op, v, c.args);
                         // ThinLTO can promote internal symbols. Keep the inline
                         // workers distinct from their runtime counterparts.
                         if (std.mem.eql(u8, s, "fl_bytes_get_or_borrow")) break :blk "fl_bytes_get_or.inline";
@@ -602,7 +735,9 @@ const Emitter = struct {
                 if (c.target != .function) try e.imports.put(e.a, name, c.args.len);
                 try w.print("%v{d} = {s}call i64 @{s}{s}(", .{ v, if (tail) "musttail " else "", name, call_suffix });
                 try e.arguments(c.args);
-                try w.writeAll(")\n");
+                const boolean = f.values[v] == m.boolean or (c.target == .foreign and
+                    (std.mem.eql(u8, name, "fl_array_get_tag_borrow") or std.mem.eql(u8, name, "fl_array_get_tag")));
+                try w.writeAll(if (boolean) "), !range !6\n" else ")\n");
             },
         }
     }
@@ -646,7 +781,7 @@ const Emitter = struct {
         var borrowed = observations.loans;
         e.raw_lines = observations.raw_lines;
         const w = e.w;
-        try w.print("define {s}i64 @{s}{s}(", .{ if (suffix.len == 0) e.linkage(f) else "internal ", f.symbol, suffix });
+        try w.print("define {s}noundef i64 @{s}{s}(", .{ if (suffix.len == 0) e.linkage(f) else "internal ", f.symbol, suffix });
         try e.arguments(f.blocks[0].params);
         var tags: usize = 0;
         var fields: usize = 0;
@@ -839,9 +974,9 @@ test "only a proved countdown earns unsigned remainder and a signed fallback" {
     try std.testing.expectEqual(1, std.mem.count(u8, ir, "call {i64,i1} @llvm.sadd.with.overflow"));
     try std.testing.expectEqual(1, std.mem.count(u8, ir, "call void @llvm.assume(i1 %range)"));
     try std.testing.expect(std.mem.find(u8, ir, "%next = add nuw nsw i64 %total, %x2") != null);
-    try std.testing.expectEqual(2, std.mem.count(u8, ir, "define internal i64 @fl_main_count."));
-    try std.testing.expect(std.mem.find(u8, ir, "define internal i64 @fl_main_plain(") != null);
-    try std.testing.expect(std.mem.find(u8, ir, "define i64 @fl_main(") != null);
+    try std.testing.expectEqual(2, std.mem.count(u8, ir, "define internal noundef i64 @fl_main_count."));
+    try std.testing.expect(std.mem.find(u8, ir, "define internal noundef i64 @fl_main_plain(") != null);
+    try std.testing.expect(std.mem.find(u8, ir, "define noundef i64 @fl_main(") != null);
 }
 
 test "optimized object preserves match tail calls, embedded bytes and checked arithmetic" {

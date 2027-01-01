@@ -198,13 +198,16 @@ fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
         Live(after, _) -> case dict.get(after, id) {
           Ok(_) -> {
             let read = case name { "array_get_tag$" -> "array_get_tag_borrow$" _ -> "array_get_scalar_borrow$" }
-            case expr(i, live) { Owned(index, before) -> done(core.Direct(read, [a, index]), before) }
+            let core.Expr(loc, ty, _) = a
+            let array = core.Expr(loc, ty, core.Borrow(id))
+            case expr(i, live) { Owned(index, before) -> done(core.Direct(read, [array, index]), before) }
           }
           Error(_) -> case operands([a, i], live) { Owned(xs, before) -> done(core.Direct(name, xs), before) }
         }
       }
       core.Direct(name, args) -> case operands(args, live) { Owned(xs, before) -> {
         let inputs = case name, xs {
+          "dict_get$", [d, key, layout] -> [borrow(d, live), key, layout]
           "flint/bytes.get_or", [a, ..rest] | "flint/bytes.skip_ascii_word", [a, ..rest] -> [borrow(a, live), ..rest]
           _, _ -> xs
         }

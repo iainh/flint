@@ -362,6 +362,68 @@ pub fn main() -> Nil {
 ''')
         self.compare('Ok(1)\n')
 
+    def test_loops_release_handles_as_they_go(self):
+        # The last step may wait for the handles that the loop passed to
+        # close, so a loop can't hold its list until it returns.
+        self.main.write_text('''import flint/channel
+import flint/io
+import flint/option.{type Option, None, Some}
+import flint/task
+
+type Job { Job(Int, channel.Sender(Int)) }
+type Box(a) { Box(a) }
+type Link { End Link(channel.Sender(Int), Link) }
+
+fn closed(rx: channel.Receiver(Int), n: Int) -> Int {
+  case channel.try_receive(rx) { Ok(_) -> closed(rx, n + 1) Error(channel.TryReceiveClosed) -> n Error(_) -> -1 }
+}
+fn direct(xs: List(channel.Sender(Int)), rx: channel.Receiver(Int)) -> Int {
+  case xs { [tx, ..rest] -> { let _ = channel.try_send(tx, 1) direct(rest, rx) } [] -> closed(rx, 0) }
+}
+fn records(xs: List(Job), rx: channel.Receiver(Int)) -> Int {
+  case xs { [Job(n, tx), ..rest] -> { let _ = channel.try_send(tx, n) records(rest, rx) } [] -> closed(rx, 0) }
+}
+fn boxes(xs: List(Box(Option(channel.Sender(Int)))), rx: channel.Receiver(Int)) -> Int {
+  case xs { [Box(Some(tx)), ..rest] -> { let _ = channel.try_send(tx, 1) boxes(rest, rx) } [_, ..rest] -> boxes(rest, rx) [] -> closed(rx, 0) }
+}
+fn calls(xs: List(fn() -> Nil), rx: channel.Receiver(Int)) -> Int {
+  case xs { [f, ..rest] -> { f() calls(rest, rx) } [] -> closed(rx, 0) }
+}
+fn links(xs: Link, rx: channel.Receiver(Int)) -> Int {
+  case xs { Link(tx, rest) -> { let _ = channel.try_send(tx, 1) links(rest, rx) } End -> closed(rx, 0) }
+}
+fn waits(xs: List(channel.Sender(Int)), rx: channel.Receiver(Int), sum: Int) -> Int {
+  case xs { [tx, ..rest] -> { let _ = channel.try_send(tx, 1) waits(rest, rx, sum) } [] -> drain(rx, sum) }
+}
+fn drain(rx: channel.Receiver(Int), sum: Int) -> Int {
+  case channel.receive(rx) { Ok(n) -> drain(rx, sum + n) Error(_) -> sum }
+}
+fn open() -> #(channel.Sender(Int), channel.Receiver(Int)) {
+  let assert Ok(pair) = channel.bounded(capacity: 8)
+  pair
+}
+fn a() -> Int { let #(tx, rx) = open() direct([tx, tx, tx], rx) }
+fn b() -> Int { let #(tx, rx) = open() records([Job(1, tx), Job(2, tx)], rx) }
+fn c() -> Int { let #(tx, rx) = open() boxes([Box(Some(tx)), Box(None)], rx) }
+fn d() -> Int { let #(tx, rx) = open() let f = fn() { let _ = channel.try_send(tx, 1) Nil } calls([f, f], rx) }
+fn e() -> Int { let #(tx, rx) = open() links(Link(tx, Link(tx, End)), rx) }
+
+@native_only pub fn main() -> Nil {
+  io.println_int(a())
+  io.println_int(b())
+  io.println_int(c())
+  io.println_int(d())
+  io.println_int(e())
+  let r = task.scope(fn(s) {
+    let h = task.start(s, fn() { let #(tx, rx) = open() waits([tx, tx, tx, tx], rx, 0) })
+    task.await(h)
+  })
+  assert r == Ok(4)
+  io.println("ok")
+}
+''')
+        self.compare('3\n2\n1\n2\n2\nok\n')
+
 
 if __name__ == '__main__':
     FLINT = Path(sys.argv.pop(1)).resolve()

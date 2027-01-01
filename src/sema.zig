@@ -327,7 +327,11 @@ const Body = struct {
                 return b.find(name) orelse b.c.d.fail(loc, "unknown variable '{s}'", .{name});
             },
             .call => |x| {
-                if (x.failure_result) |result| {
+                if (x.intrinsic_result) |result| {
+                    if (eq(x.name, "dict_get$")) {
+                        const vs = try b.arguments(loc, x.name, x.args, &.{ try b.c.node(.{ .unknown = loc }), try b.c.node(.{ .unknown = loc }), m.string });
+                        return b.emit(loc, try b.c.typeRef(result), .{ .call = .{ .target = .{ .foreign = "fl_dict_get_borrow" }, .args = vs } });
+                    }
                     const vs = try b.arguments(loc, x.name, x.args, &.{ m.string, m.string, m.string });
                     const target: Str = if (eq(x.name, "panic$")) "fl_panic" else "fl_assert_fail";
                     return b.emit(loc, try b.c.typeRef(result), .{ .call = .{ .target = .{ .foreign = target }, .args = vs } });
@@ -1010,7 +1014,7 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // Every fl_<word>_ prefix that a runtime object or generated adapter
     // defines. The test below checks this list against the C sources.
     var runtime = false;
-    inline for (m.runtime_modules ++ .{ "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "exit", "external", "field", "float", "frame", "group", "host", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "sup", "take", "task", "to", "valid", "writer" }) |reserved| {
+    inline for (m.runtime_modules ++ .{ "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "dict", "exit", "external", "field", "float", "frame", "group", "host", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "sup", "take", "task", "to", "valid", "writer" }) |reserved| {
         if (eq(mod, reserved)) runtime = true;
     }
     // Reserve the leading 0 for hex paths and the first underscore for the

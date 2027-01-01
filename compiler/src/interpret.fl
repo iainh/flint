@@ -379,11 +379,8 @@ fn collections(name: String, xs: List(Value)) -> Result(Value, Failure) {
     }
     "equal$", [a, b, _] -> Ok(boolean(equal([#(a, b)])))
     "hash$", [a, _] -> Ok(I(hash(a)))
-    "flint/dict.champ_slot", [I(h), I(shift)] -> {
-      let n = int.bitwise_and(int.bitwise_shift_right(h, shift), 15)
-      let i = n % 2 * 8 + n / 2 % 2 * 4 + n / 4 % 2 * 2 + n / 8
-      Ok(I(int.bitwise_shift_left(1, i)))
-    }
+    "dict_get$", [Box(0, [root]), key, _] -> Ok(wrapped(trie_get(root, key, hash(key), 0), fn(v) { v }))
+    "flint/dict.champ_slot", [I(h), I(shift)] -> Ok(I(champ_slot(h, shift)))
     "flint/dict.champ_at", [Branch(nodes, _), I(slot)] -> Ok(result.unwrap(dict.get(nodes, slot), Box(0, [])))
     "flint/dict.champ_put", [node, I(slot), child] -> {
       let #(nodes, mask) = case node { Branch(d, m) -> #(d, m) _ -> #(dict.new(), 0) }
@@ -409,6 +406,22 @@ fn selected(items: Value, mask: Int, acc: List(Value)) -> List(Value) {
     0, _ -> acc
     _, Box(1, [x, rest]) -> selected(rest, mask / 2, case mask % 2 { 0 -> acc _ -> [x, ..acc] })
     _, _ -> acc
+  }
+}
+
+fn champ_slot(h: Int, shift: Int) -> Int {
+  let n = int.bitwise_and(int.bitwise_shift_right(h, shift), 15)
+  let i = n % 2 * 8 + n / 2 % 2 * 4 + n / 4 % 2 * 2 + n / 8
+  int.bitwise_shift_left(1, i)
+}
+
+fn trie_get(node: Value, key: Value, h: Int, shift: Int) -> Result(Value, Nil) {
+  case node {
+    Branch(nodes, _) -> case dict.get(nodes, champ_slot(h, shift)) {
+      Ok(child) -> trie_get(child, key, h, shift + 4)
+      Error(_) -> Error(Nil)
+    }
+    _ -> lookup(node, key)
   }
 }
 

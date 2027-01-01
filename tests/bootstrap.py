@@ -703,6 +703,36 @@ pub fn main() {
                 self.build(compiler, project, 'probe', cases)
         self.assertEqual(self.invoke(project, FLINT, 'interpret', stdin=cases[0][0]).stdout, cases[0][2])
 
+    def test_length_ownership(self):
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/array
+import flint/bytes
+import flint/io
+import flint/string
+type Packet { Packet(text: String, raw: bytes.Bytes, items: Array(String)) }
+fn inspect(p: Packet) {
+  let n = string.byte_length(p.text) + bytes.length(p.raw) + array.length(p.items)
+  io.println_int(n)
+  io.println(p.text)
+  let assert Ok(last) = array.get(p.items, 1)
+  io.println(last)
+  io.println_int(bytes.get_or(p.raw, n % 4, -1))
+  // Evaluating the fallback consumes the packet before the byte read.
+  io.println_int(bytes.get_or(p.raw, 3, bytes.length(p.raw)))
+}
+pub fn main() {
+  let assert Ok(line) = io.read_line()
+  let raw = bytes.from_string(line <> "!")
+  io.println_int(bytes.length(raw))
+  inspect(Packet(line, raw, array.new(2, line <> "?")))
+}
+''')
+        for command in ((FLINT, 'build'), (FLINT, 'build', '--release'), (FRONT, '--build')):
+            with self.subTest(command=command):
+                self.invoke(project, *command)
+                p = self.invoke(project, 'build/probe', stdin='πx\n'.encode())
+                self.assertEqual(p.stdout, '4\n9\nπx\nπx?\n128\n33\n'.encode())
+
     def test_line_ownership_and_byte_reads(self):
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/io
@@ -801,6 +831,21 @@ pub fn main() { Nil }''')
             with self.subTest(compiler=compiler):
                 self.build(compiler, project, 'probe', [(b'', 0, b'', b'onetwo\n')])
         self.assertEqual(self.invoke(project, FLINT, 'interpret').stderr, b'onetwo\n')
+        self.invoke(project, FLINT, 'build', '--release')
+        self.assertEqual(self.invoke(project, project / 'build/probe').stderr, b'onetwo\n')
+
+    def test_truncate_overflow(self):
+        project = self.project()
+        # Even an unused conversion must trap. The upper endpoint rounds
+        # to 2^63, and unordered comparisons must reject NaN too.
+        for value in ('9223372036854775808.0', '1.0e308 *. 2.0 -. 1.0e308 *. 2.0'):
+            (project / 'src/main.fl').write_text(
+                'import flint/float\npub fn main() { float.truncate(' + value + ') Nil }\n')
+            for compiler in (FLINT, FRONT):
+                with self.subTest(compiler=compiler, value=value):
+                    self.invoke(project, compiler, 'build', '--release')
+                    p = self.invoke(project, project / 'build/probe', status=70)
+                    self.assertEqual(p.stderr, b'float.truncate:0:0: integer overflow\n')
 
     def test_collection_equality(self):
         project = self.project()
@@ -823,6 +868,20 @@ pub fn main() -> Nil {
   assert dict.delete(mixed, z) == b
   assert dict.delete(mixed, x) == dict.from_list([#(z, 3), #(y, 2)])
   assert dict.get(mixed, x) == Ok(1)
+  assert dict.get(mixed, y) == Ok(2)
+  // A key and its value can own separate references to the same list.
+  // Edit a shared branch, then consume the new branch in a replacement.
+  let key = [7, 8]
+  let original = dict.from_list([#(key, key), #([2], [3])])
+  let edited = original |> dict.insert([4], [5]) |> dict.insert([2], [6])
+  assert dict.get(original, [2]) == Ok([3])
+  assert dict.get(edited, [2]) == Ok([6])
+  assert dict.get(edited, [7, 8]) == Ok([7, 8])
+  let deep = dict.from_list([#(1, [4]), #(257, [5, 6]), #(2, [7])])
+  assert dict.get(deep, 513) == Error(Nil)
+  let escaped = dict.get(deep, 257)
+  assert escaped == Ok([5, 6])
+  assert dict.get(dict.from_list([#(0.0, 1), #(1.0, 9)]), -0.0) == Ok(1)
   let left: Members(#(Int, Int)) = set.new() |> set.insert(x) |> set.insert(y)
   let right: set.Set(#(Int, Int)) = set.new() |> set.insert(y) |> set.insert(x)
   assert left == right
@@ -842,7 +901,7 @@ pub fn main() -> Nil {
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):
                 self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
-        self.invoke(project, FLINT, 'interpret')
+                self.invoke(project, compiler, 'interpret')
 
     def test_dictionary_operations(self):
         project = self.project()

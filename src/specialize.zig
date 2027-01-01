@@ -2743,6 +2743,16 @@ const Instance = struct {
                 const sig = try c.substitute(use.sig, &inst.sub, true);
                 if (use.target) |target| {
                     const path = c.mods[target.mod].path;
+                    if (eq(path, "<flint/dict>") and eq(target.decl.name, "get")) {
+                        const dict = try inst.expr(c, x.args[0]);
+                        const key = try inst.expr(c, x.args[1]);
+                        const layout = try c.node(loc, .{ .string = try schema(c, sig.args[1], inst.sourceLoc(loc)) });
+                        return c.node(loc, .{ .call = .{
+                            .name = "dict_get$",
+                            .args = try c.a.dupe(Expr, &.{ dict, key, layout }),
+                            .intrinsic_result = try c.ref(loc, sig.result()),
+                        } });
+                    }
                     if (eq(path, "<flint/string>") and eq(target.decl.name, "append")) {
                         const args = try c.a.alloc(Expr, x.args.len);
                         for (x.args, args) |arg, *out| out.* = try inst.expr(c, arg);
@@ -2787,7 +2797,7 @@ const Instance = struct {
                     args[1] = if (x.args.len == 2) try inst.expr(c, x.args[1]) else try c.node(loc, .{ .string = "" });
                     args[2] = try c.node(loc, .{ .string = try fmt(c.a, "{s}:{d}", .{ loc.path, loc.line }) });
                     if (echo) args[3] = try c.node(loc, .{ .string = try schema(c, sig, null) });
-                    return c.node(loc, .{ .call = .{ .name = x.name, .args = args, .failure_result = if (echo) null else try c.ref(loc, sig) } });
+                    return c.node(loc, .{ .call = .{ .name = x.name, .args = args, .intrinsic_result = if (echo) null else try c.ref(loc, sig) } });
                 }
                 const constant = use.target != null and use.target.?.decl.constant;
                 const args = try c.a.alloc(Expr, x.args.len + @as(usize, @intFromBool(use.local or constant)));

@@ -11,27 +11,48 @@ const invalid = error.InvalidIR;
 // Only these runtime entry points observe all their arguments. A source
 // @borrow promise alone doesn't change a compiled function's calling ABI.
 const eq_read = "fl_str_eq_borrow";
+const dict_read = "fl_dict_get_borrow";
 const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
 const word_read = "fl_bytes_skip_ascii_word_borrow";
+const length_read = "fl_length";
+const array_length_read = "fl_array_length_borrow";
 const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar" };
 
+fn observes(target: m.Target) bool {
+    if (target != .foreign) return false;
+    for ([_]m.Str{ eq_read, dict_read, prefix_read, byte_read, word_read, length_read, array_length_read }) |name| {
+        if (std.mem.eql(u8, target.foreign, name)) return true;
+    }
+    return false;
+}
+
+fn forwardingTarget(f: m.Function) ?m.Target {
+    const b = f.blocks[0];
+    if (b.insts.len != 1 or b.term != .ret or b.term.ret != b.insts[0].out or b.insts[0].op != .call) return null;
+    const call = b.insts[0].op.call;
+    return if (std.mem.eql(V, call.args, b.params)) call.target else null;
+}
+
 fn readTarget(p: m.Program, target: m.Target) ?m.Str {
+    if (target == .foreign and std.mem.eql(u8, target.foreign, dict_read)) return dict_read;
     if (target == .builtin and target.builtin == .str_eq) return eq_read;
     if (target == .foreign and std.mem.eql(u8, target.foreign, "fl_string_starts_with")) return prefix_read;
     if (target == .foreign) inline for (array_reads) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return name ++ "_borrow";
     };
     if (target != .function) return null;
-    // Look through the compiler-supplied byte reader thunks. Their symbols
-    // alone wouldn't prove that the argument order and body are unchanged.
-    const f = p.functions[target.function];
-    const b = f.blocks[0];
-    if (b.insts.len != 1 or b.term != .ret or b.term.ret != b.insts[0].out or b.insts[0].op != .call) return null;
-    const call = b.insts[0].op.call;
-    if (call.target != .foreign or !std.mem.eql(V, call.args, b.params)) return null;
-    if (std.mem.eql(u8, call.target.foreign, "fl_bytes_get_or")) return byte_read;
-    if (std.mem.eql(u8, call.target.foreign, "fl_bytes_skip_ascii_word")) return word_read;
+    // Array.length has one extra wrapper around its runtime adapter.
+    // Prove that each layer forwards its parameters and result unchanged.
+    var callee = forwardingTarget(p.functions[target.function]) orelse return null;
+    if (callee == .function) callee = forwardingTarget(p.functions[callee.function]) orelse return null;
+    if (callee != .foreign) return null;
+    const name = callee.foreign;
+    if (std.mem.eql(u8, name, "fl_string_starts_with")) return prefix_read;
+    if (std.mem.eql(u8, name, "fl_string_byte_length") or std.mem.eql(u8, name, "fl_bytes_length")) return length_read;
+    if (std.mem.eql(u8, name, "fl_array_length")) return array_length_read;
+    if (std.mem.eql(u8, name, "fl_bytes_get_or")) return byte_read;
+    if (std.mem.eql(u8, name, "fl_bytes_skip_ascii_word")) return word_read;
     return null;
 }
 
@@ -308,6 +329,20 @@ const Check = struct {
                 // entry signature describes both sides of the word adapter.
                 .foreign => |name| {
                     const inspect = std.mem.eql(u8, name, "fl_inspect");
+                    if (std.mem.eql(u8, name, dict_read)) {
+                        if (x.args.len != 3) return invalid;
+                        const dict = c.p.types[try c.use(x.args[0], false)];
+                        if (!std.mem.startsWith(u8, dict.name, "0closures.Dict") or dict.variants.len != 1 or dict.variants[0].len != 1) return invalid;
+                        const trie = c.p.types[dict.variants[0][0]];
+                        if (trie.variants.len != 3 or trie.variants[2].len != 4) return invalid;
+                        const entry = trie.variants[2];
+                        const result = c.p.types[ty];
+                        if (!std.mem.eql(u8, result.name, "Result") or result.variants.len != 2 or
+                            !std.mem.eql(Ty, result.variants[0], &.{entry[2]}) or !std.mem.eql(Ty, result.variants[1], &.{m.nil})) return invalid;
+                        try c.expect(x.args[1], entry[1], false);
+                        try c.expect(x.args[2], m.string, false);
+                        return;
+                    }
                     if (inspect or std.mem.eql(u8, name, "fl_hash")) {
                         if (ty != (if (inspect) m.string else m.int) or x.args.len != 2) return invalid;
                         _ = try c.use(x.args[0], true);
@@ -357,6 +392,16 @@ const Check = struct {
                     if (std.mem.eql(u8, name, eq_read) or std.mem.eql(u8, name, prefix_read)) {
                         if (c.p.stage != .owned or x.args.len != 2 or ty != m.boolean) return invalid;
                         for (x.args) |v| try c.expect(v, m.string, false);
+                        return;
+                    }
+                    const array_length = std.mem.eql(u8, name, array_length_read);
+                    if (array_length or std.mem.eql(u8, name, length_read)) {
+                        if (c.p.stage != .owned or x.args.len != 1 or ty != m.int) return invalid;
+                        const input = try c.use(x.args[0], false);
+                        const type_name = c.p.types[input].name;
+                        if (array_length) {
+                            if (!std.mem.startsWith(u8, type_name, "0closures.Array")) return invalid;
+                        } else if (input != m.string and !std.mem.eql(u8, type_name, "flint/bytes.Bytes")) return invalid;
                         return;
                     }
                     inline for (array_reads, 0..) |read, kind| {
@@ -631,6 +676,9 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
 // See Ullrich and de Moura (doi:10.1145/3412932.3412935) and Lorenzen and
 // Leijen (doi:10.1145/3547634). Unlike local Owned loans, these can follow
 // a match across guards. Never change the verified graph or move a load.
+// Don't extend a loan across a tail loop: holding the list until the loop
+// returns keeps dead cells alive, which Perceus avoids
+// (doi:10.1145/3453483.3454032). bench/llvm-pipeline.md has the cost.
 pub fn observations(a: Allocator, f: m.Function, ids: []const usize) !struct { loans: Set, raw_lines: Set } {
     const incoming = try a.alloc(usize, f.blocks.len);
     @memset(incoming, 0);
@@ -747,7 +795,7 @@ fn borrowFields(insts: []m.Inst) []m.Inst {
                     }
                 }
             },
-            .call => |call| if (call.target != .foreign or (!std.mem.eql(u8, call.target.foreign, eq_read) and !std.mem.eql(u8, call.target.foreign, prefix_read) and !std.mem.eql(u8, call.target.foreign, byte_read) and !std.mem.eql(u8, call.target.foreign, word_read))) {
+            .call => |call| if (!observes(call.target)) {
                 candidate = null;
             },
             .make => candidate = null,
