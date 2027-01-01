@@ -3,17 +3,17 @@
 #include "task_failure.h"
 #include <stdatomic.h>
 #include <stdlib.h>
-#include <string.h>
 
 enum { MAP_OK, MAP_ERROR, MAP_ABNORMAL };
+enum { UNSTARTED, ENTERED, COMPLETED, ABNORMAL };
 
 typedef struct {
     FlGroup *group;
     Word callback;
     Word (*invoke)(Word, Word);
-    int fallible, output_managed;
+    int fallible;
     Word *items;
-    unsigned char *owned;
+    unsigned char *state;
     size_t count, runners;
     atomic_size_t next;
     atomic_int failed;
@@ -38,10 +38,11 @@ static void run(void *ctx) {
             // rt.h: invoke consumes both arguments. Only this runner touches
             // the slot until join, even if cancellation races the call.
             Word value;
+            if (map->state) map->state[i] = ENTERED;
             if (fl_task_enter2(map->invoke, fl_copy(map->callback), map->items[i], &value) != FL_OK) {
                 // The callback consumed its input. A sibling's application
                 // error still wins if it already stopped the group.
-                if (map->owned) map->owned[i] = 0;
+                if (map->state) map->state[i] = ABNORMAL;
                 int expected = MAP_OK;
                 if (!fl_group_cancelled(map->group) &&
                     atomic_compare_exchange_strong(&map->failed, &expected, MAP_ABNORMAL))
@@ -52,7 +53,9 @@ static void run(void *ctx) {
             if (map->fallible) {
                 Word result = value;
                 if (fl_tag(result) == 1) {
-                    if (map->owned) map->owned[i] = 0;
+                    // The error lives outside the output slots. No mapped
+                    // value remains here after we dispose of the wrapper.
+                    if (map->state) map->state[i] = ABNORMAL;
                     // DESIGN §17: only the winner retains the payload via
                     // fl_field (runtime.c). Losing errors die with the box.
                     int expected = MAP_OK;
@@ -67,15 +70,14 @@ static void run(void *ctx) {
                 value = fl_take_field(result, 0);
             }
             map->items[i] = value;
-            if (map->owned) map->owned[i] = map->output_managed;
+            if (map->state) map->state[i] = COMPLETED;
         }
     }
 }
 
 Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word, Word),
                      Word fallible, Word input_managed, Word output_managed, Word error_managed) {
-    Map map = {.callback = callback, .invoke = invoke, .fallible = fallible,
-               .output_managed = output_managed};
+    Map map = {.callback = callback, .invoke = invoke, .fallible = fallible};
     Word cause = FL_TASK_LAUNCH_FAILED, detail = limit, outer = 0;
     if (limit <= 0) {
         cause = FL_TASK_INVALID_CONCURRENCY;
@@ -101,9 +103,8 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
         // consumes its input without producing output. Track every slot
         // whenever either layout is managed.
         if (input_managed || output_managed) {
-            map.owned = malloc(map.count);
-            if (!map.owned) goto fail;
-            memset(map.owned, input_managed, map.count);
+            map.state = calloc(map.count, sizeof *map.state);
+            if (!map.state) goto fail;
         }
         map.group = fl_group_new();
         if (!map.group) goto fail;
@@ -128,17 +129,21 @@ Word fl_task_map_run(Word items, Word callback, Word limit, Word (*invoke)(Word,
     }
     while (map.count)
         items = fl_make(1, 2, 2 | output_managed, (Word[]){map.items[--map.count], items});
-    free(map.owned);
+    free(map.state);
     free(map.items);
     fl_drop(callback);
     return fl_make(0, 1, 1, &items);
 
 fail:
-    // Without flags, slots still have their original ownership status.
-    if (map.owned || input_managed)
-        for (size_t i = 0; i < map.count; i++)
-            if (!map.owned || map.owned[i]) fl_drop(map.items[i]);
-    free(map.owned);
+    // Allocation may have failed while collecting the original inputs.
+    if (map.state || input_managed) {
+        for (size_t i = 0; i < map.count; i++) {
+            int state = map.state ? map.state[i] : UNSTARTED;
+            if ((state == UNSTARTED && input_managed) || (state == COMPLETED && output_managed))
+                fl_drop(map.items[i]);
+        }
+    }
+    free(map.state);
     free(map.items);
     fl_drop(items);
     fl_drop(callback);
