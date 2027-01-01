@@ -41,9 +41,10 @@ pub fn help(command: String) -> String {
     "run" -> " [--release]" <> c_flags() <> diag <> " [-- args...]"
     "watch" -> " [--stdio] [--lib [--header]]" <> c_flags() <> diag
     "check" -> " [--lib]" <> c_flags() <> diag
+    "lint" -> " [--lib] [--fix] [--allow|--warn|--deny <rule or group>]..." <> c_flags() <> diag
     "editor" -> " [--lib]"
     "clean" | "interpret" | "core" | "owned" -> diag
-    "" -> "<command> [options]\n\n  new init fmt check build run clean watch editor lsp interpret core owned\n  --serial --parallel --tokens --tree --llvm\n\nUse 'front <command> --help' for usage or 'front --version' for the compiler version."
+    "" -> "<command> [options]\n\n  new init fmt check lint build run clean watch editor lsp interpret core owned\n  --serial --parallel --tokens --tree --llvm\n\nUse 'front <command> --help' for usage or 'front --version' for the compiler version."
     _ -> ""
   }
   "usage: flint " <> command <> args
@@ -76,7 +77,7 @@ pub fn options(command: String, flags: List(String)) -> Result(Options, Nil) {
     "build" -> ["--release", "--lib", "--header", "--timings", "--target", ..c]
     "watch" -> ["--stdio", "--lib", "--header", ..c]
     "editor" -> ["--lib"]
-    "check" -> ["--lib", ..c]
+    "check" | "lint" -> ["--lib", ..c]
     "run" -> ["--release", ..c]
     "fmt" -> ["--check", ..diag]
     "clean" | "interpret" | "core" | "owned" | "llvm" -> diag

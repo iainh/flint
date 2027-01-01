@@ -25,7 +25,8 @@ import syntax
 // Never reuse a typed result on the strength of a single file's contents.
 type Parsed { Parsed(String, Result(syntax.Module, String)) }
 type Input { Input(String, String) }
-type Base { Ready(List(Input), Bool, Bool, headers.Index, Dict(String, core.Fun), contracts.Snapshot, specialize.Cache) }
+// The last field keeps the active modules' checked Core for lint only.
+type Base { Ready(List(Input), Bool, Bool, headers.Index, Dict(String, core.Fun), contracts.Snapshot, specialize.Cache, List(core.Fun)) }
 type Work { Work(Int, String) }
 pub type Stats { Stats(Int, Bool, Int, Int, String) }
 type Previous { Previous(String, Result(Base, Nil), List(cimport.Site), String, List(bytes.Bytes)) }
@@ -103,6 +104,15 @@ pub fn checked_documents(cache: Cache) -> List(Document) {
       _ -> acc
     } }
   }) }
+}
+
+// The checked Core and snapshot of the last successful check, for lint.
+pub fn checked_core(cache: Cache) -> List(core.Fun) {
+  case cache { Cache(_, Ok(Ready(_, _, _, _, fs, _, _, edits)), _, _, _) -> list.append(edits, dict.values(fs)) _ -> [] }
+}
+
+pub fn sources(cache: Cache) -> List(source.Source) {
+  case cache { Cache(_, _, files, _, _) -> files }
 }
 
 pub fn documents(cache: Cache) -> List(Document) {
@@ -238,7 +248,7 @@ pub fn declarations(cache: Cache, docs: List(Document), stdlib: List(syntax.Modu
     }
     case base {
       Error(_) -> build()
-      Ok(Ready(inputs, _, _, index, fs, _, _)) -> {
+      Ok(Ready(inputs, _, _, index, fs, _, _, _)) -> {
         let stable = list.fold(inputs, dict.new(), fn(acc, i) { case i { Input(name, text) -> dict.insert(acc, name, text) } })
         let edits = list.fold(docs, [], fn(acc, d) { case d { Document(_, text, m) -> case m {
           syntax.Module(name, _, _, _, _) -> case dict.get(stable, name) {
@@ -261,7 +271,7 @@ pub fn declarations(cache: Cache, docs: List(Document), stdlib: List(syntax.Modu
 fn reusable(old: Result(Base, Nil), inputs: List(Input), library: Bool, permits: Bool) -> Result(Base, String) {
   case old {
     Error(_) -> Error("cold dependency base")
-    Ok(base) -> case base { Ready(previous, lib, tasks, _, _, _, _) -> case lib == library {
+    Ok(base) -> case base { Ready(previous, lib, tasks, _, _, _, _, _) -> case lib == library {
       False -> Error("library mode changed")
       True -> case permits == tasks {
         False -> Error("task permissions changed")
@@ -291,7 +301,7 @@ fn additions(inputs: List(Input), clean: List(syntax.Module), previous: List(Inp
 
 fn promote(old: Result(Base, Nil), inputs: List(Input), clean: List(syntax.Module), library: Bool, permits: Bool) -> Result(List(syntax.Module), Nil) {
   case old {
-    Ok(Ready(previous, lib, tasks, _, _, _, _)) -> case lib == library {
+    Ok(Ready(previous, lib, tasks, _, _, _, _, _)) -> case lib == library {
       True -> case permits == tasks { True -> additions(inputs, clean, previous, []) False -> Error(Nil) }
       False -> Error(Nil)
     }
@@ -304,11 +314,11 @@ fn prepare(reuse: Result(Base, String), old: Result(Base, Nil), extra: Result(Li
     Ok(base) -> Ok(base)
     Error(_) -> case extra {
       Ok(ms) -> case old {
-        Ok(Ready(_, _, _, index, fs, solved, memo)) -> {
+        Ok(Ready(_, _, _, index, fs, solved, memo, _)) -> {
           use extended <- result.try(headers.extend(index, ms))
           use generic <- result.try(check.bodies(extended, ms, fs, False))
           use next <- result.try(contracts.extend(solved, ms, library))
-          case generic { check.Solved(current, all) -> Ok(Ready(inputs, library, permits, current, all, next, memo)) }
+          case generic { check.Solved(current, all) -> Ok(Ready(inputs, library, permits, current, all, next, memo, [])) }
         }
         _ -> Error("missing dependency base")
       }
@@ -316,7 +326,7 @@ fn prepare(reuse: Result(Base, String), old: Result(Base, Nil), extra: Result(Li
         use index <- result.try(headers.build(stable))
         use generic <- result.try(check.bodies(index, stable, dict.new(), False))
         use solved <- result.try(contracts.extend(contracts.empty(permits), stable, library))
-        case generic { check.Solved(current, fs) -> Ok(Ready(inputs, library, permits, current, fs, solved, specialize.Empty)) }
+        case generic { check.Solved(current, fs) -> Ok(Ready(inputs, library, permits, current, fs, solved, specialize.Empty, [])) }
       }
     }
   }
@@ -358,7 +368,7 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
           let attempted = case extra { Ok(ms) -> count(ms) _ -> count(clean) }
           finish(old, spare, Error(e), Work(attempted, "dependency base rebuild failed"))
         })
-        case base { Ready(_, _, _, index, fs, solved, memo) -> {
+        case base { Ready(_, _, _, index, fs, solved, memo, _) -> {
           // Even an invalid first edit can establish a valid dependency base.
           let invalid = fn(e) { finish(Ok(base), backup, Error(e), work) }
           use extended <- phase(headers.extend(index, changed), invalid)
@@ -374,7 +384,7 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
           }, invalid)
           case specialize.inspect(modules, clean, fs, edits, table, extended, library, memo) {
             Error(e) -> invalid(e)
-            Ok(next) -> finish(Ok(Ready(inputs, library, permits, index, fs, solved, next)), backup, Ok(Nil), work)
+            Ok(next) -> finish(Ok(Ready(inputs, library, permits, index, fs, solved, next, edits)), backup, Ok(Nil), work)
           }
         } }
       } }

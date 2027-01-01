@@ -113,7 +113,46 @@ type Section { Section(Int, Bool, Library) }
 type Draft { Draft(String, Bool, List(Section)) }
 
 pub fn manifest(text: String) -> Result(Manifest, String) {
-  parse(string.split(text, "\n"), 1, Draft("", False, []))
+  use split <- result.try(split_lint(string.split(text, "\n"), 1, False, False, [], []))
+  let #(lines, _) = split
+  parse(lines, 1, Draft("", False, []))
+}
+
+/// [lint] keys and values with their lines. Only `front lint` interprets
+/// them; the project manifest keeps a blank line in their place.
+pub fn lint_settings(text: String) -> Result(List(#(Int, String, String)), String) {
+  use split <- result.try(split_lint(string.split(text, "\n"), 1, False, False, [], []))
+  let #(_, settings) = split
+  Ok(settings)
+}
+
+fn split_lint(lines: List(String), n: Int, inside: Bool, seen: Bool, kept: List(String), settings: List(#(Int, String, String))) -> Result(#(List(String), List(#(Int, String, String))), String) {
+  case lines {
+    [] -> Ok(#(list.reverse(kept), list.reverse(settings)))
+    [raw, ..rest] -> {
+      let line = trim(raw, True)
+      case at(line, 0) {
+        -1 | 35 -> split_lint(rest, n + 1, inside, seen, [raw, ..kept], settings)
+        91 -> case string.starts_with(line, "[lint]") && finished(line, 6) {
+          True -> case seen {
+            True -> Error(issue(n, "duplicate [lint]"))
+            False -> split_lint(rest, n + 1, True, True, ["", ..kept], settings)
+          }
+          False -> split_lint(rest, n + 1, False, seen, [raw, ..kept], settings)
+        }
+        _ -> case inside {
+          False -> split_lint(rest, n + 1, False, seen, [raw, ..kept], settings)
+          True -> case string.find(line, "=") {
+            Error(_) -> Error(issue(n, "expected key = \"value\""))
+            Ok(eq) -> case scalar(part(line, skip(line, eq + 1, False), string.byte_length(line))) {
+              Error(message) -> Error(issue(n, message))
+              Ok(value) -> split_lint(rest, n + 1, True, seen, ["", ..kept], [#(n, trim(part(line, 0, eq), False), value), ..settings])
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 fn issue(line: Int, message: String) -> String {

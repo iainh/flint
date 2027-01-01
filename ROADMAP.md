@@ -437,9 +437,9 @@ Use [Gleam’s conventions](https://gleam.run/documentation/conventions-patterns
 
 ### 1. Collect diagnostics without building an executable
 
-- [ ] Add `flint lint` and `flint lint --lib` to the [CLI](src/main.zig). Reuse [check-only compilation](src/compiler.zig) for project discovery, import resolution and type checking. Implement `front --lint` for projects the [self-hosted checker](compiler/src/check.fl) supports. Report findings only in project sources, once per source occurrence, regardless of how many callers or specializations use a function. Don’t link or publish build outputs.
-- [ ] Run syntax rules on source declarations. Collect resolved call targets, inferred types and pattern coverage during checking, before lowering loses the distinction between a discarded expression and a binding. Preserve source ranges through pipes and `use`. Skip rules that lack reliable facts after an error. Compare fresh and cached checks.
-- [ ] Give each rule a stable ID, group, default level and explanation. Report the file, range, level, ID, reason and suggested action. Sort by path, source position and ID. Return success for warnings alone and failure for denied findings, invalid configuration or compiler errors. Keep ordinary check and build behaviour unchanged.
+- [x] Add `flint lint` and `flint lint --lib` to the [CLI](src/main.zig). Reuse [check-only compilation](src/compiler.zig) for project discovery, import resolution and type checking. Implement `front --lint` for projects the [self-hosted checker](compiler/src/check.fl) supports. Report findings only in project sources, once per source occurrence, regardless of how many callers or specializations use a function. Don’t link or publish build outputs.
+- [x] Run syntax rules on source declarations. Collect resolved call targets, inferred types and pattern coverage during checking, before lowering loses the distinction between a discarded expression and a binding. Preserve source ranges through pipes and `use`. Skip rules that lack reliable facts after an error. Compare fresh and cached checks.
+- [x] Give each rule a stable ID, group, default level and explanation. Report the file, range, level, ID, reason and suggested action. Sort by path, source position and ID. Return success for warnings alone and failure for denied findings, invalid configuration or compiler errors. Keep ordinary check and build behaviour unchanged.
 
 ### 2. Start with mistakes the checker can identify precisely
 
@@ -452,13 +452,13 @@ Use [Gleam’s conventions](https://gleam.run/documentation/conventions-patterns
 | `missing_annotation` | Allow | Missing parameter or return types on module functions, including inferred public interfaces | Anonymous functions and signatures the compiler already rejects |
 | `unqualified_value_import` | Allow | Selective imports of functions or constants | Types, constructors and module aliases |
 
-- [ ] Test each rule with a triggering example and a similar valid program. Cover shadowing, renamed imports, nested blocks, callback returns and pipelines. For `wildcard_variant`, add a constructor after replacing `_` with an explicit arm and verify the compiler reports the missing case.
+- [x] Test each rule with a triggering example and a similar valid program. Cover shadowing, renamed imports, nested blocks, callback returns and pipelines. For `wildcard_variant`, add a constructor after replacing `_` with an explicit arm and verify the compiler reports the missing case.
 - [ ] Evaluate library panics, check-then-assert, redundant matches and naming conventions separately. Document exceptions before enabling a rule. Require allocation or runtime measurements before recommending a performance rewrite. Don’t infer that a callback is pure or that the runtime can reuse a collection from syntax alone.
 
 ### 3. Make lint policy reproducible locally and in CI
 
-- [ ] Support `allow`, `warn` and `deny` for groups and rule IDs in `[lint]` in `flint.toml`. Apply defaults, manifest groups, manifest rules and then command-line overrides in order. Reject unknown names and levels with their location. Document each rule with a `.fl` example, a correction and a reason to allow it.
-- [ ] Test `flint lint --warn pedantic` with the opt-in rules above. Make `flint lint --deny warnings` fail on every enabled warning without enabling allowed rules. Run both commands against the same fixture and check output, exit status and unchanged source files.
+- [x] Support `allow`, `warn` and `deny` for groups and rule IDs in `[lint]` in `flint.toml`. Apply defaults, manifest groups, manifest rules and then command-line overrides in order. Reject unknown names and levels with their location. Document each rule with a `.fl` example, a correction and a reason to allow it.
+- [x] Test `flint lint --warn pedantic` with the opt-in rules above. Make `flint lint --deny warnings` fail on every enabled warning without enabling allowed rules. Run both commands against the same fixture and check output, exit status and unchanged source files.
 
 ### 4. Share findings and safe fixes with editors
 
@@ -467,7 +467,7 @@ Use [Gleam’s conventions](https://gleam.run/documentation/conventions-patterns
 
 ### 5. Validate defaults on real Flint code
 
-- [ ] Run shared fixtures through Zig and the [bootstrap stages](tests/bootstrap.py). Compare IDs, levels, ranges, exit status and fixed sources on supported projects. Test native-only boundaries separately, including `flint lint --lib` on [clock](examples/clock). List unsupported cases explicitly.
+- [x] Run shared fixtures through Zig and the [bootstrap stages](tests/bootstrap.py). Compare IDs, levels, ranges, exit status and fixed sources on supported projects. Test native-only boundaries separately, including `flint lint --lib` on [clock](examples/clock). List unsupported cases explicitly.
 - [ ] Lint the self-hosted compiler, standard library and examples. Report findings by rule, review false positives and narrow noisy rules or keep them opt-in. Compare cold lint time with `flint check` and measure warm edit latency and peak memory on the [editor workloads](bench/editor.md). Publish the results before making warnings a CI gate.
 
 ## 0.22.0 · Run Flint natively on Windows 10 and 11

@@ -166,10 +166,8 @@ const Fixes = struct {
 
     fn imports(q: *Fixes) !void {
         const ts = q.file.tokens.items;
-        var used: std.StringHashMapUnmanaged(void) = .empty;
         outer: for (ts, 0..) |t, i| {
             if (i + 2 >= ts.len or !eq(ts[i + 1].text, ".")) continue;
-            try used.put(q.a, t.text, {});
             const member = ts[i + 2];
             if (!q.selected(.{ .start = t.range.start, .end = member.range.end })) continue;
             for (q.file.mod.imports) |imp| if (eq(imp.qualifier() orelse continue, t.text)) continue :outer;
@@ -188,22 +186,20 @@ const Fixes = struct {
                 if (eq(item.label, member.text) and item.additionalTextEdits.len != 0 and std.mem.startsWith(u8, item.additionalTextEdits[0].newText, "import flint/")) try q.importModule(path);
             }
         }
-        for (q.file.mod.imports) |imp| {
-            if (imp.alias != null or imp.members.len != 0 or used.contains(basename(imp.name))) continue;
-            const i = q.token(imp.loc) orelse continue;
-            if (i == 0) continue;
-            const last = i + 2 * std.mem.count(u8, imp.name, "/");
-            if (last >= ts.len) continue;
-            var r = nav.Range{ .start = ts[i - 1].range.start, .end = ts[last].range.end };
-            if (r.start.line != r.end.line or !q.selected(r)) continue;
-            // Only consume a newline if it belongs to this import alone.
-            const start = ts[i - 1].start;
-            const end = ts[last].start + ts[last].text.len;
-            const tail = q.file.text[end..];
-            if (r.start.character == 0 and std.mem.startsWith(u8, std.mem.trimStart(u8, tail, " \t\r"), "\n")) {
-                r.end = .{ .line = r.end.line + 1, .character = 0 };
-            } else if (std.mem.find(u8, q.file.text[start..end], "//") != null) continue;
-            try q.add(try fmt(q.a, "Remove unused import {s}", .{imp.name}), r, "");
+        // `flint lint --fix` applies the same edits.
+        var lint = flint.lint.Collector{ .files = &.{.{ .path = q.file.mod.path, .text = q.file.text }} };
+        try lint.collectSyntax(q.a, &.{q.file.mod});
+        for (lint.syntax.items) |finding| {
+            const edit = finding.fix orelse continue;
+            if (finding.id != .unused_import) continue;
+            const start = flint.lint.utf16At(q.file.text, edit.start);
+            const end = flint.lint.utf16At(q.file.text, edit.end);
+            const r = nav.Range{ .start = .{ .line = start.line, .character = start.character }, .end = .{ .line = end.line, .character = end.character } };
+            if (!q.selected(r)) continue;
+            const name = for (q.file.mod.imports) |imp| {
+                if (imp.loc.line == finding.line) break imp.name;
+            } else continue;
+            try q.add(try fmt(q.a, "Remove unused import {s}", .{name}), r, edit.text);
         }
     }
 

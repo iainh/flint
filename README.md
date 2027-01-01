@@ -19,6 +19,8 @@ Expect `Hello, world!`. `flint check` checks the project without linking or writ
 
 Run `flint fmt` from the project root to format `.fl` files under `src/`. It keeps comments and string literals, uses two spaces per indentation level and prints each changed path. A syntax error stops the command before it writes any files. For CI, `flint fmt --check` lists files that need formatting and exits with status 1 without changing them. The compiler written in Flint supports `front --fmt` and `front --fmt --check`.
 
+Run `flint lint` to report likely mistakes that `flint check` accepts, such as a `Result` computed as a statement and then ignored. Warnings exit with status 0. Use `flint lint --deny warnings` in CI and `flint lint --fix` to remove unused imports. Configure levels in `[lint]` in `flint.toml`. See the [lint rules](LINT.md) for each rule, its correction and when to allow it. The compiler written in Flint supports `front lint`.
+
 `flint new` requires a new directory. In an existing directory, run `flint init` or pass a path to `flint init`. It preserves existing sources and refuses to replace `flint.toml`. If both `src/main.fl` and `src/api.fl` exist, choose `--bin` or `--lib` explicitly. Both commands take the project name from the directory unless you pass `--name`. They ignore `build/` and initialize Git unless already inside a repository. Use `--vcs none` to skip Git or `--vcs git` to request a repository explicitly.
 
 For a C library, run `flint new maths --lib`. In `maths`, run `flint check --lib` and `flint build --lib --header`. The sample exports `flint_add` in `build/maths.h`. See [calling Flint from C](#call-c-or-export-a-library).
