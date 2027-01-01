@@ -474,7 +474,152 @@ pub fn open(a: A, p: m.Program) !m.Program {
     // Open one level of the bodies as they are now, so recursion can't unroll.
     o.functions = try a.dupe(m.Function, functions);
     for (functions, o.state, 0..) |*f, s, id| if (s != .moved) try o.expand(f, id, true);
+    try spread(a, p.types, functions);
     return .{ .types = p.types, .functions = functions, .stage = p.stage };
+}
+
+// Pass the fields of a record instead of the record when a function only
+// takes it apart. Each iteration of a loop then builds nothing. This is
+// constructor specialization (Peyton Jones, Call-pattern Specialisation for
+// Haskell Programs, doi:10.1145/1291151.1291200) for a type with one shape,
+// so one worker serves every caller and nothing is copied. A caller that
+// holds a record reads its fields once, before the call. A whole-record use
+// keeps the box: GHC 9.12.2's SpecConstr.hs explains how reboxing loses.
+fn spread(a: A, types: []const m.Type, functions: []m.Function) !void {
+    const Plan = struct { fields: std.AutoArrayHashMapUnmanaged(u32, void) = .empty, ok: bool = false, fresh: bool = false };
+    const plans = try a.alloc([]Plan, functions.len);
+    const dispatcher = std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"});
+    for (functions, plans) |f, *plan| {
+        const params = f.blocks[0].params;
+        plan.* = try a.alloc(Plan, params.len);
+        // The scheduler calls a dispatcher through its code pointer.
+        const open_to_all = f.public or std.mem.startsWith(u8, f.symbol, dispatcher) or
+            (if (ir.forwardingTarget(f)) |t| t == .foreign else false);
+        for (params, plan.*) |v, *x| {
+            const variants = types[f.values[v]].variants;
+            x.* = .{ .ok = !open_to_all and variants.len == 1 and variants[0].len != 0 };
+        }
+    }
+    for (functions, 0..) |*f, id| {
+        const own = plans[id];
+        const params = f.blocks[0].params;
+        const made = try a.alloc(bool, f.values.len);
+        @memset(made, false);
+        for (f.blocks) |b| for (b.insts) |i| {
+            if (i.op == .make) made[i.out.?] = true;
+        };
+        for (f.blocks) |*b| {
+            for (b.insts) |i| {
+                if (i.op == .call and i.op.call.target == .function) {
+                    const target = i.op.call.target.function;
+                    for (i.op.call.args, plans[target], 0..) |v, *x, n| {
+                        if (made[v]) x.fresh = true;
+                        if (target != id) continue;
+                        // A loop that receives a record from elsewhere would
+                        // read fields that it may not need.
+                        if (v != params[n] and !made[v]) x.ok = false;
+                    }
+                }
+                var two: [2]V = undefined;
+                for (Pass.operands(i, &two), 0..) |v, n| {
+                    const at = std.mem.findScalar(V, params, v) orelse continue;
+                    if (i.op == .field) {
+                        try own[at].fields.put(a, i.op.field.index, {});
+                    } else if (i.op != .tag and !(i.op == .call and i.op.call.target == .function and i.op.call.target.function == id and n == at)) own[at].ok = false;
+                }
+            }
+            if (b.term == .ret) if (std.mem.findScalar(V, params, b.term.ret)) |at| {
+                own[at].ok = false;
+            };
+            var term = b.term;
+            for (Pass.edges(&term)) |maybe| if (maybe) |e| for (e.args) |v| if (std.mem.findScalar(V, params, v)) |at| {
+                own[at].ok = false;
+            };
+        }
+    }
+    // GHC's -fmax-worker-args default. More arguments only move to the stack.
+    const most = 10;
+    for (plans) |plan| {
+        var count = plan.len;
+        for (plan) |*x| {
+            x.ok = x.ok and x.fresh and count - 1 + x.fields.count() <= most;
+            if (x.ok) count = count - 1 + x.fields.count();
+        }
+    }
+    for (functions, 0..) |*f, id| {
+        var touched = false;
+        for (plans[id]) |x| touched = touched or x.ok;
+        for (f.blocks) |b| for (b.insts) |i| if (i.op == .call and i.op.call.target == .function) {
+            for (plans[i.op.call.target.function]) |x| touched = touched or x.ok;
+        };
+        if (!touched) continue;
+        var pass = Pass{ .a = a, .tmp = a, .types = types };
+        try pass.values.appendSlice(a, f.values);
+        try pass.blocks.appendSlice(a, f.blocks);
+        const old = f.blocks[0].params;
+        var params: List(V) = .empty;
+        const firsts = try a.alloc(usize, old.len);
+        for (old, plans[id], firsts) |v, x, *first| {
+            first.* = params.items.len;
+            if (!x.ok) {
+                try params.append(a, v);
+                continue;
+            }
+            for (x.fields.keys()) |n| try params.append(a, try pass.fresh(types[f.values[v]].variants[0][n]));
+        }
+        pass.blocks.items[0].params = params.items;
+        const names = try a.alloc(V, f.values.len);
+        for (names, 0..) |*v, n| v.* = @intCast(n);
+        for (f.blocks) |b| for (b.insts) |i| if (i.op == .field) {
+            const at = std.mem.findScalar(V, old, i.op.field.base) orelse continue;
+            if (plans[id][at].ok) names[i.out.?] = params.items[firsts[at] + plans[id][at].fields.getIndex(i.op.field.index).?];
+        };
+        for (pass.blocks.items) |*b| {
+            var insts: List(m.Inst) = .empty;
+            for (b.insts) |original| {
+                var i = original;
+                const mine = if (i.op == .field or i.op == .tag) std.mem.findScalar(V, old, if (i.op == .tag) i.op.tag else i.op.field.base) else null;
+                if (mine) |at| if (plans[id][at].ok) {
+                    if (i.op == .field) continue;
+                    i.op = .{ .constant = 0 };
+                };
+                if (i.op == .call and i.op.call.target == .function) {
+                    const plan = plans[i.op.call.target.function];
+                    var args: List(V) = .empty;
+                    for (i.op.call.args, plan) |v, x| {
+                        if (!x.ok) {
+                            try args.append(a, v);
+                            continue;
+                        }
+                        const at = std.mem.findScalar(V, old, v);
+                        for (x.fields.keys(), 0..) |n, k| {
+                            // Only this function's own loop forwards the
+                            // record that it no longer has.
+                            if (at != null and plans[id][at.?].ok) {
+                                try args.append(a, params.items[firsts[at.?] + k]);
+                                continue;
+                            }
+                            const out = try pass.fresh(types[f.values[v]].variants[0][n]);
+                            try insts.append(a, .{ .loc = i.loc, .out = out, .op = .{ .field = .{ .base = v, .tag = 0, .index = n } } });
+                            try args.append(a, out);
+                        }
+                    }
+                    i.op.call.args = args.items;
+                }
+                try insts.append(a, i);
+            }
+            b.insts = insts.items;
+        }
+        const all = try a.alloc(V, pass.values.items.len);
+        for (all, 0..) |*v, n| v.* = if (n < names.len) names[n] else @intCast(n);
+        for (pass.blocks.items) |*b| {
+            const insts = try a.dupe(m.Inst, b.insts);
+            for (insts) |*i| i.op = try rename(a, all, i.op);
+            b.insts = insts;
+            b.term = try Open.exit(a, all, b.term, null);
+        }
+        try pass.compact(f);
+    }
 }
 
 const Open = struct {

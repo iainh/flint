@@ -485,6 +485,94 @@ pub fn main() {
                     self.assertEqual(p.stdout, expected)
                     self.assertTrue(p.stderr.endswith(b': integer overflow\n'), p.stderr)
 
+    def test_recursive_state_passes_fields(self):
+        # A loop can take a record's fields as arguments. Each step still
+        # evaluates every field in order, a record used whole survives, and
+        # long loops run in bounded stack.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/int
+import flint/io
+import flint/list
+import flint/string
+type Stats { Stats(Int, Int) }
+type Scan { Scan(text: String, left: Int, seen: String) }
+type Outer { Outer(Stats, String) }
+type Wide { Wide(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, String) }
+fn loud(n: Int) { io.println_int(n) n }
+fn stats(n: Int, s: Stats) -> Int {
+  case s { Stats(a, b) -> case n { 0 -> a - b _ -> stats(n - 1, Stats(a + n, b + 3)) } }
+}
+fn swap(n: Int, s: Stats) -> Int {
+  case s { Stats(a, b) -> case n { 0 -> a * 10 + b _ -> swap(n - 1, Stats(b, a)) } }
+}
+fn order(n: Int, s: Stats) -> Int {
+  case s { Stats(a, _) -> case n { 0 -> a _ -> order(n - 1, Stats(loud(a + 1), loud(a * 10))) } }
+}
+fn scan(s: Scan) -> String {
+  case s {
+    Scan(_, 0, seen) -> seen
+    Scan("stop", _, _) -> "stopped"
+    Scan(text, left, seen) if left % 2 == 0 -> scan(Scan(text, left - 1, seen <> text))
+    Scan(text, left, _) -> scan(Scan(text, left - 1, text <> int.to_string(left)))
+  }
+}
+fn same(n: Int, s: Scan) -> Int {
+  case n {
+    0 -> string.byte_length(s.seen) + s.left
+    _ -> case n % 3 { 0 -> same(n - 1, s) _ -> same(n - 1, Scan(s.seen, s.left + 1, s.text)) }
+  }
+}
+fn saved(n: Int, s: Stats, all: List(Stats)) -> List(Stats) {
+  case s { Stats(a, b) -> case n { 0 -> all _ -> saved(n - 1, Stats(a + 1, b * 2), [s, ..all]) } }
+}
+fn nested(n: Int, o: Outer) -> String {
+  case o { Outer(Stats(a, b), t) -> case n {
+    0 -> t <> int.to_string(a) <> int.to_string(b)
+    _ -> nested(n - 1, Outer(Stats(b, a + 1), t <> "."))
+  } }
+}
+fn wide(n: Int, w: Wide) -> Int {
+  case w { Wide(a, b, c, d, e, f, g, h, i, j, k, s) -> case n {
+    0 -> a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9 + j * 10 + k * 11 + string.byte_length(s)
+    _ -> wide(n - 1, Wide(k, a, b, c, d, e, f, g, h, i, j, s))
+  } }
+}
+fn sum(n: Int, s: Stats) -> Int {
+  case s { Stats(a, b) -> case n { 0 -> a + b _ -> n + sum(n - 1, Stats(b, a)) } }
+}
+fn ignored(n: Int, s: Stats) -> Int {
+  case s { Stats(a, _) -> case n { 0 -> a _ -> ignored(n - 1, Stats(a, 9223372036854775807 + n)) } }
+}
+pub fn main() {
+  let start = Stats(11, 2)
+  let text = "a" <> "b"
+  let state = Scan(text, 5, "")
+  assert stats(1000000, start) == 500000500000 + 11 - 2 - 3000000
+  assert swap(1000001, start) == 31
+  assert swap(0, start) == 112
+  io.println_int(order(2, start))
+  assert scan(state) == "ab1"
+  assert scan(Scan(text, 2, "x")) == "ab1"
+  assert scan(Scan("st" <> "op", 9, text)) == "stopped"
+  assert scan(Scan("st" <> "op", 0, text)) == "ab"
+  assert same(1000000, Scan(text, 5, "xyz")) == 666667 + 5 + 3 - 1
+  assert state == Scan("ab", 5, "")
+  assert saved(3, start, []) == [Stats(13, 8), Stats(12, 4), start]
+  assert nested(3, Outer(start, text)) == "ab...313"
+  assert wide(12, Wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, text)) == wide(1, Wide(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, text))
+  assert wide(0, Wide(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, text)) == 25
+  assert sum(100, start) == 5050 + 13
+  io.println_int(ignored(1, start))
+}
+''')
+                for release in ((), ('--release',)):
+                    self.invoke(project, compiler, 'build', *release)
+                    p = self.invoke(project, project / 'build/probe', status=70)
+                    self.assertEqual(p.stdout, b'12\n110\n13\n120\n13\n')
+                    self.assertTrue(p.stderr.endswith(b': integer overflow\n'), p.stderr)
+
     def test_match_fallthrough_and_projected_fields(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):
