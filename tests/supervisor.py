@@ -489,6 +489,33 @@ fn wait_send(box: actor.Mailbox(String), msg: String) -> Result(Nil, actor.SendE
 ''')
         self.compare('ok\n')
 
+    def test_checked_tail_retries(self):
+        # An unbound name always rejects the request. Force enough retries
+        # to exhaust the stack if either case join unboxes the recursive call.
+        self.main.write_text(PRELUDE + '''
+fn retry(addr: actor.Address(Nil, Req, Int), left: Int) -> Int {
+  case left {
+    0 -> 42
+    _ -> case actor.call(to: addr, request: Gen, within: 5000) {
+      Error(actor.CallStopped) -> {
+        task.yield()
+        retry(addr, left - 1)
+      }
+      _ -> -1
+    }
+  }
+}
+@native_only pub fn main() -> Nil {
+  let addr = supervisor.address(supervisor.new_name("missing"))
+  let result = task.scope(fn(s) {
+    let child = task.start(s, fn() { retry(addr, 250000) })
+    task.await(child)
+  })
+  assert result == Ok(42)
+}
+''')
+        self.compare()
+
     def test_concurrent_calls_across_restarts(self):
         # Three callers race five OneForAll restarts. Every reply comes from
         # a generation no older than the caller's previous reply, and the

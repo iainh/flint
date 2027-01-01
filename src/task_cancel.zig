@@ -69,7 +69,22 @@ pub fn check(a: std.mem.Allocator, p: m.Program) !m.Program {
         try blocks.appendSlice(a, f.blocks);
         var values: std.ArrayList(m.Ty) = .empty;
         try values.appendSlice(a, f.values);
-        for (f.blocks, 0..) |b, original| {
+        // sema.match emits one-parameter joins after their arms. Carry the
+        // checked box through empty return joins so tail.isSelf can still
+        // see the recursive call. Other arms box their values on the edge.
+        var original = f.blocks.len;
+        while (original != 0) {
+            original -= 1;
+            const b = f.blocks[original];
+            const returned: ?m.Value = switch (b.term) {
+                .ret => |v| v,
+                .jump => |edge| if (values.items[f.blocks[edge.block].params[0]] == f.result) edge.args[0] else null,
+                else => null,
+            };
+            if (!entry and original != 0 and b.insts.len == 0 and b.params.len == 1 and returned == b.params[0]) {
+                values.items[b.params[0]] = f.result;
+                continue;
+            }
             var id = original;
             var insts: std.ArrayList(m.Inst) = .empty;
             var forward = false;
@@ -85,7 +100,7 @@ pub fn check(a: std.mem.Allocator, p: m.Program) !m.Program {
                 const status = checked[values.items[v]];
                 // Admission happens only at the runtime shim. Once entered,
                 // generated callees and parking primitives cannot refuse.
-                forward = k + 1 == b.insts.len and b.term == .ret and b.term.ret == v;
+                forward = k + 1 == b.insts.len and returned == v;
                 if (forward or entry) {
                     values.items[v] = status;
                     continue;
@@ -109,13 +124,13 @@ pub fn check(a: std.mem.Allocator, p: m.Program) !m.Program {
                 insts = .empty;
                 try insts.append(a, .{ .loc = loc, .out = v, .op = .{ .field = .{ .base = box, .tag = 0, .index = 0 } } });
             }
-            if (!entry and !forward and b.term == .ret) {
+            if (returned) |v| if (!entry and !forward) {
                 const ok: m.Value = @intCast(values.items.len);
                 try values.append(a, f.result);
-                const args = try a.dupe(m.Value, &.{b.term.ret});
+                const args = try a.dupe(m.Value, &.{v});
                 try insts.append(a, .{ .loc = b.loc, .out = ok, .op = .{ .make = .{ .tag = 0, .args = args } } });
-                blocks.items[id].term = .{ .ret = ok };
-            }
+                if (b.term == .ret) blocks.items[id].term.ret = ok else blocks.items[id].term.jump.args = try a.dupe(m.Value, &.{ok});
+            };
             blocks.items[id].insts = insts.items;
         }
         f.blocks = blocks.items;
