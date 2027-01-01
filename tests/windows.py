@@ -238,7 +238,8 @@ class Examples(unittest.TestCase):
             subprocess.run([*cc, '-o', 'build/check.exe'], cwd=project, check=True, timeout=120)
             subprocess.run([project / 'build/check.exe'], cwd=project, check=True, timeout=60)
             # FreeLibrary must really unload clock.dll along with the plugin.
-            subprocess.run([*cc, '-shared', '-Dmain=check_clock', '-o', 'build/check.dll'], cwd=project, check=True, timeout=120)
+            # A DLL exports only what it names, unlike an ELF shared object.
+            subprocess.run([*cc, '-shared', '-Dmain=check_clock', '-Wl,/EXPORT:check_clock', '-o', 'build/check.dll'], cwd=project, check=True, timeout=120)
             (project / 'load.c').write_text('''#include <assert.h>
 #include <windows.h>
 int main(void) {
