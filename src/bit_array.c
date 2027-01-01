@@ -275,11 +275,46 @@ Word fl_bit_array_read_int(Word input, Word size, Word flags) {
     return matched(input, n, number(b, n, flags), 0);
 }
 
+// IEEE 754 binary16 conversions in integer arithmetic. _Float16 casts call
+// compiler-rt helpers (__truncdfhf2, __extendhfsf2) that MSVC links lack.
+// Round once, to nearest even, directly from double as a cast does.
+static uint16_t half_from_double(double d) {
+    uint64_t x;
+    memcpy(&x, &d, sizeof x);
+    uint16_t sign = (uint16_t)(x >> 48) & 0x8000;
+    int exp = (int)(x >> 52) & 0x7ff;
+    uint64_t mant = x & ((UINT64_C(1) << 52) - 1);
+    if (exp == 0x7ff) return sign | 0x7c00 | (mant ? 0x200 | (uint16_t)(mant >> 42) : 0);
+    int e = exp - 1023 + 15;
+    if (e >= 31) return sign | 0x7c00;
+    uint64_t m = mant | (exp ? UINT64_C(1) << 52 : 0);
+    int shift = e > 0 ? 42 : 43 - e; // subnormal halves count units of 2^-24
+    if (shift > 53) return sign;     // below half the smallest subnormal
+    uint64_t q = m >> shift, rest = m & ((UINT64_C(1) << shift) - 1), tie = UINT64_C(1) << (shift - 1);
+    if (rest > tie || (rest == tie && (q & 1))) q++;
+    // A rounding carry moves into the exponent, up to infinity.
+    return sign | (uint16_t)(e > 0 ? ((uint64_t)(e - 1) << 10) + q : q);
+}
+
+static double double_from_half(uint16_t h) {
+    uint64_t sign = (uint64_t)(h & 0x8000) << 48, mant = h & 0x3ff, x;
+    int exp = (h >> 10) & 0x1f;
+    if (exp == 0) {
+        double d = (double)mant * 0x1p-24;
+        return sign ? -d : d;
+    }
+    if (exp == 31) x = sign | UINT64_C(0x7ff) << 52 | mant << 42 | (mant ? UINT64_C(1) << 51 : 0);
+    else x = sign | (uint64_t)(exp - 15 + 1023) << 52 | mant << 42;
+    double d;
+    memcpy(&d, &x, sizeof d);
+    return d;
+}
+
 Word fl_bit_array_push_float(Word acc, Word value, Word size, Word flags) {
     double d;
     memcpy(&d, &value, sizeof d);
     switch (width(size, flags)) {
-    case 16: { _Float16 h = (_Float16)d; memcpy(&value, &h, sizeof h); break; }
+    case 16: { uint16_t h = half_from_double(d); memcpy(&value, &h, sizeof h); break; }
     case 32: { float f = (float)d; memcpy(&value, &f, sizeof f); break; }
     case 64: break;
     default: fl_trap("bit_array", 0, 0, "invalid float size");
@@ -293,7 +328,7 @@ Word fl_bit_array_read_float(Word input, Word size, Word flags) {
     if ((n != 16 && n != 32 && n != 64) || n > b.len) return invalid(input);
     Word value = number(b, n, flags);
     double d;
-    if (n == 16) { _Float16 h; memcpy(&h, &value, sizeof h); d = h; }
+    if (n == 16) { uint16_t h; memcpy(&h, &value, sizeof h); d = double_from_half(h); }
     else if (n == 32) { float f; memcpy(&f, &value, sizeof f); d = f; }
     else memcpy(&d, &value, sizeof d);
     memcpy(&value, &d, sizeof d);
