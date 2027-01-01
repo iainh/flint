@@ -1,0 +1,71 @@
+import flint/actor as a
+import flint/array
+import flint/channel
+import flint/option.{Some}
+import flint/task
+
+fn edit(state: Array(Int), msg: #(Int, Int)) -> a.Next(Array(Int), Nil) {
+  let #(index, value) = msg
+  a.Continue(array.set_or_keep(state, index, value))
+}
+
+fn snapshot(state: Array(Int), request: Nil) -> a.CallNext(Array(Int), Array(Int), Nil) {
+  a.Reply(state, state)
+}
+
+fn step(addr: a.Address(#(Int, Int), Nil, Array(Int)), old: Array(Int), n: Int) -> Nil {
+  case n {
+    1001 -> Nil
+    _ -> {
+      let box = a.mailbox_of(addr)
+      // Slot 0 must detach from old. Slot 1 has the new buffer to itself.
+      assert a.send(box, #(0, n)) == Ok(Nil)
+      assert a.send(box, #(1, n)) == Ok(Nil)
+      let assert Ok(next) = a.call(addr, Nil, within: 5000)
+      assert array.get(old, 0) == Ok(n - 1)
+      assert array.get(old, 1) == Ok(n - 1)
+      assert array.get(next, 0) == Ok(n)
+      assert array.get(next, 1) == Ok(n)
+      step(addr, next, n + 1)
+    }
+  }
+}
+
+type Peer { Empty Linked(a.Mailbox(Peer)) }
+
+fn link(previous: Peer, peer: Peer) -> a.Next(Peer, Nil) { a.Continue(peer) }
+
+fn ready(peer: Peer, request: Nil) -> a.CallNext(Peer, Bool, Nil) {
+  case peer {
+    Empty -> a.Reply(peer, False)
+    Linked(_) -> a.Reply(peer, True)
+  }
+}
+
+@native_only pub fn main() -> Nil {
+  let assert Ok(Nil) = task.scope(fn(s) {
+    let assert Ok(addr) = a.server(array.new(1024, 0), on_message: edit, on_call: snapshot)
+      |> a.start_server(in: s)
+    let assert Ok(first) = a.call(addr, Nil, within: 5000)
+    step(addr, first, 1)
+  })
+
+  let assert Ok(#(done, stopped)) = channel.bounded(capacity: 2)
+  let assert Ok(Nil) = task.scope(fn(s) {
+    let builder = a.server(Empty, on_message: link, on_call: ready)
+      |> a.server_on_stop(fn(last) {
+        let assert Some(Linked(_)) = last
+        assert channel.try_send(done, Nil) == Ok(Nil)
+      })
+    let assert Ok(left) = a.start_server(builder, in: s)
+    let assert Ok(right) = a.start_server(builder, in: s)
+    let assert Ok(Nil) = a.send(a.mailbox_of(left), Linked(a.mailbox_of(right)))
+    let assert Ok(Nil) = a.send(a.mailbox_of(right), Linked(a.mailbox_of(left)))
+    // FIFO calls prove both edges are in state, not just queued at scope exit.
+    assert a.call(left, Nil, within: 5000) == Ok(True)
+    assert a.call(right, Nil, within: 5000) == Ok(True)
+    Nil
+  })
+  assert channel.try_receive(stopped) == Ok(Nil)
+  assert channel.try_receive(stopped) == Ok(Nil)
+}

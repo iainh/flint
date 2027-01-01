@@ -1802,6 +1802,38 @@ The mailbox admits waiting senders in order. `receiver_mailbox` sets `max_waiter
 
 Use `actor.receiver_on_stop` for cleanup that can’t suspend. It runs once with `Some(total)` if the handler returned a final state, or `None` if it exited abnormally after taking the previous state.
 
+### Ask the till for its total
+
+A server adds a request handler to the receiver pattern. Its `Address` accepts requests, while `actor.mailbox_of` exposes only one-way messages. Both enter the same FIFO, so a request sent after a sale sees the updated total.
+
+```flint
+import flint/actor
+import flint/task
+
+fn add(total: Int, sale: Int) -> actor.Next(Int, Nil) {
+  actor.Continue(total + sale)
+}
+
+fn read_total(total: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) {
+  actor.Reply(total, total)
+}
+
+@native_only pub fn main() -> Nil {
+  let assert Ok(Nil) = task.scope(fn(s) {
+    let assert Ok(till) = actor.server(0, on_message: add, on_call: read_total)
+      |> actor.server_mailbox(capacity: 64, max_waiters: 256)
+      |> actor.start_server(in: s)
+    assert actor.send(to: actor.mailbox_of(till), message: 800) == Ok(Nil)
+    assert actor.call(to: till, request: Nil, within: 1000) == Ok(800)
+  })
+  Nil
+}
+```
+
+`Reply(state, value)` keeps the till open. `ReplyAndStop(state, value)` closes admission before returning the final answer; `FailAndStop(state, error)` stops without an answer and reports a child failure at scope join. Use `server_on_stop` for non-suspending cleanup, just as with a receiver.
+
+`call` uses one millisecond deadline for queue admission and the reply. A timeout does not retract an admitted request or undo its effects. `try_call` checks queue space once but can still suspend waiting for the reply. For a callback marked `@no_suspend`, use `actor.submit(to: till, request: Nil)`: success returns a `Ticket` without waiting. Outside that callback, use `actor.await_ticket(ticket, within: 1000)` or probe with `actor.try_take(ticket)`. A pending probe leaves the claim available. All ticket aliases share one claim: taking the reply consumes it, and a wait timeout or `cancel_ticket` retires it for every alias without cancelling the request. Ticket waits return `channel.ReplyError`, not `actor.CallError`.
+
 ## C interoperability
 
 The cinema charges $8 for films that start before 5 p.m. and $12 for later shows. The ticket desk already has a C function that picks the price. Let’s call it from Flint.

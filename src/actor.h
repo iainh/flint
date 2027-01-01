@@ -21,6 +21,9 @@ Word fl_actor_launch(Word owner, Word run, Word initial, Word capacity, Word max
 Word fl_actor_offer(Word box, Word item);
 Word fl_actor_send(Word box, Word item);
 Word fl_actor_send_within(Word box, Word ms, Word item);
+Word fl_actor_request(Word box, Word ms, Word immediate, Word item);
+Word fl_actor_post(Word box, Word reply, Word item);
+Word fl_actor_take(Word wait);
 
 // Test hook after mailbox unlock, before initial publication or requeue.
 extern void (*fl_actor_pause)(int requeue);

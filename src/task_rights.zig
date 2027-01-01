@@ -94,7 +94,8 @@ const Check = struct {
     fn ordinary(c: *Check, loc: m.Loc, name: Str) Error!void {
         if (c.task(name, "RawScope") or c.task(name, "RawHandle"))
             return c.d.fail(loc, "opaque task constructor '{s}' is private", .{name});
-        if (c.task(name, "scope") or c.task(name, "start") or c.task(name, "await") or c.task(name, "discard") or c.operation("flint/actor", name, "start"))
+        if (c.task(name, "scope") or c.task(name, "start") or c.task(name, "await") or c.task(name, "discard") or
+            c.operation("flint/actor", name, "start") or c.operation("flint/actor", name, "start_server"))
             return c.d.fail(loc, "'{s}' must be called directly", .{name});
         if (c.find(name)) |i| {
             try c.setOriginLabel(c.rights.items[i]);
@@ -216,10 +217,12 @@ const Check = struct {
                     if (args.len != 1) return c.d.fail(e.loc, "'{s}' expects one task handle", .{call.name});
                     return c.useRight(args[0], null);
                 }
-                if (c.operation("flint/actor", call.name, "start")) {
-                    if (args.len != 2) return c.d.fail(e.loc, "expected actor.start(builder, in: scope)", .{});
+                const server = c.operation("flint/actor", call.name, "start_server");
+                if (server or c.operation("flint/actor", call.name, "start")) {
+                    const launcher: Str = if (server) "actor.start_server" else "actor.start";
+                    if (args.len != 2) return c.d.fail(e.loc, "expected {s}(builder, in: scope)", .{launcher});
                     try c.expr(args[0]);
-                    return c.useRight(args[1], "actor.start");
+                    return c.useRight(args[1], launcher);
                 }
                 if (c.task(call.name, "start")) return c.d.fail(e.loc, "bind task.start directly with let", .{});
                 try c.ordinary(e.loc, call.name);

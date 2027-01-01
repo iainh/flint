@@ -1025,6 +1025,7 @@ fn stores_callback(target: Target) -> Bool {
   case target {
     Target("flint/select", "map", _, _, _) | Target("flint/select", "select_map", _, _, _) -> True
     Target("flint/actor", "receiver", _, _, _) | Target("flint/actor", "receiver_on_stop", _, _, _) -> True
+    Target("flint/actor", "server", _, _, _) | Target("flint/actor", "server_on_stop", _, _, _) -> True
     _ -> False
   }
 }
@@ -1067,7 +1068,8 @@ fn call(env: Env, name: String, args: List(syntax.Expr), target: Target, ps: Lis
       Target("flint/task", "await", _, _, _) -> Ok(Eval(scalar(), state))
       // actor_launch checks the concrete message and error types. Only
       // the result, not the builder, can be captured by another worker.
-      Target("flint/actor", "start", _, _, _) -> Ok(Eval(scalar(), state))
+      Target("flint/actor", "start", _, _, _) | Target("flint/actor", "start_server", _, _, _) |
+      Target("flint/actor", "mailbox_of", _, _, _) | Target("flint/actor", "submit", _, _, _) -> Ok(Eval(scalar(), state))
       _ -> case restricted(target) {
         True -> Ok(Eval(scalar(), state))
         False -> {

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "rt.h"
 #include "actor.h"
+#include "channel.h"
 #include "task_wait.h"
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -21,7 +22,7 @@ typedef struct {
     Word waiting, limit;
     Word (*invoke)(Word, Word);
     Word run, state; // dispatcher and Option(state)
-    Word *items;     // each entry is Some(message), including scalar messages
+    Word *items;     // Some(message) or Request(payload, reply endpoint)
     size_t capacity, head, count;
     _Bool ticket, closed, preparing;
 } Actor;
@@ -80,14 +81,23 @@ static void turn(void *ctx) {
         pal_mutex_unlock(&a->lock);
         if (wake) pal_cond_broadcast(&a->space);
 
+        Word reply = fl_tag(item) ? fl_field(item, 1) : 0;
         Word mask = fl_field_owned(a->state, 0) | (fl_field_owned(item, 0) << 1);
-        Word event = fl_make2(0, mask, fl_take_field(a->state, 0), fl_take_field(item, 0));
+        Word event = fl_make2(reply ? 2 : 0, mask, fl_take_field(a->state, 0), fl_take_field(item, 0));
         Word result;
         int ok = fl_task_enter2(a->invoke, fl_copy(a->run), event, 1, &result) == FL_OK;
         int stop = !ok;
+        Word answer = 0, owned = 0;
+        int answered = 0;
         if (ok) {
             Word next = fl_take_field(result, 0);
-            stop = fl_tag(next) != 0;
+            Word tag = fl_tag(next);
+            stop = tag != 0 && tag != 3;
+            answered = tag == 3 || tag == 4;
+            if (answered) {
+                owned = fl_field_owned(next, 1);
+                answer = fl_field(next, 1);
+            }
             // An unsupervised scope has no typed exit slot. Preserve the
             // final state for cleanup and report the failed child at join.
             if (fl_tag(next) == 2) a->link.failed = 1;
@@ -97,8 +107,16 @@ static void turn(void *ctx) {
             a->state = fl_make(1, 0, 0, NULL);
             if (!fl_group_current_cancelled()) a->link.failed = 1;
         }
+        // Close before exposing a final answer. Dropping an unanswered
+        // endpoint abandons the request, including on checked failure.
+        if (stop) {
+            pal_mutex_lock(&a->lock);
+            if (!a->closed) close_locked(a);
+            pal_mutex_unlock(&a->lock);
+        }
+        if (answered) fl_drop(owned ? fl_chan_respond_value_m(reply, answer) : fl_chan_respond_value_s(reply, answer));
+        else if (reply) fl_drop(reply);
         pal_mutex_lock(&a->lock);
-        if (stop && !a->closed) close_locked(a);
     }
     int again = a->count != 0;
     int finish = a->closed && !a->preparing;
@@ -153,28 +171,37 @@ Word fl_actor_launch(Word owner, Word run, Word initial, Word capacity, Word max
     return fl_task_error(invalid ? fl_make2(4, 0, capacity, max_waiters) : fl_make(2, 0, 0, NULL));
 }
 
-enum Mode { OFFER, SEND, TIMED };
+enum Mode { OFFER, SEND, TIMED, CALL, TRY_CALL };
 enum { SEND_STOPPED, SEND_FULL, SEND_CAPACITY, SEND_SELF };
 enum { TIMED_FULL, TIMED_STOPPED, TIMED_TIMEOUT, TIMED_INVALID, TIMED_SELF, TIMED_CAPACITY };
 
-static Word enqueue(Word box, Word item, enum Mode mode, Word ms) {
+enum { CALL_TIMEOUT, CALL_INVALID, CALL_STOPPED, CALL_FULL, CALL_SELF, CALL_CAPACITY };
+
+static Word enqueue(Word box, Word item, enum Mode mode, Word ms, int64_t deadline, Word wait) {
     Actor *a = fl_external_data(box);
     int64_t outer = mode == OFFER ? 0 : fl_group_current_deadline();
-    int64_t deadline = mode == TIMED ? fl_task_timer_deadline(ms) : INT64_MAX;
     int error = 0, parked = 0, schedule = 0, wake = 0;
     Sender sender = {0};
     pal_mutex_lock(&a->lock);
     for (;;) {
         if (mode != OFFER && cancelled(outer)) break;
-        if (mode == TIMED && ms < 0) error = TIMED_INVALID;
+        if ((mode == TIMED || wait) && ms < 0) error = TIMED_INVALID;
         else if (a->closed) error = mode == SEND ? SEND_STOPPED : TIMED_STOPPED;
-        else if (mode == TIMED && ms > 0 && fl_loop_now() >= deadline) error = TIMED_TIMEOUT;
+        else if (wait && fl_group_inside(a->link.group)) error = TIMED_SELF;
+        else if ((mode == TIMED || wait) && ms > 0 && fl_loop_now() >= deadline) error = TIMED_TIMEOUT;
         else if (a->count < a->capacity && (!a->first || a->first == &sender)) {
+            // A worker must be able to wait for the reply before a
+            // committed request can have side effects. Keep one permit
+            // across both waits, even if mailbox admission was immediate.
+            if (wait && ms && !parked && !(parked = fl_group_park_begin())) {
+                error = TIMED_CAPACITY;
+                break;
+            }
             a->items[(a->head + a->count++) % a->capacity] = item;
             error = -1; // Only a committed send transfers ownership.
             schedule = !a->ticket;
             a->ticket = 1;
-        } else if (mode == OFFER || (mode == TIMED && !ms)) error = TIMED_FULL;
+        } else if (mode == OFFER || mode == TRY_CALL || (mode != SEND && !ms)) error = TIMED_FULL;
         else if (fl_group_inside(a->link.group)) error = mode == SEND ? SEND_SELF : TIMED_SELF;
         else if (!parked && a->waiting == a->limit) error = mode == SEND ? SEND_FULL : TIMED_FULL;
         else {
@@ -197,7 +224,7 @@ static Word enqueue(Word box, Word item, enum Mode mode, Word ms) {
         }
         break;
     }
-    if (parked) {
+    if (a->first == &sender || sender.prev) {
         if (sender.prev) sender.prev->next = sender.next;
         else a->first = sender.next;
         if (sender.next) sender.next->prev = sender.prev;
@@ -211,11 +238,27 @@ static Word enqueue(Word box, Word item, enum Mode mode, Word ms) {
         if (fl_actor_pause) fl_actor_pause(0);
         fl_group_publish(a->link.group);
     }
-    if (parked == 2) fl_group_park_end();
     fl_drop(box);
+    if (wait && error < 0) {
+        Word status = fl_chan_await_until(wait, deadline, parked);
+        if (fl_tag(status) != FL_CALL_OK) return status;
+        Word result = fl_field_borrow(status, 0);
+        if (!fl_tag(result)) return status;
+        // A private claim can only time out or lose its producer.
+        int timed_out = fl_tag(fl_field_borrow(result, 0)) == 0;
+        fl_drop(status);
+        return fl_task_call_error(fl_make(timed_out ? CALL_TIMEOUT : CALL_STOPPED, 0, 0, NULL));
+    }
+    if (parked == 2) fl_group_park_end();
+    if (wait) fl_drop(wait);
     if (mode != OFFER && cancelled(outer)) {
         if (error >= 0) fl_drop(item);
         return fl_task_abandon();
+    }
+    if (wait) {
+        static const int tags[] = {CALL_FULL, CALL_STOPPED, CALL_TIMEOUT, CALL_INVALID, CALL_SELF, CALL_CAPACITY};
+        fl_drop(item);
+        return fl_task_call_error(error == TIMED_INVALID ? fl_make1(CALL_INVALID, 0, ms) : fl_make(tags[error], 0, 0, NULL));
     }
     Word result;
     if (error < 0) result = fl_make1(0, 0, 0);
@@ -228,6 +271,30 @@ static Word enqueue(Word box, Word item, enum Mode mode, Word ms) {
     return mode == OFFER ? result : fl_task_call_ok(result, 1);
 }
 
-Word fl_actor_offer(Word box, Word item) { return enqueue(box, item, OFFER, 0); }
-Word fl_actor_send(Word box, Word item) { return enqueue(box, item, SEND, 0); }
-Word fl_actor_send_within(Word box, Word ms, Word item) { return enqueue(box, item, TIMED, ms); }
+Word fl_actor_offer(Word box, Word item) { return enqueue(box, item, OFFER, 0, 0, 0); }
+Word fl_actor_send(Word box, Word item) { return enqueue(box, item, SEND, 0, INT64_MAX, 0); }
+Word fl_actor_send_within(Word box, Word ms, Word item) { return enqueue(box, item, TIMED, ms, fl_task_timer_deadline(ms), 0); }
+
+static Word request(Word item, Word reply) {
+    Word mask = fl_field_owned(item, 0) | 2;
+    return fl_make2(1, mask, fl_take_field(item, 0), reply);
+}
+
+Word fl_actor_request(Word box, Word ms, Word immediate, Word item) {
+    int64_t deadline = fl_task_timer_deadline(ms);
+    Word pair = fl_chan_call_pair(deadline);
+    Word reply = fl_field(pair, 0);
+    Word wait = fl_take_field(pair, 1);
+    return enqueue(box, request(item, reply), immediate ? TRY_CALL : CALL, ms, deadline, wait);
+}
+
+Word fl_actor_post(Word box, Word reply, Word item) {
+    return enqueue(box, request(item, reply), OFFER, 0, 0, 0);
+}
+
+Word fl_actor_take(Word wait) {
+    Word value, managed;
+    int status = fl_chan_try_take(wait, &value, &managed);
+    fl_drop(wait);
+    return status == FL_TAKE_OK ? fl_make1(0, managed, value) : fl_task_error(fl_make(status - 1, 0, 0, NULL));
+}

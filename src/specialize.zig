@@ -2346,7 +2346,8 @@ const Instance = struct {
         const target = use.target orelse return name;
         const path = c.mods[target.mod].path;
         const actor = eq(path, "<flint/actor>");
-        if (eq(path, "<flint/task>") or (actor and eq(target.decl.name, "actor_launch"))) {
+        const launch = actor and (eq(target.decl.name, "actor_launch") or eq(target.decl.name, "actor_serve"));
+        if (eq(path, "<flint/task>") or launch) {
             const task = target.decl.name;
             // race, race_ok, with_timeout and blocking take their callback first.
             const first = eq(task, "race") or eq(task, "race_ok") or eq(task, "with_timeout") or eq(task, "blocking");
@@ -2360,7 +2361,7 @@ const Instance = struct {
         // DESIGN §18: a channel, reply, select or mailbox payload crosses threads.
         const channel = eq(path, "<flint/channel>") or eq(path, "<flint/select>");
         const channel_value = channel and std.mem.startsWith(u8, target.decl.name, "chan_") and std.mem.endsWith(u8, target.decl.name, "_value");
-        if (channel_value or (m.actorPrimitive(path, target.decl.name) and !eq(target.decl.name, "actor_launch"))) {
+        if (channel_value or (m.actorPrimitive(path, target.decl.name) and !launch and !eq(target.decl.name, "actor_take"))) {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(c.a);
             // Report the user's call of the public wrapper, not its body.

@@ -37,7 +37,9 @@ pub const embedded_modules = .{ "actor", "args", "array", "bit_array", "bool", "
 
 pub fn actorPrimitive(path: Str, name: Str) bool {
     return std.mem.eql(u8, path, "<flint/actor>") and (std.mem.eql(u8, name, "actor_launch") or std.mem.eql(u8, name, "actor_offer") or
-        std.mem.eql(u8, name, "actor_send") or std.mem.eql(u8, name, "actor_send_within"));
+        std.mem.eql(u8, name, "actor_send") or std.mem.eql(u8, name, "actor_send_within") or
+        std.mem.eql(u8, name, "actor_serve") or std.mem.eql(u8, name, "actor_request") or
+        std.mem.eql(u8, name, "actor_post") or std.mem.eql(u8, name, "actor_take"));
 }
 
 // Only compiler-provided files can declare these word-ABI entry points.

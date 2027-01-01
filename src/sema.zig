@@ -1303,7 +1303,10 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     if (eq(name, "array_new") and m.managed(sig.params[1])) break :blk_array "fl_array_new_managed";
                     break :blk_array try std.fmt.allocPrint(a, "fl_{s}", .{name});
                 } else if (eq(mod.path, "<flint/actor>")) blk_actor: {
-                    if (std.mem.endsWith(u8, f.name, "_actor_launch")) break :blk_actor "fl_actor_launch";
+                    if (std.mem.endsWith(u8, f.name, "_actor_launch") or std.mem.endsWith(u8, f.name, "_actor_serve")) break :blk_actor "fl_actor_launch";
+                    if (std.mem.endsWith(u8, f.name, "_actor_request")) break :blk_actor "fl_actor_request";
+                    if (std.mem.endsWith(u8, f.name, "_actor_post")) break :blk_actor "fl_actor_post";
+                    if (std.mem.endsWith(u8, f.name, "_actor_take")) break :blk_actor "fl_actor_take";
                     if (std.mem.endsWith(u8, f.name, "_actor_offer")) break :blk_actor "fl_actor_offer";
                     if (std.mem.endsWith(u8, f.name, "_actor_send")) break :blk_actor "fl_actor_send";
                     if (std.mem.endsWith(u8, f.name, "_actor_send_within")) break :blk_actor "fl_actor_send_within";

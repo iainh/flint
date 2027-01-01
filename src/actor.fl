@@ -4,6 +4,7 @@
 //// unread messages and waits for cleanup. A mailbox can outlive its scope:
 //// sending to it then returns the message in `TrySendStopped`.
 
+import flint/channel
 import flint/option.{type Option, None, Some}
 import flint/task
 
@@ -198,3 +199,322 @@ fn actor_offer(box: Mailbox(m), item: Option(m)) -> Result(Nil, TrySendError(m))
 fn actor_send(box: Mailbox(m), item: Option(m)) -> Result(Nil, SendError(m)) {}
 
 fn actor_send_within(box: Mailbox(m), ms: Int, item: Option(m)) -> Result(Nil, TimedSendError(m)) {}
+
+/// A server's initial state, message and request handlers, cleanup and limits.
+/// Messages and requests share one FIFO and run one handler at a time.
+pub opaque type ServerBuilder(s, m, q, r, e) {
+  ServerBuilder(s, fn(s, m) -> Next(s, e), fn(s, q) -> CallNext(s, r, e), @no_suspend fn(Option(s)) -> Nil, Int, Int)
+}
+
+/// The next state and outcome of a request. `Reply` keeps the server running.
+/// `ReplyAndStop` closes admission before publishing the final reply.
+/// `FailAndStop` stops without a reply and reports a child failure at scope join.
+pub type CallNext(s, r, e) { Reply(s, r) ReplyAndStop(s, r) FailAndStop(s, e) }
+/// A shareable server endpoint for messages of type `m`, requests of type `q`
+/// and replies of type `r`. Use `mailbox_of` to share only message access.
+/// The owning scope still controls the server's lifetime.
+pub opaque type Address(m, q, r) { Address(Mailbox(m)) }
+/// A submitted request's reply claim. All aliases share one claim: only one
+/// can take or await the reply. Cancelling the claim does not undo the request.
+pub opaque type Ticket(r) { Ticket(channel.Awaiter(r)) }
+/// Why a call could not return a reply. `CallTimeout` does not retract an
+/// admitted request. `CallInvalidTimeout` carries a negative millisecond value.
+/// `CallMailboxFull` means admission could not wait; `CallWaitCapacityFull`
+/// means no replacement worker was available. `CallSelfDeadlock` rejects a
+/// call to the current server. Stopped or restarting servers reject calls.
+pub type CallError {
+  CallTimeout
+  CallInvalidTimeout(Int)
+  CallStopped
+  CallMailboxFull
+  CallSelfDeadlock
+  CallWaitCapacityFull
+  CallRestarting
+}
+/// A nonblocking submission refusal. Each variant returns the request so the
+/// caller can retry; no request was admitted and no ticket was created.
+pub type SubmitError(q) { SubmitMailboxFull(q) SubmitStopped(q) SubmitRestarting(q) }
+/// Why a ticket probe returned no reply. `TicketPending` leaves the claim
+/// available. `TicketAbandoned` consumes a claim whose server cannot reply.
+/// `TicketCancelled` means the claim was cancelled or timed out.
+/// `TicketAlreadyTaken` means an alias is waiting or has consumed the claim.
+pub type TicketTryError { TicketPending TicketAbandoned TicketCancelled TicketAlreadyTaken }
+
+/// Build a server with separate handlers for messages and requests.
+/// The shared queue holds 64 items and permits 256 waiting senders by default.
+///
+/// ```flint
+/// import flint/actor
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let counter = actor.server(0, on_message: add, on_call: read)
+/// ```
+@no_suspend
+pub fn server(initial: s, on_message handle: fn(s, m) -> Next(s, e), on_call answer: fn(s, q) -> CallNext(s, r, e)) -> ServerBuilder(s, m, q, r, e) {
+  ServerBuilder(initial, handle, answer, fn(_) { Nil }, 64, 256)
+}
+
+/// Set the shared queue capacity and maximum number of waiting senders.
+/// Capacity must be positive and `max_waiters` non-negative; launch validates
+/// both. Messages and requests use the same queue limits.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let bad = actor.server(0, on_message: add, on_call: read)
+///   |> actor.server_mailbox(capacity: 0, max_waiters: 4)
+/// let assert Ok(Error(actor.InvalidMailboxConfig(0, 4))) = task.scope(fn(s) {
+///   actor.start_server(bad, in: s)
+/// })
+/// ```
+@no_suspend
+pub fn server_mailbox(builder: ServerBuilder(s, m, q, r, e), capacity capacity: Int, max_waiters limit: Int) -> ServerBuilder(s, m, q, r, e) {
+  let ServerBuilder(initial, handle, answer, cleanup, _, _) = builder
+  ServerBuilder(initial, handle, answer, cleanup, capacity, limit)
+}
+
+/// Run cleanup once after the active handler exits and unread calls retire.
+/// Cleanup cannot suspend. It receives `Some(final_state)` when a handler
+/// returned state, or `None` if a handler exited abnormally after consuming it.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/option.{Some}
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let assert Ok(Ok(_)) = task.scope(fn(s) {
+///   actor.server(3, on_message: add, on_call: read)
+///   |> actor.server_on_stop(fn(last) { assert last == Some(3) Nil })
+///   |> actor.start_server(in: s)
+/// })
+/// ```
+@no_suspend
+pub fn server_on_stop(builder: ServerBuilder(s, m, q, r, e), cleanup: @no_suspend fn(Option(s)) -> Nil) -> ServerBuilder(s, m, q, r, e) {
+  let ServerBuilder(initial, handle, answer, _, capacity, limit) = builder
+  ServerBuilder(initial, handle, answer, cleanup, capacity, limit)
+}
+
+// The first two events and first three actions match Event and Next.
+type ServerEvent(s, m, q) { Message(s, m) Shutdown(Option(s)) Request(s, q) }
+type Action(s, r, e) { Keep(s) End(s) Failed(s, e) Answer(s, r) Last(s, r) }
+
+/// Start a server in the owning task scope.
+/// When the scope body returns, it closes admission, discards unread work,
+/// cancels an active handler and waits for cleanup. An escaped address does
+/// not keep the server running.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let assert Ok(Ok(addr)) = task.scope(fn(s) {
+///   actor.server(0, on_message: add, on_call: read) |> actor.start_server(in: s)
+/// })
+/// assert actor.call(to: addr, request: Nil, within: 1000) == Error(actor.CallStopped)
+/// ```
+pub fn start_server(builder: ServerBuilder(s, m, q, r, e), in scope: task.Scope) -> Result(Address(m, q, r), StartError(e)) {
+  let ServerBuilder(initial, handle, answer, cleanup, capacity, limit) = builder
+  let started = actor_serve(scope, fn(event) {
+    case event {
+      Message(state, msg) -> case handle(state, msg) {
+        Continue(next) -> Some(Keep(next))
+        Stop(next) -> Some(End(next))
+        StopError(next, err) -> Some(Failed(next, err))
+      }
+      Request(state, req) -> case answer(state, req) {
+        Reply(next, value) -> Some(Answer(next, value))
+        ReplyAndStop(next, value) -> Some(Last(next, value))
+        FailAndStop(next, err) -> Some(Failed(next, err))
+      }
+      Shutdown(last) -> { cleanup(last) None }
+    }
+  }, Some(initial), capacity, limit)
+  case started { Ok(box) -> Ok(Address(box)) Error(err) -> Error(err) }
+}
+
+/// Share only the message endpoint of a server.
+/// Messages sent here share the request queue, not a separate mailbox.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let assert Ok(Nil) = task.scope(fn(s) {
+///   let assert Ok(addr) = actor.server(0, on_message: add, on_call: read)
+///     |> actor.start_server(in: s)
+///   let box = actor.mailbox_of(addr)
+///   assert actor.send(to: box, message: 5) == Ok(Nil)
+///   assert actor.call(to: addr, request: Nil, within: 5000) == Ok(5)
+/// })
+/// ```
+@no_suspend
+pub fn mailbox_of(addr: Address(m, q, r)) -> Mailbox(m) {
+  let Address(box) = addr
+  box
+}
+
+/// One timeout covers admission and the reply. A timeout does not undo a request.
+/// The deadline is in milliseconds; a negative value is invalid. Ambient
+/// cancellation exits the caller instead of returning a `CallError`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let assert Ok(Nil) = task.scope(fn(s) {
+///   let assert Ok(addr) = actor.server(0, on_message: add, on_call: read)
+///     |> actor.start_server(in: s)
+///   let box = actor.mailbox_of(addr)
+///   assert actor.send(to: box, message: 5) == Ok(Nil)
+///   assert actor.send(to: box, message: 7) == Ok(Nil)
+///   assert actor.call(to: addr, request: Nil, within: 5000) == Ok(12)
+///   assert actor.call(to: addr, request: Nil, within: -1) == Error(actor.CallInvalidTimeout(-1))
+/// })
+/// ```
+pub fn call(to addr: Address(m, q, r), request req: q, within ms: Int) -> Result(r, CallError) {
+  actor_request(mailbox_of(addr), ms, False, Some(req))
+}
+
+/// Probe for space once, then wait for the reply. Use submit if you cannot suspend.
+/// A full queue returns `CallMailboxFull`. The reply wait still uses `within`
+/// milliseconds, so `try_call` is not allowed in `@no_suspend` callbacks.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn finish(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.ReplyAndStop(n, n) }
+/// let assert Ok(Nil) = task.scope(fn(s) {
+///   let assert Ok(addr) = actor.server(12, on_message: add, on_call: finish)
+///     |> actor.start_server(in: s)
+///   assert actor.try_call(to: addr, request: Nil, within: 5000) == Ok(12)
+///   assert actor.try_send(to: actor.mailbox_of(addr), message: 1) == Error(actor.TrySendStopped(1))
+/// })
+/// ```
+pub fn try_call(to addr: Address(m, q, r), request req: q, within ms: Int) -> Result(r, CallError) {
+  actor_request(mailbox_of(addr), ms, True, Some(req))
+}
+
+/// Submit without waiting. Aliases of the returned ticket share a single claim.
+/// Refusal returns the original request. Success means admission, not execution.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// @no_suspend fn post(addr: actor.Address(Int, Nil, Int)) -> actor.Ticket(Int) {
+///   let assert Ok(ticket) = actor.submit(to: addr, request: Nil)
+///   ticket
+/// }
+/// let assert Ok(Nil) = task.scope(fn(s) {
+///   let assert Ok(addr) = actor.server(12, on_message: add, on_call: read)
+///     |> actor.start_server(in: s)
+///   let ticket = post(addr)
+///   assert actor.await_ticket(ticket, within: 5000) == Ok(12)
+/// })
+/// ```
+@no_suspend
+pub fn submit(to addr: Address(m, q, r), request req: q) -> Result(Ticket(r), SubmitError(q)) {
+  let #(reply, wait) = channel.oneshot()
+  case actor_post(mailbox_of(addr), reply, Some(req)) {
+    Ok(Nil) -> Ok(Ticket(wait))
+    Error(err) -> Error(err)
+  }
+}
+
+/// A pending probe leaves the claim available.
+/// A successful probe consumes it for every alias. An alias cannot take a
+/// reply while another alias is waiting for it.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let assert Ok(Nil) = task.scope(fn(s) {
+///   let assert Ok(addr) = actor.server(12, on_message: add, on_call: read)
+///     |> actor.start_server(in: s)
+///   let assert Ok(ticket) = actor.submit(to: addr, request: Nil)
+///   let alias = ticket
+///   // A later FIFO request proves the submitted reply is ready.
+///   assert actor.call(to: addr, request: Nil, within: 5000) == Ok(12)
+///   assert actor.try_take(ticket) == Ok(12)
+///   assert actor.try_take(alias) == Error(actor.TicketAlreadyTaken)
+/// })
+/// ```
+@no_suspend
+pub fn try_take(ticket: Ticket(r)) -> Result(r, TicketTryError) {
+  let Ticket(wait) = ticket
+  actor_take(wait)
+}
+
+/// A timeout retires the claim for every alias.
+/// Zero checks once and cancels a pending claim. A negative timeout or a
+/// `ReplyWaitCapacityFull` refusal leaves the claim available. Errors use
+/// `channel.ReplyError`, not `CallError`; abandonment is `ReplyAbandoned`.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/channel
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let assert Ok(#(release, gate)) = channel.bounded(capacity: 1)
+/// let assert Ok(Nil) = task.scope(fn(s) {
+///   let assert Ok(addr) = actor.server(12, on_message: add,
+///     on_call: fn(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) {
+///       let assert Ok(Nil) = channel.receive(gate)
+///       actor.Reply(n, n)
+///     }) |> actor.start_server(in: s)
+///   let assert Ok(ticket) = actor.submit(to: addr, request: Nil)
+///   assert actor.await_ticket(ticket, within: -1) == Error(channel.ReplyInvalidTimeout(-1))
+///   assert actor.try_take(ticket) == Error(actor.TicketPending)
+///   assert actor.await_ticket(ticket, within: 0) == Error(channel.ReplyTimedOut)
+///   assert actor.try_take(ticket) == Error(actor.TicketCancelled)
+///   assert channel.try_send(release, Nil) == Ok(Nil)
+/// })
+/// ```
+pub fn await_ticket(ticket: Ticket(r), within ms: Int) -> Result(r, channel.ReplyError) {
+  let Ticket(wait) = ticket
+  channel.await_reply(wait, within: ms)
+}
+
+/// Discard a reply or cancel the outstanding claim without retracting the request.
+/// Cancellation affects every alias and wakes an active waiter. Calling it
+/// again, or after the claim was consumed, has no effect.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/channel
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// fn read(n: Int, _: Nil) -> actor.CallNext(Int, Int, Nil) { actor.Reply(n, n) }
+/// let assert Ok(Nil) = task.scope(fn(s) {
+///   let assert Ok(addr) = actor.server(12, on_message: add, on_call: read)
+///     |> actor.start_server(in: s)
+///   let assert Ok(ticket) = actor.submit(to: addr, request: Nil)
+///   let alias = ticket
+///   actor.cancel_ticket(ticket)
+///   actor.cancel_ticket(ticket)
+///   assert actor.try_take(alias) == Error(actor.TicketCancelled)
+///   assert actor.await_ticket(alias, within: 0) == Error(channel.ReplyCancelled)
+/// })
+/// ```
+@no_suspend
+pub fn cancel_ticket(ticket: Ticket(r)) -> Nil {
+  let Ticket(wait) = ticket
+  channel.cancel_awaiter(wait)
+}
+
+fn actor_serve(owner: task.Scope, run: fn(ServerEvent(s, m, q)) -> Option(Action(s, r, e)), initial: Option(s), capacity: Int, limit: Int) -> Result(Mailbox(m), StartError(e)) {}
+fn actor_request(box: Mailbox(m), ms: Int, immediate: Bool, item: Option(q)) -> Result(r, CallError) {}
+@no_suspend
+fn actor_post(box: Mailbox(m), reply: channel.Reply(r), item: Option(q)) -> Result(Nil, SubmitError(q)) {}
+@no_suspend
+fn actor_take(wait: channel.Awaiter(r)) -> Result(r, TicketTryError) {}

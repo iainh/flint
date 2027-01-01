@@ -273,7 +273,7 @@ fn find(xs: List(Instance), sig: core.Ty) -> Result(String, Nil) {
 
 fn worker(name: String) -> Bool {
   case name {
-    "flint/actor.actor_launch" -> True
+    "flint/actor.actor_launch" | "flint/actor.actor_serve" -> True
     "flint/task.map" | "flint/task.map_limit" | "flint/task.try_map" | "flint/task.try_map_limit" | "flint/task.start" -> True
     "flint/task.race" | "flint/task.race_ok" | "flint/task.with_timeout" | "flint/task.blocking" -> True
     _ -> False
@@ -283,6 +283,7 @@ fn worker(name: String) -> Bool {
 fn payload(name: String) -> Bool {
   case name {
     "flint/actor.actor_offer" | "flint/actor.actor_send" | "flint/actor.actor_send_within" -> True
+    "flint/actor.actor_request" | "flint/actor.actor_post" -> True
     "flint/channel.chan_" <> op | "flint/select.chan_" <> op -> string.ends_with(op, "_value")
     _ -> False
   }

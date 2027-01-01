@@ -1692,6 +1692,7 @@ def conformance(flint, fronts):
         subprocess.run([sys.executable, ROOT / 'tests/lsp.py', FRONT, '--lsp'], check=True, timeout=60)
         subprocess.run([sys.executable, ROOT / 'tests/format.py', FRONT, '--fmt'], check=True, timeout=60)
         subprocess.run([sys.executable, ROOT / 'tests/diagnostics.py', FRONT], check=True, timeout=60)
+        subprocess.run([sys.executable, ROOT / 'tests/actor_state.py', FRONT], check=True, timeout=300)
         # Same lint IDs, levels, ranges, exit status and fixed sources as flint.
         subprocess.run([sys.executable, ROOT / 'tests/lint.py', flint, FRONT], check=True, timeout=300)
         if not unittest.main(module=__name__, argv=[sys.argv[0]], exit=False).result.wasSuccessful():

@@ -1,7 +1,8 @@
-// cc -std=c11 -DFLINT_NO_MAIN -Isrc -pthread tests/actor.c src/{runtime,pool,task_scope,actor,reactor,timer_service}.c -lm
+// cc -std=c11 -DFLINT_NO_MAIN -Isrc -pthread tests/actor.c src/{runtime,pool,task_scope,actor,channel,reactor,timer_service}.c -lm
 #define _POSIX_C_SOURCE 200809L
 #include "rt.h"
 #include "actor.h"
+#include "channel.h"
 #include <stdatomic.h>
 #ifdef NDEBUG
 #undef NDEBUG
@@ -16,6 +17,7 @@ static int scenario, handled, cleaned;
 static atomic_int paused, disposed, filled, finished;
 static pal_thread sender, waiting[2];
 static atomic_int full, stopped;
+static Word pending[31];
 
 // The last unread message releases a paused publisher. Shutdown must drop
 // the queue before joining, but may not run cleanup before publication.
@@ -55,6 +57,18 @@ static Word dispatch(Word run, Word event) {
         if (scenario == ACTIVE) {
             atomic_store(&paused, 1);
             while (!fl_group_current_cancelled()) pal_yield();
+            // Shutdown cannot wait for the active callback before waking
+            // every unread caller. No worker permit is available to help.
+            for (int i = 0; i < 31; i++) {
+                Word value, managed;
+                int status;
+                do {
+                    status = fl_chan_try_take(pending[i], &value, &managed);
+                    if (status == FL_TAKE_PENDING) pal_yield();
+                } while (status == FL_TAKE_PENDING);
+                assert(status == FL_TAKE_ABANDONED);
+                fl_drop(pending[i]);
+            }
         }
     }
     Word next = fl_make1(scenario == SELF_STOP, 1, fl_take_field(event, 0));
@@ -85,6 +99,15 @@ static Word rejected(Word status) {
 
 static void no_replacement(void *ctx) {
     Word box = (Word)ctx;
+    if (scenario == ACTIVE) {
+        // Refuse before committing, even when the queue has space.
+        Word status = fl_actor_request(fl_copy(box), 60000, 1, fl_make1(0, 0, 99));
+        assert(fl_tag(status) == FL_CALL_OK);
+        Word result = fl_take_field(status, 0);
+        assert(fl_tag(result) == 1 && fl_tag(fl_field_borrow(result, 0)) == 5);
+        fl_drop(result);
+        return;
+    }
     assert(rejected(fl_actor_send(fl_copy(box), fl_make1(0, 0, 71))) == 2);
     assert(rejected(fl_actor_send_within(fl_copy(box), 60000, fl_make1(0, 0, 71))) == 5);
 }
@@ -113,7 +136,22 @@ static Word body(Word state, Word owner) {
         // One refusal proves the other sender is parked before scope exit.
         while (!atomic_load(&full)) pal_yield();
     } else if (scenario == REQUEUE || scenario == ACTIVE) {
-        for (int i = 0; i < 32; i++) offer(fl_copy(box), fl_make1(0, 0, i));
+        if (scenario == ACTIVE) {
+            FlGroup *g = fl_group_new();
+            assert(g && fl_group_start(g, no_replacement, (void *)box));
+            assert(fl_group_join(g));
+            offer(fl_copy(box), fl_make1(0, 0, 0));
+            for (int i = 0; i < 31; i++) {
+                Word pair = fl_chan_oneshot();
+                Word reply = fl_field(pair, 0);
+                pending[i] = fl_take_field(pair, 1);
+                Word sent = fl_actor_post(fl_copy(box), reply, fl_make1(0, 0, i + 1));
+                assert(fl_tag(sent) == 0);
+                fl_drop(sent);
+            }
+        } else {
+            for (int i = 0; i < 32; i++) offer(fl_copy(box), fl_make1(0, 0, i));
+        }
         offer(fl_copy(box), fl_make1(0, 1, fl_external_new(99, dispose, NULL)));
         atomic_store(&filled, 1);
     } else if (scenario == SELF_STOP || scenario == ABORT_HANDLER) {

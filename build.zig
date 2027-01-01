@@ -133,6 +133,8 @@ pub fn build(b: *std.Build) void {
             suite.root_module.addCSourceFiles(.{ .files = &.{"src/task_scope.c"} });
         if (comptime std.mem.eql(u8, name, "task_scope"))
             suite.root_module.addCSourceFiles(.{ .files = &.{"src/task_race.c"} });
+        if (comptime std.mem.eql(u8, name, "actor"))
+            suite.root_module.addCSourceFiles(.{ .files = &.{"src/channel.c"} });
         if (comptime std.mem.eql(u8, name, "channel") or std.mem.eql(u8, name, "task_scope") or std.mem.eql(u8, name, "actor"))
             suite.root_module.addCSourceFiles(.{ .files = &.{ "src/reactor.c", "src/timer_service.c" } });
         const run = b.addRunArtifact(suite);
@@ -200,7 +202,7 @@ pub fn build(b: *std.Build) void {
         "tests/relink.py",        "tests/ranges.py",        "tests/generic_types.py",
         "tests/generic_tasks.py", "tests/stdlib.py",        "tests/doctest.py",
         "tests/format.py",        "tests/diagnostics.py",   "tests/gleam.py",
-        "tests/c_deps.py",        "tests/channels.py",
+        "tests/c_deps.py",        "tests/channels.py",      "tests/actor_state.py",
     }) |script| {
         const integration = b.addSystemCommand(&.{ "python3", script });
         integration.addArtifactArg(exe);

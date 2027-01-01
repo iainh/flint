@@ -121,7 +121,8 @@ const Function = struct {
     }
 
     fn storesCallback(f: Function) bool {
-        if (f.actor()) return eq(f.decl.name, "receiver") or eq(f.decl.name, "receiver_on_stop");
+        if (f.actor()) return eq(f.decl.name, "receiver") or eq(f.decl.name, "receiver_on_stop") or
+            eq(f.decl.name, "server") or eq(f.decl.name, "server_on_stop");
         return eq(f.module.name, "flint/select") and (eq(f.decl.name, "map") or eq(f.decl.name, "select_map"));
     }
 
@@ -808,7 +809,8 @@ const Frame = struct {
                     // Specialization checks the concrete message and error
                     // types at actor_launch. Only the result, not the builder,
                     // can be captured by another worker.
-                    if (target.actor() and eq(target.decl.name, "start")) return .{ .shareable = true };
+                    if (target.actor() and (eq(target.decl.name, "start") or eq(target.decl.name, "start_server") or
+                        eq(target.decl.name, "mailbox_of") or eq(target.decl.name, "submit"))) return .{ .shareable = true };
                     // Only checked worker outputs cross these boundaries.
                     // A scope body, by contrast, runs on the caller.
                     if (target.task() and (eq(target.decl.name, "await") or (target.launches() and !eq(target.decl.name, "start"))))

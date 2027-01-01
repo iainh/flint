@@ -63,3 +63,20 @@ Run from the repository root. The baseline used `src/pool.c` at `48ae8f2`, Clang
 clang-19 -O2 -std=c11 -pthread -Isrc bench/pool_queue.c src/pool.c -o build/pool_queue
 for n in 1 2 4 4 2 1; do FLINT_WORKERS=$n build/pool_queue; done
 ```
+
+## Actor state reuse and scope cleanup
+
+The [server](actor_state.fl) reused its array on all 1,000 exclusive edits and copied it on all 1,000 edits with a live snapshot. Both compilers gave the same counts in development and release builds with one and four workers on x86-64 Linux.
+
+Each round starts with a reply that shares the server’s 1,024-element array. The caller keeps that snapshot while two messages update slots 0 and 1 in order. The first edit must copy the array. The second can reuse the new buffer. A FIFO call returns the next snapshot before the caller checks both slots in both versions. The [counter](actor_state.c) compares the input and output addresses of `fl_array_set_or_keep` without retaining the array. It counts buffer reuse, not allocations for messages or replies.
+
+In a separate scope, two servers store each other’s mailboxes. Calls confirm both links before scope exit. Both stop callbacks observed a linked peer and completed before the scope returned. AddressSanitizer and LeakSanitizer reported no errors in the eight instrumented runs.
+
+Run from the repository root with compilers built from this checkout:
+
+```sh
+python3 tests/actor_state.py zig-out/bin/flint
+python3 tests/actor_state.py compiler/build/front
+```
+
+The [test](../tests/actor_state.py) runs each compiler’s executable first. On Linux with GCC and `libasan`, it also relinks the generated `program.o` with the counter and a sanitizer-instrumented C runtime (GCC 14.2 here). Other hosts run only the snapshot and cleanup assertions.

@@ -35,10 +35,14 @@ Word fl_chan_try_send_value_m(Word tx, Word value);
 Word fl_chan_receive(Word rx);
 Word fl_chan_try_receive(Word rx);
 Word fl_chan_oneshot(void);
+Word fl_chan_call_pair(int64_t deadline);
 Word fl_chan_respond_value_s(Word reply, Word value);
 Word fl_chan_respond_value_m(Word reply, Word value);
 Word fl_chan_abandon(Word reply);
 Word fl_chan_await_reply(Word wait, Word ms);
+// Actor calls carry their admission deadline and reserved worker through
+// the reply wait. The wait returns the permit even on an immediate reply.
+Word fl_chan_await_until(Word wait, int64_t deadline, int parked);
 Word fl_chan_cancel_awaiter(Word wait);
 Word fl_chan_port_receiver(Word rx);
 Word fl_chan_port_sender(Word tx);

@@ -248,6 +248,198 @@ import flint/task
 ''')
         self.compare()
 
+    def test_server_counter(self):
+        self.main.write_text('''import flint/actor as a
+import flint/channel
+import flint/option.{Some}
+import flint/task
+
+fn add(n: Int, m: Int) -> a.Next(Int, Nil) { a.Continue(n + m) }
+fn read(n: Int, finish: Bool) -> a.CallNext(Int, Int, Nil) {
+  case finish { True -> a.ReplyAndStop(n, n) False -> a.Reply(n, n) }
+}
+@no_suspend fn post(addr: a.Address(Int, Bool, Int)) -> a.Ticket(Int) {
+  let assert Ok(ticket) = a.submit(to: addr, request: False)
+  ticket
+}
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(done, stopped)) = channel.bounded(capacity: 1)
+  let assert Ok(Nil) = task.scope(fn(s) {
+    let assert Ok(addr) = a.server(0, on_message: add, on_call: read)
+      |> a.server_mailbox(capacity: 2, max_waiters: 4)
+      |> a.server_on_stop(fn(last) { assert channel.try_send(done, last) == Ok(Nil) Nil })
+      |> a.start_server(in: s)
+    let box = a.mailbox_of(addr)
+    assert a.call(addr, False, within: -1) == Error(a.CallInvalidTimeout(-1))
+    let assert Ok(#(Ok(Nil), Ok(Nil))) = task.all { a.send(box, 5), a.send(box, 7) }
+    assert a.call(to: addr, request: False, within: 5000) == Ok(12)
+    let ticket = post(addr)
+    assert a.send(box, 3) == Ok(Nil)
+    assert a.call(addr, False, within: 5000) == Ok(15)
+    assert a.try_take(ticket) == Ok(12)
+    assert a.try_take(ticket) == Error(a.TicketAlreadyTaken)
+    assert a.await_ticket(ticket, within: 0) == Error(channel.ReplyAlreadyAwaited)
+    assert a.try_call(addr, True, within: 5000) == Ok(15)
+    assert a.try_send(box, 99) == Error(a.TrySendStopped(99))
+    assert a.call(addr, False, within: 5000) == Error(a.CallStopped)
+    let assert Error(a.SubmitStopped(True)) = a.submit(addr, True)
+    Nil
+  })
+  assert channel.try_receive(stopped) == Ok(Some(15))
+}
+''')
+        self.compare()
+        self.leak_check('')
+
+    def test_server_self_call_and_failed_stop(self):
+        self.main.write_text('''import flint/actor as a
+import flint/channel
+import flint/option.{Some}
+import flint/string
+import flint/task
+
+fn ignore(n: Int, _: Nil) -> a.Next(Int, String) { a.Continue(n) }
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+  let assert Ok(#(done, stopped)) = channel.bounded(capacity: 1)
+  let result = task.scope(fn(s) {
+    let builder = a.server(8, on_message: ignore, on_call: fn(n: Int, m: Int) -> a.CallNext(Int, String, String) {
+      let assert Ok(me) = channel.receive(rx)
+      assert a.call(me, 1, within: 60000) == Error(a.CallSelfDeadlock)
+      assert a.try_call(me, 2, within: 60000) == Error(a.CallSelfDeadlock)
+      a.FailAndStop(n + m, string.append("not", " ready"))
+    }) |> a.server_on_stop(fn(last) { assert channel.try_send(done, last) == Ok(Nil) Nil })
+    let assert Ok(addr) = a.start_server(builder, in: s)
+    let assert Ok(Nil) = channel.try_send(tx, addr)
+    assert a.call(addr, 5, within: 5000) == Error(a.CallStopped)
+    Nil
+  })
+  assert result == Error(task.TaskFailure(Some(task.TaskChildRuntimeFailed(0)), []))
+  assert channel.try_receive(stopped) == Ok(Some(13))
+}
+''')
+        self.compare()
+        self.leak_check('')
+
+    def test_server_tickets_and_deadlines(self):
+        # Hold the first call open. A timed-out or cancelled claim must
+        # not retract an admitted request. Refused requests must never run.
+        self.main.write_text('''import flint/actor as a
+import flint/channel
+import flint/string
+import flint/task
+
+fn ignore(state: String, m: Nil) -> a.Next(String, Nil) { a.Continue(state) }
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(gate, blocked)) = channel.bounded(capacity: 1)
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+  let result = task.scope(fn(s) {
+    let builder = a.server("", on_message: ignore, on_call: fn(state: String, req: String) -> a.CallNext(String, String, Nil) {
+      case req {
+        "a" -> {
+          assert channel.try_send(tx, Nil) == Ok(Nil)
+          let assert Ok(Nil) = channel.receive(blocked)
+          a.Reply(req, req)
+        }
+        _ -> {
+          let next = string.append(state, req)
+          a.Reply(next, next)
+        }
+      }
+    }) |> a.server_mailbox(capacity: 4, max_waiters: 1)
+    let assert Ok(server) = a.start_server(builder, in: s)
+    let assert Ok(first) = a.submit(server, "a")
+    assert channel.receive(rx) == Ok(Nil)
+    assert a.try_take(first) == Error(a.TicketPending)
+    let assert Ok(cancelled) = a.submit(server, "b")
+    a.cancel_ticket(cancelled)
+    assert a.try_take(cancelled) == Error(a.TicketCancelled)
+    let assert Ok(expired) = a.submit(server, "c")
+    assert a.await_ticket(expired, within: 0) == Error(channel.ReplyTimedOut)
+    assert a.try_take(expired) == Error(a.TicketCancelled)
+    assert a.try_call(server, "d", within: 5) == Error(a.CallTimeout)
+    let assert Ok(last) = a.submit(server, "e")
+    let extra = string.append("re", "fused")
+    let assert Error(a.SubmitMailboxFull(back)) = a.submit(server, extra)
+    assert back == extra
+    assert a.try_call(server, extra, within: 60000) == Error(a.CallMailboxFull)
+    assert a.call(server, extra, within: 5) == Error(a.CallTimeout)
+    let outer = task.with_timeout(fn() {
+      let _ = a.call(server, extra, within: 60000)
+      panic as "cancelled admission returned"
+      Nil
+    }, within: 10)
+    assert outer == Ok(task.TimedOut)
+    assert channel.try_send(gate, Nil) == Ok(Nil)
+    assert a.await_ticket(first, within: 5000) == Ok("a")
+    assert a.await_ticket(last, within: 5000) == Ok("abcde")
+    a.call(server, "f", within: 5000)
+  })
+  assert result == Ok(Ok("abcdef"))
+}
+''')
+        self.compare()
+        self.leak_check('')
+
+    def test_server_scope_shutdown(self):
+        self.main.write_text('''import flint/actor as a
+import flint/channel
+import flint/task
+fn ignore(n: Int, msg: Nil) -> a.Next(Int, Nil) { a.Continue(n) }
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(gate, blocked)) = channel.bounded(capacity: 1)
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+  let assert Ok(#(active, unread)) = task.scope(fn(s) {
+    let builder = a.server(0, on_message: ignore, on_call: fn(n: Int, req: Int) -> a.CallNext(Int, Int, Nil) {
+      assert req == 1
+      assert channel.try_send(tx, Nil) == Ok(Nil)
+      let _ = channel.receive(blocked)
+      panic as "cancelled request resumed"
+      a.Reply(n, req)
+    })
+    let assert Ok(server) = a.start_server(builder, in: s)
+    let assert Ok(first) = a.submit(server, 1)
+    assert channel.receive(rx) == Ok(Nil)
+    let assert Ok(second) = a.submit(server, 2)
+    #(first, second)
+  })
+  assert a.try_take(unread) == Error(a.TicketAbandoned)
+  assert a.try_take(unread) == Error(a.TicketAlreadyTaken)
+  assert a.await_ticket(active, within: 0) == Error(channel.ReplyAbandoned)
+  channel.close_sender(gate)
+}
+''')
+        self.compare()
+        self.leak_check('')
+
+    def test_server_contracts(self):
+        for statement, reason in [
+            ('let _ = task.scope(fn(t) { a.start_server(builder, in: s) })', 'capture|scope'),
+            ('let start = a.start_server let _ = start(builder, s)', 'direct|scope'),
+            ('let _ = a.server_on_stop(builder, fn(_) { let _ = a.try_call(addr, 0, within: 0) Nil })', 'suspend'),
+            ('let _ = a.server(1, on_message: add, on_call: fn(n: Int, r: Int) -> a.CallNext(Int, Int, Nil) { let _ = select.wait(sel) a.Reply(n, r) })', 'shareable|capture'),
+            ('let _ = a.start_server(a.server(1, on_message: add, on_call: bad_reply), in: s)', 'shareable|transfer'),
+        ]:
+            with self.subTest(statement=statement):
+                self.main.write_text('''import flint/actor as a
+import flint/select
+import flint/task
+fn add(n: Int, msg: Int) -> a.Next(Int, Nil) { a.Continue(n + msg) }
+fn read(n: Int, req: Int) -> a.CallNext(Int, Int, Nil) { a.Reply(n, req) }
+fn bad_reply(n: Int, req: Int) -> a.CallNext(Int, fn(Int) -> Int, Nil) { a.Reply(n, fn(i) { i }) }
+@native_only pub fn main() -> Nil {
+  let _ = task.scope(fn(s) {
+    let builder = a.server(0, on_message: add, on_call: read)
+    let assert Ok(addr) = a.start_server(builder, in: s)
+    let sel = select.new() |> select.select(select.after(1))
+    ''' + statement + '''
+    Nil
+  })
+  Nil
+}
+''')
+                self.compare(reject=reason)
+
     def test_receiver_contracts(self):
         for statement, reason in [
             ('let launch = a.start let _ = launch(builder, s)', 'direct|right|scope'),

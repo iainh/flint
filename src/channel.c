@@ -618,6 +618,8 @@ typedef struct {
     atomic_int endpoints;
     Word id;
     int producer, consumer;
+    int64_t call_deadline; // zero for ordinary tickets and reply cells
+    _Bool late;
     Slot value; // while ANSWERED and UNCLAIMED
     ReplyWaiter *waiter; // while WAITING; holds one reference
 } Cell;
@@ -661,6 +663,7 @@ static void abandon_cell(Cell *c) {
     ReplyWaiter *w = NULL;
     pal_mutex_lock(&c->lock);
     if (c->producer == PENDING) {
+        c->late = c->call_deadline && fl_loop_now() >= c->call_deadline;
         c->producer = ABANDONED;
         if (c->consumer == WAITING) w = settle(c, WOKE_ABANDONED, (Slot){0});
     }
@@ -699,8 +702,13 @@ static void awaiter_release(void *data) {
 }
 
 Word fl_chan_oneshot(void) {
+    return fl_chan_call_pair(0);
+}
+
+Word fl_chan_call_pair(int64_t deadline) {
     Cell *c = calloc(1, sizeof *c);
     if (!c || pal_mutex_init(&c->lock)) fl_trap("runtime", 0, 0, "out of memory");
+    c->call_deadline = deadline;
     atomic_init(&c->endpoints, 2);
     c->id = atomic_fetch_add(&serial, 1) + 1;
     Word pair[2] = {fl_external_new(c->id, reply_release, c), fl_external_new(c->id, awaiter_release, c)};
@@ -720,6 +728,7 @@ static Word respond(Word reply, Word value, int managed) {
         c->producer = ABANDONED;
         refused = REPLY_RECEIVER_GONE;
     } else {
+        c->late = c->call_deadline && fl_loop_now() >= c->call_deadline;
         c->producer = ANSWERED;
         if (c->consumer == WAITING) w = settle(c, WOKE_VALUE, v);
         else c->value = v;
@@ -767,26 +776,30 @@ static int claim(Cell *c, Slot *value) {
 }
 
 Word fl_chan_await_reply(Word wait, Word ms) {
-    Cell *c = cell_of(wait);
     if (ms < 0) {
         fl_drop(wait);
         return fl_task_call_ok(error(variant1(REPLY_INVALID_TIMEOUT, ms, 0)), 1);
     }
-    int64_t deadline = fl_task_timer_deadline(ms), outer = fl_group_current_deadline();
+    return fl_chan_await_until(wait, fl_task_timer_deadline(ms), 0);
+}
+
+Word fl_chan_await_until(Word wait, int64_t deadline, int parked) {
+    Cell *c = cell_of(wait);
+    int64_t outer = fl_group_current_deadline();
     Slot value = {0};
-    int outcome, parked = 0;
+    int outcome;
     ReplyWaiter *w = NULL;
     _Bool stopped = 0;
     pal_mutex_lock(&c->lock);
     outcome = claim(c, &value);
-    if (outcome == -1 && ms == 0) {
+    if (outcome == -1 && fl_loop_now() >= deadline) {
         // Retire the claim for good: a late respond sees ReceiverGone.
         c->consumer = CLAIM_CANCELLED;
         outcome = REPLY_TIMED_OUT;
     } else if (outcome == -1 && cancelled(outer)) {
         c->consumer = CLAIM_CANCELLED;
         stopped = 1;
-    } else if (outcome == -1 && !(parked = fl_group_park_begin())) {
+    } else if (outcome == -1 && !parked && !(parked = fl_group_park_begin())) {
         outcome = REPLY_WAIT_CAPACITY_FULL; // still UNCLAIMED
     } else if (outcome == -1) {
         w = calloc(1, sizeof *w);
@@ -812,10 +825,17 @@ Word fl_chan_await_reply(Word wait, Word ms) {
             value = w->value;
         } else outcome = REPLY_TIMED_OUT;
     }
+    // A caller may still be publishing its runner when the handler
+    // replies. Judge the deadline at settlement, not when the caller runs.
+    int late = c->late;
     pal_mutex_unlock(&c->lock);
     if (parked == 2) fl_group_park_end();
     if (w) reply_waiter_unref(w);
     fl_drop(wait);
+    if (late) {
+        if (outcome == -2) drop_slot(value);
+        outcome = REPLY_TIMED_OUT;
+    }
     if (stopped || cancelled(outer)) {
         if (outcome == -2) drop_slot(value);
         return fl_task_abandon();

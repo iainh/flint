@@ -98,7 +98,7 @@ fn returning(t: core.Ty) -> K {
 
 fn callbacks(name: String) -> Bool {
   case name {
-    "flint/task.start" | "flint/actor.actor_launch" -> True
+    "flint/task.start" | "flint/actor.actor_launch" | "flint/actor.actor_serve" -> True
     "flint/task." <> _ -> root(name)
     _ -> False
   }
@@ -122,7 +122,7 @@ fn root(name: String) -> Bool {
     "flint/task.abandon" | "flint/task.yield" -> True
     "flint/task.race" | "flint/task.race_ok" | "flint/task.with_timeout" | "flint/task.blocking" -> True
     // Channel and mailbox operations that can park leave when cancelled.
-    "flint/actor.actor_send" | "flint/actor.actor_send_within" -> True
+    "flint/actor.actor_send" | "flint/actor.actor_send_within" | "flint/actor.actor_request" -> True
     "flint/channel.chan_send_value" | "flint/channel.chan_send_within_value" -> True
     "flint/channel.chan_receive" | "flint/channel.chan_await_reply" | "flint/select.chan_select" -> True
     _ -> False
