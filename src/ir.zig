@@ -27,7 +27,7 @@ fn observes(target: m.Target) bool {
     return false;
 }
 
-fn forwardingTarget(f: m.Function) ?m.Target {
+pub fn forwardingTarget(f: m.Function) ?m.Target {
     const b = f.blocks[0];
     if (b.insts.len != 1 or b.term != .ret or b.term.ret != b.insts[0].out or b.insts[0].op != .call) return null;
     const call = b.insts[0].op.call;
@@ -599,6 +599,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
     try verify(a, p);
     const functions = try a.dupe(m.Function, p.functions);
     for (functions) |*f| {
+        try @import("joins.zig").run(a, p.types, f);
         const ids = try order(a, f.*);
         try foldProducts(a, p.types, f, ids);
         var pass = Pass{ .a = a, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(a, f.values.len), .counted = try countedValues(a, f.*, ids) };
@@ -1145,7 +1146,8 @@ test "a join needs a drop if even one incoming constructor has fields" {
     var other = m.Inst{ .loc = loc0, .out = 3, .op = .{ .make = .{ .tag = 0, .args = &.{} } } };
     const blocks = [_]m.Block{
         .{ .loc = loc0, .params = &.{ 0, 1 }, .insts = &.{.{ .loc = loc0, .out = 2, .op = .{ .make = .{ .tag = 0, .args = &.{} } } }}, .term = .{ .branch = .{ .cond = 0, .yes = .{ .block = 2, .args = &.{2} }, .no = .{ .block = 1 } } } },
-        .{ .loc = loc0, .insts = (&other)[0..1], .term = .{ .jump = .{ .block = 2, .args = &.{3} } } },
+        // joins.zig would remove a box that arrives by a plain jump.
+        .{ .loc = loc0, .insts = (&other)[0..1], .term = .{ .branch = .{ .cond = 0, .yes = .{ .block = 2, .args = &.{3} }, .no = .{ .block = 2, .args = &.{3} } } } },
         .{ .loc = loc0, .params = &.{4}, .insts = &.{}, .term = .{ .ret = 1 } },
     };
     var p = m.Program{ .types = &types, .functions = &.{.{ .symbol = "choose", .values = &.{ m.boolean, m.int, 6, 6, 6 }, .result = m.int, .blocks = &blocks }} };
