@@ -438,7 +438,7 @@ const Check = struct {
                 continue;
             try facts.discarded.append(c.a, .{ .loc = item.loc, .result = false, .update = update });
         }
-        for (c.lint_matches.items) |item| {
+        matches: for (c.lint_matches.items) |item| {
             if (!std.mem.startsWith(u8, c.mods[item.f.mod].path, "src/")) continue;
             const x = item.match.data.match;
             if (x.arms.len < 2) continue;
@@ -447,14 +447,14 @@ const Check = struct {
             if (last.body.data == .call and eq(last.body.data.call.name, "assert$")) continue;
             const data = c.data.get(item.ty.root().name) orelse continue;
             const own_module = data.mod == item.f.mod;
-            if (data.decl.alias != null or m.nativeHandle(c.mods[data.mod].path, data.decl.name)) continue;
+            if (data.decl.alias != null or data.decl.is_opaque or m.nativeHandle(c.mods[data.mod].path, data.decl.name)) continue;
             if (!own_module and !data.decl.constructorsPublic()) continue;
             var remaining: ?m.Variant = null;
             var count: usize = 0;
             for (data.decl.variants) |v| {
                 var covered = false;
-                var mentioned = false;
                 for (x.arms[0 .. x.arms.len - 1]) |arm| {
+                    if (lintGuarded(arm.body)) continue :matches;
                     var pat = arm.pattern;
                     while (pat.data == .constructor and eq(pat.data.constructor.name, "Alias$")) pat = pat.data.constructor.args[0];
                     const name: Str = switch (pat.data) {
@@ -463,16 +463,15 @@ const Check = struct {
                         else => continue,
                     };
                     if (!eq(tagName(name) orelse continue, v.name)) continue;
-                    mentioned = true;
-                    if (lintGuarded(arm.body)) continue;
                     const args: []const m.Pattern = if (pat.data == .constructor) pat.data.constructor.args else &.{};
                     for (args) |arg| {
-                        if (arg.data != .name or constructor(arg.data.name)) break;
-                    } else covered = true;
+                        if (arg.data != .name or constructor(arg.data.name)) continue :matches;
+                    }
+                    covered = true;
                 }
                 if (covered) continue;
                 count += 1;
-                remaining = if (mentioned) null else v;
+                remaining = v;
             }
             if (count != 1 or remaining == null) continue;
             try facts.wildcards.append(c.a, .{ .loc = last.pattern.loc, .type_name = data.decl.name, .constructor = remaining.?.name, .fields = remaining.?.fields.len });

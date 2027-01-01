@@ -93,7 +93,7 @@ fn name(c: Colour) -> String {
 }
 ```
 
-Write `Blue -> "blue"`. When you later add `Purple`, `flint check` reports the missing case instead of silently returning `"blue"`. The rule ignores open inputs such as `Int`, opaque types from other modules, matches with a guard or a partial payload pattern on the remaining constructor, and `_` that covers two or more constructors. It is opt-in because a final `_` is often intended: the self-hosted compiler has 34 such matches.
+Write `Blue -> "blue"`. When you later add `Purple`, `flint check` reports the missing case instead of silently returning `"blue"`. The rule ignores open inputs such as `Int`, opaque types even in their defining module, matches with guards or partial payload patterns, and `_` that covers two or more constructors. It is opt-in because a final `_` is often intentional.
 
 ### `missing_annotation`
 

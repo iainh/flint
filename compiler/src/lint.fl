@@ -729,25 +729,25 @@ fn wildcard(all: List(syntax.Module), m: syntax.Module, arms: List(syntax.Arm)) 
   let #(path, ctor, _) = first
   use found <- result.try(data_with(all, path, ctor))
   let Owner(declared, syntax.Data(_, tname, syntax.TypeInfo(public, hidden, _, _), _, variants, alias)) = found
-  use _ <- result.try(case alias, declared == current || { public && !hidden } {
+  use _ <- result.try(case alias, !hidden && { declared == current || public } {
     syntax.Inferred, True -> Ok(Nil)
     _, _ -> Error(Nil)
   })
+  use covered <- result.try(list.try_map(earlier, fn(arm) {
+    let syntax.Arm(p, body, _) = arm
+    use pattern <- result.try(pattern_ctor(m, p))
+    let #(owner_path, c, args) = pattern
+    case owner_path == declared && !guarded(body) && list.all(args, irrefutable) {
+      True -> Ok(c)
+      False -> Error(Nil)
+    }
+  }))
   let open = list.filter(variants, fn(v) {
     let syntax.Variant(_, vname, _, _, _) = v
-    !list.any(earlier, fn(arm) {
-      let syntax.Arm(p, body, _) = arm
-      case pattern_ctor(m, p) {
-        Ok(#(owner_path, c, args)) -> owner_path == declared && c == vname && !guarded(body) && list.all(args, irrefutable)
-        Error(_) -> False
-      }
-    })
+    !list.contains(covered, vname)
   })
   case open {
-    [syntax.Variant(_, vname, fields, _, _)] -> {
-      let mentioned = list.any(earlier, fn(arm) { let syntax.Arm(p, _, _) = arm case pattern_ctor(m, p) { Ok(#(owner_path, c, _)) -> owner_path == declared && c == vname Error(_) -> False } })
-      case mentioned { True -> Error(Nil) False -> Ok(Wildcard(at, tname, vname, list.length(fields))) }
-    }
+    [syntax.Variant(_, vname, fields, _, _)] -> Ok(Wildcard(at, tname, vname, list.length(fields)))
     _ -> Error(Nil)
   }
 }

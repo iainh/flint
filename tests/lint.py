@@ -296,6 +296,20 @@ fn number(n: Int) -> Int {
   case n { 1 -> 1 _ -> 0 }
 }
 
+pub opaque type Tree { Leaf(Int) Branch(Tree, Tree) }
+
+fn opaque_local(tree: Tree) -> Int {
+  case tree { Leaf(n) -> n _ -> 0 }
+}
+
+fn guarded_complete(c: Colour, flag: Bool) -> Int {
+  case c { Red if flag -> 0 Red -> 1 Green -> 2 _ -> 3 }
+}
+
+fn partial_complete(s: shapes.Shape) -> Int {
+  case s { shapes.Circle(0) -> 1 shapes.Circle(r) -> r _ -> 2 }
+}
+
 pub fn main() -> Int {
   name(Blue) + guarded(Red, True) + two_left(Green) + partial(shapes.Square(1)) + payload(shapes.Circle(1)) + opaque_token(shapes.token()) + number(1)
 }

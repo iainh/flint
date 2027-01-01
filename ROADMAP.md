@@ -453,7 +453,7 @@ Use [Gleam’s conventions](https://gleam.run/documentation/conventions-patterns
 | `unqualified_value_import` | Allow | Selective imports of functions or constants | Types, constructors and module aliases |
 
 - [x] Test each rule with a triggering example and a similar valid program. Cover shadowing, renamed imports, nested blocks, callback returns and pipelines. For `wildcard_variant`, add a constructor after replacing `_` with an explicit arm and verify the compiler reports the missing case.
-- [ ] Evaluate library panics, check-then-assert, redundant matches and naming conventions separately. Document exceptions before enabling a rule. Require allocation or runtime measurements before recommending a performance rewrite. Don’t infer that a callback is pure or that the runtime can reuse a collection from syntax alone.
+- [x] [Evaluate library panics, check-then-assert, redundant matches and naming conventions](bench/lint.md#four-candidate-rules-stay-disabled) separately. Document exceptions before enabling a rule. Require allocation or runtime measurements before recommending a performance rewrite. Don’t infer that a callback is pure or that the runtime can reuse a collection from syntax alone.
 
 ### 3. Make lint policy reproducible locally and in CI
 
@@ -468,7 +468,7 @@ Use [Gleam’s conventions](https://gleam.run/documentation/conventions-patterns
 ### 5. Validate defaults on real Flint code
 
 - [x] Run shared fixtures through Zig and the [bootstrap stages](tests/bootstrap.py). Compare IDs, levels, ranges, exit status and fixed sources on supported projects. Test native-only boundaries separately, including `flint lint --lib` on [clock](examples/clock). List unsupported cases explicitly.
-- [ ] Lint the self-hosted compiler, standard library and examples. Report findings by rule, review false positives and narrow noisy rules or keep them opt-in. Compare cold lint time with `flint check` and measure warm edit latency and peak memory on the [editor workloads](bench/editor.md). Publish the results before making warnings a CI gate.
+- [x] Lint the self-hosted compiler, standard library and examples. [Report findings by rule](bench/lint.md), review false positives and narrow noisy rules or keep them opt-in. Compare cold lint time with `flint check` and measure warm edit latency and peak memory on the [editor workloads](bench/editor.md). Publish the results before making warnings a CI gate.
 
 ## 0.22.0 · Run Flint natively on Windows 10 and 11
 

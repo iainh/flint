@@ -2,7 +2,7 @@
 
 A cold `flint lint` costs about the same as `flint check` in both compilers, but **lint makes warm editor checks on large projects two to four times slower**. On the compiler project, Zig's median repair rose from 100 to 277 ms and Flint's from 127 to 430 ms. Small projects barely change. Warnings should not become a CI gate until the compiler's 25 default warnings are resolved, and editors need incremental lint first.
 
-All runs used optimized builds of both compilers on the same orb. The baseline is 279f684 plus the orb setup, built the same way. Both compilers report identical IDs, levels, paths and ranges on every project below.
+The timing runs used optimized builds of both compilers on the same orb. The baseline is 279f684 plus the orb setup, built the same way. We repeated the findings audit after integrating the 0.20 editor changes. Both compilers report identical IDs, levels, paths and ranges on the compiler and examples.
 
 ## Findings by rule
 
@@ -10,7 +10,8 @@ All runs used optimized builds of both compilers on the same orb. The baseline i
 
 | Project | `discarded_result` | `unused_import` | `wildcard_variant` | Other rules |
 | --- | ---: | ---: | ---: | ---: |
-| Self-hosted compiler | 23 | 2 | 34 | 0 |
+| Self-hosted compiler | 23 | 2 | 30 | 0 |
+| Standard library (27 modules, self-hosted rules) | 0 | 0 | 0 | 0 |
 | Each of the 7 examples (`clock` with `--lib`) | 0 | 0 | 0 | 0 |
 
 With the default rules only, the compiler reports the 25 `discarded_result` and `unused_import` warnings and exits with status 0.
@@ -19,9 +20,34 @@ With the default rules only, the compiler reports the 25 `discarded_result` and 
 
 - The 23 `discarded_result` findings are best-effort filesystem calls: 15 in `link.fl`, 7 in `build_cache.fl` and 1 in `cimport.fl`. They are `fs.remove` and `fs.close` during cleanup, `fs.mkdir` for a directory that may already exist, and one cache store whose failure only costs a later rebuild. None hides a bug, but each is indistinguishable from a forgotten error without `let _ =`. The rule stays at `warn`; writing `let _ =` at these 23 sites would make the intent explicit.
 - Both `unused_import` findings are real: `flint/string` in `actions.fl` and `flint/result` in `fmt.fl`.
-- The 34 `wildcard_variant` findings are intended catch-all arms, so the rule stays opt-in.
+- The 30 `wildcard_variant` findings are catch-all arms. A new constructor may legitimately use the fallback, so the rule stays opt-in.
 
-This milestone leaves those compiler sources unchanged. The standard library was not linted: it cannot be checked as an ordinary project, and lint reports only modules under a project's `src/`.
+## The library audit caught two false positives
+
+The [audit driver](lint_stdlib.fl) loads the standard library with the self-hosted compiler's own loader, checks its bodies and runs syntax and typed rules with `pedantic` enabled. It excludes the synthetic built-ins. Ordinary projects cannot declare the library's intrinsic functions or use the reserved `flint/` namespace.
+
+The first run flagged the private `Branch` fallback in both `bytes_tree.to_bit_array` and `string_tree.to_string`. Both types are opaque. The rule now skips opaque types even in their defining module. It also skips matches with guards or partial payloads, even when a later arm covers the rest of that variant. The second run reported zero findings in 27 modules.
+
+From the repository root, with `zig-out/bin/flint` built:
+
+```sh
+project=$(mktemp -d)
+cp -R compiler/src compiler/flint.toml "$project/"
+cp bench/lint_stdlib.fl "$project/src/main.fl"
+flint="$PWD/zig-out/bin/flint"
+(cd "$project" && "$flint" build) && "$project/build/front"
+```
+
+## Four candidate rules stay disabled
+
+| Candidate | Evidence and exceptions |
+| --- | --- |
+| Library panics | The 27 library modules contain no explicit `panic` and 13 `let assert` bindings outside comments. Treating both as equivalent would flag internal invariants such as `list.sort_prefix` consuming a known non-empty prefix. A future rule should distinguish public input validation from internal invariants. |
+| Check then assert | `uri.cut` finds an ASCII delimiter and then asserts that two byte slices are valid UTF-8. The checks establish different facts. Require the same operation and unchanged inputs, and exclude repeated reads with effects. |
+| Redundant matches | `result.try_recover` reconstructs `Ok(x)` but changes the error type through a callback. Matching one unchanged arm is insufficient. Require all arms to return the original value and preserve evaluation and guard effects. |
+| Naming conventions | All 431 public library function names and 19 public type names match lower snake case and upper camel case respectively. That corpus shows no mistakes for a default rule to catch. Exempt foreign names, exported ABI spellings and generated declarations. |
+
+None of these observations measures allocation or runtime savings. They do not justify a performance rewrite or an assumption about callback purity or collection reuse.
 
 ## Cold lint costs the same as check
 
@@ -56,4 +82,3 @@ The Zig server gives up its incremental specialization path whenever lint is on,
 - Lint does not report standard library or dependency modules, only project sources under `src/`.
 - Both servers lint the whole project on each check. Caching typed facts per function in Zig and findings per unchanged module in Flint should remove most of the warm cost.
 - Only **Remove unused import** in `flint lsp` shares the `--fix` edit. The inferred annotation action still uses the older refactoring, and `front --lsp` offers no lint actions.
-- The library panic, check-then-assert, redundant match and naming rules have not been evaluated.
