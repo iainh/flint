@@ -1,15 +1,11 @@
 #define _GNU_SOURCE
 #include "rt.h"
 #include "channel.h"
-#include "reactor.h"
-#include "timer_service.h"
-#include "pal_thread.h"
-#include "pool.h"
+#include "task_wait.h"
 #include "task_failure.h"
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <time.h>
 
 // proposals/concurrency-api.md phase 2, after Reppy's CML events
 // (doi:10.1145/113445.113470) with one arbiter, as in Go's runtime/select.go
@@ -23,34 +19,6 @@
 // the arbiter, unlinks all of its registrations, takes a reference and
 // signals it only after unlocking. Payload drops and release hooks always
 // run outside both locks (DESIGN §22).
-
-// Monotonic nanoseconds, and timed waits on the same clock, so a change of
-// wall-clock time cannot move a deadline. A timed wait may also end early
-// on a signal or a spurious wake; every caller loops and rechecks.
-#ifdef _WIN32
-static int cond_init_monotonic(pal_cond *c) { return pal_cond_init(c); }
-static void cond_wait_until(pal_cond *c, pal_mutex *m, int64_t deadline_ns) {
-    int64_t left = deadline_ns - fl_loop_now();
-    if (left <= 0) return;
-    // Round up so the wait never ends before the deadline, staying below
-    // INFINITE (0xFFFFFFFF).
-    int64_t ms = left / 1000000 + (left % 1000000 != 0);
-    SleepConditionVariableSRW(c, m, ms > 0x7FFFFFFF ? 0x7FFFFFFF : (DWORD)ms, 0);
-}
-#else
-// POSIX pthread_condattr_setclock(3).
-static int cond_init_monotonic(pal_cond *c) {
-    pthread_condattr_t attr;
-    if (pthread_condattr_init(&attr)) return -1;
-    int failed = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) || pthread_cond_init(c, &attr);
-    pthread_condattr_destroy(&attr);
-    return failed ? -1 : 0;
-}
-static void cond_wait_until(pal_cond *c, pal_mutex *m, int64_t deadline_ns) {
-    struct timespec at = {(time_t)(deadline_ns / 1000000000), (long)(deadline_ns % 1000000000)};
-    pthread_cond_timedwait(c, m, &at);
-}
-#endif
 
 void (*fl_chan_pause)(int point);
 static void pause_at(int point) {
@@ -192,23 +160,6 @@ static void wake_all(Waiter *wake) {
         pal_cond_signal(&w->cond);
         waiter_unref(w);
     }
-}
-
-// Ambient cancellation has no notifier. Poll at most every 10 ms and
-// wake at the inherited deadline even when the local wait is unbounded.
-static int64_t next_wake(int64_t deadline, int64_t outer, int parked) {
-    if (parked != 2) return deadline;
-    int64_t slice = fl_task_timer_deadline(10);
-    if (outer && outer < deadline) deadline = outer;
-    return slice < deadline ? slice : deadline;
-}
-
-static int cancelled(int64_t outer) {
-    if (outer) {
-        int64_t now = fl_loop_now();
-        if (now >= outer) fl_group_expire_deadlines(now);
-    }
-    return fl_group_current_cancelled();
 }
 
 // ---- Channels ----------------------------------------------------------

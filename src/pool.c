@@ -57,6 +57,12 @@ int fl_group_cancelled(FlGroup *g) {
 
 int fl_group_current_cancelled(void) { return current && !current->retiring && job_cancelled(current); }
 
+int fl_group_inside(FlGroup *group) {
+    for (Job *job = current; job; job = job->group->parent)
+        if (job->group == group) return 1;
+    return 0;
+}
+
 void fl_group_set_deadline(FlGroup *g, int64_t deadline_ns) { g->deadline = deadline_ns; }
 
 int64_t fl_group_current_deadline(void) {
@@ -103,6 +109,10 @@ static void execute(Job *job) {
             if (job->pending) {
                 job->pending = 0;
                 enqueue(job);
+            } else {
+                // An idle turn also returns a CPU permit. A sender may
+                // already be waiting to resume after admission.
+                pal_cond_broadcast(&changed);
             }
             return;
         }

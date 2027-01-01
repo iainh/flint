@@ -1794,7 +1794,11 @@ For a single answer instead of a stream, `channel.oneshot()` returns a `Reply` t
 
 If the till needs to keep a running total, a [scoped receiver](src/actor.fl) can own it. Build one with `actor.receiver(0, on_message: add)` and call `actor.start(builder, in: s)` inside `task.scope(fn(s) { ... })`. Each call to `add` receives the previous total and one sale. Return `actor.Continue(total + sale)` to accept another message or `actor.Stop(total + sale)` to close the till. An idle till holds no worker thread.
 
-`actor.try_send(to: box, message: sale)` returns `Ok(Nil)` as soon as the sale enters the mailbox. If the mailbox is full or closed, the error gives you the sale back. **Wait for a receipt before leaving the scope** if you need to know the till recorded the sale. The handler can send the receipt on a channel. Once the scope body returns, Flint discards unread sales and cancels a handler that’s still running.
+`actor.try_send(to: box, message: sale)` returns immediately. If the mailbox is full, use `actor.send(to: box, message: sale)` to wait for space or `actor.send_within(to: box, message: sale, within: 50)` to wait up to 50 ms. A zero timeout checks once. Each error returns the sale so you can retry. If an enclosing task cancels the wait, the sender exits without running its retry code.
+
+The mailbox admits waiting senders in order. `receiver_mailbox` sets `max_waiters` separately from the number of buffered sales. When that limit is reached, `send` returns `SendWaitersFull` and `send_within` returns `TimedSendMailboxFull`. A worker that can’t get a replacement instead gets `SendWaitCapacityFull` or `TimedSendWaitCapacityFull`. A handler can send to its own mailbox while there’s room, but Flint rejects a wait on that same mailbox, even through an alias. Use timed or nonblocking sends between handlers to avoid cycles.
+
+**Wait for a receipt before leaving the scope** if you need to know the till recorded the sale. `Ok(Nil)` means only that the sale entered the mailbox. The handler can send the receipt on a channel. Once the scope body returns, Flint discards unread sales and cancels a handler that’s still running.
 
 Use `actor.receiver_on_stop` for cleanup that can’t suspend. It runs once with `Some(total)` if the handler returned a final state, or `None` if it exited abnormally after taking the previous state.
 

@@ -133,7 +133,7 @@ pub fn build(b: *std.Build) void {
             suite.root_module.addCSourceFiles(.{ .files = &.{"src/task_scope.c"} });
         if (comptime std.mem.eql(u8, name, "task_scope"))
             suite.root_module.addCSourceFiles(.{ .files = &.{"src/task_race.c"} });
-        if (comptime std.mem.eql(u8, name, "channel") or std.mem.eql(u8, name, "task_scope"))
+        if (comptime std.mem.eql(u8, name, "channel") or std.mem.eql(u8, name, "task_scope") or std.mem.eql(u8, name, "actor"))
             suite.root_module.addCSourceFiles(.{ .files = &.{ "src/reactor.c", "src/timer_service.c" } });
         const run = b.addRunArtifact(suite);
         run.setEnvironmentVariable("FLINT_WORKERS", "4");

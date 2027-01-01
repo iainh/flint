@@ -19,6 +19,8 @@ void fl_task_attach_actor(Word owner, FlActorLink *link);
 Word fl_actor_launch(Word owner, Word run, Word initial, Word capacity, Word max_waiters,
                      Word (*invoke)(Word, Word));
 Word fl_actor_offer(Word box, Word item);
+Word fl_actor_send(Word box, Word item);
+Word fl_actor_send_within(Word box, Word ms, Word item);
 
 // Test hook after mailbox unlock, before initial publication or requeue.
 extern void (*fl_actor_pause)(int requeue);

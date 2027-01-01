@@ -36,7 +36,8 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 pub const embedded_modules = .{ "actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "task", "uri", "writer" };
 
 pub fn actorPrimitive(path: Str, name: Str) bool {
-    return std.mem.eql(u8, path, "<flint/actor>") and (std.mem.eql(u8, name, "actor_launch") or std.mem.eql(u8, name, "actor_offer"));
+    return std.mem.eql(u8, path, "<flint/actor>") and (std.mem.eql(u8, name, "actor_launch") or std.mem.eql(u8, name, "actor_offer") or
+        std.mem.eql(u8, name, "actor_send") or std.mem.eql(u8, name, "actor_send_within"));
 }
 
 // Only compiler-provided files can declare these word-ABI entry points.

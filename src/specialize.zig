@@ -2360,7 +2360,7 @@ const Instance = struct {
         // DESIGN §18: a channel, reply, select or mailbox payload crosses threads.
         const channel = eq(path, "<flint/channel>") or eq(path, "<flint/select>");
         const channel_value = channel and std.mem.startsWith(u8, target.decl.name, "chan_") and std.mem.endsWith(u8, target.decl.name, "_value");
-        if (channel_value or (actor and eq(target.decl.name, "actor_offer"))) {
+        if (channel_value or (m.actorPrimitive(path, target.decl.name) and !eq(target.decl.name, "actor_launch"))) {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(c.a);
             // Report the user's call of the public wrapper, not its body.

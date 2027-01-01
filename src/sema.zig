@@ -1305,6 +1305,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                 } else if (eq(mod.path, "<flint/actor>")) blk_actor: {
                     if (std.mem.endsWith(u8, f.name, "_actor_launch")) break :blk_actor "fl_actor_launch";
                     if (std.mem.endsWith(u8, f.name, "_actor_offer")) break :blk_actor "fl_actor_offer";
+                    if (std.mem.endsWith(u8, f.name, "_actor_send")) break :blk_actor "fl_actor_send";
+                    if (std.mem.endsWith(u8, f.name, "_actor_send_within")) break :blk_actor "fl_actor_send_within";
                     return d.fail(f.loc, "unknown actor primitive", .{});
                 } else if (eq(mod.path, "<flint/channel>") or eq(mod.path, "<flint/select>")) blk_chan: {
                     // src/channel.c: after the instance prefix (hex digits

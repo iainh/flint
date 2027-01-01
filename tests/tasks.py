@@ -120,6 +120,8 @@ import flint/task
     assert actor.try_send(to: box, message: "second") == Ok(Nil)
     let third = string.append("th", "ird")
     assert actor.try_send(to: box, message: third) == Error(actor.TrySendMailboxFull("third"))
+    assert actor.send(to: box, message: third) == Error(actor.SendWaitersFull("third"))
+    assert actor.send_within(box, third, within: 60000) == Error(actor.TimedSendMailboxFull("third"))
     Nil
   })
   assert result == Ok(Nil)
@@ -159,12 +161,101 @@ fn fail(n: Int, m: Int) -> actor.Next(Int, String) {
         self.compare()
         self.leak_check('')
 
+    def test_receiver_waiting_sends(self):
+        # One blocked handler, one buffered message and exactly one waiter.
+        # Whichever sender loses admission releases the handler. No sleeps.
+        self.main.write_text('''import flint/actor as a
+import flint/channel
+import flint/string
+import flint/task
+
+fn put(box: a.Mailbox(String), msg: String, gate: channel.Sender(Nil)) -> String {
+  case a.send(to: box, message: msg) {
+    Ok(Nil) -> msg
+    Error(a.SendWaitersFull(back)) -> {
+      assert back == msg
+      assert channel.try_send(gate, Nil) == Ok(Nil)
+      ""
+    }
+    _ -> panic as "unexpected rejection"
+  }
+}
+
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 3)
+  let assert Ok(#(gate, blocked)) = channel.bounded(capacity: 1)
+  let assert Ok(box) = task.scope(fn(s) {
+    let builder = a.receiver(0, on_message: fn(n: Int, msg: String) -> a.Next(Int, Nil) {
+      assert channel.try_send(tx, msg) == Ok(Nil)
+      case n {
+        0 -> { let assert Ok(Nil) = channel.receive(blocked) a.Continue(1) }
+        _ -> a.Continue(n + 1)
+      }
+    }) |> a.receiver_mailbox(capacity: 1, max_waiters: 1)
+    let assert Ok(box) = a.start(builder, in: s)
+    assert a.send_within(box, "first", within: 0) == Ok(Nil)
+    assert channel.receive(rx) == Ok("first")
+    assert a.send(box, "second") == Ok(Nil)
+    let value = string.append("th", "ird")
+    assert a.send_within(box, value, within: -7) == Error(a.TimedSendInvalidTimeout(value, -7))
+    assert a.send_within(box, value, within: 0) == Error(a.TimedSendMailboxFull(value))
+    assert a.send_within(box, value, within: 5) == Error(a.TimedSendTimeout(value))
+    let expired = task.with_timeout(fn() {
+      let _ = a.send_within(box, string.append(value, "!"), within: 60000)
+      panic as "outer deadline resumed the sender"
+      Nil
+    }, within: 10)
+    assert expired == Ok(task.TimedOut)
+    let assert Ok(results) = task.all { put(box, value, gate), put(box, "fourth", gate) }
+    assert channel.receive(rx) == Ok("second")
+    let assert Ok(delivered) = channel.receive(rx)
+    assert results == #("third", "") && delivered == "third" || results == #("", "fourth") && delivered == "fourth"
+    box
+  })
+  assert a.send(box, "late") == Error(a.SendStopped("late"))
+  assert a.send_within(box, "late", within: 1) == Error(a.TimedSendStopped("late"))
+}
+''')
+        self.compare()
+        self.leak_check('')
+
+    def test_receiver_self_send(self):
+        self.main.write_text('''import flint/actor as a
+import flint/channel
+import flint/task
+
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+  let assert Ok(#(done, wait)) = channel.bounded(capacity: 1)
+  let assert Ok(Nil) = task.scope(fn(s) {
+    let builder = a.receiver(0, on_message: fn(n: Int, m: Int) -> a.Next(Int, Nil) {
+      let assert Ok(me) = channel.receive(rx)
+      let alias = me
+      assert a.send(me, 1) == Ok(Nil)
+      assert a.send(alias, 2) == Error(a.SendSelfDeadlock(2))
+      assert a.send_within(me, 3, within: 60000) == Error(a.TimedSendSelfDeadlock(3))
+      assert channel.try_send(done, Nil) == Ok(Nil)
+      a.Stop(n + m)
+    }) |> a.receiver_mailbox(capacity: 1, max_waiters: 1)
+    let assert Ok(box) = a.start(builder, in: s)
+    let assert Ok(Nil) = channel.try_send(tx, box)
+    assert a.send(box, 0) == Ok(Nil)
+    let assert Ok(Nil) = channel.receive(wait)
+    Nil
+  })
+  Nil
+}
+''')
+        self.compare()
+
     def test_receiver_contracts(self):
         for statement, reason in [
             ('let launch = a.start let _ = launch(builder, s)', 'direct|right|scope'),
             ('let other = s let _ = a.start(builder, in: other)', 'escape|alias|right|scope'),
             ('let _ = task.scope(fn(inner) { a.start(builder, in: s) })', 'capture|scope'),
             ('let _ = a.receiver_on_stop(builder, fn(_) { task.yield() })', 'suspend'),
+            ('let assert Ok(box) = a.start(builder, in: s) let _ = a.receiver_on_stop(builder, fn(_) { let _ = a.send(box, 1) Nil })', 'suspend'),
+            ('let assert Ok(box) = a.start(builder, in: s) let _ = a.receiver_on_stop(builder, fn(_) { let _ = a.send_within(box, 1, within: 0) Nil })', 'suspend'),
             ('let _ = a.receiver_on_stop(builder, fn(_) { let _ = sel Nil })', 'shareable|capture'),
             ('let _ = a.receiver(1, on_message: fn(n: Int, m: Int) -> a.Next(Int, Nil) { let _ = select.wait(sel) a.Stop(n) })', 'shareable|capture'),
             ('let _ = a.start(a.receiver(sel, on_message: keep), in: s)', 'shareable|transfer'),

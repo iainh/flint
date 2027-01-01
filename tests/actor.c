@@ -1,4 +1,5 @@
-// cc -std=c11 -DFLINT_NO_MAIN -Isrc -pthread tests/actor.c src/{runtime,pool,task_scope,actor}.c -lm
+// cc -std=c11 -DFLINT_NO_MAIN -Isrc -pthread tests/actor.c src/{runtime,pool,task_scope,actor,reactor,timer_service}.c -lm
+#define _POSIX_C_SOURCE 200809L
 #include "rt.h"
 #include "actor.h"
 #include <stdatomic.h>
@@ -13,7 +14,8 @@ FlInvokeStatus fl_task_scope_run(Word body, Word (*apply)(Word, Word), Word mana
 enum { PUBLISH, REQUEUE, ACTIVE, SELF_STOP, ABORT_HANDLER, REFUSE_STOP, ABORT_STOP };
 static int scenario, handled, cleaned;
 static atomic_int paused, disposed, filled, finished;
-static pal_thread sender;
+static pal_thread sender, waiting[2];
+static atomic_int full, stopped;
 
 // The last unread message releases a paused publisher. Shutdown must drop
 // the queue before joining, but may not run cleanup before publication.
@@ -70,12 +72,46 @@ static PAL_THREAD_FN(publish) {
     return PAL_THREAD_RETURN;
 }
 
+static Word rejected(Word status) {
+    assert(fl_tag(status) == FL_CALL_OK);
+    Word result = fl_take_field(status, 0);
+    assert(fl_tag(result) == 1);
+    Word failure = fl_take_field(result, 0);
+    assert(fl_field_borrow(failure, 0) == 71);
+    Word tag = fl_tag(failure);
+    fl_drop(failure);
+    return tag;
+}
+
+static void no_replacement(void *ctx) {
+    Word box = (Word)ctx;
+    assert(rejected(fl_actor_send(fl_copy(box), fl_make1(0, 0, 71))) == 2);
+    assert(rejected(fl_actor_send_within(fl_copy(box), 60000, fl_make1(0, 0, 71))) == 5);
+}
+
+static PAL_THREAD_FN(wait_for_space) {
+    Word tag = rejected(fl_actor_send_within((Word)arg, INT64_MAX, fl_make1(0, 0, 71)));
+    assert(tag == 0 || tag == 1);
+    if (tag == 0) atomic_fetch_add(&full, 1);
+    else atomic_fetch_add(&stopped, 1);
+    return PAL_THREAD_RETURN;
+}
+
 static Word body(Word state, Word owner) {
-    Word result = fl_actor_launch(owner, fl_make(0, 0, 0, NULL), fl_make1(0, 1, state), 33, 0, dispatch);
+    Word result = fl_actor_launch(owner, fl_make(0, 0, 0, NULL), fl_make1(0, 1, state),
+                                  scenario == PUBLISH ? 1 : 33, 1, dispatch);
     assert(fl_tag(result) == 0);
     Word box = fl_take_field(result, 0);
     if (scenario == PUBLISH) {
         assert(!pal_thread_start(&sender, publish, (void *)fl_copy(box)));
+        while (!atomic_load(&paused)) pal_yield();
+        // A refused worker must leave the sole mailbox waiter slot free.
+        FlGroup *g = fl_group_new();
+        assert(g && fl_group_start(g, no_replacement, (void *)box));
+        assert(fl_group_join(g));
+        for (int i = 0; i < 2; i++) assert(!pal_thread_start(&waiting[i], wait_for_space, (void *)fl_copy(box)));
+        // One refusal proves the other sender is parked before scope exit.
+        while (!atomic_load(&full)) pal_yield();
     } else if (scenario == REQUEUE || scenario == ACTIVE) {
         for (int i = 0; i < 32; i++) offer(fl_copy(box), fl_make1(0, 0, i));
         offer(fl_copy(box), fl_make1(0, 1, fl_external_new(99, dispose, NULL)));
@@ -90,12 +126,17 @@ static Word body(Word state, Word owner) {
 
 int main(void) {
     alarm(20);
+    assert(!setenv("FLINT_MAX_WAIT_THREADS", "0", 1));
     fl_actor_pause = pause_publish;
     for (scenario = PUBLISH; scenario <= ABORT_STOP; scenario++) {
         handled = cleaned = paused = disposed = filled = finished = 0;
         Word state = fl_array_new(1, 31), result;
         assert(fl_task_scope_run(fl_copy(state), body, 1, &result) == FL_OK);
-        if (scenario == PUBLISH) assert(!pal_thread_join(sender));
+        if (scenario == PUBLISH) {
+            assert(!pal_thread_join(sender));
+            for (int i = 0; i < 2; i++) assert(!pal_thread_join(waiting[i]));
+            assert(full == 1 && stopped == 1);
+        }
         assert(cleaned == 1);
         assert(handled == (scenario == REQUEUE ? 32 : scenario >= ACTIVE && scenario <= ABORT_HANDLER));
         if (scenario < ABORT_HANDLER) {

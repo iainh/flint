@@ -282,7 +282,7 @@ fn worker(name: String) -> Bool {
 
 fn payload(name: String) -> Bool {
   case name {
-    "flint/actor.actor_offer" -> True
+    "flint/actor.actor_offer" | "flint/actor.actor_send" | "flint/actor.actor_send_within" -> True
     "flint/channel.chan_" <> op | "flint/select.chan_" <> op -> string.ends_with(op, "_value")
     _ -> False
   }
@@ -303,7 +303,7 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
             True, Ok(t) -> case contracts.transferable(modules, t) {
               True -> Ok(Step(name, work))
               False -> case name {
-                "flint/actor.actor_offer" -> Error("worker data must be shareable: mailbox payload")
+                "flint/actor." <> _ -> Error("worker data must be shareable: mailbox payload")
                 _ -> Error("worker data must be shareable: channel payload")
               }
             }

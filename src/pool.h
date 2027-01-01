@@ -28,6 +28,8 @@ void fl_group_cancel(FlGroup *group);
 int fl_group_cancelled(FlGroup *group);
 // Whether the job running on this thread, if any, has been cancelled.
 int fl_group_current_cancelled(void);
+// Follow logical parents, not unrelated jobs helping on this stack.
+int fl_group_inside(FlGroup *group);
 // Cancel one admitted child, found by its ctx, and everything it started,
 // without cancelling its siblings. A finished child is left alone.
 void fl_group_cancel_child(FlGroup *group, void *ctx);

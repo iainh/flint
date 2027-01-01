@@ -33,7 +33,28 @@ pub type StartError(err) {
   InvalidMailboxConfig(Int, Int)
 }
 
-/// A rejected send returns ownership of the message.
+/// A rejected send returns ownership of the message. The mailbox bounds
+/// waiting senders separately from the pool's replacement worker limit.
+pub type SendError(msg) {
+  SendStopped(msg)
+  SendWaitersFull(msg)
+  SendWaitCapacityFull(msg)
+  SendSelfDeadlock(msg)
+  SendRestarting(msg)
+}
+
+/// MailboxFull means no wait was possible. Timeout means the deadline expired.
+pub type TimedSendError(msg) {
+  TimedSendMailboxFull(msg)
+  TimedSendStopped(msg)
+  TimedSendTimeout(msg)
+  TimedSendInvalidTimeout(msg, Int)
+  TimedSendSelfDeadlock(msg)
+  TimedSendWaitCapacityFull(msg)
+  TimedSendRestarting(msg)
+}
+
+/// A rejected nonblocking send returns ownership of the message.
 pub type TrySendError(msg) {
   TrySendMailboxFull(msg)
   TrySendStopped(msg)
@@ -117,6 +138,36 @@ pub fn start(builder: ReceiverBuilder(s, m, e), in scope: task.Scope) -> Result(
   }, Some(initial), capacity, limit)
 }
 
+/// Wait for space, never for delivery. A handler cannot wait on its own
+/// mailbox. Use a timed or nonblocking send to avoid cycles between actors.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let assert Ok(Ok(Nil)) = task.scope(fn(s) {
+///   let assert Ok(box) = actor.start(actor.receiver(0, on_message: add), in: s)
+///   actor.send(to: box, message: 2)
+/// })
+/// ```
+pub fn send(to box: Mailbox(m), message msg: m) -> Result(Nil, SendError(m)) {
+  actor_send(box, Some(msg))
+}
+
+/// Wait up to `ms` milliseconds for space. Zero probes once. A full
+/// waiter list also returns `TimedSendMailboxFull` without parking.
+///
+/// ```flint
+/// import flint/actor
+/// import flint/task
+/// fn add(n: Int, amount: Int) -> actor.Next(Int, Nil) { actor.Continue(n + amount) }
+/// let assert Ok(Ok(box)) = task.scope(fn(s) { actor.start(actor.receiver(0, on_message: add), in: s) })
+/// assert actor.send_within(to: box, message: 2, within: 5) == Error(actor.TimedSendStopped(2))
+/// ```
+pub fn send_within(to box: Mailbox(m), message msg: m, within ms: Int) -> Result(Nil, TimedSendError(m)) {
+  actor_send_within(box, ms, Some(msg))
+}
+
 /// Enqueue without waiting for space or for the handler to run.
 ///
 /// ```flint
@@ -143,3 +194,7 @@ fn actor_launch(owner: task.Scope, run: fn(Event(s, m)) -> Option(Next(s, e)), i
 
 @no_suspend
 fn actor_offer(box: Mailbox(m), item: Option(m)) -> Result(Nil, TrySendError(m)) {}
+
+fn actor_send(box: Mailbox(m), item: Option(m)) -> Result(Nil, SendError(m)) {}
+
+fn actor_send_within(box: Mailbox(m), ms: Int, item: Option(m)) -> Result(Nil, TimedSendError(m)) {}
