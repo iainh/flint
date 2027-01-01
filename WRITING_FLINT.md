@@ -1728,6 +1728,66 @@ Yes. Flint releases a value after its last use. Once both desks finish, no task 
 
 </details>
 
+### Take whichever sale comes first
+
+The snack bar now sells popcorn on its own channel. The till should take the next sale from either channel, whichever is ready. `flint/select` waits on several channels at once and takes exactly one value. Add `import flint/select` and replace `till` and `main`:
+
+```flint
+type Sale {
+  Tickets(Int)
+  Snacks(Int)
+}
+
+fn till(next: select.Selector(Sale), tickets: Int, snacks: Int) -> #(Int, Int) {
+  case select.wait(next) {
+    Ok(Tickets(cents)) -> till(next, tickets + cents, snacks)
+    Ok(Snacks(cents)) -> till(next, tickets, snacks + cents)
+    Error(_) -> #(tickets, snacks)
+  }
+}
+
+@native_only
+pub fn main() -> Nil {
+  let assert Ok(#(sales, ticket_rx)) = channel.bounded(capacity: 2)
+  let assert Ok(#(popcorn, snack_rx)) = channel.bounded(capacity: 2)
+  let total = task.scope(fn(s) {
+    let counter = task.start(s, fn() {
+      let next = select.new()
+        |> select.select_map(select.on_receive(ticket_rx), Tickets)
+        |> select.select_map(select.on_receive(snack_rx), Snacks)
+      till(next, 0, 0)
+    })
+    let front = task.start(s, fn() { desk(sales, [3, 1]) })
+    let bar = task.start(s, fn() {
+      list.each([2, 1], fn(bags) {
+        let _ = channel.send(popcorn, bags * 500)
+        Nil
+      })
+    })
+    task.await(front)
+    task.await(bar)
+    task.await(counter)
+  })
+  case total {
+    Ok(#(tickets, snacks)) -> {
+      io.println_int(tickets)
+      io.println_int(snacks)
+    }
+    Error(_) -> io.println_error("Could not add up the takings")
+  }
+}
+```
+
+```console
+$ flint run
+4800
+1500
+```
+
+`select.select_map` adds one channel to the selector and says how to turn its value into a `Sale`. The constructors `Tickets` and `Snacks` are functions, so we can pass them directly. `select.wait` returns the first value that arrives on either channel. When both channels are closed and empty, it returns `Error(select.AllClosed)`, and the till stops.
+
+We build the selector inside the till's task. A selector holds functions such as `Tickets`, so Flint won't let a worker capture one from outside. The channel ends themselves can go anywhere.
+
 For a single answer instead of a stream, `channel.oneshot()` returns a `Reply` that one task answers with `channel.respond` and an `Awaiter` that another task reads with `channel.await_reply(wait, within: 1000)`.
 
 ## C interoperability

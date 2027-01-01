@@ -292,6 +292,7 @@ fn endpoint(modules: []const m.Module, t: m.TypeRef) bool {
         if (eq(mod.path, t.loc.path)) break mod;
     } else return false;
     const module, const member = qualified(owner, t.name);
+    if (eq(module, "flint/select")) return eq(member, "CancelToken");
     if (!eq(module, "flint/channel")) return false;
     for ([_]Str{ "Sender", "Receiver", "Reply", "Awaiter" }) |name| if (eq(member, name)) return true;
     return false;

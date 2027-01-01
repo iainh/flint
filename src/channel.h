@@ -38,5 +38,13 @@ Word fl_chan_respond_value_m(Word reply, Word value);
 Word fl_chan_abandon(Word reply);
 Word fl_chan_await_reply(Word wait, Word ms);
 Word fl_chan_cancel_awaiter(Word wait);
+Word fl_chan_port_receiver(Word rx);
+Word fl_chan_port_sender(Word tx);
+Word fl_chan_pack_value_s(Word value);
+Word fl_chan_pack_value_m(Word value);
+Word fl_chan_unpack(Word packed);
+Word fl_chan_new_token(void);
+Word fl_chan_cancel_token(Word token);
+Word fl_chan_select(Word specs, Word ms, Word timed);
 
 #endif

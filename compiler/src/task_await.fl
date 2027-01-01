@@ -82,7 +82,7 @@ fn root(name: String) -> Bool {
     "flint/task.abandon" | "flint/task.yield" -> True
     // src/channel.c: operations that can park leave when cancelled.
     "flint/channel.chan_send_value" | "flint/channel.chan_send_within_value" -> True
-    "flint/channel.chan_receive" | "flint/channel.chan_await_reply" -> True
+    "flint/channel.chan_receive" | "flint/channel.chan_await_reply" | "flint/select.chan_select" -> True
     _ -> False
   }
 }

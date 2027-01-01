@@ -1300,7 +1300,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     const name = f.name[std.mem.find(u8, f.name, "array_").?..];
                     if (eq(name, "array_new") and m.managed(sig.params[1])) break :blk_array "fl_array_new_managed";
                     break :blk_array try std.fmt.allocPrint(a, "fl_{s}", .{name});
-                } else if (eq(mod.path, "<flint/channel>")) blk_chan: {
+                } else if (eq(mod.path, "<flint/channel>") or eq(mod.path, "<flint/select>")) blk_chan: {
                     // src/channel.c: after the instance prefix (hex digits
                     // never spell chan_), a *_value primitive takes its
                     // payload last. The runtime records that layout.

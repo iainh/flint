@@ -917,7 +917,7 @@ const Check = struct {
             const path = c.mods[f.mod].path;
             const name = f.decl.name;
             const external = eq(path, "<clang>") or eq(path, "<flint/task>") or
-            (eq(path, "<flint/channel>") and std.mem.startsWith(u8, name, "chan_")) or
+            ((eq(path, "<flint/channel>") or eq(path, "<flint/select>")) and std.mem.startsWith(u8, name, "chan_")) or
             (eq(path, "<flint/list>") and (eq(name, "restore") or eq(name, "list_push"))) or
             (eq(path, "<flint/dict>") and (eq(name, "hash") or std.mem.startsWith(u8, name, "champ_"))) or
             m.runtimeModule(path) != null or
@@ -2013,13 +2013,13 @@ const Instance = struct {
             defer seen.deinit(c.a);
             for (sig.args[1].args) |payload| try c.transferable(loc, payload, &seen);
         }
-        // DESIGN §18: a channel or reply payload crosses threads.
+        // DESIGN §18: a channel, reply or select payload crosses threads.
         const path = c.mods[target.mod].path;
-        if (eq(path, "<flint/channel>") and std.mem.startsWith(u8, target.decl.name, "chan_") and std.mem.endsWith(u8, target.decl.name, "_value")) {
+        if ((eq(path, "<flint/channel>") or eq(path, "<flint/select>")) and std.mem.startsWith(u8, target.decl.name, "chan_") and std.mem.endsWith(u8, target.decl.name, "_value")) {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(c.a);
             // Report the user's call of the public wrapper, not its body.
-            const at = if (eq(loc.path, "<flint/channel>")) inst.caller else loc;
+            const at = if (eq(loc.path, "<flint/channel>") or eq(loc.path, "<flint/select>")) inst.caller else loc;
             try c.transferable(at, sig.args[sig.args.len - 2], &seen);
         }
         const n = try c.instance(target, sig, inst.sourceLoc(loc));
@@ -2639,7 +2639,7 @@ fn run(a: A, d: *m.Diagnostic, source: []const m.Module, inferred: ?*Inferred, f
             // Task primitives have no Flint body to check. Creating dummy
             // Nil instances would emit an unused dispatcher per operation.
             if (generic and eq(modules[f.mod].path, "<flint/task>")) continue;
-            if (generic and std.mem.startsWith(u8, f.decl.name, "chan_") and eq(modules[f.mod].path, "<flint/channel>")) continue;
+            if (generic and std.mem.startsWith(u8, f.decl.name, "chan_") and (eq(modules[f.mod].path, "<flint/channel>") or eq(modules[f.mod].path, "<flint/select>"))) continue;
             var sub: Sub = .empty;
             _ = try c.instance(f, try c.substitute(f.sig, &sub, true), f.decl.loc);
         };

@@ -275,5 +275,5 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
         const name = try std.fmt.allocPrint(a, "c/{s}", .{imp.lib.name});
         try modules.append(a, .{ .name = name, .path = "<clang>", .imports = &.{}, .types = &.{}, .functions = imp.decls.items });
     }
-    return .{ .modules = modules.items, .imports = imports, .tasks = needed.contains("flint/task") or needed.contains("flint/channel") };
+    return .{ .modules = modules.items, .imports = imports, .tasks = needed.contains("flint/task") or needed.contains("flint/channel") or needed.contains("flint/select") };
 }

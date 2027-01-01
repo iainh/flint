@@ -900,3 +900,94 @@ int fl_chan_try_take(Word awaiter, Word *value, Word *managed) {
     return r;
 }
 
+// ---- Selection ---------------------------------------------------------
+
+// src/select.fl erases endpoints to Port and payloads to Packed, a box of
+// one field whose mask records the payload's layout.
+Word fl_chan_port_receiver(Word rx) { return rx; }
+Word fl_chan_port_sender(Word tx) { return tx; }
+Word fl_chan_pack_value_s(Word value) { return fl_make(0, 1, 0, &value); }
+Word fl_chan_pack_value_m(Word value) { return fl_make(0, 1, 1, &value); }
+Word fl_chan_unpack(Word packed) { return fl_take_field(packed, 0); }
+
+static void token_release(void *data) { free(data); }
+
+Word fl_chan_new_token(void) {
+    Token *t = calloc(1, sizeof *t);
+    if (!t) fl_trap("runtime", 0, 0, "out of memory");
+    t->id = atomic_fetch_add(&serial, 1) + 1;
+    queue_init(&t->waiters);
+    return fl_external_new(t->id, token_release, t);
+}
+
+Word fl_chan_cancel_token(Word token) {
+    Token *t = fl_external_data(token);
+    Waiter *wake = NULL;
+    pal_mutex_lock(&arb);
+    t->cancelled = 1;
+    while (t->waiters.head) {
+        Reg *r = t->waiters.head;
+        commit(r->w, COMMITTED, r->index, &wake); // unlinks r
+    }
+    pal_mutex_unlock(&arb);
+    wake_all(wake);
+    fl_drop(token);
+    return 0;
+}
+
+// src/select.fl Spec: OnReceive(Port), OnSend(Port, Packed), After(Int),
+// OnToken(CancelToken), in that tag order.
+enum { EMPTY_SELECTION, ALL_CLOSED_ERROR, SELECT_TIMED_OUT, SELECT_INVALID_TIMEOUT, SELECT_SELF_RENDEZVOUS, SELECT_WAITERS_FULL, SELECT_WAIT_CAPACITY_FULL };
+
+Word fl_chan_select(Word specs, Word ms, Word timed) {
+    int n = 0;
+    for (Word l = specs; fl_tag(l); l = fl_field_borrow(l, 1)) n++;
+    Word failure = -1, detail = 0;
+    Branch *b = calloc(n ? (size_t)n : 1, sizeof *b);
+    if (!b) fl_trap("runtime", 0, 0, "out of memory");
+    int i = 0;
+    for (Word l = specs; fl_tag(l); l = fl_field_borrow(l, 1), i++) {
+        Word spec = fl_field_borrow(l, 0);
+        Word tag = fl_tag(spec);
+        b[i].kind = tag == 0 ? RECV : tag == 1 ? SEND : tag == 2 ? AFTER : TOKEN;
+        if (tag == 0 || tag == 1) b[i].ch = chan_of(fl_field_borrow(spec, 0));
+        if (tag == 1) {
+            // The Event owns the payload; each commit sends a copy.
+            Word packed = fl_field_borrow(spec, 1);
+            b[i].payload = (Slot){fl_field_borrow(packed, 0), (unsigned char)fl_field_owned(packed, 0)};
+            b[i].shared = 1;
+        }
+        if (tag == 2) {
+            Word after = fl_field_borrow(spec, 0);
+            if (after < 0 && failure < 0) {
+                failure = SELECT_INVALID_TIMEOUT;
+                detail = after;
+            }
+            b[i].deadline = deadline_after(after);
+        }
+        if (tag == 3) b[i].token = fl_external_data(fl_field_borrow(spec, 0));
+    }
+    if (!n) failure = EMPTY_SELECTION;
+    else if (timed && ms < 0 && failure < 0) {
+        failure = SELECT_INVALID_TIMEOUT;
+        detail = ms;
+    }
+    for (int x = 0; x < n && failure < 0; x++) {
+        for (int y = 0; y < n; y++) {
+            if (b[x].kind == SEND && b[y].kind == RECV && b[x].ch == b[y].ch && b[x].ch->capacity == 0) failure = SELECT_SELF_RENDEZVOUS;
+        }
+    }
+    Done done = {0};
+    int r = failure < 0 ? synchronize(b, n, timed ? ms : -1, &done) : -1;
+    free(b);
+    fl_drop(specs);
+    if (r == R_CANCELLED || r == R_COMMITTED_CANCELLED) return fl_task_abandon();
+    if (r == R_COMMIT) {
+        Word packed = fl_make(0, 1, done.has_value && done.value.managed ? 1 : 0, (Word[]){done.has_value ? done.value.value : 0});
+        return ok(fl_make(0, 2, 2, (Word[]){done.index, packed}), 1);
+    }
+    if (failure == SELECT_INVALID_TIMEOUT) return error(variant1(failure, detail, 0));
+    if (failure >= 0) return error(variant(failure));
+    return error(variant(r == R_ALL_CLOSED ? ALL_CLOSED_ERROR : r == R_TIMED_OUT ? SELECT_TIMED_OUT
+                         : r == R_WAITERS_FULL ? SELECT_WAITERS_FULL : SELECT_WAIT_CAPACITY_FULL));
+}

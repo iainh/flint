@@ -1,6 +1,6 @@
 """ROADMAP 0.23.0 §2: python3 tests/channels.py path/to/flint-or-front.
 
-Exercise flint/channel across tasks on both native
+Exercise flint/channel and flint/select across tasks on both native
 backends, with one and two CPU workers, and check the compile-time rules.
 """
 
@@ -73,6 +73,50 @@ pub fn main() -> Nil {
 ''')
         self.compare('204\nall sent\n')
 
+    def test_select_fan_in_until_all_closed(self):
+        # Two producers of different types merge through select_map. Every
+        # value arrives once, and the selector ends with AllClosed.
+        self.main.write_text('''import flint/channel
+import flint/io
+import flint/list
+import flint/select
+import flint/string
+import flint/task
+
+fn drain(s: select.Selector(String), seen: List(String)) -> List(String) {
+  case select.wait(s) {
+    Ok(item) -> drain(s, [item, ..seen])
+    Error(select.AllClosed) -> seen
+    Error(_) -> ["error", ..seen]
+  }
+}
+
+@native_only
+pub fn main() -> Nil {
+  let assert Ok(#(ints, int_rx)) = channel.bounded(capacity: 1)
+  let assert Ok(#(words, word_rx)) = channel.bounded(capacity: 0)
+  let merged = select.new()
+    |> select.select_map(select.on_receive(int_rx), fn(n) { "i" <> string.inspect(n) })
+    |> select.select_map(select.on_receive(word_rx), fn(w) { "w" <> w })
+  let out = task.scope(fn(s) {
+    let a = task.start(s, fn() {
+      list.each([1, 2, 3], fn(n) { let _ = channel.send(ints, n) Nil })
+      channel.close_sender(ints)
+    })
+    let b = task.start(s, fn() {
+      list.each(["x", "y"], fn(w) { let _ = channel.send(words, w) Nil })
+      channel.close_sender(words)
+    })
+    let seen = drain(merged, [])
+    task.await(a)
+    task.await(b)
+    list.sort(seen, string.compare)
+  })
+  io.println(string.inspect(out))
+}
+''')
+        self.compare('Ok(["i1", "i2", "i3", "wx", "wy"])\n')
+
     def test_request_reply_through_cells(self):
         # A server task answers requests that carry their own Reply end.
         self.main.write_text('''import flint/channel
@@ -118,10 +162,11 @@ pub fn main() -> Nil {
 
     def test_cancellation_leaves_parked_waiters(self):
         # DESIGN §17: a sibling's Error cancels the group. Children parked
-        # in receive and await_reply leave abnormally, and the
+        # in receive, await_reply and select leave abnormally, and the
         # group reports the first application error.
         self.main.write_text('''import flint/channel
 import flint/io
+import flint/select
 import flint/string
 import flint/task
 
@@ -129,11 +174,18 @@ import flint/task
 pub fn main() -> Nil {
   let assert Ok(#(tx, rx)) = channel.bounded(capacity: 0)
   let #(reply, wait) = channel.oneshot()
-  let out = task.try_map([0, 1, 2], fn(n) {
+  let out = task.try_map([0, 1, 2, 3], fn(n) {
     case n {
       0 -> Error("stop")
       1 -> case channel.receive(rx) { Ok(v) -> Ok(v) Error(_) -> Ok(-1) }
-      _ -> case channel.await_reply(wait, within: 60_000) { Ok(v) -> Ok(v) Error(_) -> Ok(-2) }
+      2 -> case channel.await_reply(wait, within: 60_000) { Ok(v) -> Ok(v) Error(_) -> Ok(-2) }
+      // A Selector holds closures, so each worker builds its own.
+      _ -> {
+        let idle = select.new()
+          |> select.select_map(select.on_receive(rx), fn(v) { v })
+          |> select.select_map(select.after(60_000), fn(_) { -3 })
+        case select.wait(idle) { Ok(v) -> Ok(v) Error(_) -> Ok(-4) }
+      }
     }
   })
   io.println(string.inspect(out))
@@ -148,6 +200,7 @@ pub fn main() -> Nil {
     def test_timeouts_and_limits(self):
         self.main.write_text('''import flint/channel
 import flint/io
+import flint/select
 import flint/string
 
 pub fn main() -> Nil {
@@ -157,18 +210,42 @@ pub fn main() -> Nil {
   io.println(string.inspect(channel.await_reply(wait, within: 5)))
   io.println(string.inspect(channel.await_reply(wait, within: 5)))
   io.println(string.inspect(channel.respond(reply, 1)))
+  // Two receive branches on one channel need two of its waiter slots.
+  let twice = select.new() |> select.select(select.on_receive(rx)) |> select.select(select.on_receive(rx))
+  io.println(string.inspect(select.wait_within(twice, within: 5)))
+  let once = select.new() |> select.select(select.map(select.on_receive(rx), fn(_) { Nil })) |> select.select(select.after(5))
+  io.println(string.inspect(select.wait(once)))
+  io.println(string.inspect(select.wait_within(once, within: 0)))
   channel.close_sender(tx)
-  io.println(string.inspect(channel.receive(rx)))
+  io.println(string.inspect(select.wait_within(once, within: 1000)))
+  io.println(string.inspect(select.wait(select.new() |> select.select(select.on_receive(rx)))))
 }
 ''')
         self.compare('Error(TimedSendTimeout("a"))\nError(ReplyTimedOut)\nError(ReplyCancelled)\nError(ReplyReceiverGone(1))\n'
-                     'Error(ReceiveClosed)\n')
+                     'Error(SelectWaitersFull)\nOk(Nil)\nError(SelectTimedOut)\nOk(Nil)\nError(AllClosed)\n')
+
+    def test_selectors_stay_on_their_task(self):
+        # Event and Selector hold transform closures, which workers cannot
+        # capture; tokens and channel ends can cross freely.
+        self.main.write_text('''import flint/select
+import flint/task
+
+@native_only
+pub fn main() -> Nil {
+  let s = select.new() |> select.select(select.after(1))
+  let _ = task.map([1], fn(_) { select.wait(s) })
+  Nil
+}
+''')
+        self.compare(reject='shareable')
 
     def test_payloads_must_be_shareable(self):
         for call in ('channel.send(tx, fn(x: Int) { x })',
-                     'channel.try_send(tx, fn(x: Int) { x })'):
+                     'channel.try_send(tx, fn(x: Int) { x })',
+                     'select.choose([select.on_send(tx, fn(x: Int) { x })])'):
             with self.subTest(call=call):
                 self.main.write_text(f'''import flint/channel
+import flint/select
 
 pub fn main() -> Nil {{
   let assert Ok(#(tx, _rx)) = channel.bounded(capacity: 1)
@@ -179,9 +256,10 @@ pub fn main() -> Nil {{
                 self.compare(reject='shareable')
 
     def test_blocking_operations_suspend(self):
-        for call in ('channel.send(tx, 1)', 'channel.receive(rx)'):
+        for call in ('channel.send(tx, 1)', 'channel.receive(rx)', 'select.wait(select.new())'):
             with self.subTest(call=call):
                 self.main.write_text(f'''import flint/channel
+import flint/select
 
 @no_suspend
 fn step(tx: channel.Sender(Int), rx: channel.Receiver(Int)) -> Nil {{

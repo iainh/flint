@@ -1,0 +1,302 @@
+//// Waiting for the first of several channel operations, timers and tokens.
+////
+//// An `Event(a)` describes one or more things to wait for and what each
+//// produces. It is an immutable description, not a registration, so one
+//// event can be waited on many times and by many tasks. `choose`, `wait`
+//// and `wait_within` commit exactly one ready branch: a losing `on_send`
+//// never sends its value, and a losing `on_receive` never takes one.
+//// Transforms from `map` and `select_map` run after the commit, outside
+//// every runtime lock.
+////
+//// Every selection and every channel operation commits under one runtime
+//// arbiter, so a value sent or a channel closed while a selection is
+//// registering is never missed. Payloads in `on_send` must be shareable
+//// immutable data. A selection waits like `channel.receive`: it lends its
+//// worker, refuses with `SelectWaitCapacityFull` when no replacement thread
+//// is left and leaves abnormally if its task is cancelled.
+////
+//// ```flint
+//// import flint/channel
+//// import flint/select
+////
+//// let assert Ok(#(numbers_tx, numbers)) = channel.bounded(capacity: 1)
+//// let assert Ok(#(_words_tx, words)) = channel.bounded(capacity: 1)
+//// assert channel.send(numbers_tx, 5) == Ok(Nil)
+//// let either = select.new()
+////   |> select.select_map(select.on_receive(numbers), fn(n) { n * 2 })
+////   |> select.select_map(select.on_receive(words), fn(w: String) { 0 })
+//// assert select.wait(either) == Ok(10)
+//// // Both senders were dropped after their last use, so nothing can arrive.
+//// assert select.wait_within(either, within: 1000) == Error(select.AllClosed)
+//// ```
+
+import flint/channel.{type Receiver, type Sender}
+import flint/list
+
+/// A reusable description of what to wait for and what it produces.
+pub opaque type Event(a) { Event(branches: List(Branch(a))) }
+
+/// A set of events that all produce the same type, built with `new` and
+/// `select` in a pipeline.
+pub opaque type Selector(a) { Selector(branches: List(Branch(a))) }
+
+/// A one-way flag that wakes every selection waiting on `on_token`.
+pub opaque type CancelToken { RawToken(Int) }
+
+/// Why a selection committed nothing.
+pub type SelectError {
+  /// There were no events to wait for.
+  EmptySelection
+  /// Every channel branch was closed and no `after` or `on_token` branch
+  /// could still fire.
+  AllClosed
+  /// The `wait_within` deadline passed first.
+  SelectTimedOut
+  /// An `after` or `wait_within` duration was negative.
+  SelectInvalidTimeout(Int)
+  /// One unbuffered channel appeared as both `on_send` and `on_receive`,
+  /// which could only pair with itself.
+  SelectSelfRendezvous
+  /// A channel already had `max_waiters` waiting operations.
+  SelectWaitersFull
+  /// No replacement thread was left for a waiting worker.
+  SelectWaitCapacityFull
+}
+
+// The runtime reads only these, in this tag order (src/channel.c).
+type Spec {
+  OnReceive(Port)
+  OnSend(Port, Packed)
+  After(Int)
+  OnToken(CancelToken)
+}
+
+type Branch(a) { Branch(spec: Spec, finish: fn(Packed) -> a) }
+
+// An endpoint or payload with its element type erased. Each Branch keeps
+// the only function that reads it back at the original type.
+type Port { RawPort(Int) }
+type Packed { RawPacked(Int) }
+
+/// Fires when `rx` has a value, producing it.
+///
+/// ```flint
+/// import flint/channel
+/// import flint/select
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+/// assert channel.send(tx, 3) == Ok(Nil)
+/// assert select.choose([select.on_receive(rx)]) == Ok(3)
+/// ```
+pub fn on_receive(from rx: Receiver(a)) -> Event(a) {
+  Event([Branch(OnReceive(chan_port_receiver(rx)), fn(p) { chan_unpack(p) })])
+}
+
+/// Fires when `tx` takes `value`. A losing branch never sends it.
+///
+/// ```flint
+/// import flint/channel
+/// import flint/select
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+/// assert select.choose([select.on_send(tx, "hi")]) == Ok(Nil)
+/// assert select.choose([select.on_send(tx, "again"), select.after(0)]) == Ok(Nil)
+/// assert channel.try_receive(rx) == Ok("hi")
+/// // "again" lost to the timer, and tx is gone.
+/// assert channel.try_receive(rx) == Error(channel.TryReceiveClosed)
+/// ```
+pub fn on_send(to tx: Sender(a), value value: a) -> Event(Nil) {
+  Event([Branch(OnSend(chan_port_sender(tx), chan_pack_value(value)), fn(_) { Nil })])
+}
+
+/// Fires `ms` milliseconds after each selection starts waiting on it.
+///
+/// `after(0)` fires at once, but only when no other branch is ready.
+///
+/// ```flint
+/// import flint/select
+///
+/// assert select.choose([select.after(1)]) == Ok(Nil)
+/// assert select.choose([select.after(-1)]) == Error(select.SelectInvalidTimeout(-1))
+/// ```
+pub fn after(ms: Int) -> Event(Nil) {
+  Event([Branch(After(ms), fn(_) { Nil })])
+}
+
+/// Fires once `token` is cancelled, including if it already was.
+///
+/// ```flint
+/// import flint/select
+///
+/// let token = select.new_token()
+/// select.cancel_token(token)
+/// assert select.choose([select.on_token(token)]) == Ok(Nil)
+/// ```
+pub fn on_token(token: CancelToken) -> Event(Nil) {
+  Event([Branch(OnToken(token), fn(_) { Nil })])
+}
+
+/// Creates an uncancelled token.
+///
+/// ```flint
+/// import flint/select
+///
+/// let token = select.new_token()
+/// assert select.choose([select.on_token(token), select.map(select.after(0), fn(_) { Nil })]) == Ok(Nil)
+/// ```
+@no_suspend
+pub fn new_token() -> CancelToken { chan_new_token() }
+
+/// Cancels `token` for every copy, waking each selection waiting on it.
+///
+/// ```flint
+/// import flint/select
+///
+/// let token = select.new_token()
+/// let s = select.new() |> select.select(select.on_token(token))
+/// assert select.wait_within(s, within: 0) == Error(select.SelectTimedOut)
+/// select.cancel_token(token)
+/// assert select.wait_within(s, within: 0) == Ok(Nil)
+/// ```
+@no_suspend
+pub fn cancel_token(token: CancelToken) -> Nil { chan_cancel_token(token) }
+
+/// Changes what `event` produces. `transform` runs after the commit.
+///
+/// ```flint
+/// import flint/select
+///
+/// let later = select.map(select.after(0), fn(_) { "timer" })
+/// assert select.choose([later]) == Ok("timer")
+/// ```
+pub fn map(event: Event(a), with transform: fn(a) -> b) -> Event(b) {
+  let Event(branches) = event
+  Event(list.map(branches, fn(b) {
+    let Branch(spec, finish) = b
+    Branch(spec, fn(p) { transform(finish(p)) })
+  }))
+}
+
+/// Waits for the first of `events` and returns what it produces.
+///
+/// Returns `AllClosed` at once when every channel is closed and there is
+/// no `after` or `on_token` branch.
+///
+/// ```flint
+/// import flint/channel
+/// import flint/select
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+/// channel.close_sender(tx)
+/// assert select.choose([select.on_receive(rx)]) == Error(select.AllClosed)
+/// assert select.choose([]) == Error(select.EmptySelection)
+/// ```
+pub fn choose(events: List(Event(a))) -> Result(a, SelectError) {
+  run(list.flat_map(events, fn(e) { let Event(branches) = e branches }), 0, False)
+}
+
+/// Starts an empty selector.
+///
+/// ```flint
+/// import flint/select
+///
+/// let empty: select.Selector(Int) = select.new()
+/// assert select.wait(empty) == Error(select.EmptySelection)
+/// ```
+pub fn new() -> Selector(a) { Selector([]) }
+
+/// Adds `event` to `selector`.
+///
+/// ```flint
+/// import flint/select
+///
+/// let s = select.new() |> select.select(select.after(0))
+/// assert select.wait(s) == Ok(Nil)
+/// ```
+pub fn select(selector: Selector(a), event: Event(a)) -> Selector(a) {
+  let Selector(branches) = selector
+  let Event(more) = event
+  Selector(list.append(branches, more))
+}
+
+/// Adds `event` to `selector`, transforming what it produces with `f`.
+///
+/// ```flint
+/// import flint/select
+///
+/// let s = select.new() |> select.select_map(select.after(0), fn(_) { "tick" })
+/// assert select.wait(s) == Ok("tick")
+/// ```
+pub fn select_map(selector: Selector(b), event: Event(a), mapping f: fn(a) -> b) -> Selector(b) {
+  select(selector, map(event, f))
+}
+
+/// Waits for the first event in `selector`.
+///
+/// ```flint
+/// import flint/channel
+/// import flint/select
+///
+/// let assert Ok(#(tx, rx)) = channel.bounded(capacity: 1)
+/// let s = select.new() |> select.select(select.on_receive(rx))
+/// assert channel.send(tx, "x") == Ok(Nil)
+/// assert select.wait(s) == Ok("x")
+/// channel.close_sender(tx)
+/// assert select.wait(s) == Error(select.AllClosed)
+/// ```
+pub fn wait(from selector: Selector(a)) -> Result(a, SelectError) {
+  let Selector(branches) = selector
+  run(branches, 0, False)
+}
+
+/// Like `wait`, returning `SelectTimedOut` after `ms` milliseconds.
+///
+/// A selector whose channels are all closed and that has no `after` or
+/// `on_token` branch returns `AllClosed` without waiting. `within: 0` never
+/// waits and needs no replacement thread.
+///
+/// ```flint
+/// import flint/select
+///
+/// let token = select.new_token()
+/// let s = select.new() |> select.select(select.on_token(token)) |> select.select(select.after(1000))
+/// assert select.wait_within(s, within: 0) == Error(select.SelectTimedOut)
+/// assert select.wait_within(s, within: -5) == Error(select.SelectInvalidTimeout(-5))
+/// ```
+pub fn wait_within(from selector: Selector(a), within ms: Int) -> Result(a, SelectError) {
+  let Selector(branches) = selector
+  run(branches, ms, True)
+}
+
+fn run(branches: List(Branch(a)), ms: Int, timed: Bool) -> Result(a, SelectError) {
+  let specs = list.map(branches, fn(b) { let Branch(spec, _) = b spec })
+  case chan_select(specs, ms, timed) {
+    Ok(#(index, packed)) -> finish(branches, index, packed)
+    Error(e) -> Error(e)
+  }
+}
+
+fn finish(branches: List(Branch(a)), index: Int, packed: Packed) -> Result(a, SelectError) {
+  case branches {
+    [Branch(_, f), ..rest] -> case index {
+      0 -> Ok(f(packed))
+      _ -> finish(rest, index - 1, packed)
+    }
+    [] -> Error(EmptySelection)
+  }
+}
+
+// src/channel.c, named like the primitives in src/channel.fl.
+@no_suspend
+fn chan_port_receiver(rx: Receiver(a)) -> Port {}
+@no_suspend
+fn chan_port_sender(tx: Sender(a)) -> Port {}
+@no_suspend
+fn chan_pack_value(value: a) -> Packed {}
+@no_suspend
+fn chan_unpack(packed: Packed) -> a {}
+@no_suspend
+fn chan_new_token() -> CancelToken {}
+@no_suspend
+fn chan_cancel_token(token: CancelToken) -> Nil {}
+fn chan_select(specs: List(Spec), ms: Int, timed: Bool) -> Result(#(Int, Packed), SelectError) {}

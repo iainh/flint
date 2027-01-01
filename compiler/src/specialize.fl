@@ -280,7 +280,7 @@ fn worker(name: String) -> Bool {
 
 fn payload(name: String) -> Bool {
   case name {
-    "flint/channel.chan_" <> op -> string.ends_with(op, "_value")
+    "flint/channel.chan_" <> op | "flint/select.chan_" <> op -> string.ends_with(op, "_value")
     _ -> False
   }
 }
@@ -295,7 +295,7 @@ fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty
         // Check the worker's input and output before erasing the payload
         // types to the managed/scalar bits in the runtime entry point.
         case worker(name) {
-          // DESIGN §18: a channel or reply payload crosses threads.
+          // DESIGN §18: a channel, reply or select payload crosses threads.
           False -> case payload(name), list.last(args) {
             True, Ok(t) -> case contracts.transferable(modules, t) {
               True -> Ok(Step(name, work))
