@@ -173,6 +173,7 @@ static PAL_THREAD_FN(worker) {
             // Fresh work normally waits until the line is empty. Yielding jobs
             // keep rejoining it, so wait for a permit among them.
             handoffs--;
+            pal_cond_broadcast(&changed); // the yielding job follows this thread
             resume();
             claims--;
         } else {
@@ -320,6 +321,9 @@ void fl_group_yield(void) {
     pal_mutex_unlock(&lock);
     pal_yield();
     pal_mutex_lock(&lock);
+    // With one permit, a single yield must run the ready job first. Idle
+    // threads need only the lock to get in line, so this wait is short.
+    while (handoffs) pal_cond_wait(&changed, &lock);
     resume();
     pal_mutex_unlock(&lock);
 }
