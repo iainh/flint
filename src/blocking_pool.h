@@ -1,5 +1,6 @@
 #ifndef FLINT_BLOCKING_POOL_H
 #define FLINT_BLOCKING_POOL_H
+#include <stddef.h>
 
 // DESIGN §18: a bounded pool of threads for calls that block in C, kept
 // apart from the CPU workers in pool.c. FLINT_BLOCKING_THREADS caps its
@@ -12,6 +13,7 @@ struct FlBlockingJob {
     void *ctx;
     FlBlockingJob *next;
     int done;
+    size_t capture_bytes;
 };
 
 // 1 admits the job. 0 refuses it before anything runs: the caller still

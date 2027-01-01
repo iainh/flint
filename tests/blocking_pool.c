@@ -76,6 +76,30 @@ static Word gated_work(Word env) {
 Word fl_task_blocking_run(Word work, Word (*invoke)(Word), Word managed);
 static Word blocking(Word work) { return fl_task_blocking_run(work, gated_work, 1); }
 
+static Word echo(Word work) { return work; }
+
+static void capture_limit(void) {
+    // One job slot remains, but a 32-byte closure with a 64-byte capture
+    // exceeds the remaining 95 bytes. Completion restores the whole budget.
+    FlBlockingJob held = {.run = blocking_read, .capture_bytes = 1};
+    assert(fl_task_blocking_submit(&held));
+    Word out = fl_task_blocking_run(closure(), echo, 1);
+    assert(fl_tag(out) == 1);
+    fl_drop(out);
+    writer(NULL);
+    fl_task_blocking_wait(&held);
+    out = fl_task_blocking_run(closure(), echo, 1);
+    assert(fl_tag(out) == 0);
+    fl_drop(out);
+
+    // A managed array's slots retain their contents, including aliases.
+    Word items = fl_array_new_managed(40, fl_literal("x", 1));
+    assert(fl_task_capture_bytes(items, 512 + 40 * 64) == 512 + 40 * 64);
+    out = fl_task_blocking_run(fl_make1(0, 1, items), echo, 1);
+    assert(fl_tag(out) == 1);
+    fl_drop(out);
+}
+
 // With the pool full, a request is refused before its work enters C. Its
 // captures are released once, here, and the result is TaskWaitCapacityFull.
 // The writer outside the refused caller still runs and opens the gate.
@@ -155,6 +179,7 @@ int main(void) {
     setenv("FLINT_WORKERS", "1", 1);
     setenv("FLINT_BLOCKING_THREADS", "2", 1);
     setenv("FLINT_BLOCKING_JOBS", "2", 1);
+    setenv("FLINT_BLOCKING_BYTES", "96", 1);
     assert(fl_workers() == 1);
     assert(!pipe(pipe_fd) && !pipe(gate));
 #ifndef _WIN32
@@ -169,5 +194,6 @@ int main(void) {
     in_pool(after_entry);
     assert(atomic_load(&released) == 1);
     in_pool(before_entry);
+    capture_limit();
     return 0;
 }

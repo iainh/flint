@@ -44,7 +44,7 @@ pub type RuntimeCause {
   TaskInvalidTimeout(Int)
   /// The worker pool could not launch a task.
   TaskLaunchFailed
-  /// No replacement worker was available before a blocking wait.
+  /// A wait or blocking job exceeded the runtime's admission limits.
   TaskWaitCapacityFull
   /// A supervisor gave up restarting its children.
   TaskSupervisorEscalated(String)
@@ -369,6 +369,9 @@ pub fn with_timeout(body: fn() -> a, within ms: Int) -> Result(TimeoutOutcome(a)
 /// `Error(TaskFailure(Some(TaskWaitCapacityFull), []))`. Once started, `work`
 /// runs to the end. If the caller was cancelled meanwhile, its value is
 /// released and the caller leaves like a failed `await`.
+/// `FLINT_BLOCKING_THREADS`, `FLINT_BLOCKING_JOBS` and `FLINT_BLOCKING_BYTES`
+/// limit threads, admitted jobs and capture storage (defaults: 16, 64 and
+/// 64 MiB). The byte limit counts queued and running jobs together.
 ///
 /// ```flint
 /// import flint/task

@@ -42,6 +42,7 @@ struct Header {
     // with the array flag saves one word per box without reducing the mask.
     uint32_t tag;
     _Bool managed_array;
+    unsigned char size_log2; // rounded allocation charge, in existing padding
 };
 
 typedef struct {
@@ -77,11 +78,54 @@ static void init_header(Header *h, uint64_t mask) {
     h->managed_array = 0;
 }
 
+static unsigned char size_log2(size_t size) {
+    return (unsigned char)(64 - __builtin_clzll(size - 1));
+}
+
 static void *allocate(size_t size, uint64_t mask) {
     Header *h = malloc(size);
     if (!h) fl_trap("runtime", 0, 0, "out of memory");
     init_header(h, mask);
+    h->size_log2 = size_log2(size);
     return h;
+}
+
+// Walk the same owned edges as fl_drop, without mutating shared inputs.
+// Charge aliases per edge. Stop at the budget even for highly shared DAGs.
+size_t fl_task_capture_bytes(Word owner, size_t limit) {
+    Word local[32], *stack = local;
+    size_t used = 1, capacity = 32, total = 0;
+    stack[0] = owner;
+    while (used) {
+        Header *h = (Header *)stack[--used];
+        if (atomic_load_explicit(&h->refs, memory_order_relaxed) == UINT64_MAX) continue;
+        if (h->size_log2 >= 64) goto refused;
+        size_t charge = UINT64_C(1) << h->size_log2;
+        if (charge > limit - total) goto refused;
+        total += charge;
+        uint64_t mask = h->mask;
+        Word n = h->managed_array ? ((Array *)h)->len : 0;
+        while (n || mask) {
+            if (used == capacity) {
+                Word *next = malloc(2 * capacity * sizeof(Word));
+                if (!next) goto refused;
+                memcpy(next, stack, used * sizeof(Word));
+                if (stack != local) free(stack);
+                stack = next;
+                capacity *= 2;
+            }
+            if (n) stack[used++] = ((Array *)h)->data[--n];
+            else {
+                stack[used++] = ((Box *)h)->fields[__builtin_ctzll(mask)];
+                mask &= mask - 1;
+            }
+        }
+    }
+    if (stack != local) free(stack);
+    return total;
+refused:
+    if (stack != local) free(stack);
+    return SIZE_MAX;
 }
 
 Word fl_copy(Word owner) {
@@ -466,6 +510,7 @@ int fl_buffer_grow(FlBuffer *buffer, uint64_t capacity) {
     if (capacity >= SIZE_MAX - sizeof(String)) return 0;
     String *s = realloc(buffer->storage, sizeof(String) + capacity + 1);
     if (!s) return 0;
+    s->header.size_log2 = size_log2(sizeof(String) + capacity + 1);
     buffer->storage = s;
     buffer->data = s->bytes;
     buffer->cap = capacity;
@@ -500,7 +545,10 @@ Word fl_buffer_finish(FlBuffer *buffer) {
     String *s = buffer->storage;
     if (buffer->len < buffer->cap) {
         String *trimmed = realloc(s, sizeof(String) + buffer->len + 1);
-        if (trimmed) s = trimmed;
+        if (trimmed) {
+            s = trimmed;
+            s->header.size_log2 = size_log2(sizeof(String) + buffer->len + 1);
+        }
     }
     init_header(&s->header, 0);
     s->len = buffer->len;
@@ -554,6 +602,7 @@ Word fl_writer_write(Word buffer, Word text) {
     } else if (end > writer_capacity(w->len)) {
         w = realloc(w, sizeof(String) + writer_capacity(end) + 1);
         if (!w) fl_trap("writer", 0, 0, "out of memory");
+        w->header.size_log2 = size_log2(sizeof(String) + writer_capacity(end) + 1);
     }
     memcpy(w->bytes + w->len, s->bytes, s->len + 1);
     w->len = end;
@@ -566,7 +615,10 @@ Word fl_writer_finish(Word buffer) {
     String *w = (String *)buffer;
     if (atomic_load_explicit(&w->header.refs, memory_order_acquire) == 1 && w->len < writer_capacity(w->len)) {
         String *trimmed = realloc(w, sizeof(String) + w->len + 1);
-        if (trimmed) return (Word)trimmed;
+        if (trimmed) {
+            trimmed->header.size_log2 = size_log2(sizeof(String) + trimmed->len + 1);
+            return (Word)trimmed;
+        }
     }
     return buffer;
 }
@@ -688,6 +740,7 @@ static Word line_text(const char *line, size_t len) {
     memcpy(slot.bytes, line, len);
     slot.len = len;
     slot.bytes[len] = 0;
+    slot.header.size_log2 = size_log2(sizeof(String) + capacity);
     atomic_store_explicit(&slot.header.refs, 2, memory_order_relaxed);
     return (Word)&slot;
 }

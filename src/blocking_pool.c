@@ -10,6 +10,7 @@ static pal_cond queued = PAL_COND_INIT, finished = PAL_COND_INIT;
 static pal_once once = PAL_ONCE_INIT;
 static FlBlockingJob *head, **tail = &head;
 static int max_threads, max_jobs, threads, admitted;
+static size_t max_bytes = 64 * 1024 * 1024, retained;
 
 static int limit(const char *name, int fallback) {
     const char *env = getenv(name);
@@ -22,6 +23,12 @@ static int limit(const char *name, int fallback) {
 static void init(void) {
     max_threads = limit("FLINT_BLOCKING_THREADS", 16);
     max_jobs = limit("FLINT_BLOCKING_JOBS", 64);
+    const char *env = getenv("FLINT_BLOCKING_BYTES");
+    if (env && *env >= '1' && *env <= '9') {
+        char *end;
+        unsigned long long n = strtoull(env, &end, 10);
+        if (!*end && n < SIZE_MAX) max_bytes = n;
+    }
 }
 
 static PAL_THREAD_FN(worker) {
@@ -37,6 +44,7 @@ static PAL_THREAD_FN(worker) {
         pal_mutex_lock(&lock);
         job->done = 1;
         admitted--;
+        retained -= job->capture_bytes;
         pal_cond_broadcast(&finished);
     }
     return PAL_THREAD_RETURN;
@@ -45,7 +53,7 @@ static PAL_THREAD_FN(worker) {
 int fl_task_blocking_submit(FlBlockingJob *job) {
     pal_call_once(&once, init);
     pal_mutex_lock(&lock);
-    if (admitted == max_jobs) {
+    if (admitted == max_jobs || job->capture_bytes > max_bytes - retained) {
         pal_mutex_unlock(&lock);
         return 0;
     }
@@ -62,6 +70,7 @@ int fl_task_blocking_submit(FlBlockingJob *job) {
         }
     }
     admitted++;
+    retained += job->capture_bytes;
     job->done = 0;
     job->next = NULL;
     *tail = job;
@@ -100,7 +109,8 @@ Word fl_task_blocking_run(Word work, Word (*invoke)(Word), Word managed) {
         return fl_task_abandon();
     }
     Call c = {.invoke = invoke, .work = work};
-    FlBlockingJob job = {.run = call, .ctx = &c};
+    pal_call_once(&once, init);
+    FlBlockingJob job = {.run = call, .ctx = &c, .capture_bytes = fl_task_capture_bytes(work, max_bytes)};
     if (!fl_task_blocking_submit(&job)) {
         fl_drop(work);
         return fl_task_error(fl_task_failure(FL_TASK_WAIT_CAPACITY_FULL, 0));

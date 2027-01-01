@@ -61,6 +61,8 @@ Word fl_field(Word box, Word index);
 Word fl_take_field(Word box, Word index);
 Word fl_copy(Word owner);
 void fl_drop(Word owner);
+// Borrow the capture graph. SIZE_MAX means the admission budget was exceeded.
+size_t fl_task_capture_bytes(Word owner, size_t limit);
 Word fl_list_restore(Word prefix, Word suffix);
 Word fl_list_push(Word out, Word items, Word mask);
 // Bit arrays own one immutable byte buffer. Slices borrow the same storage

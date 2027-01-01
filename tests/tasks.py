@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class Tasks(unittest.TestCase):
@@ -517,6 +518,24 @@ import flint/task
         expected = 'in blocking\ndone\nmapped\nfinished\nstopped\n'
         self.compare(expected)
         self.leak_check(expected)
+
+    def test_blocking_capture_budget(self):
+        self.main.write_text('''import flint/io
+import flint/option.{Some}
+import flint/string
+import flint/task
+
+@native_only pub fn main() -> Nil {
+  let text = string.append("large captured value", " that must be refused")
+  case task.blocking(fn() { io.println(text) }) {
+    Error(task.TaskFailure(Some(task.TaskWaitCapacityFull), [])) -> io.println("refused")
+    _ -> io.println("unexpected")
+  }
+  io.println(text)
+}
+''')
+        with patch.dict(os.environ, FLINT_BLOCKING_BYTES='64'):
+            self.compare('refused\nlarge captured value that must be refused\n')
 
     def test_race_rejects_unshareable_data(self):
         for body in ('task.race(fn() { fn(x: Int) { x } }, fn() { fn(x: Int) { x } })',
