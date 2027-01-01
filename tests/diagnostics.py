@@ -483,6 +483,341 @@ class Diagnostics(unittest.TestCase):
                 self.assertEqual(payload['message'], expected_msg)
                 self.assertIn(expected_hint, payload['hint'])
 
+    def test_native_only_and_no_suspend_causal_chains(self):
+        self.main.write_text(
+            'import flint/io\n'
+            'import flint/task\n'
+            '\n'
+            'fn score_row(row: Int) -> Int { read_override(row) }\n'
+            'fn read_override(row: Int) -> Int {\n'
+            '  let _ = io.read_line()\n'
+            '  row\n'
+            '}\n'
+            'pub fn main() -> Nil {\n'
+            '  let _ = task.map_limit([1, 2], fn(row) { score_row(row) }, concurrency: 2)\n'
+            '  Nil\n'
+            '}\n'
+        )
+        human = self.run_cli('check', '--color=never').stderr
+        self.assertIn('-- WORKER PLACEMENT [native_only_in_worker]', human)
+        self.assertIn("Note: calls 'score_row' (src/main.fl:10:", human)
+        self.assertIn("Note: 'score_row' calls 'read_override' (src/main.fl:4:", human)
+        self.assertIn("Note: 'read_override' calls 'io.read_line', which is @native_only (src/main.fl:6:", human)
+
+        payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+        self.assertEqual(payload['code'], 'native_only_in_worker')
+        self.assertEqual(len(payload['labels']), 3)
+        self.assertEqual([lbl['line'] for lbl in payload['labels']], [10, 4, 6])
+
+        compact = self.run_cli('check', '--format', 'compact').stderr
+        self.assertEqual(len(compact.splitlines()), 1)
+        self.assertIn('requires @native_only placement', compact)
+
+        # 6-hop @no_suspend chain is capped at 4 steps (first 2 + last 2).
+        self.main.write_text(
+            'pub fn wait(x: Int) -> Int { x }\n'
+            'fn h5(x: Int) -> Int { wait(x) }\n'
+            'fn h4(x: Int) -> Int { h5(x) }\n'
+            'fn h3(x: Int) -> Int { h4(x) }\n'
+            'fn h2(x: Int) -> Int { h3(x) }\n'
+            'fn h1(x: Int) -> Int { h2(x) }\n'
+            '@no_suspend pub fn run(x: Int) -> Int { h1(x) }\n'
+            'pub fn main() -> Nil { Nil }\n'
+        )
+        payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+        self.assertEqual(payload['code'], 'suspend_in_no_suspend')
+        self.assertEqual(len(payload['labels']), 4)
+        self.assertIn("'run' calls 'h1'", payload['labels'][0]['message'])
+        self.assertIn("'h5' calls 'wait', which may suspend", payload['labels'][-1]['message'])
+
+    def test_borrow_and_noescape_causal_labels(self):
+        self.main.write_text(
+            'fn store(f) { f }\n'
+            'fn bad(@borrow x: Int) -> Int {\n'
+            '  let _ = store(fn() { x + 1 })\n'
+            '  0\n'
+            '}\n'
+            'pub fn main() -> Nil { Nil }\n'
+        )
+        payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+        self.assertEqual(payload['code'], 'borrowed_escape')
+        self.assertEqual(len(payload['labels']), 2)
+        self.assertEqual(payload['labels'][0]['line'], 2)
+        self.assertIn("'x' is borrowed here", payload['labels'][0]['message'])
+        self.assertEqual(payload['labels'][1]['line'], 3)
+        self.assertIn("'x' is captured by this closure", payload['labels'][1]['message'])
+
+        self.main.write_text(
+            'fn save(@noescape cb: fn() -> Int) {\n'
+            '  let call = cb\n'
+            '  fn() { call() }\n'
+            '}\n'
+            'pub fn main() -> Nil { Nil }\n'
+        )
+        payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+        self.assertEqual(payload['code'], 'borrowed_escape')
+        msgs = [lbl['message'] for lbl in payload['labels']]
+        self.assertTrue(any("'cb' is declared @noescape here" in m for m in msgs), msgs)
+        self.assertTrue(any("'cb' is captured by this closure" in m for m in msgs), msgs)
+        self.assertTrue(any("'cb' escapes through this return value" in m for m in msgs), msgs)
+
+    def test_task_rights_causal_labels(self):
+        self.main.write_text(
+            'import flint/task\n'
+            'pub fn main() -> Nil {\n'
+            '  let _ = task.scope(fn(s) {\n'
+            '    let h = task.start(s, fn() { 1 })\n'
+            '    task.discard(h)\n'
+            '    task.await(h)\n'
+            '  })\n'
+            '  Nil\n'
+            '}\n'
+        )
+        payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+        self.assertEqual(payload['code'], 'task_right_error')
+        self.assertEqual(payload['line'], 6)
+        self.assertEqual(len(payload['labels']), 2)
+        self.assertEqual(payload['labels'][0]['line'], 4)
+        self.assertIn("task handle 'h' was started here", payload['labels'][0]['message'])
+        self.assertEqual(payload['labels'][1]['line'], 5)
+        self.assertIn("'h' was already consumed here", payload['labels'][1]['message'])
+
+        # Dropping arm is primary even when it appears first.
+        self.main.write_text(
+            'import flint/task\n'
+            'fn run(flag: Bool) {\n'
+            '  task.scope(fn(s) {\n'
+            '    let h = task.start(s, fn() { 1 })\n'
+            '    case flag {\n'
+            '      False -> 0\n'
+            '      True -> task.await(h)\n'
+            '    }\n'
+            '  })\n'
+            '}\n'
+            'pub fn main() -> Nil { Nil }\n'
+        )
+        payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+        self.assertEqual(payload['code'], 'task_right_error')
+        self.assertEqual(payload['line'], 6)
+        self.assertEqual(len(payload['labels']), 2)
+        self.assertEqual(payload['labels'][0]['line'], 4)
+        self.assertEqual(payload['labels'][1]['line'], 7)
+        self.assertIn("'h' was consumed in another case arm here", payload['labels'][1]['message'])
+
+        self.main.write_text('''import flint/task
+pub fn main() -> Nil {
+  let _ = task.scope(fn(s) {
+    let _ = task.scope(fn(inner) {
+      let h = task.start(s, fn() { 1 })
+      task.await(h)
+    })
+    Nil
+  })
+  Nil
+}
+''')
+        payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+        self.assertEqual(payload['code'], 'task_right_error')
+        self.assertEqual(payload['line'], 5)
+        self.assertEqual(payload['labels'][0]['line'], 3)
+        self.assertEqual(payload['labels'][0]['message'], "task scope 's' was introduced here")
+
+    def test_prover_range_and_variant_facts(self):
+        self.main.write_text(
+            'fn probe(n: Int) {\n'
+            '  assert n >= 0\n'
+            '  assert n < 0\n'
+            '}\n'
+            'pub fn main() -> Nil { Nil }\n'
+        )
+        payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+        self.assertEqual(payload['code'], 'false_assertion')
+        self.assertEqual(payload['message'], 'assertion is always false')
+        self.assertIn("The prover knows 'n' is >= 0 at this point.", payload['hint'])
+        self.assertEqual(len(payload['labels']), 1)
+        self.assertEqual(payload['labels'][0]['line'], 2)
+        self.assertIn("'n' was narrowed to >= 0 here", payload['labels'][0]['message'])
+
+        self.main.write_text(
+            'fn probe(n: Int) {\n'
+            '  case n {\n'
+            '    x if x > 5 && x <= 5 -> 1\n'
+            '    _ -> 0\n'
+            '  }\n'
+            '}\n'
+            'pub fn main() -> Nil { Nil }\n'
+        )
+        payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+        self.assertEqual(payload['code'], 'invalid_guard')
+        self.assertEqual(payload['message'], 'case guard is always false')
+        self.assertIn("The prover knows 'x' is >= 6 at this point.", payload['hint'])
+        self.assertEqual(len(payload['labels']), 1)
+        self.assertIn("'x' was narrowed to >= 6 here", payload['labels'][0]['message'])
+
+        self.main.write_text(
+            'type State { Idle Busy(Int) }\n'
+            'fn probe(s: State) {\n'
+            '  case s {\n'
+            '    Idle -> {\n'
+            '      let assert Busy(_) = s\n'
+            '      Nil\n'
+            '    }\n'
+            '    _ -> Nil\n'
+            '  }\n'
+            '}\n'
+            'pub fn main() -> Nil { Nil }\n'
+        )
+        payload = json.loads(self.run_cli('check', '--format', 'json').stderr)
+        self.assertEqual(payload['code'], 'false_assertion')
+        self.assertEqual(payload['message'], 'assertion pattern can never match')
+        self.assertIn("The prover knows 's' is 'Idle', which cannot match 'Busy'.", payload['hint'])
+        self.assertEqual(len(payload['labels']), 1)
+        self.assertEqual(payload['labels'][0]['line'], 4)
+        self.assertIn("'s' was narrowed to 'Idle' here", payload['labels'][0]['message'])
+
+    def json_errors(self, *args):
+        raw = self.run_cli(*args).stderr.strip()
+        if not raw:
+            return []
+        return [json.loads(line) for line in raw.splitlines()]
+
+    def test_phase6_poison_suppresses_cascades(self):
+        # Unknown name used across arithmetic, field access, and call should report only 1 error.
+        self.main.write_text(
+            'pub fn main() -> Int {\n'
+            '  let x = unknown_var\n'
+            '  let a = x + 1\n'
+            '  let b = x.name\n'
+            '  let c = x(1, 2)\n'
+            '  let _ = b\n'
+            '  let _ = c\n'
+            '  a\n'
+            '}\n'
+        )
+        items = self.json_errors('check', '--format', 'json')
+        self.assertEqual(len(items), 1, items)
+        self.assertEqual(items[0]['code'], 'unknown_name')
+        self.assertIn('unknown_var', items[0]['message'])
+
+        # Failed let annotation binds poison so downstream use does not cascade.
+        self.main.write_text(
+            'pub fn main() -> Int {\n'
+            '  let n: Int = "not_an_int"\n'
+            '  n + 1\n'
+            '}\n'
+        )
+        items = self.json_errors('check', '--format', 'json')
+        self.assertEqual(len(items), 1, items)
+        self.assertEqual(items[0]['code'], 'type_mismatch')
+        self.assertEqual(items[0]['line'], 2)
+
+        # Unannotated broken helper poisons its return type so callers do not cascade.
+        self.main.write_text(
+            'fn broken() { missing_val }\n'
+            'pub fn main() -> Int {\n'
+            '  let v = broken()\n'
+            '  let _ = v + 1\n'
+            '  let _ = v <> "hi"\n'
+            '  0\n'
+            '}\n'
+        )
+        items = self.json_errors('check', '--format', 'json')
+        self.assertEqual(len(items), 1, items)
+        self.assertEqual(items[0]['code'], 'unknown_name')
+        self.assertIn('missing_val', items[0]['message'])
+
+        # Case arm mismatch poisons case result so enclosing return annotation does not cascade.
+        self.main.write_text(
+            'pub fn main() -> Int {\n'
+            '  case True {\n'
+            '    True -> "a"\n'
+            '    False -> 1\n'
+            '  }\n'
+            '}\n'
+        )
+        items = self.json_errors('check', '--format', 'json')
+        self.assertEqual(len(items), 1, items)
+        self.assertEqual(items[0]['code'], 'type_mismatch')
+        self.assertIn('case branch', items[0]['message'])
+
+    def test_phase6_multi_error_ordering_and_max_errors(self):
+        # Independent errors across multiple modules are reported in deterministic path and line order.
+        (self.main.parent / 'a.fl').write_text('pub fn fa() -> Int { "a" }\n')
+        (self.main.parent / 'b.fl').write_text('pub fn fb() -> String { 2 }\n')
+        self.main.write_text(
+            'import b\n'
+            'import a\n'
+            'pub fn main() -> Int {\n'
+            '  let _ = b.fb()\n'
+            '  let _ = a.fa()\n'
+            '  "main"\n'
+            '}\n'
+        )
+        items = self.json_errors('check', '--format', 'json')
+        self.assertEqual(
+            [(it['path'], it['line']) for it in items],
+            [('src/a.fl', 1), ('src/b.fl', 1), ('src/main.fl', 6)],
+        )
+        compact = self.run_cli('check', '--format', 'compact').stderr.strip().splitlines()
+        self.assertEqual(len(compact), 3)
+        self.assertTrue(compact[0].startswith('src/a.fl:1:'))
+        self.assertTrue(compact[1].startswith('src/b.fl:1:'))
+        self.assertTrue(compact[2].startswith('src/main.fl:6:'))
+        human = self.run_cli('check', '--color', 'never').stderr
+        self.assertEqual(human.count('-- TYPE MISMATCH [type_mismatch]'), 3)
+
+        # Remove helper files and test default cap of 10 + --max-errors overrides.
+        (self.main.parent / 'a.fl').unlink()
+        (self.main.parent / 'b.fl').unlink()
+        lines = [f'fn f{i}() -> Int {{ "bad_{i}" }}\n' for i in range(1, 13)]
+        lines.append('pub fn main() -> Int { 0 }\n')
+        self.main.write_text(''.join(lines))
+
+        default_items = self.json_errors('check', '--format', 'json')
+        self.assertEqual(len(default_items), 10)
+        self.assertEqual([it['line'] for it in default_items], list(range(1, 11)))
+
+        capped_items = self.json_errors('check', '--format', 'json', '--max-errors', '3')
+        self.assertEqual(len(capped_items), 3)
+        self.assertEqual([it['line'] for it in capped_items], [1, 2, 3])
+
+        eq_items = self.json_errors('check', '--format', 'json', '--max-errors=4')
+        self.assertEqual(len(eq_items), 4)
+        self.assertEqual([it['line'] for it in eq_items], [1, 2, 3, 4])
+
+        all_items = self.json_errors('check', '--format', 'json', '--max-errors', '0')
+        self.assertEqual(len(all_items), 12)
+        self.assertEqual([it['line'] for it in all_items], list(range(1, 13)))
+
+    def test_phase6_parser_declaration_recovery(self):
+        # Broken declarations recover at top-level keywords without flagging valid ones or syncing on lambdas.
+        self.main.write_text(
+            'fn first() {\n'
+            '  let f = fn(x) { x }\n'
+            '  case 1 { 1 = 2 }\n'
+            '}\n'
+            'fn healthy() -> Int { 42 }\n'
+            'pub fn main() -> Int {\n'
+            '  case 2 { 2 = 3 }\n'
+            '}\n'
+        )
+        items = self.json_errors('check', '--format', 'json')
+        self.assertEqual(len(items), 2, items)
+        self.assertEqual([it['line'] for it in items], [3, 7])
+        for it in items:
+            self.assertEqual(it['code'], 'syntax_error')
+            self.assertIn("expected '->' in case arm", it['message'])
+
+        # Multi-file parse errors report both files in deterministic path order.
+        (self.main.parent / 'a.fl').write_text('pub fn bad_a() { case 1 { 1 = 2 } }\n')
+        (self.main.parent / 'b.fl').write_text('pub fn bad_b() { case 2 { 2 = 3 } }\n')
+        self.main.write_text('pub fn main() -> Int { 0 }\n')
+        items = self.json_errors('check', '--format', 'json')
+        self.assertEqual(
+            [(it['path'], it['line']) for it in items],
+            [('src/a.fl', 1), ('src/b.fl', 1)],
+        )
+
     def test_invalid_format_and_color_flags(self):
         self.main.write_text('pub fn main() -> Int { 0 }\n')
         for flags in (
@@ -491,6 +826,10 @@ class Diagnostics(unittest.TestCase):
             ('check', '--format', 'json', '--format', 'compact'),
             ('check', '--color', 'rainbow'),
             ('check', '--color=always', '--color=never'),
+            ('check', '--max-errors', 'abc'),
+            ('check', '--max-errors', '-1'),
+            ('check', '--max-errors'),
+            ('check', '--max-errors=2', '--max-errors=3'),
         ):
             with self.subTest(flags=flags):
                 err = self.run_cli(*flags, status=2).stderr

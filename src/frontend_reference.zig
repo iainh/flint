@@ -147,7 +147,11 @@ pub fn main(init: std.process.Init) !u8 {
     var out = std.Io.Writer.Allocating.init(d.allocator);
     dump(init, &d, &out.writer) catch |err| {
         if (err != error.InvalidProgram) return err;
-        std.debug.print("{s}\n", .{d.message});
+        if (d.issues.items.len != 0) {
+            for (d.issues.items) |issue| std.debug.print("{s}\n", .{issue.message});
+        } else {
+            std.debug.print("{s}\n", .{d.message});
+        }
         return 1;
     };
     try std.Io.File.stdout().writeStreamingAll(init.io, out.written());

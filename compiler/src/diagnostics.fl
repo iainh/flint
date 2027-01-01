@@ -649,15 +649,56 @@ pub fn split_hint(body: String) -> #(String, String) {
   #(msg, hint)
 }
 
-fn parse_note_label(raw: String, default_file: String) -> List(Label) {
-  case string.split_once(raw, ":") {
-    Error(_) -> []
-    Ok(#(l_str, rest1)) -> case string.split_once(rest1, ":") {
-      Error(_) -> []
-      Ok(#(c_str, label)) -> case int.parse(l_str), int.parse(c_str) {
-        Ok(l), Ok(c) if l > 0 && c > 0 -> [Label(default_file, l, c, 0, label)]
-        _, _ -> []
+pub fn format_note(path: String, at: syntax.Loc, label: String) -> String {
+  let l = syntax.line(at)
+  let c = syntax.column(at)
+  case path == "" {
+    True -> "\nNote: " <> int.to_string(l) <> ":" <> int.to_string(c) <> ":" <> label
+    False -> "\nNote: " <> path <> "|" <> int.to_string(l) <> "|" <> int.to_string(c) <> "|" <> label
+  }
+}
+
+fn parse_pipe_note(raw: String) -> Result(Label, Nil) {
+  case string.split_once(raw, "|") {
+    Error(_) -> Error(Nil)
+    Ok(#(path, rest1)) -> case string.split_once(rest1, "|") {
+      Error(_) -> Error(Nil)
+      Ok(#(l_str, rest2)) -> case string.split_once(rest2, "|") {
+        Error(_) -> Error(Nil)
+        Ok(#(c_str, label)) -> case int.parse(l_str), int.parse(c_str) {
+          Ok(l), Ok(c) if l >= 0 && c >= 0 -> Ok(Label(path, l, c, 0, label))
+          _, _ -> Error(Nil)
+        }
       }
+    }
+  }
+}
+
+fn parse_note_label(raw: String, default_file: String) -> List(Label) {
+  case parse_pipe_note(raw) {
+    Ok(lbl) -> [lbl]
+    Error(_) -> case string.split_once(raw, ":") {
+      Error(_) -> []
+      Ok(#(l_str, rest1)) -> case string.split_once(rest1, ":") {
+        Error(_) -> []
+        Ok(#(c_str, label)) -> case int.parse(l_str), int.parse(c_str) {
+          Ok(l), Ok(c) if l > 0 && c > 0 -> [Label(default_file, l, c, 0, label)]
+          Ok(0), Ok(0) -> [Label("", 0, 0, 0, label)]
+          _, _ -> []
+        }
+      }
+    }
+  }
+}
+
+fn collect_notes(rest: String, default_file: String, acc: List(Label)) -> List(Label) {
+  case string.find(rest, "\nNote: ") {
+    Error(_) -> list.reverse(list.fold(parse_note_label(rest, default_file), acc, fn(a, l) { [l, ..a] }))
+    Ok(idx) -> {
+      let head = result.unwrap(string.byte_slice(rest, 0, idx), rest)
+      let tail = result.unwrap(string.byte_slice(rest, idx + 7, string.byte_length(rest) - (idx + 7)), "")
+      let next = list.fold(parse_note_label(head, default_file), acc, fn(a, l) { [l, ..a] })
+      collect_notes(tail, default_file, next)
     }
   }
 }
@@ -675,8 +716,8 @@ pub fn split_metadata(body: String, file: String) -> #(String, String, List(Labe
     Error(_) -> #(before_hint, hint, [])
     Ok(idx) -> {
       let msg = result.unwrap(string.byte_slice(before_hint, 0, idx), before_hint)
-      let raw_note = result.unwrap(string.byte_slice(before_hint, idx + 7, string.byte_length(before_hint) - (idx + 7)), "")
-      #(msg, hint, parse_note_label(raw_note, file))
+      let raw_notes = result.unwrap(string.byte_slice(before_hint, idx + 7, string.byte_length(before_hint) - (idx + 7)), "")
+      #(msg, hint, collect_notes(raw_notes, file, []))
     }
   }
 }
@@ -1427,5 +1468,74 @@ pub fn render(entry: Entry, files: List(source.Source), manifest: String, format
       }
       writer.finish(w7)
     }
+  }
+}
+
+pub fn multi_sep() -> String {
+  "\u{1e}"
+}
+
+pub fn split_multi(raw: String) -> List(String) {
+  let sep = multi_sep()
+  case string.contains(raw, sep) {
+    False -> case raw == "" { True -> [] False -> [raw] }
+    True -> list.filter(string.split(raw, sep), fn(item) { item != "" })
+  }
+}
+
+fn dedup_errors(items: List(String), seen: List(String)) -> List(String) {
+  case items {
+    [] -> list.reverse(seen)
+    [first, ..rest] -> case list.any(seen, fn(x) { x == first }) {
+      True -> dedup_errors(rest, seen)
+      False -> dedup_errors(rest, [first, ..seen])
+    }
+  }
+}
+
+fn error_before(a: String, b: String) -> Bool {
+  let #(ap, al, ac, _) = parse(a)
+  let #(bp, bl, bc, _) = parse(b)
+  case string.compare(ap, bp) {
+    order.Lt -> True
+    order.Gt -> False
+    order.Eq -> case al != bl {
+      True -> al < bl
+      False -> ac < bc
+    }
+  }
+}
+
+fn insert_error(item: String, sorted: List(String)) -> List(String) {
+  case sorted {
+    [] -> [item]
+    [head, ..tail] -> case error_before(item, head) {
+      True -> [item, head, ..tail]
+      False -> [head, ..insert_error(item, tail)]
+    }
+  }
+}
+
+fn sort_errors(items: List(String), acc: List(String)) -> List(String) {
+  case items {
+    [] -> acc
+    [first, ..rest] -> sort_errors(rest, insert_error(first, acc))
+  }
+}
+
+pub fn encode_multi(errors: List(String)) -> String {
+  let flat = list.flat_map(errors, split_multi)
+  let unique = dedup_errors(flat, [])
+  case unique {
+    [] -> ""
+    [only] -> only
+    _ -> string.join(sort_errors(unique, []), multi_sep())
+  }
+}
+
+pub fn take_errors(items: List(a), limit: Int) -> List(a) {
+  case limit <= 0 {
+    True -> items
+    False -> list.take(items, limit)
   }
 }

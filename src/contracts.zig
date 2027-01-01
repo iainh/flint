@@ -30,7 +30,16 @@ fn qualified(owner: *const m.Module, name: Str) struct { Str, Str } {
 const Signal = struct {
     users: std.ArrayList(*Signal) = .empty,
     reached: bool = false,
-    restriction: ?struct { loc: m.Loc, name: Str, conflict: Conflict } = null,
+    restriction: ?Restriction = null,
+
+    const Restriction = struct {
+        loc: m.Loc,
+        name: Str,
+        conflict: Conflict,
+        owner: *const Function,
+        expr: ?*const m.Expr = null,
+        include_captures: bool = false,
+    };
 
     fn create(a: std.mem.Allocator) !*Signal {
         const s = try a.create(Signal);
@@ -55,8 +64,15 @@ const Signal = struct {
         } else if (source) |dependency| try dependency.users.append(a, s);
     }
 
-    fn restrict(s: *Signal, loc: m.Loc, name: Str, conflict: Conflict) void {
-        if (s.restriction == null) s.restriction = .{ .loc = loc, .name = name, .conflict = conflict };
+    fn restrict(s: *Signal, loc: m.Loc, name: Str, conflict: Conflict, owner: *const Function, expr: ?*const m.Expr, include_captures: bool) void {
+        if (s.restriction == null) s.restriction = .{
+            .loc = loc,
+            .name = name,
+            .conflict = conflict,
+            .owner = owner,
+            .expr = expr,
+            .include_captures = include_captures,
+        };
     }
 };
 
@@ -79,10 +95,13 @@ const Effects = struct {
         return null;
     }
 
-    fn fits(self: Effects, d: *m.Diagnostic, loc: m.Loc, name: Str, bound: Effects) Error!void {
-        if (self.conflict(bound)) |bad| return bad.report(d, loc, name);
-        if (!bound.native) if (self.placement) |s| s.restrict(loc, name, .placement);
-        if (!bound.suspends) if (self.suspension) |s| s.restrict(loc, name, .suspension);
+    fn fits(self: Effects, a: std.mem.Allocator, d: *m.Diagnostic, globals: *const Globals, loc: m.Loc, name: Str, bound: Effects, owner: *const Function, expr: ?*const m.Expr) Error!void {
+        if (self.conflict(bound)) |bad| {
+            try attachCausalChain(a, d, globals, bad, owner, expr, false);
+            return bad.report(d, loc, name);
+        }
+        if (!bound.native) if (self.placement) |s| s.restrict(loc, name, .placement, owner, expr, false);
+        if (!bound.suspends) if (self.suspension) |s| s.restrict(loc, name, .suspension, owner, expr, false);
     }
 };
 
@@ -171,12 +190,12 @@ pub fn checkChanged(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []c
     for (functions.items) |*f| for (if (f.forwards()) &rows else rows[0..1]) |row| {
         if (f.reused) continue;
         if (f.task() and f.decl.body.data == .block and f.decl.body.data.block.len == 0) continue;
-        var frame: Frame = .{ .a = a, .d = d, .globals = &globals, .modules = modules, .module = f.module };
+        var frame: Frame = .{ .a = a, .d = d, .globals = &globals, .modules = modules, .module = f.module, .owner = f };
         defer frame.locals.deinit(a);
         const decl = f.decl;
         for (decl.params) |p| {
             var value = try frame.declaredValue(p.ty);
-            if (frame.lent(f, p)) value.loan = p.name;
+            if (frame.lent(f, p)) value.loan = .{ .name = p.name, .decl = p.loc, .noescape = p.noescape };
             if (f.forwards() and p.noescape) value.effects = row;
             try frame.bind(p.name, value);
         }
@@ -195,12 +214,15 @@ pub fn checkChanged(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []c
             try s.infer(a, &pending, frame.effects.suspends, frame.effects.suspension);
             bound.suspends = true;
         }
-        try frame.effects.fits(d, decl.loc, decl.name, bound);
+        try frame.effects.fits(a, d, &globals, decl.loc, decl.name, bound, f, null);
     };
     // Mark before enqueueing: each reachable node and edge is visited once,
     // and cycles acquire only the effects reachable from their bodies.
     while (pending.pop()) |s| {
-        if (s.restriction) |r| return r.conflict.report(d, r.loc, r.name);
+        if (s.restriction) |r| {
+            try attachCausalChain(a, d, &globals, r.conflict, r.owner, r.expr, r.include_captures);
+            return r.conflict.report(d, r.loc, r.name);
+        }
         for (s.users.items) |user| {
             if (user.reached) continue;
             user.reached = true;
@@ -209,11 +231,26 @@ pub fn checkChanged(allocator: std.mem.Allocator, d: *m.Diagnostic, modules: []c
     }
 }
 
+const Loan = struct {
+    name: Str,
+    decl: m.Loc,
+    capture: ?m.Loc = null,
+    noescape: bool = false,
+};
+
+fn finalExprLoc(e: *const m.Expr) m.Loc {
+    var cur = e;
+    while (cur.data == .block and cur.data.block.len > 0) {
+        cur = cur.data.block[cur.data.block.len - 1].value;
+    }
+    return cur.loc;
+}
+
 // Every checked call returns an independent value. Thus at a return or
 // retaining argument *any* loan is an error; keep one witness for diagnostics.
 // A closure's effects describe invoking it, not evaluating its definition.
 const Value = struct {
-    loan: ?Str = null,
+    loan: ?Loan = null,
     local: bool = false,
     shareable: bool = false,
     // Capturing a callback can restrict transfer even if it is never called.
@@ -232,8 +269,34 @@ const Value = struct {
         if (v.field_conflict orelse nested(modules, v.signature, null)) |bad| return bad.report(d, loc, "nested callback");
     }
 
-    fn independent(v: Value, d: *m.Diagnostic, loc: m.Loc, destination: Str) Error!void {
-        if (v.loan) |name| return d.fail(loc, "borrowed or @noescape value '{s}' escapes through {s} (possibly captured by a closure)", .{ name, destination });
+    fn independent(v: Value, d: *m.Diagnostic, loc: m.Loc, destination: Str, return_expr: ?*const m.Expr) Error!void {
+        if (v.loan) |loan| {
+            var buf: [3]m.SecondaryLabel = undefined;
+            var count: usize = 0;
+            if (loan.decl.line > 0 and loan.decl.path.len > 0) {
+                const msg = if (loan.noescape)
+                    try std.fmt.allocPrint(d.allocator, "'{s}' is declared @noescape here", .{loan.name})
+                else
+                    try std.fmt.allocPrint(d.allocator, "'{s}' is borrowed here", .{loan.name});
+                buf[count] = .{ .loc = loan.decl, .message = msg };
+                count += 1;
+            }
+            if (loan.capture) |cap| if (cap.line > 0 and cap.path.len > 0) {
+                const msg = try std.fmt.allocPrint(d.allocator, "'{s}' is captured by this closure", .{loan.name});
+                buf[count] = .{ .loc = cap, .message = msg };
+                count += 1;
+            };
+            if (return_expr) |ret_e| {
+                const ret_loc = finalExprLoc(ret_e);
+                if (ret_loc.line != loc.line or ret_loc.column != loc.column) {
+                    const msg = try std.fmt.allocPrint(d.allocator, "'{s}' escapes through this return value", .{loan.name});
+                    buf[count] = .{ .loc = ret_loc, .message = msg };
+                    count += 1;
+                }
+            }
+            if (count > 0) try d.setLabels(buf[0..count]);
+            return d.fail(loc, "borrowed or @noescape value '{s}' escapes through {s} (possibly captured by a closure)", .{ loan.name, destination });
+        }
     }
 };
 
@@ -391,8 +454,9 @@ const Frame = struct {
     globals: *const Globals,
     modules: []const m.Module,
     module: *const m.Module,
+    owner: *const Function,
     parent: ?*Frame = null,
-    captured_loan: ?Str = null,
+    captured_loan: ?Loan = null,
     shareable: bool = true,
     capture: ?*Signal = null,
     effects: Effects = .{},
@@ -469,7 +533,7 @@ const Frame = struct {
         return v;
     }
 
-    fn resolve(self: *Frame, name: Str) Error!Value {
+    fn resolve(self: *Frame, name: Str, loc: m.Loc) Error!Value {
         var i = self.locals.items.len;
         while (i > 0) {
             i -= 1;
@@ -481,7 +545,7 @@ const Frame = struct {
             }
         }
         if (self.parent) |parent| {
-            const v = try parent.resolve(name);
+            const v = try parent.resolve(name, loc);
             // Match specialize.Body.find: every intervening lambda captures
             // a local, even a local alias of a top-level function.
             // Even a skipped callback can release its captures on a worker.
@@ -490,7 +554,14 @@ const Frame = struct {
                 self.capture = try Signal.join(self.a, self.capture, v.capture);
                 self.capture = try Signal.join(self.a, self.capture, v.effects.placement);
             }
-            if (v.loan) |loan| self.captured_loan = loan;
+            if (v.loan) |loan| {
+                self.captured_loan = .{
+                    .name = loan.name,
+                    .decl = loan.decl,
+                    .capture = loan.capture orelse loc,
+                    .noescape = loan.noescape,
+                };
+            }
             return v;
         }
         const module, const member = qualified(self.module, name);
@@ -524,10 +595,13 @@ const Frame = struct {
         // borrowed record. It cannot keep its owner, unlike a returned closure.
         // For inferred results we have no such proof before specialization.
         if (result == null or (!eq(result.?.name, "Int") and !eq(result.?.name, "Float") and !eq(result.?.name, "Bool")))
-            try value.independent(self.d, e.loc, "return");
+            try value.independent(self.d, e.loc, "return", e);
         if (typed(result).signature == null) {
-            if (value.effects.native) return self.d.fail(e.loc, "returning a native-only callback requires an explicit @native_only function type", .{});
-            if (value.effects.placement) |s| s.restrict(e.loc, "returned callback", .placement);
+            if (value.effects.native) {
+                try attachCausalChain(self.a, self.d, self.globals, .placement, self.owner, e, false);
+                return self.d.fail(e.loc, "returning a native-only callback requires an explicit @native_only function type", .{});
+            }
+            if (value.effects.placement) |s| s.restrict(e.loc, "returned callback", .placement, self.owner, e, false);
             try value.erase(self.d, e.loc, self.modules);
         }
     }
@@ -535,7 +609,7 @@ const Frame = struct {
     fn expr(self: *Frame, e: *const m.Expr, expected: ?m.TypeRef) Error!Value {
         const v = try self.eval(e, expected);
         if (expected) |t| if (eq(t.name, "fn")) {
-            try v.effects.fits(self.d, e.loc, "callback", typed(t).effects);
+            try v.effects.fits(self.a, self.d, self.globals, e.loc, "callback", typed(t).effects, self.owner, e);
             if (nested(self.modules, v.signature, t)) |bad| return bad.report(self.d, e.loc, "nested callback");
             if (input(t, 0)) |arg| if (self.handle(arg) and !v.accepts_loan)
                 return self.d.fail(e.loc, "scoped callback must @borrow its scoped handle", .{});
@@ -547,7 +621,7 @@ const Frame = struct {
         switch (e.data) {
             .int, .float, .string => return .{ .shareable = true },
             .name => |name| {
-                const v = try self.resolve(name);
+                const v = try self.resolve(name, e.loc);
                 // Ordinary function types cannot carry the storage restriction
                 // through a higher-order call. Check these at direct calls.
                 if (v.function) |f| if (f.launches() or f.storesTransform())
@@ -595,7 +669,7 @@ const Frame = struct {
                 return joined;
             },
             .lambda => |lambda| {
-                var child: Frame = .{ .a = self.a, .d = self.d, .globals = self.globals, .modules = self.modules, .module = self.module, .parent = self };
+                var child: Frame = .{ .a = self.a, .d = self.d, .globals = self.globals, .modules = self.modules, .module = self.module, .owner = self.owner, .parent = self };
                 defer child.locals.deinit(self.a);
                 var accepts = false;
                 const result = lambda.result orelse if (typed(expected).signature) |t| t.args[t.args.len - 1] else null;
@@ -607,7 +681,7 @@ const Frame = struct {
                     // concrete type is checked by specialize.transferable.
                     if (eq(ty.loc.path, "<flint/task>") and eq(ty.name, "a")) value.shareable = true;
                     const borrowed = p.borrowed or holdsHandle(self.modules, ty, null);
-                    if (borrowed or p.noescape) value.loan = p.name;
+                    if (borrowed or p.noescape) value.loan = .{ .name = p.name, .decl = p.loc, .noescape = p.noescape };
                     if (i == 0) accepts = borrowed;
                     try child.bind(p.name, value);
                 }
@@ -641,7 +715,7 @@ const Frame = struct {
                     return value;
                 }
                 // As in specialize.Body.expr, a local wins over a constructor.
-                const callee = try self.resolve(call.name);
+                const callee = try self.resolve(call.name, e.loc);
                 if (call.piped) if (callee.signature) |sig| {
                     if (sig.args.len == call.args.len) {
                         const factory = try self.a.create(m.Expr);
@@ -706,17 +780,20 @@ const Frame = struct {
                         // DESIGN §18: blocking work runs on its own pool. It may
                         // be native-only but must never suspend there.
                         const blocking = eq(f.?.decl.name, "blocking");
-                        if (!blocking) if (v.capture) |s| s.restrict(arg.loc, "captured callback", .placement);
-                        try v.effects.fits(self.d, arg.loc, call.name, .{ .suspends = !blocking, .native = blocking });
+                        if (!blocking) if (v.capture) |s| s.restrict(arg.loc, "captured callback", .placement, self.owner, arg, true);
+                        try v.effects.fits(self.a, self.d, self.globals, arg.loc, call.name, .{ .suspends = !blocking, .native = blocking }, self.owner, arg);
                     }
                     if (conditional or scope) try self.effects.include(self.a, v.effects);
                     if (!conditional and typed(slot).signature == null) {
-                        if (v.effects.native) return self.d.fail(arg.loc, "cannot erase @native_only placement through '{s}'", .{call.name});
-                        if (v.effects.placement) |s| s.restrict(arg.loc, call.name, .placement);
+                        if (v.effects.native) {
+                            try attachCausalChain(self.a, self.d, self.globals, .placement, self.owner, arg, false);
+                            return self.d.fail(arg.loc, "cannot erase @native_only placement through '{s}'", .{call.name});
+                        }
+                        if (v.effects.placement) |s| s.restrict(arg.loc, call.name, .placement, self.owner, arg, false);
                     }
                     if (conditional or typed(slot).signature == null) try v.erase(self.d, arg.loc, self.modules);
                     const lends = if (p) |param| self.lent(f.?, param) else i == 0 and slot != null and self.handle(slot.?);
-                    if (!lends and !worker and !scope) try v.independent(self.d, arg.loc, call.name);
+                    if (!lends and !worker and !scope) try v.independent(self.d, arg.loc, call.name, null);
                 }
                 if (f) |target| {
                     // These generic results contain only the checked inputs.
@@ -805,6 +882,487 @@ const db_source =
     \\@native_only @no_suspend
     \\fn finalize(@borrow stmt: Statement) -> Result(Nil, Error) { Ok(Nil) }
 ;
+
+// Error-path-only shortest-path BFS over the checked call graph to explain
+// transitive @native_only and @no_suspend conflicts without adding happy-path cost.
+const ChainEdge = struct {
+    loc: m.Loc,
+    caller: Str,
+    callee: Str,
+    target: ?*const Function = null,
+    goal_reason: Str = "",
+    direct_decl: bool = false,
+    is_echo: bool = false,
+    is_capture: bool = false,
+};
+
+const Alias = struct {
+    name: Str,
+    expr: *const m.Expr,
+};
+
+fn cleanDisplayName(name: Str) Str {
+    return if (std.mem.startsWith(u8, name, "0:")) name[2..] else name;
+}
+
+fn isGoalFn(f: *const Function, kind: Conflict) bool {
+    return switch (kind) {
+        .placement => f.decl.native_only,
+        .suspension => f.decl.public and !f.decl.no_suspend and f.decl.export_name == null,
+        .borrow => false,
+    };
+}
+
+fn goalSuffix(kind: Conflict) Str {
+    return switch (kind) {
+        .placement => ", which is @native_only",
+        .suspension => ", which may suspend",
+        .borrow => "",
+    };
+}
+
+fn formatChainEdge(a: std.mem.Allocator, e: ChainEdge, kind: Conflict) error{OutOfMemory}!Str {
+    if (e.direct_decl) {
+        return switch (kind) {
+            .placement => std.fmt.allocPrint(a, "'{s}' is marked @native_only", .{e.callee}),
+            .suspension => std.fmt.allocPrint(a, "'{s}' may suspend", .{e.callee}),
+            .borrow => std.fmt.allocPrint(a, "'{s}'", .{e.callee}),
+        };
+    }
+    if (e.is_echo) {
+        if (e.caller.len > 0) return std.fmt.allocPrint(a, "'{s}' uses 'echo', which is @native_only", .{e.caller});
+        return std.fmt.allocPrint(a, "uses 'echo', which is @native_only", .{});
+    }
+    if (e.is_capture) {
+        if (e.caller.len > 0) return std.fmt.allocPrint(a, "'{s}' captures '{s}'{s}", .{ e.caller, e.callee, e.goal_reason });
+        return std.fmt.allocPrint(a, "captures '{s}'{s}", .{ e.callee, e.goal_reason });
+    }
+    if (e.caller.len > 0) return std.fmt.allocPrint(a, "'{s}' calls '{s}'{s}", .{ e.caller, e.callee, e.goal_reason });
+    return std.fmt.allocPrint(a, "calls '{s}'{s}", .{ e.callee, e.goal_reason });
+}
+
+const Scanner = struct {
+    a: std.mem.Allocator,
+    globals: *const Globals,
+    module: *const m.Module,
+    params: []const m.Param,
+    caller: Str,
+    kind: Conflict,
+    include_captures: bool,
+    aliases: std.ArrayList(Alias) = .empty,
+    edges: std.ArrayList(ChainEdge) = .empty,
+
+    fn lookupAlias(self: *const Scanner, name: Str) ?*const m.Expr {
+        var i = self.aliases.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (eq(self.aliases.items[i].name, name)) return self.aliases.items[i].expr;
+        }
+        return null;
+    }
+
+    fn lookupParam(self: *const Scanner, name: Str) ?m.Param {
+        for (self.params) |p| if (eq(p.name, name)) return p;
+        return null;
+    }
+
+    fn lookupGlobal(self: *const Scanner, name: Str) ?*const Function {
+        const mod_name, const member = qualified(self.module, name);
+        if (self.globals.functions.getPtr(mod_name)) |members| return members.get(member);
+        return null;
+    }
+
+    fn collectEnclosingAliases(self: *Scanner, e: *const m.Expr, target: *const m.Expr) error{OutOfMemory}!bool {
+        if (e == target) return true;
+        switch (e.data) {
+            .block => |stmts| {
+                const base = self.aliases.items.len;
+                for (stmts) |s| {
+                    if (try self.collectEnclosingAliases(s.value, target)) return true;
+                    if (s.binding) |n| if (!eq(n, "_")) try self.aliases.append(self.a, .{ .name = n, .expr = s.value });
+                }
+                self.aliases.shrinkRetainingCapacity(base);
+            },
+            .call => |call| {
+                for (call.args) |arg| if (try self.collectEnclosingAliases(arg, target)) return true;
+            },
+            .lambda => |l| {
+                if (try self.collectEnclosingAliases(l.body, target)) return true;
+            },
+            .match => |x| {
+                if (try self.collectEnclosingAliases(x.value, target)) return true;
+                for (x.arms) |arm| if (try self.collectEnclosingAliases(arm.body, target)) return true;
+            },
+            .binary => |b| {
+                if (try self.collectEnclosingAliases(b.lhs, target)) return true;
+                if (try self.collectEnclosingAliases(b.rhs, target)) return true;
+            },
+            .neg, .unsafe_block => |inner| return self.collectEnclosingAliases(inner, target),
+            else => {},
+        }
+        return false;
+    }
+
+    fn recordCallTarget(self: *Scanner, loc: m.Loc, display_name: Str, target_name: Str, is_capture: bool, depth: u8) error{OutOfMemory}!void {
+        if (depth > 8) return;
+        if (self.lookupAlias(target_name)) |aliased| {
+            switch (aliased.data) {
+                .name => |n| {
+                    if (!eq(n, target_name)) return self.recordCallTarget(loc, cleanDisplayName(n), n, is_capture, depth + 1);
+                },
+                .lambda => |l| {
+                    if (!is_capture) return self.scanExpr(l.body, depth + 1);
+                    return self.scanExpr(l.body, depth + 1);
+                },
+                .call => |c| {
+                    // e.g. let xs = list.reverse([later])
+                    for (c.args) |arg| try self.recordCallableExpr(arg, loc, is_capture, depth + 1);
+                    return;
+                },
+                else => {},
+            }
+        }
+        if (self.lookupParam(target_name)) |p| {
+            if (p.ty) |t| if (eq(t.name, "fn")) {
+                if ((self.kind == .placement and t.native_only) or (self.kind == .suspension and !t.no_suspend)) {
+                    try self.edges.append(self.a, .{
+                        .loc = loc,
+                        .caller = self.caller,
+                        .callee = p.name,
+                        .goal_reason = goalSuffix(self.kind),
+                        .is_capture = is_capture,
+                    });
+                }
+            };
+            return;
+        }
+        const mod_name, _ = qualified(self.module, target_name);
+        if (self.kind == .placement) {
+            if ((eq(mod_name, "flint/io") and self.globals.uses_permits) or std.mem.startsWith(u8, mod_name, "c/")) {
+                try self.edges.append(self.a, .{
+                    .loc = loc,
+                    .caller = self.caller,
+                    .callee = display_name,
+                    .goal_reason = ", which is @native_only",
+                    .is_capture = is_capture,
+                });
+                return;
+            }
+        }
+        if (self.lookupGlobal(target_name)) |f| {
+            if (isGoalFn(f, self.kind)) {
+                try self.edges.append(self.a, .{
+                    .loc = loc,
+                    .caller = self.caller,
+                    .callee = display_name,
+                    .goal_reason = goalSuffix(self.kind),
+                    .is_capture = is_capture,
+                });
+            } else if (!f.decl.public and f.decl.export_name == null and f.module.path.len > 0 and f.module.path[0] != '<') {
+                try self.edges.append(self.a, .{
+                    .loc = loc,
+                    .caller = self.caller,
+                    .callee = display_name,
+                    .target = f,
+                    .is_capture = is_capture,
+                });
+            }
+        }
+    }
+
+    fn recordCallableExpr(self: *Scanner, e: *const m.Expr, fallback_loc: m.Loc, is_capture: bool, depth: u8) error{OutOfMemory}!void {
+        if (depth > 8) return;
+        switch (e.data) {
+            .lambda => |l| try self.scanExpr(l.body, depth + 1),
+            .name => |n| try self.recordCallTarget(if (e.loc.line > 0) e.loc else fallback_loc, cleanDisplayName(n), n, is_capture, depth + 1),
+            .block => |stmts| {
+                const base = self.aliases.items.len;
+                defer self.aliases.shrinkRetainingCapacity(base);
+                for (stmts, 0..) |s, i| {
+                    if (i + 1 == stmts.len) {
+                        try self.recordCallableExpr(s.value, fallback_loc, is_capture, depth + 1);
+                    } else {
+                        try self.scanExpr(s.value, depth + 1);
+                        if (s.binding) |n| if (!eq(n, "_")) try self.aliases.append(self.a, .{ .name = n, .expr = s.value });
+                    }
+                }
+            },
+            .match => |x| {
+                try self.scanExpr(x.value, depth + 1);
+                for (x.arms) |arm| try self.recordCallableExpr(arm.body, fallback_loc, is_capture, depth + 1);
+            },
+            .call => |c| {
+                for (c.args) |arg| try self.recordCallableExpr(arg, fallback_loc, is_capture, depth + 1);
+            },
+            else => {},
+        }
+    }
+
+    fn scanExpr(self: *Scanner, e: *const m.Expr, depth: u8) error{OutOfMemory}!void {
+        if (depth > 16) return;
+        switch (e.data) {
+            .int, .float, .string => {},
+            .lambda => {}, // Uninvoked lambdas do not run in the enclosing context.
+            .name => |name| {
+                if (self.include_captures) {
+                    if (self.lookupAlias(name) != null) {
+                        try self.recordCallTarget(e.loc, cleanDisplayName(name), name, true, depth + 1);
+                    }
+                }
+            },
+            .neg, .unsafe_block => |inner| try self.scanExpr(inner, depth + 1),
+            .binary => |b| {
+                try self.scanExpr(b.lhs, depth + 1);
+                try self.scanExpr(b.rhs, depth + 1);
+            },
+            .block => |stmts| {
+                const base = self.aliases.items.len;
+                defer self.aliases.shrinkRetainingCapacity(base);
+                for (stmts) |s| {
+                    try self.scanExpr(s.value, depth + 1);
+                    if (s.binding) |n| if (!eq(n, "_")) try self.aliases.append(self.a, .{ .name = n, .expr = s.value });
+                }
+            },
+            .match => |x| {
+                try self.scanExpr(x.value, depth + 1);
+                for (x.arms) |arm| {
+                    const base = self.aliases.items.len;
+                    defer self.aliases.shrinkRetainingCapacity(base);
+                    try self.bindPatternAliases(arm.pattern, x.value);
+                    try self.scanExpr(arm.body, depth + 1);
+                }
+            },
+            .call => |call| {
+                if (eq(call.name, "echo$")) {
+                    if (self.kind == .placement and self.globals.uses_permits) {
+                        try self.edges.append(self.a, .{
+                            .loc = e.loc,
+                            .caller = self.caller,
+                            .callee = "echo",
+                            .goal_reason = ", which is @native_only",
+                            .is_echo = true,
+                        });
+                    }
+                    for (call.args) |arg| try self.scanExpr(arg, depth + 1);
+                    return;
+                }
+                if (eq(call.name, "assert$") or eq(call.name, "panic$")) {
+                    if (call.args.len > 1) try self.scanExpr(call.args[1], depth + 1);
+                    return;
+                }
+                if (std.mem.startsWith(u8, call.name, "access$")) {
+                    if (call.args.len > 0) try self.scanExpr(call.args[0], depth + 1);
+                    return;
+                }
+                // Check direct target (including forwarding helpers and task.scope).
+                if (self.lookupAlias(call.name) == null and self.lookupParam(call.name) == null) {
+                    if (self.lookupGlobal(call.name)) |f| {
+                        const is_scope = f.task() and eq(f.decl.name, "scope");
+                        if (f.forwards() or is_scope) {
+                            for (call.args, 0..) |arg, i| {
+                                const is_cb = is_scope or (i < f.decl.params.len and f.decl.params[i].noescape);
+                                if (is_cb) {
+                                    try self.recordCallableExpr(arg, arg.loc, false, depth + 1);
+                                } else {
+                                    try self.scanExpr(arg, depth + 1);
+                                }
+                            }
+                            return;
+                        }
+                        if (f.launches()) {
+                            if (self.kind == .suspension and isGoalFn(f, .suspension)) {
+                                try self.edges.append(self.a, .{
+                                    .loc = e.loc,
+                                    .caller = self.caller,
+                                    .callee = cleanDisplayName(call.name),
+                                    .goal_reason = ", which may suspend",
+                                });
+                            }
+                            for (call.args) |arg| try self.scanExpr(arg, depth + 1);
+                            return;
+                        }
+                    }
+                }
+                if (!constructor(call.name)) {
+                    try self.recordCallTarget(e.loc, cleanDisplayName(call.name), call.name, false, depth + 1);
+                }
+                for (call.args) |arg| try self.scanExpr(arg, depth + 1);
+            },
+        }
+    }
+
+    fn bindPatternAliases(self: *Scanner, p: m.Pattern, subject: *const m.Expr) error{OutOfMemory}!void {
+        switch (p.data) {
+            .name => |n| if (!eq(n, "_") and !constructor(n)) try self.aliases.append(self.a, .{ .name = n, .expr = subject }),
+            .constructor => |c| {
+                for (c.args) |arg| try self.bindPatternAliases(arg, subject);
+            },
+            else => {},
+        }
+    }
+};
+
+fn attachCausalChain(
+    a: std.mem.Allocator,
+    d: *m.Diagnostic,
+    globals: *const Globals,
+    kind: Conflict,
+    start_owner: *const Function,
+    start_expr: ?*const m.Expr,
+    include_captures: bool,
+) error{OutOfMemory}!void {
+    if (kind == .borrow) return;
+
+    const Node = struct {
+        func: *const Function,
+        parent: ?usize,
+        edge: ChainEdge,
+    };
+    var queue: std.ArrayList(Node) = .empty;
+    var visited: std.AutoHashMapUnmanaged(*const Function, void) = .empty;
+
+    // Seed edges from the starting point (either a callback expression or a function body).
+    var root_scanner: Scanner = .{
+        .a = a,
+        .globals = globals,
+        .module = start_owner.module,
+        .params = start_owner.decl.params,
+        .caller = if (start_expr == null) start_owner.decl.name else "",
+        .kind = kind,
+        .include_captures = include_captures,
+    };
+
+    if (start_expr) |se| {
+        _ = try root_scanner.collectEnclosingAliases(start_owner.decl.body, se);
+        switch (se.data) {
+            .lambda => |l| try root_scanner.scanExpr(l.body, 0),
+            .name => |n| {
+                // Direct function reference (e.g. task.map([1], cleanup) or task.map([1], first))
+                var resolved_name: Str = n;
+                var resolved_expr: ?*const m.Expr = se;
+                var hops: u8 = 0;
+                while (hops < 8) : (hops += 1) {
+                    if (root_scanner.lookupAlias(resolved_name)) |aliased| {
+                        resolved_expr = aliased;
+                        if (aliased.data == .name) {
+                            resolved_name = aliased.data.name;
+                            continue;
+                        }
+                        break;
+                    }
+                    break;
+                }
+                if (resolved_expr != null and resolved_expr.?.data == .lambda) {
+                    try root_scanner.scanExpr(resolved_expr.?.data.lambda.body, 0);
+                } else if (root_scanner.lookupGlobal(resolved_name)) |f| {
+                    if (isGoalFn(f, kind)) {
+                        if (f.decl.loc.line > 0 and f.decl.loc.path.len > 0 and f.decl.loc.path[0] != '<') {
+                            const msg = try formatChainEdge(a, .{
+                                .loc = f.decl.loc,
+                                .caller = "",
+                                .callee = cleanDisplayName(resolved_name),
+                                .direct_decl = true,
+                            }, kind);
+                            try d.setLabels(&.{.{ .loc = f.decl.loc, .message = msg }});
+                        }
+                        return;
+                    } else if (!f.decl.public and f.decl.export_name == null and f.module.path.len > 0 and f.module.path[0] != '<') {
+                        try visited.put(a, f, {});
+                        var fn_scanner: Scanner = .{
+                            .a = a,
+                            .globals = globals,
+                            .module = f.module,
+                            .params = f.decl.params,
+                            .caller = f.decl.name,
+                            .kind = kind,
+                            .include_captures = false,
+                        };
+                        try fn_scanner.scanExpr(f.decl.body, 0);
+                        root_scanner.edges = fn_scanner.edges;
+                    }
+                } else {
+                    try root_scanner.recordCallTarget(se.loc, cleanDisplayName(resolved_name), resolved_name, false, 0);
+                }
+            },
+            else => try root_scanner.recordCallableExpr(se, se.loc, include_captures, 0),
+        }
+    } else {
+        try visited.put(a, start_owner, {});
+        try root_scanner.scanExpr(start_owner.decl.body, 0);
+    }
+
+    var chain: std.ArrayList(ChainEdge) = .empty;
+    var found = false;
+
+    for (root_scanner.edges.items) |edge| {
+        if (edge.goal_reason.len != 0) {
+            try chain.append(a, edge);
+            found = true;
+            break;
+        }
+        if (edge.target) |target| {
+            if (!(try visited.getOrPut(a, target)).found_existing) {
+                try queue.append(a, .{ .func = target, .parent = null, .edge = edge });
+            }
+        }
+    }
+
+    var head: usize = 0;
+    while (!found and head < queue.items.len and queue.items.len < 256) : (head += 1) {
+        const cur = queue.items[head];
+        var scanner: Scanner = .{
+            .a = a,
+            .globals = globals,
+            .module = cur.func.module,
+            .params = cur.func.decl.params,
+            .caller = cur.func.decl.name,
+            .kind = kind,
+            .include_captures = false,
+        };
+        try scanner.scanExpr(cur.func.decl.body, 0);
+        for (scanner.edges.items) |edge| {
+            if (edge.goal_reason.len != 0) {
+                var rev: std.ArrayList(ChainEdge) = .empty;
+                try rev.append(a, edge);
+                var idx: ?usize = head;
+                while (idx) |i| {
+                    try rev.append(a, queue.items[i].edge);
+                    idx = queue.items[i].parent;
+                }
+                var k = rev.items.len;
+                while (k > 0) {
+                    k -= 1;
+                    try chain.append(a, rev.items[k]);
+                }
+                found = true;
+                break;
+            }
+            if (edge.target) |target| {
+                if (!(try visited.getOrPut(a, target)).found_existing) {
+                    try queue.append(a, .{ .func = target, .parent = head, .edge = edge });
+                }
+            }
+        }
+    }
+
+    if (!found or chain.items.len == 0) return;
+
+    // Emit at most 4 steps: all steps if <= 4, otherwise first 2 and last 2.
+    var labels: [4]m.SecondaryLabel = undefined;
+    var count: usize = 0;
+    const total = chain.items.len;
+    const indices: []const usize = if (total <= 4)
+        ([_]usize{ 0, 1, 2, 3 })[0..total]
+    else
+        &.{ 0, 1, total - 2, total - 1 };
+    for (indices) |idx| {
+        const step = chain.items[idx];
+        if (step.loc.line == 0 or step.loc.path.len == 0 or step.loc.path[0] == '<') continue;
+        labels[count] = .{ .loc = step.loc, .message = try formatChainEdge(a, step, kind) };
+        count += 1;
+    }
+    if (count > 0) try d.setLabels(labels[0..count]);
+}
 
 fn expectContract(source: Str, diagnostic: ?Str) !void {
     const parse = @import("parser.zig").parse;

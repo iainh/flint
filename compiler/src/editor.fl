@@ -2,6 +2,7 @@ import check
 import cimport
 import contracts
 import core
+import diagnostics
 import exports
 import flint/bytes
 import flint/dict
@@ -32,7 +33,7 @@ pub type Stats { Stats(Int, Bool, Int, Int, String) }
 type Previous { Previous(String, Result(Base, Nil), List(cimport.Site), String, List(bytes.Bytes)) }
 pub type Cache { Cache(Dict(String, Parsed), Result(Base, Nil), List(source.Source), Stats, Previous) }
 pub type Issue { Issue(String, String, Int, Int, String) }
-pub type Report { Report(Cache, Result(Nil, Issue)) }
+pub type Report { Report(Cache, Result(Nil, List(Issue))) }
 // A checkpoint owns only immutable values. Dropping the continuation
 // cancels this revision without publishing a half-checked cache.
 pub type Progress { Done(Report, Int, Int, Work) More(fn() -> Progress) }
@@ -45,6 +46,16 @@ pub fn foreign(cache: Cache) -> List(cimport.Site) {
 }
 
 pub fn stats(cache: Cache) -> Stats { case cache { Cache(_, _, _, costs, _) -> costs } }
+
+pub fn file_text(cache: Cache, file: String) -> String {
+  case cache { Cache(parsed, _, files, _, _) -> case dict.get(parsed, file) {
+    Ok(Parsed(text, _)) -> text
+    Error(_) -> case list.find(files, fn(s) { case s { source.Source(name, _) -> name == file } }) {
+      Ok(source.Source(_, data)) -> result.unwrap(bytes.to_string(data), "")
+      Error(_) -> ""
+    }
+  } }
+}
 
 // Only the coordinator reads the clock, never a worker-safe continuation.
 @native_only pub fn complete(report: Report, start: Int, parsed: Int, work: Work) -> Report {
@@ -159,11 +170,14 @@ fn remaining(files: List(source.Source), old: Dict(String, Parsed), next: Dict(S
   } } })
 }
 
-fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(String, Parsed), rev: List(syntax.Module), count: Int) -> Trees {
+fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(String, Parsed), rev: List(syntax.Module), errs: List(String), count: Int) -> Trees {
   case files {
-    [] -> Trees(next, Ok(list.reverse(rev)), count)
+    [] -> case errs {
+      [] -> Trees(next, Ok(list.reverse(rev)), count)
+      _ -> Trees(next, Error(diagnostics.encode_multi(list.reverse(errs))), count)
+    }
     [source.Source(name, data), ..rest] -> case bytes.to_string(data) {
-      Error(_) -> Trees(next, Error(string.append(name, ":1:1: invalid UTF-8")), count)
+      Error(_) -> parse(rest, old, next, rev, [string.append(name, ":1:1: invalid UTF-8"), ..errs], count)
       Ok(text) -> {
         let hit = case dict.get(old, name) {
           Ok(Parsed(previous, cached)) -> case previous == text { True -> Ok(cached) False -> Error(Nil) }
@@ -173,8 +187,8 @@ fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(Strin
         let parsed = case hit { Ok(_) -> count _ -> count + 1 }
         let saved = dict.insert(next, name, Parsed(text, tree))
         case tree {
-          Ok(m) -> parse(rest, old, saved, [m, ..rev], parsed)
-          Error(e) -> Trees(remaining(rest, old, saved), Error(e), parsed)
+          Ok(m) -> parse(rest, old, saved, [m, ..rev], errs, parsed)
+          Error(e) -> parse(rest, old, saved, rev, [e, ..errs], parsed)
         }
       }
     }
@@ -184,7 +198,7 @@ fn parse(files: List(source.Source), old: Dict(String, Parsed), next: Dict(Strin
 // Watch can share syntax across builds but must never reuse editor overlays.
 pub fn reparse(files: List(source.Source), cache: Cache) -> #(Cache, Result(List(syntax.Module), String), Int) {
   let Cache(old, _, _, stats, previous) = cache
-  let Trees(next, trees, count) = parse(files, old, dict.new(), [], 0)
+  let Trees(next, trees, count) = parse(files, old, dict.new(), [], [], 0)
   #(Cache(next, Error(Nil), files, stats, previous), trees, count)
 }
 
@@ -377,7 +391,17 @@ fn check_project(config: resolve.Manifest, modules: List(syntax.Module), stdlib:
         }
         use base <- phase(prepare(reuse, old, extra, inputs, stable, library, permits), fn(e) {
           let attempted = case extra { Ok(ms) -> count(ms) _ -> count(clean) }
-          finish(old, spare, Error(e), Work(attempted, "dependency base rebuild failed"))
+          let full_err = case changed {
+            [] -> e
+            _ -> case headers.build(list.append(stdlib, modules)) {
+              Ok(full_index) -> case check.bodies(full_index, modules, dict.new(), False) {
+                Error(all_err) -> all_err
+                Ok(_) -> e
+              }
+              Error(_) -> e
+            }
+          }
+          finish(old, spare, Error(full_err), Work(attempted, "dependency base rebuild failed"))
         })
         case base { Ready(_, _, _, index, fs, solved, memo, _) -> {
           // Even an invalid first edit can establish a valid dependency base.
@@ -429,6 +453,14 @@ fn issue(files: List(source.Source), manifest: String, message: String) -> Issue
   }
 }
 
+fn issues(files: List(source.Source), manifest: String, message: String) -> List(Issue) {
+  let parts = diagnostics.take_errors(diagnostics.split_multi(message), 10)
+  case parts {
+    [] -> [issue(files, manifest, message)]
+    _ -> list.map(parts, fn(part) { issue(files, manifest, part) })
+  }
+}
+
 fn before(x: bytes.Bytes, y: bytes.Bytes, i: Int) -> Bool {
   let a = bytes.get_or(x, i, -1)
   let b = bytes.get_or(y, i, -1)
@@ -462,7 +494,7 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
 
 @native_only pub fn inspect(root: String, buffers: Dict(String, String), names: List(String), cached: Cache, stdlib: List(syntax.Module), target: Result(Bool, Nil)) -> Progress {
   let start = process.monotonic_ns()
-  let failed = fn(problem) { Done(Report(cached, Error(problem)), start, 0, Work(0, "snapshot failed")) }
+  let failed = fn(problem) { Done(Report(cached, Error([problem])), start, 0, Work(0, "snapshot failed")) }
   case read_manifest(root, buffers) {
     Error(e) -> failed(Issue("flint.toml", "", 1, 1, e))
     Ok(manifest) -> case resolve.manifest(manifest) {
@@ -478,7 +510,7 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
             }
           } })
           let files = merge(disk, open, [])
-          case cached { Cache(old, base, prior_files, previous, Previous(last, spare, prior, prior_manifest, prior_headers)) -> case parse(files, old, dict.new(), [], 0) {
+          case cached { Cache(old, base, prior_files, previous, Previous(last, spare, prior, prior_manifest, prior_headers)) -> case parse(files, old, dict.new(), [], [], 0) {
             Trees(next, trees, parsed) -> {
               let current = case names { [file, .._] -> file _ -> "" }
               let recent = case dict.get(buffers, last) {
@@ -521,7 +553,7 @@ fn read_manifest(root: String, buffers: Dict(String, String)) -> Result(String, 
               }
               let locations = case bindings { Ok(cimport.Bindings(_, _, _, sites)) -> sites _ -> [] }
               let finish = fn(updated, backup, outcome, work) {
-                let errors = result.map_error(outcome, fn(e) { issue(files, manifest, e) })
+                let errors = result.map_error(outcome, fn(e) { issues(files, manifest, e) })
                 Done(Report(Cache(next, updated, files, previous, Previous(current, backup, locations, manifest, result.unwrap(includes, []))), errors), start, parsed, work)
               }
               case trees, bindings {

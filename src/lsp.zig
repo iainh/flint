@@ -155,8 +155,6 @@ const Project = struct {
         _ = p.storage.reset(.free_all);
         if (p.manifest) |text| heap.free(text);
         p.manifest = null;
-        var path: ?Str = null;
-        var problem: Diagnostic = undefined;
         var groups: std.StringArrayHashMapUnmanaged(std.ArrayList(Diagnostic)) = .empty;
         const start = std.Io.Timestamp.now(p.session.io, .awake);
         var stats: CheckStats = .{};
@@ -189,6 +187,71 @@ const Project = struct {
                     else => return err,
                 };
                 stats.ok = result.ok;
+                if (!result.ok) {
+                    const fallback_issues = [_]flint.Issue{.{
+                        .message = result.diagnostic,
+                        .code = result.code,
+                        .reason = if (result.reason.len != 0) result.reason else result.diagnostic,
+                        .hint = result.hint,
+                        .location = result.location,
+                        .original = result.original,
+                        .original_message = result.original_message,
+                        .labels = result.labels,
+                    }};
+                    const issues = if (result.issues.len != 0) result.issues else fallback_issues[0..];
+                    for (issues) |issue| {
+                        const reason = if (issue.reason.len != 0) issue.reason else issue.message;
+                        var issue_path: Str = "flint.toml";
+                        var problem: Diagnostic = undefined;
+                        if (issue.location) |loc| {
+                            var text = current.manifest;
+                            for (current.files) |file| if (eql(u8, file.path, loc.path)) {
+                                issue_path = file.path;
+                                text = file.text;
+                                break;
+                            };
+                            problem = try diagnostic(a, text, loc.line, loc.column, 0, .{
+                                .code = issue.code,
+                                .message = reason,
+                                .hint = issue.hint,
+                            });
+                            if (p.related) {
+                                var rels: std.ArrayList(Related) = .empty;
+                                if (issue.original) |first| if (first.path.len != 0 and first.path[0] != '<' and first.line > 0) {
+                                    const uri = if (p.docs.get(first.path)) |doc| doc.uri else try wire.fileUri(a, try std.fs.path.join(a, &.{ root, first.path }));
+                                    var orig_text = text;
+                                    if (!eql(u8, first.path, loc.path)) {
+                                        orig_text = "";
+                                        for (current.files) |file| if (eql(u8, file.path, first.path)) {
+                                            orig_text = file.text;
+                                            break;
+                                        };
+                                    }
+                                    const range = tokenRange(orig_text, first.line, first.column, 0);
+                                    const rel_msg = if (issue.original_message.len != 0) issue.original_message else "First declared here";
+                                    try rels.append(a, .{ .location = .{ .uri = uri, .range = range }, .message = rel_msg });
+                                };
+                                for (issue.labels) |lbl| {
+                                    if (lbl.loc.path.len == 0 or lbl.loc.path[0] == '<' or lbl.loc.line == 0) continue;
+                                    const uri = if (p.docs.get(lbl.loc.path)) |doc| doc.uri else try wire.fileUri(a, try std.fs.path.join(a, &.{ root, lbl.loc.path }));
+                                    var lbl_text = text;
+                                    if (!eql(u8, lbl.loc.path, loc.path)) {
+                                        lbl_text = "";
+                                        for (current.files) |file| if (eql(u8, file.path, lbl.loc.path)) {
+                                            lbl_text = file.text;
+                                            break;
+                                        };
+                                    }
+                                    const range = tokenRange(lbl_text, lbl.loc.line, lbl.loc.column, 0);
+                                    try rels.append(a, .{ .location = .{ .uri = uri, .range = range }, .message = lbl.message });
+                                }
+                                if (rels.items.len != 0) problem.relatedInformation = rels.items;
+                            }
+                        } else problem = try diagnostic(a, "", 1, 1, 0, .{ .code = issue.code, .message = reason, .hint = issue.hint });
+                        const group = try groups.getOrPutValue(a, issue_path, .empty);
+                        try group.value_ptr.append(a, problem);
+                    }
+                }
                 if (config_error) |item| {
                     const group = try groups.getOrPutValue(a, "flint.toml", .empty);
                     try group.value_ptr.append(a, item);
@@ -255,39 +318,9 @@ const Project = struct {
                     "cold function cache"
                 else
                     "no matching Core for body and dependencies";
-                if (!result.ok) {
-                    const reason = if (result.reason.len != 0) result.reason else result.diagnostic;
-                    path = "flint.toml";
-                    if (result.location) |loc| {
-                        var text = current.manifest;
-                        for (current.files) |file| if (eql(u8, file.path, loc.path)) {
-                            path = file.path;
-                            text = file.text;
-                            break;
-                        };
-                        problem = try diagnostic(a, text, loc.line, loc.column, 0, .{
-                            .code = result.code,
-                            .message = reason,
-                            .hint = result.hint,
-                        });
-                        if (p.related) if (result.original) |first| {
-                            const uri = if (p.docs.get(first.path)) |doc| doc.uri else try wire.fileUri(a, try std.fs.path.join(a, &.{ root, first.path }));
-                            var orig_text = text;
-                            if (!eql(u8, first.path, loc.path)) {
-                                for (current.files) |file| if (eql(u8, file.path, first.path)) {
-                                    orig_text = file.text;
-                                    break;
-                                };
-                            }
-                            const range = tokenRange(orig_text, first.line, first.column, 0);
-                            const rel_msg = if (result.original_message.len != 0) result.original_message else "First declared here";
-                            problem.relatedInformation = try a.dupe(Related, &.{.{ .location = .{ .uri = uri, .range = range }, .message = rel_msg }});
-                        };
-                    } else problem = try diagnostic(a, "", 1, 1, 0, .{ .code = result.code, .message = reason, .hint = result.hint });
-                }
             } else |err| {
-                path = "flint.toml";
-                problem = try diagnostic(a, "", 1, 1, 0, .{ .message = @errorName(err) });
+                const group = try groups.getOrPutValue(a, "flint.toml", .empty);
+                try group.value_ptr.append(a, try diagnostic(a, "", 1, 1, 0, .{ .message = @errorName(err) }));
             }
         }
         // Errors can leave a phase early. Check again before changing the
@@ -306,10 +339,6 @@ const Project = struct {
         p.stats = stats;
         // Publication replaces all diagnostics for a file, including warnings
         // added or removed by an edit to a different module.
-        if (path) |name| {
-            const group = try groups.getOrPutValue(a, name, .empty);
-            try group.value_ptr.insert(a, 0, problem);
-        }
         for (p.previous.items) |old| {
             if (!groups.contains(old) and !eql(u8, old, changed orelse "")) try p.publish(a, w, root, old, &.{});
         }

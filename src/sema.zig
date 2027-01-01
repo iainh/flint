@@ -1197,6 +1197,8 @@ pub fn lowerCached(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: *Ca
 }
 
 pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, library: bool) !m.Program {
+    d.issues.clearRetainingCapacity();
+    d.resetCurrent();
     var c = Check{ .a = a, .d = d };
     for (m.primitives) |name| _ = try c.named(name);
     var main_loc = Loc{ .path = "src/main.fl", .line = 1, .column = 1 };
@@ -1323,7 +1325,11 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                 else
                     return d.fail(f.loc, "expected a final expression", .{});
                 break :blk try b.emit(f.body.loc, sig.result, .{ .call = .{ .target = .{ .foreign = target }, .args = params } });
-            } else try b.expr(f.body);
+            } else b.expr(f.body) catch |err| {
+                if (err != error.InvalidProgram) return err;
+                try d.recordCurrent();
+                continue;
+            };
             // A block's own location is the opening brace. Point a bad return
             // type at the expression supplying the value instead.
             var result_expr = f.body;
@@ -1331,11 +1337,16 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                 const stmts = result_expr.data.block;
                 result_expr = stmts[stmts.len - 1].value;
             }
-            try c.unify(result_expr.loc, sig.result, b.ty(out));
+            c.unify(result_expr.loc, sig.result, b.ty(out)) catch |err| {
+                if (err != error.InvalidProgram) return err;
+                try d.recordCurrent();
+                continue;
+            };
             try b.finish(result_expr.loc, .{ .ret = out });
             functions[i] = .{ .symbol = symbols[i], .public = f.public, .values = b.values.items, .blocks = b.blocks.items, .result = sig.result };
         }
     }
+    if (d.hasIssues()) return d.finishIssues();
     // Freeze the arena-owned slices only after all callers have contributed
     // constraints. Intern Result pairs by concrete payload IDs, not spelling.
     for (0..nominal_count) |t| for (c.types.items[t].variants) |fields| {

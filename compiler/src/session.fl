@@ -97,7 +97,8 @@ fn requests(lib: Bool, stdlib: List(syntax.Module), cache: editor.Cache) -> Int 
           let editor.Stats(_, _, parsed, count, _) = editor.stats(updated)
           let reason = case outcome {
             Ok(_) -> ""
-            Error(editor.Issue(file, _, row, col, e)) -> syntax.diagnostic(file, syntax.Problem(row, col, e))
+            Error([editor.Issue(file, _, row, col, e), .._]) -> syntax.diagnostic(file, syntax.Problem(row, col, e))
+            Error([]) -> ""
           }
           let checked = case count {
             0 -> []

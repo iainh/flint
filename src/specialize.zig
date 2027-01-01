@@ -76,7 +76,7 @@ const Type = struct {
         return t.args[t.args.len - 1];
     }
 };
-const Binding = struct { name: Str, ty: Ty, variant: ?Str = null, fact: Fact = .unknown };
+const Binding = struct { name: Str, ty: Ty, variant: ?Str = null, fact: Fact = .unknown, origin: ?Loc = null };
 const Lambda = struct { base: usize, captures: List(Binding) = .empty };
 const Projection = struct { constructor: Str, index: u32, check_tag: bool = false };
 const Use = struct {
@@ -362,6 +362,10 @@ const TypeFormatter = struct {
 
     fn write(self: *TypeFormatter, out: *List(u8), t: Ty) !void {
         const r = t.root();
+        if (eq(r.name, "<error>")) {
+            try out.append(self.a, '_');
+            return;
+        }
         if (r.rigid) {
             try out.appendSlice(self.a, r.displayName());
             return;
@@ -437,6 +441,35 @@ const Check = struct {
     reuse: ?[]const bool = null,
     lint_discards: List(struct { f: *Function, loc: Loc, value: Expr, ty: Ty }) = .empty,
     lint_matches: List(struct { f: *Function, match: Expr, ty: Ty }) = .empty,
+    poison_ty: ?Ty = null,
+
+    fn poison(c: *Check) Error!Ty {
+        if (c.poison_ty) |t| return t;
+        const t = try c.atom("<error>");
+        c.poison_ty = t;
+        return t;
+    }
+
+    fn isPoison(t: Ty) bool {
+        return eq(t.root().name, "<error>");
+    }
+
+    fn recordError(c: *Check, err: Error) Error!void {
+        if (err != error.InvalidProgram) return err;
+        try c.d.recordCurrent();
+    }
+
+    fn unwindFailed(c: *Check, f: *Function) Error!void {
+        const err_ty = try c.poison();
+        while (c.stack.items.len > 0) {
+            const g = c.stack.pop().?;
+            g.done = true;
+            if (g.sig.result().root().name.len == 0) g.sig.result().root().link = err_ty;
+            if (g == f) break;
+        }
+        f.done = true;
+        if (f.sig.result().root().name.len == 0) f.sig.result().root().link = err_ty;
+    }
 
     fn target(c: *Check, id: Target) *Function {
         return c.scopes[id.mod].values.get(id.name).?.target.?;
@@ -535,6 +568,7 @@ const Check = struct {
         const u = x.root();
         const v = y.root();
         if (u == v) return .ok;
+        if (eq(u.name, "<error>") or eq(v.name, "<error>")) return .ok;
         if (u.name.len == 0) {
             if (v.contains(u)) return .infinite;
             u.link = v;
@@ -809,7 +843,10 @@ const Check = struct {
         const args = try c.a.alloc(Ty, params.len + 1);
         for (args, 0..) |*t, i| {
             const annotation_ref = if (i == params.len) res else params[i].ty;
-            t.* = if (annotation_ref) |r| try c.annotation(f.mod, f, &.{}, r) else try c.atom("");
+            t.* = if (annotation_ref) |r| (c.annotation(f.mod, f, &.{}, r) catch |err| blk: {
+                try c.recordError(err);
+                break :blk try c.poison();
+            }) else try c.atom("");
         }
         return c.ty("fn", args);
     }
@@ -888,7 +925,10 @@ const Check = struct {
         // its body in lower's outer loop rather than growing the stack for
         // every edge of an annotated caller-first chain.
         if (fresh and !g.sig.generic() and (!constant_edge or g.cached != null)) return .{ .sig = g.sig, .target = g };
-        if (fresh) try c.infer(g);
+        if (fresh) c.infer(g) catch |err| {
+            try c.recordError(err);
+            try c.unwindFailed(g);
+        };
         if (!g.done) {
             f.low = @min(f.low, if (fresh) g.low else g.index);
             return .{ .sig = g.sig, .target = g };
@@ -908,7 +948,10 @@ const Check = struct {
                 if (g.index != 0) continue;
                 c.inference_depth = demand.depth;
                 defer c.inference_depth = 0;
-                try c.infer(g);
+                c.infer(g) catch |err| {
+                    try c.recordError(err);
+                    try c.unwindFailed(g);
+                };
             }
             f.done = true;
             return;
@@ -926,19 +969,30 @@ const Check = struct {
             f.done = true;
             return;
         }
+        const before_issues = c.d.issues.items.len;
         c.serial += 1;
         f.index = c.serial;
         f.low = f.index;
         try c.stack.append(c.a, f);
         var b = Body{ .c = c, .f = f };
         try b.params(f.decl.params, f.sig);
-        const actual = try b.expr(f.decl.body);
+        const actual = b.expr(f.decl.body) catch |err| blk: {
+            try c.recordError(err);
+            break :blk try c.poison();
+        };
         var last = f.decl.body;
         while (last.data == .block and last.data.block.len > 0) last = last.data.block[last.data.block.len - 1].value;
-        try c.unifyWith(last.loc, f.sig.result(), actual, .{ .return_type = f.decl.name });
+        c.unifyWith(last.loc, f.sig.result(), actual, .{ .return_type = f.decl.name }) catch |err| {
+            try c.recordError(err);
+        };
+        if (c.d.issues.items.len > before_issues and f.sig.result().root().name.len == 0) {
+            f.sig.result().root().link = try c.poison();
+        }
         // A diverging entry point still needs a concrete, unmangled main.
         if (f.sig.result().root().name.len == 0 and eq(f.decl.name, "main") and eq(c.mods[f.mod].name, "main"))
-            try c.unifyWith(last.loc, f.sig.result(), try c.atom("Nil"), .{ .return_type = f.decl.name });
+            c.unifyWith(last.loc, f.sig.result(), try c.atom("Nil"), .{ .return_type = f.decl.name }) catch |err| {
+                try c.recordError(err);
+            };
         if (f.index == f.low) while (true) {
             const g = c.stack.pop().?;
             g.done = true;
@@ -1565,8 +1619,161 @@ const Body = struct {
             else => return true,
         }
         if (lo > hi) return false;
-        try b.locals.append(b.c.a, .{ .name = name, .ty = ty, .fact = Fact.interval(lo, hi) });
+        try b.locals.append(b.c.a, .{ .name = name, .ty = ty, .fact = Fact.interval(lo, hi), .origin = e.loc });
         return true;
+    }
+
+    fn formatFact(a: std.mem.Allocator, f: Fact) Error!Str {
+        return switch (f) {
+            .int => |n| fmt(a, "{d}", .{n}),
+            .range => |r| blk: {
+                const lo_unbounded = r.lo == std.math.minInt(i64);
+                const hi_unbounded = r.hi == std.math.maxInt(i64);
+                if (lo_unbounded and !hi_unbounded) break :blk fmt(a, "<= {d}", .{r.hi});
+                if (!lo_unbounded and hi_unbounded) break :blk fmt(a, ">= {d}", .{r.lo});
+                break :blk fmt(a, "{d}..{d}", .{ r.lo, r.hi });
+            },
+            .boolean => |v| if (v) "'True'" else "'False'",
+            .string => |s| fmt(a, "\"{s}\"", .{s}),
+            .tag => |t| fmt(a, "'{s}'", .{t}),
+            .nonempty => |v| if (v) "a non-empty list" else "'[]'",
+            else => "",
+        };
+    }
+
+    const RefinedVar = struct { name: Str, fact: Fact, origin: Loc };
+
+    fn lookupRefined(b: *Body, name: Str) ?RefinedVar {
+        var i = b.locals.items.len;
+        while (i > 0) {
+            i -= 1;
+            const v = b.locals.items[i];
+            if (!eq(v.name, name)) continue;
+            const f: Fact = if (v.fact == .unknown and v.variant != null) Fact.variant(v.variant.?) else v.fact;
+            if (f == .unknown or f == .saved_subject) return null;
+            const orig = v.origin orelse return null;
+            if (orig.line == 0 or orig.path.len == 0) return null;
+            return .{ .name = name, .fact = f, .origin = orig };
+        }
+        return null;
+    }
+
+    fn findRefinedVar(b: *Body, e: Expr) ?RefinedVar {
+        return switch (e.data) {
+            .name => |name| b.lookupRefined(name),
+            .neg => |inner| b.findRefinedVar(inner),
+            .block => |xs| if (xs.len == 1 and xs[0].binding == null) b.findRefinedVar(xs[0].value) else null,
+            .binary => |x| b.findRefinedVar(x.lhs) orelse b.findRefinedVar(x.rhs),
+            else => null,
+        };
+    }
+
+    fn findFailingConjunct(b: *Body, e: Expr) Expr {
+        if (e.data == .block and e.data.block.len == 1 and e.data.block[0].binding == null)
+            return b.findFailingConjunct(e.data.block[0].value);
+        if (e.data == .match) {
+            const x = e.data.match;
+            if (x.arms.len == 2 and x.arms[0].pattern.loc.line == e.loc.line and x.arms[0].pattern.loc.column == e.loc.column and
+                x.arms[1].body.data == .name and eq(x.arms[1].body.data.name, "False"))
+            {
+                const lf = b.fact(x.value);
+                if (lf == .boolean and !lf.boolean) return b.findFailingConjunct(x.value);
+                return b.findFailingConjunct(x.arms[0].body);
+            }
+        }
+        return e;
+    }
+
+    fn attachRefinedLabel(b: *Body, loc: Loc, e: Expr) Error!void {
+        if (b.findRefinedVar(e)) |rv| {
+            if (rv.origin.line != loc.line or rv.origin.column != loc.column or !eq(rv.origin.path, loc.path)) {
+                const fs = try formatFact(b.c.a, rv.fact);
+                if (fs.len > 0) {
+                    const msg = try fmt(b.c.a, "'{s}' was narrowed to {s} here", .{ rv.name, fs });
+                    try b.c.d.setLabels(&.{.{ .loc = rv.origin, .message = msg }});
+                }
+            }
+        }
+    }
+
+    fn failFalseCondition(b: *Body, loc: Loc, e: Expr, code: Str, message: Str) Error {
+        const cond = b.findFailingConjunct(e);
+        var hint: Str = "";
+        if (cond.data == .binary) {
+            const x = cond.data.binary;
+            const lf = b.fact(x.lhs);
+            const rf = b.fact(x.rhs);
+            const ls = try formatFact(b.c.a, lf);
+            const rs = try formatFact(b.c.a, rf);
+            if (x.lhs.data == .name and !constructor(x.lhs.data.name) and ls.len > 0) {
+                hint = try fmt(b.c.a, "The prover knows '{s}' is {s} at this point.", .{ x.lhs.data.name, ls });
+            } else if (x.rhs.data == .name and !constructor(x.rhs.data.name) and rs.len > 0) {
+                hint = try fmt(b.c.a, "The prover knows '{s}' is {s} at this point.", .{ x.rhs.data.name, rs });
+            } else if (ls.len > 0 and rs.len > 0) {
+                hint = try fmt(b.c.a, "The prover deduced the left-hand side is {s} and the right-hand side is {s}.", .{ ls, rs });
+            } else if (ls.len > 0) {
+                hint = try fmt(b.c.a, "The prover deduced the left-hand side is {s}, so this comparison is always false.", .{ls});
+            } else if (rs.len > 0) {
+                hint = try fmt(b.c.a, "The prover deduced the right-hand side is {s}, so this comparison is always false.", .{rs});
+            } else {
+                hint = "Any 'Int' is within -9223372036854775808..9223372036854775807, so this comparison is always false.";
+            }
+        } else {
+            hint = "The condition evaluates to 'False' at compile time.";
+        }
+        try b.attachRefinedLabel(loc, cond);
+        return b.c.d.failWith(loc, code, hint, "{s}", .{message});
+    }
+
+    fn formatPatExpectation(a: std.mem.Allocator, p: m.Pattern) Error!Str {
+        return switch (p.data) {
+            .int => |n| fmt(a, "'{d}'", .{n}),
+            .string => |s| fmt(a, "\"{s}\"", .{s}),
+            .name => |n| fmt(a, "'{s}'", .{n}),
+            .constructor => |k| blk: {
+                if (eq(k.name, "Alias$")) break :blk formatPatExpectation(a, k.args[0]);
+                if (eq(k.name, "Prefix$")) break :blk fmt(a, "prefix \"{s}\"", .{k.args[0].data.string});
+                if (eq(k.name, "List$Nil")) break :blk "'[]'";
+                if (eq(k.name, "List$Cons")) break :blk "a non-empty list";
+                if (tagName(k.name)) |tag| break :blk fmt(a, "'{s}'", .{tag});
+                break :blk fmt(a, "'{s}'", .{k.name});
+            },
+            .float => "this pattern",
+        };
+    }
+
+    fn findImpossibleLeaf(b: *Body, p: m.Pattern, e: Expr) struct { pat: m.Pattern, expr: Expr } {
+        if (e.data == .block and e.data.block.len == 1 and e.data.block[0].binding == null)
+            return b.findImpossibleLeaf(p, e.data.block[0].value);
+        const value = b.fact(e);
+        if (value == .saved_subject) return b.findImpossibleLeaf(p, value.saved_subject);
+        if (p.data == .constructor) {
+            const k = p.data.constructor;
+            if (eq(k.name, "Alias$")) return b.findImpossibleLeaf(k.args[0], e);
+            if ((eq(k.name, "List$Cons") or tupleArity(k.name) != null) and e.data == .call and eq(e.data.call.name, k.name)) {
+                for (k.args, e.data.call.args) |pat, arg| {
+                    if (b.impossible(pat, arg)) return b.findImpossibleLeaf(pat, arg);
+                }
+            }
+        }
+        return .{ .pat = p, .expr = e };
+    }
+
+    fn failImpossiblePattern(b: *Body, loc: Loc, p: m.Pattern, e: Expr) Error {
+        const leaf = b.findImpossibleLeaf(p, e);
+        const val = b.fact(leaf.expr);
+        const vs = try formatFact(b.c.a, val);
+        const ps = try formatPatExpectation(b.c.a, leaf.pat);
+        var hint: Str = "";
+        if (vs.len > 0) {
+            if (leaf.expr.data == .name and !constructor(leaf.expr.data.name)) {
+                hint = try fmt(b.c.a, "The prover knows '{s}' is {s}, which cannot match {s}.", .{ leaf.expr.data.name, vs, ps });
+            } else {
+                hint = try fmt(b.c.a, "The prover knows this value is {s}, which cannot match {s}.", .{ vs, ps });
+            }
+        }
+        try b.attachRefinedLabel(loc, leaf.expr);
+        return b.c.d.failWith(loc, "false_assertion", hint, "assertion pattern can never match", .{});
     }
 
     fn impossible(b: *Body, p: m.Pattern, e: Expr) bool {
@@ -1599,7 +1806,11 @@ const Body = struct {
 
     fn access(b: *Body, e: Expr, key: Str, receiver: Expr) Error!Ty {
         const c = b.c;
-        const t = (try b.expr(receiver)).root();
+        const t = (b.expr(receiver) catch |err| blk: {
+            try c.recordError(err);
+            break :blk try c.poison();
+        }).root();
+        if (Check.isPoison(t)) return c.poison();
         if (t.variable()) return c.d.fail(e.loc, "cannot infer receiver type for '.{s}'; add a type annotation", .{key});
         if (std.ascii.isDigit(key[0])) {
             const n = tupleArity(t.name) orelse return c.d.fail(e.loc, "expected a tuple, got {s}", .{t.displayName()});
@@ -1646,6 +1857,7 @@ const Body = struct {
 
     fn update(b: *Body, e: Expr, use: Use) Error!Ty {
         const c = b.c;
+        if (Check.isPoison(use.sig)) return c.poison();
         const x = e.data.call;
         const tag = tagName(x.name) orelse return c.d.fail(e.loc, "expected a record constructor", .{});
         const result = use.sig.result();
@@ -1654,11 +1866,23 @@ const Body = struct {
         // of the fields copied from the old value constrain it.
         var sub: Sub = .empty;
         const input = try c.substitute(c.scopes[data.mod].values.get(tag).?.sig, &sub, false);
-        try c.unifyWith(x.args[0].loc, input.result(), try b.expr(x.args[0]), .{ .record_update = x.name });
-        if (data.decl.variants.len > 1 and !eq(b.known(x.args[0]) orelse "", tag)) return c.d.fail(e.loc, "record update requires a known '{s}' variant", .{x.name});
+        const base_ty = b.expr(x.args[0]) catch |err| blk: {
+            try c.recordError(err);
+            break :blk try c.poison();
+        };
+        c.unifyWith(x.args[0].loc, input.result(), base_ty, .{ .record_update = x.name }) catch |err| {
+            try c.recordError(err);
+        };
+        if (!Check.isPoison(base_ty) and data.decl.variants.len > 1 and !eq(b.known(x.args[0]) orelse "", tag))
+            return c.d.fail(e.loc, "record update requires a known '{s}' variant", .{x.name});
         for (x.args[1..], 0..) |arg, i| {
-            const actual = if (arg.data == .name and eq(arg.data.name, "inherit$")) input.args[i] else try b.expr(arg);
-            try c.unifyWith(arg.loc, use.sig.args[i], actual, .{ .record_update = x.name });
+            const actual = if (arg.data == .name and eq(arg.data.name, "inherit$")) input.args[i] else (b.expr(arg) catch |err| blk: {
+                try c.recordError(err);
+                break :blk try c.poison();
+            });
+            c.unifyWith(arg.loc, use.sig.args[i], actual, .{ .record_update = x.name }) catch |err| {
+                try c.recordError(err);
+            };
         }
         var resolved = use;
         resolved.update_base = input.result();
@@ -1710,7 +1934,11 @@ const Body = struct {
             if (args.len == 3) try b.bind(args[2].data.name, t);
             const alias = args[1].data.name;
             try b.bind(alias, t);
-            if (!eq(alias, "_")) b.locals.items[b.locals.items.len - 1].variant = patternTag(args[0]);
+            if (!eq(alias, "_")) {
+                const local = &b.locals.items[b.locals.items.len - 1];
+                local.variant = patternTag(args[0]);
+                local.origin = args[0].loc;
+            }
             return;
         }
         const use = try c.lookup(b.f, p.loc, name, &.{});
@@ -1734,7 +1962,7 @@ const Body = struct {
         // A pattern binding shadows the original subject.
         for (b.locals.items[base..]) |v| if (eq(v.name, name)) return;
         const ty = try b.find(name) orelse return;
-        try b.locals.append(b.c.a, .{ .name = name, .ty = ty, .variant = tag });
+        try b.locals.append(b.c.a, .{ .name = name, .ty = ty, .variant = tag, .origin = p.loc });
     }
 
     fn expr(b: *Body, e: Expr) Error!Ty {
@@ -1782,10 +2010,22 @@ const Body = struct {
                     try b.f.uses.put(c.a, e, .{ .sig = value });
                     return value;
                 }
-                const use: Use = if (try b.find(x.name)) |t| .{ .sig = t, .local = true } else try c.lookup(b.f, loc, x.name, b.locals.items);
+                const use: Use = if (try b.find(x.name)) |t| .{ .sig = t, .local = true } else (c.lookup(b.f, loc, x.name, b.locals.items) catch |err| {
+                    try c.recordError(err);
+                    for (x.args) |arg| _ = b.expr(arg) catch |arg_err| {
+                        try c.recordError(arg_err);
+                    };
+                    return c.poison();
+                });
                 if (x.labels.len != 0) return b.update(e, use);
                 // A constant's nullary accessor returns the callable value.
                 const callable = if (use.target != null and use.target.?.decl.constant) use.sig.result() else use.sig;
+                if (Check.isPoison(callable)) {
+                    for (x.args) |arg| _ = b.expr(arg) catch |arg_err| {
+                        try c.recordError(arg_err);
+                    };
+                    return c.poison();
+                }
                 if (callable.root().name.len == 0) {
                     const args = try c.a.alloc(Ty, x.args.len + 1);
                     for (args) |*t| t.* = try c.atom("");
@@ -1793,7 +2033,13 @@ const Body = struct {
                 }
                 const sig = callable.root();
                 const display = if (eq(x.name, "0callee")) "pipe target" else x.name;
-                if (!eq(sig.name, "fn")) return c.d.fail(loc, "'{s}' is not callable", .{display});
+                if (!eq(sig.name, "fn")) {
+                    c.recordError(c.d.fail(loc, "'{s}' is not callable", .{display})) catch |err| return err;
+                    for (x.args) |arg| _ = b.expr(arg) catch |arg_err| {
+                        try c.recordError(arg_err);
+                    };
+                    return c.poison();
+                }
                 // Gleam pipe.rs: only a call already supplied with all its
                 // arguments applies its result to the left-hand value.
                 if (x.piped and sig.args.len == x.args.len) {
@@ -1808,12 +2054,19 @@ const Body = struct {
                     // leading digit so they aren't treated as constructors.
                     const name = if (std.mem.find(u8, x.name, ".0")) |dot| try fmt(c.a, "{s}{s}", .{ x.name[0 .. dot + 1], x.name[dot + 2 ..] }) else display;
                     const arity = sig.args.len - 1;
-                    return c.d.fail(loc, "'{s}' expects {d} argument{s}, got {d}", .{ name, arity, if (arity == 1) "" else "s", x.args.len });
+                    try c.recordError(c.d.fail(loc, "'{s}' expects {d} argument{s}, got {d}", .{ name, arity, if (arity == 1) "" else "s", x.args.len }));
+                    for (x.args) |arg| _ = b.expr(arg) catch |arg_err| {
+                        try c.recordError(arg_err);
+                    };
+                    return c.poison();
                 }
                 for (x.args, 0..) |arg, i| {
                     const expected = sig.args[i];
                     const call_why = expectationForCall(x.name, i + 1);
-                    const actual = try b.exprAs(arg, expected, call_why);
+                    const actual = b.exprAs(arg, expected, call_why) catch |err| blk: {
+                        try c.recordError(err);
+                        break :blk try c.poison();
+                    };
                     const first = expected.fixed_at;
                     c.unifyWith(arg.loc, expected, actual, call_why) catch |err| {
                         if (use.local and err == error.InvalidProgram and first != null) {
@@ -1822,7 +2075,7 @@ const Body = struct {
                             c.d.reason = try fmt(c.a, "{s}{s}", .{ c.d.reason, suffix });
                             c.d.original = first;
                         }
-                        return err;
+                        try c.recordError(err);
                     };
                 }
                 try b.f.uses.put(c.a, e, use);
@@ -1832,32 +2085,59 @@ const Body = struct {
                 const sig = try c.signature(b.f, l.params, l.result);
                 // Earlier arguments can establish a callback's receiver
                 // type before its body selects a record or tuple field.
-                if (context) |t| if (eq(t.root().name, "fn")) try c.unifyWith(loc, t, sig, expected_why);
+                if (context) |t| if (eq(t.root().name, "fn")) c.unifyWith(loc, t, sig, expected_why) catch |err| {
+                    try c.recordError(err);
+                };
                 try b.lambdas.append(c.a, .{ .base = base });
+                errdefer _ = b.lambdas.pop();
                 try b.params(l.params, sig);
-                try c.unifyWith(l.body.loc, sig.result(), try b.expr(l.body), .{ .return_type = "" });
+                const body_ty = b.expr(l.body) catch |err| blk: {
+                    try c.recordError(err);
+                    break :blk try c.poison();
+                };
+                c.unifyWith(l.body.loc, sig.result(), body_ty, .{ .return_type = "" }) catch |err| {
+                    try c.recordError(err);
+                };
                 try b.f.uses.put(c.a, e, .{ .sig = sig, .captures = b.lambdas.pop().?.captures.items });
                 return sig;
             },
             .neg => |x| {
                 if (x.data == .float) return c.atom("Float");
                 const t = try c.atom("Int");
-                try c.unifyWith(x.loc, t, try b.expr(x), .unary_neg);
+                const inner = b.expr(x) catch |err| blk: {
+                    try c.recordError(err);
+                    break :blk try c.poison();
+                };
+                c.unifyWith(x.loc, t, inner, .unary_neg) catch |err| {
+                    try c.recordError(err);
+                };
                 return t;
             },
             .binary => |x| {
-                const left = try b.expr(x.lhs);
-                const right = try b.expr(x.rhs);
+                const left = b.expr(x.lhs) catch |err| blk: {
+                    try c.recordError(err);
+                    break :blk try c.poison();
+                };
+                const right = b.expr(x.rhs) catch |err| blk: {
+                    try c.recordError(err);
+                    break :blk try c.poison();
+                };
                 const op_sym = x.op.symbol();
                 if (x.op == .eq or x.op == .ne) {
-                    try c.unifyWith(loc, left, right, .{ .binary_op = op_sym });
+                    c.unifyWith(loc, left, right, .{ .binary_op = op_sym }) catch |err| {
+                        try c.recordError(err);
+                    };
                     // Choose a schema only after the caller fixes type variables.
                     try b.f.uses.put(c.a, e, .{ .sig = left });
                     return c.atom("Bool");
                 }
                 const number = try c.atom(if (x.op.floatSymbol() != null) "Float" else "Int");
-                try c.unifyWith(x.lhs.loc, number, left, .{ .binary_op = op_sym });
-                try c.unifyWith(x.rhs.loc, number, right, .{ .binary_op = op_sym });
+                c.unifyWith(x.lhs.loc, number, left, .{ .binary_op = op_sym }) catch |err| {
+                    try c.recordError(err);
+                };
+                c.unifyWith(x.rhs.loc, number, right, .{ .binary_op = op_sym }) catch |err| {
+                    try c.recordError(err);
+                };
                 return switch (x.op) {
                     .lt, .gt, .le, .ge, .flt, .fgt, .fle, .fge => c.atom("Bool"),
                     else => number,
@@ -1866,81 +2146,136 @@ const Body = struct {
             .block => |stmts| {
                 var last: ?Ty = null;
                 for (stmts, 0..) |s, i| {
-                    last = try b.expr(s.value);
+                    const val = b.expr(s.value) catch |err| blk: {
+                        try c.recordError(err);
+                        break :blk try c.poison();
+                    };
                     if (c.lint != null and s.binding == null and i + 1 < stmts.len)
-                        try c.lint_discards.append(c.a, .{ .f = b.f, .loc = s.loc, .value = s.value, .ty = last.? });
+                        try c.lint_discards.append(c.a, .{ .f = b.f, .loc = s.loc, .value = s.value, .ty = val });
+                    var bound_ty = val;
                     if (s.binding == null and s.value.data == .match) {
                         const x = s.value.data.match;
                         if (x.arms.len == 2 and x.arms[1].body.data == .call and eq(x.arms[1].body.data.call.name, "assert$") and
                             eq(x.arms[1].pattern.data.name, "False") and !try b.assume(x.value))
-                            return c.d.fail(s.loc, "assertion is always false", .{});
+                        {
+                            try c.recordError(b.failFalseCondition(s.loc, x.value, "false_assertion", "assertion is always false"));
+                        }
                     }
-                    if (s.ty) |r| try c.unifyWith(s.value.loc, try c.annotation(b.f.mod, b.f, &.{}, r), last.?, .{ .let_annotation = s.binding orelse "" });
+                    if (s.ty) |r| {
+                        const ann = c.annotation(b.f.mod, b.f, &.{}, r) catch |err| blk: {
+                            try c.recordError(err);
+                            break :blk try c.poison();
+                        };
+                        var ann_ok = true;
+                        c.unifyWith(s.value.loc, ann, val, .{ .let_annotation = s.binding orelse "" }) catch |err| {
+                            try c.recordError(err);
+                            ann_ok = false;
+                        };
+                        bound_ty = if (ann_ok) ann else try c.poison();
+                    }
+                    last = bound_ty;
                     if (s.binding) |n| {
                         const value: Fact = if (eq(n, "subject$")) .{ .saved_subject = s.value } else if (eq(n, "_")) .unknown else b.fact(s.value);
                         if (eq(n, "guard$")) {
-                            if (!validGuard(s.value, false)) return c.d.fail(s.loc, "invalid case guard", .{});
-                            try c.unifyWith(s.loc, try c.atom("Bool"), last.?, .case_guard);
-                            if (!try b.assume(s.value)) return c.d.fail(s.loc, "case guard is always false", .{});
+                            if (!validGuard(s.value, false)) {
+                                try c.recordError(c.d.fail(s.loc, "invalid case guard", .{}));
+                            } else {
+                                c.unifyWith(s.loc, try c.atom("Bool"), bound_ty, .case_guard) catch |err| {
+                                    try c.recordError(err);
+                                };
+                                if (!try b.assume(s.value)) {
+                                    try c.recordError(b.failFalseCondition(s.loc, s.value, "invalid_guard", "case guard is always false"));
+                                }
+                            }
                         }
                         const variant = b.known(s.value);
-                        try b.bind(n, last.?);
+                        try b.bind(n, bound_ty);
                         if (!eq(n, "_")) {
                             const local = &b.locals.items[b.locals.items.len - 1];
                             local.variant = variant;
                             local.fact = value;
+                            local.origin = s.loc;
                         }
                     }
                 }
                 return last orelse c.atom("Nil");
             },
             .match => |x| {
-                const t = try b.expr(x.value);
+                const t = b.expr(x.value) catch |err| blk: {
+                    try c.recordError(err);
+                    break :blk try c.poison();
+                };
                 if (c.lint != null) try c.lint_matches.append(c.a, .{ .f = b.f, .match = e, .ty = t });
                 const result = try c.atom("");
                 var previous: []Binding = &.{};
                 var first: usize = 0;
+                var group_ok = true;
+                var branch_mismatch = false;
                 for (x.arms, 0..) |*arm, i| {
-                    try b.pattern(&arm.pattern, t);
+                    var pat_ok = true;
+                    b.pattern(&arm.pattern, t) catch |err| {
+                        try c.recordError(err);
+                        pat_ok = false;
+                        group_ok = false;
+                    };
                     // Alternatives share one expression and its specialization demands.
                     const bindings = b.locals.items[base..];
-                    if (i > first) {
+                    if (i > first and pat_ok and group_ok) {
                         const at = arm.pattern.loc;
-                        if (previous.len != bindings.len) return c.d.fail(at, "inconsistent alternative bindings", .{});
-                        for (previous) |*old| {
-                            for (bindings) |*new| {
-                                if (!eq(old.name, new.name)) continue;
-                                try c.unifyWith(at, old.ty, new.ty, .{ .alternative_binding = old.name });
-                                if (!eq(old.variant orelse "", new.variant orelse "")) old.variant = null;
-                                new.variant = old.variant;
-                                break;
-                            } else return c.d.fail(at, "inconsistent alternative bindings", .{});
+                        if (previous.len != bindings.len) {
+                            try c.recordError(c.d.fail(at, "inconsistent alternative bindings", .{}));
+                            group_ok = false;
+                        } else {
+                            for (previous) |*old| {
+                                for (bindings) |*new| {
+                                    if (!eq(old.name, new.name)) continue;
+                                    c.unifyWith(at, old.ty, new.ty, .{ .alternative_binding = old.name }) catch |err| {
+                                        try c.recordError(err);
+                                    };
+                                    if (!eq(old.variant orelse "", new.variant orelse "")) old.variant = null;
+                                    new.variant = old.variant;
+                                    break;
+                                } else {
+                                    try c.recordError(c.d.fail(at, "inconsistent alternative bindings", .{}));
+                                    group_ok = false;
+                                }
+                            }
                         }
                     }
                     if (i + 1 < x.arms.len and x.arms[i + 1].body == arm.body) {
                         if (first == i) previous = try c.a.dupe(Binding, bindings);
                     } else {
-                        if (first == i) {
-                            try b.narrow(x.value, arm.pattern, base);
-                        } else if (patternTag(arm.pattern)) |tag| {
-                            for (x.arms[first..i]) |alt| {
-                                if (!eq(tag, patternTag(alt.pattern) orelse "")) break;
-                            } else if (tupleArity(tag) == null) try b.narrow(x.value, arm.pattern, base);
+                        if (pat_ok) {
+                            if (first == i) {
+                                try b.narrow(x.value, arm.pattern, base);
+                            } else if (patternTag(arm.pattern)) |tag| {
+                                for (x.arms[first..i]) |alt| {
+                                    if (!eq(tag, patternTag(alt.pattern) orelse "")) break;
+                                } else if (tupleArity(tag) == null) try b.narrow(x.value, arm.pattern, base);
+                            }
                         }
-                        try c.unifyWith(arm.body.loc, result, try b.expr(arm.body), .case_branch);
+                        const body_ty = b.expr(arm.body) catch |err| blk: {
+                            try c.recordError(err);
+                            break :blk try c.poison();
+                        };
+                        c.unifyWith(arm.body.loc, result, body_ty, .case_branch) catch |err| {
+                            try c.recordError(err);
+                            branch_mismatch = true;
+                        };
                         first = i + 1;
+                        group_ok = true;
                     }
                     b.locals.shrinkRetainingCapacity(base);
                 }
                 // The parser reserves assert$ for the fallback arm. Check
                 // after both arms, including the lazy message, have typed.
-                if (x.arms.len == 2 and x.arms[1].body.data == .call and eq(x.arms[1].body.data.call.name, "assert$") and
+                if (!Check.isPoison(t) and x.arms.len == 2 and x.arms[1].body.data == .call and eq(x.arms[1].body.data.call.name, "assert$") and
                     b.impossible(x.arms[0].pattern, x.value))
                 {
-                    if (eq(x.arms[1].pattern.data.name, "False")) return c.d.fail(loc, "assertion is always false", .{});
-                    return c.d.fail(loc, "assertion pattern can never match", .{});
+                    if (eq(x.arms[1].pattern.data.name, "False")) return b.failFalseCondition(loc, x.value, "false_assertion", "assertion is always false");
+                    return b.failImpossiblePattern(loc, x.arms[0].pattern, x.value);
                 }
-                return result;
+                return if (branch_mismatch) c.poison() else result;
             },
         }
     }
@@ -2551,6 +2886,8 @@ pub const LintFacts = struct {
 
 fn run(a: A, d: *m.Diagnostic, source: []const m.Module, inferred: ?*Inferred, focus: ?Str, editor: ?*Editor, reuse: ?[]const bool, facts: ?*LintFacts) ![]const m.Module {
     std.debug.assert(focus == null or inferred != null);
+    d.issues.clearRetainingCapacity();
+    d.resetCurrent();
     // DESIGN §17: give each task.await its failure exit before inference.
     const modules = try @import("task_await.zig").rewrite(a, d, source);
     var c = Check{ .a = a, .d = d, .mods = modules, .scopes = try a.alloc(Scope, modules.len), .inferred = inferred, .lint = facts, .reuse = reuse };
@@ -2565,15 +2902,24 @@ fn run(a: A, d: *m.Diagnostic, source: []const m.Module, inferred: ?*Inferred, f
             const name = try fmt(a, "0:{s}.{s}", .{ mod.name, t.name });
             if (c.data.get(name)) |old| {
                 d.original = old.decl.loc;
-                return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
+                try c.recordError(d.fail(t.loc, "duplicate type '{s}'", .{t.name}));
+                continue;
             }
-            if (collection(t.name) != null or m.primitive(t.name) != null or eq(t.name, "Result")) return d.fail(t.loc, "duplicate type '{s}'", .{t.name});
+            if (collection(t.name) != null or m.primitive(t.name) != null or eq(t.name, "Result")) {
+                try c.recordError(d.fail(t.loc, "duplicate type '{s}'", .{t.name}));
+                continue;
+            }
             const params = try a.alloc(Ty, t.params.len);
+            var dup_param = false;
             for (t.params, params, 0..) |n, *param, j| {
-                for (t.params[0..j]) |prev| if (eq(n, prev)) return d.fail(t.loc, "duplicate type parameter '{s}'", .{n});
+                for (t.params[0..j]) |prev| if (eq(n, prev)) {
+                    try c.recordError(d.fail(t.loc, "duplicate type parameter '{s}'", .{n}));
+                    dup_param = true;
+                };
                 param.* = try c.atom(n);
                 param.*.rigid = true;
             }
+            if (dup_param) continue;
             const scheme = try c.ty(name, params);
             try c.data.put(a, name, .{ .mod = i, .decl = t, .scheme = scheme });
             if (params.len == 0 and t.alias == null) try c.instances.put(a, scheme, .{ .ty = scheme, .suffix = "" });
@@ -2581,27 +2927,50 @@ fn run(a: A, d: *m.Diagnostic, source: []const m.Module, inferred: ?*Inferred, f
     }
     for (modules, c.scopes, 0..) |mod, *scope, i| {
         for (mod.types) |t| {
-            const result = c.data.get(try fmt(a, "0:{s}.{s}", .{ mod.name, t.name })).?.scheme;
-            if (t.alias) |r| _ = try c.annotation(i, null, result.args, r);
+            const data = c.data.get(try fmt(a, "0:{s}.{s}", .{ mod.name, t.name })) orelse continue;
+            const result = data.scheme;
+            if (t.alias) |r| _ = c.annotation(i, null, result.args, r) catch |err| {
+                try c.recordError(err);
+            };
             for (t.variants) |v| {
-                if (!constructor(v.name)) return d.fail(v.loc, "variant names must start with an uppercase letter", .{});
-                if (v.fields.len > 64) return d.fail(v.loc, "at most 64 fields per variant", .{});
+                if (!constructor(v.name)) {
+                    try c.recordError(d.fail(v.loc, "variant names must start with an uppercase letter", .{}));
+                    continue;
+                }
+                if (v.fields.len > 64) {
+                    try c.recordError(d.fail(v.loc, "at most 64 fields per variant", .{}));
+                    continue;
+                }
                 if (scope.values.get(v.name)) |old| {
                     d.original = old.loc;
-                    return d.fail(v.loc, "duplicate declaration '{s}'", .{v.name});
+                    try c.recordError(d.fail(v.loc, "duplicate declaration '{s}'", .{v.name}));
+                    continue;
                 }
-                for ([_]Str{ "Ok", "Error", "True", "False", "Nil" }) |n| if (eq(n, v.name)) return d.fail(v.loc, "duplicate declaration '{s}'", .{v.name});
+                var reserved = false;
+                for ([_]Str{ "Ok", "Error", "True", "False", "Nil" }) |n| if (eq(n, v.name)) {
+                    try c.recordError(d.fail(v.loc, "duplicate declaration '{s}'", .{v.name}));
+                    reserved = true;
+                    break;
+                };
+                if (reserved) continue;
                 const args = try a.alloc(Ty, v.fields.len + 1);
-                for (v.fields, 0..) |field, j| args[j] = try c.annotation(i, null, result.args, field);
+                for (v.fields, 0..) |field, j| args[j] = c.annotation(i, null, result.args, field) catch |err| blk: {
+                    try c.recordError(err);
+                    break :blk try c.poison();
+                };
                 args[v.fields.len] = result;
                 try scope.values.put(a, v.name, .{ .loc = v.loc, .sig = try c.ty("fn", args), .public = t.constructorsPublic() });
             }
         }
         for (mod.functions, 0..) |decl, j| {
-            if (constructor(decl.name)) return d.fail(decl.loc, "function names cannot start with an uppercase letter", .{});
+            if (constructor(decl.name)) {
+                try c.recordError(d.fail(decl.loc, "function names cannot start with an uppercase letter", .{}));
+                continue;
+            }
             if (scope.values.get(decl.name)) |old| {
                 d.original = old.loc;
-                return d.fail(decl.loc, "duplicate declaration '{s}'", .{decl.name});
+                try c.recordError(d.fail(decl.loc, "duplicate declaration '{s}'", .{decl.name}));
+                continue;
             }
             const f = try a.create(Function);
             f.* = .{ .mod = i, .decl = decl, .sig = undefined };
@@ -2617,17 +2986,23 @@ fn run(a: A, d: *m.Diagnostic, source: []const m.Module, inferred: ?*Inferred, f
             try functions.append(a, f);
         }
     }
-    try c.checkGrowth();
+    c.checkGrowth() catch |err| {
+        try c.recordError(err);
+    };
     // A document query needs imported signatures, not a check of every
     // dependency body. lookup still follows generic callees on demand.
     for (functions.items) |f| {
         if (focus) |name| if (!eq(modules[f.mod].name, name)) continue;
-        if (!f.done) try c.infer(f);
+        if (!f.done) c.infer(f) catch |err| {
+            try c.recordError(err);
+            try c.unwindFailed(f);
+        };
         // A C ABI cannot depend on which Flint callers happen to exist,
         // or on the Nil witness used for unused generic definitions.
-        if (f.decl.export_name != null and f.sig.generic())
-            return d.fail(f.decl.loc, "C exports require a concrete signature", .{});
+        if (f.decl.export_name != null and f.sig.generic() and !c.d.hasIssues())
+            try c.recordError(d.fail(f.decl.loc, "C exports require a concrete signature", .{}));
     }
+    if (c.d.hasIssues()) return c.d.finishIssues();
     if (c.lint) |collected| try c.lintFacts(collected, functions.items);
     if (inferred != null) return modules;
     // The process provides no type context for main's result (e.g. []).

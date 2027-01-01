@@ -1,5 +1,6 @@
 import core
 import coverage
+import diagnostics
 import flint/dict
 import flint/int
 import flint/list
@@ -21,8 +22,30 @@ import verify
 type Known { Known(String, Int) }
 type Group { Group(Set(String), Dict(String, core.Fun)) }
 type Env { Env(headers.Index, headers.Scope, List(proof.Binding), Group, List(Known)) }
-type State { State(Int, unify.Solution) }
+type State { State(Int, unify.Solution, List(String)) }
 type Checked(a) { Checked(a, State) }
+
+fn record_err(state: State, err: String) -> State {
+  case state { State(n, s, errs) -> State(n, s, [err, ..errs]) }
+}
+
+fn poison_expr(at: syntax.Loc) -> core.Expr {
+  core.Expr(at, unify.poison(), core.Number(0))
+}
+
+fn expr_keep(env: Env, state: State, e: syntax.Expr) -> Checked(core.Expr) {
+  case expr(env, state, e) {
+    Ok(checked) -> checked
+    Error(err) -> Checked(poison_expr(syntax.expr_loc(e)), record_err(state, err))
+  }
+}
+
+fn check_args_recover(env: Env, state: State, args: List(syntax.Expr)) -> State {
+  list.fold(args, state, fn(st, arg) {
+    let Checked(_, next) = expr_keep(env, st, arg)
+    next
+  })
+}
 
 fn problem(env: Env, at: syntax.Loc, message: String) -> String {
   case env { Env(_, scope, _, _, _) -> headers.issue(scope, at, message) }
@@ -111,10 +134,24 @@ fn expectation_phrase(why: Why, label: String, index: Int) -> String {
 }
 
 fn constrain_why(env: Env, state: State, at: syntax.Loc, x: core.Ty, y: core.Ty, why: Why, label: String, index: Int) -> Result(State, String) {
-  case state { State(n, s) -> case unify.try_same(s, x, y) {
+  case state { State(n, s, errs) -> case unify.try_same(s, x, y) {
     Error(failure) -> Error(problem(env, at, unify.format_failure(failure, x, y, expectation_phrase(why, label, index))))
-    Ok(next) -> Ok(State(n, next))
+    Ok(next) -> Ok(State(n, next, errs))
   } }
+}
+
+fn final_loc(e: core.Expr) -> syntax.Loc {
+  case e {
+    core.Expr(_, _, core.Let(_, _, tail)) -> final_loc(tail)
+    core.Expr(at, _, _) -> at
+  }
+}
+
+fn constrain_keep(env: Env, state: State, at: syntax.Loc, x: core.Ty, y: core.Ty, why: Why, label: String, index: Int) -> #(State, Bool) {
+  case constrain_why(env, state, at, x, y, why, label, index) {
+    Ok(next) -> #(next, True)
+    Error(err) -> #(record_err(state, err), False)
+  }
 }
 
 fn constrain(env: Env, state: State, at: syntax.Loc, x: core.Ty, y: core.Ty) -> Result(State, String) {
@@ -129,25 +166,25 @@ fn local(ps: List(core.Param), name: String) -> Result(core.Ty, Nil) {
 }
 
 fn extend(env: Env, ps: List(core.Param)) -> Env {
-  extend_with(env, ps, proof.Unknown)
+  extend_with(env, ps, proof.Unknown, syntax.position(0, 0))
 }
 
-fn extend_with(env: Env, ps: List(core.Param), fact: proof.Fact) -> Env {
+fn extend_with(env: Env, ps: List(core.Param), fact: proof.Fact, at: syntax.Loc) -> Env {
   case env { Env(index, scope, locals, owner, tags) -> {
     let next = list.fold(ps, locals, fn(acc, p) { case p {
       core.Param("_", _) -> acc
-      core.Param(name, t) -> [proof.Binding(name, t, fact), ..acc]
+      core.Param(name, t) -> [proof.Binding(name, t, fact, at), ..acc]
     } })
     let kept = list.filter(tags, fn(k) { case k { Known(id, _) -> case local(ps, id) { Ok(_) -> False _ -> True } } })
     Env(index, scope, next, owner, kept)
   } }
 }
 
-fn narrow(env: Env, name: String, tag: Int) -> Env {
+fn narrow(env: Env, name: String, tag: Int, at: syntax.Loc) -> Env {
   case tag < 0 || name == "_" {
     True -> env
     False -> case env { Env(index, scope, locals, group, tags) ->
-      Env(index, scope, proof.refine(locals, name, proof.Tag(tag)), group, [Known(name, tag), ..tags])
+      Env(index, scope, proof.refine(locals, name, proof.Tag(tag), at), group, [Known(name, tag), ..tags])
     }
   }
 }
@@ -192,19 +229,19 @@ type Use { Use(Callee, core.Ty, State, List(String)) }
 
 fn lookup(env: Env, state: State, at: syntax.Loc, name: String) -> Result(Use, String) {
   case env { Env(index, scope, locals, Group(owner, _), _) -> case proof.lookup(locals, name) {
-    Ok(proof.Binding(_, t, _)) -> Ok(Use(Local(name), t, state, []))
-    Error(_) -> case headers.lookup(index, scope, at, name) {
+    Ok(proof.Binding(_, t, _, _)) -> Ok(Use(Local(name), t, state, []))
+    Error(_) -> case headers.try_lookup(index, scope, name) {
       Error(_) -> {
-        let local_names = list.map(locals, fn(b) { case b { proof.Binding(id, _, _) -> id } })
+        let local_names = list.map(locals, fn(b) { case b { proof.Binding(id, _, _, _) -> id } })
         case headers.lookup_with_locals(index, scope, at, name, local_names) {
           Error(e) -> Error(e)
           Ok(_) -> Error(problem(env, at, string.append("unknown name: ", name)))
         }
       }
-      Ok(headers.Value(_, target, t, names)) -> case state { State(n, s) -> {
+      Ok(headers.Value(_, target, t, names)) -> case state { State(n, s, errs) -> {
         let recursive = case target { headers.Function(_) -> set.contains(owner, name) _ -> False }
         let sig = case recursive { True -> t False -> unify.instance(prefix(n), t) }
-        Ok(Use(Global(target), sig, State(n + 1, s), names))
+        Ok(Use(Global(target), sig, State(n + 1, s, errs), names))
       } }
     }
   } }
@@ -267,15 +304,16 @@ fn arguments(env: Env, state: State, xs: List(syntax.Expr), ts: List(core.Ty), a
     [] -> Ok(Checked(list.reverse(acc), state))
     [x, ..rest] -> case ts {
       [] -> Error(problem(env, syntax.expr_loc(x), "unexpected argument"))
-      [t, ..tail] -> case case x {
-        syntax.Lambda(at, ps, ret, body) -> lambda(env, state, at, ps, ret, body, [t], why, label, index)
-        _ -> expr(env, state, x)
-      } {
-        Error(e) -> Error(e)
-        Ok(Checked(y, next)) -> {
-          use solved <- result.try(constrain_why(env, next, syntax.expr_loc(x), t, core.ty(y), why, label, index))
-          arguments(env, solved, rest, tail, [y, ..acc], why, label, index + 1)
+      [t, ..tail] -> {
+        let Checked(y, next) = case x {
+          syntax.Lambda(at, ps, ret, body) -> case lambda(env, state, at, ps, ret, body, [t], why, label, index) {
+            Ok(checked) -> checked
+            Error(e) -> Checked(poison_expr(at), record_err(state, e))
+          }
+          _ -> expr_keep(env, state, x)
         }
+        let #(solved, _) = constrain_keep(env, next, syntax.expr_loc(x), t, core.ty(y), why, label, index)
+        arguments(env, solved, rest, tail, [y, ..acc], why, label, index + 1)
       }
     }
   }
@@ -296,7 +334,7 @@ fn invocation(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), r
     [syntax.Call(_, "pipe$", [input]), ..explicit] | [syntax.Call(_, "implicit$", [input]), ..explicit] -> {
       // Gleam pipe.rs: a fully supplied call returns the function to apply.
       // Otherwise the input fills a positional slot before label ordering.
-      let full = case state { State(_, s) -> case unify.root(s, sig) {
+      let full = case state { State(_, s, _) -> case unify.root(s, sig) {
         core.Fn(ts, _) -> headers.length(ts) == headers.length(explicit)
         _ -> False
       } }
@@ -322,18 +360,23 @@ fn call(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target:
 
 fn call_with(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), target: Callee, sig: core.Ty, state: State, why: Why, label: String) -> Result(Checked(core.Expr), String) {
   let display = case name { "0callee" -> "pipe target" _ -> name }
-  case state { State(n, s) -> case unify.root(s, sig) {
+  case state { State(n, s, errs) -> case unify.root(s, sig) {
+    core.Con("<error>", []) -> Ok(Checked(poison_expr(at), check_args_recover(env, state, args)))
     core.Var(_) -> {
       let arrow = core.Fn(unknowns(n, headers.length(args), []), core.Var(prefix(n)))
-      use next <- result.try(constrain(env, State(n + 1, s), at, sig, arrow))
+      use next <- result.try(constrain(env, State(n + 1, s, errs), at, sig, arrow))
       call_with(env, at, name, args, target, arrow, next, why, label)
     }
-    core.Con(_, _) -> Error(problem(env, at, string.append(display, " is not callable")))
+    core.Con(_, _) -> {
+      let next = check_args_recover(env, record_err(state, problem(env, at, string.append(display, " is not callable"))), args)
+      Ok(Checked(poison_expr(at), next))
+    }
     core.Fn(ts, ret) -> case headers.length(args) == headers.length(ts) {
       False -> {
         let count = headers.length(ts)
         let noun = case count { 1 -> " argument, got " _ -> " arguments, got " }
-        Error(problem(env, at, "'" <> display <> "' expects " <> int.to_string(count) <> noun <> int.to_string(headers.length(args))))
+        let err = problem(env, at, "'" <> display <> "' expects " <> int.to_string(count) <> noun <> int.to_string(headers.length(args)))
+        Ok(Checked(poison_expr(at), check_args_recover(env, record_err(state, err), args)))
       }
       True -> {
         use _ <- result.try(case target {
@@ -356,22 +399,18 @@ fn call_with(env: Env, at: syntax.Loc, name: String, args: List(syntax.Expr), ta
 }
 
 fn lambda(env: Env, state: State, at: syntax.Loc, ps: List(syntax.Param), ret: syntax.Annotation, body: syntax.Expr, context: List(core.Ty), expected_why: Why, expected_label: String, expected_index: Int) -> Result(Checked(core.Expr), String) {
-  case env { Env(index, scope, _, _, _) -> case state { State(n, s) -> case headers.signature(index, scope, at, prefix(n), False, task_rights.parameters(scope, context, ps), ret) {
+  case env { Env(index, scope, _, _, _) -> case state { State(n, s, errs) -> case headers.signature(index, scope, at, prefix(n), False, task_rights.parameters(scope, context, ps), ret) {
     Error(e) -> Error(e)
     Ok(core.Fn(args, out)) -> {
       // A use callback may select fields whose types come from the provider.
-      use start <- result.try(case context {
-        [expected] -> constrain_why(env, State(n + 1, s), at, expected, core.Fn(args, out), expected_why, expected_label, expected_index)
-        _ -> Ok(State(n + 1, s))
-      })
-      use bindings <- result.try(params(env, ps, args, []))
-      case expr(extend(env, bindings), start, body) {
-        Error(e) -> Error(e)
-        Ok(Checked(x, next)) -> {
-          use solved <- result.try(constrain_why(env, next, syntax.expr_loc(body), out, core.ty(x), ReturnType, "", 0))
-          Ok(Checked(core.Expr(at, core.Fn(args, out), core.Lambda(bindings, x)), solved))
-        }
+      let #(start, _) = case context {
+        [expected] -> constrain_keep(env, State(n + 1, s, errs), at, expected, core.Fn(args, out), expected_why, expected_label, expected_index)
+        _ -> #(State(n + 1, s, errs), True)
       }
+      use bindings <- result.try(params(env, ps, args, []))
+      let Checked(x, next) = expr_keep(extend(env, bindings), start, body)
+      let #(solved, _) = constrain_keep(env, next, syntax.expr_loc(body), out, core.ty(x), ReturnType, "", 0)
+      Ok(Checked(core.Expr(at, core.Fn(args, out), core.Lambda(bindings, x)), solved))
     }
     _ -> Error(problem(env, at, "invalid lambda signature"))
   } } }
@@ -381,13 +420,17 @@ fn binary(env: Env, state: State, at: syntax.Loc, op: syntax.Op, x: core.Expr, y
   let number = core.Con(syntax.operand_type(op), [])
   let op_sym = syntax.op_symbol(op)
   let equality = case op { syntax.Eq -> True syntax.Ne -> True _ -> False }
-  use next <- result.try(case equality {
-    True -> constrain_why(env, state, at, core.ty(x), core.ty(y), BinaryOp, op_sym, 0)
+  let next = case equality {
+    True -> {
+      let #(st, _) = constrain_keep(env, state, at, core.ty(x), core.ty(y), BinaryOp, op_sym, 0)
+      st
+    }
     False -> case x { core.Expr(left, t, _) -> case y { core.Expr(right, u, _) -> {
-      use first <- result.try(constrain_why(env, state, left, number, t, BinaryOp, op_sym, 0))
-      constrain_why(env, first, right, number, u, BinaryOp, op_sym, 0)
+      let #(first, _) = constrain_keep(env, state, left, number, t, BinaryOp, op_sym, 0)
+      let #(second, _) = constrain_keep(env, first, right, number, u, BinaryOp, op_sym, 0)
+      second
     } } }
-  })
+  }
   let t = core.Con(syntax.result_type(op), [])
   Ok(Checked(core.Expr(at, t, core.Binary(op, x, y)), next))
 }
@@ -397,46 +440,52 @@ fn binary(env: Env, state: State, at: syntax.Loc, op: syntax.Op, x: core.Expr, y
 fn block(env: Env, state: State, at: syntax.Loc, items: syntax.Stmts, steps: List(core.Step)) -> Result(Checked(core.Expr), String) {
   case items {
     syntax.End -> Ok(Checked(core.sequence(steps, core.Expr(at, core.Con("Nil", []), core.Number(0))), state))
-    syntax.Evaluate(_, x, syntax.End) -> case expr(env, state, x) {
-      Error(e) -> Error(e)
-      Ok(Checked(last, next)) -> Ok(Checked(core.sequence(steps, last), next))
+    syntax.Evaluate(_, x, syntax.End) -> {
+      let Checked(last, next) = expr_keep(env, state, x)
+      Ok(Checked(core.sequence(steps, last), next))
     }
     syntax.Evaluate(loc, x, rest) -> block(env, state, at, syntax.Bind(loc, "_", syntax.Inferred, x, rest), steps)
-    syntax.Bind(loc, name, hint, x, rest) -> case expr(env, state, x) {
-      Error(e) -> Error(e)
-      Ok(Checked(value, next)) -> {
-        let wrapped = case value {
-          core.Expr(_, _, core.Direct("flint/task.start", _)) -> case x { syntax.Call(_, _, _) -> False _ -> True }
-          _ -> False
+    syntax.Bind(loc, name, hint, x, rest) -> {
+      let Checked(value, next) = expr_keep(env, state, x)
+      let wrapped = case value {
+        core.Expr(_, _, core.Direct("flint/task.start", _)) -> case x { syntax.Call(_, _, _) -> False _ -> True }
+        _ -> False
+      }
+      let #(solved, bound_value) = case wrapped, name, hint {
+        True, _, _ -> #(record_err(next, problem(env, loc, "bind task.start directly with let")), poison_expr(loc))
+        False, "guard$", _ -> {
+          let #(st, _) = constrain_keep(env, next, loc, core.Con("Bool", []), core.ty(value), CaseGuard, "", 0)
+          #(st, value)
         }
-        let checked = case wrapped, name, hint {
-          True, _, _ -> Error(problem(env, loc, "bind task.start directly with let"))
-          False, "guard$", _ -> constrain_why(env, next, loc, core.Con("Bool", []), core.ty(value), CaseGuard, "", 0)
-          False, _, syntax.Inferred -> Ok(next)
-          False, _, syntax.Explicit(t) -> case env { Env(index, scope, _, _, _) -> {
-            use expected <- result.try(headers.local_type(index, scope, t))
-            constrain_why(env, next, syntax.expr_loc(x), expected, core.ty(value), LetAnnotation, name, 0)
-          } }
-        }
-        case checked {
-          Error(e) -> Error(e)
-          Ok(solved) -> case rest {
-            syntax.End -> Ok(Checked(core.sequence(steps, value), solved))
-            _ -> case bind(env, loc, name, core.ty(value), []) {
-              Error(e) -> Error(e)
-              Ok(bindings) -> case env { Env(index, scope, locals, Group(_, done) as group, tags) -> {
-                let #(fact, refined) = proof.binding(done, locals, name, value)
-                case name, fact {
-                  "guard$", proof.Boolean(False) -> Error(problem(env, loc, "case guard is always false"))
-                  _, _ -> {
-                    let parent = Env(index, scope, refined, group, tags)
-                    let child = narrow(extend_with(parent, bindings, fact), name, known(env, value))
-                    block(child, solved, at, rest, [core.Step(loc, name, value), ..steps])
-                  }
-                }
-              } }
+        False, _, syntax.Inferred -> #(next, value)
+        False, _, syntax.Explicit(t) -> case env { Env(index, scope, _, _, _) -> case headers.local_type(index, scope, t) {
+          Error(e) -> #(record_err(next, e), poison_expr(loc))
+          Ok(expected) -> {
+            let #(st, ok) = constrain_keep(env, next, syntax.expr_loc(x), expected, core.ty(value), LetAnnotation, name, 0)
+            case ok {
+              True -> #(st, value)
+              False -> #(st, poison_expr(loc))
             }
           }
+        } }
+      }
+      case rest {
+        syntax.End -> Ok(Checked(core.sequence(steps, bound_value), solved))
+        _ -> case bind(env, loc, name, core.ty(bound_value), []) {
+          Error(e) -> Error(e)
+          Ok(bindings) -> case env { Env(index, scope, locals, Group(_, done) as group, tags) -> {
+            let #(fact, refined) = proof.binding(done, locals, name, bound_value)
+            let after_guard = case name, fact {
+              "guard$", proof.Boolean(False) -> {
+                let State(_, sol, _) = solved
+                record_err(solved, problem(env, loc, "case guard is always false" <> explain_false_condition(index, done, sol, locals, loc, bound_value)))
+              }
+              _, _ -> solved
+            }
+            let parent = Env(index, scope, refined, group, tags)
+            let child = narrow(extend_with(parent, bindings, fact, loc), name, known(env, bound_value), loc)
+            block(child, after_guard, at, rest, [core.Step(loc, name, bound_value), ..steps])
+          } }
         }
       }
     }
@@ -476,20 +525,20 @@ fn bit_pattern(env: Env, state: State, at: syntax.Loc, segments: List(syntax.Pat
       let arg = case literal, name { syntax.PString(pos, text), "bits$.read_string" -> syntax.Text(pos, text) _, _ -> size }
       let call = syntax.Call(loc, name, [subject, arg, syntax.Integer(loc, flags)])
       use checked <- result.try(expr(scope, state, call))
-      case checked { Checked(value, State(i, s)) -> {
+      case checked { Checked(value, State(i, s, errs)) -> {
         let rest = string.append("tail$", int.to_string(i))
         let binding = core.Bind(rest, bits)
         use item <- result.try(case name, core.ty(value) {
           "bits$.read_string", _ -> case p, arg {
             syntax.Constructor(_, "Alias$", [_, alias]), syntax.Text(pos, text) -> {
               let str = core.Con("String", [])
-              use field <- result.try(pattern(env, State(i + 1, s), alias, str, ps, []))
+              use field <- result.try(pattern(env, State(i + 1, s, errs), alias, str, ps, []))
               case field { Pattern(node, shape, names, next, _) -> Ok(Pattern(binding, shape, names, next, [Read(core.Expr(pos, str, core.Text(text)), node)])) }
             }
-            _, _ -> Ok(Pattern(binding, coverage.Any, ps, State(i + 1, s), []))
+            _, _ -> Ok(Pattern(binding, coverage.Any, ps, State(i + 1, s, errs), []))
           }
           _, core.Con("Result", [core.Con("Tuple$2", [t, _]), _]) -> {
-            use field <- result.try(pattern(env, State(i + 1, s), p, t, ps, []))
+            use field <- result.try(pattern(env, State(i + 1, s, errs), p, t, ps, []))
             case field { Pattern(node, shape, names, next, inner) -> Ok(Pattern(core.Tag(0, [node, binding]), shape, names, next, inner)) }
           }
           _, _ -> Error(problem(env, loc, "invalid bit array reader"))
@@ -521,9 +570,9 @@ fn pattern(env: Env, state: State, p: syntax.Pattern, t: core.Ty, ps: List(core.
     syntax.Segment(at, _, _, _, _) -> Error(problem(env, at, "unexpected bit array segment"))
     syntax.Constructor(at, "Bits$", segments) -> {
       use solved <- result.try(constrain_why(env, state, at, t, core.Con("flint/bit_array.BitArray", []), PatternMatch, "", 0))
-      case solved { State(i, s) -> {
+      case solved { State(i, s, errs) -> {
         let root = string.append("bits$", int.to_string(i))
-        bit_pattern(env, State(i + 1, s), at, segments, ps, root, root, reads)
+        bit_pattern(env, State(i + 1, s, errs), at, segments, ps, root, root, reads)
       } }
     }
     syntax.PInt(at, i) -> {
@@ -633,7 +682,7 @@ fn valid_guard(env: Env, e: syntax.Expr, constant: Bool) -> Bool {
       let allowed = case name {
         "concat$" | "label$" | "bits$.empty" | "bits$.explicit_size" | "bits$.push_int" | "bits$.push_bits"
         | "bits$.push_float" | "bits$.push_string" | "bits$.push_codepoint" -> True
-        _ -> case env { Env(index, scope, _, _, _) -> case headers.lookup(index, scope, at, name) {
+        _ -> case env { Env(index, scope, _, _, _) -> case headers.try_lookup(index, scope, name) {
           Ok(headers.Value(_, headers.Constructor(_, _), _, _)) -> True
           _ -> False
         } }
@@ -878,7 +927,7 @@ fn format_witness(index: headers.Index, ty: core.Ty, shape: coverage.Shape) -> S
 
 fn missing_summary(env: Env, state: State, subject: core.Expr, rows: List(List(coverage.Shape))) -> String {
   let Env(index, _, _, _, _) = env
-  let State(_, s) = state
+  let State(_, s, _) = state
   let subject_ty = unify.solve(s, core.ty(subject))
   let found = coverage.missing(rows, 4)
   case found {
@@ -890,25 +939,42 @@ fn missing_summary(env: Env, state: State, subject: core.Expr, rows: List(List(c
   }
 }
 
-fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty, items: List(syntax.Arm), acc: List(Branch), rows: List(List(coverage.Shape)), previous: List(core.Param)) -> Result(Checked(core.Expr), String) {
+fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty, items: List(syntax.Arm), acc: List(Branch), rows: List(List(coverage.Shape)), previous: List(core.Param), pat_failed: Bool, branch_mismatch: Bool) -> Result(Checked(core.Expr), String) {
   case items {
-    [] -> case coverage.covers(rows, [coverage.Any]) {
-      False -> Error(problem(env, at, "non-exhaustive case: missing " <> missing_summary(env, state, subject, rows)))
-      True -> Ok(Checked(branches(at, subject, out, acc), state))
+    [] -> {
+      let State(_, s, _) = state
+      let final_out = case branch_mismatch { True -> unify.poison() False -> out }
+      let skip_cov = pat_failed || unify.is_poison(unify.root(s, core.ty(subject)))
+      case skip_cov || coverage.covers(rows, [coverage.Any]) {
+        False -> Ok(Checked(branches(at, subject, final_out, acc), record_err(state, problem(env, at, "non-exhaustive case: missing " <> missing_summary(env, state, subject, rows)))))
+        True -> Ok(Checked(branches(at, subject, final_out, acc), state))
+      }
     }
     [syntax.Arm(p, body, alternative), ..rest] -> {
       case pattern(env, state, p, core.ty(subject), [], []) {
-        Error(e) -> Error(e)
+        Error(e) -> {
+          let st1 = record_err(state, e)
+          let st2 = case alternative {
+            True -> st1
+            False -> {
+              let Checked(_, after) = expr_keep(env, st1, body)
+              after
+            }
+          }
+          arms(env, st2, at, subject, out, rest, acc, rows, previous, True, branch_mismatch)
+        }
         Ok(Pattern(pat, shape, bindings, next, reads)) -> {
           let loc = syntax.expr_loc(body)
-          let checked = case alternative {
+          let Checked(x, after) = case alternative {
             True -> case acc {
               [Branch(core.Arm(_, prior), _, _), .._] -> {
                 let count = list.fold(previous, 0, fn(n, param) { case param { core.Param("_", _) -> n _ -> n + 1 } })
-                use valid <- result.try(compatible(env, next, loc, previous, bindings, count))
-                Ok(Checked(prior, valid))
+                case compatible(env, next, loc, previous, bindings, count) {
+                  Ok(valid) -> Checked(prior, valid)
+                  Error(e) -> Checked(prior, record_err(next, e))
+                }
               }
-              [] -> Error(problem(env, loc, "missing first alternative"))
+              [] -> Checked(poison_expr(loc), record_err(next, problem(env, loc, "missing first alternative")))
             }
             False -> {
               let valid = case body {
@@ -916,7 +982,7 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
                 _ -> True
               }
               case valid {
-                False -> Error(problem(env, loc, "invalid case guard"))
+                False -> Checked(poison_expr(loc), record_err(next, problem(env, loc, "invalid case guard")))
                 True -> {
                   // Alternatives share this body: only a single constructor
                   // arm proves its subject's tag here.
@@ -924,36 +990,34 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
                     [syntax.Arm(_, _, True), ..] -> -1
                     _ -> case pat { core.Tag(i, _) | core.Alias(core.Tag(i, _), _) -> i _ -> -1 }
                   }
-                  let narrowed = case subject { core.Expr(_, _, core.Local(n)) -> narrow(env, n, tag) _ -> env }
+                  let narrowed = case subject { core.Expr(_, _, core.Local(n)) -> narrow(env, n, tag, pat_loc(p)) _ -> env }
                   let child = extend(narrowed, bindings)
-                  let branch = case p { syntax.Constructor(_, "Alias$", [_, syntax.PName(_, n)]) -> narrow(child, n, tag) _ -> child }
-                  expr(branch, next, body)
+                  let branch = case p { syntax.Constructor(_, "Alias$", [inner, syntax.PName(_, n)]) -> narrow(child, n, tag, pat_loc(inner)) _ -> child }
+                  expr_keep(branch, next, body)
                 }
               }
             }
           }
-          use value <- result.try(checked)
           // Check the shared bindings first. A wildcard can subsume an
           // alternative whose bindings have incompatible types.
-          use _ <- result.try(case coverage.covers(rows, [shape]) {
+          let after_reach = case !pat_failed && coverage.covers(rows, [shape]) {
             True -> {
               let pos = case p {
                 syntax.PName(pos, _) | syntax.PString(pos, _) | syntax.PInt(pos, _) | syntax.PFloat(pos, _)
                 | syntax.Constructor(pos, _, _) | syntax.Segment(pos, _, _, _, _) -> pos
               }
-              Error(problem(env, pos, "unreachable case arm"))
+              record_err(after, problem(env, pos, "unreachable case arm"))
             }
-            False -> Ok(Nil)
-          })
-          case value { Checked(x, after) -> {
-            use solved <- result.try(constrain_why(env, after, syntax.expr_loc(body), out, core.ty(x), CaseBranch, "", 0))
-            // A guard can fail even on an otherwise exhaustive pattern.
-            let more = [Branch(core.Arm(pat, x), reads, bindings), ..acc]
-            case x {
-              core.Expr(_, _, core.Let("guard$", _, _)) -> arms(env, solved, at, subject, out, rest, more, rows, bindings)
-              _ -> arms(env, solved, at, subject, out, rest, more, [[shape], ..rows], bindings)
-            }
-          } }
+            False -> after
+          }
+          let #(solved, branch_ok) = constrain_keep(env, after_reach, syntax.expr_loc(body), out, core.ty(x), CaseBranch, "", 0)
+          let next_mismatch = branch_mismatch || !branch_ok
+          // A guard can fail even on an otherwise exhaustive pattern.
+          let more = [Branch(core.Arm(pat, x), reads, bindings), ..acc]
+          case x {
+            core.Expr(_, _, core.Let("guard$", _, _)) -> arms(env, solved, at, subject, out, rest, more, rows, bindings, pat_failed, next_mismatch)
+            _ -> arms(env, solved, at, subject, out, rest, more, [[shape], ..rows], bindings, pat_failed, next_mismatch)
+          }
         }
       }
     }
@@ -961,14 +1025,17 @@ fn arms(env: Env, state: State, at: syntax.Loc, subject: core.Expr, out: core.Ty
 }
 
 fn access(env: Env, state: State, at: syntax.Loc, receiver: syntax.Expr, field: String) -> Result(Checked(core.Expr), String) {
-  use checked <- result.try(expr(env, state, receiver))
-  case checked { Checked(x, State(n, s)) -> case env { Env(index, scope, _, _, _) -> {
+  let Checked(x, State(n, s, errs)) = expr_keep(env, state, receiver)
+  case env { Env(index, scope, _, _, _) -> {
     let t = unify.root(s, core.ty(x))
-    case records.access(index, scope, at, x, t, known(env, x), field) {
-      Error(e) -> Error(problem(env, at, e))
-      Ok(y) -> Ok(Checked(y, State(n, s)))
+    case unify.is_poison(t) {
+      True -> Ok(Checked(poison_expr(at), State(n, s, errs)))
+      False -> case records.access(index, scope, at, x, t, known(env, x), field) {
+        Error(e) -> Ok(Checked(poison_expr(at), record_err(State(n, s, errs), problem(env, at, e))))
+        Ok(y) -> Ok(Checked(y, State(n, s, errs)))
+      }
     }
-  } } }
+  } }
 }
 
 fn slots(ts: List(core.Ty), i: Int) -> List(core.Param) {
@@ -1015,17 +1082,15 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
       let text = core.Con("String", [])
       let kind = case name { "assert$" -> "assert" _ -> "panic" }
       use checked <- result.try(arguments(env, state, args, [text, text], [], Message, kind, 1))
-      case checked { Checked(xs, State(n, s)) ->
-        Ok(Checked(core.Expr(at, core.Var(prefix(n)), core.Direct(name, xs)), State(n + 1, s)))
+      case checked { Checked(xs, State(n, s, errs)) ->
+        Ok(Checked(core.Expr(at, core.Var(prefix(n)), core.Direct(name, xs)), State(n + 1, s, errs)))
       }
     }
     syntax.Call(at, "echo$", [x, ..messages]) -> {
-      use checked <- result.try(expr(env, state, x))
-      case checked { Checked(y, next) -> {
-        let args = case messages { [] -> [syntax.Text(at, "")] _ -> messages }
-        use rest <- result.try(arguments(env, next, args, [core.Con("String", [])], [y], Message, "echo", 1))
-        case rest { Checked(xs, solved) -> Ok(Checked(core.Expr(at, core.ty(y), core.Direct("echo$", xs)), solved)) }
-      } }
+      let Checked(y, next) = expr_keep(env, state, x)
+      let args = case messages { [] -> [syntax.Text(at, "")] _ -> messages }
+      use rest <- result.try(arguments(env, next, args, [core.Con("String", [])], [y], Message, "echo", 1))
+      case rest { Checked(xs, solved) -> Ok(Checked(core.Expr(at, core.ty(y), core.Direct("echo$", xs)), solved)) }
     }
     syntax.Call(at, "concat$", args) -> {
       let t = core.Con("String", [])
@@ -1034,46 +1099,43 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     syntax.Call(at, name, args) -> case selection(env, at, name) {
       Ok(x) -> expr(env, state, syntax.Block(at, syntax.Bind(at, "0field", syntax.Inferred, x, syntax.Evaluate(at, syntax.Call(at, "0field", args), syntax.End))))
       Error(_) -> case lookup(env, state, at, name) {
-        Error(error) -> Error(error)
+        Error(error) -> Ok(Checked(poison_expr(at), check_args_recover(env, record_err(state, error), args)))
         Ok(Use(Global(headers.Scalar(_)), _, _, _)) -> Error(uncallable(env, at, name))
         Ok(Use(Global(headers.Constant(id)), core.Fn([], t), next, _)) -> invocation(env, at, name, args, Use(Global(headers.Constant(id)), t, next, []))
         Ok(resolved) -> invocation(env, at, name, args, resolved)
       }
     }
-    syntax.Neg(at, x) -> case expr(env, state, x) {
-      Error(error) -> Error(error)
-      Ok(Checked(y, next)) -> {
-        let number = case x { syntax.Floating(_, _) -> core.Con("Float", []) _ -> core.Con("Int", []) }
-        use solved <- result.try(constrain_why(env, next, syntax.expr_loc(x), number, core.ty(y), UnaryNeg, "", 0))
-        Ok(Checked(core.Expr(at, number, core.Neg(y)), solved))
-      }
+    syntax.Neg(at, x) -> {
+      let Checked(y, next) = expr_keep(env, state, x)
+      let number = case x { syntax.Floating(_, _) -> core.Con("Float", []) _ -> core.Con("Int", []) }
+      let #(solved, _) = constrain_keep(env, next, syntax.expr_loc(x), number, core.ty(y), UnaryNeg, "", 0)
+      Ok(Checked(core.Expr(at, number, core.Neg(y)), solved))
     }
-    syntax.Binary(at, op, x, y) -> case expr(env, state, x) {
-      Error(error) -> Error(error)
-      Ok(Checked(left, next)) -> case expr(env, next, y) {
-        Error(error) -> Error(error)
-        Ok(Checked(right, after)) -> binary(env, after, at, op, left, right)
-      }
+    syntax.Binary(at, op, x, y) -> {
+      let Checked(left, next) = expr_keep(env, state, x)
+      let Checked(right, after) = expr_keep(env, next, y)
+      binary(env, after, at, op, left, right)
     }
     syntax.Block(at, items) -> block(env, state, at, items, [])
     syntax.Lambda(at, ps, ret, body) -> lambda(env, state, at, ps, ret, body, [], Plain, "", 0)
-    syntax.Match(at, x, items) -> case expr(env, state, x) {
-      Error(error) -> Error(error)
-      Ok(Checked(subject, State(n, s))) -> {
-        let checked = arms(env, State(n + 1, s), at, subject, core.Var(prefix(n)), items, [], [], [])
-        // Both arms, including the lazy assertion message, must type check first.
-        case checked, items {
-          Ok(Checked(core.Expr(_, _, core.Match(_, [core.Arm(p, _), ..])), _)),
-          [_, syntax.Arm(syntax.PName(_, fallback), syntax.Call(_, "assert$", _), _)] ->
-            case env { Env(_, _, locals, Group(_, done), _) -> case proof.impossible(done, locals, p, subject) {
+    syntax.Match(at, x, items) -> {
+      let Checked(subject, State(n, s, errs)) = expr_keep(env, state, x)
+      let checked = arms(env, State(n + 1, s, errs), at, subject, core.Var(prefix(n)), items, [], [], [], False, False)
+      // Both arms, including the lazy assertion message, must type check first.
+      case checked, items {
+        Ok(Checked(core.Expr(_, _, core.Match(_, [core.Arm(p, _), ..])) as node, State(_, sol, _) as st)),
+        [_, syntax.Arm(syntax.PName(_, fallback), syntax.Call(_, "assert$", _), _)] ->
+          case unify.is_poison(unify.root(sol, core.ty(subject))) {
+            True -> checked
+            False -> case env { Env(index, _, locals, Group(_, done), _) -> case proof.impossible(done, locals, p, subject) {
               False -> checked
-              True -> Error(problem(env, at, case fallback {
-                "False" -> "assertion is always false"
-                _ -> "assertion pattern can never match"
-              }))
+              True -> case fallback {
+                "False" -> Ok(Checked(node, record_err(st, problem(env, at, "assertion is always false" <> explain_false_condition(index, done, sol, locals, at, subject)))))
+                _ -> Ok(Checked(node, record_err(st, problem(env, at, "assertion pattern can never match" <> explain_impossible_pattern(index, done, sol, locals, at, p, subject)))))
+              }
             } }
-          _, _ -> checked
-        }
+          }
+        _, _ -> checked
       }
     }
   }
@@ -1090,7 +1152,7 @@ fn selection(env: Env, at: syntax.Loc, name: String) -> Result(syntax.Expr, Nil)
           Ok(_) -> True
           Error(_) -> case scope { headers.Scope(_, imports) -> case dict.get(imports, id) {
             Ok(_) -> False
-            Error(_) -> case headers.lookup(index, scope, at, id) { Ok(headers.Value(_, headers.Constant(_), _, _)) -> True _ -> False }
+            Error(_) -> case headers.try_lookup(index, scope, id) { Ok(headers.Value(_, headers.Constant(_), _, _)) -> True _ -> False }
           } }
         }
         case found {
@@ -1124,7 +1186,7 @@ fn constant(env: Env, e: syntax.Expr) -> Result(Nil, String) {
         "concat$" | "label$" | "spread$" -> Ok(Nil)
         "bits$.empty" | "bits$.explicit_size" | "bits$.push_int" | "bits$.push_bits"
         | "bits$.push_float" | "bits$.push_string" | "bits$.push_codepoint" -> Ok(Nil)
-        _ -> case headers.lookup(index, scope, at, name) {
+        _ -> case headers.try_lookup(index, scope, name) {
           Ok(headers.Value(_, headers.Constructor(_, _), _, _)) -> Ok(Nil)
           _ -> Error(problem(env, at, "function calls are not allowed in a constant"))
         }
@@ -1154,18 +1216,29 @@ fn functions(index: headers.Index, scope: headers.Scope, group: Group, items: Li
         case body {
           syntax.Block(loc, syntax.End) -> case syntax.line(loc) == 0 || string.starts_with(id, "flint/") || string.starts_with(id, "c/") {
             True -> functions(index, scope, group, rest, state, acc)
-            False -> Error(problem(env, at, "expected a final expression"))
+            False -> functions(index, scope, group, rest, record_err(state, problem(env, at, "expected a final expression")), acc)
           }
-          _ -> case expr(extend(env, bindings), state, body) {
-            Error(e) -> Error(e)
-            Ok(Checked(x, after)) -> case x { core.Expr(loc, actual, _) -> {
-              use _ <- result.try(task_rights.check(scope, x))
-              use checked <- result.try(constrain_why(env, after, loc, ret, actual, ReturnType, name, 0))
+          _ -> {
+            let State(_, _, before_errs) = state
+            let before_count = list.length(before_errs)
+            let Checked(x, after) = expr_keep(extend(env, bindings), state, body)
+            case x { core.Expr(_, actual, _) -> {
+              let loc = final_loc(x)
+              let after_rights = case task_rights.check(scope, x) {
+                Ok(_) -> after
+                Error(e) -> record_err(after, e)
+              }
+              let #(checked, _) = constrain_keep(env, after_rights, loc, ret, actual, ReturnType, name, 0)
+              let State(cn, cs, cerrs) = checked
+              let poisoned = case list.length(cerrs) > before_count {
+                True -> State(cn, unify.poison_if_var(cs, ret), cerrs)
+                False -> checked
+              }
               // A diverging entry point has no caller to constrain its result.
-              use solved <- result.try(case checked { State(_, s) -> case id, unify.root(s, ret) {
-                "main.main", core.Var(_) -> constrain_why(env, checked, loc, ret, core.Con("Nil", []), ReturnType, name, 0)
-                _, _ -> Ok(checked)
-              } })
+              let #(solved, _) = case poisoned { State(_, s, _) -> case id, unify.root(s, ret) {
+                "main.main", core.Var(_) -> constrain_keep(env, poisoned, loc, ret, core.Con("Nil", []), ReturnType, name, 0)
+                _, _ -> #(poisoned, True)
+              } }
               functions(index, scope, group, rest, solved, [core.Fun(id, bindings, ret, x), ..acc])
             } }
           }
@@ -1180,28 +1253,66 @@ fn functions(index: headers.Index, scope: headers.Scope, group: Group, items: Li
 // group, instantiate only the solved signature, never its original holes.
 pub type Solved { Solved(headers.Index, Dict(String, core.Fun)) }
 
-fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax.Function)), done: Dict(String, core.Fun), tolerant: Bool) -> Result(Solved, String) {
+fn poison_group(values: Dict(String, headers.Value), scope: headers.Scope, items: List(syntax.Function)) -> Dict(String, headers.Value) {
+  let headers.Scope(owner, _) = scope
+  list.fold(items, values, fn(acc, item) {
+    let syntax.Function(_, name, _, _, _, _, _) = item
+    let id = headers.qualify(owner, name)
+    case dict.get(acc, id) {
+      Ok(headers.Value(public, target, core.Fn(args, ret), names)) ->
+        dict.insert(acc, id, headers.Value(public, target, core.Fn(args, unify.solve(unify.poison_if_var(unify.empty(), ret), ret)), names))
+      _ -> acc
+    }
+  })
+}
+
+fn infer_collect(
+  index: headers.Index,
+  scope: headers.Scope,
+  remaining: List(List(syntax.Function)),
+  done: Dict(String, core.Fun),
+  tolerant: Bool,
+  errs_acc: List(String),
+) -> #(Solved, List(String)) {
   case remaining {
-    [] -> Ok(Solved(index, done))
+    [] -> #(Solved(index, done), errs_acc)
     [items, ..rest] -> {
       let group = list.fold(items, set.new(), fn(names, item) {
         case item { syntax.Function(_, n, _, _, _, _, _) -> set.insert(names, n) }
       })
-      case functions(index, scope, Group(group, done), items, State(0, unify.empty()), []) {
+      case functions(index, scope, Group(group, done), items, State(0, unify.empty(), []), []) {
         Error(e) -> case tolerant {
-          True -> infer(index, scope, rest, done, True)
-          False -> Error(e)
+          True -> infer_collect(index, scope, rest, done, True, errs_acc)
+          False -> {
+            let headers.Index(data, values) = index
+            let next_index = headers.Index(data, poison_group(values, scope, items))
+            infer_collect(next_index, scope, rest, done, False, [e, ..errs_acc])
+          }
         }
-        Ok(Checked(fs, State(_, s))) -> case index { headers.Index(data, values) -> {
+        Ok(Checked(fs, State(_, s, group_errs))) -> case index { headers.Index(data, values) -> {
           let next = list.fold(fs, values, fn(acc, f) { case f { core.Fun(id, _, _, _) -> case dict.get(acc, id) {
             Ok(headers.Value(public, target, t, names)) -> dict.insert(acc, id, headers.Value(public, target, unify.solve(s, t), names))
             Error(_) -> acc
           } } })
-          let checked = list.fold(fs, done, fn(acc, f) { case f { core.Fun(id, _, _, _) -> dict.insert(acc, id, unify.finish(s, f)) } })
-          infer(headers.Index(data, next), scope, rest, checked, tolerant)
+          case tolerant && group_errs != [] {
+            True -> infer_collect(index, scope, rest, done, True, errs_acc)
+            False -> {
+              let checked = list.fold(fs, done, fn(acc, f) { case f { core.Fun(id, _, _, _) -> dict.insert(acc, id, unify.finish(s, f)) } })
+              let next_errs = list.fold(list.reverse(group_errs), errs_acc, fn(acc, err) { [err, ..acc] })
+              infer_collect(headers.Index(data, next), scope, rest, checked, tolerant, next_errs)
+            }
+          }
         } }
       }
     }
+  }
+}
+
+fn infer(index: headers.Index, scope: headers.Scope, remaining: List(List(syntax.Function)), done: Dict(String, core.Fun), tolerant: Bool) -> Result(Solved, String) {
+  let #(solved, errs) = infer_collect(index, scope, remaining, done, tolerant, [])
+  case !tolerant && errs != [] {
+    True -> Error(diagnostics.encode_multi(list.reverse(errs)))
+    False -> Ok(solved)
   }
 }
 
@@ -1233,15 +1344,29 @@ fn exports(scope: headers.Scope, items: List(syntax.Function), solved: Solved) -
 }
 
 pub fn bodies(index: headers.Index, modules: List(syntax.Module), base: Dict(String, core.Fun), tolerant: Bool) -> Result(Solved, String) {
-  list.fold(groups.modules(modules, tolerant), Ok(Solved(index, base)), fn(acc, m) {
-    use solved <- result.try(acc)
-    case solved { Solved(current, done) -> case m { syntax.Module(name, imports, _, items, _) -> {
-      use scope <- result.try(headers.scope(name, imports))
-      use ordered_groups <- result.try(groups.order(items, scope))
-      use next <- result.try(infer(current, scope, ordered_groups, done, tolerant))
-      case tolerant { True -> Ok(next) False -> exports(scope, items, next) }
-    } } }
+  let #(final_solved, all_errs) = list.fold(groups.modules(modules, tolerant), #(Solved(index, base), []), fn(acc, m) {
+    let #(Solved(current, done) as solved, errs) = acc
+    case m { syntax.Module(name, imports, _, items, _) -> case headers.scope(name, imports) {
+      Error(e) -> #(solved, [e, ..errs])
+      Ok(scope) -> case groups.order(items, scope) {
+        Error(e) -> #(solved, [e, ..errs])
+        Ok(ordered_groups) -> {
+          let #(next, next_errs) = infer_collect(current, scope, ordered_groups, done, tolerant, errs)
+          case tolerant || next_errs != errs {
+            True -> #(next, next_errs)
+            False -> case exports(scope, items, next) {
+              Ok(checked) -> #(checked, next_errs)
+              Error(e) -> #(next, [e, ..next_errs])
+            }
+          }
+        }
+      }
+    } }
   })
+  case !tolerant && all_errs != [] {
+    True -> Error(diagnostics.encode_multi(list.reverse(all_errs)))
+    False -> Ok(final_solved)
+  }
 }
 
 // Specialization and its incremental trace must retain project order,
@@ -1255,4 +1380,140 @@ pub fn ordered(modules: List(syntax.Module), checked: Dict(String, core.Fun)) ->
       } }
     })
   } })
+}
+
+const min_int = -9223372036854775808
+const max_int = 9223372036854775807
+
+fn pat_loc(p: syntax.Pattern) -> syntax.Loc {
+  case p {
+    syntax.PInt(at, _) | syntax.PFloat(at, _) | syntax.PString(at, _) | syntax.PName(at, _) | syntax.Segment(at, _, _, _, _) | syntax.Constructor(at, _, _) -> at
+  }
+}
+
+fn format_tag_name(index: headers.Index, ty: core.Ty, tag: Int) -> String {
+  case ty {
+    core.Con("Bool", []) -> case tag { 0 -> "'False'" _ -> "'True'" }
+    core.Con("Nil", []) -> "'Nil'"
+    core.Con("Result", _) -> case tag { 0 -> "'Ok'" _ -> "'Error'" }
+    core.Con("List", _) -> case tag { 0 -> "'[]'" _ -> "a non-empty list" }
+    core.Con(name, _) -> case index {
+      headers.Index(data, _) -> case dict.get(data, name) {
+        Ok(headers.Data(_, _, headers.Nominal(tags))) -> case nth_tag(tags, tag) {
+          Ok(ctor_id) -> "'" <> bare_variant_name(ctor_id) <> "'"
+          Error(_) -> ""
+        }
+        _ -> ""
+      }
+    }
+    _ -> ""
+  }
+}
+
+fn format_proof_fact(index: headers.Index, sol: unify.Solution, ty: core.Ty, f: proof.Fact) -> String {
+  case f {
+    proof.Number(n) -> int.to_string(n)
+    proof.Range(lo, hi) -> case lo == min_int && hi != max_int, lo != min_int && hi == max_int {
+      True, _ -> "<= " <> int.to_string(hi)
+      _, True -> ">= " <> int.to_string(lo)
+      _, _ -> int.to_string(lo) <> ".." <> int.to_string(hi)
+    }
+    proof.Boolean(True) -> "'True'"
+    proof.Boolean(False) -> "'False'"
+    proof.Text(s) -> "\"" <> s <> "\""
+    proof.Tag(tag) -> format_tag_name(index, unify.root(sol, ty), tag)
+    _ -> ""
+  }
+}
+
+fn find_refined_var(locals: List(proof.Binding), e: core.Expr) -> Result(#(String, core.Ty, proof.Fact, syntax.Loc), Nil) {
+  case e {
+    core.Expr(_, _, core.Local(name)) -> case proof.lookup(locals, name) {
+      Ok(proof.Binding(_, ty, fact, origin)) -> case fact, syntax.line(origin) > 0 {
+        proof.Unknown, _ | proof.Saved(_), _ | _, False -> Error(Nil)
+        _, True -> Ok(#(name, ty, fact, origin))
+      }
+      Error(_) -> Error(Nil)
+    }
+    core.Expr(_, _, core.Neg(inner)) -> find_refined_var(locals, inner)
+    core.Expr(_, _, core.Binary(_, x, y)) -> case find_refined_var(locals, x) {
+      Ok(found) -> Ok(found)
+      Error(_) -> find_refined_var(locals, y)
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn refined_note(index: headers.Index, sol: unify.Solution, locals: List(proof.Binding), err_loc: syntax.Loc, e: core.Expr) -> String {
+  case find_refined_var(locals, e) {
+    Error(_) -> ""
+    Ok(#(name, ty, fact, origin)) -> case origin != err_loc {
+      False -> ""
+      True -> {
+        let fs = format_proof_fact(index, sol, ty, fact)
+        case fs == "" {
+          True -> ""
+          False -> diagnostics.format_note("", origin, "'" <> name <> "' was narrowed to " <> fs <> " here")
+        }
+      }
+    }
+  }
+}
+
+fn explain_false_condition(index: headers.Index, done: Dict(String, core.Fun), sol: unify.Solution, locals: List(proof.Binding), err_loc: syntax.Loc, e: core.Expr) -> String {
+  let #(cond, active) = proof.failing_conjunct(done, locals, e)
+  let hint = case cond {
+    core.Expr(_, _, core.Binary(_, lhs, rhs)) -> {
+      let ls = format_proof_fact(index, sol, core.ty(lhs), proof.evaluate(done, active, lhs))
+      let rs = format_proof_fact(index, sol, core.ty(rhs), proof.evaluate(done, active, rhs))
+      case lhs, rhs {
+        core.Expr(_, _, core.Local(name)), _ if ls != "" ->
+          "The prover knows '" <> name <> "' is " <> ls <> " at this point."
+        _, core.Expr(_, _, core.Local(name)) if rs != "" ->
+          "The prover knows '" <> name <> "' is " <> rs <> " at this point."
+        _, _ -> case ls != "", rs != "" {
+          True, True -> "The prover deduced the left-hand side is " <> ls <> " and the right-hand side is " <> rs <> "."
+          True, False -> "The prover deduced the left-hand side is " <> ls <> ", so this comparison is always false."
+          False, True -> "The prover deduced the right-hand side is " <> rs <> ", so this comparison is always false."
+          False, False -> "Any 'Int' is within -9223372036854775808..9223372036854775807, so this comparison is always false."
+        }
+      }
+    }
+    _ -> "The condition evaluates to 'False' at compile time."
+  }
+  let note = refined_note(index, sol, active, err_loc, cond)
+  diagnostics.with_hint(note, hint)
+}
+
+fn format_pat_expectation(index: headers.Index, sol: unify.Solution, ty: core.Ty, p: core.Pat) -> String {
+  case p {
+    core.Exact(n) -> case unify.root(sol, ty) {
+      core.Con("Bool", []) -> case n { 0 -> "'False'" _ -> "'True'" }
+      _ -> "'" <> int.to_string(n) <> "'"
+    }
+    core.Literal(s) -> "\"" <> s <> "\""
+    core.Prefix(prefix, _) -> "prefix \"" <> prefix <> "\""
+    core.Alias(inner, _) -> format_pat_expectation(index, sol, ty, inner)
+    core.Tag(i, _) -> {
+      let name = format_tag_name(index, unify.root(sol, ty), i)
+      case name == "" { True -> "this pattern" False -> name }
+    }
+    _ -> "this pattern"
+  }
+}
+
+fn explain_impossible_pattern(index: headers.Index, done: Dict(String, core.Fun), sol: unify.Solution, locals: List(proof.Binding), err_loc: syntax.Loc, p: core.Pat, e: core.Expr) -> String {
+  let #(leaf_p, leaf_e, active) = proof.impossible_leaf(done, locals, p, e)
+  let ty = core.ty(leaf_e)
+  let vs = format_proof_fact(index, sol, ty, proof.evaluate(done, active, leaf_e))
+  let ps = format_pat_expectation(index, sol, ty, leaf_p)
+  let hint = case vs == "" {
+    True -> ""
+    False -> case leaf_e {
+      core.Expr(_, _, core.Local(name)) -> "The prover knows '" <> name <> "' is " <> vs <> ", which cannot match " <> ps <> "."
+      _ -> "The prover knows this value is " <> vs <> ", which cannot match " <> ps <> "."
+    }
+  }
+  let note = refined_note(index, sol, active, err_loc, leaf_e)
+  diagnostics.with_hint(note, hint)
 }

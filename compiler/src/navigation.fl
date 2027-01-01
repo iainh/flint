@@ -401,7 +401,7 @@ fn file(uri: String, text: String, m: syntax.Module, solved_types: check.Solved)
       let fun = dict.get(checked, id)
       let ty = case fun {
         Ok(core.Fun(_, args, out, _)) -> core.Fn(list.map(args, fn(p) { case p { core.Param(_, t) -> t } }), out)
-        _ -> case headers.lookup(index, scope, at, name) { Ok(headers.Value(_, _, t, _)) -> t _ -> unknown() }
+        _ -> case headers.try_lookup(index, scope, name) { Ok(headers.Value(_, _, t, _)) -> t _ -> unknown() }
       }
       let empty = dict.new()
       let table = case fun { Ok(f) -> case live.function(f) { core.Fun(_, _, _, x) -> solved(empty, x) } _ -> empty }

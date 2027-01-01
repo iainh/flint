@@ -35,6 +35,7 @@ const Right = struct {
     name: Str,
     loc: m.Loc,
     state: enum { scope, live, taken },
+    consumed_at: ?m.Loc = null,
 };
 
 const Check = struct {
@@ -44,6 +45,19 @@ const Check = struct {
     rights: std.ArrayList(Right) = .empty,
     // Earlier entries are visible for diagnostics but belong to outer bodies.
     boundary: usize = 0,
+
+    fn originLabel(c: *Check, r: Right) Error!m.SecondaryLabel {
+        const msg = if (r.state == .scope)
+            try std.fmt.allocPrint(c.d.allocator, "task scope '{s}' was introduced here", .{r.name})
+        else
+            try std.fmt.allocPrint(c.d.allocator, "task handle '{s}' was started here", .{r.name});
+        return .{ .loc = r.loc, .message = msg };
+    }
+
+    fn setOriginLabel(c: *Check, r: Right) Error!void {
+        const lbl = try c.originLabel(r);
+        try c.d.setLabels(&.{lbl});
+    }
 
     fn task(c: *Check, name: Str, member: Str) bool {
         const dot = std.mem.findScalar(u8, name, '.') orelse return false;
@@ -65,7 +79,10 @@ const Check = struct {
     }
 
     fn binding(c: *Check, loc: m.Loc, name: Str) Error!void {
-        if (c.find(name) != null) return c.d.fail(loc, "cannot shadow task right '{s}'", .{name});
+        if (c.find(name)) |i| {
+            try c.setOriginLabel(c.rights.items[i]);
+            return c.d.fail(loc, "cannot shadow task right '{s}'", .{name});
+        }
     }
 
     fn ordinary(c: *Check, loc: m.Loc, name: Str) Error!void {
@@ -74,6 +91,7 @@ const Check = struct {
         if (c.task(name, "scope") or c.task(name, "start") or c.task(name, "await") or c.task(name, "discard"))
             return c.d.fail(loc, "'{s}' must be called directly", .{name});
         if (c.find(name)) |i| {
+            try c.setOriginLabel(c.rights.items[i]);
             if (i < c.boundary) return c.d.fail(loc, "cannot capture task right '{s}'", .{name});
             return c.d.fail(loc, "task right '{s}' cannot escape or be aliased; use it directly in task.start, task.await or task.discard", .{name});
         }
@@ -117,12 +135,23 @@ const Check = struct {
         if (arg.data == .name) {
             const name = arg.data.name;
             if (c.find(name)) |i| {
-                if (i < c.boundary) return c.d.fail(arg.loc, "cannot capture task right '{s}'", .{name});
                 const r = &c.rights.items[i];
+                if (i < c.boundary) {
+                    try c.setOriginLabel(r.*);
+                    return c.d.fail(arg.loc, "cannot capture task right '{s}'", .{name});
+                }
                 if (start and r.state == .scope) return;
                 if (!start and r.state != .scope) {
-                    if (r.state == .taken) return c.d.fail(arg.loc, "task handle '{s}' was already consumed", .{name});
+                    if (r.state == .taken) {
+                        const first = try c.originLabel(r.*);
+                        if (r.consumed_at) |prev| {
+                            const second_msg = try std.fmt.allocPrint(c.d.allocator, "'{s}' was already consumed here", .{name});
+                            try c.d.setLabels(&.{ first, .{ .loc = prev, .message = second_msg } });
+                        } else try c.d.setLabels(&.{first});
+                        return c.d.fail(arg.loc, "task handle '{s}' was already consumed", .{name});
+                    }
                     r.state = .taken;
+                    r.consumed_at = arg.loc;
                     return;
                 }
             }
@@ -147,8 +176,16 @@ const Check = struct {
                 try c.rights.append(c.a, .{ .name = s.binding.?, .loc = s.loc, .state = .live });
             } else try c.expr(e);
         }
-        for (c.rights.items[base..]) |r| if (r.state == .live)
+        for (c.rights.items[base..]) |r| if (r.state == .live) {
+            if (stmts.len > 0) {
+                const end_loc = stmts[stmts.len - 1].value.loc;
+                if (end_loc.line != r.loc.line or end_loc.column != r.loc.column) {
+                    const exit_msg = try std.fmt.allocPrint(c.d.allocator, "block exits here without awaiting or discarding '{s}'", .{r.name});
+                    try c.d.setLabels(&.{.{ .loc = end_loc, .message = exit_msg }});
+                }
+            }
             return c.d.fail(r.loc, "unused task handle '{s}'; await or discard it on every path", .{r.name});
+        };
     }
 
     fn expr(c: *Check, e: *const m.Expr) Error!void {
@@ -192,7 +229,16 @@ const Check = struct {
                     if (i == 0) {
                         after = try c.a.dupe(Right, c.rights.items);
                     } else for (after, c.rights.items) |r, actual| {
-                        if (r.state != actual.state) return c.d.fail(arm.body.loc, "task handle '{s}' must be awaited or discarded on every path", .{r.name});
+                        if (r.state != actual.state) {
+                            const origin = try c.originLabel(r);
+                            const drop_loc = if (actual.state == .live) arm.body.loc else x.arms[0].body.loc;
+                            const consumed = if (r.state == .taken) r.consumed_at else actual.consumed_at;
+                            if (consumed) |prev| {
+                                const msg = try std.fmt.allocPrint(c.d.allocator, "'{s}' was consumed in another case arm here", .{r.name});
+                                try c.d.setLabels(&.{ origin, .{ .loc = prev, .message = msg } });
+                            } else try c.d.setLabels(&.{origin});
+                            return c.d.fail(drop_loc, "task handle '{s}' must be awaited or discarded on every path", .{r.name});
+                        }
                     }
                 }
             },

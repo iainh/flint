@@ -1,4 +1,5 @@
 import core
+import diagnostics
 import flint/list
 import flint/result
 import headers
@@ -40,9 +41,35 @@ pub fn direct(name: String, args: List(syntax.Expr)) -> Result(Nil, String) {
 
 // Check resolved calls before specialization or closure conversion. Imports,
 // use, labels and pipes now have the same representation as ordinary calls.
-type State { Owner Live Taken Outer }
+type State { Owner Live Taken(syntax.Loc) Outer(State) }
 type Right { Right(String, syntax.Loc, State) }
 type Rights = List(Right)
+type ArmAcc { NoArm FirstArm(syntax.Loc, Rights) }
+
+fn origin_note(r: Right) -> String {
+  case r {
+    Right(name, loc, Outer(state)) -> origin_note(Right(name, loc, state))
+    Right(name, loc, Owner) -> diagnostics.format_note("", loc, "task scope '" <> name <> "' was introduced here")
+    Right(name, loc, _) -> diagnostics.format_note("", loc, "task handle '" <> name <> "' was started here")
+  }
+}
+
+fn same_state(a: State, b: State) -> Bool {
+  case a, b {
+    Owner, Owner | Live, Live | Taken(_), Taken(_) | Outer(_), Outer(_) -> True
+    _, _ -> False
+  }
+}
+
+fn mismatch(xs: Rights, ys: Rights) -> Result(#(Right, Right), Nil) {
+  case xs, ys {
+    [Right(_, _, a) as r1, ..rx], [Right(_, _, b) as r2, ..ry] -> case same_state(a, b) {
+      True -> mismatch(rx, ry)
+      False -> Ok(#(r1, r2))
+    }
+    _, _ -> Error(Nil)
+  }
+}
 
 pub fn check(scope: headers.Scope, body: core.Expr) -> Result(Nil, String) {
   use _ <- result.try(expr(scope, [], body))
@@ -55,7 +82,7 @@ fn find(rs: Rights, name: String) -> Result(Right, Nil) {
 
 fn binding(scope: headers.Scope, rs: Rights, at: syntax.Loc, name: String) -> Result(Nil, String) {
   case find(rs, name) {
-    Ok(_) -> Error(headers.issue(scope, at, "cannot shadow task right '" <> name <> "'"))
+    Ok(r) -> Error(headers.issue(scope, at, "cannot shadow task right '" <> name <> "'" <> origin_note(r)))
     _ -> Ok(Nil)
   }
 }
@@ -80,7 +107,10 @@ fn callback(scope: headers.Scope, rs: Rights, at: syntax.Loc, ps: List(core.Para
     use _ <- result.try(acc)
     case p { core.Param(name, _) -> binding(scope, rs, at, name) }
   }))
-  let outer = list.map(rs, fn(r) { case r { Right(id, loc, _) -> Right(id, loc, Outer) } })
+  let outer = list.map(rs, fn(r) { case r {
+    Right(_, _, Outer(_)) -> r
+    Right(id, loc, state) -> Right(id, loc, Outer(state))
+  } })
   let inner = case owner, ps {
     True, [core.Param(name, _)] -> case name { "_" -> outer _ -> [Right(name, at, Owner), ..outer] }
     _, _ -> outer
@@ -93,23 +123,32 @@ fn use_right(scope: headers.Scope, rs: Rights, arg: core.Expr, start: Bool) -> R
   let core.Expr(at, _, node) = arg
   let name = case node { core.Local(id) -> id _ -> "" }
   case find(rs, name), start {
-    Ok(Right(_, _, Outer)), _ -> Error(headers.issue(scope, at, "cannot capture task right '" <> name <> "'"))
+    Ok(Right(_, _, Outer(_)) as r), _ -> Error(headers.issue(scope, at, "cannot capture task right '" <> name <> "'" <> origin_note(r)))
     Ok(Right(_, _, Owner)), True -> Ok(rs)
     Ok(Right(_, _, Live)), False -> Ok(list.map(rs, fn(r) { case r { Right(id, loc, _) -> case id == name {
-      True -> Right(id, loc, Taken)
+      True -> Right(id, loc, Taken(at))
       False -> r
     } } }))
-    Ok(Right(_, _, Taken)), False -> Error(headers.issue(scope, at, "task handle '" <> name <> "' was already consumed"))
+    Ok(Right(_, _, Taken(prev)) as r), False -> {
+      let notes = origin_note(r) <> diagnostics.format_note("", prev, "'" <> name <> "' was already consumed here")
+      Error(headers.issue(scope, at, "task handle '" <> name <> "' was already consumed" <> notes))
+    }
     _, True -> Error(headers.issue(scope, at, "task.start requires the owning task.scope parameter"))
     _, False -> Error(headers.issue(scope, at, "expected a handle bound directly by let from task.start"))
   }
 }
 
-fn leave(scope: headers.Scope, rs: Rights, count: Int) -> Result(Rights, String) {
+fn leave(scope: headers.Scope, rs: Rights, count: Int, end_loc: syntax.Loc) -> Result(Rights, String) {
   case count, rs {
     0, _ -> Ok(rs)
-    _, [Right(name, at, Live), ..] -> Error(headers.issue(scope, at, "unused task handle '" <> name <> "'; await or discard it on every path"))
-    _, [_, ..rest] -> leave(scope, rest, count - 1)
+    _, [Right(name, at, Live), ..] -> {
+      let note = case end_loc != at && syntax.line(end_loc) > 0 {
+        True -> diagnostics.format_note("", end_loc, "block exits here without awaiting or discarding '" <> name <> "'")
+        False -> ""
+      }
+      Error(headers.issue(scope, at, "unused task handle '" <> name <> "'; await or discard it on every path" <> note))
+    }
+    _, [_, ..rest] -> leave(scope, rest, count - 1, end_loc)
     _, [] -> Ok([])
   }
 }
@@ -138,9 +177,9 @@ fn block(scope: headers.Scope, rs: Rights, e: core.Expr, count: Int) -> Result(R
         block(scope, next, tail, count + added)
       }
     }
-    _ -> {
+    core.Expr(end_loc, _, _) -> {
       use after <- result.try(expr(scope, rs, e))
-      leave(scope, after, count)
+      leave(scope, after, count, end_loc)
     }
   }
 }
@@ -150,8 +189,8 @@ fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String
   case node {
     core.Local(name) -> case find(rs, name) {
       Error(_) -> Ok(rs)
-      Ok(Right(_, _, Outer)) -> Error(headers.issue(scope, at, "cannot capture task right '" <> name <> "'"))
-      _ -> Error(headers.issue(scope, at, "task right '" <> name <> "' cannot escape or be aliased"))
+      Ok(Right(_, _, Outer(_)) as r) -> Error(headers.issue(scope, at, "cannot capture task right '" <> name <> "'" <> origin_note(r)))
+      Ok(r) -> Error(headers.issue(scope, at, "task right '" <> name <> "' cannot escape or be aliased" <> origin_note(r)))
     }
     core.Global(name) -> case name {
       "flint/task.scope" | "flint/task.start" | "flint/task.await" | "flint/task.discard" ->
@@ -174,20 +213,28 @@ fn expr(scope: headers.Scope, rs: Rights, e: core.Expr) -> Result(Rights, String
       use before <- result.try(expr(scope, rs, x))
       // Every arm starts after the scrutinee and must leave the same
       // rights for the suffix. Returning Error is a normal exit too.
-      use states <- result.try(list.fold(arms, Ok([]), fn(acc, arm) {
+      use states <- result.try(list.fold(arms, Ok(NoArm), fn(acc, arm) {
         use previous <- result.try(acc)
         let core.Arm(p, core.Expr(loc, _, _) as body) = arm
         use _ <- result.try(pattern(scope, before, loc, p))
         use after <- result.try(expr(scope, before, body))
         case previous {
-          [] -> Ok([after])
-          [first, ..] -> case first == after {
-            True -> Ok(previous)
-            False -> Error(headers.issue(scope, loc, "task handle must be awaited or discarded on every path"))
+          NoArm -> Ok(FirstArm(loc, after))
+          FirstArm(first_loc, first) -> case mismatch(first, after) {
+            Error(_) -> Ok(previous)
+            Ok(#(Right(name, _, s1) as r1, Right(_, _, s2))) -> {
+              let #(drop_loc, consumed_note) = case s1, s2 {
+                Taken(prev), Live -> #(loc, diagnostics.format_note("", prev, "'" <> name <> "' was consumed in another case arm here"))
+                Live, Taken(prev) -> #(first_loc, diagnostics.format_note("", prev, "'" <> name <> "' was consumed in another case arm here"))
+                _, _ -> #(loc, "")
+              }
+              let notes = origin_note(r1) <> consumed_note
+              Error(headers.issue(scope, drop_loc, "task handle '" <> name <> "' must be awaited or discarded on every path" <> notes))
+            }
           }
         }
       }))
-      case states { [] -> Ok(before) [after, ..] -> Ok(after) }
+      case states { NoArm -> Ok(before) FirstArm(_, after) -> Ok(after) }
     }
     _ -> Ok(rs)
   }

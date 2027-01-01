@@ -32,6 +32,9 @@ pub const validProjectName = project.validProjectName;
 pub const readManifest = project.readManifest;
 pub const parseManifest = project.parseManifest;
 pub const Diagnostic = m.Diagnostic;
+pub const Issue = m.Issue;
+pub const Loc = m.Loc;
+pub const SecondaryLabel = m.SecondaryLabel;
 pub const Warning = m.Warning;
 pub const headerStart = exports.header_start;
 pub const cacheMagic = @import("cache.zig").magic;
@@ -47,6 +50,8 @@ pub const Report = struct {
     location: ?m.Loc = null,
     original: ?m.Loc = null,
     original_message: m.Str = "",
+    labels: []const m.SecondaryLabel = &.{},
+    issues: []const m.Issue = &.{},
     status: u8 = 0,
     parsed: usize = 0,
     functions: usize = 0,
@@ -100,6 +105,7 @@ pub const Session = struct {
     library: bool = false,
     header: bool = false,
     release: bool = false,
+    max_errors: usize = 10,
     run_args: []const m.Str = &.{},
     // `run` replaces this process and never returns a report on success.
     on_warning: ?struct { context: *anyopaque, emit: *const fn (*anyopaque, Warning, Snapshot) void } = null,
@@ -229,11 +235,12 @@ pub const Session = struct {
         self.cache.begin(a);
         self.syntax.parsed = 0;
         const start = now(self.io);
-        var d = m.Diagnostic{ .allocator = a };
+        var d = m.Diagnostic{ .allocator = a, .max_errors = self.max_errors };
         var report: Report = .{};
         self.execute(&d, snapshot, cmd, edit, &report, start) catch |err| {
             if (err == error.Superseded) return err;
             if (err == error.SourcesChangedDuringBuild) report.retry = true;
+            if (d.hasIssues() or d.message.len != 0) _ = d.finishIssues() catch {};
             report.ok = false;
             report.status = 1;
             report.diagnostic = if (d.message.len != 0) d.message else @errorName(err);
@@ -243,6 +250,8 @@ pub const Session = struct {
             report.location = d.location;
             report.original = d.original;
             report.original_message = d.original_message;
+            report.labels = d.labels;
+            report.issues = d.issues.items;
         };
         report.warnings = d.warnings.items;
         report.parsed = self.syntax.parsed;
