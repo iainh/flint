@@ -537,7 +537,7 @@ The parser reads tokens on demand from a snapshot of each file. It can reject a 
 
 Flint targets `x86_64-windows-msvc` on Windows 10 and 11 through the self-hosted compiler, installed as `flint.exe`. Install [LLVM for Windows](https://github.com/llvm/llvm-project/releases) with Clang, `lld-link`, `llvm-lib` and `llvm-nm`, plus the C++ build tools and Windows SDK from Visual Studio Build Tools. You don’t need Zig.
 
-Download `flint-v0.22.0-windows-x86_64.zip` from [GitHub Releases](https://github.com/iainh/flint/releases/tag/v0.22.0) and extract the whole archive. From the extracted directory in PowerShell, run:
+Download the `windows-x86_64.zip` archive from the [latest GitHub release](https://github.com/iainh/flint/releases/latest) and extract the whole archive. From the extracted directory in PowerShell, run:
 
 ```powershell
 $env:Path = "$PWD\compiler\build;$env:Path"
@@ -546,7 +546,7 @@ cd examples/receipt
 echo 200 | flint run
 ```
 
-Expect `flint 0.22.0` and `tax=26 total=226`. Keep `compiler/build/flint.exe` in place so it can find `src/` and the runtime archives. The [Windows workflow](.github/workflows/windows.yml) tests the extracted compiler, native examples and VS Code. Live Zed verification on Windows is [deferred](ROADMAP.md#deferred-editor-checks).
+Check that `flint --version` matches the release you downloaded and the example prints `tax=26 total=226`. Keep `compiler/build/flint.exe` in place so it can find `src/` and the runtime archives. The [Windows workflow](.github/workflows/windows.yml) tests the extracted compiler, native examples and VS Code. Live Zed verification on Windows is [deferred](ROADMAP.md#deferred-editor-checks).
 
 ### Build the Windows compiler from source
 
