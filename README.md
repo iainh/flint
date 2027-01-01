@@ -1,6 +1,6 @@
 # Flint
 
-Flint runs on x86-64 and ARM64 Linux with glibc. A native [Windows port](#bootstrap-flint-on-windows) is awaiting its first native validation run. On both architectures, development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the whole program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
+Flint runs on x86-64 and ARM64 Linux with glibc. The self-hosted compiler also [runs natively on Windows 10 and 11](#bootstrap-flint-on-windows). On both architectures, development builds emit ELF objects directly and reuse machine code across builds. Release builds optimize the whole program with LLVM. The [design](DESIGN.md) describes the longer-term language. The [roadmap](ROADMAP.md) tracks what works today.
 
 New to Flint? Follow [Writing Flint](WRITING_FLINT.md) to build a command-line program that converts minutes to hours and minutes.
 
@@ -517,7 +517,7 @@ The parser reads tokens on demand from a snapshot of each file. It can reject a 
 
 ## Bootstrap Flint on Windows
 
-Flint's Windows port targets `x86_64-windows-msvc` on Windows 10 and 11 through `front` alone, installed as `flint.exe`. It needs no Zig: Windows builds use Clang, `lld-link`, `llvm-lib` and `llvm-nm` from [LLVM for Windows](https://github.com/llvm/llvm-project/releases), plus the Windows SDK from Visual Studio Build Tools. **The port has not yet passed the native [Windows workflow](.github/workflows/windows.yml)**. The [roadmap](ROADMAP.md) marks each part done only once it has.
+Flint's Windows port targets `x86_64-windows-msvc` on Windows 10 and 11 through `front` alone, installed as `flint.exe`. It needs no Zig: Windows builds use Clang, `lld-link`, `llvm-lib` and `llvm-nm` from [LLVM for Windows](https://github.com/llvm/llvm-project/releases), plus the Windows SDK from Visual Studio Build Tools. The [Windows workflow](.github/workflows/windows.yml) bootstraps and tests it natively on `windows-latest`. Editor integration on Windows and the optional `flint-llvm.exe` emitter are not validated yet.
 
 Emit the compiler's LLVM on Linux with `(cd compiler && ./build/front --llvm) > front.ll`, then copy `front.ll` to a checkout on Windows. In PowerShell at the repository root, package the runtime and link stage 1:
 
