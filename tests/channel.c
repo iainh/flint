@@ -444,6 +444,21 @@ static void test_reply_table(void) {
     fl_drop(c.wait);
     CHECK(respond_tag(c.reply, payload(8)) == RECEIVER_GONE);
     fl_drop(c.reply);
+
+    // The caller can still be publishing its actor when the producer
+    // settles. A deadline in the past forces this case without a sleep.
+    before = atomic_load(&released);
+    for (int answer = 0; answer < 2; answer++) {
+        Word pair = fl_chan_call_pair(1);
+        Word reply = fl_field(pair, 0);
+        Word wait = fl_take_field(pair, 1);
+        if (answer) CHECK(respond_tag(reply, payload(9)) == -1);
+        fl_drop(reply);
+        Word got = returned(fl_chan_await_until(wait, 1, 0));
+        CHECK(!is_ok(got) && err_tag(got) == TIMED_OUT);
+        fl_drop(got);
+    }
+    CHECK(atomic_load(&released) == before + 1);
 }
 
 // ---- Selection -------------------------------------------------------------
