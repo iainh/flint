@@ -115,16 +115,7 @@ jobs:
       - name: Run project commands and examples
         run: python tests/windows.py compiler/build/front.exe
 
-      - name: Self-hosted bootstrap conformance
-        run: python tests/bootstrap.py --windows compiler/build/flint.exe
-
-      - name: Language server
-        run: python tests/lsp.py compiler/build/front.exe --lsp
-
-      - name: Gleam compatibility
-        run: python tests/gleam.py compiler/build/front.exe --front
-
-      # directory, lookup and clock use SQLite; tiles uses raylib. Flint
+      # Conformance, directory, lookup and clock use SQLite; tiles uses raylib. Flint
       # spawns tools by PATH search for .exe files, so install pkgconfiglite
       # rather than relying on Strawberry Perl's pkg-config.bat.
       - name: Install SQLite, raylib and pkg-config
@@ -137,6 +128,15 @@ jobs:
           "CPPFLAGS=-I$prefix/include" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "LDFLAGS=-L$prefix/lib" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
           "$prefix/bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Self-hosted bootstrap conformance
+        run: python tests/bootstrap.py --windows compiler/build/flint.exe
+
+      - name: Language server
+        run: python tests/lsp.py compiler/build/front.exe --lsp
+
+      - name: Gleam compatibility
+        run: python tests/gleam.py compiler/build/front.exe --front
 
       - name: Lookup reactor, owner and shim tests
         run: |
