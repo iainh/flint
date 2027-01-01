@@ -710,6 +710,92 @@ fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner
 ''')
         self.compare('db:close:sqlite:0 db:close:sqlite:5 db:close:sqlite:6 db:close:sqlite:7\n')
 
+    def test_native_children_restart_after_handler_stop(self):
+        # Odd codes report a late setup failure after the handler stops the
+        # owner (an error exit); even codes exit normally. A Permanent child
+        # restarts after both, a Transient one only after the error.
+        self.main.write_text(PRELUDE + '''
+@native_only @no_suspend
+fn handle(n: Int, _: actor.RequestCancel) -> actor.DispatchOutcome(Int, String) {
+  case n {
+    0 -> actor.DispatchFailedAndStop("bye")
+    -1 -> actor.DispatchCompletedAndStop(-1)
+    _ -> actor.DispatchCompleted(n * 2)
+  }
+}
+
+@native_only @no_suspend
+fn connect(code: Int, loop: actor.NativeLoop(Int, Int, String)) -> actor.NativeExit(String) {
+  actor.dispatch_loop(loop, handle)
+  case code % 2 {
+    1 -> actor.NativeSetupFailed("closed")
+    _ -> actor.NativeExitedOk
+  }
+}
+
+@native_only @no_suspend
+fn wait(owner: actor.NativeOwner(Int, Int, String)) -> actor.DispatchOutcome(Int, String) {
+  case actor.take_completed(from: owner) {
+    Ok(actor.Completion(_, outcome)) -> outcome
+    Error(channel.TryReceiveEmpty) -> wait(owner)
+    Error(channel.TryReceiveClosed) -> actor.DispatchInterrupted
+  }
+}
+
+fn native(codes: channel.Receiver(Int), owners: channel.Sender(actor.NativeOwner(Int, Int, String))) -> supervisor.ChildSpec(String) {
+  supervisor.worker(fn(scope) {
+    let assert Ok(code) = channel.try_receive(codes)
+    case supervisor.start_child_native(code, capacity: 1, setup: connect, in: scope) {
+      Ok(#(owner, handle)) -> {
+        let assert Ok(Nil) = channel.try_send(owners, owner)
+        Ok(handle)
+      }
+      Error(cause) -> Error(cause)
+    }
+  })
+}
+
+fn ask(owner: actor.NativeOwner(Int, Int, String), n: Int) -> actor.DispatchOutcome(Int, String) {
+  let assert Ok(_) = actor.try_submit_native(to: owner, request: n)
+  wait(owner)
+}
+
+@native_only pub fn main() -> Nil {
+  let assert Ok(#(sink, owners)) = channel.bounded(capacity: 4)
+  let assert Ok(#(supply, codes)) = channel.bounded(capacity: 4)
+  fill(supply, [1, 2, 4])
+  let result = task.scope(fn(s) {
+    let assert Ok(Nil) = supervisor.new(supervisor.OneForOne)
+      |> supervisor.add(native(codes, sink))
+      |> supervisor.start(in: s)
+    let assert Ok(first) = channel.receive(owners)
+    assert ask(first, 0) == actor.DispatchFailedAndStop("bye")
+    let assert Ok(second) = channel.receive(owners)
+    assert ask(second, 21) == actor.DispatchCompleted(42)
+    assert ask(second, -1) == actor.DispatchCompletedAndStop(-1)
+    let assert Ok(third) = channel.receive(owners)
+    assert ask(third, 4) == actor.DispatchCompleted(8)
+    Nil
+  })
+  assert result == Ok(Nil)
+  fill(supply, [6])
+  let transient = task.scope(fn(s) {
+    let assert Ok(Nil) = supervisor.new(supervisor.OneForOne)
+      |> supervisor.add(native(codes, sink) |> supervisor.restart(supervisor.Transient))
+      |> supervisor.start(in: s)
+    let assert Ok(first) = channel.receive(owners)
+    assert ask(first, -1) == actor.DispatchCompletedAndStop(-1)
+    // No code is left: a restart here would fail its let assert.
+    pause()
+    pause()
+    Nil
+  })
+  assert transient == Ok(Nil)
+  io.println("ok")
+}
+''')
+        self.compare('ok\n')
+
     def test_child_scope_rights(self):
         cases = [
             ('task scope as child scope', 'supervisor.start_child_receiver(actor.receiver(0, on_message: ignore), in: s)', 'ChildScope'),
