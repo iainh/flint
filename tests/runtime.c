@@ -33,6 +33,27 @@ static void check_borrows(void) {
     Word last = fl_take_field(parent, 63);
     assert(fl_str_eq(saved, TEXT("alias")));
     assert(fl_str_eq(last, TEXT("alias")));
+
+    // Slots 0 and 63 own the same child. Slot 5 stays with the box.
+    fields[0] = TEXT("alias");
+    fields[63] = fl_copy(fields[0]);
+    fields[5] = fl_copy(fields[0]);
+    const uint64_t ends = (UINT64_C(1) << 63) | 1;
+    for (int shared = 0; shared < 2; shared++) {
+        for (int i = 0; i < 64; i++) if ((ends | 32) >> i & 1) fl_copy(fields[i]);
+        Word both = fl_make(0, 64, ends | 32, fields);
+        Word snapshot = shared ? fl_copy(both) : 0;
+        fl_take_fields(both, ends);
+        assert(fl_str_eq(fields[0], fields[63]));
+        if (shared) {
+            assert(fl_field_owned(snapshot, 0) && fl_field_owned(snapshot, 63));
+            fl_drop(snapshot);
+        }
+    }
+    // Each round gave back what it took: three references remain.
+    fl_drop(fields[0]);
+    fl_drop(fields[63]);
+    assert(fl_str_eq(fields[5], TEXT("alias")));
 }
 
 static void check_release(void) {

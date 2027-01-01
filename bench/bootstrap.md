@@ -291,6 +291,19 @@ When each branch builds a value that the next `case` takes apart, [Zig](../src/j
 
 The compiler's own parser has no such loop, so these savings don't appear in its counts. Branches and small producers do: together they remove 234,642 of its allocations with `flint` and 169,472 with `front`.
 
+## A discarded box hands over its fields
+
+When a match is the last use of a box, both compilers load the fields it needs, then [release the box once](../src/runtime.c). If nobody else holds the box, its references move to the new names. Otherwise each child is retained while the box still holds it. Reading integers between two managed fields no longer prevents this, and several fields can move together.
+
+| `front serial`, 30 pairs | `flint` | Self-built `front` |
+|---|---:|---:|
+| Retains, before → after | 4,160,261 → 3,707,332 | 4,376,526 → 4,220,354 |
+| Median pair | 3.8% faster | 1.9% faster |
+| Two strings from a box that stays shared | 0.4% faster | 8.2% slower |
+| Four strings from a box that stays shared | 2.1% faster | 3.6% slower |
+
+The last two rows are a loop that does nothing else, about 2.5 ns more per match with `front`. Its parser reads both kinds of box and still gains.
+
 ## Known callbacks and safe list fusion
 
 For `list.fold` and `list.map_reduce`, both compilers can call a project function or inline lambda directly. The worker passes captured `Int` and `Bool` values as arguments. Dynamic callbacks and managed captures still use closures. This alone changes no callback order: `map_reduce` already interleaves its two callbacks.

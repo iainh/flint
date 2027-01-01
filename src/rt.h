@@ -62,6 +62,9 @@ Word fl_field(Word box, Word index);
 // Whether the box owns field index (its mask bit).
 Word fl_field_owned(Word box, Word index);
 Word fl_take_field(Word box, Word index);
+// Consume the box. The caller has read these managed fields and now owns
+// one reference for each slot in the mask.
+void fl_take_fields(Word box, uint64_t slots);
 Word fl_copy(Word owner);
 void fl_drop(Word owner);
 // Borrow the capture graph. SIZE_MAX means the admission budget was exceeded.

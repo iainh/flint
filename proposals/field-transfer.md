@@ -1,6 +1,6 @@
 # Transfer owned fields from discarded records
 
-**Proposal.** When a match needs an owned field and discards its parent, read adjacent scalar siblings first. Then let the existing `fl_take_field` consume the parent at its original release point. Developers shouldn't have to reorder record fields to make a match cheap.
+**Proposal, implemented in 0.24, including grouped transfer.** When a match needs an owned field and discards its parent, read adjacent scalar siblings first. Then let the existing `fl_take_field` consume the parent at its original release point. Developers shouldn't have to reorder record fields to make a match cheap.
 
 This complements [field borrowing](field-projection-borrowing.md). A comparison can finish while the cursor lives. The scanner needs its source bytes after the cursor dies. It needs ownership, but the cursor may already hold the exact reference it needs.
 

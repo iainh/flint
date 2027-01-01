@@ -271,6 +271,23 @@ Word fl_take_field(Word box, Word index) {
     return value;
 }
 
+// Several fields at once. Ullrich and de Moura, arXiv:1908.05647 §5: test
+// the parent once, move its references when it is exclusive and retain the
+// children while the box still holds them when it isn't. Count slots, since
+// two of them can own the same child.
+void fl_take_fields(Word box, uint64_t slots) {
+    Box *b = (Box *)box;
+    slots &= b->header.mask;
+    if (atomic_load_explicit(&b->header.refs, memory_order_acquire) == 1) {
+        b->header.mask &= ~slots;
+        if (!b->header.mask) {
+            free(b);
+            return;
+        }
+    } else for (; slots; slots &= slots - 1) fl_copy(b->fields[__builtin_ctzll(slots)]);
+    fl_drop(box);
+}
+
 // Perceus (doi:10.1145/3453483.3454032): transfer both links of each
 // exclusive Cons without touching its head. A shared suffix may have
 // refcount-one children. Keep its root alive and copy the entire suffix.

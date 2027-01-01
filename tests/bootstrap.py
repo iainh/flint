@@ -573,6 +573,81 @@ pub fn main() {
                     self.assertEqual(p.stdout, b'12\n110\n13\n120\n13\n')
                     self.assertTrue(p.stderr.endswith(b': integer overflow\n'), p.stderr)
 
+    def test_match_moves_owned_fields(self):
+        # A match can take over the references in a box it discards. The box
+        # may be shared, two slots may hold one child, and a failed guard or
+        # a nested test must leave everything for the next arm.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/int
+import flint/io
+import flint/list
+type Front { Front(s: String, i: Int, j: Int) }
+type Back { Back(i: Int, j: Int, s: String) }
+type Three { Three(String, Int, List(String), Int, String) }
+type Nest { Nest(Front, String, String) Leaf(String) }
+fn front(x: Front) -> #(String, Int) { case x { Front(s, i, j) -> #(s, i * 10 + j) } }
+fn back(x: Back) -> #(String, Int) { case x { Back(i, j, s) -> #(s, i * 10 + j) } }
+fn three(x: Three) -> #(String, List(String), String, Int) {
+  case x { Three(a, i, b, j, c) -> #(c, b, a, i - j) }
+}
+fn some(x: Three) -> #(String, Int) { case x { Three(_, i, _, j, c) -> #(c, i + j) } }
+fn nest(x: Nest) -> List(String) {
+  case x {
+    Nest(Front("skip", _, _), a, b) -> [b, a]
+    Nest(Front(s, n, _), a, b) if n > 5 -> [s, a, b]
+    Nest(Front(s, _, _) as whole, a, _) -> [s, a, whole.s, int.to_string(whole.j)]
+    Leaf(s) -> [s, s]
+  }
+}
+fn twice(f: fn(String) -> String, s: String) -> String { f(f(s)) }
+fn many(n: Int, keep: Three, size: Int) -> Int {
+  case n {
+    0 -> size
+    _ -> {
+      let #(a, b, c, d) = three(case n % 2 { 0 -> keep _ -> Three("x" <> int.to_string(n), 9, ["y"], 4, "z") })
+      many(n - 1, keep, size + list.length([a, c, ..b]) + d)
+    }
+  }
+}
+pub fn main() {
+  let s = "k" <> "v"
+  let f = Front(s, 1, 2)
+  let b = Back(3, 4, s)
+  let t = Three(s, 7, [s, "q"], 5, s)
+  assert front(f) == #("kv", 12)
+  assert front(f) == #("kv", 12)
+  assert front(Front(s <> "1", 5, 6)) == #("kv1", 56)
+  assert back(b) == #("kv", 34)
+  assert back(Back(5, 6, s <> "2")) == #("kv2", 56)
+  assert b == Back(3, 4, "kv")
+  assert three(t) == #("kv", ["kv", "q"], "kv", 2)
+  assert three(Three(s, 1, [], 2, s)) == #("kv", [], "kv", -1)
+  assert some(t) == #("kv", 12)
+  assert some(Three(s <> "3", 1, [s], 2, s <> "4")) == #("kv4", 3)
+  assert t == Three("kv", 7, ["kv", "q"], 5, "kv")
+  let skip = Nest(Front("sk" <> "ip", 9, 9), s, s <> "5")
+  assert nest(skip) == ["kv5", "kv"]
+  assert nest(skip) == ["kv5", "kv"]
+  assert nest(Nest(Front(s, 6, 0), s, s)) == ["kv", "kv", "kv"]
+  assert nest(Nest(f, s <> "6", s)) == ["kv", "kv6", "kv", "2"]
+  assert nest(Nest(Front(s <> "7", 1, 8), s <> "6", s)) == ["kv7", "kv6", "kv7", "8"]
+  assert nest(Leaf(s <> "8")) == ["kv8", "kv8"]
+  let end = s <> "!"
+  let add = fn(x) { x <> end <> s }
+  assert twice(add, twice(add, "")) == "kv!kvkv!kvkv!kvkv!kv"
+  assert end == "kv!"
+  io.println_int(many(200000, t, 0))
+  io.println(s)
+}
+''')
+                for release in ((), ('--release',)):
+                    self.invoke(project, compiler, 'build', *release)
+                    p = self.invoke(project, project / 'build/probe')
+                    # Shared steps add 4 items and 2, exclusive ones 3 and 5.
+                    self.assertEqual(p.stdout, b'1400000\nkv\n')
+
     def test_match_fallthrough_and_projected_fields(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):

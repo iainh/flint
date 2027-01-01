@@ -498,18 +498,18 @@ fn projections(g: Gen, fields: List(core.Pat), x: String, miss: String, acc: Lis
   }
 }
 
-// Delay allocating suffixes until every nested test succeeded. A direct
-// field transfer supplies its own owner; otherwise retain each binding.
-fn prepare(g: Gen, items: List(Projection), slot: Int, acc: List(Local)) -> Bindings(Local) {
+// Delay allocating suffixes until every nested test succeeded. A moved
+// field brings its own owner; otherwise retain each binding.
+fn prepare(g: Gen, items: List(Projection), moved: List(Move), acc: List(Local)) -> Bindings(Local) {
   case items {
     [] -> Bindings(g, acc)
     [Borrowed(Local(name, t, v)), ..rest] -> {
-      let next = case slot { -1 -> copy(g, t, v) _ -> Value(g, v) }
-      case next { Value(out, x) -> prepare(out, rest, slot, [Local(name, t, x), ..acc]) }
+      let next = case list.any(moved, fn(m) { let Move(n, _) = m n == name }) { True -> Value(g, v) False -> copy(g, t, v) }
+      case next { Value(out, x) -> prepare(out, rest, moved, [Local(name, t, x), ..acc]) }
     }
     [Suffix(name, v, n), ..rest] -> case call(g, "@fl_copy", [v]) {
       Value(out, x) -> case call(out, "@fl_suffix", [x, num(n)]) {
-        Value(end, suffix) -> prepare(end, rest, slot, [Local(name, core.Con("String", []), suffix), ..acc])
+        Value(end, suffix) -> prepare(end, rest, moved, [Local(name, core.Con("String", []), suffix), ..acc])
       }
     }
   }
@@ -524,27 +524,35 @@ fn release(g: Gen, s: Scope, names: List(core.Expr)) -> Gen {
   })
 }
 
-// Only transfer a direct field. Nested patterns may have several live
-// descendants under one slot; retain those before releasing the parent.
-fn transfer(fields: List(core.Pat), i: Int, slot: Int) -> Int {
-  case fields {
-    [] -> slot
-    [core.Tag(_, _), .._] -> -1
-    [core.Alias(_, _), .._] -> -1
-    [core.Bind("_", _), ..rest] -> transfer(rest, i + 1, slot)
-    [core.Bind(_, t), ..rest] -> case live.managed(t) {
-      False -> transfer(rest, i + 1, slot)
-      True -> case slot { -1 -> transfer(rest, i + 1, i) _ -> -1 }
+// A name that takes over the reference in its slot, given as a mask bit.
+type Move { Move(String, Int) }
+
+// Only move direct fields. A nested pattern can have several live
+// descendants under one slot; prepare retains those before the parent goes.
+// An Int holds a mask of the first 62 slots.
+fn transfer(fields: List(core.Pat)) -> List(Move) {
+  let #(_, moved) = list.fold(list.take(fields, 62), #(1, []), fn(acc, p) {
+    let #(bit, moved) = acc
+    case p {
+      core.Bind(name, t) if name != "_" -> #(bit * 2, case live.managed(t) { True -> [Move(name, bit), ..moved] False -> moved })
+      _ -> #(bit * 2, moved)
     }
-    [_, ..rest] -> transfer(rest, i + 1, slot)
-  }
+  })
+  moved
+}
+
+// Ullrich and de Moura, arXiv:1908.05647 §5: whether the box is exclusive
+// decides if its references move, so test that once for all of them.
+fn give(g: Gen, x: String, moved: List(Move)) -> Gen {
+  let slots = list.fold(moved, 0, fn(acc, m) { let Move(_, bit) = m acc + bit })
+  line(g, join(["call void @fl_take_fields(i64 ", x, ", i64 ", num(slots), ")"]))
 }
 
 fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, owned: Bool, miss: String, tail: Bool) -> Value {
   case a {
     core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, tested, miss, []) {
       Bindings(out, pending) -> case body {
-        core.Expr(_, _, core.Let("guard$", condition, core.Expr(_, _, core.Drop(extra, success)))) -> case prepare(out, pending, -1, []) {
+        core.Expr(_, _, core.Let("guard$", condition, core.Expr(_, _, core.Drop(extra, success)))) -> case prepare(out, pending, [], []) {
           Bindings(ready, bindings) -> {
             let scope = list.fold(bindings, s, extend)
             case expr(ready, scope, condition, False) {
@@ -561,12 +569,9 @@ fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, owned: Bool,
           }
         }
         _ -> {
-          let slot = case owned, p { True, core.Tag(_, fields) -> transfer(fields, 0, -1) _, _ -> -1 }
-          case prepare(out, pending, slot, []) { Bindings(ready, bindings) -> {
-            let released = case slot {
-              -1 -> drop_owned(ready, owned, x)
-              _ -> case call(ready, "@fl_take_field", [x, num(slot)]) { Value(next, _) -> next }
-            }
+          let moved = case owned, p { True, core.Tag(_, fields) -> transfer(fields) _, _ -> [] }
+          case prepare(out, pending, moved, []) { Bindings(ready, bindings) -> {
+            let released = case moved { [] -> drop_owned(ready, owned, x) _ -> give(ready, x, moved) }
             // Look up unused names in s: the pattern may bind the same name.
             let clean = release(released, s, unused)
             expr(clean, list.fold(bindings, s, extend), body, tail)
@@ -1158,7 +1163,7 @@ fn runtime() -> List(String) {
     "!9 = !{i64 0, i64 2}", "!10 = !{!\"branch_weights\", i32 1, i32 16}", "declare i4 @llvm.bitreverse.i4(i4)",
     "@.truncate = private unnamed_addr constant [15 x i8] c\"float.truncate\\00\"",
     "declare i64 @fl_copy(i64 returned) nounwind", "declare void @fl_drop(i64) nounwind",
-    "declare i64 @fl_make(i64, i64, i64, ptr nocapture readonly) nounwind", "declare i64 @fl_take_field(i64, i64) nounwind",
+    "declare i64 @fl_make(i64, i64, i64, ptr nocapture readonly) nounwind", "declare void @fl_take_fields(i64, i64) nounwind",
     "declare i64 @fl_concat_many(i64, ptr nocapture readonly) nounwind",
     "declare i64 @fl_make1(i64, i64, i64) nounwind", "declare i64 @fl_make2(i64, i64, i64, i64) nounwind",
     "declare i64 @fl_make3(i64, i64, i64, i64, i64) nounwind", "declare i64 @fl_make4(i64, i64, i64, i64, i64, i64) nounwind",

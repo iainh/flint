@@ -164,6 +164,26 @@ const Emitter = struct {
         return true;
     }
 
+    // Reads of one box, then its last use. Load every field while the box
+    // is live and let it hand over the managed ones. Reading a slot twice
+    // needs two references, so leave that to the separate copies.
+    fn handover(f: m.Function, insts: []const m.Inst, loans: std.DynamicBitSetUnmanaged) ?struct { len: usize, slots: u64 } {
+        const base = insts[0].op.field.base;
+        var slots: u64 = 0;
+        for (insts, 0..) |i, n| switch (i.op) {
+            .field => |x| {
+                if (x.base != base or x.borrowed or loans.isSet(i.out.?)) return null;
+                if (!m.managed(f.values[i.out.?])) continue;
+                const bit = @as(u64, 1) << @intCast(x.index);
+                if (slots & bit != 0) return null;
+                slots |= bit;
+            },
+            .drop => |v| return if (v == base and slots != 0) .{ .len = n, .slots = slots } else null,
+            else => return null,
+        };
+        return null;
+    }
+
     fn copiedCall(pair: []const m.Inst) ?u32 {
         if (pair.len < 2 or pair[0].op != .copy or pair[1].op != .call) return null;
         const call = pair[1].op.call;
@@ -199,7 +219,7 @@ const Emitter = struct {
             \\declare noundef i64 @fl_make3(i64,i64,i64,i64,i64) nounwind
             \\declare noundef i64 @fl_make4(i64,i64,i64,i64,i64,i64) nounwind
             \\declare noundef i64 @fl_field(i64,i64) nounwind
-            \\declare noundef i64 @fl_take_field(i64,i64) nounwind
+            \\declare void @fl_take_fields(i64,i64) nounwind
             \\declare noundef i64 @fl_copy(i64 returned) nounwind
             \\declare void @fl_drop(i64) nounwind
             \\declare noundef i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i64) readonly nounwind willreturn
@@ -857,14 +877,21 @@ const Emitter = struct {
                         continue;
                     }
                 }
-                if (inst.op == .field and pos + 1 < b.insts.len) {
-                    const x = inst.op.field;
-                    const next = b.insts[pos + 1].op;
-                    if (!x.borrowed and m.managed(f.values[inst.out.?]) and f.values[x.base] != loan and !borrowed.isSet(x.base) and next == .drop and next.drop == x.base) {
-                        if (e.raw_lines.isSet(e.names[x.base])) {
-                            try w.print("%v{d} = add i64 %v{d}, 0\n", .{ inst.out.?, e.names[x.base] });
-                        } else try w.print("%v{d} = call i64 @fl_take_field(i64 %v{d}, i64 {d})\n", .{ inst.out.?, e.names[x.base], x.index });
-                        pos += 1;
+                if (inst.op == .field and f.values[inst.op.field.base] != loan and !borrowed.isSet(inst.op.field.base)) {
+                    const base = inst.op.field.base;
+                    if (handover(f, b.insts[pos..], borrowed)) |run| {
+                        pos += run.len;
+                        if (e.raw_lines.isSet(e.names[base])) {
+                            // The tagged word is its own single field.
+                            try w.print("%v{d} = add i64 %v{d}, 0\n", .{ inst.out.?, e.names[base] });
+                            continue;
+                        }
+                        for (b.insts[pos - run.len ..][0..run.len]) |original| {
+                            var read = original;
+                            read.op.field.borrowed = true;
+                            try e.instruction(f, read, false, "");
+                        }
+                        try w.print("call void @fl_take_fields(i64 %v{d}, i64 {d})\n", .{ e.names[base], run.slots });
                         continue;
                     }
                 }
@@ -939,7 +966,7 @@ test "only a copied apply borrows the environment; the final call takes its capt
     const ir = text.written();
     try std.testing.expectEqual(2, std.mem.count(u8, ir, ".borrow("));
     try std.testing.expectEqual(0, std.mem.count(u8, ir, "call i64 @fl_copy("));
-    try std.testing.expectEqual(1, std.mem.count(u8, ir, "call i64 @fl_take_field("));
+    try std.testing.expectEqual(2, std.mem.count(u8, ir, "call void @fl_take_fields("));
     try std.testing.expect(std.mem.find(u8, ir, "call i64 @fl_field(") != null);
     try std.testing.expect(std.mem.find(u8, ir, "load i32, ptr %slot") != null);
     // One borrowed Pair and its two scalar projections across both calls.
