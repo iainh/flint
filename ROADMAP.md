@@ -548,11 +548,16 @@ The release requires heterogeneous groups, timeouts, races, selection, scoped ac
 - [x] Migrate [lookup.exchange](examples/lookup/src/lookup.fl) from handwritten C owner loops to two `actor.start_native_with_wake` owners with interrupt hooks. Keep the loopback driver in the example, borrow its loop and wake both request paths on conversion failure.
 - [x] Run [lookup](tests/lookup.py) on both compilers. Require `retries > 0`, `ok=9 cancelled=1 live_statements=0`, gated callback cancellation and clean shutdown after an injected driver failure. [Measure cancellation-to-finalization latency](bench/lookup.md).
 
-## 0.23.1 · Fix Windows supervision and long task blocks
+## 0.23.1 · Fix Windows supervision, long task blocks and recursive retries
 
 - [x] Keep the full child index or managed supervisor label in the [task scope](src/task_scope.c). On 64-bit Windows, a C `long` loses the upper 32 bits of the label pointer. The [restart intensity test](tests/supervisor.py) reads the label after the children stop.
 - [x] Run the [task suite](tests/tasks.py) in [Windows CI](.github/workflows/windows.yml) alongside the supervisor and channel tests. Cover checked callback returns, cancellation, actor shutdown, native owners and teardown reports in development and release builds.
 - [x] Walk long blocks in the [self-hosted task passes](compiler/src/task_await.fl) without growing the stack or scanning the same prefix repeatedly. [Compile and run](tests/bootstrap.py) 100,000 statements and a scope with 20,000 statements before `task.await`.
+- [x] Keep recursive calls in tail position when a `case` arm returns the result of a function that can suspend. The [Zig task pass](src/task_cancel.zig) now carries the checked result through empty joins, as the self-hosted compiler already did. [Retry a rejected actor call](tests/supervisor.py) 250,000 times in development and release builds.
+- [x] Let a yielding task hand its CPU permit to one that is ready to resume. Retry loops using `task.yield()` could hold every permit in the [worker pool](src/pool.c) and block a supervisor's join forever. [Park one job](tests/pool.c) while yielding jobs occupy every permit, and [retry actor calls](tests/supervisor.py) across restarts without a timed pause.
+- [x] Test [supervised restarts](tests/supervisor.py) without timed pauses. Wait for the supervisor to process a transient child's normal exit before checking that it stayed stopped. Refuse a handler at checked entry and verify that cleanup finishes before its replacement starts.
+- [x] Test [native owner](tests/tasks.py) wakes through a live reactor and verify that only shutdown calls the interrupt callback. Run the [C protocol suite](tests/native_owner.c) with one and four workers on Linux and Windows.
+- [x] Exercise Winsock readiness, rearming, partial reads and half-close in the [reactor suite](tests/reactor.c). Apply lint fixes on save in the [live VS Code check](tests/vscode.js) on both platforms.
 
 ## 0.24.0 · Integrate and validate compiler performance improvements
 
