@@ -103,6 +103,7 @@ class Commands(unittest.TestCase):
         self.front(root, 'init', str(root / 'a' / 'b' / 'inner'), '--vcs', 'none')
         self.assertEqual((root / 'a/b/inner/flint.toml').read_text(), 'name = "inner"\nversion = "0.1.0"\n')
         self.assertIn(b'flint.toml not found', self.front(root, 'check', status=1).stderr)
+        self.assertIn(b'flint.toml not found', self.front(root, 'lint', status=1).stderr)
 
     def test_arguments_and_unicode_paths(self):
         root = self.copy()
@@ -133,14 +134,39 @@ import flint/list
             self.assertTrue((build / name).is_file(), name)
         exports = subprocess.check_output(['llvm-readobj', '--coff-exports', build / 'adder.dll'], text=True)
         self.assertEqual([l.split()[-1] for l in exports.splitlines() if l.strip().startswith('Name:')], ['flint_add'])
-        (project / 'host.c').write_text('#include <stdio.h>\n#include "adder.h"\n'
-                                        'int main(void) { printf("%lld\\n", (long long)flint_add(2, 40)); return 0; }\n')
+        (project / 'host.c').write_text(r'''#include <stdio.h>
+#include "adder.h"
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        puts("ready");
+        fflush(stdout);
+        if (getchar() == EOF) return 1;
+    }
+    printf("%lld\n", (long long)flint_add(2, 40));
+    return 0;
+}
+''')
         subprocess.run(['clang', '--target=x86_64-pc-windows-msvc', '-Ibuild', 'host.c', 'build/adder.dll.lib',
                         '-o', 'build/host.exe'], cwd=project, check=True, timeout=60)
         self.assertEqual(host_output([build / 'host.exe']), b'42\n')
-        # Rebuild while a host maps the DLL: publication moves it aside.
-        with subprocess.Popen([build / 'host.exe'], cwd=build) as host:
-            self.front(project, 'build', '--lib', '--header')
+        # Wait for the loader, then keep the old image mapped across publication.
+        with subprocess.Popen([build / 'host.exe', 'wait'], cwd=build, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as host:
+            output = queue.Queue()
+            threading.Thread(target=lines, args=(host.stdout, output), daemon=True).start()
+            try:
+                self.assertEqual(output.get(timeout=30), 'ready\n')
+                api = project / 'src/api.fl'
+                api.write_text(api.read_text().replace('a + b', 'a - b'))
+                self.front(project, 'build', '--lib', '--header')
+                self.assertEqual(host_output([build / 'host.exe']), b'-38\n')
+                host.stdin.write('\n')
+                host.stdin.flush()
+                self.assertEqual(output.get(timeout=30), '42\n')
+                self.assertEqual(host.wait(timeout=30), 0)
+            finally:
+                if host.poll() is None:
+                    host.kill()
         self.front(project, 'clean')
         self.assertEqual(sorted(p.name for p in build.iterdir()), ['.lock', 'host.exe'])
 
