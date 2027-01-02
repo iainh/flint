@@ -262,11 +262,17 @@ const Body = struct {
     // P1228R1 §I.B: expose the whole concatenation to the sized copy.
     // Evaluate leaves once, left to right. A let, branch or arbitrary call
     // is a leaf: never duplicate a shared intermediate or move its effects.
+    // Join adjacent literals here, so that a long one can span lines.
     fn concatParts(b: *Body, args: []const *const m.Expr, parts: *List(V)) Error!void {
         for (args) |arg| {
             if (arg.data == .call and eq(arg.data.call.name, "concat$")) {
                 try b.concatParts(arg.data.call.args, parts);
             } else {
+                const last = if (parts.items.len != 0 and b.insts.items.len != 0) &b.insts.items[b.insts.items.len - 1] else null;
+                if (arg.data == .string) if (last) |i| if (i.op == .literal and i.out == parts.items[parts.items.len - 1]) {
+                    i.op = .{ .literal = try std.mem.concat(b.a, u8, &.{ i.op.literal, arg.data.string }) };
+                    continue;
+                };
                 const v = try b.expr(arg);
                 try b.c.unify(arg.loc, m.string, b.ty(v));
                 try parts.append(b.a, v);
@@ -277,6 +283,7 @@ const Body = struct {
         if (eq(name, "concat$")) {
             var parts: List(V) = .empty;
             try b.concatParts(args, &parts);
+            if (parts.items.len == 1) return parts.items[0];
             return b.emit(loc, m.string, .{ .call = .{ .target = .{ .builtin = .concat }, .args = parts.items } });
         }
         if (eq(name, "hash$") or eq(name, "inspect$")) {
@@ -1014,7 +1021,7 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // Every fl_<word>_ prefix that a runtime object or generated adapter
     // defines. The test below checks this list against the C sources.
     var runtime = false;
-    inline for (m.runtime_modules ++ .{ "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "dict", "exit", "external", "field", "float", "frame", "group", "host", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "sup", "take", "task", "to", "valid", "writer" }) |reserved| {
+    inline for (m.runtime_modules ++ .{ "string", "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "dict", "exit", "external", "field", "float", "frame", "group", "host", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "sup", "take", "task", "to", "valid", "writer" }) |reserved| {
         if (eq(mod, reserved)) runtime = true;
     }
     // Reserve the leading 0 for hex paths and the first underscore for the
@@ -1590,7 +1597,7 @@ test "user modules never take a runtime symbol" {
     defer arena.deinit();
     const a = arena.allocator();
     // src/int.fl defining random must not become rt.h's fl_int_random.
-    inline for (.{ "rt.h", "host.h", "pool.h", "task_failure.h", "runtime.c", "bytes.c", "bit_array.c", "string.c", "fs_posix.c", "fs_win.c", "process_posix.c", "process_win.c", "pool.c", "task_map.c", "task_scope.c", "actor.c", "actor.h", "native_owner.c", "native_owner.h", "supervisor.c", "channel.c", "channel.h", "reactor.h", "reactor.c", "timer_service.h", "timer_service.c", "task_race.c", "blocking_pool.h", "blocking_pool.c", "host.c", "pal_thread.h", "win_text.h" }) |file| {
+    inline for (.{ "rt.h", "host.h", "pool.h", "task_failure.h", "runtime.c", "bytes.c", "bit_array.c", "fs_posix.c", "fs_win.c", "process_posix.c", "process_win.c", "pool.c", "task_map.c", "task_scope.c", "actor.c", "actor.h", "native_owner.c", "native_owner.h", "supervisor.c", "channel.c", "channel.h", "reactor.h", "reactor.c", "timer_service.h", "timer_service.c", "task_race.c", "blocking_pool.h", "blocking_pool.c", "host.c", "pal_thread.h", "win_text.h" }) |file| {
         const text: Str = @embedFile(file);
         var i: usize = 0;
         while (std.mem.findPos(u8, text, i, "fl_")) |start| {

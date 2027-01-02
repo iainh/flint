@@ -543,6 +543,22 @@ pub const Pass = struct {
 // result apart. GHC 9.12.2 gives the same discount in Core/Unfold.hs.
 pub fn open(a: A, p: m.Program) !m.Program {
     const functions = try a.dupe(m.Function, p.functions);
+    // A named constant is a function without parameters. Use its value, so
+    // that reading a string constant neither calls nor releases anything.
+    for (functions) |*f| {
+        const blocks = try a.dupe(m.Block, f.blocks);
+        for (blocks) |*b| for (b.insts, 0..) |i, n| {
+            if (i.op != .call or i.op.call.target != .function) continue;
+            const body = p.functions[i.op.call.target.function].blocks;
+            if (body[0].params.len != 0 or body[0].insts.len != 1 or body[0].term != .ret) continue;
+            const value = body[0].insts[0].op;
+            if (value != .literal and value != .constant) continue;
+            const insts = try a.dupe(m.Inst, b.insts);
+            insts[n].op = value;
+            b.insts = insts;
+        };
+        f.blocks = blocks;
+    }
     var o = Open{ .a = a, .functions = functions, .sites = try a.alloc(u32, functions.len), .state = try a.alloc(Open.State, functions.len) };
     @memset(o.sites, 0);
     @memset(o.state, .new);

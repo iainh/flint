@@ -1094,7 +1094,12 @@ fn expr(env: Env, state: State, e: syntax.Expr) -> Result(Checked(core.Expr), St
     }
     syntax.Call(at, "concat$", args) -> {
       let t = core.Con("String", [])
-      call(env, at, "<>", args, Global(headers.Function("flint/string.append")), core.Fn([t, t], t), state)
+      use checked <- result.map(call(env, at, "<>", args, Global(headers.Function("flint/string.append")), core.Fn([t, t], t), state))
+      case checked {
+        // Join adjacent literals here, so that a long one can span lines.
+        Checked(core.Expr(_, _, core.Direct(_, [core.Expr(_, _, core.Text(a)), core.Expr(_, _, core.Text(b))])), next) -> Checked(core.Expr(at, t, core.Text(a <> b)), next)
+        _ -> checked
+      }
     }
     syntax.Call(at, name, args) -> case selection(env, at, name) {
       Ok(x) -> expr(env, state, syntax.Block(at, syntax.Bind(at, "0field", syntax.Inferred, x, syntax.Evaluate(at, syntax.Call(at, "0field", args), syntax.End))))

@@ -448,7 +448,12 @@ fn expr(state: State, e: core.Expr) -> #(State, core.Expr) {
     }
     core.Direct(n, args) -> {
       let #(State(_, functions, _) as next, xs) = list.map_fold(args, state, expr)
-      done(next, result.unwrap(call(functions, n, xs), core.Direct(n, xs)))
+      // A named constant is a function without parameters. Use its value.
+      let constant = case xs { [] -> dict.get(functions, n) _ -> Error(Nil) }
+      done(next, case constant {
+        Ok(core.Fun(_, [], _, core.Expr(_, _, core.Text(_) as value))) | Ok(core.Fun(_, [], _, core.Expr(_, _, core.Number(_) as value))) -> value
+        _ -> result.unwrap(call(functions, n, xs), core.Direct(n, xs))
+      })
     }
     core.Make(tag, args) -> {
       let #(next, xs) = list.map_fold(args, state, expr)

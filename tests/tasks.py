@@ -1409,7 +1409,7 @@ import flint/string
 import flint/task
 
 @native_only pub fn main() -> Nil {
-  let text = string.append("large captured value", " that must be refused")
+  let text = string.repeat("large captured value that must be refused", 1)
   case task.blocking(fn() { io.println(text) }) {
     Error(task.TaskFailure(Some(task.TaskWaitCapacityFull), [])) -> io.println("refused")
     _ -> io.println("unexpected")
