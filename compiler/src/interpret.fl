@@ -339,13 +339,8 @@ fn buffers(op: String, xs: List(Value)) -> Result(Value, Failure) {
     "to_string", [Buffer(b)] -> Ok(wrapped(bytes.to_string(b), S))
     "length", [Buffer(b)] -> Ok(I(bytes.length(b)))
     "get_or", [Buffer(b), I(i), I(n)] -> Ok(I(bytes.get_or(b, i, n)))
-    "skip_ascii_word", [Buffer(b), I(i)] -> Ok(I(bytes.skip_ascii_word(b, i)))
     "skip_ascii_line", [Buffer(b), I(i)] -> Ok(I(bytes.skip_ascii_line(b, i)))
-    "skip_spaces", [Buffer(b), I(i)] -> Ok(I(bytes.skip_spaces(b, i)))
     "slice", [Buffer(b), I(i), I(n)] -> Ok(wrapped(bytes.slice(b, i, n), Buffer))
-    "decode", [Buffer(b), I(i)] -> Ok(wrapped(bytes.decode(b, i), fn(r) {
-      case r { bytes.Rune(n, size) -> Box(0, [I(n), I(size)]) }
-    }))
     _, _ -> Error(Unsupported)
   }
 }
@@ -562,91 +557,32 @@ fn width(size: Int, flags: Int) -> Int {
   case size < 0 || size > 9223372036854775807 / unit { True -> -1 False -> size * unit }
 }
 
-fn encoded(s: String, flags: Int) -> bit_array.BitArray {
-  case flags / 512 {
-    4 -> <<s:utf16>> 5 -> <<s:utf16-little>>
-    8 -> <<s:utf32>> 9 -> <<s:utf32-little>>
-    _ -> <<s:utf8>>
-  }
-}
-
-fn segment(value: Value, rest: bit_array.BitArray) -> Value {
-  Box(0, [Box(0, [value, Bits(rest)])])
-}
-
-fn point(cp: bit_array.UtfCodepoint, rest: bit_array.BitArray) -> Value {
-  segment(Box(0, [I(bit_array.utf_codepoint_to_int(cp))]), rest)
-}
-
-fn read_bits(op: String, input: bit_array.BitArray, size: Int, flags: Int) -> Value {
-  let n = width(size, flags)
-  case op, flags / 512, input {
-    "read_int", 0, <<x:size(n), r:bits>> -> segment(I(x), r)
-    "read_int", 1, <<x:size(n)-little, r:bits>> -> segment(I(x), r)
-    "read_int", 2, <<x:size(n)-signed, r:bits>> -> segment(I(x), r)
-    "read_int", 3, <<x:size(n)-signed-little, r:bits>> -> segment(I(x), r)
-    "read_float", 0, <<x:float-size(n), r:bits>> -> segment(F(x), r)
-    "read_float", 1, <<x:float-size(n)-little, r:bits>> -> segment(F(x), r)
-    "read_codepoint", 0, <<x:utf8_codepoint, r:bits>> -> point(x, r)
-    "read_codepoint", 4, <<x:utf16_codepoint, r:bits>> -> point(x, r)
-    "read_codepoint", 5, <<x:utf16_codepoint-little, r:bits>> -> point(x, r)
-    "read_codepoint", 8, <<x:utf32_codepoint, r:bits>> -> point(x, r)
-    "read_codepoint", 9, <<x:utf32_codepoint-little, r:bits>> -> point(x, r)
-    "read_bits", _, _ if size == -1 -> case flags % 512 == 8 && bit_array.bit_size(input) % 8 != 0 {
-      True -> Box(1, [I(0)]) False -> segment(Bits(input), <<>>)
-    }
-    "read_bits", _, <<x:bits-size(n), r:bits>> -> segment(Bits(x), r)
-    _, _, _ -> Box(1, [I(0)])
-  }
-}
-
 fn bits(op: String, xs: List(Value)) -> Result(Value, Failure) {
   case op, xs {
     "empty", [] -> Ok(Bits(<<>>))
     "from_string", [S(s)] -> Ok(Bits(bit_array.from_string(s)))
     "to_string", [Bits(b)] -> Ok(wrapped(bit_array.to_string(b), S))
     "bit_size", [Bits(b)] -> Ok(I(bit_array.bit_size(b)))
-    "byte_size", [Bits(b)] -> Ok(I(bit_array.byte_size(b)))
     "inspect", [Bits(b)] -> Ok(S(bit_array.inspect(b)))
-    "slice", [Bits(b), I(i), I(n)] -> Ok(wrapped(bit_array.slice(b, i, n), Bits))
     "concat", [items] -> Ok(Bits(bit_array.concat(list.map(unpack(items, []), fn(v) { case v { Bits(b) -> b _ -> <<>> } }))))
     "starts_with", [Bits(b), Bits(prefix)] -> Ok(boolean(bit_array.starts_with(b, prefix)))
-    "push_string", [Bits(b), S(s), _, I(flags)] -> Ok(Bits(bit_array.append(b, encoded(s, flags))))
-    "push_codepoint", [Bits(b), Box(0, [I(n)]), _, I(flags)] -> case bit_array.utf_codepoint(n) {
-      Ok(cp) -> Ok(Bits(bit_array.append(b, encoded(string.from_utf_codepoints([cp]), flags))))
-      _ -> Error(Unsupported)
-    }
     "push_int", [Bits(b), I(value), I(size), I(flags)] -> {
       let n = width(size, flags)
       let part = case flags / 512 % 2 { 0 -> <<value:size(n)>> _ -> <<value:size(n)-little>> }
-      Ok(Bits(bit_array.append(b, part)))
-    }
-    "push_float", [Bits(b), F(value), I(size), I(flags)] -> {
-      let n = width(size, flags)
-      let part = case flags / 512 % 2 { 0 -> <<value:float-size(n)>> _ -> <<value:float-size(n)-little>> }
       Ok(Bits(bit_array.append(b, part)))
     }
     "push_bits", [Bits(b), Bits(value), I(size), I(flags)] -> case size {
       -1 -> Ok(Bits(bit_array.append(b, value)))
       _ -> Ok(Bits(<<b:bits, value:bits-size(width(size, flags))>>))
     }
-    "tail_at", [Bits(b), I(i)] -> case b { <<_:size(i), r:bits>> -> Ok(Bits(r)) _ -> Error(Unsupported) }
-    "int_at", [Bits(b), I(i), I(n), I(flags)] -> case b {
-      <<_:size(i), rest:bits>> -> case read_bits("read_int", rest, n, flags / 512 * 512 + 1) {
-        Box(0, [Box(0, [value, _])]) -> Ok(value)
-        _ -> Error(Unsupported)
-      }
-      _ -> Error(Unsupported)
+    "part", [Bits(b), I(i), I(n)] -> case b { <<_:bits-size(i), x:bits-size(n), _:bits>> -> Ok(Bits(x)) _ -> Error(Unsupported) }
+    "int_at", [Bits(b), I(i), I(n), I(flags)] -> case flags / 512, b {
+      0, <<_:bits-size(i), x:size(n), _:bits>> | 1, <<_:bits-size(i), x:size(n)-little, _:bits>>
+      | 2, <<_:bits-size(i), x:size(n)-signed, _:bits>> | 3, <<_:bits-size(i), x:size(n)-signed-little, _:bits>> -> Ok(I(x))
+      _, _ -> Error(Unsupported)
     }
-    "read_string", [Bits(b), S(s), I(flags)] -> {
-      let prefix = encoded(s, flags)
-      let n = bit_array.bit_size(prefix)
-      case b {
-        <<x:bits-size(n), rest:bits>> if x == prefix -> Ok(Box(0, [Bits(rest)]))
-        _ -> Ok(Box(1, [I(0)]))
-      }
-    }
-    "read_" <> _, [Bits(b), I(size), I(flags)] -> Ok(read_bits(op, b, size, flags))
+    "float_to_bits", [F(x)] -> case <<x:float>> { <<n:64-signed>> -> Ok(I(n)) _ -> Error(Unsupported) }
+    "float_from_bits", [I(n)] -> case <<n:64>> { <<x:float>> -> Ok(F(x)) _ -> Error(Unsupported) }
     _, _ -> Error(Unsupported)
   }
 }

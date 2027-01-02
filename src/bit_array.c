@@ -2,15 +2,11 @@
 #include <string.h>
 
 // The two front ends encode the unit in the low nine bits (1..256).
-enum { LITTLE = 512, SIGNED = 1024, UTF16 = 2048, UTF32 = 4096 };
+enum { LITTLE = 512, SIGNED = 1024 };
 
 static Word width(Word size, Word flags) {
     Word unit = flags & 511;
     return unit && unit <= 256 && size >= 0 && size <= INT64_MAX / unit ? size * unit : -1;
-}
-
-static Word view(Word input, Word offset, Word len) {
-    return fl_make3(0, 1, fl_field(input, 0), fl_field_borrow(input, 1) + offset, len);
 }
 
 static Word invalid(Word input) {
@@ -19,12 +15,6 @@ static Word invalid(Word input) {
 }
 
 static Word ok(Word value) { return fl_make1(0, 1, value); }
-
-static Word matched(Word input, Word n, Word value, int managed) {
-    Word tail = view(input, n, fl_bits(input).len - n);
-    fl_drop(input);
-    return ok(fl_make2(0, 2 | managed, value, tail));
-}
 
 Word fl_bit_array_from_string(Word text) {
     Word len = fl_length(text);
@@ -36,20 +26,6 @@ Word fl_bit_array_bit_size(Word bits) {
     Word len = fl_field_borrow(bits, 2);
     fl_drop(bits);
     return len;
-}
-
-Word fl_bit_array_byte_size(Word bits) {
-    Word n = fl_bit_array_bit_size(bits);
-    return n / 8 + (n % 8 != 0);
-}
-
-Word fl_bit_array_slice(Word bits, Word position, Word length) {
-    Word bytes = fl_bits(bits).len / 8;
-    if (position < 0 || position > bytes || length < -position || length > bytes - position) return invalid(bits);
-    if (length < 0) { position += length; length = -length; }
-    Word part = view(bits, position * 8, length * 8);
-    fl_drop(bits);
-    return ok(part);
 }
 
 Word fl_bit_array_starts_with(Word bits, Word prefix) {
@@ -173,13 +149,6 @@ Word fl_bit_array_push_bits(Word acc, Word value, Word size, Word flags) {
     return appended(&buf, len);
 }
 
-Word fl_bit_array_read_bits(Word input, Word size, Word flags) {
-    Word len = fl_bits(input).len;
-    Word n = size == -1 ? len : width(size, flags);
-    if (n < 0 || n > len || (size == -1 && (flags & 511) == 8 && n % 8)) return invalid(input);
-    return matched(input, n, view(input, 0, n), 1);
-}
-
 // Gustafsson & Sagonas, Native code compilation of Erlang's bit syntax
 // (2002), §6.2. A byte boundary need not be a machine-word boundary:
 // fixed-size memcpy permits either and never touches a neighbouring byte.
@@ -245,10 +214,8 @@ Word fl_bit_array_push_int(Word acc, Word value, Word size, Word flags) {
     return appended(&buf, len);
 }
 
-// Gustafsson, Programming Efficiently with Binaries and Bit Strings (2007),
-// §5.2: keep the match position instead of constructing intermediate views.
-// The compiler guards the complete fixed prefix first. Defend the memory
-// boundary here too: a bad internal call must never read beyond a slice.
+// Both readers defend the memory boundary: a bad internal call must never
+// read beyond a slice.
 Word fl_bit_array_int_at(Word input, Word offset, Word n, Word flags) {
     FlBits b = fl_bits(input);
     if (offset < 0 || n <= 0 || n > 64 || offset > b.len - n)
@@ -260,191 +227,13 @@ Word fl_bit_array_int_at(Word input, Word offset, Word n, Word flags) {
     return value;
 }
 
-Word fl_bit_array_tail_at(Word input, Word offset) {
-    Word len = fl_field_borrow(input, 2);
-    if (offset < 0 || offset > len) fl_trap("bit_array", 0, 0, "invalid fixed tail");
-    Word tail = offset == len ? fl_bit_array_empty() : view(input, offset, len - offset);
+Word fl_bit_array_part(Word input, Word offset, Word length) {
+    Word size = fl_field_borrow(input, 2);
+    if (offset < 0 || length < 0 || offset > size || length > size - offset) fl_trap("bit_array", 0, 0, "invalid view");
+    Word part = length ? fl_make3(0, 1, fl_field(input, 0), fl_field_borrow(input, 1) + offset, length) : fl_bit_array_empty();
     fl_drop(input);
-    return tail;
+    return part;
 }
 
-Word fl_bit_array_read_int(Word input, Word size, Word flags) {
-    FlBits b = fl_bits(input);
-    Word n = width(size, flags);
-    if (n < 0 || n > b.len) return invalid(input);
-    return matched(input, n, number(b, n, flags), 0);
-}
-
-// IEEE 754 binary16 conversions in integer arithmetic. _Float16 casts call
-// compiler-rt helpers (__truncdfhf2, __extendhfsf2) that MSVC links lack.
-// Round once, to nearest even, directly from double as a cast does.
-static uint16_t half_from_double(double d) {
-    uint64_t x;
-    memcpy(&x, &d, sizeof x);
-    uint16_t sign = (uint16_t)(x >> 48) & 0x8000;
-    int exp = (int)(x >> 52) & 0x7ff;
-    uint64_t mant = x & ((UINT64_C(1) << 52) - 1);
-    if (exp == 0x7ff) return sign | 0x7c00 | (mant ? 0x200 | (uint16_t)(mant >> 42) : 0);
-    int e = exp - 1023 + 15;
-    if (e >= 31) return sign | 0x7c00;
-    uint64_t m = mant | (exp ? UINT64_C(1) << 52 : 0);
-    int shift = e > 0 ? 42 : 43 - e; // subnormal halves count units of 2^-24
-    if (shift > 53) return sign;     // below half the smallest subnormal
-    uint64_t q = m >> shift, rest = m & ((UINT64_C(1) << shift) - 1), tie = UINT64_C(1) << (shift - 1);
-    if (rest > tie || (rest == tie && (q & 1))) q++;
-    // A rounding carry moves into the exponent, up to infinity.
-    return sign | (uint16_t)(e > 0 ? ((uint64_t)(e - 1) << 10) + q : q);
-}
-
-static double double_from_half(uint16_t h) {
-    uint64_t sign = (uint64_t)(h & 0x8000) << 48, mant = h & 0x3ff, x;
-    int exp = (h >> 10) & 0x1f;
-    if (exp == 0) {
-        double d = (double)mant * 0x1p-24;
-        return sign ? -d : d;
-    }
-    if (exp == 31) x = sign | UINT64_C(0x7ff) << 52 | mant << 42 | (mant ? UINT64_C(1) << 51 : 0);
-    else x = sign | (uint64_t)(exp - 15 + 1023) << 52 | mant << 42;
-    double d;
-    memcpy(&d, &x, sizeof d);
-    return d;
-}
-
-Word fl_bit_array_push_float(Word acc, Word value, Word size, Word flags) {
-    double d;
-    memcpy(&d, &value, sizeof d);
-    switch (width(size, flags)) {
-    case 16: { uint16_t h = half_from_double(d); memcpy(&value, &h, sizeof h); break; }
-    case 32: { float f = (float)d; memcpy(&value, &f, sizeof f); break; }
-    case 64: break;
-    default: fl_trap("bit_array", 0, 0, "invalid float size");
-    }
-    return fl_bit_array_push_int(acc, value, size, flags);
-}
-
-Word fl_bit_array_read_float(Word input, Word size, Word flags) {
-    FlBits b = fl_bits(input);
-    Word n = width(size, flags);
-    if ((n != 16 && n != 32 && n != 64) || n > b.len) return invalid(input);
-    Word value = number(b, n, flags);
-    double d;
-    if (n == 16) { uint16_t h; memcpy(&h, &value, sizeof h); d = double_from_half(h); }
-    else if (n == 32) { float f; memcpy(&f, &value, sizeof f); d = f; }
-    else memcpy(&d, &value, sizeof d);
-    memcpy(&value, &d, sizeof d);
-    return matched(input, n, value, 0);
-}
-
-// Decode exactly one scalar. Bytes after it belong to the next pattern.
-static int decode(FlBits b, Word flags, Word *scalar) {
-    Word cp;
-    int n;
-    if (flags & UTF32) {
-        if (b.len < 32) return 0;
-        n = 32;
-        cp = number(b, n, flags & LITTLE);
-    } else if (flags & UTF16) {
-        if (b.len < 16) return 0;
-        n = 16;
-        cp = number(b, n, flags & LITTLE);
-        if (cp >= 0xd800 && cp <= 0xdbff) {
-            if (b.len < 32) return 0;
-            b.start += 16;
-            Word low = number(b, 16, flags & LITTLE);
-            if (low < 0xdc00 || low > 0xdfff) return 0;
-            cp = 0x10000 + (cp - 0xd800) * 1024 + low - 0xdc00;
-            n = 32;
-        }
-    } else {
-        if (b.len < 8) return 0;
-        unsigned char bytes[4];
-        unsigned lead = bytes[0] = fl_chunk(b, 0, 8);
-        int count = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
-        n = count * 8;
-        if (b.len < n) return 0;
-        for (int i = 1; i < count; i++) bytes[i] = fl_chunk(b, 8 * i, 8);
-        if (!fl_valid_utf8(bytes, count)) return 0;
-        cp = count == 1 ? lead : lead & (0x7f >> count);
-        for (int i = 1; i < count; i++) cp = (cp << 6) | (bytes[i] & 63);
-    }
-    if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return 0;
-    *scalar = cp;
-    return n;
-}
-
-static int encode(unsigned char *out, Word cp, Word flags) {
-    if (flags & UTF32) {
-        write_number(out, 0, cp, 32, flags);
-        return 4;
-    }
-    if (flags & UTF16) {
-        if (cp < 0x10000) {
-            write_number(out, 0, cp, 16, flags);
-            return 2;
-        }
-        cp -= 0x10000;
-        write_number(out, 0, 0xd800 + (cp >> 10), 16, flags);
-        write_number(out, 16, 0xdc00 + (cp & 1023), 16, flags);
-        return 4;
-    }
-    int count = cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4;
-    for (int i = count - 1; i; i--) {
-        out[i] = 0x80 | (cp & 63);
-        cp >>= 6;
-    }
-    out[0] = cp | (count == 1 ? 0 : count == 2 ? 0xc0 : count == 3 ? 0xe0 : 0xf0);
-    return count;
-}
-
-static Word encoded_text(Word text, Word flags) {
-    if (!(flags & (UTF16 | UTF32))) return fl_bit_array_from_string(text);
-    Word len = fl_length(text);
-    if (len > INT64_MAX / 32) fl_trap("bit_array", 0, 0, "input too large");
-    FlBits src = {(const unsigned char *)fl_bytes(text), 0, len * 8};
-    FlBuffer buf = allocate_bits(len * 32);
-    buf.len = 0;
-    while (src.len) {
-        Word cp;
-        int n = decode(src, 0, &cp);
-        if (!n) fl_trap("bit_array", 0, 0, "invalid UTF-8 string");
-        buf.len += encode((unsigned char *)buf.data + buf.len, cp, flags);
-        src.start += n;
-        src.len -= n;
-    }
-    fl_drop(text);
-    return finish(&buf, buf.len * 8);
-}
-
-Word fl_bit_array_push_string(Word acc, Word text, Word size, Word flags) {
-    (void)size;
-    return fl_bit_array_push_bits(acc, encoded_text(text, flags), -1, 1);
-}
-
-Word fl_bit_array_push_codepoint(Word acc, Word value, Word size, Word flags) {
-    (void)size;
-    unsigned char bytes[4];
-    int n = encode(bytes, fl_take_field(value, 0), flags);
-    Word pos = fl_bits(acc).len, len;
-    FlBuffer buf = extend(acc, 8 * n, &len);
-    copy_bits((unsigned char *)buf.data, pos, (FlBits){bytes, 0, 8 * n});
-    return appended(&buf, len);
-}
-
-Word fl_bit_array_read_codepoint(Word input, Word size, Word flags) {
-    (void)size;
-    Word cp;
-    int n = decode(fl_bits(input), flags, &cp);
-    if (!n) return invalid(input);
-    return matched(input, n, fl_make1(0, 0, cp), 1);
-}
-
-Word fl_bit_array_read_string(Word input, Word text, Word flags) {
-    Word prefix = encoded_text(text, flags);
-    FlBits b = fl_bits(input), p = fl_bits(prefix);
-    int match = fl_bits_prefix(b, p);
-    fl_drop(prefix);
-    if (!match) return invalid(input);
-    Word tail = view(input, p.len, b.len - p.len);
-    fl_drop(input);
-    return ok(tail);
-}
+Word fl_bit_array_float_to_bits(Word x) { return x; }
+Word fl_bit_array_float_from_bits(Word x) { return x; }

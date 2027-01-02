@@ -14,13 +14,6 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def checksum(values):
-    result = 0
-    for value in values:
-        result = (result * 31 + value) & 0xffffffffffffffff
-    return result
-
-
 def summarize(path):
     groups = {}
     with path.open() as stream:
@@ -49,8 +42,8 @@ def main():
     if args.samples < 1:
         parser.error('samples must be positive')
 
-    # Distinct identifiers and constants, with 2-, 3- and 4-byte scalars in
-    # comments (RFC 3629 §3). Python supplies independent byte and rune walks.
+    # Distinct identifiers and constants, with 2-, 3- and 4-byte characters in
+    # comments (RFC 3629 §3).
     functions = range(32768)
     text = ''.join(f'// café → 🌲\nfn add_{i}(x: Int) -> Int {{ x + {i} }}\n' for i in functions)
     source = text.encode()
@@ -58,9 +51,9 @@ def main():
     # fl_concat copies both arguments (runtime.c). Cap its quadratic work
     # and compare the writer on exactly that prefix as well as the full file.
     prefix = b''.join(code[:2048])
-    runs = [('decode', source, len(text)), ('hash', source, 1),
+    runs = [('hash', source, 1),
             ('writer', b''.join(code), len(code)), ('writer', prefix, 2048), ('concat', prefix, 2048)]
-    expected = {'decode': checksum(map(ord, text))}
+    expected = {}
     rng = random.Random(13)
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / 'stdlib'

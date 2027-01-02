@@ -12,6 +12,8 @@
 //// assert bytes.to_string(data) == Ok("Aé")
 //// ```
 
+import flint/unicode
+
 /// An immutable buffer of raw octets (0 through 255).
 ///
 /// Only `to_string` requires valid UTF-8; all other operations treat the
@@ -152,7 +154,13 @@ pub fn get_or(bytes: Bytes, index: Int, fallback: Int) -> Int {}
 /// assert bytes.skip_ascii_word(data, 6) == 6
 /// ```
 @no_suspend
-pub fn skip_ascii_word(bytes: Bytes, start: Int) -> Int {}
+pub fn skip_ascii_word(bytes: Bytes, start: Int) -> Int {
+  let c = get_or(bytes, start, -1)
+  case c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 {
+    True -> skip_ascii_word(bytes, start + 1)
+    False -> start
+  }
+}
 
 /// Advances past printable and control ASCII bytes up to, but not including,
 /// LF (`\n`), starting at `start`.
@@ -182,7 +190,9 @@ pub fn skip_ascii_line(bytes: Bytes, start: Int) -> Int {}
 /// assert bytes.skip_spaces(data, 0) == 3
 /// ```
 @no_suspend
-pub fn skip_spaces(bytes: Bytes, start: Int) -> Int {}
+pub fn skip_spaces(bytes: Bytes, start: Int) -> Int {
+  case get_or(bytes, start, -1) { 32 -> skip_spaces(bytes, start + 1) _ -> start }
+}
 
 /// Returns a slice of `length` bytes starting at `start`, or `Error(Nil)` if
 /// the range is negative or extends past the end of `bytes`.
@@ -222,7 +232,18 @@ pub fn slice(bytes: Bytes, start: Int, length: Int) -> Result(Bytes, Nil) {}
 /// assert bytes.decode(data, 2) == Error(Nil)
 /// ```
 @no_suspend
-pub fn decode(bytes: Bytes, offset: Int) -> Result(Rune, Nil) {}
+pub fn decode(bytes: Bytes, offset: Int) -> Result(Rune, Nil) {
+  case offset >= 0 && offset < length(bytes) {
+    False -> Error(Nil)
+    True -> {
+      let at = fn(i) { get_or(bytes, offset + i, -1) }
+      case unicode.decode(at(0), at(1), at(2), at(3)) {
+        -1 -> Error(Nil)
+        c -> Ok(Rune(c, offset + unicode.width(c)))
+      }
+    }
+  }
+}
 
 /// Builds a `Bytes` buffer from a list of byte values (`0` through `255`).
 ///

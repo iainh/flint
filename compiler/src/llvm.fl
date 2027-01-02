@@ -835,21 +835,12 @@ fn parts(e: core.Expr, rest: List(core.Expr)) -> List(core.Expr) {
 
 // rt.h: length follows the three header words. Unsigned bounds tests
 // exclude negative offsets too, before any byte is loaded.
-fn byte_worker(scan: Bool) -> String {
-  let layout = "%p = inttoptr i64 %s to ptr\n%lp = getelementptr i64, ptr %p, i64 3\n%len = load i64, ptr %lp, !range !2, !noundef !1, !tbaa !7\n%data = getelementptr i64, ptr %p, i64 4\n"
-  let read = "%addr = getelementptr i8, ptr %data, i64 %i\n%b = load i8, ptr %addr, !noundef !1, !tbaa !7\n"
-  case scan {
-    False -> join(["define internal i64 @fl_bytes_get_or.inline(i64 %s, i64 %i, i64 %fallback) alwaysinline {\n", layout,
-      "%ok = icmp ult i64 %i, %len\nbr i1 %ok, label %get, label %miss, !prof !8\nget:\n", read,
-      "%value = zext i8 %b to i64\nret i64 %value\nmiss:\nret i64 %fallback\n}"])
-    True -> join(["define internal i64 @fl_bytes_skip_ascii_word.inline(i64 %s, i64 %start) alwaysinline {\nentry:\n", layout,
-      "br label %loop\nloop:\n%i = phi i64 [ %start, %entry ], [ %next, %test ]\n",
-      "%ok = icmp ult i64 %i, %len\nbr i1 %ok, label %test, label %exit, !prof !8\ntest:\n", read,
-      "%lower = or i8 %b, 32\n%a = sub i8 %lower, 97\n%letter = icmp ult i8 %a, 26\n",
-      "%d = sub i8 %b, 48\n%digit = icmp ult i8 %d, 10\n%underscore = icmp eq i8 %b, 95\n",
-      "%alnum = or i1 %letter, %digit\n%word = or i1 %alnum, %underscore\n%next = add i64 %i, 1\n",
-      "br i1 %word, label %loop, label %exit\nexit:\nret i64 %i\n}"])
-  }
+fn byte_reader() -> String {
+  join(["define internal i64 @fl_bytes_get_or.inline(i64 %s, i64 %i, i64 %fallback) alwaysinline {\n",
+    "%p = inttoptr i64 %s to ptr\n%lp = getelementptr i64, ptr %p, i64 3\n%len = load i64, ptr %lp, !range !2, !noundef !1, !tbaa !7\n%data = getelementptr i64, ptr %p, i64 4\n",
+    "%ok = icmp ult i64 %i, %len\nbr i1 %ok, label %get, label %miss, !prof !8\nget:\n",
+    "%addr = getelementptr i8, ptr %data, i64 %i\n%b = load i8, ptr %addr, !noundef !1, !tbaa !7\n",
+    "%value = zext i8 %b to i64\nret i64 %value\nmiss:\nret i64 %fallback\n}"])
 }
 
 // records.access lowers a field to a match. Only bypass a single flat,
@@ -980,16 +971,12 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         Value(drop_owned(end, owned, x), len)
       }
       core.Direct("flint/bytes.get_or" as name, [a, ..rest])
-      | core.Direct("flint/bytes.skip_ascii_word" as name, [a, ..rest])
       | core.Direct("flint/bytes.skip_ascii_line" as name, [a, ..rest])
-      | core.Direct("flint/bytes.skip_spaces" as name, [a, ..rest])
       | core.Direct("flint/string.cut" as name, [a, ..rest]) -> {
         let #(id, definition) = case name {
-          "flint/bytes.get_or" -> #("@fl_bytes_get_or.inline", byte_worker(False))
-          "flint/bytes.skip_ascii_word" -> #("@fl_bytes_skip_ascii_word.inline", byte_worker(True))
-          "flint/bytes.skip_ascii_line" -> #("@fl_bytes_skip_ascii_line_borrow", "declare i64 @fl_bytes_skip_ascii_line_borrow(i64, i64)")
+          "flint/bytes.get_or" -> #("@fl_bytes_get_or.inline", byte_reader())
           "flint/string.cut" -> #("@fl_string_cut_borrow", "declare i64 @fl_string_cut_borrow(i64, i64, i64)")
-          _ -> #("@fl_bytes_skip_spaces_borrow", "declare i64 @fl_bytes_skip_spaces_borrow(i64, i64)")
+          _ -> #("@fl_bytes_skip_ascii_line_borrow", "declare i64 @fl_bytes_skip_ascii_line_borrow(i64, i64)")
         }
         let #(Value(out, bytes), owned) = on_loan(g, s, a, rest)
         let Args(next, vs) = arguments(out, s, rest)

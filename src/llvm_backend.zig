@@ -259,48 +259,19 @@ const Emitter = struct {
         }
         for (e.imports.keys(), e.imports.values()) |name, arity| {
             // bytes.c: the unsigned comparison also rejects negative indices.
-            // Neither reader loads even a single byte past the logical end.
-            const scan = std.mem.eql(u8, name, "fl_bytes_skip_ascii_word.inline");
-            if (scan or std.mem.eql(u8, name, "fl_bytes_get_or.inline")) {
-                try w.print(
-                    \\define internal noundef i64 @{s}(i64 %s, {s}) alwaysinline readonly nounwind willreturn {{
-                    \\entry:
+            // Never load even a single byte past the logical end.
+            if (std.mem.eql(u8, name, "fl_bytes_get_or.inline")) {
+                try w.writeAll(
+                    \\define internal noundef i64 @fl_bytes_get_or.inline(i64 %s, i64 %i, i64 %fallback) alwaysinline readonly nounwind willreturn {
                     \\  %p = inttoptr i64 %s to ptr
                     \\  %lp = getelementptr i64, ptr %p, i64 3
                     \\  %len = load i64, ptr %lp, !range !5, !noundef !10, !tbaa !4
                     \\  %data = getelementptr i64, ptr %p, i64 4
-                    \\
-                , .{ name, if (scan) "i64 %start" else "i64 %i, i64 %fallback" });
-                if (scan) try w.writeAll(
-                    \\  br label %loop
-                    \\loop:
-                    \\  %i = phi i64 [ %start, %entry ], [ %next, %get ]
-                    \\
-                );
-                try w.writeAll(
                     \\  %ok = icmp ult i64 %i, %len
                     \\  br i1 %ok, label %get, label %exit, !prof !8
                     \\get:
                     \\  %addr = getelementptr i8, ptr %data, i64 %i
                     \\  %b = load i8, ptr %addr, !noundef !10, !tbaa !4
-                    \\
-                );
-                if (scan) try w.writeAll(
-                    \\  %lower = or i8 %b, 32
-                    \\  %a = sub i8 %lower, 97
-                    \\  %letter = icmp ult i8 %a, 26
-                    \\  %d = sub i8 %b, 48
-                    \\  %digit = icmp ult i8 %d, 10
-                    \\  %underscore = icmp eq i8 %b, 95
-                    \\  %alnum = or i1 %letter, %digit
-                    \\  %word = or i1 %alnum, %underscore
-                    \\  %next = add i64 %i, 1
-                    \\  br i1 %word, label %loop, label %exit, !prof !8
-                    \\exit:
-                    \\  ret i64 %i
-                    \\}
-                    \\
-                ) else try w.writeAll(
                     \\  %byte = zext i8 %b to i64
                     \\  ret i64 %byte
                     \\exit:
@@ -786,9 +757,8 @@ const Emitter = struct {
                     .foreign => |s| blk: {
                         if (std.meta.stringToEnum(Direct, s)) |op| return e.direct(op, v, c.args);
                         // ThinLTO can promote internal symbols. Keep the inline
-                        // workers distinct from their runtime counterparts.
+                        // worker distinct from its runtime counterpart.
                         if (std.mem.eql(u8, s, "fl_bytes_get_or_borrow")) break :blk "fl_bytes_get_or.inline";
-                        if (std.mem.eql(u8, s, "fl_bytes_skip_ascii_word_borrow")) break :blk "fl_bytes_skip_ascii_word.inline";
                         if (!e.shared_tests.isSet(v)) break :blk s;
                         break :blk if (std.mem.eql(u8, s, "fl_prefix_borrow")) "fl_prefix_borrow.match" else "fl_str_eq_borrow.match";
                     },

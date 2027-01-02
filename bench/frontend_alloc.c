@@ -60,7 +60,6 @@ WRAP(fl_bytes_slice, (Word b, Word i, Word n), (b, i, n))
 WRAP(fl_bytes_slice_utf8_or_empty, (Word b, Word i, Word n), (b, i, n))
 WRAP(fl_field_borrow, (Word box, Word i), (box, i))
 WRAP(fl_str_eq_borrow, (Word a, Word b), (a, b))
-WRAP(fl_bytes_decode, (Word b, Word i), (b, i))
 WRAP(fl_copy, (Word owner), (owner))
 WRAP(fl_str_eq, (Word a, Word b), (a, b))
 
@@ -94,7 +93,6 @@ Word __wrap_fl_entry(void) {
     REPORT(fl_bytes_slice_utf8_or_empty);
     REPORT(fl_field_borrow);
     REPORT(fl_str_eq_borrow);
-    REPORT(fl_bytes_decode);
     REPORT(fl_copy);
     REPORT(fl_drop);
     REPORT(fl_str_eq);

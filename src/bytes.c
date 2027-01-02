@@ -185,23 +185,6 @@ Word fl_bytes_get_or(Word bytes, Word index, Word fallback) {
     return value;
 }
 
-Word fl_bytes_skip_ascii_word_borrow(Word bytes, Word start) {
-    const unsigned char *p = (const unsigned char *)fl_bytes(bytes);
-    Word len = fl_length(bytes);
-    while (start >= 0 && start < len) {
-        unsigned c = p[start];
-        if ((c | 32) - 'a' >= 26 && c - '0' >= 10 && c != '_') break;
-        start++;
-    }
-    return start;
-}
-
-Word fl_bytes_skip_ascii_word(Word bytes, Word start) {
-    Word end = fl_bytes_skip_ascii_word_borrow(bytes, start);
-    fl_drop(bytes);
-    return end;
-}
-
 Word fl_bytes_skip_ascii_line_borrow(Word bytes, Word start) {
     const unsigned char *p = (const unsigned char *)fl_bytes(bytes);
     Word len = fl_length(bytes);
@@ -234,19 +217,6 @@ Word fl_bytes_skip_ascii_line(Word bytes, Word start) {
     return end;
 }
 
-Word fl_bytes_skip_spaces_borrow(Word bytes, Word start) {
-    const char *p = fl_bytes(bytes);
-    Word len = fl_length(bytes);
-    while (start >= 0 && start < len && p[start] == ' ') start++;
-    return start;
-}
-
-Word fl_bytes_skip_spaces(Word bytes, Word start) {
-    Word end = fl_bytes_skip_spaces_borrow(bytes, start);
-    fl_drop(bytes);
-    return end;
-}
-
 static const char *slice_data(Word bytes, Word start, Word length) {
     Word len = fl_length(bytes);
     if (start < 0 || start > len || length < 0 || length > len - start)
@@ -270,20 +240,6 @@ Word fl_bytes_slice_utf8_or_empty(Word bytes, Word start, Word length) {
         ? fl_literal(data, length) : fl_literal("", 0);
     fl_drop(bytes);
     return text;
-}
-
-Word fl_bytes_decode(Word bytes, Word offset) {
-    Word len = fl_length(bytes);
-    if (offset < 0 || offset >= len) return invalid(bytes);
-    const unsigned char *p = (const unsigned char *)fl_bytes(bytes) + offset;
-    // RFC 3629 §§3–4: validate just the candidate sequence before extracting
-    // its payload bits. The runtime rejects illegal leads and non-scalars.
-    Word width = p[0] < 0x80 ? 1 : p[0] < 0xe0 ? 2 : p[0] < 0xf0 ? 3 : 4;
-    if (width > len - offset || !fl_valid_utf8(p, width)) return invalid(bytes);
-    Word scalar = width == 1 ? p[0] : p[0] & (0x7f >> width);
-    for (Word i = 1; i < width; i++) scalar = (scalar << 6) | (p[i] & 0x3f);
-    fl_drop(bytes);
-    return ok_owned(fl_make(0, 2, 0, (Word[]){scalar, offset + width}));
 }
 
 Word fl_bytes_from_list(Word items) {

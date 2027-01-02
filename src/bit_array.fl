@@ -16,8 +16,11 @@
 //// assert bit_array.base16_decode("466C696E74") == Ok(bits)
 //// ```
 
+import flint/bytes
+import flint/int
 import flint/list
 import flint/order
+import flint/unicode
 import flint/writer
 
 /// An immutable bit-addressed binary sequence, also constructible with
@@ -57,7 +60,10 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.byte_size(<<1:1>>) == 1
 /// assert bit_array.byte_size(<<>>) == 0
 /// ```
-@no_suspend pub fn byte_size(x: BitArray) -> Int {}
+@no_suspend pub fn byte_size(x: BitArray) -> Int { whole_bytes(bit_size(x)) }
+
+// Adding 7 first could overflow.
+@no_suspend fn whole_bytes(bits: Int) -> Int { case bits % 8 { 0 -> bits / 8 _ -> bits / 8 + 1 } }
 
 /// Extracts a byte-aligned slice of `length` bytes starting at byte offset
 /// `position`, sharing the underlying buffer.
@@ -72,7 +78,16 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.slice(from: <<1, 2, 3, 4>>, at: 1, take: 2) == Ok(<<2, 3>>)
 /// assert bit_array.slice(from: <<1, 2, 3>>, at: 0, take: 5) == Error(Nil)
 /// ```
-@no_suspend pub fn slice(from data: BitArray, at position: Int, take length: Int) -> Result(BitArray, Nil) {}
+@no_suspend pub fn slice(from data: BitArray, at position: Int, take length: Int) -> Result(BitArray, Nil) {
+  let size = bit_size(data) / 8
+  case position >= 0 && position <= size && length >= -position && length <= size - position {
+    False -> Error(Nil)
+    True -> Ok(case length < 0 {
+      True -> part(data, { position + length } * 8, length * -8)
+      False -> part(data, position * 8, length * 8)
+    })
+  }
+}
 
 /// Validates `bits` as whole-byte UTF-8 and returns it as a `String`, or
 /// `Error(Nil)` if it has trailing bits or invalid UTF-8.
@@ -449,20 +464,201 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
   }
 }
 
-// Segment operations used by both compilers. Reads return a shared view of
-// the unconsumed input; a short or malformed segment fails the pattern.
+// Segment operations used by both compilers. Flags hold the unit in the low
+// nine bits, then 512 for little endian, 1024 for signed, 2048 for UTF-16 and
+// 4096 for UTF-32. Reads return a shared view of the unconsumed input; a short
+// or malformed segment fails the pattern.
 @no_suspend fn empty() -> BitArray {}
 @no_suspend fn explicit_size(n: Int) -> Int { case n < 0 { True -> -2 False -> n } }
 @no_suspend fn push_int(acc: BitArray, value: Int, size: Int, flags: Int) -> BitArray {}
-@no_suspend fn push_float(acc: BitArray, value: Float, size: Int, flags: Int) -> BitArray {}
 @no_suspend fn push_bits(acc: BitArray, value: BitArray, size: Int, flags: Int) -> BitArray {}
-@no_suspend fn push_string(acc: BitArray, value: String, size: Int, flags: Int) -> BitArray {}
-@no_suspend fn push_codepoint(acc: BitArray, value: UtfCodepoint, size: Int, flags: Int) -> BitArray {}
-// Callers must check the available length. Offsets and widths are in bits.
+
+// A view of length bits. Callers must check that they exist.
+@no_suspend fn part(input: BitArray, offset: Int, length: Int) -> BitArray {}
+
+// As for part, offset and width are in bits. A width has 1 to 64 of them.
+// Gustafsson, Programming Efficiently with Binaries and Bit Strings (2007),
+// §5.2: keep the match position instead of constructing intermediate views.
 @no_suspend fn int_at(input: BitArray, offset: Int, width: Int, flags: Int) -> Int {}
-@no_suspend fn tail_at(input: BitArray, offset: Int) -> BitArray {}
-@no_suspend fn read_int(input: BitArray, size: Int, flags: Int) -> Result(#(Int, BitArray), Nil) {}
-@no_suspend fn read_float(input: BitArray, size: Int, flags: Int) -> Result(#(Float, BitArray), Nil) {}
-@no_suspend fn read_bits(input: BitArray, size: Int, flags: Int) -> Result(#(BitArray, BitArray), Nil) {}
-@no_suspend fn read_codepoint(input: BitArray, size: Int, flags: Int) -> Result(#(UtfCodepoint, BitArray), Nil) {}
-@no_suspend fn read_string(input: BitArray, literal: String, flags: Int) -> Result(BitArray, Nil) {}
+
+// The bits of an IEEE 754 binary64 number.
+@no_suspend fn float_to_bits(x: Float) -> Int {}
+@no_suspend fn float_from_bits(x: Int) -> Float {}
+
+@no_suspend fn tail_at(input: BitArray, offset: Int) -> BitArray { part(input, offset, bit_size(input) - offset) }
+
+// The width of a segment in bits, or -1 if it can't fit in any input.
+@no_suspend fn bit_width(size: Int, flags: Int) -> Int {
+  let unit = flags % 512
+  case size >= 0 && size <= 9223372036854775807 / unit { True -> size * unit False -> -1 }
+}
+
+@no_suspend fn read_bits(input: BitArray, size: Int, flags: Int) -> Result(#(BitArray, BitArray), Nil) {
+  let length = bit_size(input)
+  let n = case size { -1 -> length _ -> bit_width(size, flags) }
+  case n < 0 || n > length || size == -1 && flags % 512 == 8 && n % 8 != 0 {
+    True -> Error(Nil)
+    False -> Ok(#(part(input, 0, n), tail_at(input, n)))
+  }
+}
+
+@no_suspend fn read_int(input: BitArray, size: Int, flags: Int) -> Result(#(Int, BitArray), Nil) {
+  let n = bit_width(size, flags)
+  case n < 0 || n > bit_size(input) {
+    True -> Error(Nil)
+    False -> Ok(#(low_bits(input, n, flags), tail_at(input, n)))
+  }
+}
+
+// An Int keeps the low 64 bits of a wider number.
+@no_suspend fn low_bits(input: BitArray, n: Int, flags: Int) -> Int {
+  let little = flags / 512 % 2 == 1
+  case n {
+    0 -> 0
+    _ if n <= 64 -> int_at(input, 0, n, flags)
+    _ if little -> int_at(input, 0, 64, flags)
+    _ -> int_at(input, n - 64, 64, flags)
+  }
+}
+
+@no_suspend fn push_float(acc: BitArray, value: Float, size: Int, flags: Int) -> BitArray {
+  let bits = float_to_bits(value)
+  case bit_width(size, flags) {
+    16 -> push_int(acc, narrow(bits, 5, 10), 16, byte_order(flags))
+    32 -> push_int(acc, narrow(bits, 8, 23), 32, byte_order(flags))
+    64 -> push_int(acc, bits, 64, byte_order(flags))
+    _ -> panic as "invalid float size"
+  }
+}
+
+@no_suspend fn read_float(input: BitArray, size: Int, flags: Int) -> Result(#(Float, BitArray), Nil) {
+  let n = bit_width(size, flags)
+  let whole = n <= bit_size(input)
+  case n {
+    16 | 32 | 64 if whole -> {
+      let bits = int_at(input, 0, n, byte_order(flags))
+      let value = case n { 16 -> widen(bits, 5, 10) 32 -> widen(bits, 8, 23) _ -> bits }
+      Ok(#(float_from_bits(value), tail_at(input, n)))
+    }
+    _ -> Error(Nil)
+  }
+}
+
+// The flags of an unsigned number with the same byte order and a unit of 1.
+@no_suspend fn byte_order(flags: Int) -> Int { flags / 512 % 2 * 512 + 1 }
+
+@no_suspend fn power(n: Int) -> Int { int.bitwise_shift_left(1, n) }
+
+// Convert binary64 to a format with fewer exponent and mantissa bits. Round
+// once, to nearest even (IEEE 754-2019 §4.3.1). A carry out of the mantissa
+// moves into the exponent, up to infinity. NaNs become quiet.
+@no_suspend fn narrow(bits: Int, exponent: Int, mantissa: Int) -> Int {
+  let magnitude = int.bitwise_and(bits, 9223372036854775807)
+  let e = magnitude / power(52)
+  let m = magnitude % power(52)
+  let infinity = { power(exponent) - 1 } * power(mantissa)
+  let biased = e - 1023 + power(exponent - 1) - 1
+  // A subnormal result loses one more bit per step below the first exponent.
+  let shift = 52 - mantissa + case biased > 0 { True -> 0 False -> 1 - biased }
+  let value = case e == 2047 {
+    True -> infinity + case m { 0 -> 0 _ -> int.bitwise_or(m / power(52 - mantissa), power(mantissa - 1)) }
+    False -> case biased >= power(exponent) - 1, shift > 53 {
+      True, _ -> infinity
+      // Less than half the smallest subnormal.
+      _, True -> 0
+      _, _ -> {
+        let full = m + power(52)
+        let kept = full / power(shift)
+        let lost = full % power(shift)
+        let half = power(shift - 1)
+        let rounded = case lost > half || lost == half && kept % 2 == 1 { True -> kept + 1 False -> kept }
+        case biased > 0 { True -> { biased - 1 } * power(mantissa) + rounded False -> rounded }
+      }
+    }
+  }
+  case bits < 0 { True -> value + power(exponent + mantissa) False -> value }
+}
+
+// Every number in a smaller format has an exact binary64 value.
+@no_suspend fn widen(bits: Int, exponent: Int, mantissa: Int) -> Int {
+  let e = bits / power(mantissa) % power(exponent)
+  let m = bits % power(mantissa)
+  let bias = power(exponent - 1) - 1
+  let value = case e {
+    // A subnormal counts units of 2^(1 - bias - mantissa).
+    0 -> float_to_bits(int.to_float(m) *. float_from_bits({ 1024 - bias - mantissa } * power(52)))
+    _ -> {
+      let scale = case e == power(exponent) - 1 { True -> 2047 False -> e - bias + 1023 }
+      let quiet = case scale == 2047 && m > 0 { True -> power(51) False -> 0 }
+      int.bitwise_or(scale * power(52) + m * power(52 - mantissa), quiet)
+    }
+  }
+  case bits >= power(exponent + mantissa) { True -> int.bitwise_or(value, -9223372036854775808) False -> value }
+}
+
+@no_suspend fn push_codepoint(acc: BitArray, value: UtfCodepoint, _size: Int, flags: Int) -> BitArray {
+  push_scalar(acc, utf_codepoint_to_int(value), flags)
+}
+
+// RFC 3629 §3 and RFC 2781 §2.1. One push writes all bytes of a UTF-8
+// character: their fixed bits, then six bits of the number in each.
+@no_suspend fn push_scalar(acc: BitArray, c: Int, flags: Int) -> BitArray {
+  let plain = byte_order(flags)
+  case flags / 2048 {
+    0 -> case c {
+      _ if c < 128 -> push_int(acc, c, 8, 1)
+      _ if c < 2048 -> push_int(acc, 0xc080 + c / 64 * 256 + c % 64, 16, 1)
+      _ if c < 65536 -> push_int(acc, 0xe08080 + c / 4096 * 65536 + c / 64 % 64 * 256 + c % 64, 24, 1)
+      _ -> push_int(acc, 0xf0808080 + c / 262144 * 16777216 + c / 4096 % 64 * 65536 + c / 64 % 64 * 256 + c % 64, 32, 1)
+    }
+    1 if c >= 65536 -> push_int(push_int(acc, 0xd800 + { c - 65536 } / 1024, 16, plain), 0xdc00 + c % 1024, 16, plain)
+    1 -> push_int(acc, c, 16, plain)
+    _ -> push_int(acc, c, 32, plain)
+  }
+}
+
+@no_suspend fn push_string(acc: BitArray, value: String, _size: Int, flags: Int) -> BitArray {
+  case flags / 2048 { 0 -> append(acc, from_string(value)) _ -> push_text(acc, bytes.from_string(value), 0, flags) }
+}
+
+@no_suspend fn push_text(acc: BitArray, text: bytes.Bytes, i: Int, flags: Int) -> BitArray {
+  case i < bytes.length(text) {
+    False -> acc
+    True -> {
+      let c = unicode.scalar(text, i)
+      push_text(push_scalar(acc, c, flags), text, i + unicode.width(c), flags)
+    }
+  }
+}
+
+@no_suspend fn read_codepoint(input: BitArray, _size: Int, flags: Int) -> Result(#(UtfCodepoint, BitArray), Nil) {
+  let length = bit_size(input)
+  let unit = fn(i, n) { case { i + 1 } * n <= length { True -> int_at(input, i * n, n, byte_order(flags)) False -> -1 } }
+  let c = case flags / 2048 {
+    0 -> case unit(0, 8) {
+      byte if byte < 128 -> byte
+      byte -> unicode.decode(byte, unit(1, 8), unit(2, 8), unit(3, 8))
+    }
+    1 -> case unit(0, 16) {
+      high if high >= 0xd800 && high < 0xdc00 -> case unit(1, 16) {
+        low if low >= 0xdc00 && low < 0xe000 -> 65536 + { high - 0xd800 } * 1024 + low - 0xdc00
+        _ -> -1
+      }
+      c -> c
+    }
+    _ -> unit(0, 32)
+  }
+  case utf_codepoint(c) {
+    Error(_) -> Error(Nil)
+    Ok(cp) -> Ok(#(cp, tail_at(input, case flags / 2048 {
+      0 -> unicode.width(c) * 8
+      1 if c < 65536 -> 16
+      _ -> 32
+    })))
+  }
+}
+
+@no_suspend fn read_string(input: BitArray, literal: String, flags: Int) -> Result(BitArray, Nil) {
+  let prefix = push_string(empty(), literal, -1, flags)
+  case starts_with(input, prefix) { True -> Ok(tail_at(input, bit_size(prefix))) False -> Error(Nil) }
+}

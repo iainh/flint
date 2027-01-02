@@ -103,9 +103,11 @@ Start with the [existing list fusion pass](../src/list_fusion.zig), which handle
 
 For decimal parsing, specialize the ordinary `base_parse(text, 10)` call so the loop can share its overflow bounds across digits. Compare it with a dynamic base of 10 and with bases 2 and 36. Keep `Error(Nil)` on malformed or overflowing inputs. Require no allocations per digit, no temporary token strings in the fused case and bounded stack use. Attribute the unavoidable result list separately. For the sum probe, don't accumulate early: an overflowing prefix followed by a bad token must return the parse error before any sum runs.
 
-Try `bytes.skip_spaces` as a tail-recursive `case bytes.get` before changing the lexer’s word and line scans. The [LLVM backend](../src/llvm_backend.zig) already inlines a borrowed word scan and [bytes.c](../src/bytes.c) scans lines with SSE2 or NEON. Compare the scalar loop with the native scan on short lines, long comments and a non-ASCII byte at either side of a vector boundary. Preserve the exact stopping offset. Keep a faster native operation if the Flint loop loses on real source files.
+`bytes.skip_spaces`, `bytes.skip_ascii_word` and `bytes.decode` are ordinary Flint in 0.24. Neither compiler needs its own word scan any more. With these and the string port, parsing the compiler's sources takes about 2% less time. [bytes.c](../src/bytes.c) still scans lines with SSE2 or NEON. Compare the scalar loop with the native scan on short lines, long comments and a non-ASCII byte at either side of a vector boundary. Preserve the exact stopping offset. Keep a faster native operation if the Flint loop loses on real source files.
 
 ## Phase 3: Make `BitArray` the binary builder
+
+**Segment policy is done in 0.24.** [bit_array.fl](../src/bit_array.fl) now computes widths and slices, converts the smaller float formats and encodes and decodes UTF-8, UTF-16 and UTF-32. C keeps four jobs: storage, unaligned copies, appends and reads of up to 64 bits. That removed 211 of 450 lines. A program that reads and writes every 16-bit float, 2 million binary64 numbers, every codepoint and 442,368 malformed sequences printed the same checksums and took 8% longer.
 
 **Optimize `<<out:bits, ...>>` first.** The accumulator is already a valid immutable result after every append. Returning it finishes the build. Keeping it creates a snapshot. No public `Builder`, `freeze`, mutable slice or new syntax is needed for sequential encoding.
 

@@ -31,8 +31,7 @@ pub fn has(readers: Readers, f: String) -> Bool { let Readers(table) = readers d
 // Operations that llvm.fl can run on a borrowed operand.
 fn reads(readers: Dict(String, List(Bool)), f: String, i: Int) -> Bool {
   case f, i {
-    "flint/string.byte_length", 0 | "flint/bytes.length", 0 | "flint/bytes.get_or", 0 | "flint/bytes.skip_ascii_word", 0
-    | "flint/bytes.skip_ascii_line", 0 | "flint/bytes.skip_spaces", 0
+    "flint/string.byte_length", 0 | "flint/bytes.length", 0 | "flint/bytes.get_or", 0 | "flint/bytes.skip_ascii_line", 0
     | "flint/string.cut", 0 | "flint/string.find_from", 0 | "flint/string.find_from", 1
     | "flint/string.starts_with", _ | "dict_get$", 0 | "dict_get$", 1 -> True
     _, _ -> case dict.get(readers, f) {

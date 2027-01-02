@@ -18,6 +18,25 @@ pub fn scalar(data: bytes.Bytes, i: Int) -> Int {
   }
 }
 
+// Decode the first character of four unchecked bytes, each -1 past the end.
+// Return -1 for a sequence that RFC 3629 §4 rules out: too short, longer than
+// it has to be, a surrogate or past U+10FFFF.
+@internal @no_suspend
+pub fn decode(a: Int, b: Int, c: Int, d: Int) -> Int {
+  case a {
+    _ if a < 128 -> a
+    _ if a < 224 -> checked(a % 32 * 64 + b % 64, a >= 192 && follows(b), 128)
+    _ if a < 240 -> checked({ a % 16 * 64 + b % 64 } * 64 + c % 64, follows(b) && follows(c), 2048)
+    _ -> checked({ { a % 16 * 64 + b % 64 } * 64 + c % 64 } * 64 + d % 64, follows(b) && follows(c) && follows(d), 65536)
+  }
+}
+
+@no_suspend fn follows(byte: Int) -> Bool { byte >= 128 && byte < 192 }
+
+@no_suspend fn checked(c: Int, complete: Bool, least: Int) -> Int {
+  case complete && c >= least && c <= 0x10ffff && { c < 0xd800 || c >= 0xe000 } { True -> c False -> -1 }
+}
+
 @internal @no_suspend
 pub fn width(c: Int) -> Int {
   case c { _ if c < 128 -> 1 _ if c < 2048 -> 2 _ if c < 65536 -> 3 _ -> 4 }

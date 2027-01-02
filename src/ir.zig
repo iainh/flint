@@ -14,7 +14,7 @@ const eq_read = "fl_str_eq_borrow";
 const dict_read = "fl_dict_get_borrow";
 const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
-const byte_scans = .{ "fl_bytes_skip_ascii_word", "fl_bytes_skip_ascii_line", "fl_bytes_skip_spaces" };
+const line_scan = "fl_bytes_skip_ascii_line_borrow";
 const text_reads = .{ "fl_string_cut", "fl_string_find_from" };
 const length_read = "fl_length";
 const array_length_read = "fl_array_length_borrow";
@@ -22,15 +22,10 @@ const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar" };
 
 fn observes(target: m.Target) bool {
     if (target != .foreign) return false;
-    for ([_]m.Str{ eq_read, dict_read, prefix_read, byte_read, length_read, array_length_read }) |name| {
+    for ([_]m.Str{ eq_read, dict_read, prefix_read, byte_read, line_scan, length_read, array_length_read }) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return true;
     }
     inline for (text_reads) |name| if (std.mem.eql(u8, target.foreign, name ++ "_borrow")) return true;
-    return scans(target.foreign);
-}
-
-fn scans(symbol: m.Str) bool {
-    inline for (byte_scans) |name| if (std.mem.eql(u8, symbol, name ++ "_borrow")) return true;
     return false;
 }
 
@@ -59,7 +54,8 @@ pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (std.mem.eql(u8, name, "fl_string_byte_length") or std.mem.eql(u8, name, "fl_bytes_length")) return length_read;
     if (std.mem.eql(u8, name, "fl_array_length")) return array_length_read;
     if (std.mem.eql(u8, name, "fl_bytes_get_or")) return byte_read;
-    inline for (byte_scans ++ text_reads) |scan| if (std.mem.eql(u8, name, scan)) return scan ++ "_borrow";
+    if (std.mem.eql(u8, name, "fl_bytes_skip_ascii_line")) return line_scan;
+    inline for (text_reads) |read| if (std.mem.eql(u8, name, read)) return read ++ "_borrow";
     return null;
 }
 
@@ -441,7 +437,7 @@ const Check = struct {
                         }
                     }
                     const slice = std.mem.eql(u8, name, "fl_bytes_slice_utf8_or_empty");
-                    const scan = scans(name);
+                    const scan = std.mem.eql(u8, name, line_scan);
                     if (slice or scan or std.mem.eql(u8, name, byte_read)) {
                         if (!slice and c.p.stage != .owned) return invalid;
                         if (x.args.len != (if (scan) @as(usize, 2) else 3) or ty != (if (slice) m.string else m.int)) return invalid;
