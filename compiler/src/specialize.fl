@@ -101,15 +101,19 @@ type Program { Program(Dict(String, core.Fun), Layout) }
 type Context { Context(Program, Dict(String, core.Ty), List(Frame)) }
 type Step(a) { Step(a, Work) }
 
-// The runtime follows backreferences through data declarations only. A
-// generic declaration may recur at a different instantiation, so compare
-// the entire concrete type before emitting a reference.
-fn distance(stack: List(core.Ty), t: core.Ty, n: Int) -> Result(Int, Nil) {
-  case stack {
-    [] -> Error(Nil)
-    [x, ..rest] -> case verify.same(x, t) { True -> Ok(n) False -> distance(rest, t, n + 1) }
-  }
+// A recursive type refers to where its layout starts, so a walk needs no
+// record of enclosing types. A generic declaration may recur at a different
+// instantiation, so compare the entire concrete type first.
+type Enclosing { Enclosing(core.Ty, Int) }
+
+fn enclosing(stack: List(Enclosing), t: core.Ty) -> Result(Int, Nil) {
+  list.find_map(stack, fn(outer) {
+    let Enclosing(x, at) = outer
+    case verify.same(x, t) { True -> Ok(at) False -> Error(Nil) }
+  })
 }
+
+const schema_limit = 4096
 
 type Layout { Layout(Dict(String, contracts.Module), Dict(String, headers.Value)) }
 type Schema { Schema(writer.Writer, Int, Bool) Invalid(String) }
@@ -145,7 +149,7 @@ fn schema_fields(fields: List(core.Ty), names: List(String), s: Schema, emit: fn
   }
 }
 
-fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), stack: List(core.Ty), depth: Int, s: Schema) -> Schema {
+fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), stack: List(Enclosing), depth: Int, s: Schema) -> Schema {
   case ds {
     [] -> unsupported_schema(s, "equality is not defined for this type")
     // DESIGN §15: like a native handle, a @scoped type has no inspectable
@@ -157,7 +161,7 @@ fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), 
     [syntax.Data(_, id, _, vars, tags, _), ..rest] -> case id == name {
       False -> variants(layout, owner, name, rest, stack, depth, s)
       True -> case stack {
-        [core.Con(_, args), .._] -> case bind_args(list.map(vars, core.Var), args, dict.new()) {
+        [Enclosing(core.Con(_, args), _), .._] -> case bind_args(list.map(vars, core.Var), args, dict.new()) {
           Error(_) -> Invalid("invalid type arguments")
           Ok(sub) -> {
             // Module order supplies the tags; the header index supplies the
@@ -184,10 +188,10 @@ fn variants(layout: Layout, owner: String, name: String, ds: List(syntax.Data), 
   }
 }
 
-fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schema) -> Schema {
+fn schema(layout: Layout, t: core.Ty, stack: List(Enclosing), depth: Int, s: Schema) -> Schema {
   case s {
     Invalid(_) -> s
-    Schema(_, _, comparing) -> case depth {
+    Schema(_, left, comparing) -> case depth {
       0 -> unsupported_schema(s, "equality schema too deep")
       _ -> case t {
         core.Con("Int", []) -> append(s, "I")
@@ -217,13 +221,13 @@ fn schema(layout: Layout, t: core.Ty, stack: List(core.Ty), depth: Int, s: Schem
         }
         core.Con(name, args) -> case string.starts_with(name, "Tuple$") {
           True -> append(list.fold(args, append(s, "T"), fn(buf, a) { schema(layout, a, stack, depth - 1, buf) }), ";")
-          False -> case distance(stack, t, 0) {
+          False -> case enclosing(stack, t) {
             Ok(n) -> s |> append("R") |> append(int.to_string(n)) |> append(";")
             Error(_) -> {
               let parts = case name { "Result" -> ["flint/builtin", name] _ -> string.split(name, ".") }
               case parts {
                 [owner, id] -> case layout { Layout(modules, _) -> case dict.get(modules, owner) {
-                  Ok(contracts.Module(_, ds, _)) -> variants(layout, owner, id, ds, [t, ..stack], depth - 1, s)
+                  Ok(contracts.Module(_, ds, _)) -> variants(layout, owner, id, ds, [Enclosing(t, schema_limit - left), ..stack], depth - 1, s)
                   _ -> unsupported_schema(s, "equality is not defined for this type")
                 } }
                 _ -> unsupported_schema(s, "equality is not defined for this type")
@@ -250,7 +254,7 @@ fn location_text(ctx: Context, loc: syntax.Loc) -> core.Expr {
 fn inspection_schema(ctx: Context, work: Work, loc: syntax.Loc, t: core.Ty) -> core.Expr {
   let description = case work {
     Work(_, _, Build) -> case ctx { Context(Program(_, layout), _, _) ->
-      case schema(layout, t, [], 64, Schema(writer.new(), 4096, False)) {
+      case schema(layout, t, [], 64, Schema(writer.new(), schema_limit, False)) {
         Schema(w, _, _) -> writer.finish(w)
         Invalid(_) -> "X"
       }
@@ -396,7 +400,7 @@ fn located(ctx: Context, loc: syntax.Loc, reason: String) -> String {
 // A generic comparison can use scalar instructions at one call and a
 // recursive layout at another. Never pass a partial layout to fl_equal.
 fn comparison(ctx: Context, loc: syntax.Loc, t: core.Ty) -> Result(String, String) {
-  case ctx { Context(Program(_, layout), _, _) -> case schema(layout, t, [], 64, Schema(writer.new(), 4096, True)) {
+  case ctx { Context(Program(_, layout), _, _) -> case schema(layout, t, [], 64, Schema(writer.new(), schema_limit, True)) {
     Invalid(reason) -> Error(located(ctx, loc, reason))
     Schema(w, _, _) -> Ok(writer.finish(w))
   } }

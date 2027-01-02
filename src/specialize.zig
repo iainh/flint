@@ -1129,7 +1129,7 @@ const Check = struct {
 
 // Encode before defunctionalization and layout mangling erase source names.
 // Only sums introduce recursion frames; a tuple or list is transparent to R.
-const EchoSum = struct { ty: Ty, parent: ?*const EchoSum };
+const EchoSum = struct { ty: Ty, start: usize, parent: ?*const EchoSum };
 
 fn schema(c: *Check, t: Ty, equality: ?m.Loc) Error!Str {
     // A small declaration DAG can expand to an exponential tree. Never
@@ -1166,12 +1166,11 @@ fn writeSchema(c: *Check, w: *std.Io.Writer, t: Ty, parent: ?*const EchoSum, dep
         return w.writeByte(';');
     }
     var enclosing = parent;
-    var index: usize = 0;
-    while (enclosing) |sum| : (index += 1) {
-        if (sum.ty.same(t)) return w.print("R{d};", .{index});
+    while (enclosing) |sum| {
+        if (sum.ty.same(t)) return w.print("R{d};", .{sum.start});
         enclosing = sum.parent;
     }
-    const sum = EchoSum{ .ty = t, .parent = parent };
+    const sum = EchoSum{ .ty = t, .start = w.end, .parent = parent };
     if (eq(t.name, "Result")) {
         try w.writeAll("DOk(");
         try writeSchema(c, w, t.args[0], &sum, depth + 1, equality);

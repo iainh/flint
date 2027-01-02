@@ -8,7 +8,7 @@
 //// - `T` and the layouts of a tuple's fields, then `;`;
 //// - `D` and each constructor as a name and its fields in parentheses, then
 ////   `;`. A labelled field starts with its label between colons;
-//// - `R`, a number and `;` for the nth enclosing `D`, counting from 0;
+//// - `R`, a number and `;` for the `D` at that offset, which encloses it;
 //// - `F`, the number of arguments and `;` for a function;
 //// - `X` for anything else.
 
@@ -39,7 +39,7 @@ pub fn echo_value(value: a, message: String, location: String) -> a {
 // show owns the value, which keeps every word inside it valid.
 @no_suspend
 fn show(word: Int, layout: String) -> String {
-  let out = writer.finish(write(writer.new(), word, layout, 0, [], 0))
+  let out = writer.finish(write(writer.new(), word, layout, 0, 0))
   case bytes.get_or(bytes.from_string(layout), 0, 0) {
     73 | 71 | 66 | 78 -> Nil
     _ -> release(word)
@@ -53,10 +53,9 @@ fn show(word: Int, layout: String) -> String {
 @no_suspend fn bits_at(word: Int) -> BitArray {}
 @no_suspend fn release(word: Int) -> Nil {}
 
-// Write the value whose layout starts at p. parents holds the start of each
-// enclosing data layout, innermost first.
+// Write the value whose layout starts at p.
 @no_suspend
-fn write(out: writer.Writer, word: Int, layout: String, p: Int, parents: List(Int), depth: Int) -> writer.Writer {
+fn write(out: writer.Writer, word: Int, layout: String, p: Int, depth: Int) -> writer.Writer {
   let data = bytes.from_string(layout)
   case bytes.get_or(data, p, 0) {
     _ if depth >= 256 -> writer.write(out, "...")
@@ -69,35 +68,26 @@ fn write(out: writer.Writer, word: Int, layout: String, p: Int, parents: List(In
     70 -> out |> writer.write("//fn(") |> parameters(0, number(data, p + 1, 0)) |> writer.write(") { ... }")
     76 -> case bytes.get_or(data, p + 1, 0) == 73 && tag(word) == 1 && printable(word) {
       True -> out |> writer.write("charlist.from_string(\"") |> characters(word) |> writer.write("\")")
-      False -> out |> writer.write("[") |> elements(word, "", layout, p + 1, parents, depth + 1) |> writer.write("]")
+      False -> out |> writer.write("[") |> elements(word, "", layout, p + 1, depth + 1) |> writer.write("]")
     }
-    82 -> enclosing(out, word, layout, number(data, p + 1, 0), parents, depth)
-    84 -> out |> writer.write("#(") |> fields(word, 0, layout, p + 1, parents, depth + 1)
+    82 -> write(out, word, layout, number(data, p + 1, 0), depth)
+    84 -> out |> writer.write("#(") |> fields(word, 0, layout, p + 1, depth + 1)
     68 -> {
       let start = variant(data, p + 1, tag(word))
       let open = after(data, start, 40)
       let named = writer.write(out, string.cut(layout, start, open - start - 1))
       case bytes.get_or(data, open, 0) {
         41 -> named
-        _ -> named |> writer.write("(") |> fields(word, 0, layout, open, [p, ..parents], depth + 1)
+        _ -> named |> writer.write("(") |> fields(word, 0, layout, open, depth + 1)
       }
     }
     _ -> writer.write(out, "<opaque>")
   }
 }
 
-@no_suspend
-fn enclosing(out: writer.Writer, word: Int, layout: String, n: Int, parents: List(Int), depth: Int) -> writer.Writer {
-  case parents {
-    [p, ..rest] if n == 0 -> write(out, word, layout, p, rest, depth)
-    [_, ..rest] -> enclosing(out, word, layout, n - 1, rest, depth)
-    [] -> out
-  }
-}
-
 // Write the fields from i on and the closing parenthesis.
 @no_suspend
-fn fields(out: writer.Writer, word: Int, i: Int, layout: String, p: Int, parents: List(Int), depth: Int) -> writer.Writer {
+fn fields(out: writer.Writer, word: Int, i: Int, layout: String, p: Int, depth: Int) -> writer.Writer {
   let data = bytes.from_string(layout)
   case bytes.get_or(data, p, 0) {
     41 | 59 -> writer.write(out, ")")
@@ -109,21 +99,21 @@ fn fields(out: writer.Writer, word: Int, i: Int, layout: String, p: Int, parents
         _ -> separated
       }
       labelled
-      |> write(field(word, i), layout, start, parents, depth)
-      |> fields(word, i + 1, layout, skip(data, start), parents, depth)
+      |> write(field(word, i), layout, start, depth)
+      |> fields(word, i + 1, layout, skip(data, start), depth)
     }
   }
 }
 
 @no_suspend
-fn elements(out: writer.Writer, word: Int, separator: String, layout: String, p: Int, parents: List(Int), depth: Int) -> writer.Writer {
+fn elements(out: writer.Writer, word: Int, separator: String, layout: String, p: Int, depth: Int) -> writer.Writer {
   case tag(word) {
     0 -> out
     _ ->
       out
       |> writer.write(separator)
-      |> write(field(word, 0), layout, p, parents, depth)
-      |> elements(field(word, 1), ", ", layout, p, parents, depth)
+      |> write(field(word, 0), layout, p, depth)
+      |> elements(field(word, 1), ", ", layout, p, depth)
   }
 }
 

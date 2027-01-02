@@ -1092,9 +1092,7 @@ Word fl_println_error(Word string) { return output(stderr, string, 1); }
 // Values are untagged words. Equality and hashing carry a concrete layout from
 // specialization: L followed by an element, T fields ; or D Name(fields)... ;.
 // A labelled field prefixes its layout with :label:.
-// Rn; names the nth enclosing D, so recursive types need no runtime registry.
-typedef struct EchoType EchoType;
-struct EchoType { const char *layout; const EchoType *parent; };
+// Rn; refers to the D at offset n, so recursive types need no runtime registry.
 
 static const char *skip_layout(const char *p) {
     switch (*p++) {
@@ -1113,30 +1111,6 @@ static const char *skip_layout(const char *p) {
         return p + 1;
     case 'R': return strchr(p, ';') + 1;
     default: return p;
-    }
-}
-
-// Resolve recursion against the finite type layout, never the depth of a value.
-static void resolve_refs(const char *root, const char *p, const EchoType *parent, const char **refs) {
-    if (*p == ':') p = strchr(p + 1, ':') + 1;
-    while (*p == 'L' || *p == 'U') p++;
-    if (*p == 'M') {
-        resolve_refs(root, p + 1, parent, refs);
-        resolve_refs(root, skip_layout(p + 1), parent, refs);
-    } else if (*p == 'R') {
-        for (int i = atoi(p + 1); i > 0; i--) parent = parent->parent;
-        refs[p - root] = parent->layout;
-    } else if (*p == 'D' || *p == 'T') {
-        EchoType here = {p, parent};
-        int sum = *p++ == 'D';
-        while (*p != ';') {
-            if (sum) p = strchr(p, '(') + 1;
-            while (*p != (sum ? ')' : ';')) {
-                resolve_refs(root, p, sum ? &here : parent, refs);
-                p = skip_layout(p);
-            }
-            if (sum) p++;
-        }
     }
 }
 
@@ -1199,7 +1173,6 @@ static void push_pair(Pairs *s, Word x, Word y, const char *layout, int trie) {
 // collision buckets need a separate key comparison to match unordered entries.
 static Word structural(Word a, Word b, Word schema, const char *layout, int hashing) {
     const char *root = fl_bytes(schema);
-    const char **refs = NULL;
     Pairs stack;
     stack.items = stack.local;
     stack.capacity = 32;
@@ -1212,14 +1185,7 @@ static Word structural(Word a, Word b, Word schema, const char *layout, int hash
         Word x = pair.x, y = pair.y;
         const char *p = pair.layout;
         if (*p == ':') p = strchr(p + 1, ':') + 1;
-        if (*p == 'R') {
-            if (!refs) {
-                refs = malloc(fl_length(schema) * sizeof(*refs));
-                if (!refs) fl_trap("runtime", 0, 0, "out of memory");
-                resolve_refs(root, root, NULL, refs);
-            }
-            p = refs[p - root];
-        }
+        if (*p == 'R') p = root + atoi(p + 1);
         if (*p == 'M' || *p == 'U') {
             // DictRoot(Trie), SetRoot(DictRoot(Trie)). Branches are canonical
             // by hash fragment; only full-hash collisions can permute.
@@ -1327,7 +1293,6 @@ static Word structural(Word a, Word b, Word schema, const char *layout, int hash
         }
     }
     if (stack.items != stack.local) free(stack.items);
-    free(refs);
     return hashing ? (Word)hash : equal;
 }
 
