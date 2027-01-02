@@ -298,7 +298,7 @@ EOF
 
 ## Check unsaved files in an editor
 
-Put `flint` on your `PATH` and open the folder containing `flint.toml`. Choose [Neovim](#neovim), [Helix](#helix), [Zed](#zed) or [VS Code](#vs-code). All four setups start `flint lsp` for `.fl` files by default.
+Put `flint` on your `PATH` and open the folder containing `flint.toml`. Choose [Neovim](#neovim), [Helix](#helix), [Zed](#zed), [VS Code](#vs-code) or [Notepad++](#notepad). All five setups start `flint lsp` for `.fl` files by default.
 
 ### Neovim
 
@@ -376,6 +376,10 @@ Follow the [Zed setup](editors/zed) to prepare the Tree-sitter grammar and insta
 ### VS Code
 
 Install the [Flint extension](editors/vscode) with **Extensions: Install from VSIX…** and open a trusted project. The extension includes TextMate highlighting and `fn`, `type` and `case` snippets. To switch to the self-hosted server, set `flint.server` to `front` and run **Flint: Restart Language Server**.
+
+### Notepad++
+
+On Windows, follow the [Notepad++ setup](editors/notepad++) to import the highlighting, keyword completion and snippet files and configure the third-party NppLspClient plugin to run `flint.exe lsp`. Open the project with **File > Open Folder as Workspace…** so the server finds `flint.toml`. NppLspClient has no rename command.
 
 ### Try unsaved changes
 

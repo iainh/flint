@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus>
+    <AutoComplete language="Flint">
+        <Environment ignoreCase="no" startFunc="(" stopFunc=")" paramSeparator="," additionalWordChar="@" />
+        <KeyWord name="@borrow" />
+        <KeyWord name="@deprecated" />
+        <KeyWord name="@export" />
+        <KeyWord name="@internal" />
+        <KeyWord name="@native_only" />
+        <KeyWord name="@no_suspend" />
+        <KeyWord name="@noescape" />
+        <KeyWord name="@scoped" />
+        <KeyWord name="BitArray" />
+        <KeyWord name="Bool" />
+        <KeyWord name="Error" />
+        <KeyWord name="False" />
+        <KeyWord name="Float" />
+        <KeyWord name="Int" />
+        <KeyWord name="List" />
+        <KeyWord name="Nil" />
+        <KeyWord name="Ok" />
+        <KeyWord name="Result" />
+        <KeyWord name="String" />
+        <KeyWord name="True" />
+        <KeyWord name="as" />
+        <KeyWord name="assert" />
+        <KeyWord name="case" />
+        <KeyWord name="const" />
+        <KeyWord name="echo" />
+        <KeyWord name="fn" />
+        <KeyWord name="if" />
+        <KeyWord name="import" />
+        <KeyWord name="let" />
+        <KeyWord name="opaque" />
+        <KeyWord name="panic" />
+        <KeyWord name="pub" />
+        <KeyWord name="todo" />
+        <KeyWord name="type" />
+        <KeyWord name="unsafe" />
+        <KeyWord name="use" />
+    </AutoComplete>
+</NotepadPlus>

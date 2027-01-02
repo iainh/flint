@@ -1,0 +1,11 @@
+fn
+Ext:fl
+fn $[![name]!]($[![value: Int]!]) -> $[![Int]!] {
+  $[![value]!]
+}[>END<]!$[FingerTextData FingerTextData]@#
+case
+Ext:fl
+case $[![result]!] {
+  Ok($[![value]!]) -> $[![value]!]
+  Error($[![_]!]) -> $[![0]!]
+}[>END<]!$[FingerTextData FingerTextData]@#

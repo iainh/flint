@@ -611,6 +611,7 @@ Use the [runtime reduction proposal](proposals/reducing-c-runtime.md) to evaluat
 ## Deferred editor checks
 
 - [ ] Verify live diagnostics, hover, completion, formatting and cross-file rename in [Zed on Windows](editors/zed/README.md#check-the-receipt-project) using the receipt project. Record the Zed and Flint versions tested.
+- [ ] Verify highlighting, keyword completion, snippets, live diagnostics, hover, completion, navigation and formatting in [Notepad++ with NppLspClient](editors/notepad++/README.md#check-the-receipt-project) using the receipt project. Record the Notepad++, NppLspClient and Flint versions tested.
 
 ## What measurements can change
 
