@@ -1,3 +1,4 @@
+import callees
 import core
 import core_cache
 import dump
@@ -1252,7 +1253,7 @@ fn added(g: Gen, names: Dict(String, core.Fun), readers: lend.Readers, left: Lis
 }
 
 pub fn emit(input: List(core.Fun)) -> Result(String, String) {
-  let functions = list.flat_map(state.split_all(input), recursion.versions)
+  let functions = list.flat_map(state.split_all(callees.run(input)), recursion.versions)
   let plain = index(functions)
   let joined = list.map(functions, fn(f) { joins.function(f, plain) })
   let readers = lend.infer(joined)

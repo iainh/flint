@@ -1288,6 +1288,105 @@ pub fn main() {
                         if stderr:
                             self.assertRegex(p.stderr, rf'^src/other\.fl:{stderr}:\d+: integer overflow\n$'.encode())
 
+    def test_helpers_call_visible_callbacks(self):
+        # A helper can call the code it is given directly. Each call must
+        # still use its own captures, in the original order, and a callback
+        # that is stored, rebound or changed on recursion must stay a value.
+        cases = [(b'0\n', 0, b'1\n2\n3\n10\n20\n9\n', b''), (b'1\n', 70, b'1\n', 9)]
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/other.fl').write_text('''pub fn each(xs: List(a), f: fn(a) -> Result(b, e), acc: List(b)) -> Result(List(b), e) {
+  case xs { [] -> Ok(acc) [x, ..rest] -> case f(x) { Ok(y) -> each(rest, f, [y, ..acc]) Error(e) -> Error(e) } }
+}
+pub fn wrap(xs: List(a), f: fn(a) -> Result(b, e)) -> Result(List(b), e) { each(xs, f, []) }
+pub fn both(x: Int, f: fn(Int) -> Int, g: fn(Int) -> Int) -> Int { f(x) * 100 + g(x) }
+''')
+                (project / 'src/main.fl').write_text('''import flint/int
+import flint/io
+import flint/list
+import flint/string
+import other
+type Box { Box(fn(Int) -> Int) }
+const top = 9223372036854775807
+fn fail(n: Int) -> Int { list.fold([n], 1, fn(acc, x) {
+  acc + x }) }
+fn show(n: Int) -> Int { io.println_int(n) n }
+fn times(n: Int, f: fn(Int) -> Int, acc: Int) -> Int { case n { 0 -> acc _ -> times(n - 1, f, f(acc)) } }
+fn grow(n: Int, f: fn(Int) -> Int) -> Int { case n { 0 -> f(0) _ -> grow(n - 1, fn(x) { f(x + 1) }) } }
+fn store(f: fn(Int) -> Int) -> Box { Box(f) }
+fn late(f: fn(Int) -> Int, keep: Bool) -> fn(Int) -> Int { case keep { True -> f False -> fn(x) { x } } }
+fn rebound(f: fn(Int) -> Int, n: Int) -> Int { let g = fn(f: fn(Int) -> Int) { f(n) } f(n) * 1000 + g(fn(x) { x + 7 }) }
+fn hidden(f: fn(Int) -> Int, n: Int) -> Int { let a = f(n) let f = fn(x) { x - 1 } a * 10 + f(n) }
+fn even(n: Int, f: fn(Int) -> Int) -> Int { case n { 0 -> f(0) _ -> odd(n - 1, f) } }
+fn odd(n: Int, f: fn(Int) -> Int) -> Int { case n { 0 -> f(1) _ -> even(n - 1, f) } }
+fn adders(s: String, n: Int) -> Int {
+  let f = fn(k: Int) { fn(x: Int) { x * k + string.byte_length(s) } }
+  other.both(n, f(2), f(3))
+}
+fn named(s: String, n: Int) -> String {
+  let add = fn(t) { t <> s <> int.to_string(n) }
+  let more = fn(x) { x + n }
+  case n { 0 -> add("z") _ -> { let t = add("a") add(t) <> int.to_string(times(n, more, more(1))) } }
+}
+fn moved(s: String, n: Int) -> String {
+  let add = fn(t) { t <> s }
+  let first = add("a")
+  let s = case n { 0 -> "none" _ -> "new" <> s }
+  first <> add(s) <> case [s] { [n] -> n <> add("b") _ -> "" }
+}
+fn twice(s: String) -> String {
+  let f = fn(t) { t <> s }
+  let g = f("a")
+  let f = fn(t) { f(t) <> "!" }
+  g <> f("b")
+}
+fn captures(s: String, n: Int) -> String {
+  let t = list.fold(["x", "y"], s, fn(acc, x) { acc <> x <> s })
+  let u = times(n, fn(x) { x + string.byte_length(s) + string.byte_length(t) }, 0)
+  t <> int.to_string(u) <> s
+}
+pub fn main() {
+  let arg = case io.read_line() { Ok(x) -> x Error(_) -> "" }
+  case arg {
+    "1" -> { show(1) io.println_int(fail(top)) }
+    _ -> {
+      let s = "s" <> arg
+      let kept = other.wrap([show(1), show(2), show(3)], fn(x) { case x { 9 -> Error(s) _ -> Ok(s <> int.to_string(x)) } })
+      assert kept == Ok(["s03", "s02", "s01"])
+      assert other.wrap([10, 20, 9, 30], fn(x) { case show(x) { 9 -> Error(s) _ -> Ok(x) } }) == Error("s0")
+      assert other.wrap([], fn(x) { Ok(show(x)) }) == Ok([])
+      let Box(f) = store(fn(x) { x + string.byte_length(s) })
+      assert f(5) == 7
+      assert late(fn(x) { x * string.byte_length(s) }, True)(4) == 8
+      assert late(fn(x) { x * 9 }, False)(4) == 4
+      assert grow(3, fn(x) { x * string.byte_length(s) }) == 6
+      assert rebound(fn(x) { x * 2 }, 4) == 8011
+      assert hidden(fn(x) { x * 2 }, 4) == 83
+      assert even(5, fn(x) { x + 40 }) == 41
+      assert even(4, fn(x) { x + 40 }) == 40
+      assert other.both(3, fn(x) { x + 1 }, fn(x) { x + 2 }) == 405
+      assert other.both(3, fn(x) { x + 2 }, fn(x) { x + 1 }) == 504
+      assert adders(s, 5) == 1217
+      assert captures(s, 2) == "s0xs0ys020s0"
+      assert named(s, 2) == "as02s027"
+      assert named(s, 0) == "zs00"
+      assert moved(s, 1) == "as0news0s0news0bs0"
+      assert twice(s) == "as0bs0!"
+      assert times(1000000, fn(x) { x + string.byte_length(s) }, 0) == 2000000
+      assert s == "s0"
+    }
+  }
+}
+''')
+                for release in ((), ('--release',)):
+                    self.invoke(project, compiler, 'build', *release)
+                    for stdin, status, stdout, line in cases:
+                        p = self.invoke(project, project / 'build/probe', stdin=stdin, status=status)
+                        self.assertEqual(p.stdout, stdout)
+                        if line:
+                            self.assertRegex(p.stderr, rf'^src/main\.fl:{line}:\d+: integer overflow\n$'.encode())
+
     def test_path_rules(self):
         # Run both platforms' rules everywhere by replacing the one platform
         # check in a copy of the library, then the library itself for this host.

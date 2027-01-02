@@ -25,7 +25,7 @@ type Target { Target(Shape, String, List(core.Param)) }
 // Fields already evaluated, latest first, and the ones the arm binds.
 type Fit { Fit(Int, List(core.Step), List(core.Expr)) Unknown }
 
-fn names(p: core.Pat) -> List(core.Param) {
+pub fn names(p: core.Pat) -> List(core.Param) {
   case p {
     core.Bind("_", _) -> []
     core.Bind(n, t) -> [core.Param(n, t)]
@@ -147,7 +147,7 @@ pub fn rename(e: core.Expr, env: Dict(String, String), suffix: String) -> core.E
 }
 
 // Ask the ownership pass for the free names, as fold.callback does.
-fn free(ps: List(core.Param), body: core.Expr) -> List(core.Expr) {
+pub fn free(ps: List(core.Param), body: core.Expr) -> List(core.Expr) {
   let core.Expr(at, t, _) = body
   case live.function(core.Fun("", [], t, core.Expr(at, t, core.Lambda(ps, body)))) {
     core.Fun(_, _, _, core.Expr(_, _, core.Closure(xs, _, _))) -> xs

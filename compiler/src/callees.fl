@@ -1,0 +1,327 @@
+import core
+import flint/dict
+import flint/int
+import flint/list
+import flint/result
+import flint/string
+import joins
+
+// Copy a helper for the code that it is given to call, so that it calls that
+// code directly and takes the captures as arguments. Brandon et al.
+// (doi:10.1145/3591260) specialize whole programs by the functions that reach
+// each parameter. Start, as they do, from monomorphic code, but follow only a
+// callback that is visible at the call. Each call still passes its own
+// captures: two closures from one lambda can hold different values (Bergstrom
+// et al., doi:10.1145/2692915.2628153).
+//
+// Runs on the closed program of a release build. An incremental build caches
+// each function by its own text, which doesn't say what its callers pass.
+
+// A known callback: the function to call, and the captures it takes last.
+type Known { Known(String, List(core.Param)) }
+// A function to rewrite, the callbacks its body can name, and the helpers
+// whose copies led here.
+type Job { Job(core.Fun, Dict(String, Known), List(String)) }
+// Every function's name, the helpers that take callbacks, and which of their
+// parameters are open. Keeping other bodies here would share them, and the
+// rewrite could no longer update them in place.
+type Program { Program(Dict(String, Bool), Dict(String, core.Fun), Dict(String, List(Bool))) }
+type State { State(Int, Int, Dict(String, String), List(Job)) }
+type Scope { Scope(Program, String, Dict(String, Known), List(String)) }
+
+// Nodes in a helper that is worth copying, and in all copies together. A
+// limit of 200 removed no more allocations than 60.
+const limit = 60
+const growth = 400000
+
+fn callable(t: core.Ty) -> Bool { case t { core.Fn(_, _) -> True _ -> False } }
+
+fn opens(table: Dict(String, List(Bool)), f: String, i: Int) -> Bool {
+  case dict.get(table, f) { Ok(open) -> result.unwrap(list.first(list.drop(open, i)), False) Error(_) -> False }
+}
+
+fn close(open: List(String), n: String) -> List(String) {
+  case list.contains(open, n) { True -> list.filter(open, fn(x) { x != n }) False -> open }
+}
+
+fn rebind(open: List(String), ps: List(core.Param)) -> List(String) {
+  list.fold(ps, open, fn(acc, p) { let core.Param(n, _) = p close(acc, n) })
+}
+
+// Of these callbacks, the ones that the body only calls or passes along
+// unchanged. A lambda that reads one stores it. Drop a name that is bound
+// again too, so that what remains means the parameter everywhere.
+fn unheld(table: Dict(String, List(Bool)), e: core.Expr, open: List(String)) -> List(String) {
+  let core.Expr(_, _, node) = e
+  let all = fn(xs, acc) { list.fold(xs, acc, fn(out, x) { unheld(table, x, out) }) }
+  case open, node {
+    [], _ -> []
+    _, core.Local(n) -> close(open, n)
+    _, core.Apply(core.Expr(_, _, core.Local(_)), xs) -> all(xs, open)
+    _, core.Apply(f, xs) -> all(xs, unheld(table, f, open))
+    _, core.Direct(f, xs) -> list.index_fold(xs, open, fn(out, x, i) { case x {
+      core.Expr(_, _, core.Local(_)) -> case opens(table, f, i) { True -> out False -> unheld(table, x, out) }
+      _ -> unheld(table, x, out)
+    } })
+    _, core.Make(_, xs) -> all(xs, open)
+    _, core.Binary(_, a, b) -> unheld(table, b, unheld(table, a, open))
+    _, core.Neg(a) -> unheld(table, a, open)
+    _, core.Let(n, a, b) -> unheld(table, b, unheld(table, a, close(open, n)))
+    _, core.Match(x, arms) -> list.fold(arms, unheld(table, x, open), fn(out, arm) {
+      let core.Arm(p, body) = arm
+      unheld(table, body, rebind(out, joins.names(p)))
+    })
+    _, core.Lambda(ps, body) -> all(joins.free(ps, body), open)
+    _, _ -> open
+  }
+}
+
+// Start from every callback parameter and remove the ones that are held,
+// until helpers that pass callbacks to each other agree.
+fn settle(helpers: Dict(String, core.Fun), table: Dict(String, List(Bool))) -> Dict(String, List(Bool)) {
+  let #(next, changed) = dict.fold(helpers, #(table, False), fn(acc, name, f) {
+    let #(now, changed) = acc
+    let core.Fun(_, ps, _, body) = f
+    let old = result.unwrap(dict.get(now, name), [])
+    let names = list.filter_map(list.zip(ps, old), fn(pair) { case pair { #(core.Param(n, _), True) -> Ok(n) _ -> Error(Nil) } })
+    let left = unheld(now, body, names)
+    case list.length(left) == list.length(names) {
+      True -> #(now, changed)
+      False -> #(dict.insert(now, name, list.map2(ps, old, fn(p, x) { let core.Param(n, _) = p x && list.contains(left, n) })), True)
+    }
+  })
+  case changed { True -> settle(helpers, next) False -> next }
+}
+
+// What a call passes as a callback. Lift a lambda into a function that takes
+// its captures after its parameters. A helper that calls itself with a new
+// lambda would otherwise need a copy of every copy, so leave those alone.
+fn known(state: State, scope: Scope, f: String, x: core.Expr) -> Result(#(State, Known), Nil) {
+  let State(next, left, made, jobs) = state
+  let Scope(Program(names, _, _), owner, env, from) = scope
+  let core.Expr(_, _, node) = x
+  case node {
+    core.Local(n) -> result.map(dict.get(env, n), fn(k) { #(state, k) })
+    core.Global(n) -> case dict.has_key(names, n) && left > 0 { True -> Ok(#(state, Known(n, []))) False -> Error(Nil) }
+    core.Lambda(ps, body) -> case left > 0 && !list.contains(from, f) {
+      False -> Error(Nil)
+      True -> {
+        let name = owner <> "$fn" <> int.to_string(next)
+        let captures = list.filter_map(joins.free(ps, body), fn(c) { case c {
+          core.Expr(_, t, core.Local(n)) -> Ok(core.Param(n, t))
+          _ -> Error(Nil)
+        } })
+        let lifted = core.Fun(name, list.append(ps, captures), core.ty(body), body)
+        Ok(#(State(next + 1, left, made, [Job(lifted, dict.new(), from), ..jobs]), Known(name, captures)))
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+// The copy of f for these callbacks. Reserve its name before rewriting its
+// body, whose recursive calls pass the same ones.
+fn copy(state: State, from: List(String), f: core.Fun, given: List(Result(Known, Nil))) -> #(State, String) {
+  let State(next, left, made, jobs) = state
+  let core.Fun(id, ps, t, body) = f
+  let key = string.join([id, ..list.map(given, fn(g) { case g { Ok(Known(n, _)) -> n Error(_) -> "" } })], "\n")
+  case dict.get(made, key) {
+    Ok(name) -> #(state, name)
+    Error(_) -> {
+      let name = id <> "$with" <> int.to_string(next)
+      let #(params, env) = list.index_fold(list.zip(ps, given), #([], dict.new()), fn(acc, pair, i) {
+        let #(params, env) = acc
+        case pair {
+          #(core.Param(n, _), Ok(Known(target, captures))) -> {
+            let fresh = list.index_map(captures, fn(c, k) { let core.Param(_, ct) = c core.Param("with$" <> int.to_string(i) <> "$" <> int.to_string(k), ct) })
+            #(list.append(list.reverse(fresh), params), dict.insert(env, n, Known(target, fresh)))
+          }
+          #(p, Error(_)) -> #([p, ..params], env)
+        }
+      })
+      let job = Job(core.Fun(name, list.reverse(params), t, body), env, [id, ..from])
+      #(State(next + 1, left - { limit - joins.size(body, limit) }, dict.insert(made, key, name), [job, ..jobs]), name)
+    }
+  }
+}
+
+// Keep a helper itself only for a call or a value that has no copy to use.
+fn need(state: State, program: Program, name: String) -> State {
+  let State(next, left, made, jobs) = state
+  let Program(_, helpers, _) = program
+  case dict.has_key(made, name), dict.get(helpers, name) {
+    False, Ok(f) -> State(next, left, dict.insert(made, name, name), [Job(f, dict.new(), []), ..jobs])
+    _, _ -> state
+  }
+}
+
+// Whether an expression names any helper, or a lambda.
+fn uses(table: Dict(String, List(Bool)), e: core.Expr) -> Bool {
+  let core.Expr(_, _, node) = e
+  let some = fn(xs) { list.any(xs, fn(x) { uses(table, x) }) }
+  case node {
+    core.Global(n) -> dict.has_key(table, n)
+    core.Direct(n, xs) -> dict.has_key(table, n) || some(xs)
+    core.Apply(f, xs) -> uses(table, f) || some(xs)
+    core.Make(_, xs) -> some(xs)
+    core.Let(_, core.Expr(_, _, core.Lambda(_, _)), _) -> True
+    core.Binary(_, a, b) | core.Let(_, a, b) -> uses(table, a) || uses(table, b)
+    core.Neg(a) | core.Lambda(_, a) -> uses(table, a)
+    core.Match(x, arms) -> uses(table, x) || list.any(arms, fn(arm) { let core.Arm(_, body) = arm uses(table, body) })
+    _ -> False
+  }
+}
+
+fn reads(at, captures: List(core.Param)) -> List(core.Expr) {
+  list.map(captures, fn(c) { let core.Param(n, t) = c core.Expr(at, t, core.Local(n)) })
+}
+
+fn direct(state: State, scope: Scope, at, name: String, args: List(core.Expr)) -> #(State, core.Node) {
+  let Scope(Program(_, helpers, table) as program, _, env, from) = scope
+  let forwards = list.any(args, fn(x) { case x { core.Expr(_, _, core.Local(n)) -> dict.has_key(env, n) _ -> False } })
+  case dict.get(helpers, name) {
+    Ok(core.Fun(_, _, _, body) as f) -> {
+      let small = forwards || joins.size(body, limit) > 0
+      let #(found, given) = list.map_fold(list.index_map(args, fn(x, i) { #(x, small && opens(table, name, i)) }), state, fn(s, pair) {
+        let #(x, open) = pair
+        case open { True -> case known(s, scope, name, x) { Ok(#(next, k)) -> #(next, Ok(k)) Error(_) -> #(s, Error(Nil)) } False -> #(s, Error(Nil)) }
+      })
+      let #(next, xs) = list.map_fold(list.zip(args, given), found, fn(s, pair) { case pair {
+        #(core.Expr(_, _, core.Local(n)), Ok(Known(_, captures))) -> #(s, reads(at, captures))
+        #(_, Ok(Known(_, captures))) -> #(s, reads(at, captures))
+        #(x, _) -> { let #(after, y) = expr(s, scope, x) #(after, [y]) }
+      } })
+      case list.any(given, result.is_ok) {
+        False -> #(need(next, program, name), core.Direct(name, list.flatten(xs)))
+        True -> { let #(after, id) = copy(next, from, f, given) #(after, core.Direct(id, list.flatten(xs))) }
+      }
+    }
+    Error(_) -> { let #(next, xs) = each(state, scope, args) #(next, core.Direct(name, xs)) }
+  }
+}
+
+fn each(state: State, scope: Scope, xs: List(core.Expr)) -> #(State, List(core.Expr)) {
+  list.map_fold(xs, state, fn(s, x) { expr(s, scope, x) })
+}
+
+// Whether code outside any lambda binds one of these names again.
+fn rebinds(e: core.Expr, names: List(core.Param)) -> Bool {
+  let core.Expr(_, _, node) = e
+  let hit = fn(n) { list.any(names, fn(p) { let core.Param(x, _) = p x == n }) }
+  case node {
+    core.Let(n, a, b) -> hit(n) || rebinds(a, names) || rebinds(b, names)
+    core.Match(x, arms) -> rebinds(x, names) || list.any(arms, fn(arm) {
+      let core.Arm(p, body) = arm
+      list.any(joins.names(p), fn(q) { let core.Param(n, _) = q hit(n) }) || rebinds(body, names)
+    })
+    core.Direct(_, xs) | core.Make(_, xs) -> list.any(xs, fn(x) { rebinds(x, names) })
+    core.Apply(f, xs) -> list.any([f, ..xs], fn(x) { rebinds(x, names) })
+    core.Binary(_, a, b) -> rebinds(a, names) || rebinds(b, names)
+    core.Neg(a) -> rebinds(a, names)
+    _ -> False
+  }
+}
+
+// A lambda bound to a name that the block only calls or passes along. Its
+// captures are read at each call, so they must still mean the same there
+// (Bergstrom et al. §3 call this the rebinding problem).
+fn local(state: State, scope: Scope, n: String, value: core.Expr, body: core.Expr) -> Result(#(State, Scope), Nil) {
+  let Scope(Program(_, _, table) as program, owner, env, from) = scope
+  case value {
+    core.Expr(_, _, core.Lambda(_, _)) if n != "_" -> case unheld(table, body, [n]) {
+      [] -> Error(Nil)
+      _ -> {
+        use #(next, Known(_, captures) as k) <- result.try(known(state, scope, "", value))
+        case rebinds(body, captures) { True -> Error(Nil) False -> Ok(#(next, Scope(program, owner, dict.insert(env, n, k), from))) }
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn block(state: State, scope: Scope, e: core.Expr, steps: List(core.Step)) -> #(State, core.Expr) {
+  case e {
+    core.Expr(at, _, core.Let(n, value, body)) -> case local(state, scope, n, value, body) {
+      Ok(#(next, inner)) -> block(next, inner, body, steps)
+      Error(_) -> {
+        let #(next, x) = expr(state, scope, value)
+        block(next, scope, body, [core.Step(at, n, x), ..steps])
+      }
+    }
+    _ -> { let #(next, last) = expr(state, scope, e) #(next, core.sequence(steps, last)) }
+  }
+}
+
+// Rebuild only what leads to a helper. The test stops at the first one, so
+// testing again further in costs little.
+fn expr(state: State, scope: Scope, e: core.Expr) -> #(State, core.Expr) {
+  let Scope(Program(_, _, table), _, env, _) = scope
+  case dict.size(env) > 0 || uses(table, e) {
+    True -> change(state, scope, e)
+    False -> #(state, e)
+  }
+}
+
+fn change(state: State, scope: Scope, e: core.Expr) -> #(State, core.Expr) {
+  let core.Expr(at, t, node) = e
+  let Scope(program, owner, env, from) = scope
+  let done = fn(pair) { let #(next, x) = pair #(next, core.Expr(at, t, x)) }
+  case node {
+    core.Let(_, _, _) -> block(state, scope, e, [])
+    core.Global(name) -> #(need(state, program, name), e)
+    core.Direct(name, args) -> done(direct(state, scope, at, name, args))
+    core.Apply(f, args) -> {
+      let #(next, xs) = each(state, scope, args)
+      let target = case f { core.Expr(_, _, core.Local(n)) -> dict.get(env, n) _ -> Error(Nil) }
+      case target {
+        Ok(Known(id, captures)) -> done(#(need(next, program, id), core.Direct(id, list.append(xs, reads(at, captures)))))
+        Error(_) -> { let #(after, g) = expr(next, scope, f) done(#(after, core.Apply(g, xs))) }
+      }
+    }
+    core.Make(tag, xs) -> { let #(next, ys) = each(state, scope, xs) done(#(next, core.Make(tag, ys))) }
+    core.Binary(op, a, b) -> {
+      let #(middle, x) = expr(state, scope, a)
+      let #(next, y) = expr(middle, scope, b)
+      done(#(next, core.Binary(op, x, y)))
+    }
+    core.Neg(a) -> { let #(next, x) = expr(state, scope, a) done(#(next, core.Neg(x))) }
+    core.Lambda(ps, body) -> {
+      // No known callback is free in a lambda, so the same name here is
+      // another binding.
+      let #(next, x) = expr(state, Scope(program, owner, dict.new(), from), body)
+      done(#(next, core.Lambda(ps, x)))
+    }
+    core.Match(x, arms) -> {
+      let #(middle, y) = expr(state, scope, x)
+      let #(next, cases) = list.map_fold(arms, middle, fn(s, arm) {
+        let core.Arm(p, body) = arm
+        let #(after, z) = expr(s, scope, body)
+        #(after, core.Arm(p, z))
+      })
+      done(#(next, core.Match(y, cases)))
+    }
+    _ -> #(state, e)
+  }
+}
+
+fn rewrite(program: Program, state: State, rev: List(core.Fun)) -> List(core.Fun) {
+  let State(next, left, made, jobs) = state
+  case jobs {
+    [] -> list.reverse(rev)
+    [Job(core.Fun(name, ps, t, body), env, from), ..rest] -> {
+      let #(after, x) = expr(State(next, left, made, rest), Scope(program, name, env, from), body)
+      rewrite(program, after, [core.Fun(name, ps, t, x), ..rev])
+    }
+  }
+}
+
+pub fn run(functions: List(core.Fun)) -> List(core.Fun) {
+  let names = list.fold(functions, dict.new(), fn(acc, f) { let core.Fun(name, _, _, _) = f dict.insert(acc, name, True) })
+  let #(higher, roots) = list.partition(functions, fn(f) { let core.Fun(_, ps, _, _) = f list.any(ps, fn(p) { let core.Param(_, t) = p callable(t) }) })
+  let helpers = list.fold(higher, dict.new(), fn(acc, f) { let core.Fun(name, _, _, _) = f dict.insert(acc, name, f) })
+  let table = settle(helpers, list.fold(higher, dict.new(), fn(acc, f) {
+    let core.Fun(name, ps, _, _) = f
+    dict.insert(acc, name, list.map(ps, fn(p) { let core.Param(n, t) = p n != "_" && callable(t) }))
+  }))
+  rewrite(Program(names, helpers, table), State(0, growth, dict.new(), list.map(roots, fn(f) { Job(f, dict.new(), []) })), [])
+}
