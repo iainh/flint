@@ -17,7 +17,12 @@
 //// assert task.try_all { Ok(1), Error("no") } == Error(task.TryChildFailed("no", []))
 //// ```
 
+import flint/bytes
+import flint/int
+import flint/io
+import flint/list
 import flint/option.{type Option}
+import flint/result
 
 /// A mandatory cleanup step that failed while a task group was unwinding.
 ///
@@ -117,7 +122,40 @@ pub type Handle(a) { RawHandle(Int) }
 /// }
 /// ```
 @native_only @no_suspend
-pub fn read_ints() -> Result(List(Int), Nil) {}
+pub fn read_ints() -> Result(List(Int), Nil) { read_lines([]) }
+
+@native_only @no_suspend
+fn read_lines(acc: List(Int)) -> Result(List(Int), Nil) {
+  case io.read_line() {
+    Ok(line) -> case read_words(bytes.from_string(line), 0, acc) { Ok(next) -> read_lines(next) Error(_) -> Error(Nil) }
+    Error("end of input") -> Ok(list.reverse(acc))
+    Error(_) -> Error(Nil)
+  }
+}
+
+@no_suspend
+fn read_words(line: bytes.Bytes, i: Int, acc: List(Int)) -> Result(List(Int), Nil) {
+  case bytes.get(line, i) {
+    Error(_) -> Ok(acc)
+    Ok(c) if c == 32 || c >= 9 && c <= 13 -> read_words(line, i + 1, acc)
+    Ok(_) -> {
+      let end = word_end(line, i)
+      let word = bytes.slice(line, i, end - i) |> result.try(bytes.to_string) |> result.try(int.parse)
+      case word {
+        Ok(n) -> read_words(line, end, [n, ..acc])
+        Error(_) -> Error(Nil)
+      }
+    }
+  }
+}
+
+@no_suspend
+fn word_end(line: bytes.Bytes, i: Int) -> Int {
+  case bytes.get(line, i) {
+    Ok(c) if c != 32 && { c < 9 || c > 13 } -> word_end(line, i + 1)
+    _ -> i
+  }
+}
 
 /// Applies `work` to every element of `items` on CPU workers, returning the
 /// results in input order.

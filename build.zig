@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
             .pic = true,
             .link_libc = true,
         }) });
-        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/actor.c", "src/native_owner.c", "src/supervisor.c", "src/channel.c", "src/batch.c", "src/reactor.c", "src/timer_service.c", "src/task_race.c", "src/blocking_pool.c" } });
+        tasks.root_module.addCSourceFiles(.{ .files = &.{ "src/pool.c", "src/task_map.c", "src/task_scope.c", "src/actor.c", "src/native_owner.c", "src/supervisor.c", "src/channel.c", "src/reactor.c", "src/timer_service.c", "src/task_race.c", "src/blocking_pool.c" } });
         compiler.addAnonymousImport(name ++ "-tasks.o", .{ .root_source_file = tasks.getEmittedBin() });
     }
     const library_runtime = b.addObject(.{ .name = "library-runtime", .root_module = b.createModule(.{

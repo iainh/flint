@@ -115,7 +115,7 @@ class Incremental(unittest.TestCase):
             # backend emits only reachable library bodies, never intrinsics.
             self.assertTrue({'fl_entry', 'fl_main', 'fl_main_receipt', 'fl_main_invalid_input', TAX}
                             <= set(cold['generated']))
-            self.assertNotIn('fl_0' + b'flint/int'.hex() + '_parse', cold['generated'])
+            self.assertNotIn('fl_0' + b'flint/bytes'.hex() + '_get_or', cold['generated'])
         else:
             self.assertCountEqual([*cold['checked'], 'fl_entry'], cold['generated'])
         self.assertTrue({'fl_main', 'fl_main_receipt', 'fl_main_invalid_input', TAX,

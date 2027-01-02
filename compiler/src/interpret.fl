@@ -277,7 +277,6 @@ fn primitive(name: String, xs: List(Value)) -> Result(Value, Failure) {
       let suffix = case message { "" -> "" _ -> ": " <> message }
       Error(Trap(location <> ": " <> prefix <> reason <> suffix))
     }
-    "flint/int.parse", [S(s)] -> Ok(wrapped(int.parse(s), I))
     "flint/float.parse", [S(s)] -> Ok(wrapped(float.parse(s), F))
     "flint/writer.new", [] -> Ok(Output(writer.new()))
     "flint/writer.write", [Output(w), S(s)] -> Ok(Output(writer.write(w, s)))
@@ -297,7 +296,6 @@ fn numeric(op: String, xs: List(Value)) -> Result(Value, Failure) {
     "random", [I(n)] -> Ok(I(int.random(n)))
     "random", [] -> Ok(F(float.random()))
     "to_float", [I(n)] | "from_int", [I(n)] -> Ok(F(int.to_float(n)))
-    "base_parse", [S(s), I(n)] -> Ok(wrapped(int.base_parse(s, n), I))
     "format_base", [I(x), I(n)] -> Ok(S(result.unwrap(int.to_base_string(x, n), "")))
     "bitwise_not", [I(x)] -> Ok(I(int.bitwise_not(x)))
     "bitwise_and", [I(x), I(y)] -> Ok(I(int.bitwise_and(x, y)))

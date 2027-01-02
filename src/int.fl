@@ -13,8 +13,11 @@
 //// assert int.clamp(15, min: 0, max: 10) == 10
 //// ```
 
+import flint/bytes
 import flint/float
 import flint/order
+
+const min_value = -9223372036854775808
 
 /// Parses a base-10 integer string with an optional leading `+` or `-`.
 ///
@@ -29,7 +32,7 @@ import flint/order
 /// assert int.parse("+7") == Ok(7)
 /// assert int.parse("12x") == Error(Nil)
 /// ```
-@no_suspend pub fn parse(text: String) -> Result(Int, Nil) {}
+@no_suspend pub fn parse(text: String) -> Result(Int, Nil) { base_parse(text, 10) }
 
 /// Formats `value` as a base-10 decimal string.
 ///
@@ -83,7 +86,40 @@ import flint/order
 /// assert int.base_parse("2", 2) == Error(Nil)
 /// assert int.base_parse("10", 1) == Error(Nil)
 /// ```
-@no_suspend pub fn base_parse(text: String, base: Int) -> Result(Int, Nil) {}
+@no_suspend pub fn base_parse(text: String, base: Int) -> Result(Int, Nil) {
+  let data = bytes.from_string(text)
+  let start = case bytes.get(data, 0) { Ok(43) | Ok(45) -> 1 _ -> 0 }
+  case base >= 2 && base <= 36 && bytes.length(data) > start {
+    False -> Error(Nil)
+    True -> case digits(data, start, base, 0) {
+      Ok(n) -> case bytes.get(data, 0) { Ok(45) -> Ok(n) _ if n > min_value -> Ok(0 - n) _ -> Error(Nil) }
+      Error(_) -> Error(Nil)
+    }
+  }
+}
+
+// Count down from zero, so that the minimum Int fits. Like Rust's core::num
+// and Zig's fmt.parseInt, make room for each digit before taking it. Both
+// release compilers turn this quotient into the product that follows.
+@no_suspend fn digits(data: bytes.Bytes, i: Int, base: Int, n: Int) -> Result(Int, Nil) {
+  case bytes.get(data, i) {
+    Error(_) -> Ok(n)
+    Ok(c) -> case digit(c) {
+      d if d < base && n >= { min_value + d } / base -> digits(data, i + 1, base, n * base - d)
+      _ -> Error(Nil)
+    }
+  }
+}
+
+// The value of an ASCII digit or letter, or 36, which no base reaches.
+@no_suspend fn digit(c: Int) -> Int {
+  case c {
+    _ if c >= 48 && c <= 57 -> c - 48
+    _ if c >= 97 && c <= 122 -> c - 87
+    _ if c >= 65 && c <= 90 -> c - 55
+    _ -> 36
+  }
+}
 
 @no_suspend fn format_base(value: Int, base: Int) -> String {}
 

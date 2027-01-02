@@ -118,7 +118,7 @@ class Supervisor(unittest.TestCase):
                         f'src/fs_{platform}.c', f'src/process_{platform}.c',
                         'compiler/support.c', 'src/runtime.c', 'src/pool.c', 'src/task_map.c',
                         'src/task_scope.c', 'src/native_owner.c', 'src/supervisor.c', 'src/channel.c',
-                        'src/batch.c', 'src/reactor.c', 'src/timer_service.c', 'src/task_race.c',
+                        'src/reactor.c', 'src/timer_service.c', 'src/task_race.c',
                         'src/blocking_pool.c', *flags_cc, '-o', build / PROBE,
                     ], cwd=Path(__file__).resolve().parents[1], check=True, timeout=120)
                 for workers in ('1', '2', '4'):

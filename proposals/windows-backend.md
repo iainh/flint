@@ -29,7 +29,7 @@ Six C runtime files are already portable C17 with no OS headers: [bit_array.c](.
 
 | Runtime unit | Linux dependency today | Windows implementation |
 | --- | --- | --- |
-| [runtime.c](../src/runtime.c), [batch.c](../src/batch.c) | `getrandom`, `flockfile`, `getline`, `open_memstream`, `dlopen(libm.so.6)`, `ssize_t` | `BCryptGenRandom` (`bcrypt.lib`); `_lock_file`/`_unlock_file`; shared portable `fl_getline`; format `fl_inspect` and `fl_echo` into `FlBuffer` (removing `open_memstream` on Linux too); move `<dlfcn.h>` and `<pthread.h>` inside `#ifdef __GLIBC__` (UCRT supplies `pow`/`exp`/`log`); use `ptrdiff_t`/`int64_t` |
+| [runtime.c](../src/runtime.c) | `getrandom`, `flockfile`, `getline`, `open_memstream`, `dlopen(libm.so.6)`, `ssize_t` | `BCryptGenRandom` (`bcrypt.lib`); `_lock_file`/`_unlock_file`; shared portable `fl_getline`; format `fl_inspect` and `fl_echo` into `FlBuffer` (removing `open_memstream` on Linux too); move `<dlfcn.h>` and `<pthread.h>` inside `#ifdef __GLIBC__` (UCRT supplies `pow`/`exp`/`log`); use `ptrdiff_t`/`int64_t` |
 | [runtime.c](../src/runtime.c) `main` | ANSI code-page `argv` and text-mode stdio (`\r\n` and `0x1A` translation) | Convert `GetCommandLineW` with `CommandLineToArgvW` to UTF-8 at startup and set `_O_BINARY` on `stdin` and `stdout` so binary and UTF-8 I/O match Linux byte for byte |
 | [bytes.c](../src/bytes.c) | `fcntl(STDIN_FILENO, O_NONBLOCK)` for `wait = 0` | Drain buffered stdio bytes first, then check `PeekNamedPipe` before reading available bytes without blocking |
 | [pool.c](../src/pool.c), [host.c](../src/host.c), [native_owner.c](../src/native_owner.c) | `pthread_*`, `sysconf`, `sched_getaffinity`, cgroup v2 in the original design | Use the internal [pal_thread.h](../src/pal_thread.h) mappings to `SRWLOCK`, `CONDITION_VARIABLE`, `INIT_ONCE`, `_beginthreadex`, `GetCurrentThreadId` and `GetActiveProcessorCount`, keeping all three C files shared; native owners now live in the runtime rather than the lookup example |
@@ -59,7 +59,7 @@ On Linux, run `front --llvm` in `compiler/` to produce `front.ll`. On Windows 10
 # 1. Precompile the host runtime object (replaces compiler/build-runtime.sh on Windows)
 clang --target=x86_64-pc-windows-msvc -O2 -ffunction-sections -fdata-sections -Isrc -c `
   compiler/support.c src/runtime.c src/bytes.c src/bit_array.c src/string.c `
-  src/fs_win.c src/process_win.c src/batch.c src/pool.c src/task_map.c src/task_scope.c
+  src/fs_win.c src/process_win.c src/pool.c src/task_map.c src/task_scope.c
 llvm-lib /out:build/front-runtime.lib *.obj
 
 # 2. Build stage 1 flint.exe from target-neutral front.ll

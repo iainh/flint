@@ -10,13 +10,6 @@ Formatting 500,000 decimal integers took 6.5–10.0 ms instead of 25.3–29.5 ms
 | format3 | Minimum Int | 29.45 | 9.73 |
 | format4 | Maximum Int | 28.38 | 10.00 |
 | format5 | −1234567890123456 | 28.84 | 9.21 |
-| parse0 | 7 | 13.91 | 13.84 |
-| parse1 | −42 | 13.98 | 13.81 |
-| parse2 | 10001 | 14.82 | 14.07 |
-| parse3 | Minimum Int | 33.18 | 19.09 |
-| parse4 | Maximum Int | 33.16 | 19.49 |
-| parse5 | −1234567890123456 | 28.66 | 17.86 |
-| hex | 7fffffffffffffff | 30.03 | 18.96 |
 | utf80 | ASCII | 11.98 | 1.33 |
 | utf81 | Source lines with π | 13.78 | 13.69 |
 | utf82 | 東京 | 40.08 | 39.78 |

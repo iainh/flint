@@ -175,7 +175,7 @@ const Check = struct {
     fn builtin(c: *Check, loc: Loc, mod: Str, name: Str) !Signature {
         const b = std.meta.stringToEnum(m.Builtin, name) orelse return c.d.fail(loc, "unknown function '{s}.{s}'", .{ mod, name });
         const owner: Str = switch (b) {
-            .parse, .to_string, .concat, .str_eq => "",
+            .to_string, .concat, .str_eq => "",
             else => "flint/io",
         };
         if (!eq(owner, mod)) return c.d.fail(loc, "unknown function '{s}.{s}'", .{ mod, name });
@@ -1590,7 +1590,7 @@ test "user modules never take a runtime symbol" {
     defer arena.deinit();
     const a = arena.allocator();
     // src/int.fl defining random must not become rt.h's fl_int_random.
-    inline for (.{ "rt.h", "host.h", "pool.h", "task_failure.h", "runtime.c", "bytes.c", "bit_array.c", "string.c", "fs_posix.c", "fs_win.c", "process_posix.c", "process_win.c", "batch.c", "pool.c", "task_map.c", "task_scope.c", "actor.c", "actor.h", "native_owner.c", "native_owner.h", "supervisor.c", "channel.c", "channel.h", "reactor.h", "reactor.c", "timer_service.h", "timer_service.c", "task_race.c", "blocking_pool.h", "blocking_pool.c", "host.c", "pal_thread.h", "win_text.h" }) |file| {
+    inline for (.{ "rt.h", "host.h", "pool.h", "task_failure.h", "runtime.c", "bytes.c", "bit_array.c", "string.c", "fs_posix.c", "fs_win.c", "process_posix.c", "process_win.c", "pool.c", "task_map.c", "task_scope.c", "actor.c", "actor.h", "native_owner.c", "native_owner.h", "supervisor.c", "channel.c", "channel.h", "reactor.h", "reactor.c", "timer_service.h", "timer_service.c", "task_race.c", "blocking_pool.h", "blocking_pool.c", "host.c", "pal_thread.h", "win_text.h" }) |file| {
         const text: Str = @embedFile(file);
         var i: usize = 0;
         while (std.mem.findPos(u8, text, i, "fl_")) |start| {

@@ -177,22 +177,6 @@ static void check_decimal(void) {
     assert(fl_str_eq(fl_to_string(0), TEXT("0")));
     assert(fl_str_eq(fl_to_string(INT64_MIN), TEXT("-9223372036854775808")));
     assert(fl_str_eq(fl_int_format_base(100020003, 10), TEXT("100020003")));
-    const Word values[] = {INT64_MIN, INT64_MAX, -199, 0, 200};
-    for (size_t i = 0; i < sizeof values / sizeof *values; i++) {
-        Word result = fl_parse(fl_to_string(values[i]));
-        assert(fl_tag(result) == 0 && fl_field(result, 0) == values[i]);
-        fl_drop(result);
-    }
-    Word result = fl_parse(TEXT("+002"));
-    assert(fl_tag(result) == 0 && fl_field(result, 0) == 2);
-    fl_drop(result);
-    Word bad[] = {TEXT(""), TEXT("-"), TEXT("+"), TEXT(" 1"), TEXT("2 "), TEXT("1\0x"),
-                  TEXT("9223372036854775808"), TEXT("-9223372036854775809"), TEXT("-92233720368547758080")};
-    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
-        result = fl_parse(bad[i]);
-        assert(fl_tag(result) == 1 && fl_field(result, 0) == 0);
-        fl_drop(result);
-    }
     assert(fl_int_random(0) == 0 && fl_int_random(1) == 0 && fl_int_random(-1) == -1);
     assert(fl_int_random(INT64_MIN) < 0 && fl_int_random(INT64_MAX) >= 0);
 }

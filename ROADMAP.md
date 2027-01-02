@@ -594,7 +594,8 @@ Use the [runtime reduction proposal](proposals/reducing-c-runtime.md) to evaluat
 
 - [x] Eliminate the temporary `Result` in an immediate `case bytes.get` without changing bounds errors. Measure allocations separately from borrowed reads.
 - [x] [Port path operations](src/path.fl) and compare both compilers and interpreters. [Test both platforms' rules](tests/bootstrap.py) on every host.
-- [ ] [Move tokenization and integer parsing into Flint](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly). Preserve error order, overflow handling and bounded stack use. Compare byte scans with the native implementations before replacing them.
+- [x] [Parse integers and `task.read_ints` input](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly) in Flint and delete `src/batch.c`.
+- [ ] [Move tokenization into Flint](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly). Preserve error order, overflow handling and bounded stack use. Compare byte scans with the native implementations before replacing them.
 - [ ] [Use ordinary `BitArray` construction](proposals/reducing-c-runtime.md#phase-3-make-bitarray-the-binary-builder) for a codec. Check growth, unaligned writes and shared snapshots. Port a Unicode operation without per-byte allocations or startup table construction.
 - [ ] [Share filesystem policy](proposals/reducing-c-runtime.md#phase-4-share-platform-policy-without-leaking-handles) while keeping OS handles native. Verify filtering, ordering, invalid names and cleanup before deleting either implementation.
 

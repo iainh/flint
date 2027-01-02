@@ -25,24 +25,8 @@ int main(void) {
         uint64_t start = now();
         for (int j = 0; j < 500000; j++) fl_drop(fl_to_string(values[i]));
         printf("format%d,%" PRIu64 "\n", i, now() - start);
-        start = now();
-        for (int j = 0; j < 500000; j++) {
-            Word result = fl_parse(fl_copy(text));
-            assert(fl_tag(result) == 0 && fl_field_borrow(result, 0) == values[i]);
-            fl_drop(result);
-        }
-        printf("parse%d,%" PRIu64 "\n", i, now() - start);
         fl_drop(text);
     }
-    Word hex = fl_literal("7fffffffffffffff", 16);
-    uint64_t begin = now();
-    for (int j = 0; j < 500000; j++) {
-        Word result = fl_int_base_parse(fl_copy(hex), 16);
-        assert(fl_tag(result) == 0 && fl_field_borrow(result, 0) == INT64_MAX);
-        fl_drop(result);
-    }
-    printf("hex,%" PRIu64 "\n", now() - begin);
-    fl_drop(hex);
     static unsigned char input[65536];
     const char *patterns[] = {"0123456789abcdef", "var name = 12345; // comment π\n", "東京", "aπ"};
     for (int i = 0; i < 4; i++) {

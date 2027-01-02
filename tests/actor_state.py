@@ -50,8 +50,8 @@ class ActorState(unittest.TestCase):
                             'gcc', '-std=c11', '-O1', '-g', '-no-pie', '-pthread', '-Isrc',
                             '-fsanitize=address', '-Wl,--wrap=fl_entry,--wrap=fl_array_set_or_keep',
                             build / 'program.o', 'bench/actor_state.c', 'compiler/support.c',
-                            'src/runtime.c', 'src/pool.c', 'src/task_map.c', 'src/task_scope.c',
-                            'src/actor.c', 'src/native_owner.c', 'src/supervisor.c', 'src/channel.c', 'src/batch.c', 'src/reactor.c',
+                            'src/runtime.c', 'src/bytes.c', 'src/pool.c', 'src/task_map.c', 'src/task_scope.c',
+                            'src/actor.c', 'src/native_owner.c', 'src/supervisor.c', 'src/channel.c', 'src/reactor.c',
                             'src/timer_service.c', 'src/task_race.c', 'src/blocking_pool.c',
                             '-o', checked,
                         ], cwd=ROOT, check=True, timeout=120)

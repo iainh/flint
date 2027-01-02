@@ -813,7 +813,7 @@ static Word line_text(const char *line, size_t len) {
 
 // POSIX getline(3) for every C library. The caller locks the stream, owns
 // *line and frees it even on failure. Embedded NUL bytes stay in the record.
-int64_t fl_getline(char **line, size_t *capacity, FILE *in) {
+static int64_t read_record(char **line, size_t *capacity, FILE *in) {
     size_t len = 0;
     int c;
     while ((c = getc_locked(in)) != EOF) {
@@ -858,7 +858,7 @@ Word fl_read_line_raw(void) {
     // Let stdio refill, join split records and handle unterminated final lines.
     char *line = NULL;
     size_t capacity = 0;
-    int64_t len = fl_getline(&line, &capacity, stdin);
+    int64_t len = read_record(&line, &capacity, stdin);
     Word result;
     if (len < 0 || ferror(stdin)) {
         const char *message = feof(stdin) ? "end of input" : "read failed";
@@ -876,36 +876,6 @@ Word fl_read_line(void) {
     Word raw = fl_read_line_raw();
     Word text = raw & ~(Word)1;
     return fl_make(raw & 1, 1, 1, &text);
-}
-
-Word fl_parse(Word string) { return fl_int_base_parse(string, 10); }
-
-Word fl_int_base_parse(Word string, Word base) {
-    String *s = (String *)string;
-    int negative = s->len && s->bytes[0] == '-';
-    size_t i = negative || (s->len && s->bytes[0] == '+');
-    if (i == s->len || base < 2 || base > 36) goto invalid;
-    // As in Rust core::num and Zig fmt.parseIntWithSign, check the multiply
-    // and digit step directly instead of dividing by a dynamic base per byte.
-    // Stay negative until the end so INT64_MIN is representable throughout.
-    Word value = 0;
-    for (; i < s->len; i++) {
-        int c = s->bytes[i];
-        int digit;
-        if (c >= '0' && c <= '9') digit = c - '0';
-        else if (c >= 'a' && c <= 'z') digit = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'Z') digit = c - 'A' + 10;
-        else goto invalid;
-        if (digit >= base || __builtin_mul_overflow(value, base, &value) ||
-            __builtin_sub_overflow(value, digit, &value)) goto invalid;
-    }
-    if (!negative && value == INT64_MIN) goto invalid;
-    fl_drop(string);
-    if (!negative) value = -value;
-    return fl_make(0, 1, 0, &value);
-invalid:
-    fl_drop(string);
-    return fl_make(1, 1, 0, &(Word){0});
 }
 
 // format_base is private to flint/int; the wrapper checks dynamic bases.

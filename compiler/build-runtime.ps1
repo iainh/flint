@@ -12,7 +12,7 @@ $ErrorActionPreference = "Stop"
 $dir = Join-Path $Root "build"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $sources = @("compiler/support.c", "src/runtime.c", "src/bytes.c", "src/bit_array.c", "src/string.c",
-    "src/fs_win.c", "src/process_win.c", "src/batch.c", "src/pool.c", "src/task_map.c",
+    "src/fs_win.c", "src/process_win.c", "src/pool.c", "src/task_map.c",
     "src/task_scope.c", "src/actor.c", "src/native_owner.c", "src/supervisor.c", "src/channel.c", "src/reactor.c", "src/timer_service.c", "src/task_race.c", "src/blocking_pool.c")
 
 function Build-Runtime([string]$name, [string[]]$extra, [string[]]$files) {

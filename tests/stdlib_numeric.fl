@@ -1,9 +1,15 @@
 import flint/float
 import flint/int
+import flint/list
 import flint/order
 
 pub fn main() -> Nil {
   assert int.parse("+123") == Ok(123)
+  assert list.map(["-9223372036854775808", "9223372036854775807", "-199", "0", "-0", "+002"], int.parse)
+    == [Ok(-9223372036854775808), Ok(9223372036854775807), Ok(-199), Ok(0), Ok(0), Ok(2)]
+  assert list.all(["", "-", "+", "+-1", " 1", "2 ", "1\u{0}", "1_0", "é", "9223372036854775808", "-9223372036854775809", "-92233720368547758080"],
+    fn(s) { int.parse(s) == Error(Nil) })
+  assert int.base_parse("zZ", 36) == Ok(1295)
   assert int.base_parse("-Ff", 16) == Ok(-255)
   assert int.base_parse("101", 1) == Error(Nil)
   assert int.base_parse("z", 37) == Error(Nil)

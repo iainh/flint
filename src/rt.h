@@ -27,9 +27,6 @@ Word fl_array_set_or_keep(Word array, Word index, Word value);
 // Borrow the words and their contents. End the borrow before consuming the owner.
 const Word *fl_array_data(Word array, Word *len);
 Word fl_literal(const char *, Word len);
-// POSIX getline(3) on every C library, without the stream lock. Hold
-// flockfile (or _lock_file on Windows) around calls. -1 means EOF or error.
-int64_t fl_getline(char **line, size_t *capacity, FILE *in);
 // Private read buffer for files and pipes. Start zeroed. On error free
 // storage; on success finish consumes it and returns immutable Bytes.
 typedef struct {
@@ -191,8 +188,6 @@ Word fl_process_env(Word name);
 Word fl_writer_new(void);
 Word fl_writer_write(Word buffer, Word text);
 Word fl_writer_finish(Word buffer);
-Word fl_parse(Word string);
-Word fl_int_base_parse(Word string, Word base);
 Word fl_int_format_base(Word value, Word base);
 Word fl_int_bitwise_and(Word x, Word y);
 Word fl_int_bitwise_or(Word x, Word y);

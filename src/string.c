@@ -308,7 +308,7 @@ Word fl_string_split(Word text, Word separator) {
     const char *bytes = fl_bytes(text), *sep = fl_bytes(separator);
     Word len = fl_length(text), n = fl_length(separator);
     // Match forward so overlapping separators favour the leftmost match.
-    // As in src/batch.c, build the immutable list backwards without recursion.
+    // Build the immutable list backwards without recursion.
     size_t count = 0, capacity = 0;
     Word *parts = NULL;
     Word start = 0;

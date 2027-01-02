@@ -5,7 +5,7 @@
 | Phase | What moves to Flint | Release check |
 | --- | --- | --- |
 | 1. Paths | Joining paths and finding components | Delete `src/path.c`. Run the same Flint cases through both interpreters and native compilers, including a Windows bootstrap. |
-| 2. Input and numbers | Batch tokenization, integer parsing and selected byte scans | Remove the C batch parser and its dependency on `fl_parse`. Reject overflow without trapping. Compare throughput and allocations. |
+| 2. Input and numbers | Batch tokenization, integer parsing and selected byte scans | `src/batch.c` and `fl_parse` are gone. Reject overflow without trapping. Compare throughput and allocations. |
 | 3. Binary data and text | Encoding, Unicode lookup and text traversal | Port one binary encoder and one Unicode operation without allocating per byte or building tables at startup. |
 | 4. Platform services | Policy shared by Linux and Windows | Replace one duplicated filesystem operation with a Flint implementation over narrower native calls. Preserve errors, ordering and cleanup. |
 
@@ -44,7 +44,6 @@ At the proposal baseline, `wc -l src/*.c` counts 5,268 lines across all targets.
 
 | Source | Lines | Boundary to preserve |
 | --- | ---: | --- |
-| Paths and [batch input](../src/batch.c) | 148 | Platform choice and native stream access |
 | [Bytes](../src/bytes.c), [bit arrays](../src/bit_array.c) and [strings](../src/string.c) | 1,097 | Storage, shared slices and measured fast paths |
 | Filesystem and processes on [Linux](../src/fs_posix.c) and [Windows](../src/fs_win.c) | 1,833 | OS handles, platform encodings, blocking calls and cleanup |
 | [Pool](../src/pool.c), task maps, scopes and [host admission](../src/host.c) | 597 | Synchronization, cancellation, callback admission and joins |
@@ -90,7 +89,7 @@ Retire the [intrinsic mappings](../compiler/src/intrinsic.fl), interpreter dispa
 
 ## Phase 2: Let the parser consume tokens directly
 
-The [batch reader](../src/batch.c) calls `fl_parse` directly. Porting `int.parse` alone would leave a second parser in the runtime. Move the consumer first.
+**Integer parsing and `task.read_ints` are done in 0.24.** [`int.parse`](../src/int.fl) and the [batch reader](../src/task.fl) are ordinary Flint. Release builds return the `Result` in registers, compare with a quotient by multiplying and lend the text to the digit loop. Against the C parser with a digit loop that checks each product, parsing takes 4–23% less time up to 10 digits and 21–55% more on 19 digits. Fusing a split with its consumer, described below, remains open.
 
 The probe used alternating `12` and `-7` tokens with one space between them. `list.try_map(string.split(text, " "), int.parse)` followed by `int.sum` returned 10,240 for 4,096 tokens. Splitting and counting already cost 8,201 allocations. Adding parsing and summing cost another 8,193. Optimizing just the digit loop would miss the intermediate strings, lists and results.
 
