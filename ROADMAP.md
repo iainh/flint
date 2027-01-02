@@ -602,6 +602,10 @@ Use the [runtime reduction proposal](proposals/reducing-c-runtime.md) to evaluat
 - [x] [Format and parse Floats](src/decimal.fl), [inspect values](src/inspect.fl) and [compare and hash them](proposals/reducing-c-runtime.md#equality-and-hashing-walk-values-in-flint) in Flint.
 - [x] [Share filesystem policy](proposals/reducing-c-runtime.md#phase-4-share-platform-policy-without-leaking-handles) while keeping OS handles native. Verify filtering, ordering, invalid names and cleanup before deleting either implementation.
 
+## After 0.24 · Vectorize byte loops
+
+- [ ] [Compile a Flint byte scan to 16-byte steps](proposals/reducing-c-runtime.md#vectorize-byte-loops-in-the-compilers) in both compilers, then write `bytes.skip_ascii_line` in Flint and delete the SSE2 and NEON versions. Match or beat the C on lines from 0 to 1,000 bytes. Leave word and space scans scalar unless real parsing gets faster. Check every stopping offset around a vector boundary, never read past the end, and time it on ARM64.
+
 ## Deferred editor checks
 
 - [ ] Verify live diagnostics, hover, completion, formatting and cross-file rename in [Zed on Windows](editors/zed/README.md#check-the-receipt-project) using the receipt project. Record the Zed and Flint versions tested.

@@ -116,7 +116,27 @@ Start with the [existing list fusion pass](../src/list_fusion.zig), which handle
 
 For decimal parsing, specialize the ordinary `base_parse(text, 10)` call so the loop can share its overflow bounds across digits. Compare it with a dynamic base of 10 and with bases 2 and 36. Keep `Error(Nil)` on malformed or overflowing inputs. Require no allocations per digit, no temporary token strings in the fused case and bounded stack use. Attribute the unavoidable result list separately. For the sum probe, don't accumulate early: an overflowing prefix followed by a bad token must return the parse error before any sum runs.
 
-`bytes.skip_spaces`, `bytes.skip_ascii_word` and `bytes.decode` are ordinary Flint in 0.24. Neither compiler needs its own word scan any more. With these and the string port, parsing the compiler's sources takes about 2% less time. [bytes.c](../src/bytes.c) still scans lines with SSE2 or NEON. Compare the scalar loop with the native scan on short lines, long comments and a non-ASCII byte at either side of a vector boundary. Preserve the exact stopping offset. Keep a faster native operation if the Flint loop loses on real source files.
+`bytes.skip_spaces`, `bytes.skip_ascii_word` and `bytes.decode` are ordinary Flint in 0.24. Neither compiler needs its own word scan any more. With these and the string port, parsing the compiler's sources takes about 2% less time. [bytes.c](../src/bytes.c) still scans lines with SSE2 or NEON, because a Flint loop takes up to five times as long.
+
+### Vectorize byte loops in the compilers
+
+**This is planned after 0.24.** LLVM turns the Flint line scan into nearly the same code as a scalar C loop, and the two take the same time. The overflow check on the index costs nothing measurable. The rest of the gap is SIMD. Nanoseconds per line on x86-64, median of 15 runs with Clang 19:
+
+| Line | C with SSE2 | Scalar C | Flint | Flint's loop as `<16 x i8>` LLVM |
+| --- | ---: | ---: | ---: | ---: |
+| 4 bytes | 2.1 | 5.3 | 4.0 | 2.4 |
+| 30 bytes | 3.4 | 30 | 16 | 3.1 |
+| 80 bytes | 13 | 56 | 54 | 6.2 |
+| 1,000 bytes | 355 | 496 | 501 | 70 |
+| Comments in Flint's sources | 8.0 | 32 | 31 | 5.7 |
+
+The last column is hand-written. It stopped at the same offset as scalar C in every one of about 2 million scans. The C is slower on long lines because Clang adds each step's bit count to the index, so a step waits for the one before. Return from the block that finds the byte instead.
+
+LLVM won't do this for us. Clang 19 doesn't vectorize a loop with a data-dependent exit. LLVM 21 does when the readable size is a constant, but reports "potentially faulting early exit loop" when it is a run-time length.
+
+Recognize a self tail call that reads one byte with `bytes.get_or`, compares it with constants and steps by one. Apply the same comparisons to 16 bytes while that many remain, and finish with the scalar loop. LLVM vector types serve both x86-64 and ARM64.
+
+**Choose the loops with care.** Vector word and space scans are 2 to 6 times faster alone, yet each made parsing about 1% slower, as in [an earlier trial](../bench/bootstrap.md#simd-helps-most-on-long-comments). One rule to test is to vectorize only a loop that stops on few byte values. The line scan itself changed the time to parse the compiler by less than 0.2%. Expect gains on long comments and in programs that scan long text.
 
 ## Phase 3: Make `BitArray` the binary builder
 
