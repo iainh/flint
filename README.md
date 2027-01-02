@@ -2,7 +2,7 @@
 
 **Flint is Gleam compiled to native executables.** You write Gleam's syntax and types in `.fl` files, and Flint builds small native programs for Linux and Windows that call C directly, with no virtual machine or garbage collector.
 
-```flint
+```gleam
 import flint/int
 import flint/io
 import flint/list
