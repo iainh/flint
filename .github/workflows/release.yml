@@ -1,0 +1,86 @@
+# Package a tagged commit and attach the files to its draft release. Push the
+# tag, create the draft with its notes, then run this by hand. It replaces the
+# checksums at the end of the notes and leaves the release as a draft, so that
+# someone can check the files before publishing.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag with a draft release, such as v0.24.0
+        required: true
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ inputs.tag }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    name: Package and upload
+    # The archive needs at least the glibc version that it was linked with.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - name: Require a draft release
+        run: test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true
+      # Windows CI packages and tests the same commit. Don't build it twice.
+      - name: Download the Windows archive that CI tested
+        run: |
+          run="$(gh run list --workflow windows.yml --commit "$(git rev-parse HEAD)" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          test -n "$run" || { echo "No successful Windows run for $TAG" >&2; exit 1; }
+          gh run download "$run" -n flint-windows-x86_64 -D "$RUNNER_TEMP/windows"
+          mkdir "$RUNNER_TEMP/release"
+          mv "$RUNNER_TEMP/windows/flint-windows-x86_64.zip" "$RUNNER_TEMP/release/flint-$TAG-windows-x86_64.zip"
+      - name: Install Clang, SQLite and Zig
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld llvm libsqlite3-dev pkg-config
+          version="$(tr -d ' \t\r\n' < .zigversion)"
+          url="$(curl -fsSL https://ziglang.org/download/index.json | python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]]["x86_64-linux"]["tarball"])' "$version")"
+          curl -fsSL "$url" | tar -xJ -C "$RUNNER_TEMP"
+          echo "$(ls -d "$RUNNER_TEMP"/zig-*)" >> "$GITHUB_PATH"
+      - name: Package Linux
+        run: |
+          dist="$RUNNER_TEMP/dist"
+          mkdir "$dist"
+          git archive HEAD | tar -x -C "$dist"
+          zig build -Doptimize=ReleaseFast
+          (cd compiler && ../zig-out/bin/flint build --release)
+          cp zig-out/bin/flint compiler/build/front "$dist/"
+          strip "$dist/flint" "$dist/front"
+          sh compiler/build-runtime.sh "$dist"
+          tar -czf "$RUNNER_TEMP/release/flint-$TAG-linux-x86_64.tar.gz" -C "$dist" .
+      - name: Test the extracted Linux archive
+        run: |
+          root="$RUNNER_TEMP/verified"
+          mkdir "$root"
+          tar -xzf "$RUNNER_TEMP/release/flint-$TAG-linux-x86_64.tar.gz" -C "$root"
+          for compiler in flint front; do
+            test "$("$root/$compiler" --version)" = "flint ${TAG#v}"
+            (cd "$root/examples/lookup" && FLINT_WORKERS=1 "$root/$compiler" run --release -- --self-test)
+          done
+          python3 tests/bootstrap.py --suite "$root/flint" "$root/front"
+      - name: Package the VS Code extension
+        working-directory: editors/vscode
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npx --yes @vscode/vsce@4.1.1 package -o "$RUNNER_TEMP/release/flint-${TAG#v}.vsix"
+      - name: Upload the files and their checksums
+        run: |
+          cd "$RUNNER_TEMP/release"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body | tr -d '\r' | sed '/^### SHA-256/,$d' > ../notes.md
+          { printf '### SHA-256\n\n'; sha256sum -- * | sed -E 's/^([0-9a-f]+) +(.*)$/- `\2`: `\1`/'; } >> ../notes.md
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber -- *
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file ../notes.md
+          cat ../notes.md >> "$GITHUB_STEP_SUMMARY"
