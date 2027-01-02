@@ -16,6 +16,7 @@
 import flint/bit_array
 import flint/bytes
 import flint/decimal
+import flint/int
 import flint/order
 import flint/string
 
@@ -51,7 +52,10 @@ import flint/string
 /// let x = float.random()
 /// assert x >=. 0.0 && x <. 1.0
 /// ```
-@no_suspend pub fn random() -> Float {}
+@no_suspend pub fn random() -> Float {
+  // Every multiple of 2^-53 in [0, 1) is exactly representable.
+  from_int(int.random(9_007_199_254_740_992)) /. 9_007_199_254_740_992.0
+}
 
 /// Returns the larger of `a` and `b`.
 ///
@@ -153,7 +157,16 @@ import flint/string
 /// assert float.ceiling(2.1) == 3.0
 /// assert float.ceiling(-2.1) == -2.0
 /// ```
-@no_suspend pub fn ceiling(x: Float) -> Float {}
+@no_suspend pub fn ceiling(x: Float) -> Float {
+  // From 2^52 on, every Float is whole. Keep the sign of zero, and NaN.
+  case absolute_value(x) <. 4503599627370496.0 && x != 0.0 {
+    True -> {
+      let whole = from_int(truncate(x))
+      case whole <. x { True -> whole +. 1.0 False -> whole }
+    }
+    False -> x
+  }
+}
 
 /// Rounds `x` down towards negative infinity to the largest integral `Float`
 /// not greater than `x`.

@@ -998,20 +998,8 @@ Word fl_float_ge(Word a, Word b) { return as_float(a) >= as_float(b); }
 Word fl_float_eq(Word a, Word b) { return as_float(a) == as_float(b); }
 Word fl_float_ne(Word a, Word b) { return as_float(a) != as_float(b); }
 Word fl_float_neg(Word a) { return float_bits(-as_float(a)); }
-Word fl_float_ceiling(Word a) {
-    double x = as_float(a);
-    if (!(x > -0x1p52 && x < 0x1p52) || x == 0) return a;
-    double whole = (Word)x;
-    return float_bits(whole < x ? whole + 1 : whole);
-}
-
 Word fl_int_to_float(Word value) { return float_bits((double)value); }
 Word fl_float_from_int(Word value) { return fl_int_to_float(value); }
-Word fl_float_random(void) {
-    // Every multiple of 2^-53 in [0, 1) is exactly representable.
-    return float_bits(fl_int_random(INT64_C(1) << 53) * 0x1p-53);
-}
-
 Word fl_float_truncate(Word value) {
     double x = as_float(value);
     // INT64_MAX itself rounds up to 2^63 when converted to double.

@@ -287,7 +287,6 @@ fn numeric(op: String, xs: List(Value)) -> Result(Value, Failure) {
   case op, xs {
     "to_string", [I(n)] -> Ok(S(int.to_string(n)))
     "random", [I(n)] -> Ok(I(int.random(n)))
-    "random", [] -> Ok(F(float.random()))
     "to_float", [I(n)] | "from_int", [I(n)] -> Ok(F(int.to_float(n)))
     "bitwise_not", [I(x)] -> Ok(I(int.bitwise_not(x)))
     "bitwise_and", [I(x), I(y)] -> Ok(I(int.bitwise_and(x, y)))
@@ -296,7 +295,6 @@ fn numeric(op: String, xs: List(Value)) -> Result(Value, Failure) {
     "bitwise_shift_left", [I(x), I(y)] -> Ok(I(int.bitwise_shift_left(x, y)))
     "bitwise_shift_right", [I(x), I(y)] -> Ok(I(int.bitwise_shift_right(x, y)))
     "truncate", [F(n)] -> Ok(I(float.truncate(n)))
-    "ceiling", [F(n)] -> Ok(F(float.ceiling(n)))
     "exponential", [F(n)] -> Ok(F(float.exponential(n)))
     "do_log", [F(n)] -> Ok(F(result.unwrap(float.logarithm(n), 0.0)))
     "do_power", [F(x), F(y)] -> Ok(F(result.unwrap(float.power(x, y), 0.0)))
