@@ -264,6 +264,7 @@ fn primitive(name: String, xs: List(Value)) -> Result(Value, Failure) {
     "flint/io.print_error", [S(s)] -> { io.print_error(s) Ok(I(0)) }
     "flint/io.println_error", [S(s)] -> { io.println_error(s) Ok(I(0)) }
     "flint/io.println_int", [I(n)] -> { io.println_int(n) Ok(I(0)) }
+    "flint/process.host_target", [] -> Ok(S(process.host_target()))
     "flint/process.set_exit_status", [I(n)] -> { process.set_exit_status(n) Ok(I(0)) }
     "inspect$", [v, S(schema)] -> Ok(S(display(v, inspection.parse(schema), [], 256)))
     "echo$", [v, S(label), S(location), S(schema)] -> {
@@ -281,9 +282,6 @@ fn primitive(name: String, xs: List(Value)) -> Result(Value, Failure) {
     "flint/writer.new", [] -> Ok(Output(writer.new()))
     "flint/writer.write", [Output(w), S(s)] -> Ok(Output(writer.write(w, s)))
     "flint/writer.finish", [Output(w)] -> Ok(S(writer.finish(w)))
-    "flint/path.basename", [S(s)] -> Ok(S(path.basename(s)))
-    "flint/path.dirname", [S(s)] -> Ok(S(path.dirname(s)))
-    "flint/path.join", [S(a), S(b)] -> Ok(S(path.join(a, b)))
     "flint/int." <> op, _ | "flint/float." <> op, _ -> numeric(op, xs)
     "flint/string." <> op, _ -> strings(op, xs)
     "flint/bytes." <> op, _ -> buffers(op, xs)

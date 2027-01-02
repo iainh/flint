@@ -34,7 +34,7 @@ Six C runtime files are already portable C17 with no OS headers: [bit_array.c](.
 | [bytes.c](../src/bytes.c) | `fcntl(STDIN_FILENO, O_NONBLOCK)` for `wait = 0` | Drain buffered stdio bytes first, then check `PeekNamedPipe` before reading available bytes without blocking |
 | [pool.c](../src/pool.c), [host.c](../src/host.c), [native_owner.c](../src/native_owner.c) | `pthread_*`, `sysconf`, `sched_getaffinity`, cgroup v2 in the original design | Use the internal [pal_thread.h](../src/pal_thread.h) mappings to `SRWLOCK`, `CONDITION_VARIABLE`, `INIT_ONCE`, `_beginthreadex`, `GetCurrentThreadId` and `GetActiveProcessorCount`, keeping all three C files shared; native owners now live in the runtime rather than the lookup example |
 | [fs.c](../src/fs.c) | POSIX fd/`*at` calls, `flock`, `mkdtemp`, `/proc/self/exe`, `/proc/pid/fd` | Split into `src/fs_posix.c` and `src/fs_win.c` using UTF-16 Win32 APIs (`CreateFileW`, `FILE_FLAG_OPEN_REPARSE_POINT`, `GetFinalPathNameByHandleW`, `GetModuleFileNameW`, `FindFirstFileExW`, `LockFileEx`, `MoveFileExW` and `OVERLAPPED` reads), avoiding fixed `MAX_PATH` buffers |
-| [path.c](../src/path.c) | Unix `/` lexical rules only | Accept both `\` and `/` separators, drive roots (`C:\`, `C:/`) and UNC roots (`\\server\share`) on Windows while keeping Unix semantics on Linux |
+| `path.c`, now [path.fl](../src/path.fl) | Unix `/` lexical rules only | Accept both `\` and `/` separators, drive roots (`C:\`, `C:/`) and UNC roots (`\\server\share`) on Windows while keeping Unix semantics on Linux |
 | [process.c](../src/process.c) | `posix_spawnp`, `pipe2`, `poll`, `execv`, `clock_gettime`, `nanosleep` | Split into `src/process_posix.c` and `src/process_win.c` using `CreateProcessW`, Win32 command-line quoting, `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, a stderr reader thread to avoid pipe deadlocks, `QueryPerformanceCounter`, `Sleep`, `process.env` (`GetEnvironmentVariableW`) and spawn-then-`ExitProcess` for `fl_process_exec` |
 | [sqlite_shim.c](../examples/directory/c/sqlite_shim.c), [sales sqlite_shim.c](../examples/sales/c/sqlite_shim.c) | `/tmp/flint-XXXXXX`, `mkstemp`, `unlink` | `GetTempPathW` + `CreateFileW(CREATE_NEW)` and `DeleteFileW` via UTF-16 (`sqlite3_open` already accepts UTF-8 on Windows) |
 
@@ -59,7 +59,7 @@ On Linux, run `front --llvm` in `compiler/` to produce `front.ll`. On Windows 10
 # 1. Precompile the host runtime object (replaces compiler/build-runtime.sh on Windows)
 clang --target=x86_64-pc-windows-msvc -O2 -ffunction-sections -fdata-sections -Isrc -c `
   compiler/support.c src/runtime.c src/bytes.c src/bit_array.c src/string.c `
-  src/fs_win.c src/path.c src/process_win.c src/batch.c src/pool.c src/task_map.c src/task_scope.c
+  src/fs_win.c src/process_win.c src/batch.c src/pool.c src/task_map.c src/task_scope.c
 llvm-lib /out:build/front-runtime.lib *.obj
 
 # 2. Build stage 1 flint.exe from target-neutral front.ll

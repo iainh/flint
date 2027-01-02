@@ -6,7 +6,7 @@
 //
 // Paths go through the wide API and GetFullPathNameW, so both separators
 // work. Long paths get the \\?\ prefix instead of a fixed MAX_PATH buffer.
-// Results use forward slashes, matching src/path.c and editor_path.fl.
+// Results use forward slashes, matching src/path.fl and editor_path.fl.
 #include "win_text.h"
 #include <stdint.h>
 #include <string.h>

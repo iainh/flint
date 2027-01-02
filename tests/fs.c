@@ -77,20 +77,6 @@ static void listing(Word result, const char *names[], size_t count) {
 }
 
 int main(void) {
-    assert(fl_str_eq(fl_path_join(LIT(""), LIT("a")), LIT("a")));
-    assert(fl_str_eq(fl_path_join(LIT("a"), LIT("")), LIT("a")));
-    assert(fl_str_eq(fl_path_join(LIT("a/"), LIT("../b")), LIT("a/../b")));
-    assert(fl_str_eq(fl_path_join(LIT("a"), LIT("/b")), LIT("/b")));
-    assert(fl_str_eq(fl_path_join(LIT("a\0b"), LIT("c")), LIT("a\0b/c")));
-    assert(fl_str_eq(fl_path_basename(LIT("")), LIT(".")));
-    assert(fl_str_eq(fl_path_basename(LIT("///")), LIT("/")));
-    assert(fl_str_eq(fl_path_basename(LIT("a//b\0c/")), LIT("b\0c")));
-    assert(fl_str_eq(fl_path_dirname(LIT("")), LIT(".")));
-    assert(fl_str_eq(fl_path_dirname(LIT("///")), LIT("/")));
-    assert(fl_str_eq(fl_path_dirname(LIT("/a/")), LIT("/")));
-    assert(fl_str_eq(fl_path_dirname(LIT("a")), LIT(".")));
-    assert(fl_str_eq(fl_path_dirname(LIT("a/b///c//")), LIT("a/b")));
-
     char root[] = "/tmp/flint-fs-XXXXXX";
     assert(mkdtemp(root) && chdir(root) == 0);
     unit(fl_fs_mkdir(LIT("dir")));

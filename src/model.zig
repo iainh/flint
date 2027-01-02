@@ -54,7 +54,7 @@ pub fn nativePrimitive(name: Str) bool {
 
 // Only compiler-provided files can declare these word-ABI entry points.
 // A project's src/bytes.fl must never acquire the runtime's privileges.
-pub const runtime_modules = .{ "bit_array", "bytes", "string", "fs", "path", "process" };
+pub const runtime_modules = .{ "bit_array", "bytes", "string", "fs", "process" };
 pub const bit_prefix = "bits$.";
 pub fn runtimeModule(path: Str) ?Str {
     inline for (runtime_modules ++ .{ "args", "float", "int", "writer" }) |name| {

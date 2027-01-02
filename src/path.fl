@@ -13,6 +13,64 @@
 //// assert path.basename(file) == "main.fl"
 //// ```
 
+import flint/bytes
+import flint/process
+import flint/result
+import flint/string
+
+// Ask the running program, since a compiler on Linux can emit code that runs
+// on Windows. Windows accepts both separators, drive roots (C:\ and C:/) and
+// UNC roots (\\server\share\), like Python's ntpath. Linux keeps POSIX rules.
+fn windows() -> Bool { string.ends_with(process.host_target(), "-windows-msvc") }
+
+// Separators and drive letters are ASCII, so they never split a UTF-8 scalar
+// (RFC 3629 §3). get_or returns -1 past either end, which matches neither.
+fn separator(data: bytes.Bytes, i: Int, win: Bool) -> Bool {
+  case bytes.get_or(data, i, -1) { 47 -> True 92 -> win _ -> False }
+}
+
+fn drive(data: bytes.Bytes, win: Bool) -> Bool {
+  let c = bytes.get_or(data, 0, -1)
+  win && bytes.get_or(data, 1, -1) == 58 && { { c >= 65 && c <= 90 } || { c >= 97 && c <= 122 } }
+}
+
+// The end of a UNC component and the separator after it.
+fn component(data: bytes.Bytes, i: Int, win: Bool) -> Int {
+  case i >= bytes.length(data), separator(data, i, win) {
+    True, _ -> i
+    _, True -> i + 1
+    _, _ -> component(data, i + 1, win)
+  }
+}
+
+// The length of the root that dirname never removes: "C:/", "C:",
+// "//server/share/" or "/".
+fn root(data: bytes.Bytes, win: Bool) -> Int {
+  let first = separator(data, 0, win)
+  case drive(data, win), win && first && separator(data, 1, win) && !separator(data, 2, win) {
+    True, _ -> case separator(data, 2, win) { True -> 3 False -> 2 }
+    _, True -> component(data, component(data, 2, win), win)
+    _, _ -> case first { True -> 1 False -> 0 }
+  }
+}
+
+// Step back over separators, or over anything else, but never into the root.
+fn back(data: bytes.Bytes, end: Int, low: Int, separators: Bool, win: Bool) -> Int {
+  case end > low && separator(data, end - 1, win) == separators {
+    True -> back(data, end - 1, low, separators, win)
+    False -> end
+  }
+}
+
+// The root is a fixed point, so dirname(dir) == dir ends upward searches.
+fn part(path: String, start: Int, end: Int, root: Int) -> String {
+  case end > start, root {
+    True, _ -> result.unwrap(string.byte_slice(path, start, end - start), "")
+    _, 0 -> "."
+    _, _ -> result.unwrap(string.byte_slice(path, 0, root), "")
+  }
+}
+
 /// Joins two path segments with `/`.
 ///
 /// Performs no filesystem access and does not resolve `.` or `..`. An
@@ -31,7 +89,22 @@
 /// assert path.join("src", "") == "src"
 /// ```
 @no_suspend
-pub fn join(left: String, right: String) -> String {}
+pub fn join(left: String, right: String) -> String {
+  let win = windows()
+  let a = bytes.from_string(left)
+  let b = bytes.from_string(right)
+  let n = bytes.length(a)
+  // Like Python's os.path.join, an absolute component starts over.
+  case n == 0 || separator(b, 0, win) || drive(b, win), bytes.length(b) {
+    True, _ -> right
+    _, 0 -> left
+    // Only a bare drive joins without a separator. A UNC share needs one.
+    _, _ -> case separator(a, n - 1, win) || { n == 2 && drive(a, win) } {
+      True -> left <> right
+      False -> left <> "/" <> right
+    }
+  }
+}
 
 /// Returns the final path component of `path`.
 ///
@@ -47,7 +120,13 @@ pub fn join(left: String, right: String) -> String {}
 /// assert path.basename("") == "."
 /// ```
 @no_suspend
-pub fn basename(path: String) -> String {}
+pub fn basename(path: String) -> String {
+  let win = windows()
+  let data = bytes.from_string(path)
+  let low = root(data, win)
+  let end = back(data, bytes.length(data), low, True, win)
+  part(path, back(data, end, low, False, win), end, low)
+}
 
 /// Returns the parent directory portion of `path`.
 ///
@@ -63,4 +142,10 @@ pub fn basename(path: String) -> String {}
 /// assert path.dirname("") == "."
 /// ```
 @no_suspend
-pub fn dirname(path: String) -> String {}
+pub fn dirname(path: String) -> String {
+  let win = windows()
+  let data = bytes.from_string(path)
+  let low = root(data, win)
+  let end = back(data, bytes.length(data), low, True, win)
+  part(path, 0, back(data, back(data, end, low, False, win), low, True, win), low)
+}

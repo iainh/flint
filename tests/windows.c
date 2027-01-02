@@ -1,7 +1,7 @@
 // Windows-only checks for the Win32 runtime layer: UTF-8 startup, binary
-// stdio, non-blocking stdin, fs_win.c, process_win.c and path.c.
+// stdio, non-blocking stdin, fs_win.c and process_win.c.
 // clang --target=x86_64-pc-windows-msvc -Isrc tests/windows.c src/runtime.c src/bytes.c \
-//   src/string.c src/bit_array.c src/fs_win.c src/path.c src/process_win.c -lbcrypt -lshell32 -o test-windows.exe
+//   src/string.c src/bit_array.c src/fs_win.c src/process_win.c -lbcrypt -lshell32 -o test-windows.exe
 // The test defines fl_entry, so the runtime's own main starts it exactly as
 // it starts a Flint program. It reruns itself to act as a child process.
 #include "rt.h"
@@ -240,16 +240,16 @@ static void check_fs(void) {
     Word deep = LIT("long");
     take(fl_fs_mkdir(fl_copy(deep)), 1);
     for (int i = 0; i < 12; i++) {
-        deep = fl_path_join(deep, LIT("abcdefghijklmnopqrstuvwxyz"));
+        deep = fl_concat(deep, LIT("/abcdefghijklmnopqrstuvwxyz"));
         take(fl_fs_mkdir(fl_copy(deep)), 1);
     }
-    Word file = fl_path_join(fl_copy(deep), LIT("deep.fl"));
+    Word file = fl_concat(fl_copy(deep), LIT("/deep.fl"));
     take(fl_fs_write(fl_copy(file), LIT("deep")), 1);
     assert(equal(ok_text(fl_fs_read(fl_copy(file))), "deep", 4));
     take(fl_fs_remove(file), 1);
     for (int i = 0; i <= 12; i++) {
         take(fl_fs_remove(fl_copy(deep)), 1);
-        deep = fl_path_dirname(deep);
+        deep = fl_string_drop_end(deep, 27);
     }
     fl_drop(deep);
 
@@ -287,51 +287,6 @@ static void check_fs(void) {
     take(fl_fs_remove(root), 1);
 }
 
-static void check_path(void) {
-    struct { const char *path, *dir, *base; } cases[] = {
-        {"C:/proj/src/main.fl", "C:/proj/src", "main.fl"},
-        {"C:\\proj\\src\\", "C:\\proj", "src"},
-        {"C:/", "C:/", "C:/"},
-        {"C:\\", "C:\\", "C:\\"},
-        {"C:", "C:", "C:"},
-        {"C:name", "C:", "name"},
-        {"//server/share/dir/x", "//server/share/dir", "x"},
-        {"\\\\server\\share\\x", "\\\\server\\share\\", "x"},
-        {"//server/share/", "//server/share/", "//server/share/"},
-        {"/", "/", "/"},
-        {"a\\b", "a", "b"},
-        {"a", ".", "a"},
-    };
-    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
-        Word dir = fl_path_dirname(fl_literal(cases[i].path, (Word)strlen(cases[i].path)));
-        Word base = fl_path_basename(fl_literal(cases[i].path, (Word)strlen(cases[i].path)));
-        if (strcmp(fl_bytes(dir), cases[i].dir) || strcmp(fl_bytes(base), cases[i].base)) {
-            fprintf(stderr, "%s: dirname %s basename %s\n", cases[i].path, fl_bytes(dir), fl_bytes(base));
-            abort();
-        }
-        // Every upward search ends: the root is a fixed point.
-        Word again = fl_path_dirname(fl_copy(dir));
-        Word top = fl_copy(dir);
-        for (int step = 0; step < 8 && !fl_str_eq_borrow(again, top); step++) {
-            fl_drop(top);
-            top = again;
-            again = fl_path_dirname(fl_copy(top));
-        }
-        assert(fl_str_eq_borrow(again, top));
-        fl_drop(again);
-        fl_drop(top);
-        fl_drop(dir);
-        fl_drop(base);
-    }
-    assert(equal(fl_path_join(LIT("C:/a"), LIT("b")), "C:/a/b", 6));
-    assert(equal(fl_path_join(LIT("C:\\a\\"), LIT("b")), "C:\\a\\b", 6));
-    assert(equal(fl_path_join(LIT("C:/a"), LIT("D:/b")), "D:/b", 4));
-    assert(equal(fl_path_join(LIT("C:/a"), LIT("\\b")), "\\b", 2));
-    assert(equal(fl_path_join(LIT("C:"), LIT("b")), "C:b", 3));
-    assert(equal(fl_path_join(LIT("//server/share"), LIT("b")), "//server/share/b", 16));
-    assert(equal(fl_path_join(LIT("\\\\server\\share"), LIT("b")), "\\\\server\\share/b", 16));
-}
-
 // LSP edit coalescing: a non-blocking read returns what is ready, never waits.
 static void check_stdin(void) {
     HANDLE reader, writer;
@@ -367,7 +322,6 @@ Word fl_entry(void) {
         return 0;
     }
     fl_drop(args);
-    check_path();
     check_process();
     check_fs();
     check_stdin();

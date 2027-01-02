@@ -44,7 +44,7 @@ At the proposal baseline, `wc -l src/*.c` counts 5,268 lines across all targets.
 
 | Source | Lines | Boundary to preserve |
 | --- | ---: | --- |
-| [Paths](../src/path.c) and [batch input](../src/batch.c) | 148 | Platform choice and native stream access |
+| Paths and [batch input](../src/batch.c) | 148 | Platform choice and native stream access |
 | [Bytes](../src/bytes.c), [bit arrays](../src/bit_array.c) and [strings](../src/string.c) | 1,097 | Storage, shared slices and measured fast paths |
 | Filesystem and processes on [Linux](../src/fs_posix.c) and [Windows](../src/fs_win.c) | 1,833 | OS handles, platform encodings, blocking calls and cleanup |
 | [Pool](../src/pool.c), task maps, scopes and [host admission](../src/host.c) | 597 | Synchronization, cancellation, callback admission and joins |
@@ -53,6 +53,8 @@ At the proposal baseline, `wc -l src/*.c` counts 5,268 lines across all targets.
 Report the net change in handwritten C, including headers and compiler support, alongside the number of retired runtime entry points and compiler special cases. Count generated Unicode data, generated adapters and application shims separately. Moving code into a header or a compiler emitter doesn't retire an implementation. Keep C tests that exercise the C interface.
 
 ## Phase 1: Run one path implementation everywhere
+
+**Implemented in 0.24.** [path.fl](../src/path.fl) replaces 82 lines of C. It gave the same answers as the old code on 300,000 random paths under each platform's rules. `basename` and `dirname` make the same number of allocations for a 16-byte component as for a 4,096-byte one. `process.host_target()` now works in both interpreters.
 
 Replace the empty bodies in [path.fl](../src/path.fl) with ordinary `@no_suspend` functions. Here is the measured Linux search after trimming trailing separators. The input was `α/` followed by repeated `y` bytes. Both versions returned byte offset 3.
 

@@ -1288,6 +1288,58 @@ pub fn main() {
                         if stderr:
                             self.assertRegex(p.stderr, rf'^src/other\.fl:{stderr}:\d+: integer overflow\n$'.encode())
 
+    def test_path_rules(self):
+        # Run both platforms' rules everywhere by replacing the one platform
+        # check in a copy of the library, then the library itself for this host.
+        common = [
+            ('join', '', 'a', 'a'), ('join', 'a', '', 'a'), ('join', '', '', ''), ('join', 'a', 'b', 'a/b'),
+            ('join', 'a/', '../b', 'a/../b'), ('join', 'a', '/b', '/b'), ('join', 'a\0b', 'c', 'a\0b/c'),
+            ('basename', '', '.'), ('basename', '///', '/'), ('basename', 'a//b\0c/', 'b\0c'), ('basename', 'é/ß🌲', 'ß🌲'),
+            ('dirname', '', '.'), ('dirname', '/a/', '/'), ('dirname', '/', '/'), ('dirname', 'a', '.'),
+            ('dirname', 'a/b///c//', 'a/b'), ('dirname', 'é/ß', 'é'), ('basename', 'a/' + 'y' * 5000, 'y' * 5000)]
+        posix = [
+            ('join', 'C:', 'b', 'C:/b'), ('join', 'a', 'D:b', 'a/D:b'), ('join', 'a\\', 'b', 'a\\/b'), ('join', 'a', '\\b', 'a/\\b'),
+            ('basename', 'a\\b', 'a\\b'), ('dirname', 'C:/', '.'), ('dirname', '//server/share/file', '//server/share'), ('dirname', '///', '/')]
+        windows = [
+            ('join', 'C:/a', 'b', 'C:/a/b'), ('join', 'C:\\a\\', 'b', 'C:\\a\\b'), ('join', 'C:/a', 'D:/b', 'D:/b'),
+            ('join', 'a', 'D:b', 'D:b'), ('join', 'C:/a', '\\b', '\\b'), ('join', 'C:', 'b', 'C:b'), ('join', '1:', 'b', '1:/b'),
+            ('join', '//server/share', 'b', '//server/share/b'), ('join', '\\\\server\\share', 'b', '\\\\server\\share/b')]
+        for path, parent, name in [
+                ('C:/proj/src/main.fl', 'C:/proj/src', 'main.fl'), ('C:\\proj\\src\\', 'C:\\proj', 'src'), ('C:/', 'C:/', 'C:/'),
+                ('C:\\', 'C:\\', 'C:\\'), ('C:', 'C:', 'C:'), ('C:name', 'C:', 'name'), ('z:x/y', 'z:x', 'y'),
+                ('//server/share/dir/x', '//server/share/dir', 'x'), ('\\\\server\\share\\x', '\\\\server\\share\\', 'x'),
+                ('//server/share/', '//server/share/', '//server/share/'), ('//server/share/file', '//server/share/', 'file'),
+                ('//server', '//server', '//server'), ('//', '//', '//'), ('///', '/', '/'), ('a\\b', 'a', 'b')]:
+            windows += [('dirname', path, parent), ('basename', path, name)]
+        check = 'fn windows() -> Bool { string.ends_with(process.host_target(), "-windows-msvc") }'
+        library = (ROOT / 'src/path.fl').read_text(encoding='utf-8')
+        self.assertEqual(library.count(check), 1)
+        escapes = {'\\': '\\\\', '\0': '\\u{0}'}
+        quote = lambda text: '"' + ''.join(escapes.get(c, c) for c in text) + '"'
+        for compiler in (FLINT, FRONT):
+            for module, flag, cases in [('rules', 'False', common + posix), ('rules', 'True', common + windows),
+                                        ('flint/path', None, common + (windows if os.name == 'nt' else posix))]:
+                with self.subTest(compiler=compiler, flag=flag):
+                    project = self.project()
+                    if flag:
+                        text = library.replace(check, f'fn windows() -> Bool {{ {flag} }}').replace('import flint/process\n', '')
+                        (project / 'src/rules.fl').write_text(text, encoding='utf-8')
+                    asserts = '\n'.join(f'  assert rules.{op}({", ".join(map(quote, args))}) == {quote(want)}' for op, *args, want in cases)
+                    (project / 'src/main.fl').write_text(f'''import flint/list
+import {module} as rules
+fn top(path: String) -> String {{ case rules.dirname(path) {{ up if up == path -> up up -> top(up) }} }}
+pub fn main() {{
+{asserts}
+  assert list.map(["a/b", "x"], rules.basename) == ["b", "x"]
+  assert top("/a/b//c") == "/"
+  assert top("a/b") == "."
+}}
+''', encoding='utf-8')
+                    self.invoke(project, compiler, 'interpret')
+                    for release in ((), ('--release',)):
+                        self.invoke(project, compiler, 'build', *release)
+                        self.invoke(project, project / 'build/probe')
+
     def test_concat_chain(self):
         project = self.project()
         (project / 'src/main.fl').write_text(r'''import flint/io
