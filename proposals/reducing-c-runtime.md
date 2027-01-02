@@ -232,7 +232,7 @@ Let consecutive non-escaping slices carry bounds into the original string. Scan 
 
 ## Phase 4: Share platform policy without leaking handles
 
-**Shared listing policy is done in 0.24.** [fs.fl](../src/fs.fl) sorts the names that one native `scan` returns in any order. Both adapters lost their sort and growing array. Listing a directory with 2,034 matching files out of 4,096 takes about 1 ms longer than with the C sort, 31% more in `flint` and 54% more in `front`. `merge` still retains both fields of both lists before it knows which list it will take apart.
+**Shared listing policy is done in 0.24.** [fs.fl](../src/fs.fl) sorts the names that one native `scan` returns in any order. Both adapters lost their sort and growing array. Listing a directory with about 2,000 matching files out of 4,096 takes about 1 ms longer than with the C sort in either compiler. `merge` still retains both fields of both lists before it knows which list it will take apart.
 
 Start with `fs.entries_with_suffix`. Both platforms enumerate, classify, filter and sort. Keep directory handles and native filename decoding local to the OS adapter. Filter unrelated names **before** decoding them, or an invalid filename that Flint currently skips could fail the whole operation. Rewriting this as `fs.entries(path) |> result.map(...)` with a later filter would change which calls fail. Keep `@native_only` on enumeration. Close the directory before handing owned names to ordinary Flint code.
 

@@ -4,6 +4,18 @@
 
 Flint already evaluates arguments eagerly. The opportunity is to **omit storage while preserving evaluation**. A callback factory can print even when the callback never runs. A discarded field can overflow. A function that calls a closure once can still share it with another caller.
 
+## What 0.24 does instead
+
+**The full analysis isn't in 0.24.** Simpler rules now remove the boxes that it was meant to find, so no measured case needs it yet:
+
+- `case a, b` tests its values in place, and a small function that only takes a fresh tuple apart receives the fields. Field demand comes from the matches in that one function.
+- A small function that matches on its argument, such as `result.unwrap`, opens at a call that makes the argument.
+- [Callback specialization](higher-order-specialization.md) and [joins](ghc-optimizations.md) already remove the closures and intermediate `Result`s of chained `result.try` calls.
+
+The `first` loop [below](#field-demand-can-remove-a-box-without-removing-a-computation) made 4,105 allocations when this was written. Both release compilers now make eight at startup and none in the loop. `keep` still builds its pair, because one path returns it.
+
+Two boxes remain. `front` builds a `Result` when something that can trap comes between its binding and its use. Both compilers build one for a function too large to copy. Return to the analysis if a profile shows either one in a hot loop.
+
 ## Counting names misses calls across function boundaries
 
 I built a read-only analyser for the [typed Core dump](../compiler/src/dump.fl#L202-L276) and ran it on the compiler itself. Of 608 named callback parameters with one matching `local` occurrence in the reachable dump, 370 had an upper bound of one call, 233 could be called repeatedly and five remained unresolved. Counting occurrences alone would lump all three together.

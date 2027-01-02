@@ -27,7 +27,9 @@ a line with accents, Cyrillic, CJK and a joined emoji.
 
 Copy [strings.fl](strings.fl) to `src/main.fl` of an empty project, build it in
 release mode with each revision and run `<program> reverse mixed 4000`. Commit
-`8407910` has the last C version.
+`8407910` has the last C version. `front` has since stopped building a tuple per
+character in `length`, which then took about 20% less time on a long text. The
+table predates that.
 
 ## What made the difference
 

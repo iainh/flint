@@ -585,7 +585,7 @@ Work in this order. The proposals measured Flint 0.22.0 on the compiler's own pa
 - [x] Finish [borrowing projected fields](proposals/field-projection-borrowing.md). Cover nested literal tests in the Zig compiler and explicit patterns in the self-hosted compiler. Retain escaping children before releasing the root.
 - [x] [Specialize higher-order helpers](proposals/higher-order-specialization.md) through wrappers and unchanged recursive arguments in release builds. Keep the library rules for incremental builds, which can't see what other callers pass.
 - [x] [Return a private function's `Result` in registers](proposals/ghc-optimizations.md#which-other-ghc-passes-fit-flint) to callers that only take it apart. Build the box for every other use.
-- [ ] [Infer callback and field demand](proposals/demand-analysis.md) on specialized Core once a change above needs it. Compare local bounds with recursive summaries. Preserve effects and traps in unused operands.
+- [x] [Match several values and call small functions](proposals/demand-analysis.md#what-024-does-instead) without building a tuple or `Result` that is taken apart at once. Keep the box when something else reads it. Preserve evaluation order and traps in unused operands. Leave the full demand analysis until a measured case needs it.
 - [x] [Transfer exclusive closure captures and borrow repeated reads](proposals/closure-ownership.md) for the closures that remain. Preserve shared environments, escaping captures and worker cleanup. Measure each compiler against its own baseline.
 
 ### Move standard library policy out of C
@@ -597,8 +597,8 @@ Use the [runtime reduction proposal](proposals/reducing-c-runtime.md) to evaluat
 - [x] [Parse integers and `task.read_ints` input](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly) in Flint and delete `src/batch.c`.
 - [x] [Port strings and their Unicode rules](bench/strings.md) to Flint and delete `src/string.c`.
 - [x] [Move bit array segments and byte scans](proposals/reducing-c-runtime.md#phase-3-make-bitarray-the-binary-builder) into Flint.
-- [ ] [Move tokenization into Flint](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly). Preserve error order, overflow handling and bounded stack use. Compare byte scans with the native implementations before replacing them.
-- [ ] [Use ordinary `BitArray` construction](proposals/reducing-c-runtime.md#phase-3-make-bitarray-the-binary-builder) for a codec. Check growth, unaligned writes and shared snapshots. Port a Unicode operation without per-byte allocations or startup table construction.
+- [x] [Move tokenization into Flint](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly) for `task.read_ints`. [Check](tests/batch.py) error order, overflow and 100,000 numbers. Keep the native line scan: a Flint loop takes 1.3 to 5 times as long per line.
+- [x] [Use ordinary `BitArray` construction](proposals/reducing-c-runtime.md#phase-3-make-bitarray-the-binary-builder) for the base16 and base64 codecs. Appends grow in place at aligned and unaligned widths, and [shared snapshots](tests/bit_array.c) keep their bits. `string.length` counts graphemes without allocating and reads static tables.
 - [x] [Format and parse Floats](src/decimal.fl), [inspect values](src/inspect.fl) and [compare and hash them](proposals/reducing-c-runtime.md#equality-and-hashing-walk-values-in-flint) in Flint.
 - [x] [Share filesystem policy](proposals/reducing-c-runtime.md#phase-4-share-platform-policy-without-leaking-handles) while keeping OS handles native. Verify filtering, ordering, invalid names and cleanup before deleting either implementation.
 
