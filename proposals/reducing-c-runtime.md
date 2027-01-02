@@ -51,6 +51,15 @@ At the proposal baseline, `wc -l src/*.c` counts 5,268 lines across all targets.
 
 Report the net change in handwritten C, including headers and compiler support, alongside the number of retired runtime entry points and compiler special cases. Count generated Unicode data, generated adapters and application shims separately. Moving code into a header or a compiler emitter doesn't retire an implementation. Keep C tests that exercise the C interface.
 
+**In 0.24, `src` holds 8,602 lines of C and headers, down from 14,505 in 0.23.1.** Generated Unicode tables account for 4,658 of the 5,903 lines removed, and handwritten code for the other 1,245. The library gained about 2,600 lines of Flint, including documentation. What remains is mostly the work that this proposal keeps native:
+
+| What remains in C | Lines |
+| --- | ---: |
+| Tasks, channels, actors, supervision and timers | 4,810 |
+| Files and processes on Linux and Windows | 1,810 |
+| Allocation, object layout, strings, dictionary nodes, input and startup | 1,538 |
+| Bit array and byte storage | 444 |
+
 ## Phase 1: Run one path implementation everywhere
 
 **Implemented in 0.24.** [path.fl](../src/path.fl) replaces 82 lines of C. It gave the same answers as the old code on 300,000 random paths under each platform's rules. `basename` and `dirname` make the same number of allocations for a 16-byte component as for a 4,096-byte one. `process.host_target()` now works in both interpreters.
@@ -234,6 +243,23 @@ The proposed shared ordering step is `list.sort(names, by: string.compare)`. The
 Compare exclusive input with an input retained for a second traversal. Check that repeated equal keys keep their original order, the comparator sees the same call sequence and the retained input never changes. [Cohen and Sakaguchi](https://arxiv.org/abs/2403.08173) provide the stability argument behind this family of mergesorts. Test directories such as `a/` alongside `a.fl`: adding the slash after sorting would put them in the wrong order. Measure the [compiler’s source walk](../compiler/src/source.fl) as well as isolated sorting.
 
 Test a directory containing matching files, unrelated malformed names where the OS permits them, directories without the suffix and a failing enumeration. Verify deterministic order and handle closure on every exit. Keep subprocess creation, pipe draining, Windows quoting and atomic file replacement native until each has an equally specific portability test.
+
+### Equality and hashing walk values in Flint
+
+[structure.fl](../src/structure.fl) compares and hashes tuples, records, lists, dictionaries and sets. C keeps the comparison of values without fields, which `dict.get` also uses for its keys. Each step is a self tail call, because neither compiler guarantees a tail call between functions. Pending work is a list of values, following [Reynolds](https://doi.org/10.1145/800194.805852), so depth costs heap instead of stack.
+
+Both versions gave the same answers on 490,000 pairs of generated values and the same dictionary order. These are the best of six release runs in nanoseconds on Linux x86-64:
+
+| Operation | C, `flint` | Flint, `flint` | Flint, `front` |
+| --- | ---: | ---: | ---: |
+| Compare trees of 4,095 nodes | 250,303 | 340,797 | 351,693 |
+| Compare 1,000 records | 108,224 | 90,307 | 130,800 |
+| Compare 10,000 integers in a list | 184,270 | 92,997 | 180,828 |
+| Compare a tuple | 51 | 47 | 58 |
+| Compare dictionaries of 5,000 tuple keys | 251,305 | 352,805 | 422,486 |
+| Look up 5,000 tuple keys | 689,124 | 851,423 | 937,888 |
+
+A lookup with a compound key builds an entry for the key it finds, which the C version read in place. String and number keys still take the C path and don't change.
 
 ### Keep the application’s `use` blocks at the foreign boundary
 
