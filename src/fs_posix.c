@@ -105,10 +105,6 @@ Word fl_fs_read_limit(Word path, Word limit) {
     return result(error, error ? 0 : fl_buffer_finish(&buffer));
 }
 
-Word fl_fs_read(Word path) {
-    return fl_fs_read_limit(path, INT64_MAX);
-}
-
 static int write_all(int fd, Word data) {
     size_t len = fl_length(data), offset = 0;
     while (offset < len) {
@@ -151,12 +147,8 @@ static Word write_file(Word path, Word data, int replace) {
 Word fl_fs_write(Word path, Word data) { return write_file(path, data, 0); }
 Word fl_fs_replace(Word path, Word data) { return write_file(path, data, 1); }
 
-static int compare_names(const void *a, const void *b) {
-    return strcmp(fl_bytes(*(const Word *)a), fl_bytes(*(const Word *)b));
-}
-
-static Word list_entries(Word path, int classify, Word suffix) {
-    size_t suffix_len = suffix ? fl_length(suffix) : 0;
+Word fl_fs_scan(Word path, Word classify, Word suffix) {
+    size_t suffix_len = fl_length(suffix);
     int error = check_path(path);
     DIR *dir = NULL;
     if (!error) {
@@ -164,8 +156,7 @@ static Word list_entries(Word path, int classify, Word suffix) {
         if (!dir) error = errno;
     }
     fl_drop(path);
-    Word *names = NULL;
-    size_t len = 0, capacity = 0;
+    Word names = fl_make(0, 0, 0, NULL);
     while (!error) {
         // POSIX readdir(3p): NULL also means end of directory. Copy each
         // name before the next call can overwrite the borrowed entry.
@@ -198,39 +189,15 @@ static Word list_entries(Word path, int classify, Word suffix) {
             error = EILSEQ;
             break;
         }
-        if (len == capacity) {
-            if (capacity > SIZE_MAX / sizeof *names / 2) {
-                error = EOVERFLOW;
-                break;
-            }
-            capacity = capacity ? capacity * 2 : 16;
-            Word *next = realloc(names, capacity * sizeof *names);
-            if (!next) {
-                error = ENOMEM;
-                break;
-            }
-            names = next;
-        }
         Word name = fl_literal(s, n);
-        names[len++] = directory ? fl_concat(name, fl_literal("/", 1)) : name;
+        if (directory) name = fl_concat(name, fl_literal("/", 1));
+        names = fl_make(1, 2, 3, (Word[]){name, names});
     }
-    if (suffix) fl_drop(suffix);
+    fl_drop(suffix);
     if (dir && closedir(dir) && !error) error = errno;
-    Word list = 0;
-    if (error) {
-        while (len) fl_drop(names[--len]);
-    } else {
-        if (len > 1) qsort(names, len, sizeof *names, compare_names);
-        list = fl_make(0, 0, 0, NULL);
-        while (len) list = fl_make(1, 2, 3, (Word[]){names[--len], list});
-    }
-    free(names);
-    return result(error, list);
+    if (error) fl_drop(names);
+    return result(error, error ? 0 : names);
 }
-
-Word fl_fs_list(Word path) { return list_entries(path, 0, 0); }
-Word fl_fs_entries(Word path) { return list_entries(path, 1, 0); }
-Word fl_fs_entries_with_suffix(Word path, Word suffix) { return list_entries(path, 1, suffix); }
 
 Word fl_fs_mkdir(Word path) {
     int error = check_path(path);

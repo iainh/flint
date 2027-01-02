@@ -16,6 +16,8 @@
 import flint/bytes
 import flint/float
 import flint/order
+import flint/string
+import flint/writer
 
 const min_value = -9223372036854775808
 
@@ -121,7 +123,17 @@ const min_value = -9223372036854775808
   }
 }
 
-@no_suspend fn format_base(value: Int, base: Int) -> String {}
+@no_suspend fn format_base(value: Int, base: Int) -> String {
+  // Every Int has a negative counterpart, but not the other way round.
+  let out = case value < 0 { True -> writer.write(writer.new(), "-") False -> writer.new() }
+  writer.finish(write_digits(out, case value < 0 { True -> value False -> 0 - value }, base))
+}
+
+@no_suspend fn write_digits(out: writer.Writer, n: Int, base: Int) -> writer.Writer {
+  let rest = n / base
+  let before = case rest { 0 -> out _ -> write_digits(out, rest, base) }
+  writer.write(before, string.cut("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0 - n % base, 1))
+}
 
 /// Formats `value` in `base` (`2` through `36`) using uppercase ASCII digits.
 ///

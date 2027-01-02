@@ -176,7 +176,6 @@ static void check_arrays(void) {
 static void check_decimal(void) {
     assert(fl_str_eq(fl_to_string(0), TEXT("0")));
     assert(fl_str_eq(fl_to_string(INT64_MIN), TEXT("-9223372036854775808")));
-    assert(fl_str_eq(fl_int_format_base(100020003, 10), TEXT("100020003")));
     assert(fl_int_random(0) == 0 && fl_int_random(1) == 0 && fl_int_random(-1) == -1);
     assert(fl_int_random(INT64_MIN) < 0 && fl_int_random(INT64_MAX) >= 0);
 }

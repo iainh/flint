@@ -147,6 +147,8 @@ static Word ok_text(Word result) {
     return data;
 }
 
+static Word read_file(Word path) { return fl_fs_read_limit(path, INT64_MAX); }
+
 static void check_fs(void) {
     wchar_t temp[MAX_PATH + 1];
     char utf8[4 * MAX_PATH];
@@ -162,33 +164,30 @@ static void check_fs(void) {
     assert(!strchr(fl_bytes(cwd), '\\') && fl_bytes(cwd)[1] == ':' && fl_bytes(cwd)[2] == '/');
     fl_drop(cwd);
 
-    expect_error(fl_fs_read(LIT("missing.txt")), "FileNotFound");
-    expect_error(fl_fs_read(LIT("missing/dir/file.txt")), "FileNotFound");
+    expect_error(read_file(LIT("missing.txt")), "FileNotFound");
+    expect_error(read_file(LIT("missing/dir/file.txt")), "FileNotFound");
     take(fl_fs_write(LIT("a.fl"), LIT("one\r\ntwo\x1a")), 1);
-    assert(equal(ok_text(fl_fs_read(LIT("a.fl"))), "one\r\ntwo\x1a", 9));
+    assert(equal(ok_text(read_file(LIT("a.fl"))), "one\r\ntwo\x1a", 9));
     expect_error(fl_fs_read_limit(LIT("a.fl"), 9), "StreamTooLong");
     take(fl_fs_replace(LIT("a.fl"), LIT("replaced")), 1);
-    assert(equal(ok_text(fl_fs_read(LIT("a.fl"))), "replaced", 8));
+    assert(equal(ok_text(read_file(LIT("a.fl"))), "replaced", 8));
     take(fl_fs_mkdir(LIT("dir")), 1);
     take(fl_fs_mkdir(LIT("caf\xc3\xa9")), 1);
     take(fl_fs_write(LIT("dir\\b.fl"), LIT("")), 1);
     take(fl_fs_write(LIT("dir/c.txt"), LIT("")), 1);
 
-    // Directories carry a trailing slash; names sort by UTF-8 bytes.
-    Word entries = take(fl_fs_entries(LIT(".")), 1);
+    // Directories carry a trailing slash. flint/fs sorts the names.
+    Word entries = take(fl_fs_scan(LIT("."), 1, LIT("")), 1);
     const char *const names[] = {"a.fl", "caf\xc3\xa9/", "dir/"};
-    Word expected = list(names, 3);
-    for (int i = 0; i < 3; i++) {
-        assert(fl_tag(entries) && fl_tag(expected));
-        assert(fl_str_eq(fl_field(entries, 0), fl_field(expected, 0)));
-        Word next = fl_field(entries, 1), want = fl_field(expected, 1);
-        fl_drop(entries);
-        fl_drop(expected);
-        entries = next;
-        expected = want;
+    int seen = 0;
+    for (Word items = entries; fl_tag(items); items = fl_field_borrow(items, 1), seen++) {
+        int found = 0;
+        for (int i = 0; i < 3; i++) found += !strcmp(fl_bytes(fl_field_borrow(items, 0)), names[i]);
+        assert(found == 1);
     }
-    assert(!fl_tag(entries));
-    Word filtered = take(fl_fs_entries_with_suffix(LIT("dir"), LIT(".fl")), 1);
+    assert(seen == 3);
+    fl_drop(entries);
+    Word filtered = take(fl_fs_scan(LIT("dir"), 1, LIT(".fl")), 1);
     assert(fl_tag(filtered) && equal(fl_field(filtered, 0), "b.fl", 4));
     Word rest = fl_field(filtered, 1);
     assert(!fl_tag(rest));
@@ -245,7 +244,7 @@ static void check_fs(void) {
     }
     Word file = fl_concat(fl_copy(deep), LIT("/deep.fl"));
     take(fl_fs_write(fl_copy(file), LIT("deep")), 1);
-    assert(equal(ok_text(fl_fs_read(fl_copy(file))), "deep", 4));
+    assert(equal(ok_text(read_file(fl_copy(file))), "deep", 4));
     take(fl_fs_remove(file), 1);
     for (int i = 0; i <= 12; i++) {
         take(fl_fs_remove(fl_copy(deep)), 1);
@@ -264,8 +263,8 @@ static void check_fs(void) {
     assert(CreateProcessA("busy.exe", line, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &busy));
     Sleep(200);
     take(fl_fs_rename(LIT("next.exe"), LIT("busy.exe")), 1);
-    assert(equal(ok_text(fl_fs_read(LIT("busy.exe"))), "MZ next", 7));
-    Word left = take(fl_fs_list(LIT(".")), 1);
+    assert(equal(ok_text(read_file(LIT("busy.exe"))), "MZ next", 7));
+    Word left = take(fl_fs_scan(LIT("."), 0, LIT("")), 1);
     int aside = 0;
     for (Word items = left; fl_tag(items); items = fl_field_borrow(items, 1))
         aside += !strncmp(fl_bytes(fl_field_borrow(items, 0)), ".flint-old-", 11);
@@ -279,7 +278,7 @@ static void check_fs(void) {
     // The old image is deletable once its process exits.
     const char *const files[] = {"dir/.gitignore", "dir/b.fl", "dir/c.txt", "dir", "caf\xc3\xa9", "busy.exe"};
     for (int i = 0; i < 6; i++) take(fl_fs_remove(fl_literal(files[i], (Word)strlen(files[i]))), 1);
-    Word all = take(fl_fs_list(LIT(".")), 1);
+    Word all = take(fl_fs_scan(LIT("."), 0, LIT("")), 1);
     for (Word items = all; fl_tag(items); items = fl_field_borrow(items, 1))
         take(fl_fs_remove(fl_copy(fl_field_borrow(items, 0))), 1);
     fl_drop(all);

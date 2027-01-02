@@ -63,16 +63,18 @@ static void contents(Word result, Word expected) {
     assert(fl_str_eq(data, expected));
 }
 
+static Word read_file(Word path) { return fl_fs_read_limit(path, INT64_MAX); }
+
+// A directory gives its names in any order. flint/fs sorts them.
 static void listing(Word result, const char *names[], size_t count) {
     Word list = unwrap(result);
-    for (size_t i = 0; i < count; i++) {
-        assert(fl_tag(list) == 1);
-        assert(fl_str_eq(fl_field(list, 0), fl_literal(names[i], strlen(names[i]))));
-        Word tail = fl_field(list, 1);
-        fl_drop(list);
-        list = tail;
+    size_t seen = 0;
+    for (Word items = list; fl_tag(items); items = fl_field_borrow(items, 1), seen++) {
+        int found = 0;
+        for (size_t i = 0; i < count; i++) found += !strcmp(fl_bytes(fl_field_borrow(items, 0)), names[i]);
+        assert(found == 1);
     }
-    assert(fl_tag(list) == 0);
+    assert(seen == count);
     fl_drop(list);
 }
 
@@ -81,24 +83,24 @@ int main(void) {
     assert(mkdtemp(root) && chdir(root) == 0);
     unit(fl_fs_mkdir(LIT("dir")));
     failure(fl_fs_mkdir(LIT("dir")));
-    Word empty = unwrap(fl_fs_list(LIT("dir")));
+    Word empty = unwrap(fl_fs_scan(LIT("dir"), 0, LIT("")));
     assert(fl_tag(empty) == 0);
     fl_drop(empty);
-    failure(fl_fs_read(LIT("dir")));
+    failure(read_file(LIT("dir")));
     failure(fl_fs_write(LIT("dir"), LIT("x")));
     char data[32769];
     for (size_t i = 0; i < sizeof data; i++) data[i] = (char)i;
     unit(fl_fs_write(LIT("dir/z"), fl_literal(data, sizeof data)));
     failure(fl_fs_remove(LIT("dir")));
-    failure(fl_fs_list(LIT("dir/z")));
+    failure(fl_fs_scan(LIT("dir/z"), 0, LIT("")));
     failure(fl_fs_write(LIT("dir/z\0x"), LIT("bad")));
     failure(fl_fs_remove(LIT("dir/z\0x")));
     failure(fl_fs_rename(LIT("dir/z"), LIT("dir/y\0x")));
     failure(fl_fs_rename(LIT("dir/z\0x"), LIT("dir/y")));
-    failure(fl_fs_read(LIT("dir/z\0x")));
-    failure(fl_fs_list(LIT("dir\0x")));
+    failure(read_file(LIT("dir/z\0x")));
+    failure(fl_fs_scan(LIT("dir\0x"), 0, LIT("")));
     failure(fl_fs_mkdir(LIT("other\0x")));
-    contents(fl_fs_read(LIT("dir/z")), fl_literal(data, sizeof data));
+    contents(read_file(LIT("dir/z")), fl_literal(data, sizeof data));
     contents(fl_fs_read_limit(LIT("dir/z"), sizeof data + 1), fl_literal(data, sizeof data));
     Word full = fl_fs_read_limit(LIT("dir/z"), sizeof data);
     assert(fl_tag(full) == 1);
@@ -106,14 +108,14 @@ int main(void) {
     fl_drop(full);
     failure(fl_fs_read_limit(LIT("dir/z"), 8192));
     unit(fl_fs_write(LIT("dir/z"), LIT("")));
-    contents(fl_fs_read(LIT("dir/z")), LIT(""));
+    contents(read_file(LIT("dir/z")), LIT(""));
     contents(fl_fs_read_limit(LIT("dir/z"), 1), LIT(""));
     failure(fl_fs_read_limit(LIT("dir/z"), 0));
     failure(fl_fs_read_limit(LIT("dir/z"), -1));
     assert(chmod("dir/z", 0640) == 0);
     unit(fl_fs_replace(LIT("dir/z"), LIT("new")));
     assert(replaced == 1);
-    contents(fl_fs_read(LIT("dir/z")), LIT("new"));
+    contents(read_file(LIT("dir/z")), LIT("new"));
     struct stat st;
     assert(stat("dir/z", &st) == 0 && (st.st_mode & 0777) == 0640);
     int errors[] = {ENOTEMPTY, EEXIST, ENOENT};
@@ -127,23 +129,23 @@ int main(void) {
     unit(fl_fs_remove_empty_at(AT_FDCWD, LIT("dir")));
     assert(stat("dir", &st) == 0);
     unit(fl_fs_rename(LIT("dir/z"), LIT("dir/é")));
-    failure(fl_fs_read(LIT("dir/z")));
+    failure(read_file(LIT("dir/z")));
     unit(fl_fs_write(LIT("dir/A"), LIT("x")));
     unit(fl_fs_mkdir(LIT("dir/.hidden")));
-    listing(fl_fs_list(LIT("dir")), (const char *[]){".hidden", "A", "é"}, 3);
+    listing(fl_fs_scan(LIT("dir"), 0, LIT("")), (const char *[]){".hidden", "A", "é"}, 3);
 
     // POSIX names can contain arbitrary nonzero bytes other than slash.
     FILE *bad = fopen("dir/\xff.txt", "wb");
     assert(bad && fclose(bad) == 0);
-    failure(fl_fs_read(LIT("dir/\xff.txt")));
-    failure(fl_fs_list(LIT("dir")));
-    failure(fl_fs_entries(LIT("dir")));
+    failure(read_file(LIT("dir/\xff.txt")));
+    failure(fl_fs_scan(LIT("dir"), 0, LIT("")));
+    failure(fl_fs_scan(LIT("dir"), 1, LIT("")));
     unit(fl_fs_write(LIT("dir/.hidden.fl"), LIT("")));
     assert(symlink(".hidden.fl", "dir/link.fl") == 0);
     assert(mkfifo("dir/pipe.fl", 0600) == 0);
-    listing(fl_fs_entries_with_suffix(LIT("dir"), LIT(".fl")),
+    listing(fl_fs_scan(LIT("dir"), 1, LIT(".fl")),
             (const char *[]){".hidden.fl", ".hidden/"}, 2);
-    failure(fl_fs_entries_with_suffix(LIT("dir"), LIT(".txt")));
+    failure(fl_fs_scan(LIT("dir"), 1, LIT(".txt")));
     assert(unlink("dir/\xff.txt") == 0);
     unit(fl_fs_remove(LIT("dir/link.fl")));
     unit(fl_fs_remove(LIT("dir/pipe.fl")));

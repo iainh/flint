@@ -599,7 +599,7 @@ Use the [runtime reduction proposal](proposals/reducing-c-runtime.md) to evaluat
 - [x] [Move bit array segments and byte scans](proposals/reducing-c-runtime.md#phase-3-make-bitarray-the-binary-builder) into Flint.
 - [ ] [Move tokenization into Flint](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly). Preserve error order, overflow handling and bounded stack use. Compare byte scans with the native implementations before replacing them.
 - [ ] [Use ordinary `BitArray` construction](proposals/reducing-c-runtime.md#phase-3-make-bitarray-the-binary-builder) for a codec. Check growth, unaligned writes and shared snapshots. Port a Unicode operation without per-byte allocations or startup table construction.
-- [ ] [Share filesystem policy](proposals/reducing-c-runtime.md#phase-4-share-platform-policy-without-leaking-handles) while keeping OS handles native. Verify filtering, ordering, invalid names and cleanup before deleting either implementation.
+- [x] [Share filesystem policy](proposals/reducing-c-runtime.md#phase-4-share-platform-policy-without-leaking-handles) while keeping OS handles native. Verify filtering, ordering, invalid names and cleanup before deleting either implementation.
 
 ## Deferred editor checks
 

@@ -788,13 +788,18 @@ Word fl_string_find_from(Word text, Word needle, Word start) {
 }
 
 // UTF-8 preserves scalar order. Compare explicit lengths so embedded NULs do
-// not terminate the comparison.
-Word fl_string_less_than(Word a, Word b) {
+// not terminate the comparison. Only the sign of the result has a meaning.
+Word fl_string_order_borrow(Word a, Word b) {
     Word n = fl_length(a), m = fl_length(b);
     int cmp = memcmp(fl_bytes(a), fl_bytes(b), n < m ? n : m);
+    return cmp ? cmp : n - m;
+}
+
+Word fl_string_order(Word a, Word b) {
+    Word order = fl_string_order_borrow(a, b);
     fl_drop(a);
     fl_drop(b);
-    return cmp < 0 || (!cmp && n < m);
+    return order;
 }
 
 Word fl_string_byte_length(Word text) {
@@ -937,20 +942,6 @@ Word fl_read_line(void) {
     Word raw = fl_read_line_raw();
     Word text = raw & ~(Word)1;
     return fl_make(raw & 1, 1, 1, &text);
-}
-
-// format_base is private to flint/int; the wrapper checks dynamic bases.
-Word fl_int_format_base(Word value, Word base) {
-    if (base == 10) return fl_to_string(value);
-    char buf[65]; // minus sign and up to 64 binary digits
-    char *p = buf + sizeof buf;
-    uint64_t n = value < 0 ? -(uint64_t)value : (uint64_t)value;
-    do {
-        *--p = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[n % base];
-        n /= base;
-    } while (n);
-    if (value < 0) *--p = '-';
-    return fl_literal(p, buf + sizeof buf - p);
 }
 
 Word fl_int_bitwise_and(Word x, Word y) { return x & y; }

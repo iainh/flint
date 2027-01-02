@@ -12,7 +12,7 @@ int main(int argc, char **argv) {
         result = fl_process_run(fl_literal("cat", 3), args);
     } else {
         assert(!strcmp(argv[1], "file"));
-        result = fl_fs_read(path);
+        result = fl_fs_read_limit(path, INT64_MAX);
     }
     assert(fl_tag(result) == 0);
     Word bytes = fl_field_borrow(result, 0);

@@ -220,6 +220,16 @@ import flint/list
   read("out/z")
   status(fs.write("out/a", bytes.from_string("")))
   names(fs.list("out"))
+  // A directory sorts by its name with the slash: '.' < '/' < '_'.
+  status(fs.mkdir("out/a_"))
+  status(fs.write("out/a_.c", bytes.from_string("")))
+  status(fs.write("out/a_0", bytes.from_string("")))
+  names(fs.list("out"))
+  names(fs.entries("out"))
+  names(fs.entries_with_suffix("out", ".c"))
+  status(fs.remove("out/a_0"))
+  status(fs.remove("out/a_.c"))
+  status(fs.remove("out/a_"))
   status(fs.remove("out/z"))
   read("out/z")
   status(fs.remove("out/a"))
@@ -229,7 +239,7 @@ import flint/list
   status(fs.rename("out", "other"))
   status(fs.write("out/file", bytes.from_string("no parent")))
 }
-''', 'café * $HOME\n\n--flag\nok\nok\nok\nmissing\n3\n65\n0\n255\nok\na\nz\nok\nmissing\nok\nok\n'
+''', 'café * $HOME\n\n--flag\nok\nok\nok\nmissing\n3\n65\n0\n255\nok\na\nz\nok\nok\nok\na\na_\na_.c\na_0\nz\na\na_.c\na_/\na_0\nz\na_.c\na_/\nok\nok\nok\nok\nmissing\nok\nok\n'
      'error\nerror\nerror\nerror\n', args=('café * $HOME', '', '--flag'))
 
     def test_process(self):

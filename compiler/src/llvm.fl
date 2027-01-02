@@ -983,13 +983,16 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         let Value(end, v) = call(once(next, id, definition), id, [bytes, ..vs])
         Value(drop_owned(end, owned, bytes), v)
       }
-      core.Direct("flint/string.find_from", [a, b, i]) -> {
-        let #(Value(out, text), text_owned) = on_loan(g, s, a, [b, i])
-        let #(Value(next, needle), needle_owned) = on_loan(out, s, b, [i])
-        let Value(ready, start) = expr(next, s, i, False)
-        let id = "@fl_string_find_from_borrow"
-        let Value(end, v) = call(once(ready, id, "declare i64 @fl_string_find_from_borrow(i64, i64, i64)"), id, [text, needle, start])
-        Value(drop_owned(drop_owned(end, text_owned, text), needle_owned, needle), v)
+      core.Direct("flint/string.find_from" as name, [a, b, ..rest]) | core.Direct("flint/string.order" as name, [a, b, ..rest]) -> {
+        let #(id, definition) = case name {
+          "flint/string.order" -> #("@fl_string_order_borrow", "declare i64 @fl_string_order_borrow(i64, i64) readonly nounwind willreturn")
+          _ -> #("@fl_string_find_from_borrow", "declare i64 @fl_string_find_from_borrow(i64, i64, i64)")
+        }
+        let #(Value(out, text), text_owned) = on_loan(g, s, a, [b, ..rest])
+        let #(Value(next, other), other_owned) = on_loan(out, s, b, rest)
+        let Args(ready, vs) = arguments(next, s, rest)
+        let Value(end, v) = call(once(ready, id, definition), id, [text, other, ..vs])
+        Value(drop_owned(drop_owned(end, text_owned, text), other_owned, other), v)
       }
       // Write a piece of a string without allocating the piece, as in ir.zig.
       core.Direct("flint/writer.write", [w, core.Expr(_, _, core.Direct("flint/string.cut", [a, ..rest]))]) -> {

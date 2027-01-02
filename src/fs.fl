@@ -21,6 +21,8 @@
 //// ```
 
 import flint/bytes
+import flint/list
+import flint/string
 
 /// Reads the entire file at `path` into a `bytes.Bytes` buffer.
 ///
@@ -41,7 +43,7 @@ import flint/bytes
 /// let _ = fs.remove(dir)
 /// ```
 @native_only @no_suspend
-pub fn read(path: String) -> Result(bytes.Bytes, String) {}
+pub fn read(path: String) -> Result(bytes.Bytes, String) { read_limit(path, 9223372036854775807) }
 
 /// Reads a file at `path`, requiring its size to be strictly less than
 /// `limit` bytes.
@@ -128,7 +130,7 @@ pub fn replace(path: String, data: bytes.Bytes) -> Result(Nil, String) {}
 /// let _ = fs.remove(dir)
 /// ```
 @native_only @no_suspend
-pub fn list(path: String) -> Result(List(String), String) {}
+pub fn list(path: String) -> Result(List(String), String) { sorted(scan(path, False, "")) }
 
 /// Lists only regular files and directories in `path`, appending `'/'` to
 /// directory names before sorting so recursive walks preserve full path order.
@@ -147,7 +149,7 @@ pub fn list(path: String) -> Result(List(String), String) {}
 /// let _ = fs.remove(dir)
 /// ```
 @native_only @no_suspend
-pub fn entries(path: String) -> Result(List(String), String) {}
+pub fn entries(path: String) -> Result(List(String), String) { sorted(scan(path, True, "")) }
 
 /// Like `entries`, keeping all directories (with trailing `'/'`) and only
 /// regular files whose names end with `suffix`.
@@ -169,7 +171,19 @@ pub fn entries(path: String) -> Result(List(String), String) {}
 /// let _ = fs.remove(dir)
 /// ```
 @native_only @no_suspend
-pub fn entries_with_suffix(path: String, suffix: String) -> Result(List(String), String) {}
+pub fn entries_with_suffix(path: String, suffix: String) -> Result(List(String), String) { sorted(scan(path, True, suffix)) }
+
+// The names in a directory, in any order. classify keeps only regular files
+// and directories, and ends each directory with a slash. The OS adapter tests
+// the suffix of a file before it decodes the name, so an invalid name that the
+// caller doesn't want can't fail the whole listing.
+@native_only @no_suspend
+fn scan(path: String, classify: Bool, suffix: String) -> Result(List(String), String) {}
+
+@no_suspend
+fn sorted(names: Result(List(String), String)) -> Result(List(String), String) {
+  case names { Ok(items) -> Ok(list.sort(items, by: string.compare)) Error(reason) -> Error(reason) }
+}
 
 /// Returns the resolved absolute path of the running executable.
 ///

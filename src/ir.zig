@@ -15,7 +15,7 @@ const dict_read = "fl_dict_get_borrow";
 const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
 const line_scan = "fl_bytes_skip_ascii_line_borrow";
-const text_reads = .{ "fl_string_cut", "fl_string_find_from" };
+const text_reads = .{ "fl_string_cut", "fl_string_find_from", "fl_string_order" };
 const length_read = "fl_length";
 const array_length_read = "fl_array_length_borrow";
 const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar" };
@@ -429,10 +429,10 @@ const Check = struct {
                     inline for (text_reads, 0..) |read, kind| {
                         const borrowed = std.mem.eql(u8, name, read ++ "_borrow");
                         if (borrowed or std.mem.eql(u8, name, read)) {
-                            if ((borrowed and c.p.stage != .owned) or x.args.len != 3 or ty != (if (kind == 0) m.string else m.int)) return invalid;
+                            if ((borrowed and c.p.stage != .owned) or x.args.len != @as(usize, if (kind == 2) 2 else 3) or ty != (if (kind == 0) m.string else m.int)) return invalid;
                             try c.expect(x.args[0], m.string, !borrowed);
-                            try c.expect(x.args[1], if (kind == 0) m.int else m.string, kind == 1 and !borrowed);
-                            try c.expect(x.args[2], m.int, false);
+                            try c.expect(x.args[1], if (kind == 0) m.int else m.string, kind != 0 and !borrowed);
+                            if (kind != 2) try c.expect(x.args[2], m.int, false);
                             return;
                         }
                     }

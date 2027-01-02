@@ -323,7 +323,7 @@ fn strings(op: String, xs: List(Value)) -> Result(Value, Failure) {
     }
     "byte_length", [S(s)] -> Ok(I(string.byte_length(s)))
     "hash", [S(s)] -> Ok(I(string.hash(s)))
-    "less_than", [S(a), S(b)] -> Ok(boolean(string.compare(a, b) == order.Lt))
+    "order", [S(a), S(b)] -> Ok(I(order.to_int(string.compare(a, b))))
     "starts_with", [S(a), S(b)] -> Ok(boolean(string.starts_with(a, b)))
     _, _ -> Error(Unsupported)
   }

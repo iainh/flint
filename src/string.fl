@@ -24,7 +24,7 @@ import flint/unicode
 import flint/writer
 
 // Copies bytes that the caller knows to be in range and valid UTF-8.
-@no_suspend fn cut(text: String, start: Int, length: Int) -> String {}
+@internal @no_suspend pub fn cut(text: String, start: Int, length: Int) -> String {}
 
 // The byte offset of needle at or after start, or -1.
 @no_suspend fn find_from(text: String, needle: String, start: Int) -> Int {}
@@ -364,7 +364,8 @@ pub fn byte_slice(from text: String, at_index start: Int, length length: Int) ->
 /// assert string.uppercase("flint é") == "FLINT É"
 /// ```
 @no_suspend pub fn uppercase(text: String) -> String { change_case(text, bytes.from_string(text), 0, 0, True, writer.new()) }
-@no_suspend fn less_than(a: String, b: String) -> Bool {}
+// Negative, zero or positive as a sorts before, equal to or after b.
+@no_suspend fn order(a: String, b: String) -> Int {}
 
 /// Compares `a` and `b` lexicographically by UTF-8 byte order.
 ///
@@ -377,7 +378,7 @@ pub fn byte_slice(from text: String, at_index start: Int, length length: Int) ->
 /// assert string.compare("z", "a") == order.Gt
 /// ```
 @no_suspend pub fn compare(a: String, b: String) -> order.Order {
-  case a == b { True -> order.Eq False -> case less_than(a, b) { True -> order.Lt False -> order.Gt } }
+  case order(a, b) { 0 -> order.Eq n if n < 0 -> order.Lt _ -> order.Gt }
 }
 
 /// Returns `True` if `text` starts with `prefix`.

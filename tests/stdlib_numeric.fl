@@ -23,6 +23,8 @@ pub fn main() -> Nil {
   assert int.to_base8(64) == "100"
   assert int.to_base16(-255) == "-FF"
   assert int.to_base36(35) == "Z"
+  assert int.to_base36(least) == "-1Y2P0IJ32E8E8" && int.to_base36(9223372036854775807) == "1Y2P0IJ32E8E7"
+  assert int.to_base16(0) == "0" && int.to_base_string(-1205, 10) == Ok("-1205")
   assert int.compare(least, with: 1) == order.Lt
   assert int.is_even(-2) && int.is_odd(-1)
   assert int.to_float(-12) == -12.0
