@@ -16,10 +16,12 @@ fn edit(board: Board, index: Int) -> Board {
         True -> dict.delete(tiles, index)
         False -> dict.insert(tiles, index, 1)
       }
+
       let selection = case active {
         True -> set.delete(selected, index)
         False -> set.insert(selected, index)
       }
+
       let colour = case dict.get(next, index) { Ok(value) -> value Error(_) -> 0 }
       case array.set(pixels, index, colour) {
         Ok(frame) -> Board(next, selection, frame)
@@ -37,6 +39,7 @@ fn pack(pixels: Array(Int), index: Int, bit: Int, acc: Int) -> Int {
         Ok(value) -> case value == 0 { True -> acc False -> acc + bit }
         Error(_) -> acc
       }
+
       pack(pixels, index + 1, bit * 2, next)
     }
   }

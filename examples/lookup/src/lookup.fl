@@ -1,7 +1,7 @@
 import c/lookup as shim
 import flint/actor
 import flint/bytes
-import flint/option.{None, Some}
+import flint/option.{ None, Some }
 import flint/task
 
 // DESIGN §§17–18: only owned text crosses back from a connection owner.
@@ -61,6 +61,7 @@ fn run(
           _, _ -> Error(Nil)
         }
       })
+
       // Startup, driver and teardown failures all fail the exchange.
       case outcome {
         Ok(Ok(report)) -> Ok(report)
@@ -202,6 +203,7 @@ fn burst(h: Int, held: Owner, regular: Owner, held_done: Bool) -> Bool {
       Error(_) -> Ok(False)
     }
   }
+
   case held_reply {
     Error(_) -> False
     Ok(done) -> case advance(h, regular) && unsafe { shim.lookup_release_when_ready(h) } {

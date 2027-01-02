@@ -30,5 +30,6 @@ pub fn main() -> Nil {
       }
     }
   }
+
   process.set_exit_status(status)
 }
