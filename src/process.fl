@@ -140,4 +140,15 @@ pub fn monotonic_ns() -> Int {}
 /// assert enabled == True || enabled == False
 /// ```
 @native_only @no_suspend
-pub fn stderr_color() -> Bool {}
+pub fn stderr_color() -> Bool {
+  // https://no-color.org: any value but an empty one turns colour off.
+  case env("NO_COLOR"), env("TERM") {
+    Ok(value), _ if value != "" -> False
+    _, Ok("dumb") -> False
+    _, _ -> stderr_terminal()
+  }
+}
+
+// On Windows this also turns on escape sequences.
+@native_only @no_suspend
+fn stderr_terminal() -> Bool {}

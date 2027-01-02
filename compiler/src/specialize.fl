@@ -407,8 +407,8 @@ fn comparison(ctx: Context, loc: syntax.Loc, t: core.Ty) -> Result(String, Strin
   } }
 }
 
-// Values whose layout is one letter need no walk.
-fn leaf(layout: String) -> Bool { string.byte_length(layout) == 1 }
+// Values whose layout is one letter need no walk, except for bit arrays.
+fn leaf(layout: String) -> Bool { string.byte_length(layout) == 1 && layout != "Q" }
 
 // Call the walk in src/structure.fl, which takes values as words.
 fn structure(ctx: Context, work: Work, loc: syntax.Loc, name: String, values: List(core.Expr), layout: String, out: core.Ty) -> Result(Step(core.Expr), String) {

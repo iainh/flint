@@ -867,7 +867,6 @@ Word fl_float_eq(Word a, Word b) { return as_float(a) == as_float(b); }
 Word fl_float_ne(Word a, Word b) { return as_float(a) != as_float(b); }
 Word fl_float_neg(Word a) { return float_bits(-as_float(a)); }
 Word fl_int_to_float(Word value) { return float_bits((double)value); }
-Word fl_float_from_int(Word value) { return fl_int_to_float(value); }
 Word fl_float_truncate(Word value) {
     double x = as_float(value);
     // INT64_MAX itself rounds up to 2^63 when converted to double.
@@ -946,41 +945,12 @@ Word fl_string_hash(Word text) {
     return hash;
 }
 
-int fl_bits_prefix(FlBits bits, FlBits prefix) {
-    if (bits.len < prefix.len) return 0;
-    Word i = 0;
-    if (!(bits.start % 8) && !(prefix.start % 8)) {
-        if (memcmp(bits.data + bits.start / 8, prefix.data + prefix.start / 8, prefix.len / 8)) return 0;
-        i = prefix.len - prefix.len % 8;
-    }
-    while (i < prefix.len) {
-        unsigned n = prefix.len - i < 8 ? (unsigned)(prefix.len - i) : 8;
-        if (fl_chunk(bits, i, n) != fl_chunk(prefix, i, n)) return 0;
-        i += n;
-    }
-    return 1;
-}
-
-static uint64_t bits_hash(FlBits bits) {
-    uint64_t hash = bits.len;
-    for (Word i = 0; i < bits.len;) {
-        unsigned n = bits.len - i < 8 ? (unsigned)(bits.len - i) : 8;
-        hash = (hash ^ fl_chunk(bits, i, n)) * UINT64_C(1099511628211);
-        i += n;
-    }
-    return hash;
-}
-
 // Compare or hash words without fields. kind is the letter that describes
 // their type. flint/structure walks everything else and calls these at leaves.
 Word fl_structure_leaf_equal(Word x, Word y, Word kind) {
     switch (kind) {
     case 'S': case 'Y': return fl_str_eq_borrow(x, y);
     case 'G': return fl_float_eq(x, y);
-    case 'Q': {
-        FlBits left = fl_bits(x), right = fl_bits(y);
-        return left.len == right.len && fl_bits_prefix(left, right);
-    }
     default: return x == y;
     }
 }
@@ -989,7 +959,6 @@ Word fl_structure_leaf_hash(Word word, Word kind) {
     switch (kind) {
     case 'S': case 'Y': return (Word)string_hash(word);
     case 'G': return as_float(word) == 0 ? 0 : word;
-    case 'Q': return (Word)bits_hash(fl_bits(word));
     default: return word;
     }
 }
@@ -1005,7 +974,7 @@ Word fl_structure_hash_borrow(Word item, Word schema) { return fl_structure_leaf
 Word fl_hash(Word item, Word schema) {
     char kind = *fl_bytes(schema);
     Word hash = fl_structure_hash_borrow(item, schema);
-    if (kind == 'S' || kind == 'Y' || kind == 'Q') fl_drop(item);
+    if (kind == 'S' || kind == 'Y') fl_drop(item);
     fl_drop(schema);
     return hash;
 }
@@ -1065,14 +1034,6 @@ Word fl_args_all(void) {
         list = fl_make(1, 2, 3, (Word[]){fl_literal(s, (Word)n), list});
     }
     return fl_make(0, 1, 1, &list);
-}
-
-Word fl_args_matches(Word value) {
-    String *s = (String *)value;
-    Word matches = arg_count == 2 && strlen(arguments[1]) == s->len &&
-                   memcmp(arguments[1], s->bytes, s->len) == 0;
-    fl_drop(value);
-    return matches;
 }
 
 // Workers can set the status too. Read it only after the entry scope joins.

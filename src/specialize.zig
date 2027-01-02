@@ -2340,7 +2340,7 @@ const Instance = struct {
                 _ = try c.instance(show.target.?, show.sig, out.loc);
                 const word = try c.node(out.loc, .{ .call = .{ .name = "word$", .args = try c.a.dupe(Expr, &.{item}) } });
                 out.body = try c.node(out.loc, .{ .call = .{ .name = "show", .args = try c.a.dupe(Expr, &.{ word, layout }) } });
-            } else if (layout.data.string.len == 1) {
+            } else if (layout.data.string.len == 1 and layout.data.string[0] != 'Q') {
                 out.body = try c.node(out.loc, .{ .call = .{ .name = "hash$", .args = try c.a.dupe(Expr, &.{ item, layout }) } });
             } else {
                 const word = try c.node(out.loc, .{ .call = .{ .name = "word$", .args = try c.a.dupe(Expr, &.{item}) } });

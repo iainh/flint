@@ -43,7 +43,7 @@ pub type Rune {
 /// assert size == 0 || size == 4
 /// ```
 @native_only @no_suspend
-pub fn read_stdin(count: Int) -> Result(Bytes, Nil) {}
+pub fn read_stdin(count: Int) -> Result(Bytes, Nil) { read_stdin_part(from_string(""), count, False, True) }
 
 /// Extends `prefix` from standard input up to `limit` bytes (at most 16 MiB).
 ///

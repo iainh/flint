@@ -1303,6 +1303,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     "fl_string_cut"
                 else if (eq(mod.path, "<flint/structure>") and eq(f.name, "byte"))
                     "fl_bytes_get_or"
+                else if (eq(mod.path, "<flint/structure>") and eq(f.name, "text"))
+                    "fl_inspect_string_at"
                 else if (eq(mod.path, "<flint/structure>") and eq(f.name, "release"))
                     "fl_inspect_release"
                 else if (m.runtimeModule(mod.path)) |prefix|

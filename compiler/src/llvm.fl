@@ -440,7 +440,7 @@ fn binary(g: Gen, s: Scope, loc: syntax.Loc, op: syntax.Op, a: String, b: String
 // splits the module.
 fn worker(c: String) -> String {
   case c {
-    "fl_int_to_float" | "fl_float_from_int" -> "%f = sitofp i64 %x to double\n%r = bitcast double %f to i64"
+    "fl_int_to_float" -> "%f = sitofp i64 %x to double\n%r = bitcast double %f to i64"
     // Ordered comparisons also reject NaN before fptosi, which returns
     // poison for a value that doesn't fit:
     // https://llvm.org/docs/LangRef.html#fptosi-to-instruction

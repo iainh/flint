@@ -352,14 +352,10 @@ Word fl_process_env(Word name) {
     return fl_make(0, 1, 1, &value);
 }
 
-Word fl_process_stderr_color(void) {
+Word fl_process_stderr_terminal(void) {
     HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
     DWORD mode;
     if (!err || err == INVALID_HANDLE_VALUE || !GetConsoleMode(err, &mode)) return 0;
-    const char *no_color = getenv("NO_COLOR");
-    if (no_color && no_color[0] != '\0') return 0;
-    const char *term = getenv("TERM");
-    if (term && strcmp(term, "dumb") == 0) return 0;
     // Consoles before Windows 10 1511 print escape sequences literally.
     return (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) || SetConsoleMode(err, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
 }

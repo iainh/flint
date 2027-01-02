@@ -54,7 +54,7 @@ import flint/string
 /// ```
 @no_suspend pub fn random() -> Float {
   // Every multiple of 2^-53 in [0, 1) is exactly representable.
-  from_int(int.random(9_007_199_254_740_992)) /. 9_007_199_254_740_992.0
+  int.to_float(int.random(9_007_199_254_740_992)) /. 9_007_199_254_740_992.0
 }
 
 /// Returns the larger of `a` and `b`.
@@ -161,7 +161,7 @@ import flint/string
   // From 2^52 on, every Float is whole. Keep the sign of zero, and NaN.
   case absolute_value(x) <. 4503599627370496.0 && x != 0.0 {
     True -> {
-      let whole = from_int(truncate(x))
+      let whole = int.to_float(truncate(x))
       case whole <. x { True -> whole +. 1.0 False -> whole }
     }
     False -> x
@@ -209,7 +209,6 @@ import flint/string
 /// ```
 @no_suspend pub fn round(x: Float) -> Int { truncate(nearest(x)) }
 
-@no_suspend fn from_int(value: Int) -> Float {}
 @no_suspend fn do_power(base: Float, exponent: Float) -> Float {}
 @no_suspend fn do_log(value: Float) -> Float {}
 
@@ -244,7 +243,7 @@ import flint/string
     False -> case precision > 308 {
       True -> x
       False -> {
-        let factor = do_power(10.0, absolute_value(from_int(precision)))
+        let factor = do_power(10.0, absolute_value(int.to_float(precision)))
         case precision < 0 {
           True -> nearest(x /. factor) *. factor
           False -> case absolute_value(x) *. factor >=. 4503599627370496.0 {

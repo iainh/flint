@@ -127,7 +127,7 @@ static void check_stdin(void) {
     int directory = open(".", O_RDONLY);
     assert(directory >= 0);
     use_stdin(directory);
-    error_nil(fl_bytes_read_stdin(4));
+    error_nil(fl_bytes_read_stdin_part(fl_literal("", 0), 4, 0, 1));
     assert(!ferror(stdin));
     Word line = fl_read_line();
     assert(fl_tag(line) == 1);
@@ -138,7 +138,7 @@ static void check_stdin(void) {
     line = ok(fl_read_line());
     same(line, "next");
     fl_drop(line);
-    taken(ok(fl_bytes_read_stdin(4)), "more");
+    taken(ok(fl_bytes_read_stdin_part(fl_literal("", 0), 4, 0, 1)), "more");
     close(out);
 
     // EINTR in a blocking read means wait again, not failure.

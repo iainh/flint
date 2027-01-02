@@ -29,7 +29,9 @@
 /// }
 /// ```
 @native_only @no_suspend
-pub fn matches(value: String) -> Bool {}
+pub fn matches(value: String) -> Bool {
+  case all() { Ok([only]) -> only == value _ -> False }
+}
 
 /// Returns all command-line arguments after the executable name.
 ///

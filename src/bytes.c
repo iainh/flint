@@ -21,10 +21,6 @@ static Word ok_owned(Word value) {
     return fl_make(0, 1, 1, &value);
 }
 
-Word fl_bytes_read_stdin(Word count) {
-    return fl_bytes_read_stdin_part(fl_literal("", 0), count, 0, 1);
-}
-
 enum { MORE, BLOCKED, FAILED };
 
 // Classify a short read. The caller zeroed errno first, so a stale value

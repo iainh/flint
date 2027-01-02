@@ -27,6 +27,7 @@ const nothing = -1
 // Compare or hash words whose layout is a single letter.
 @no_suspend fn leaf_equal(x: Int, y: Int, kind: Int) -> Bool {}
 @no_suspend fn leaf_hash(word: Int, kind: Int) -> Int {}
+@no_suspend fn text(word: Int) -> String {}
 @no_suspend fn byte(text: String, i: Int, otherwise: Int) -> Int {}
 // One step of FNV-1a (RFC 9923) over whole words. It wraps.
 @no_suspend fn mix(hash: Int, part: Int) -> Int {}
@@ -63,7 +64,7 @@ fn compare(x: Int, y: Int, at: Int, data: String, p: Int, rest: Rest) -> Bool {
         1, 1 -> {
           let head = byte(data, p + 1, 0)
           case leaf(head) {
-            True -> case leaf_equal(field(x, 0), field(y, 0), head) {
+            True -> case same(field(x, 0), field(y, 0), head) {
               True -> compare(field(x, 1), field(y, 1), whole, data, p, rest)
               False -> False
             }
@@ -80,7 +81,7 @@ fn compare(x: Int, y: Int, at: Int, data: String, p: Int, rest: Rest) -> Bool {
       82 -> compare(x, y, whole, data, number(data, p + 1, 0), rest)
       77 -> compare(field(x, 0), field(y, 0), branch, data, p, rest)
       85 -> compare(field(field(x, 0), 0), field(field(y, 0), 0), branch, data, p, rest)
-      _ -> case leaf_equal(x, y, kind) {
+      _ -> case same(x, y, kind) {
         True -> compare(0, 0, 0, data, nothing, rest)
         False -> False
       }
@@ -92,7 +93,7 @@ fn compare(x: Int, y: Int, at: Int, data: String, p: Int, rest: Rest) -> Bool {
       }
       58 -> compare(x, y, at, data, after(data, p + 1, 58), rest)
       _ -> case leaf(kind) {
-        True -> case leaf_equal(field(x, at), field(y, at), kind) {
+        True -> case same(field(x, at), field(y, at), kind) {
           True -> compare(x, y, at + 1, data, p + 1, rest)
           False -> False
         }
@@ -166,6 +167,52 @@ fn length(chain: Int, n: Int) -> Int {
   case tag(chain) { 0 -> n _ -> length(field(chain, 3), n + 1) }
 }
 
+// Values whose layout is a single letter. A BitArray is the bytes, the first
+// bit's position and the length, as in flint/bit_array.
+@no_suspend
+fn same(x: Int, y: Int, kind: Int) -> Bool {
+  case kind {
+    81 -> {
+      let n = field(x, 2)
+      let a = text(field(x, 0))
+      let b = text(field(y, 0))
+      n == field(y, 2) && { field(x, 1) == field(y, 1) && a == b || bits_equal(a, field(x, 1), b, field(y, 1), n) }
+    }
+    _ -> leaf_equal(x, y, kind)
+  }
+}
+
+@no_suspend
+fn bits_equal(a: String, i: Int, b: String, j: Int, n: Int) -> Bool {
+  case n < 8 {
+    True -> chunk(a, i, n) == chunk(b, j, n)
+    False -> case chunk(a, i, 8) == chunk(b, j, 8) { True -> bits_equal(a, i + 8, b, j + 8, n - 8) False -> False }
+  }
+}
+
+@no_suspend
+fn code(word: Int, kind: Int) -> Int {
+  case kind { 81 -> bits_hash(text(field(word, 0)), field(word, 1), field(word, 2), field(word, 2)) _ -> leaf_hash(word, kind) }
+}
+
+@no_suspend
+fn bits_hash(data: String, i: Int, n: Int, h: Int) -> Int {
+  case n <= 8 {
+    True -> mix(h, chunk(data, i, n))
+    False -> bits_hash(data, i + 8, n - 8, mix(h, chunk(data, i, 8)))
+  }
+}
+
+// At most 8 bits, which can cross into the next byte.
+@no_suspend
+fn chunk(data: String, i: Int, n: Int) -> Int {
+  let pair = byte(data, i / 8, 0) * 256 + byte(data, i / 8 + 1, 0)
+  pair / power(16 - i % 8 - n) % power(n)
+}
+
+@no_suspend
+fn power(n: Int) -> Int { case n { 0 -> 1 _ -> 2 * power(n - 1) } }
+
 @no_suspend
 fn digest(h: Int, x: Int, at: Int, data: String, p: Int, rest: Rest) -> Int {
   let kind = byte(data, p, 59)
@@ -181,7 +228,7 @@ fn digest(h: Int, x: Int, at: Int, data: String, p: Int, rest: Rest) -> Int {
       82 -> digest(h, x, whole, data, number(data, p + 1, 0), rest)
       77 -> digest(h, field(x, 0), branch, data, p, rest)
       85 -> digest(h, field(field(x, 0), 0), branch, data, p, rest)
-      _ -> digest(mix(h, leaf_hash(x, kind)), 0, 0, data, nothing, rest)
+      _ -> digest(mix(h, code(x, kind)), 0, 0, data, nothing, rest)
     }
     _ -> case kind {
       41 | 59 -> case rest {
@@ -190,7 +237,7 @@ fn digest(h: Int, x: Int, at: Int, data: String, p: Int, rest: Rest) -> Int {
       }
       58 -> digest(h, x, at, data, after(data, p + 1, 58), rest)
       _ -> case leaf(kind) {
-        True -> digest(mix(h, leaf_hash(field(x, at), kind)), x, at + 1, data, p + 1, rest)
+        True -> digest(mix(h, code(field(x, at), kind)), x, at + 1, data, p + 1, rest)
         False -> digest(h, field(x, at), whole, data, p, More(x, 0, at + 1, skip(data, p), rest))
       }
     }

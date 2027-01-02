@@ -561,7 +561,6 @@ const Emitter = struct {
         fl_float_gt,
         fl_float_ge,
         fl_int_to_float,
-        fl_float_from_int,
         fl_float_truncate,
         fl_int_bitwise_and,
         fl_int_bitwise_or,
@@ -644,7 +643,7 @@ const Emitter = struct {
                     \\
                 , .{ v, a, b, if (op == .fl_int_bitwise_shift_left) "sge" else "slt" });
             },
-            .fl_int_to_float, .fl_float_from_int => try w.print("%fp{d} = sitofp i64 %v{d} to double\n", .{ v, a }),
+            .fl_int_to_float => try w.print("%fp{d} = sitofp i64 %v{d} to double\n", .{ v, a }),
             else => {
                 try w.print("%fa{d} = bitcast i64 %v{d} to double\n", .{ v, a });
                 if (args.len == 2) try w.print("%fb{d} = bitcast i64 %v{d} to double\n", .{ v, b });

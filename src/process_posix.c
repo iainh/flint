@@ -190,11 +190,4 @@ Word fl_process_env(Word name) {
     return fl_make(0, 1, 1, &text);
 }
 
-Word fl_process_stderr_color(void) {
-    if (!isatty(STDERR_FILENO)) return 0;
-    const char *no_color = getenv("NO_COLOR");
-    if (no_color && no_color[0] != '\0') return 0;
-    const char *term = getenv("TERM");
-    if (term && strcmp(term, "dumb") == 0) return 0;
-    return 1;
-}
+Word fl_process_stderr_terminal(void) { return isatty(STDERR_FILENO); }

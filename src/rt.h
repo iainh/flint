@@ -89,7 +89,6 @@ static inline unsigned fl_chunk(FlBits b, Word at, unsigned n) {
     if (offset + n > 8) pair |= b.data[pos / 8 + 1];
     return (pair >> (16 - offset - n)) & ((1u << n) - 1);
 }
-int fl_bits_prefix(FlBits bits, FlBits prefix);
 Word fl_bit_array_push_low(Word acc, Word value, Word n);
 Word fl_bit_array_join(Word acc, Word value);
 Word fl_bit_array_float_to_bits(Word x);
@@ -98,9 +97,7 @@ Word fl_bit_array_float_from_bits(Word x);
 // Result tag (Ok = 0, Error = 1). Clear it before using or dropping the word.
 Word fl_read_line_raw(void);
 Word fl_read_line(void);
-Word fl_args_matches(Word value);
 Word fl_args_all(void);
-Word fl_bytes_read_stdin(Word count);
 Word fl_bytes_read_stdin_part(Word prefix, Word limit, Word line, Word wait);
 Word fl_bytes_from_string(Word text);
 Word fl_bytes_text(Word bytes);
@@ -141,7 +138,7 @@ Word fl_process_exec(Word path, Word args);
 Word fl_process_sleep_ms(Word ms);
 Word fl_process_host_target(void);
 Word fl_process_monotonic_ns(void);
-Word fl_process_stderr_color(void);
+Word fl_process_stderr_terminal(void);
 Word fl_process_env(Word name);
 Word fl_writer_new(void);
 Word fl_writer_write(Word buffer, Word text);
@@ -155,7 +152,6 @@ Word fl_int_bitwise_shift_left(Word x, Word count);
 Word fl_int_bitwise_shift_right(Word x, Word count);
 Word fl_int_to_float(Word value);
 Word fl_float_truncate(Word value);
-Word fl_float_from_int(Word value);
 Word fl_float_do_power(Word base, Word exponent);
 Word fl_float_do_log(Word value);
 Word fl_float_exponential(Word value);
