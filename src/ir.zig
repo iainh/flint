@@ -15,8 +15,7 @@ const dict_read = "fl_dict_get_borrow";
 const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
 const utf8_read = "fl_bytes_valid_borrow";
-const line_scan = "fl_bytes_skip_ascii_line_borrow";
-const text_reads = .{ "fl_string_cut", "fl_string_find_from", "fl_string_order" };
+const text_read = "fl_string_cut";
 const bit_reads = .{ "fl_bit_array_bit_size", "fl_bit_array_int_at" };
 const length_read = "fl_length";
 const array_length_read = "fl_array_length_borrow";
@@ -24,10 +23,10 @@ const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar" };
 
 fn observes(target: m.Target) bool {
     if (target != .foreign) return false;
-    for ([_]m.Str{ eq_read, dict_read, prefix_read, byte_read, utf8_read, line_scan, length_read, array_length_read }) |name| {
+    for ([_]m.Str{ eq_read, dict_read, prefix_read, byte_read, utf8_read, length_read, array_length_read }) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return true;
     }
-    inline for (text_reads ++ bit_reads) |name| if (std.mem.eql(u8, target.foreign, name ++ "_borrow")) return true;
+    inline for (.{text_read} ++ bit_reads) |name| if (std.mem.eql(u8, target.foreign, name ++ "_borrow")) return true;
     return false;
 }
 
@@ -42,7 +41,7 @@ pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (target == .foreign and std.mem.eql(u8, target.foreign, dict_read)) return dict_read;
     if (target == .builtin and target.builtin == .str_eq) return eq_read;
     if (target == .foreign and std.mem.eql(u8, target.foreign, "fl_string_starts_with")) return prefix_read;
-    if (target == .foreign) inline for (array_reads ++ text_reads ++ bit_reads) |name| {
+    if (target == .foreign) inline for (array_reads ++ .{text_read} ++ bit_reads) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return name ++ "_borrow";
     };
     if (target != .function) return null;
@@ -56,9 +55,8 @@ pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (std.mem.eql(u8, name, "fl_string_byte_length") or std.mem.eql(u8, name, "fl_bytes_length")) return length_read;
     if (std.mem.eql(u8, name, "fl_array_length")) return array_length_read;
     if (std.mem.eql(u8, name, "fl_bytes_get_or")) return byte_read;
-    if (std.mem.eql(u8, name, "fl_bytes_skip_ascii_line")) return line_scan;
     if (std.mem.eql(u8, name, "fl_bytes_valid")) return utf8_read;
-    inline for (text_reads ++ bit_reads) |read| if (std.mem.eql(u8, name, read)) return read ++ "_borrow";
+    inline for (.{text_read} ++ bit_reads) |read| if (std.mem.eql(u8, name, read)) return read ++ "_borrow";
     return null;
 }
 
@@ -429,22 +427,18 @@ const Check = struct {
                         for (x.args[1..]) |v| try c.expect(v, m.int, false);
                         return;
                     };
-                    inline for (text_reads, 0..) |read, kind| {
-                        const borrowed = std.mem.eql(u8, name, read ++ "_borrow");
-                        if (borrowed or std.mem.eql(u8, name, read)) {
-                            if ((borrowed and c.p.stage != .owned) or x.args.len != @as(usize, if (kind == 2) 2 else 3) or (kind != 0 and ty != m.int)) return invalid;
-                            // flint/bytes cuts Bytes, which have the layout of a String.
-                            if (kind == 0 and ty != m.string and !std.mem.eql(u8, c.p.types[ty].name, "flint/bytes.Bytes")) return invalid;
-                            try c.expect(x.args[0], if (kind == 0) ty else m.string, !borrowed);
-                            try c.expect(x.args[1], if (kind == 0) m.int else m.string, kind != 0 and !borrowed);
-                            if (kind != 2) try c.expect(x.args[2], m.int, false);
-                            return;
-                        }
+                    const borrowed = std.mem.eql(u8, name, text_read ++ "_borrow");
+                    if (borrowed or std.mem.eql(u8, name, text_read)) {
+                        if ((borrowed and c.p.stage != .owned) or x.args.len != 3) return invalid;
+                        // flint/bytes cuts Bytes, which have the layout of a String.
+                        if (ty != m.string and !std.mem.eql(u8, c.p.types[ty].name, "flint/bytes.Bytes")) return invalid;
+                        try c.expect(x.args[0], ty, !borrowed);
+                        for (x.args[1..]) |v| try c.expect(v, m.int, false);
+                        return;
                     }
-                    const scan = std.mem.eql(u8, name, line_scan);
-                    if (scan or std.mem.eql(u8, name, byte_read)) {
+                    if (std.mem.eql(u8, name, byte_read)) {
                         if (c.p.stage != .owned) return invalid;
-                        if (x.args.len != (if (scan) @as(usize, 2) else 3) or ty != m.int) return invalid;
+                        if (x.args.len != 3 or ty != m.int) return invalid;
                         // flint/structure reads a String, which has the layout of Bytes.
                         const bytes = try c.use(x.args[0], false);
                         if (bytes != m.string and !std.mem.eql(u8, c.p.types[bytes].name, "flint/bytes.Bytes")) return invalid;

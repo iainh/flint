@@ -312,13 +312,8 @@ fn strings(op: String, xs: List(Value)) -> Result(Value, Failure) {
   case op, xs {
     "append", [S(a), S(b)] -> Ok(S(a <> b))
     "cut", [S(s), I(i), I(n)] -> Ok(S(result.unwrap(string.byte_slice(s, i, n), "")))
-    "find_from", [S(s), S(needle), I(i)] -> {
-      let rest = result.unwrap(string.byte_slice(s, i, string.byte_length(s) - i), "")
-      Ok(I(case string.find(rest, needle) { Ok(n) -> i + n Error(_) -> -1 }))
-    }
     "byte_length", [S(s)] -> Ok(I(string.byte_length(s)))
     "hash", [S(s)] -> Ok(I(string.hash(s)))
-    "order", [S(a), S(b)] -> Ok(I(order.to_int(string.compare(a, b))))
     "starts_with", [S(a), S(b)] -> Ok(boolean(string.starts_with(a, b)))
     _, _ -> Error(Unsupported)
   }
@@ -331,7 +326,6 @@ fn buffers(op: String, xs: List(Value)) -> Result(Value, Failure) {
     "text", [Buffer(b)] -> Ok(S(result.unwrap(bytes.to_string(b), "")))
     "length", [Buffer(b)] -> Ok(I(bytes.length(b)))
     "get_or", [Buffer(b), I(i), I(n)] -> Ok(I(bytes.get_or(b, i, n)))
-    "skip_ascii_line", [Buffer(b), I(i)] -> Ok(I(bytes.skip_ascii_line(b, i)))
     "cut", [Buffer(b), I(i), I(n)] -> result.map(result.replace_error(bytes.slice(b, i, n), Unsupported), Buffer)
     _, _ -> Error(Unsupported)
   }

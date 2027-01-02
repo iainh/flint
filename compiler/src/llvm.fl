@@ -1012,7 +1012,6 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         Value(drop_owned(end, owned, x), len)
       }
       core.Direct("flint/bytes.get_or" as name, [a, ..rest]) | core.Direct("flint/structure.byte" as name, [a, ..rest])
-      | core.Direct("flint/bytes.skip_ascii_line" as name, [a, ..rest])
       | core.Direct("flint/string.cut" as name, [a, ..rest]) | core.Direct("flint/bytes.cut" as name, [a, ..rest])
       | core.Direct("flint/bytes.valid" as name, [a, ..rest]) | core.Direct("flint/bit_array.bit_size" as name, [a, ..rest])
       | core.Direct("flint/bit_array.int_at" as name, [a, ..rest]) -> {
@@ -1021,24 +1020,12 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
           "flint/bit_array.bit_size" -> #("@fl_bit_array_bit_size_borrow", "declare i64 @fl_bit_array_bit_size_borrow(i64) readonly nounwind willreturn")
           "flint/bit_array.int_at" -> #("@fl_bit_array_int_at_borrow", "declare i64 @fl_bit_array_int_at_borrow(i64, i64, i64, i64)")
           "flint/bytes.valid" -> #("@fl_bytes_valid_borrow", "declare i64 @fl_bytes_valid_borrow(i64) readonly nounwind willreturn")
-          "flint/string.cut" | "flint/bytes.cut" -> #("@fl_string_cut_borrow", "declare i64 @fl_string_cut_borrow(i64, i64, i64)")
-          _ -> #("@fl_bytes_skip_ascii_line_borrow", "declare i64 @fl_bytes_skip_ascii_line_borrow(i64, i64)")
+          _ -> #("@fl_string_cut_borrow", "declare i64 @fl_string_cut_borrow(i64, i64, i64)")
         }
         let #(Value(out, bytes), owned) = on_loan(g, s, a, rest)
         let Args(next, vs) = arguments(out, s, rest)
         let Value(end, v) = call(once(next, id, definition), id, [bytes, ..vs])
         Value(drop_owned(end, owned, bytes), v)
-      }
-      core.Direct("flint/string.find_from" as name, [a, b, ..rest]) | core.Direct("flint/string.order" as name, [a, b, ..rest]) -> {
-        let #(id, definition) = case name {
-          "flint/string.order" -> #("@fl_string_order_borrow", "declare i64 @fl_string_order_borrow(i64, i64) readonly nounwind willreturn")
-          _ -> #("@fl_string_find_from_borrow", "declare i64 @fl_string_find_from_borrow(i64, i64, i64)")
-        }
-        let #(Value(out, text), text_owned) = on_loan(g, s, a, [b, ..rest])
-        let #(Value(next, other), other_owned) = on_loan(out, s, b, rest)
-        let Args(ready, vs) = arguments(next, s, rest)
-        let Value(end, v) = call(once(ready, id, definition), id, [text, other, ..vs])
-        Value(drop_owned(drop_owned(end, text_owned, text), other_owned, other), v)
       }
       // Write a piece of a string without allocating the piece, as in ir.zig.
       core.Direct("flint/writer.write", [w, core.Expr(_, _, core.Direct("flint/string.cut", [a, ..rest]))]) -> {

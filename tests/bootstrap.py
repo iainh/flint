@@ -1874,6 +1874,41 @@ pub fn main() {
                     self.invoke(project, compiler, 'build', '--release')
                     self.assertEqual(self.invoke(project, 'build/probe', stdin=b'').stdout, out)
 
+    def test_text_scans(self):
+        # Search, order and line scans against Python's bytes, which also order
+        # UTF-8 by scalar. Cover empty and overlapping needles, a needle at the
+        # very end, one longer than the text, prefixes, NUL and every byte value.
+        texts = ['', 'a', 'aa', 'aaab', 'aab', 'ab', 'abab', 'b\0a', 'b\0', 'b', '\u00e9', 'z\u00e9', '\uffff', '\U0001f600', 'x' * 40 + '\n', 'x' * 40]
+        quoted = '[' + ', '.join('"' + ''.join('\\u{%x}' % ord(c) for c in t) + '"' for t in texts) + ']'
+        raw = [t.encode() for t in texts]
+        scans = [-9223372036854775808, -1, 0, 9, 10, 11, 127, 128, 255, 256, 9223372036854775807]
+        def stop(i):
+            return i if not 0 <= i < 128 else 10 if i <= 10 else 128
+        want = ''.join('%d %d\n' % (a.find(b), (a > b) - (a < b)) for a in raw for b in raw) + ''.join('%d\n' % stop(i) for i in scans)
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/bytes
+import flint/int
+import flint/io
+import flint/list
+import flint/order
+import flint/string
+fn all(n: Int, out: List(Int)) -> List(Int) { case n { -1 -> out _ -> all(n - 1, [n, ..out]) } }
+pub fn main() {
+  let texts = TEXTS
+  list.each(texts, fn(a) { list.each(texts, fn(b) {
+    let at = case string.find(a, b) { Ok(i) -> i Error(_) -> -1 }
+    io.println(int.to_string(at) <> " " <> int.to_string(order.to_int(string.compare(a, b))))
+  }) })
+  let assert Ok(data) = bytes.from_list(all(255, []))
+  list.each(SCANS, fn(i) { io.println_int(bytes.skip_ascii_line(data, i)) })
+  assert string.split("a::b::::", on: "::") == ["a", "b", "", ""]
+  assert string.split("aaa", on: "aa") == ["", "a"]
+}
+'''.replace('TEXTS', quoted).replace('SCANS', str(scans)))
+                self.build(compiler, project, 'probe', [(b'', 0, want.encode(), b'')])
+
     def test_line_ownership_and_byte_reads(self):
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/io

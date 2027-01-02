@@ -770,48 +770,6 @@ Word fl_string_cut(Word text, Word start, Word length) {
     return part;
 }
 
-#ifdef _WIN32
-// The Microsoft C runtime has no memmem. Scan with memchr for each first
-// byte; an empty needle matches at the start, as in glibc and musl.
-static void *memmem(const void *haystack, size_t len, const void *needle, size_t n) {
-    const char *s = haystack, *end = s + len;
-    if (!n) return (void *)s;
-    while (n <= (size_t)(end - s) && (s = memchr(s, *(const char *)needle, (size_t)(end - s) - n + 1))) {
-        if (!memcmp(s, needle, n)) return (void *)s;
-        s++;
-    }
-    return NULL;
-}
-#endif
-
-Word fl_string_find_from_borrow(Word text, Word needle, Word start) {
-    const char *bytes = fl_bytes(text);
-    const char *hit = memmem(bytes + start, fl_length(text) - start, fl_bytes(needle), fl_length(needle));
-    return hit ? hit - bytes : -1;
-}
-
-Word fl_string_find_from(Word text, Word needle, Word start) {
-    Word at = fl_string_find_from_borrow(text, needle, start);
-    fl_drop(text);
-    fl_drop(needle);
-    return at;
-}
-
-// UTF-8 preserves scalar order. Compare explicit lengths so embedded NULs do
-// not terminate the comparison. Only the sign of the result has a meaning.
-Word fl_string_order_borrow(Word a, Word b) {
-    Word n = fl_length(a), m = fl_length(b);
-    int cmp = memcmp(fl_bytes(a), fl_bytes(b), n < m ? n : m);
-    return cmp ? cmp : n - m;
-}
-
-Word fl_string_order(Word a, Word b) {
-    Word order = fl_string_order_borrow(a, b);
-    fl_drop(a);
-    fl_drop(b);
-    return order;
-}
-
 // Strings have the layout of Bytes, and flint/structure reads both. Keep this
 // in the object that every program links.
 Word fl_bytes_get_or_borrow(Word bytes, Word index, Word fallback) {

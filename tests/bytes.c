@@ -164,15 +164,9 @@ int main(void) {
     char all[256];
     for (int i = 0; i < 256; i++) all[i] = (char)i;
     bytes = fl_literal(all, sizeof all);
-    Word outside[] = {INT64_MIN, -1, 256, INT64_MAX};
-    for (size_t i = 0; i < sizeof outside / sizeof outside[0]; i++) {
-        Word start = outside[i];
-        assert(fl_bytes_skip_ascii_line(fl_copy(bytes), start) == start);
-    }
     for (Word i = 0; i < 256; i++) {
         assert(fl_bytes_get_or_borrow(bytes, i, -1) == i);
         assert(fl_bytes_get_or(fl_copy(bytes), i, -1) == i);
-        assert(fl_bytes_skip_ascii_line(fl_copy(bytes), i) == (i <= 10 ? 10 : i < 128 ? 128 : i));
     }
     assert(fl_bytes_get_or_borrow(bytes, INT64_MIN, 42) == 42);
     assert(fl_bytes_get_or_borrow(bytes, 256, INT64_MIN) == INT64_MIN);

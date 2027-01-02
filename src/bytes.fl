@@ -185,7 +185,10 @@ pub fn skip_ascii_word(bytes: Bytes, start: Int) -> Int {
 /// assert bytes.skip_ascii_line(data, 0) == 5
 /// ```
 @no_suspend
-pub fn skip_ascii_line(bytes: Bytes, start: Int) -> Int {}
+pub fn skip_ascii_line(bytes: Bytes, start: Int) -> Int {
+  let c = get_or(bytes, start, -1)
+  case c >= 0 && c < 128 && c != 10 { True -> skip_ascii_line(bytes, start + 1) False -> start }
+}
 
 /// Advances past ASCII space bytes (`0x20`) starting at `start`.
 ///

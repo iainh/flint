@@ -28,7 +28,16 @@ import flint/writer
 @internal @no_suspend pub fn cut(text: String, start: Int, length: Int) -> String {}
 
 // The byte offset of needle at or after start, or -1.
-@no_suspend fn find_from(text: String, needle: String, start: Int) -> Int {}
+@no_suspend fn find_from(text: String, needle: String, start: Int) -> Int {
+  search(bytes.from_string(text), bytes.from_string(needle), start, byte_length(text) - byte_length(needle))
+}
+
+@no_suspend fn search(data: bytes.Bytes, part: bytes.Bytes, at: Int, last: Int) -> Int {
+  case at > last {
+    True -> -1
+    False -> case matches(data, at, part, 0) { True -> at False -> search(data, part, at + 1, last) }
+  }
+}
 
 /// Appends `second` to the end of `first`. Equivalent to `first <> second`.
 ///
@@ -364,8 +373,16 @@ pub fn byte_slice(from text: String, at_index start: Int, length length: Int) ->
 /// assert string.uppercase("flint é") == "FLINT É"
 /// ```
 @no_suspend pub fn uppercase(text: String) -> String { change_case(text, bytes.from_string(text), 0, 0, True, writer.new()) }
-// Negative, zero or positive as a sorts before, equal to or after b.
-@no_suspend fn order(a: String, b: String) -> Int {}
+// UTF-8 preserves scalar order. Past its end, a string reads as -1, so a
+// prefix sorts first.
+@no_suspend fn order(a: bytes.Bytes, b: bytes.Bytes, i: Int) -> order.Order {
+  let x = bytes.get_or(a, i, -1)
+  let y = bytes.get_or(b, i, -1)
+  case x == y {
+    True -> case x { -1 -> order.Eq _ -> order(a, b, i + 1) }
+    False -> case x < y { True -> order.Lt False -> order.Gt }
+  }
+}
 
 /// Compares `a` and `b` lexicographically by UTF-8 byte order.
 ///
@@ -378,7 +395,7 @@ pub fn byte_slice(from text: String, at_index start: Int, length length: Int) ->
 /// assert string.compare("z", "a") == order.Gt
 /// ```
 @no_suspend pub fn compare(a: String, b: String) -> order.Order {
-  case order(a, b) { 0 -> order.Eq n if n < 0 -> order.Lt _ -> order.Gt }
+  order(bytes.from_string(a), bytes.from_string(b), 0)
 }
 
 /// Returns `True` if `text` starts with `prefix`.
