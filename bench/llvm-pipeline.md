@@ -4,6 +4,8 @@
 
 **Some builds are slower.** 0.24.0 runs more optimization passes and compiles more of its library from Flint. Without the partition helper, the same clean build takes 1.2 s longer than in 0.23.1. Programs that use Floats take 23–30% longer to build, and [checking some small programs](#checking-compound-equality-and-dictionaries-costs-more) takes longer too.
 
+**These figures predate the last library ports.** After `6e829c5`, line scans, string search and ordering, integer formatting, `BitArray` and the dictionary moved from C to Flint, and both compilers changed again. We haven't repeated the runs on the released code. Separate measurements cover [integer formatting](conversions.md), [strings](strings.md) and [dictionaries](../proposals/reducing-c-runtime.md#equality-and-hashing-walk-values-in-flint). Some of those operations got slower.
+
 Every comparison uses 0.23.1 (`c8ecaa1`) as the baseline, measures 0.24.0's compiler at `6e829c5` and compiles the same copy of 0.23.1's `compiler/src`. We used x86-64 Linux on a four-core 2.6 GHz Xeon, Zig 0.17.1 and Clang/LLVM 19.1.7, pinned each run to the same two CPUs and set `FLINT_WORKERS=2`. Figures are medians.
 
 ## The partition helper saves the most build time

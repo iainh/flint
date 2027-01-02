@@ -571,7 +571,7 @@ Reuse the changes from the separate performance checkout, including its `bench/b
 
 Ownership tests pass with shared snapshots, final releases and cancellation. Loops don't borrow the lists they consume. A prototype that did [raised peak memory by 18–30%](bench/llvm-pipeline.md#loops-dont-borrow-their-lists) without a clear gain in speed.
 
-With the work below, against 0.23.1 on the same source, clean self-builds take 12.46 s instead of 13.54 s, and self-compilation makes 94.7 million reference-count updates instead of 172.1 million. [Some builds are slower](bench/llvm-pipeline.md). Release ThinLTO stays at `-O2`: an earlier comparison found that `-O1` saved 6.9% on clean self-builds but slowed the floating-point workload by 38%.
+With the work below, against 0.23.1 on the same source, clean self-builds take 12.46 s instead of 13.54 s, and self-compilation makes 94.7 million reference-count updates instead of 172.1 million. [Some builds are slower](bench/llvm-pipeline.md). These figures predate the last library ports out of C. Release ThinLTO stays at `-O2`: an earlier comparison found that `-O1` saved 6.9% on clean self-builds but slowed the floating-point workload by 38%.
 
 ### Make ordinary code allocate less
 
