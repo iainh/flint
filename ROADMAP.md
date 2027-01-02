@@ -567,11 +567,11 @@ Reuse the changes from the separate performance checkout, including its `bench/b
 - [x] Remove redundant reference-count updates for borrowed reads, dictionary lookups and moves from uniquely owned fields. Check ownership with shared snapshots, final releases and cancellation paths.
 - [x] Integrate faster diagnostics, contract imports and recursive type comparisons. Compare clean and incremental results after edits, errors and reversions.
 - [x] Install and discover the optional ThinLTO helper and stream LLVM output from the self-hosted compiler. Verify fallback without the helper, small builds that bypass ThinLTO and byte-identical LLVM across all three bootstrap stages. Keep release ThinLTO at `-O2`.
-- [ ] Repeat clean build time, peak RSS, reference-count and application runtime measurements. Use the same fixed input with the helper and streaming each on and off. Publish the results with the bitwise, floating-point and immutable-data workloads.
+- [x] Repeat clean build time, peak RSS, reference-count and application runtime measurements. Use the same fixed input with the helper and streaming each on and off. Publish the results with the bitwise, floating-point and immutable-data workloads.
 
 Ownership tests pass with shared snapshots, final releases and cancellation. Loops don't borrow the lists they consume. A prototype that did [raised peak memory by 18–30%](bench/llvm-pipeline.md#loops-dont-borrow-their-lists) without a clear gain in speed.
 
-Before the work below, against 0.23.1 on the same source, clean self-builds take 11.76 s instead of 14.52 s, and self-compilation makes 130.7 million reference-count updates instead of 172.1 million. Release ThinLTO stays at `-O2`: an earlier comparison found that `-O1` saved 6.9% on clean self-builds but slowed the floating-point workload by 38%.
+With the work below, against 0.23.1 on the same source, clean self-builds take 12.46 s instead of 13.54 s, and self-compilation makes 94.7 million reference-count updates instead of 172.1 million. [Some builds are slower](bench/llvm-pipeline.md). Release ThinLTO stays at `-O2`: an earlier comparison found that `-O1` saved 6.9% on clean self-builds but slowed the floating-point workload by 38%.
 
 ### Make ordinary code allocate less
 
