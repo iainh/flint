@@ -448,6 +448,37 @@ fn suffix(s: String, k: Int) -> String {
     _ -> "other"
   }
 }
+fn lines(s: String, k: Int) -> String {
+  let shape = case k { 0 -> Dot 1 | 2 | 3 -> Line(k) _ -> Box(s, int.to_string(k)) }
+  case shape {
+    Line(1) -> "one"
+    Box("kv", "4") -> "four"
+    Line(2) -> "two"
+    Box(x, "5") -> x <> "five"
+    Dot -> s
+    Line(n) -> int.to_string(n * 2)
+    Box(x, y) -> y <> x
+  }
+}
+fn limit(s: String, k: Int) -> Result(Int, String) {
+  let r = case k { 0 -> Error(s) _ -> Ok(k) }
+  case r {
+    Ok(1) -> Ok(10)
+    other -> {
+      let most = 20
+      case other { Ok(n) -> Ok(n - most) Error(e) -> Error(e <> "!") }
+    }
+  }
+}
+fn pairs(s: String, a: Int, b: Int) -> String {
+  case peek(s, a), peek(s, b) {
+    Ok(0), Ok(1) -> "01"
+    Ok(0), Error(e) -> "0" <> e
+    Error(_), Ok(n) -> "e" <> int.to_string(n)
+    Ok(m), Ok(n) -> int.to_string(m * 10 + n)
+    _, _ -> "none"
+  }
+}
 fn whole(s: String) -> Result(#(Parsed, Int), String) {
   use parsed <- result.try(head(s))
   case parsed { Parsed(_, n) -> Ok(#(parsed, n)) }
@@ -476,6 +507,9 @@ pub fn main() {
   io.println(order(2, s))
   assert string.join([sign("abcdef", 1), sign("abcdef", 2), sign("kv", 2), sign("kv", 1), sign("z", 1)], ",") == "odd,2,end,odd,z?"
   assert string.join([suffix(s, 0), suffix(s, 1), suffix(s, 2), suffix(s, 27), suffix(s, 3), suffix(s, 9)], ",") == "zero,kv,.,7.,kv3kv,other"
+  assert string.join([lines(s, 0), lines(s, 1), lines(s, 2), lines(s, 3), lines(s, 4), lines("x", 4), lines(s, 5), lines(s, 6)], ",") == "kv,one,two,6,four,4x,kvfive,6kv"
+  assert string.join([pairs(s, 0, 1), pairs(s, 0, 7), pairs(s, 7, 1), pairs(s, 1, 0), pairs(s, 7, 8)], ",") == "01,0kv,e1,10,none"
+  assert #(limit(s, 0), limit(s, 1), limit(s, 7)) == #(Error("kv!"), Ok(10), Ok(-13))
   assert nested(0, 0, s) == "kv"
   assert nested(1, 0, s) == "kv-5"
   assert nested(1, 1, s) == "kv,kvb,kv"
@@ -492,7 +526,7 @@ pub fn main() {
 }
 ''')
                 total = sum({0: n, 1: 1, 2: 2}[n % 3] + {0: 2, 1: 3, 2: 3}[n % 3] for n in range(1, 300001))
-                expected = (b'kv0\n10\n11\nkv/kv0/11\ninner\n20\n21\nkv/inner1/21\nkv!\nkv/kv!/31\n1\n2\n1\nkvb\nb\n'
+                expected = (b'kv0\n10\n11\nkv/kv0/11\ninner\n20\n21\nkv/inner1/21\nkv!\nkv/kv!/31\n1\n2\n1\n0\n1\n0\n1\n1\n0\nkvb\nb\n'
                             b'kv1kv-kvkvkv2-kv\n%d\n9223372036854775807\n' % total)
                 for release in ((), ('--release',)):
                     self.invoke(project, compiler, 'build', *release)

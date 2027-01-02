@@ -24,14 +24,16 @@ import flint/string
 fn windows() -> Bool { string.ends_with(process.host_target(), "-windows-msvc") }
 
 // Separators and drive letters are ASCII, so they never split a UTF-8 scalar
-// (RFC 3629 §3). get_or returns -1 past either end, which matches neither.
+// (RFC 3629 §3).
 fn separator(data: bytes.Bytes, i: Int, win: Bool) -> Bool {
-  case bytes.get_or(data, i, -1) { 47 -> True 92 -> win _ -> False }
+  case bytes.get(data, i) { Ok(47) -> True Ok(92) -> win _ -> False }
 }
 
 fn drive(data: bytes.Bytes, win: Bool) -> Bool {
-  let c = bytes.get_or(data, 0, -1)
-  win && bytes.get_or(data, 1, -1) == 58 && { { c >= 65 && c <= 90 } || { c >= 97 && c <= 122 } }
+  case bytes.get(data, 0), bytes.get(data, 1) {
+    Ok(c), Ok(58) -> win && { { c >= 65 && c <= 90 } || { c >= 97 && c <= 122 } }
+    _, _ -> False
+  }
 }
 
 // The end of a UNC component and the separator after it.

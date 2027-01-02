@@ -33,7 +33,7 @@ pub fn run(a: A, types: []const m.Type, f: *m.Function) !void {
     var pass = Pass{ .a = a, .tmp = scratch.allocator(), .types = types };
     try pass.values.appendSlice(a, f.values);
     try pass.blocks.appendSlice(a, f.blocks);
-    var changed = false;
+    var changed = try pass.retest();
     // Each change removes a box from an edge or splits one parameter, then
     // reads the whole function again. Bound that work, so that a generated
     // match with thousands of arms keeps some boxes instead of stalling.
@@ -175,6 +175,85 @@ pub const Pass = struct {
             }
         }
         return false;
+    }
+
+    const Test = struct { base: V, bit: u64, equal: bool };
+
+    // A literal that fails, as in Ok(47), falls to the next arm, which tests
+    // for Ok again. Jump past a test that the path has decided, so that the
+    // tests under one constructor form one region. This gives the decision
+    // tree of Maranget (2008), doi:10.1145/1411304.1411311, from tests in
+    // source order.
+    fn retest(p: *Pass) !bool {
+        const a = p.tmp;
+        try p.analyze();
+        const defs = try a.alloc(?Op, p.values.items.len);
+        @memset(defs, null);
+        for (p.blocks.items) |b| for (b.insts) |i| {
+            defs[i.out.?] = i.op;
+        };
+        const tests = try a.alloc(?Test, p.blocks.items.len);
+        for (p.blocks.items, tests) |b, *t| t.* = p.tested(defs, b);
+        // For each box, the tags that it can still have on entry to a block.
+        const Tags = std.AutoHashMapUnmanaged(V, u64);
+        const in = try a.alloc(?Tags, p.blocks.items.len);
+        @memset(in, null);
+        in[0] = .empty;
+        var changed = false;
+        for (p.ids) |id| {
+            const facts = in[id] orelse continue;
+            for (edges(&p.blocks.items[id].term), 0..) |maybe, side| if (maybe) |e| {
+                var out = try facts.clone(a);
+                if (tests[id]) |t| {
+                    const all = p.tags(t.base);
+                    const old = out.get(t.base) orelse all;
+                    const rest = old & ~t.bit;
+                    // Like ir.verify, prove a tag by exclusion only for two,
+                    // even on a path that can't happen. An empty set would
+                    // be lost where paths meet.
+                    const other = if (all == 3) all & ~t.bit else if (@popCount(rest) > 1) rest else old;
+                    try out.put(a, t.base, if (t.equal == (side == 0)) t.bit else other);
+                }
+                while (tests[e.block]) |t| {
+                    const b = p.blocks.items[e.block];
+                    const left = out.get(t.base) orelse break;
+                    if (b.params.len != 0 or (left != t.bit and left & t.bit != 0)) break;
+                    // Another value here could have its one use further on.
+                    const cond = b.term.branch.cond;
+                    const x = defs[cond].?.binary;
+                    const only = for (b.insts) |i| {
+                        const v = i.out.?;
+                        if (p.uses[v] != 1 or (v != cond and v != x.lhs and v != x.rhs)) break false;
+                    } else true;
+                    if (!only) break;
+                    e.* = if (t.equal == (left == t.bit)) b.term.branch.yes else b.term.branch.no;
+                    changed = true;
+                }
+                // A fact must hold on every path into the block.
+                if (in[e.block]) |*old| {
+                    var it = old.iterator();
+                    while (it.next()) |x| x.value_ptr.* |= out.get(x.key_ptr.*) orelse p.tags(x.key_ptr.*);
+                } else in[e.block] = out;
+            };
+        }
+        return changed;
+    }
+
+    fn tags(p: *Pass, v: V) u64 {
+        return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - p.types[p.values.items[v]].variants.len);
+    }
+
+    // A branch on whether a box has one constructor.
+    fn tested(p: *Pass, defs: []const ?Op, b: m.Block) ?Test {
+        if (b.term != .branch) return null;
+        const cond = defs[b.term.branch.cond] orelse return null;
+        if (cond != .binary or (cond.binary.op != .eq and cond.binary.op != .ne)) return null;
+        const l = defs[cond.binary.lhs] orelse return null;
+        const r = defs[cond.binary.rhs] orelse return null;
+        if (l != .tag or r != .constant) return null;
+        const count = p.types[p.values.items[l.tag]].variants.len;
+        if (count > 64 or r.constant < 0 or r.constant >= count) return null;
+        return .{ .base = l.tag, .bit = @as(u64, 1) << @intCast(r.constant), .equal = cond.binary.op == .eq };
     }
 
     // Walk the blocks that do nothing but test and project known values.
