@@ -22,7 +22,13 @@ fn buffer(p: m.Program, ty: m.Ty) bool {
 pub fn run(a: std.mem.Allocator, p: m.Program) !m.Program {
     var functions: std.ArrayList(m.Function) = .empty;
     try functions.appendSlice(a, p.functions);
-    for (functions.items) |*f| try ir.simplify(a, p.types, f);
+    var work = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer work.deinit();
+    for (functions.items) |*f| {
+        _ = work.reset(.retain_capacity);
+        try ir.simplify(work.allocator(), p.types, f);
+        f.* = try ir.copy(a, f.*);
+    }
     const q = m.Program{ .types = p.types, .functions = functions.items, .stage = p.stage };
     const modes = try a.alloc([]bool, functions.items.len);
     const copied = try a.alloc(bool, functions.items.len);

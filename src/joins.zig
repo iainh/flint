@@ -28,11 +28,13 @@ pub fn run(a: A, types: []const m.Type, f: *m.Function) !void {
         found = found or made[v];
     };
     if (!found) return;
-    var scratch = std.heap.ArenaAllocator.init(a);
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
-    var pass = Pass{ .a = a, .tmp = scratch.allocator(), .types = types };
-    try pass.values.appendSlice(a, f.values);
-    try pass.blocks.appendSlice(a, f.blocks);
+    var versions = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer versions.deinit();
+    var pass = Pass{ .a = versions.allocator(), .tmp = scratch.allocator(), .types = types };
+    try pass.values.appendSlice(pass.a, f.values);
+    try pass.blocks.appendSlice(pass.a, f.blocks);
     var changed = try pass.retest();
     // Each change removes a box from an edge or splits one parameter, then
     // reads the whole function again. Bound that work, so that a generated
@@ -49,7 +51,9 @@ pub fn run(a: A, types: []const m.Type, f: *m.Function) !void {
             pass.stale = false;
         } else break;
     }
-    if (changed) try pass.compact(f);
+    if (!changed) return;
+    try pass.compact(f);
+    f.* = try ir.copy(a, f.*);
 }
 
 pub const Pass = struct {
@@ -559,7 +563,9 @@ pub fn open(a: A, p: m.Program) !m.Program {
         };
         f.blocks = blocks;
     }
-    var o = Open{ .a = a, .functions = functions, .sites = try a.alloc(u32, functions.len), .state = try a.alloc(Open.State, functions.len) };
+    var work = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer work.deinit();
+    var o = Open{ .a = a, .work = &work, .functions = functions, .sites = try a.alloc(u32, functions.len), .state = try a.alloc(Open.State, functions.len) };
     @memset(o.sites, 0);
     @memset(o.state, .new);
     for (functions) |f| for (f.blocks) |b| for (b.insts) |i| {
@@ -569,7 +575,7 @@ pub fn open(a: A, p: m.Program) !m.Program {
     // Open one level of the bodies as they are now, so recursion can't unroll.
     o.functions = try a.dupe(m.Function, functions);
     for (functions, o.state, 0..) |*f, s, id| if (s != .moved) try o.expand(f, id, true);
-    try spread(a, p.types, functions);
+    try spread(a, &work, p.types, functions);
     return .{ .types = p.types, .functions = functions, .stage = p.stage };
 }
 
@@ -580,7 +586,7 @@ pub fn open(a: A, p: m.Program) !m.Program {
 // so one worker serves every caller and nothing is copied. A caller that
 // holds a record reads its fields once, before the call. A whole-record use
 // keeps the box: GHC 9.12.2's SpecConstr.hs explains how reboxing loses.
-fn spread(a: A, types: []const m.Type, functions: []m.Function) !void {
+fn spread(a: A, work: *std.heap.ArenaAllocator, types: []const m.Type, functions: []m.Function) !void {
     const Plan = struct { fields: std.AutoArrayHashMapUnmanaged(u32, void) = .empty, ok: bool = false, fresh: bool = false };
     const plans = try a.alloc([]Plan, functions.len);
     for (functions, plans) |f, *plan| {
@@ -647,22 +653,24 @@ fn spread(a: A, types: []const m.Type, functions: []m.Function) !void {
             for (plans[i.op.call.target.function]) |x| touched = touched or x.ok;
         };
         if (!touched) continue;
-        var pass = Pass{ .a = a, .tmp = a, .types = types };
-        try pass.values.appendSlice(a, f.values);
-        try pass.blocks.appendSlice(a, f.blocks);
+        _ = work.reset(.retain_capacity);
+        const w = work.allocator();
+        var pass = Pass{ .a = w, .tmp = w, .types = types };
+        try pass.values.appendSlice(w, f.values);
+        try pass.blocks.appendSlice(w, f.blocks);
         const old = f.blocks[0].params;
         var params: List(V) = .empty;
-        const firsts = try a.alloc(usize, old.len);
+        const firsts = try w.alloc(usize, old.len);
         for (old, plans[id], firsts) |v, x, *first| {
             first.* = params.items.len;
             if (!x.ok) {
-                try params.append(a, v);
+                try params.append(w, v);
                 continue;
             }
-            for (x.fields.keys()) |n| try params.append(a, try pass.fresh(types[f.values[v]].variants[0][n]));
+            for (x.fields.keys()) |n| try params.append(w, try pass.fresh(types[f.values[v]].variants[0][n]));
         }
         pass.blocks.items[0].params = params.items;
-        const names = try a.alloc(V, f.values.len);
+        const names = try w.alloc(V, f.values.len);
         for (names, 0..) |*v, n| v.* = @intCast(n);
         for (f.blocks) |b| for (b.insts) |i| if (i.op == .field) {
             const at = std.mem.findScalar(V, old, i.op.field.base) orelse continue;
@@ -682,7 +690,7 @@ fn spread(a: A, types: []const m.Type, functions: []m.Function) !void {
                     var args: List(V) = .empty;
                     for (i.op.call.args, plan) |v, x| {
                         if (!x.ok) {
-                            try args.append(a, v);
+                            try args.append(w, v);
                             continue;
                         }
                         const at = std.mem.findScalar(V, old, v);
@@ -690,34 +698,36 @@ fn spread(a: A, types: []const m.Type, functions: []m.Function) !void {
                             // Only this function's own loop forwards the
                             // record that it no longer has.
                             if (at != null and plans[id][at.?].ok) {
-                                try args.append(a, params.items[firsts[at.?] + k]);
+                                try args.append(w, params.items[firsts[at.?] + k]);
                                 continue;
                             }
                             const out = try pass.fresh(types[f.values[v]].variants[0][n]);
-                            try insts.append(a, .{ .loc = i.loc, .out = out, .op = .{ .field = .{ .base = v, .tag = 0, .index = n } } });
-                            try args.append(a, out);
+                            try insts.append(w, .{ .loc = i.loc, .out = out, .op = .{ .field = .{ .base = v, .tag = 0, .index = n } } });
+                            try args.append(w, out);
                         }
                     }
                     i.op.call.args = args.items;
                 }
-                try insts.append(a, i);
+                try insts.append(w, i);
             }
             b.insts = insts.items;
         }
-        const all = try a.alloc(V, pass.values.items.len);
+        const all = try w.alloc(V, pass.values.items.len);
         for (all, 0..) |*v, n| v.* = if (n < names.len) names[n] else @intCast(n);
         for (pass.blocks.items) |*b| {
-            const insts = try a.dupe(m.Inst, b.insts);
-            for (insts) |*i| i.op = try rename(a, all, i.op);
+            const insts = try w.dupe(m.Inst, b.insts);
+            for (insts) |*i| i.op = try rename(w, all, i.op);
             b.insts = insts;
-            b.term = try Open.exit(a, all, b.term, null);
+            b.term = try Open.exit(w, all, b.term, null);
         }
         try pass.compact(f);
+        f.* = try ir.copy(a, f.*);
     }
 }
 
 const Open = struct {
     a: A,
+    work: *std.heap.ArenaAllocator,
     functions: []m.Function,
     sites: []u32,
     state: []State,
@@ -762,12 +772,13 @@ const Open = struct {
     }
 
     fn expand(o: *Open, f: *m.Function, id: usize, small: bool) !void {
-        const a = o.a;
+        _ = o.work.reset(.retain_capacity);
+        const w = o.work.allocator();
         // Results that nothing uses except a test or a projection.
-        const apart = try a.alloc(bool, f.values.len);
+        const apart = try w.alloc(bool, f.values.len);
         @memset(apart, false);
         if (small) {
-            const read = try a.alloc(bool, f.values.len);
+            const read = try w.alloc(bool, f.values.len);
             @memset(read, false);
             @memset(apart, true);
             for (f.blocks) |*b| {
@@ -794,9 +805,9 @@ const Open = struct {
         if (!found) return;
 
         var values: List(m.Ty) = .empty;
-        try values.appendSlice(a, f.values);
+        try values.appendSlice(w, f.values);
         var blocks: List(m.Block) = .empty;
-        try blocks.appendSlice(a, f.blocks);
+        try blocks.appendSlice(w, f.blocks);
         // A callee's parameters and single result are the caller's values.
         var same: std.AutoHashMapUnmanaged(V, V) = .empty;
         for (f.blocks, 0..) |b, first| {
@@ -804,31 +815,31 @@ const Open = struct {
             var insts: List(m.Inst) = .empty;
             for (b.insts) |i| {
                 if (!o.wanted(id, i, apart, small)) {
-                    try insts.append(a, i);
+                    try insts.append(w, i);
                     continue;
                 }
                 const target = i.op.call.target.function;
                 const g = o.functions[target];
                 if (!small) o.state[target] = .moved;
-                const names = try a.alloc(V, g.values.len);
+                const names = try w.alloc(V, g.values.len);
                 for (names, values.items.len..) |*v, n| v.* = @intCast(n);
-                try values.appendSlice(a, g.values);
-                for (g.blocks[0].params, i.op.call.args) |v, arg| try same.put(a, names[v], arg);
-                for (g.blocks[0].insts) |x| try insts.append(a, try moved(a, names, x));
+                try values.appendSlice(w, g.values);
+                for (g.blocks[0].params, i.op.call.args) |v, arg| try same.put(w, names[v], arg);
+                for (g.blocks[0].insts) |x| try insts.append(w, try moved(w, names, x));
                 if (g.blocks[0].term == .ret) {
-                    try same.put(a, i.out.?, names[g.blocks[0].term.ret]);
+                    try same.put(w, i.out.?, names[g.blocks[0].term.ret]);
                     continue;
                 }
                 // Callee block n moves to base + n. Block 0 joins this one,
                 // and its number holds the rest of the caller's block.
                 const base: u32 = @intCast(blocks.items.len);
                 blocks.items[at].insts = insts.items;
-                blocks.items[at].term = try exit(a, names, g.blocks[0].term, base);
-                try blocks.append(a, .{ .params = try a.dupe(V, &.{i.out.?}), .insts = &.{}, .loc = b.loc, .term = b.term });
+                blocks.items[at].term = try exit(w, names, g.blocks[0].term, base);
+                try blocks.append(w, .{ .params = try w.dupe(V, &.{i.out.?}), .insts = &.{}, .loc = b.loc, .term = b.term });
                 for (g.blocks[1..]) |x| {
-                    const body = try a.alloc(m.Inst, x.insts.len);
-                    for (x.insts, body) |y, *out| out.* = try moved(a, names, y);
-                    try blocks.append(a, .{ .params = try renamed(a, names, x.params), .insts = body, .loc = x.loc, .term = try exit(a, names, x.term, base) });
+                    const body = try w.alloc(m.Inst, x.insts.len);
+                    for (x.insts, body) |y, *out| out.* = try moved(w, names, y);
+                    try blocks.append(w, .{ .params = try renamed(w, names, x.params), .insts = body, .loc = x.loc, .term = try exit(w, names, x.term, base) });
                 }
                 insts = .empty;
                 at = base;
@@ -836,19 +847,20 @@ const Open = struct {
             blocks.items[at].insts = insts.items;
             blocks.items[at].term = b.term;
         }
-        const names = try a.alloc(V, values.items.len);
+        const names = try w.alloc(V, values.items.len);
         for (names, 0..) |*v, n| {
             v.* = @intCast(n);
             while (same.get(v.*)) |x| v.* = x;
         }
         for (blocks.items) |*b| {
-            const insts = try a.dupe(m.Inst, b.insts);
-            for (insts) |*i| i.op = try rename(a, names, i.op);
+            const insts = try w.dupe(m.Inst, b.insts);
+            for (insts) |*i| i.op = try rename(w, names, i.op);
             b.insts = insts;
-            b.term = try exit(a, names, b.term, null);
+            b.term = try exit(w, names, b.term, null);
         }
-        var pass = Pass{ .a = a, .tmp = a, .types = &.{}, .values = values, .blocks = blocks };
+        var pass = Pass{ .a = w, .tmp = w, .types = &.{}, .values = values, .blocks = blocks };
         try pass.compact(f);
+        f.* = try ir.copy(o.a, f.*);
     }
 
     fn moved(a: A, names: []const V, i: m.Inst) !m.Inst {

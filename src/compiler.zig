@@ -344,7 +344,18 @@ pub const Session = struct {
             report.status = try interpreter.run(std.heap.c_allocator, core);
             return;
         }
-        const owned = if (cmd == .core) core else try ir.own(a, if (self.release) try @import("borrow.zig").run(a, try @import("joins.zig").open(a, try @import("callees.zig").run(a, core))) else core);
+        const owned = if (cmd == .core) core else if (self.release) optimized: {
+            // borrow.run and ir.own copy every function that they return.
+            var opened = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer opened.deinit();
+            var lent = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer lent.deinit();
+            const b = opened.allocator();
+            const direct = try @import("joins.zig").open(b, try @import("callees.zig").run(b, core));
+            const readers = try @import("borrow.zig").run(lent.allocator(), direct);
+            _ = opened.reset(.free_all);
+            break :optimized try ir.own(a, readers);
+        } else try ir.own(a, core);
         timer.next(&report.codegen_ns);
         if (cmd == .owned or cmd == .core) {
             var buffer: [4096]u8 = undefined;

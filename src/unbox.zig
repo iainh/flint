@@ -32,16 +32,20 @@ pub fn run(a: A, p: m.Program) !m.Program {
     const pair = try a.alloc(bool, count);
     const kept = try a.alloc(bool, count);
     const calls = try a.alloc([]const u32, count);
+    var work = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer work.deinit();
+    const w = work.allocator();
     for (p.functions, pair, kept, calls) |f, *x, *k, *called| {
+        _ = work.reset(.retain_capacity);
         x.* = false;
         k.* = false;
         called.* = &.{};
         if (halves(p, f.result) == null or std.mem.eql(u8, f.symbol, "fl_main")) continue;
-        var w = try Walk.init(a, f);
-        try w.returns(null);
-        x.* = w.fresh or w.called.items.len != 0;
-        k.* = w.kept;
-        called.* = w.called.items;
+        var walk = try Walk.init(w, f);
+        try walk.returns(null);
+        x.* = walk.fresh or walk.called.items.len != 0;
+        k.* = walk.kept;
+        called.* = try a.dupe(u32, walk.called.items);
     }
     // Opening the box after a call would end a chain of tail calls, so drop
     // a function that returns what a boxed one does, until all agree.
@@ -68,11 +72,13 @@ pub fn run(a: A, p: m.Program) !m.Program {
         next += 1;
     };
     for (0..count) |id| if (pair[id]) {
-        var w = try Walk.init(a, functions.items[id]);
-        try w.returns(functions.items);
-        var f = w.f;
-        f.values = w.values.items;
-        f.blocks = w.blocks.items;
+        _ = work.reset(.retain_capacity);
+        var walk = try Walk.init(w, functions.items[id]);
+        try walk.returns(functions.items);
+        var f = walk.f;
+        f.values = walk.values.items;
+        f.blocks = walk.blocks.items;
+        f = try ir.copy(a, f);
         f.symbol = try std.fmt.allocPrint(a, "{s}.pair", .{f.symbol});
         f.public = false;
         f.paired = true;
@@ -87,7 +93,8 @@ pub fn run(a: A, p: m.Program) !m.Program {
             } else false) break true;
         } else false;
         if (!found) continue;
-        const apart = (try ir.observations(a, functions.items, f.*, try ir.order(a, f.*))).apart;
+        _ = work.reset(.retain_capacity);
+        const apart = (try ir.observations(w, functions.items, f.*, try ir.order(w, f.*))).apart;
         const blocks = try a.dupe(m.Block, f.blocks);
         for (blocks) |*b| {
             const insts = try a.dupe(m.Inst, b.insts);

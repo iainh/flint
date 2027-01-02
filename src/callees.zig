@@ -32,6 +32,7 @@ const Env = std.AutoHashMapUnmanaged(V, Known);
 
 pub fn run(a: A, p: m.Program) !m.Program {
     var c = Callees{ .a = a, .p = p, .arms = try a.alloc([]const ?Arm, p.functions.len), .open = try a.alloc([]bool, p.functions.len) };
+    defer c.work.deinit();
     c.code = try a.alloc([]const ?Arm, p.types.len);
     @memset(c.code, &.{});
     for (p.functions, c.arms) |f, *arms| {
@@ -113,6 +114,8 @@ const Callees = struct {
     envs: List(Env) = .empty,
     copies: std.StringHashMapUnmanaged(u32) = .empty,
     left: usize = growth,
+    // One function's rewriting.
+    work: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
 
     // Start from every closure parameter and remove the ones that some use
     // holds, until helpers that pass callbacks to each other agree.
@@ -164,11 +167,13 @@ const Callees = struct {
         };
         if (env.count() == 0) return;
         var changed = id >= c.p.functions.len;
-        var pass = Pass{ .a = a, .tmp = a, .types = c.p.types };
-        try pass.values.appendSlice(a, f.values);
-        try pass.blocks.appendSlice(a, f.blocks);
+        _ = c.work.reset(.retain_capacity);
+        const w = c.work.allocator();
+        var pass = Pass{ .a = w, .tmp = w, .types = c.p.types };
+        try pass.values.appendSlice(w, f.values);
+        try pass.blocks.appendSlice(w, f.blocks);
         for (pass.blocks.items) |*b| {
-            const insts = try a.dupe(m.Inst, b.insts);
+            const insts = try w.dupe(m.Inst, b.insts);
             for (insts) |*i| if (i.op == .call and i.op.call.target == .function) {
                 changed = try c.direct(&env, i) or changed;
             };
@@ -176,7 +181,9 @@ const Callees = struct {
         }
         if (!changed) return;
         // A closure that nothing else uses disappears here.
-        try pass.compact(&c.functions.items[id]);
+        const out = &c.functions.items[id];
+        try pass.compact(out);
+        out.* = try ir.copy(a, out.*);
     }
 
     fn direct(c: *Callees, env: *const Env, i: *m.Inst) !bool {

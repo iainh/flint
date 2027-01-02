@@ -617,6 +617,36 @@ fn foldProducts(a: Allocator, types: []const m.Type, f: *m.Function, ids: []cons
 // specialize.zig names every closure dispatcher with this prefix.
 pub const dispatcher = std.fmt.comptimePrint("fl_0{x}_apply", .{"0closures"});
 
+// Rewriting a function leaves several versions of its blocks behind, and the
+// build arena frees nothing until the end. Passes rewrite in an arena of their
+// own, then copy the result out.
+pub fn copy(a: Allocator, f: m.Function) !m.Function {
+    var out = f;
+    out.symbol = try a.dupe(u8, f.symbol);
+    out.borrowed = try a.dupe(bool, f.borrowed);
+    out.values = try a.dupe(Ty, f.values);
+    const blocks = try a.dupe(m.Block, f.blocks);
+    for (blocks) |*b| {
+        b.params = try a.dupe(V, b.params);
+        const insts = try a.dupe(m.Inst, b.insts);
+        for (insts) |*i| switch (i.op) {
+            inline .call, .make => |*x| x.args = try a.dupe(V, x.args),
+            else => {},
+        };
+        b.insts = insts;
+        switch (b.term) {
+            .jump => |*e| e.args = try a.dupe(V, e.args),
+            .branch => |*x| {
+                x.yes.args = try a.dupe(V, x.yes.args);
+                x.no.args = try a.dupe(V, x.no.args);
+            },
+            else => {},
+        }
+    }
+    out.blocks = blocks;
+    return out;
+}
+
 // Remove the boxes that one function builds and takes apart.
 pub fn simplify(a: Allocator, types: []const m.Type, f: *m.Function) !void {
     try @import("joins.zig").run(a, types, f);
@@ -627,14 +657,18 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
     if (p.stage != .core) return invalid;
     try verify(a, p);
     const functions = try a.dupe(m.Function, p.functions);
+    var work = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer work.deinit();
     for (functions) |*f| {
-        try simplify(a, p.types, f);
-        const ids = try order(a, f.*);
-        var pass = Pass{ .a = a, .f = f.*, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(a, f.values.len), .counted = try countedValues(a, f.*, ids) };
-        try pass.types.appendSlice(a, f.values);
-        try pass.blocks.appendSlice(a, f.blocks);
+        _ = work.reset(.retain_capacity);
+        const w = work.allocator();
+        try simplify(w, p.types, f);
+        const ids = try order(w, f.*);
+        var pass = Pass{ .a = w, .f = f.*, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(w, f.values.len), .counted = try countedValues(w, f.*, ids) };
+        try pass.types.appendSlice(w, f.values);
+        try pass.blocks.appendSlice(w, f.blocks);
         std.mem.reverse(usize, ids);
-        const extra = try a.alloc([]const V, ids.len);
+        const extra = try w.alloc([]const V, ids.len);
         for (ids) |id| {
             var b = f.blocks[id];
             // Koka's Parc pass (DESIGN §14) walks backwards. With no loop
@@ -643,10 +677,10 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
             var rev: std.ArrayList(m.Inst) = .empty;
             switch (b.term) {
                 .ret => |v| pass.observe(v),
-                .jump => |*e| e.args = try pass.move(&rev, b.loc, try std.mem.concat(a, V, &.{ e.args, extra[e.block] })),
+                .jump => |*e| e.args = try pass.move(&rev, b.loc, try std.mem.concat(w, V, &.{ e.args, extra[e.block] })),
                 .branch => |*br| {
                     for ([_]*m.Edge{ &br.yes, &br.no }) |e| {
-                        e.args = try std.mem.concat(a, V, &.{ e.args, extra[e.block] });
+                        e.args = try std.mem.concat(w, V, &.{ e.args, extra[e.block] });
                         for (e.args) |arg| pass.observe(arg);
                     }
                     try pass.balance(&br.yes, b.loc);
@@ -658,22 +692,22 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
             while (it.next()) |inst| {
                 try pass.define(&rev, inst.loc, inst.out.?);
                 const index = rev.items.len;
-                try rev.append(a, inst);
+                try rev.append(w, inst);
                 switch (inst.op) {
                     .call => |x| if (readTarget(p, x.target)) |symbol| {
                         // Like tag and field below, read first and discharge
                         // each dead input once, even for equal(s, s).
-                        rev.items[index].op.call = .{ .target = .{ .foreign = symbol }, .args = try a.dupe(V, x.args) };
+                        rev.items[index].op.call = .{ .target = .{ .foreign = symbol }, .args = try w.dupe(V, x.args) };
                         for (x.args) |v| if (pass.counted.isSet(v) and !pass.live.isSet(v)) {
-                            try rev.insert(a, index, drop(inst.loc, v));
+                            try rev.insert(w, index, drop(inst.loc, v));
                             pass.observe(v);
                         };
                     } else if (pass.reader(p, x)) |target| {
-                        const args = try a.dupe(V, x.args);
+                        const args = try w.dupe(V, x.args);
                         rev.items[index].op.call = .{ .target = .{ .function = target }, .args = args };
                         // Only the wrappers in borrow.zig lend a last use.
                         for (args, p.functions[target].borrowed) |v, loan| if (loan and pass.counted.isSet(v) and !pass.live.isSet(v)) {
-                            try rev.insert(a, index, drop(inst.loc, v));
+                            try rev.insert(w, index, drop(inst.loc, v));
                             pass.observe(v);
                         };
                         for (args, p.functions[target].borrowed) |*v, loan| if (!loan) {
@@ -690,7 +724,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
                     // The last observation releases the box *after* the read.
                     .tag, .field => {
                         const v = if (inst.op == .tag) inst.op.tag else inst.op.field.base;
-                        if (pass.counted.isSet(v) and !pass.live.isSet(v)) try rev.insert(a, index, drop(inst.loc, v));
+                        if (pass.counted.isSet(v) and !pass.live.isSet(v)) try rev.insert(w, index, drop(inst.loc, v));
                         pass.observe(v);
                     },
                     else => {},
@@ -706,6 +740,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
         }
         f.blocks = pass.blocks.items;
         f.values = pass.types.items;
+        f.* = try copy(a, f.*);
     }
     const result = m.Program{ .types = p.types, .functions = functions, .stage = .owned };
     try verify(a, result);
