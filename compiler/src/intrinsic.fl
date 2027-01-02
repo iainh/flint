@@ -112,7 +112,6 @@ pub fn symbol(name: String, args: List(core.Ty), result: core.Ty) -> Result(Stri
     "flint/bytes.from_string" -> Ok("fl_bytes_from_string")
     "flint/bytes.to_string" -> Ok("fl_bytes_to_string")
     "flint/bytes.length" -> Ok("fl_bytes_length")
-    "flint/bytes.get" -> Ok("fl_bytes_get")
     "flint/bytes.get_or" -> Ok("fl_bytes_get_or")
     "flint/bytes.skip_ascii_word" -> Ok("fl_bytes_skip_ascii_word")
     "flint/bytes.skip_ascii_line" -> Ok("fl_bytes_skip_ascii_line")

@@ -173,13 +173,6 @@ Word fl_bytes_length(Word bytes) {
     return len;
 }
 
-Word fl_bytes_get(Word bytes, Word index) {
-    // get_or consumes the buffer on either path. No octet can equal -1.
-    Word value = fl_bytes_get_or(bytes, index, -1);
-    if (value == -1) return fl_make(1, 1, 0, (Word[]){0}); // Error(Nil)
-    return fl_make(0, 1, 0, &value);
-}
-
 Word fl_bytes_get_or_borrow(Word bytes, Word index, Word fallback) {
     if (index >= 0 && index < fl_length(bytes))
         return (unsigned char)fl_bytes(bytes)[index];

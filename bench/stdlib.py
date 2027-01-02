@@ -58,9 +58,9 @@ def main():
     # fl_concat copies both arguments (runtime.c). Cap its quadratic work
     # and compare the writer on exactly that prefix as well as the full file.
     prefix = b''.join(code[:2048])
-    runs = [('get', source, len(source)), ('decode', source, len(text)), ('hash', source, 1),
+    runs = [('decode', source, len(text)), ('hash', source, 1),
             ('writer', b''.join(code), len(code)), ('writer', prefix, 2048), ('concat', prefix, 2048)]
-    expected = {'get': checksum(source), 'decode': checksum(map(ord, text))}
+    expected = {'decode': checksum(map(ord, text))}
     rng = random.Random(13)
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / 'stdlib'

@@ -79,7 +79,7 @@ import flint/path
 
 This program prints its own size in bytes. `bytes.slice` can split a UTF-8 character. `string.byte_slice` rejects that range. Use `string.slice` for positions and lengths in grapheme clusters. `bytes.decode` returns one Unicode scalar and the next byte offset.
 
-Use `bytes.get(data, i)` for a `Result` or `bytes.get_or(data, i, -1)` to read without allocating one. The latter returns 0 through 255 for a valid offset and the supplied fallback otherwise. The Flint lexer uses −1 so it can distinguish the end of input from a zero byte.
+Use `bytes.get(data, i)` for a `Result`. Release builds don't allocate one when a `case` takes it apart at once. `bytes.get_or(data, i, -1)` never does. It returns 0 through 255 for a valid offset and the supplied fallback otherwise. The Flint lexer uses −1 so it can distinguish the end of input from a zero byte.
 
 Use `dict.new()` for a dictionary of identifiers and a [writer](src/writer.fl) to build output one piece at a time. Each `writer.write` returns a new value, so you can reuse a saved prefix without changing it.
 

@@ -167,8 +167,8 @@ int main(void) {
     error_nil(fl_bytes_decode(fl_copy(bytes), 3));
     error_nil(fl_bytes_decode(fl_copy(bytes), -1));
     error_nil(fl_bytes_decode(fl_copy(bytes), 11));
-    error_nil(fl_bytes_get(fl_copy(bytes), INT64_MIN));
-    error_nil(fl_bytes_get(fl_copy(bytes), 11));
+    assert(fl_bytes_get_or(fl_copy(bytes), INT64_MIN, -1) == -1);
+    assert(fl_bytes_get_or(fl_copy(bytes), 11, -1) == -1);
     error_nil(fl_bytes_slice(fl_copy(bytes), -1, 0));
     error_nil(fl_bytes_slice(fl_copy(bytes), 0, -1));
     error_nil(fl_bytes_slice(fl_copy(bytes), 12, 0));
@@ -183,7 +183,7 @@ int main(void) {
         assert(fl_str_eq(result, RAW("")));
     }
     Word split = ok(fl_bytes_slice(bytes, 8, 3));
-    assert(ok(fl_bytes_get(fl_copy(split), 2)) == 0xbf);
+    assert(fl_bytes_get_or(fl_copy(split), 2, -1) == 0xbf);
     error_nil(fl_bytes_to_string(split));
 
     // RFC 3629 §4: overlongs, surrogate, out of range, bad tail and truncation.
@@ -218,7 +218,6 @@ int main(void) {
         assert(fl_bytes_skip_ascii_line(fl_copy(bytes), start) == start);
     }
     for (Word i = 0; i < 256; i++) {
-        assert(ok(fl_bytes_get(fl_copy(bytes), i)) == i);
         assert(fl_bytes_get_or_borrow(bytes, i, -1) == i);
         assert(fl_bytes_get_or(fl_copy(bytes), i, -1) == i);
         Word end = i;

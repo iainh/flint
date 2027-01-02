@@ -350,7 +350,6 @@ fn buffers(op: String, xs: List(Value)) -> Result(Value, Failure) {
     }
     "to_string", [Buffer(b)] -> Ok(wrapped(bytes.to_string(b), S))
     "length", [Buffer(b)] -> Ok(I(bytes.length(b)))
-    "get", [Buffer(b), I(i)] -> Ok(wrapped(bytes.get(b, i), I))
     "get_or", [Buffer(b), I(i), I(n)] -> Ok(I(bytes.get_or(b, i, n)))
     "skip_ascii_word", [Buffer(b), I(i)] -> Ok(I(bytes.skip_ascii_word(b, i)))
     "skip_ascii_line", [Buffer(b), I(i)] -> Ok(I(bytes.skip_ascii_line(b, i)))

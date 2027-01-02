@@ -101,7 +101,8 @@ pub fn length(bytes: Bytes) -> Int {}
 /// Returns the byte value (`0` through `255`) at zero-based `index`, or
 /// `Error(Nil)` if `index` is out of bounds.
 ///
-/// For hot loops that want to avoid allocating a `Result`, use `get_or`.
+/// A release build allocates no `Result` when a `case` takes it apart at
+/// once. Use `get_or` to avoid the allocation in every build.
 ///
 /// ```flint
 /// import flint/bytes
@@ -113,7 +114,13 @@ pub fn length(bytes: Bytes) -> Int {}
 /// assert bytes.get(data, -1) == Error(Nil)
 /// ```
 @no_suspend
-pub fn get(bytes: Bytes, index: Int) -> Result(Int, Nil) {}
+pub fn get(bytes: Bytes, index: Int) -> Result(Int, Nil) {
+  // No byte can equal -1.
+  case get_or(bytes, index, -1) {
+    -1 -> Error(Nil)
+    byte -> Ok(byte)
+  }
+}
 
 /// Returns the byte (`0` through `255`) at `index`, or `fallback` unchanged
 /// if `index` is out of bounds.

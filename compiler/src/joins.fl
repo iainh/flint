@@ -5,6 +5,7 @@ import flint/list
 import flint/result
 import flint/string
 import live
+import syntax
 
 // Case-of-case with join points: Maurer, Downen, Ariola and Peyton Jones,
 // Compiling without Continuations, doi:10.1145/3062341.3062380. When a
@@ -270,25 +271,54 @@ fn module(name: String) -> String {
   case list.reverse(string.split(name, ".")) { [_, ..rest] -> string.join(list.reverse(rest), ".") [] -> "" }
 }
 
+// Whether the code means the same in another module. The emitter reports a
+// failed arithmetic check, here or in a lambda, against the path of the
+// function that it is emitting. Panics and assertions carry their own.
+fn placeless(e: core.Expr) -> Bool {
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Lambda(_, _) -> False
+    core.Binary(op, a, b) -> case op {
+      syntax.Add | syntax.Sub | syntax.Mul | syntax.Div | syntax.Rem -> False
+      _ -> placeless(a) && placeless(b)
+    }
+    core.Neg(a) -> case a { core.Expr(_, _, core.Number(n)) -> n > 0 _ -> False }
+    core.Direct(_, xs) | core.Make(_, xs) | core.Jump(_, xs) -> list.all(xs, placeless)
+    core.Apply(f, xs) -> list.all([f, ..xs], placeless)
+    core.Let(_, a, b) | core.Join(_, _, a, b) -> placeless(a) && placeless(b)
+    core.Match(x, arms) -> placeless(x) && list.all(arms, fn(arm) { let core.Arm(_, body) = arm placeless(body) })
+    _ -> True
+  }
+}
+
 // Inlining pays when it exposes a constructor to the match around the call.
-// GHC discounts such a call in Core/Unfold.hs. Stay within the module, whose
-// path the emitter uses for traps, and open just one level: the producer's
-// own calls stay calls, so recursion can't unroll.
+// GHC discounts such a call in Core/Unfold.hs. Stay within the module unless
+// the body is placeless, and open just one level: the producer's own calls
+// stay calls, so recursion can't unroll.
 fn open(state: State, x: core.Expr) -> Result(#(State, core.Expr), Nil) {
   let State(id, functions, self) = state
   case x {
     core.Expr(at, _, core.Direct(name, args)) -> {
       use core.Fun(_, ps, _, body) <- result.try(dict.get(functions, name))
-      let boxes = name != self && list.length(ps) == list.length(args) && size(body, limit) > 0 && module(name) == module(self)
+      let boxes = name != self && list.length(ps) == list.length(args) && size(body, limit) > 0 && (module(name) == module(self) || placeless(body))
         && any_leaf(body, fn(e) { case e { core.Expr(_, _, core.Make(_, [_, ..])) -> True _ -> False } })
       case boxes {
         False -> Error(Nil)
         True -> {
           let suffix = "$" <> int.to_string(id)
-          let #(params, env) = scope(ps, dict.new(), suffix)
-          let steps = list.fold(list.zip(params, args), [], fn(acc, pair) {
-            let #(core.Param(n, _), arg) = pair
-            [core.Step(at, n, arg), ..acc]
+          // A variable stands for its parameter. Binding it again would
+          // take a second reference. The suffix keeps the body's own names
+          // apart from it.
+          let #(steps, env) = list.fold(list.zip(ps, args), #([], dict.new()), fn(acc, pair) {
+            let #(steps, env) = acc
+            case pair {
+              #(core.Param("_", _), core.Expr(_, _, core.Local(_))) -> acc
+              #(core.Param(n, _), core.Expr(_, _, core.Local(x))) -> #(steps, dict.insert(env, n, x))
+              #(core.Param(n, _) as p, arg) -> {
+                let #(_, inner) = scope([p], env, suffix)
+                #([core.Step(at, renamed(inner, n), arg), ..steps], inner)
+              }
+            }
           })
           let #(State(next, _, _), opened) = expr(State(id + 1, dict.new(), self), rename(body, env, suffix))
           Ok(#(State(next, functions, self), core.sequence(steps, opened)))

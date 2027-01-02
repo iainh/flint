@@ -23,7 +23,7 @@ from frontend import ROOT, dense, generate
 
 
 ALLOCATORS = ('malloc', 'calloc', 'realloc')
-DRIVERS = ('fl_literal', 'fl_make', 'fl_bytes_get', 'fl_bytes_get_or', 'fl_bytes_slice',
+DRIVERS = ('fl_literal', 'fl_make', 'fl_bytes_get_or', 'fl_bytes_slice',
            'fl_bytes_decode', 'fl_copy', 'fl_drop', 'fl_str_eq', 'fl_bytes_get_or_borrow',
            'fl_bytes_slice_utf8_or_empty', 'fl_field_borrow', 'fl_str_eq_borrow')
 

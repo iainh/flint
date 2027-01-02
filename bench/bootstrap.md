@@ -328,6 +328,22 @@ A field needs no reference of its own while the value it came from stays live. B
 
 A scan of 4,096 bytes through `case p { Packet(data, _) -> … }` makes no retains in either compiler, and neither does a nested literal test.
 
+## `bytes.get` is ordinary Flint
+
+[`bytes.get`](../src/bytes.fl) used to box its `Result` in C, where neither compiler could see it. It is now a `case` on `bytes.get_or`. Release builds open it in the caller, so a `case` that takes the result apart at once branches on the byte. Over 4,096 reads that removes 4,096 retains and 4,096 allocations in both compilers. A saved `Result` is still a normal value, and development builds still allocate one.
+
+The self-hosted compiler previously opened such a helper only within its own module, because a failed arithmetic check names the module being compiled. It now [also opens helpers](../compiler/src/joins.fl) that contain no checked arithmetic or lambda. That helps its parser as well.
+
+| Self-built `front`, `front serial`, 30 pairs | Before | After |
+|---|---:|---:|
+| Retains | 2,346,365 | 2,150,032 |
+| Allocations | 2,285,939 | 2,165,538 |
+| Median pair | | 2.6% faster |
+| Executable text, bytes | 1,765,028 | 1,794,748 |
+| Emitting LLVM IR, 8 pairs | | 2.8% slower |
+
+The parser built by `flint` doesn't change.
+
 ## Known callbacks and safe list fusion
 
 For `list.fold` and `list.map_reduce`, both compilers can call a project function or inline lambda directly. The worker passes captured `Int` and `Bool` values as arguments. Dynamic callbacks and managed captures still use closures. This alone changes no callback order: `map_reduce` already interleaves its two callbacks.

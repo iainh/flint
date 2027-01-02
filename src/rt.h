@@ -126,7 +126,6 @@ Word fl_bytes_read_stdin_part(Word prefix, Word limit, Word line, Word wait);
 Word fl_bytes_from_string(Word text);
 Word fl_bytes_to_string(Word bytes);
 Word fl_bytes_length(Word bytes);
-Word fl_bytes_get(Word bytes, Word index);
 Word fl_bytes_get_or_borrow(Word bytes, Word index, Word fallback);
 Word fl_bytes_get_or(Word bytes, Word index, Word fallback);
 Word fl_bytes_skip_ascii_word_borrow(Word bytes, Word start);

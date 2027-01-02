@@ -47,9 +47,9 @@ static void check(int ok, const char *reason) {
 
 int main(int argc, char **argv) {
     check(argc == 3, "expected operation and input length");
-    const int get = !strcmp(argv[1], "get"), decode = !strcmp(argv[1], "decode");
+    const int decode = !strcmp(argv[1], "decode");
     const int hash = !strcmp(argv[1], "hash"), writer = !strcmp(argv[1], "writer");
-    check(get || decode || hash || writer || !strcmp(argv[1], "concat"), "unknown operation");
+    check(decode || hash || writer || !strcmp(argv[1], "concat"), "unknown operation");
     Word len = atoll(argv[2]);
     check(len > 0 && len <= INT32_MAX, "invalid input length");
     char *input = malloc(len);
@@ -58,7 +58,7 @@ int main(int argc, char **argv) {
     // Prepare owned arguments outside the measurement. Each emitted line
     // represents one compiler write; both builders consume the same pieces.
     Word source = 0, count = 0, *lines = NULL;
-    if (get || decode || hash) {
+    if (decode || hash) {
         source = fl_literal(input, len);
         if (!hash) source = fl_bytes_from_string(source);
     } else {
@@ -78,9 +78,9 @@ int main(int argc, char **argv) {
     Word output = 0;
     calls = requested = 0;
     uint64_t start = now();
-    if (get || decode) {
+    if (decode) {
         for (Word i = 0; i < len; count++) {
-            Word result = get ? fl_bytes_get(fl_copy(source), i) : fl_bytes_decode(fl_copy(source), i);
+            Word result = fl_bytes_decode(fl_copy(source), i);
             check(fl_tag(result) == 0, "unexpected Error");
             // runtime.c: fl_field retains managed fields, including Ok's Rune.
             Word value = fl_field(result, 0);
@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
     }
     uint64_t elapsed = now() - start;
     uint64_t allocations = calls, bytes = requested;
-    if (get || decode) fl_drop(source);
+    if (decode) fl_drop(source);
     else if (hash) {
         // DESIGN §16 requires equal keys to hash alike. Check a separately
         // allocated copy and guard against a constant or prefix-only hash.

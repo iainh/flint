@@ -1230,6 +1230,64 @@ pub fn main() -> Int {
             self.build(compiler, project, 'probe', [(b'', 70, b'',
                 b'src/main.fl:1: todo: `todo` expression evaluated. This code has not yet been implemented.\n')])
 
+    def test_producers_open_across_modules(self):
+        # bytes.get and the helpers build a Result that a case takes apart.
+        # The bytes, the order of effects and a saved Result must survive
+        # opening them in the caller, and a trap must name its own module.
+        cases = [(b'0\n', 0, b'2\n0\n255\n65\n2\n9\n', b''), (b'1\n', 70, b'', 3), (b'2\n', 70, b'', 4)]
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/other.fl').write_text('''pub fn pick(_: String, n: Int) -> Result(Int, String) { case n { 0 -> Error("none") _ -> Ok(n) } }
+pub fn keep(s: String, n: Int) -> Result(String, Nil) { case n { 0 -> Error(Nil) _ -> Ok(s) } }
+pub fn bump(n: Int) -> Result(Int, Nil) { case n { 0 -> Error(Nil) _ -> Ok(n + 1) } }
+pub fn adder(n: Int) -> Result(fn(Int) -> Int, Nil) { case n { 0 -> Error(Nil) _ -> Ok(fn(x) { x + n }) } }
+''')
+                (project / 'src/main.fl').write_text('''import flint/bytes
+import flint/io
+import flint/list
+import other
+const top = 9223372036854775807
+fn at(d: bytes.Bytes, i: Int) -> Int { case bytes.get(d, i) { Ok(b) -> b Error(_) -> -1 } }
+fn helper(d: bytes.Bytes, i: Int) -> Result(Int, Nil) { bytes.get(d, i) }
+fn noisy(i: Int) -> Int { io.println_int(i) i }
+fn bump(n: Int) -> Int { case other.bump(n) { Ok(x) -> x Error(_) -> 0 } }
+fn adder(n: Int) -> Int { case other.adder(n) { Ok(f) -> f(top) Error(_) -> 0 } }
+fn word(s: String, n: Int) -> String {
+  case other.pick(s, n) { Ok(_) -> case other.keep(s, n) { Ok(t) -> t <> s Error(_) -> "" } Error(e) -> e <> s }
+}
+pub fn main() {
+  case io.read_line() {
+    Ok("1") -> io.println_int(bump(top))
+    Ok("2") -> io.println_int(adder(1))
+    _ -> {
+      let assert Ok(d) = bytes.from_list([0, 65, 255])
+      io.println_int(case bytes.get(d, noisy(2)) { Ok(255) -> 0 _ -> 1 })
+      io.println_int(at(d, 2))
+      io.println_int(at(d, 1))
+      assert at(d, 0) == 0
+      assert list.map([-9223372036854775807 - 1, -1, 3, top], fn(i) { at(d, i) }) == [-1, -1, -1, -1]
+      let saved = [bytes.get(d, 0), helper(d, 2), helper(d, 3)]
+      assert saved == [Ok(0), Ok(255), Error(Nil)]
+      assert case helper(d, 1) { Ok(b) -> b Error(_) -> 0 } == 65
+      let s = "a" <> "b"
+      assert word(s, 0) == "noneab"
+      assert word(s, 1) == "abab"
+      assert s == "ab"
+      io.println_int(bump(1))
+      io.println_int(case other.adder(4) { Ok(f) -> f(5) Error(_) -> 0 })
+    }
+  }
+}
+''')
+                for release in ((), ('--release',)):
+                    self.invoke(project, compiler, 'build', *release)
+                    for stdin, status, stdout, stderr in cases:
+                        p = self.invoke(project, project / 'build/probe', stdin=stdin, status=status)
+                        self.assertEqual(p.stdout, stdout)
+                        if stderr:
+                            self.assertRegex(p.stderr, rf'^src/other\.fl:{stderr}:\d+: integer overflow\n$'.encode())
+
     def test_concat_chain(self):
         project = self.project()
         (project / 'src/main.fl').write_text(r'''import flint/io

@@ -591,7 +591,8 @@ Work in this order. The proposals measured Flint 0.22.0 on the compiler's own pa
 
 Use the [runtime reduction proposal](proposals/reducing-c-runtime.md) to evaluate each port independently. Improve ordinary Flint expressions before adding a specialized API. Keep the native implementation when the replacement changes behaviour or loses on representative workloads.
 
-- [ ] Eliminate the temporary `Result` in an immediate `case bytes.get` without changing bounds errors. Measure allocations separately from borrowed reads. Then [port path operations](proposals/reducing-c-runtime.md#phase-1-run-one-path-implementation-everywhere) and compare both compilers and interpreters on Linux and Windows.
+- [x] Eliminate the temporary `Result` in an immediate `case bytes.get` without changing bounds errors. Measure allocations separately from borrowed reads.
+- [ ] [Port path operations](proposals/reducing-c-runtime.md#phase-1-run-one-path-implementation-everywhere) and compare both compilers and interpreters on Linux and Windows.
 - [ ] [Move tokenization and integer parsing into Flint](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly). Preserve error order, overflow handling and bounded stack use. Compare byte scans with the native implementations before replacing them.
 - [ ] [Use ordinary `BitArray` construction](proposals/reducing-c-runtime.md#phase-3-make-bitarray-the-binary-builder) for a codec. Check growth, unaligned writes and shared snapshots. Port a Unicode operation without per-byte allocations or startup table construction.
 - [ ] [Share filesystem policy](proposals/reducing-c-runtime.md#phase-4-share-platform-policy-without-leaking-handles) while keeping OS handles native. Verify filtering, ordering, invalid names and cleanup before deleting either implementation.
