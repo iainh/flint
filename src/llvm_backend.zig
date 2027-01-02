@@ -556,13 +556,8 @@ const Emitter = struct {
         const b = if (args.len == 2) e.names[args[1]] else undefined;
         switch (op) {
             .fl_string_byte_length, .fl_bytes_length, .fl_array_length, .fl_length, .fl_array_length_borrow => {
-                // Arrays never resize. Strings and Bytes can become writable
-                // buffers again when consumed by fl_buffer_reuse. An
-                // !invariant.load must see one value for as long as the
-                // memory exists: https://llvm.org/docs/LangRef.html#load-instruction
                 try w.print("%box{0d} = inttoptr i64 %v{1d} to ptr\n%lp{0d} = getelementptr i64, ptr %box{0d}, i64 3\n", .{ v, a });
-                const array = op == .fl_array_length or op == .fl_array_length_borrow;
-                try w.print("%v{0d} = load i64, ptr %lp{0d}, align 8, !range !5, !noundef !10, !tbaa !4{1s}\n", .{ v, if (array) ", !invariant.load !10" else "" });
+                try w.print("%v{0d} = load i64, ptr %lp{0d}, align 8, !range !5, !noundef !10, !tbaa !4\n", .{v});
                 if (op == .fl_length or op == .fl_array_length_borrow) return;
                 return w.print("call void @fl_drop(i64 %v{d})\n", .{a});
             },
@@ -644,10 +639,13 @@ const Emitter = struct {
             .copy => |x| try w.print("%v{d} = call i64 @fl_copy(i64 %v{d})\n", .{ v, e.names[x] }),
             // rt.h: read only the low u32 at byte 16, not the array flag
             // or header padding. Keep projections behind their tag guards.
+            // No load from a box can be !invariant.load. LLVM 21's
+            // InstCombine sinks such a load past calls (tryToSinkInstruction
+            // in InstructionCombining.cpp), even one that frees the box.
             .tag => |x| {
                 if (e.raw_lines.isSet(e.names[x])) return w.print("%v{d} = and i64 %raw{d}, 1\n", .{ v, e.names[x] });
                 try w.print("%box{d} = inttoptr i64 %v{d} to ptr\n", .{ v, e.names[x] });
-                try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 2\n%tag{0d} = load i32, ptr %slot{0d}, align 4, !tbaa !3, !invariant.load !10, !noundef !10", .{v});
+                try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 2\n%tag{0d} = load i32, ptr %slot{0d}, align 4, !tbaa !3, !noundef !10", .{v});
                 const variants = e.p.types[f.values[x]].variants.len;
                 if (variants != 0) try w.print(", !range !{{i32 0, i32 {d}}}", .{variants});
                 try w.print("\n%v{0d} = zext i32 %tag{0d} to i64\n", .{v});

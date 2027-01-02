@@ -831,10 +831,9 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
       core.Direct("flint/string.byte_length", [a]) | core.Direct("flint/bytes.length", [a])
       | core.Direct("flint/array.array_length", [a]) | core.Direct("flint/array.length$" <> _, [a]) -> {
         let #(Value(out, x), owned) = observe(g, s, a)
-        let invariant = case core.ty(a) { core.Con("Array", _) -> ", !invariant.load !1" _ -> "" }
         let Value(next, p) = assign(out, join(["inttoptr i64 ", x, " to ptr"]))
         let Value(ready, lp) = assign(next, join(["getelementptr i64, ptr ", p, ", i64 3"]))
-        let Value(end, len) = assign(ready, join(["load i64, ptr ", lp, ", !range !2, !noundef !1, !tbaa !7", invariant]))
+        let Value(end, len) = assign(ready, join(["load i64, ptr ", lp, ", !range !2, !noundef !1, !tbaa !7"]))
         Value(drop_owned(end, owned, x), len)
       }
       core.Direct("flint/bytes.get_or" as name, [a, ..rest])
@@ -1226,11 +1225,12 @@ fn string_test(name: String, predicate: String) -> String {
 }
 
 fn runtime() -> List(String) {
-  // Tags and fixed array lengths never change, as !invariant.load requires
-  // (https://llvm.org/docs/LangRef.html#load-instruction). List tails and
-  // byte buffers can be reused in place, so only distinguish their payload
-  // from the tag (#tbaa-metadata). Branch weights are estimates, not
-  // profiles (https://llvm.org/docs/BranchWeightMetadata.html).
+  // Boxes are freed and reused, so distinguish only the payload from the tag
+  // (https://llvm.org/docs/LangRef.html#tbaa-metadata). Even a tag or a fixed
+  // array length can't be !invariant.load: LLVM 21's InstCombine sinks such a
+  // load past calls (tryToSinkInstruction in InstructionCombining.cpp), even
+  // one that frees the box. Branch weights are estimates, not profiles
+  // (https://llvm.org/docs/BranchWeightMetadata.html).
   ["!0 = !{!\"branch_weights\", i32 1, i32 2000}", "!1 = !{}", "!2 = !{i64 0, i64 -9223372036854775808}",
     "!3 = !{!\"Flint\"}", "!4 = !{!\"tag\", !3}", "!5 = !{!\"payload\", !3}",
     "!6 = !{!4, !4, i64 0}", "!7 = !{!5, !5, i64 0}", "!8 = !{!\"branch_weights\", i32 16, i32 1}",
@@ -1243,7 +1243,7 @@ fn runtime() -> List(String) {
     "declare i64 @fl_make3(i64, i64, i64, i64, i64) nounwind", "declare i64 @fl_make4(i64, i64, i64, i64, i64, i64) nounwind",
     // llvm-split promotes local symbols. Keep these names distinct from
     // the public functions in src/runtime.c, which asserts both offsets.
-    "define internal i64 @fl_tag.inline(i64 %x) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%q = getelementptr i64, ptr %p, i64 2\n%t = load i32, ptr %q, !invariant.load !1, !noundef !1, !tbaa !6\n%r = zext i32 %t to i64\nret i64 %r\n}",
+    "define internal i64 @fl_tag.inline(i64 %x) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%q = getelementptr i64, ptr %p, i64 2\n%t = load i32, ptr %q, !noundef !1, !tbaa !6\n%r = zext i32 %t to i64\nret i64 %r\n}",
     "declare i64 @fl_field(i64, i64) nounwind",
     "define internal i64 @fl_field_borrow.inline(i64 %x, i64 %i) alwaysinline {\n%p = inttoptr i64 %x to ptr\n%j = add i64 %i, 3\n%q = getelementptr i64, ptr %p, i64 %j\n%r = load i64, ptr %q, !noundef !1, !tbaa !7\nret i64 %r\n}",
     "declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i64) readonly nounwind willreturn", "declare i64 @fl_str_eq(i64, i64) nounwind",

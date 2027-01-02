@@ -1611,6 +1611,31 @@ pub fn main() {
                 p = self.invoke(project, 'build/probe', stdin='πx\n'.encode())
                 self.assertEqual(p.stdout, '4\n9\nπx\nπx?\n128\n33\n'.encode())
 
+    def test_length_read_before_release(self):
+        # LLVM 21 moved a length read into the branch that uses it, past the
+        # drop. The row then takes the array's memory and overwrites it.
+        project = self.project()
+        (project / 'src/main.fl').write_text('''import flint/array
+import flint/io
+import flint/string
+type Row { Row(Int, Int, Int, Int, Int) }
+fn sum(r: Row) -> Int { let Row(a, b, c, d, e) = r a + b + c + d + e }
+fn measure(items: Array(Int), n: Int, show: Bool) -> Int {
+  let count = array.length(items)
+  let row = Row(n, n, n, n, n)
+  case show { True -> count * 1000 + sum(row) False -> sum(row) }
+}
+pub fn main() {
+  let assert Ok(line) = io.read_line()
+  let n = string.byte_length(line)
+  io.println_int(measure(array.new(n, 1), n + 90, n > 1))
+}
+''')
+        for command in ((FLINT, 'build', '--release'), (FRONT, '--build')):
+            with self.subTest(command=command):
+                self.invoke(project, *command)
+                self.assertEqual(self.invoke(project, 'build/probe', stdin=b'abcd\n').stdout, b'4470\n')
+
     def test_line_ownership_and_byte_reads(self):
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/io
