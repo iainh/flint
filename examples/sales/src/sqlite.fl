@@ -169,6 +169,7 @@ fn output() -> String {
     Ok(data) -> data
     Error(_) -> bytes.from_string("")
   }
+
   case bytes.to_string(data) {
     Ok(text) -> text
     Error(_) -> "invalid UTF-8 in error message"

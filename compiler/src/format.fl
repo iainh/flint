@@ -1,4 +1,5 @@
 import flint/bytes
+import flint/list
 import flint/result
 import flint/string
 import flint/writer
@@ -12,7 +13,7 @@ import syntax
 pub fn source_text(path: String, text: String) -> Result(String, String) {
   let data = bytes.from_string(text)
   use _ <- result.try(parser.parse(source.Source(path, data)))
-  Ok(render(data, lexer.scan(data), 0, Outer, "", "", False, writer.new()))
+  Ok(render(data, lexer.scan(data), 0, Outer(0), "", "", "", 0, False, writer.new()))
 }
 
 fn closes(s: String) -> Bool {
@@ -63,13 +64,24 @@ fn indent(out: writer.Writer, depth: Int) -> writer.Writer {
   case depth { 0 -> out _ -> indent(writer.write(out, "  "), depth - 1) }
 }
 
-type Gap { Gap(writer.Writer, Int, Bool) }
+fn infix(s: String) -> Bool {
+  case s {
+    "|>" | "||" | "&&" | "<>" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "<." | ">." | "<=." | ">=." -> True
+    "+" | "-" | "*" | "/" | "%" | "+." | "-." | "*." | "/." -> True
+    _ -> False
+  }
+}
+
+// The last field asks for a blank line at the first line break: one after a
+// multiline statement, or before the comments that follow it.
+type Gap { Gap(writer.Writer, Int, Bool, Bool) }
 
 fn prefix(g: Gap, depth: Int, separate: Bool) -> writer.Writer {
   case g {
-    Gap(out, _, False) -> out
-    Gap(out, 0, _) -> case separate { True -> writer.write(out, " ") False -> out }
-    Gap(out, lines, _) -> indent(writer.write(out, case lines { 1 -> "\n" _ -> "\n\n" }), depth)
+    Gap(out, _, False, _) -> out
+    Gap(out, 0, _, _) -> case separate { True -> writer.write(out, " ") False -> out }
+    Gap(out, _, _, True) -> indent(writer.write(out, "\n\n"), depth)
+    Gap(out, lines, _, _) -> indent(writer.write(out, case lines { 1 -> "\n" _ -> "\n\n" }), depth)
   }
 }
 
@@ -84,36 +96,64 @@ fn trim_cr(data: bytes.Bytes, end: Int) -> Int {
   case bytes.get_or(data, end - 1, -1) { 13 -> trim_cr(data, end - 1) _ -> end }
 }
 
-fn gap(data: bytes.Bytes, i: Int, end: Int, depth: Int, lines: Int, started: Bool, out: writer.Writer) -> Gap {
+fn gap(data: bytes.Bytes, i: Int, end: Int, depth: Int, lines: Int, started: Bool, blank: Bool, out: writer.Writer) -> Gap {
   case i == end {
-    True -> Gap(out, lines, started)
+    True -> Gap(out, lines, started, blank)
     False -> case bytes.get_or(data, i, -1) {
-      10 -> gap(data, i + 1, end, depth, lines + 1, started, out)
+      10 -> gap(data, i + 1, end, depth, lines + 1, started, blank, out)
       47 -> {
         let stop = comment_end(data, i, end)
         let comment = case bytes.slice(data, i, trim_cr(data, stop) - i) |> result.try(bytes.to_string) {
           Ok(s) -> s Error(_) -> ""
         }
-        let next = prefix(Gap(out, lines, started), depth, True) |> writer.write(comment)
-        gap(data, stop, end, depth, 0, True, next)
+        let next = prefix(Gap(out, lines, started, blank), depth, True) |> writer.write(comment)
+        gap(data, stop, end, depth, 0, True, blank && lines == 0, next)
       }
-      _ -> gap(data, i + 1, end, depth, lines, started, out)
+      _ -> gap(data, i + 1, end, depth, lines, started, blank, out)
     }
   }
 }
 
 // Opening several delimiters on one line adds only one indentation step.
+// A block holds statements: a function body or a block expression, not a
+// case, type, import list or task group. After the context come whether the
+// level is a block, how many `case` and `type` keywords wait for their `{`,
+// as in `case case x { .. } {`, and the line of the current statement's first token, or 0 before it.
 type Context { Normal Bits Options }
-type Nest { Outer Level(Int, Int, Context, Nest) }
+type Nest { Outer(Int) Level(Int, Int, Context, Bool, Int, Int, Nest) }
 
-fn render(data: bytes.Bytes, ts: lexer.Cursor, offset: Int, nest: Nest, kind: String, prev: String, negative: Bool, out: writer.Writer) -> String {
-  let depth = case nest { Outer -> 0 Level(_, n, _, _) -> n }
+fn restart(nest: Nest, line: Int) -> Nest {
+  case nest {
+    Outer(body) -> Outer(body)
+    Level(l, n, c, block, body, _, parent) -> Level(l, n, c, block, body, line, parent)
+  }
+}
+
+fn expect_body(nest: Nest, body: Int) -> Nest {
+  case nest {
+    Outer(_) -> Outer(body)
+    Level(l, n, c, block, _, start, parent) -> Level(l, n, c, block, body, start, parent)
+  }
+}
+
+fn render(data: bytes.Bytes, ts: lexer.Cursor, offset: Int, nest: Nest, kind: String, prev: String, prev2: String, prev_end: Int, negative: Bool, out: writer.Writer) -> String {
+  let depth = case nest { Outer(_) -> 0 Level(_, n, _, _, _, _, _) -> n }
   case ts {
-    lexer.Stopped(_) -> case gap(data, offset, bytes.length(data), depth, 0, offset != 0, out) {
-      Gap(w, _, started) -> writer.finish(case started { True -> writer.write(w, "\n") False -> w })
+    lexer.Stopped(_) -> case gap(data, offset, bytes.length(data), depth, 0, offset != 0, False, out) {
+      Gap(w, _, started, _) -> writer.finish(case started { True -> writer.write(w, "\n") False -> w })
     }
-    lexer.Cursor(lexer.Token(k, text, line, _, _), _, end, _, _) -> {
-      let before = gap(data, offset, end - string.byte_length(text), depth, 0, offset != 0, out)
+    lexer.Cursor(lexer.Token(k, text, line, _, after_newline), _, end, _, _) -> {
+      // A line break ends a statement unless an operator joins the lines.
+      // Only a line-leading `-` before a digit starts a new expression.
+      let joins = case prev { "->" | "=" | "<-" -> True _ -> infix(prev) }
+      let joined = case joins { True -> True False -> infix(text) && !negative_sign(ts, kind, prev) }
+      let ends = case nest { Level(_, _, _, True, _, _, _) -> after_newline && !joined _ -> False }
+      let blank = case nest {
+        Level(_, _, _, _, _, start, _) -> ends && !closes(text) && start > 0 && prev_end > start
+        Outer(_) -> False
+      }
+      let current = case ends { True -> restart(nest, 0) False -> nest }
+      let before = gap(data, offset, end - string.byte_length(text), depth, 0, offset != 0, blank, out)
       let level = case closes(text) {
         True -> depth - 1
         False -> case prev {
@@ -121,24 +161,42 @@ fn render(data: bytes.Bytes, ts: lexer.Cursor, offset: Int, nest: Nest, kind: St
           _ -> case text { "|>" -> depth + 1 _ -> depth }
         }
       }
-      let tight = case nest { Level(_, _, Options, _) -> prev == ":" || prev == "-" || text == "-" _ -> False }
+      let tight = case nest { Level(_, _, Options, _, _, _, _) -> prev == ":" || prev == "-" || text == "-" _ -> False }
       let next = prefix(before, level, !tight && space(kind, prev, text, depth, negative)) |> writer.write(text)
+      // The level that holds this token, with its statement started.
+      let popped = case closes(text) {
+        True -> case current { Outer(b) -> Outer(b) Level(_, _, _, _, _, _, parent) -> parent }
+        False -> current
+      }
+      let owner = case popped { Level(_, _, _, True, _, 0, _) -> restart(popped, line) _ -> popped }
+      let pending = case owner { Outer(b) -> b Level(_, _, _, _, b, _, _) -> b }
+      let task = case prev { "all" | "try_all" -> prev2 == "." _ -> False }
+      // A body brace follows a complete subject. In `case unsafe { f() } {`
+      // or `case a && { b } {` the first brace opens a block expression.
+      let ends = case kind { "symbol" | "" -> closes(prev) _ -> True }
+      let subject = case prev { "case" | "unsafe" -> True _ -> !ends }
+      let body = case subject { True -> False False -> pending > 0 || prev == "." || task }
+      let waiting = case text {
+        "case" | "type" -> expect_body(owner, pending + 1)
+        "fn" | "=" -> expect_body(owner, 0)
+        "{" -> case body && pending > 0 { True -> expect_body(owner, pending - 1) False -> owner }
+        _ -> owner
+      }
       let opens = case text { "(" | "[" | "{" | "<<" -> True _ -> False }
       let inner = case opens {
         True -> {
-          let same = case nest { Outer -> False Level(l, _, _, _) -> line == l }
-          Level(line, case same { True -> depth False -> depth + 1 }, case text { "<<" -> Bits _ -> Normal }, nest)
+          let same = case waiting { Outer(_) -> False Level(l, _, _, _, _, _, _) -> line == l }
+          let block = text == "{" && !body
+          Level(line, case same { True -> depth False -> depth + 1 }, case text { "<<" -> Bits _ -> Normal }, block, 0, 0, waiting)
         }
-        False -> case closes(text) {
-          True -> case nest { Outer -> Outer Level(_, _, _, parent) -> parent }
-          False -> case nest, text {
-            Level(l, n, Bits, parent), ":" -> Level(l, n, Options, parent)
-            Level(l, n, Options, parent), "," -> Level(l, n, Bits, parent)
-            _, _ -> nest
-          }
+        False -> case waiting, text {
+          Level(l, n, Bits, b, p, s, parent), ":" -> Level(l, n, Options, b, p, s, parent)
+          Level(l, n, Options, b, p, s, parent), "," -> Level(l, n, Bits, b, p, s, parent)
+          _, _ -> waiting
         }
       }
-      render(data, lexer.next(ts), end, inner, k, text, negative_sign(ts, kind, prev), next)
+      let last = line + list.length(string.split(text, "\n")) - 1
+      render(data, lexer.next(ts), end, inner, k, text, prev, last, negative_sign(ts, kind, prev), next)
     }
   }
 }

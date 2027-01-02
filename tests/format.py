@@ -135,6 +135,29 @@ class Formatter(unittest.TestCase):
                 self.assertEqual(self.main.read_text().splitlines(),
                                  ['pub fn main() -> Int {', '  2', '  ' + minus, '}'])
 
+    def test_blank_line_after_multiline_statement(self):
+        # Only statements in blocks get the blank line, never case arms or
+        # items, and never the last statement. Operators and `=` join lines.
+        self.main.write_text('fn f(x){\n'
+                             'let a=g(\n1,\n)\n'
+                             '// about b\n'
+                             'let b=x\n|>h\n'
+                             'let c=\n1\n'
+                             'case case x{_->x}{\n0->{\nk(\n1,\n)\n2\n}\n_->k(\n3,\n)\n}\n'
+                             'let d=case unsafe{u()}{\n_->0\n}\n'
+                             'list.map(a,fn(y){\ny\n})\n'
+                             '}')
+        self.assertEqual(self.invoke(), ['src/main.fl'])
+        self.assertEqual(self.main.read_text().splitlines(), [
+            'fn f(x) {', '  let a = g(', '    1,', '  )', '',
+            '  // about b', '  let b = x', '    |> h', '',
+            '  let c =', '    1', '',
+            '  case case x { _ -> x } {', '    0 -> {', '      k(', '        1,', '      )', '',
+            '      2', '    }', '    _ -> k(', '      3,', '    )', '  }', '',
+            '  let d = case unsafe { u() } {', '    _ -> 0', '  }', '',
+            '  list.map(a, fn(y) {', '    y', '  })', '}'])
+        self.assertEqual(self.invoke(), [])
+
     def test_syntax_error_prevents_all_writes(self):
         broken = self.src / 'z/broken.fl'
         broken.parent.mkdir()

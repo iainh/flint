@@ -25,5 +25,6 @@ pub fn main() -> Nil {
     }
     Error(_) -> invalid_input()
   }
+
   process.set_exit_status(status)
 }

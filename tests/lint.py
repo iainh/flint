@@ -93,7 +93,7 @@ class Lint(unittest.TestCase):
                 found = [json.loads(line) for line in p.stderr.splitlines()]
                 self.assertEqual(len(found), 1, p.stderr)
                 self.assertEqual(found[0]['code'], 'discarded_result')
-                self.assertEqual((found[0]['line'], found[0]['column']), (24, 7))
+                self.assertEqual((found[0]['line'], found[0]['column']), (26, 7))
                 self.assertEqual(self.text_of(root, found[0]), 'array.set(pixels, index, colour)')
                 self.assertIn('Ok(value)', found[0]['hint'])
                 self.assertIn('Error(reason)', found[0]['hint'])

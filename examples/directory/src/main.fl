@@ -11,6 +11,7 @@ pub fn find_user(path: String, id: Int) -> Result(String, sqlite.Error) {
   use _ <- result.try(
     sqlite.bind_int(stmt, 1, id) |> result.map_error(sqlite.BindFailed),
   )
+
   sqlite.query_string(stmt)
 }
 
@@ -51,5 +52,6 @@ pub fn main() -> Nil {
     }
     Error(_) -> { io.println_error("invalid input") 1 }
   }
+
   process.set_exit_status(status)
 }

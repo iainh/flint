@@ -33,5 +33,6 @@ pub fn main() -> Nil {
     Ok(rows) -> { io.println(report(rows)) 0 }
     Error(_) -> { io.println_error("could not read sales") 1 }
   }
+
   process.set_exit_status(status)
 }
