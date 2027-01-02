@@ -35,13 +35,10 @@ Flint is not affiliated with or endorsed by the Gleam project. Please report Fli
 
 Where Flint differs from Gleam, or falls short, the responsibility is ours alone. Today:
 
-- Flint is pre-1.0. The language, standard library and command line still change between releases.
-- `Int` is a signed 64-bit integer that traps on overflow, unlike Gleam's arbitrary-precision integers on Erlang.
-- There are no Erlang or JavaScript targets, and Erlang or JavaScript externals are rejected. Flint rejects the two tour lessons that need them.
-- Flint runs on x86-64 and ARM64 Linux with glibc, and on Windows 10 and 11. There is no macOS support.
-- There is no package manager for Flint libraries. Projects can build and link C code, but can't depend on other Flint packages.
-- Moving the standard library from C into Flint in 0.24 made small clean builds 6 to 45 ms slower, integer formatting 5 to 10 times slower and some byte scans slower than the C they replaced. The [roadmap](ROADMAP.md#after-024--make-the-flint-that-replaced-c-fast) plans the fixes.
-- Go and Rust still run the access-log and cache benchmarks below faster than Flint.
+- Flint is pre-1.0, so the language and libraries still change between releases.
+- `Int` is a 64-bit integer that traps on overflow, unlike Gleam's arbitrary-precision integers.
+- There are no Erlang or JavaScript targets, no macOS support and no package manager for Flint libraries.
+- Some standard library code moved from C to Flint in 0.24 is still slower than the C it replaced.
 
 ## Benchmarks are a work in progress
 
