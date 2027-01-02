@@ -1085,6 +1085,7 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         _, _ -> match_value(g, s, value, [a, b], tail)
       }
     core.Expr(_, _, core.Match(value, items)) -> match_value(g, s, value, items, tail)
+    core.Expr(_, _, core.Drop(names, body)) -> expr(release(g, s, names), s, body, tail)
     core.Expr(_, _, core.Join(_, _, _, _)) -> join_point(g, s, e, tail)
     core.Expr(_, _, core.Jump(name, args)) -> {
       let Args(out, vs) = arguments(g, s, args)
@@ -1470,7 +1471,7 @@ fn reached(g: Gen, names: Dict(String, core.Fun), readers: lend.Readers, left: L
     [] -> g
     _ -> reached(list.fold(now, g, fn(acc, x) {
       let Version(id, core.Fun(name, _, _, _) as f, joined, lent) = x
-      let owned = case lent { True -> lend.reader(readers, joined) False -> Ok(live.function(joined)) }
+      let owned = case lent { True -> lend.reader(readers, joined) False -> Ok(lend.owner(readers, joined, unbox.is_pair(id))) }
       case owned, constant(acc, source_path(name), False) {
         Ok(ready), Value(out, path) -> {
           let core.Fun(_, ps, _, body) as final = lend.calls(readers, ready)

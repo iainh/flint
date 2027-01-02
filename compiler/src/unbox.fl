@@ -3,6 +3,7 @@ import flint/dict
 import flint/int
 import flint/list
 import flint/string
+import syntax
 
 // Results in registers. Baker-Finch et al., Constructed Product Result
 // Analysis for Haskell (doi:10.1017/S0956796803004751), return the fields of
@@ -74,12 +75,16 @@ pub fn infer(program: Dict(String, core.Fun), functions: List(core.Fun)) -> Dict
 pub fn wrapper(f: core.Fun) -> core.Fun {
   let core.Fun(id, ps, t, core.Expr(at, _, _)) = f
   let params = list.index_map(ps, fn(p, i) { let core.Param(_, pt) = p core.Param("$" <> int.to_string(i), pt) })
-  let fields = case t { core.Con(_, args) -> args _ -> [] }
-  let arms = list.index_map(fields, fn(ft, tag) {
-    core.Arm(core.Tag(tag, [core.Bind("$x", ft)]), core.Expr(at, t, core.Make(tag, [core.Expr(at, ft, core.Local("$x"))])))
-  })
   let args = list.map(params, fn(p) { let core.Param(n, pt) = p core.Expr(at, pt, core.Local(n)) })
-  core.Fun(id, params, t, core.Expr(at, t, core.Match(core.Expr(at, t, core.Direct(id, args)), arms)))
+  core.Fun(id, params, t, core.Expr(at, t, core.Match(core.Expr(at, t, core.Direct(id, args)), rebuild(at, t, fn(e) { e }))))
+}
+
+// The arms that build a Result of type t again.
+pub fn rebuild(at: syntax.Loc, t: core.Ty, body: fn(core.Expr) -> core.Expr) -> List(core.Arm) {
+  let fields = case t { core.Con(_, args) -> args _ -> [] }
+  list.index_map(fields, fn(ft, tag) {
+    core.Arm(core.Tag(tag, [core.Bind("$x", ft)]), body(core.Expr(at, t, core.Make(tag, [core.Expr(at, ft, core.Local("$x"))]))))
+  })
 }
 
 // Whether a match needs only the tag and the field.

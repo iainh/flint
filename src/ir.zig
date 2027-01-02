@@ -658,10 +658,15 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
                         };
                     } else if (pass.reader(p, x)) |target| {
                         const args = try a.dupe(V, x.args);
+                        rev.items[index].op.call = .{ .target = .{ .function = target }, .args = args };
+                        // Only the wrappers in borrow.zig lend a last use.
+                        for (args, p.functions[target].borrowed) |v, loan| if (loan and pass.counted.isSet(v) and !pass.live.isSet(v)) {
+                            try rev.insert(a, index, drop(inst.loc, v));
+                            pass.observe(v);
+                        };
                         for (args, p.functions[target].borrowed) |*v, loan| if (!loan) {
                             v.* = (try pass.move(&rev, inst.loc, &.{v.*}))[0];
                         };
-                        rev.items[index].op.call = .{ .target = .{ .function = target }, .args = args };
                     } else {
                         const args = try pass.move(&rev, inst.loc, x.args);
                         rev.items[index].op.call.args = args;
@@ -863,6 +868,7 @@ const Pass = struct {
     // and update them in place, where a loan would make it copy them.
     fn reader(s: *Pass, p: m.Program, call: anytype) ?u32 {
         if (call.target != .function) return null;
+        if (p.functions[call.target.function].borrowed.len != 0) return call.target.function;
         const id = p.functions[call.target.function].reader orelse return null;
         var kept = false;
         for (call.args, p.functions[id].borrowed) |v, loan| if (loan) {

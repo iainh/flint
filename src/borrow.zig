@@ -10,8 +10,14 @@ const std = @import("std");
 const m = @import("model.zig");
 const ir = @import("ir.zig");
 
-// A second copy must cost less than the count updates it saves.
+// A second copy must cost less than the count updates it saves. A String or
+// Bytes needs none: it has no fields to hand over, so the owning version can
+// call the reader and release the buffer afterwards.
 const limit = 60;
+
+fn buffer(p: m.Program, ty: m.Ty) bool {
+    return ty == m.string or std.mem.eql(u8, p.types[ty].name, "flint/bytes.Bytes");
+}
 
 pub fn run(a: std.mem.Allocator, p: m.Program) !m.Program {
     var functions: std.ArrayList(m.Function) = .empty;
@@ -19,16 +25,17 @@ pub fn run(a: std.mem.Allocator, p: m.Program) !m.Program {
     for (functions.items) |*f| try ir.simplify(a, p.types, f);
     const q = m.Program{ .types = p.types, .functions = functions.items, .stage = p.stage };
     const modes = try a.alloc([]bool, functions.items.len);
-    for (q.functions, modes) |f, *mode| {
+    const copied = try a.alloc(bool, functions.items.len);
+    for (q.functions, modes, copied) |f, *mode, *small| {
         var size: usize = 0;
         // Constants become operands.
         for (f.blocks) |b| for (b.insts) |i| {
             size += @intFromBool(i.op != .constant);
         };
         // A closure's caller often calls it again.
-        const small = size <= limit or std.mem.startsWith(u8, f.symbol, ir.dispatcher);
+        small.* = size <= limit or std.mem.startsWith(u8, f.symbol, ir.dispatcher);
         mode.* = try a.alloc(bool, f.blocks[0].params.len);
-        for (f.blocks[0].params, mode.*) |v, *x| x.* = small and m.managed(f.values[v]);
+        for (f.blocks[0].params, mode.*) |v, *x| x.* = m.managed(f.values[v]) and (small.* or buffer(p, f.values[v]));
     }
     // Start from every parameter and remove the ones that some use consumes,
     // until the recursive calls agree.
@@ -72,13 +79,31 @@ pub fn run(a: std.mem.Allocator, p: m.Program) !m.Program {
     for (0..count) |id| {
         if (std.mem.findScalar(bool, modes[id], true) == null) continue;
         var copy = functions.items[id];
-        functions.items[id].reader = @intCast(functions.items.len);
+        const reader: u32 = @intCast(functions.items.len);
+        functions.items[id].reader = reader;
+        if (!copied[id]) try wrap(a, &functions.items[id], reader);
         copy.symbol = try std.fmt.allocPrint(a, "{s}.borrow", .{copy.symbol});
         copy.public = false;
         copy.borrowed = modes[id];
         try functions.append(a, copy);
     }
     return .{ .types = p.types, .functions = functions.items, .stage = p.stage };
+}
+
+fn wrap(a: std.mem.Allocator, f: *m.Function, reader: u32) !void {
+    const entry = f.blocks[0];
+    const n: u32 = @intCast(entry.params.len);
+    const values = try a.alloc(m.Ty, n + 1);
+    const params = try a.alloc(m.Value, n);
+    for (entry.params, params, values[0..n], 0..) |v, *param, *ty, i| {
+        param.* = @intCast(i);
+        ty.* = f.values[v];
+    }
+    values[n] = f.result;
+    f.values = values;
+    f.blocks = try a.dupe(m.Block, &.{.{ .params = params, .loc = entry.loc, .term = .{ .ret = n }, .insts = try a.dupe(m.Inst, &.{
+        .{ .loc = entry.loc, .out = n, .op = .{ .call = .{ .target = .{ .function = reader }, .args = params } } },
+    }) }});
 }
 
 fn reads(f: m.Function, mode: []const bool, v: m.Value) bool {

@@ -1,11 +1,13 @@
 import core
 import flint/dict
+import flint/int
 import flint/list
 import flint/result
 import flint/string
 import joins
 import live
 import syntax
+import unbox
 
 // Borrowed parameters, as in src/borrow.zig. Ullrich and de Moura
 // (doi:10.1145/3412932.3412935 §4) infer which parameters a function only
@@ -17,7 +19,9 @@ import syntax
 // For each private reader, which parameters it leaves with the caller.
 pub type Readers { Readers(Dict(String, List(Bool))) }
 
-// A second copy must cost less than the count updates it saves.
+// A second copy must cost less than the count updates it saves. A String or
+// Bytes needs none: it has no fields to hand over, so the owning version can
+// call the reader and release the buffer afterwards.
 const limit = 60
 
 pub fn name(f: String) -> String { f <> "$borrow" }
@@ -96,11 +100,17 @@ fn settle(functions: List(core.Fun), readers: Dict(String, List(Bool))) -> Dict(
   case changed { True -> settle(functions, next) False -> next }
 }
 
+fn buffer(t: core.Ty) -> Bool {
+  case t { core.Con("String", _) | core.Con("flint/bytes.Bytes", _) -> True _ -> False }
+}
+
+fn copied(f: core.Fun) -> Bool { let core.Fun(_, _, _, body) = f joins.size(body, limit) > 0 }
+
 pub fn infer(functions: List(core.Fun)) -> Readers {
-  let small = list.filter(functions, fn(f) { let core.Fun(_, _, _, body) = f joins.size(body, limit) > 0 })
-  Readers(settle(small, list.fold(small, dict.new(), fn(acc, f) {
+  Readers(settle(functions, list.fold(functions, dict.new(), fn(acc, f) {
     let core.Fun(id, ps, _, _) = f
-    let lent = list.map(ps, fn(p) { let core.Param(n, t) = p n != "_" && live.managed(t) })
+    let lends = case copied(f) { True -> live.managed False -> buffer }
+    let lent = list.map(ps, fn(p) { let core.Param(n, t) = p n != "_" && lends(t) })
     case list.any(lent, fn(x) { x }) { True -> dict.insert(acc, id, lent) False -> acc }
   })))
 }
@@ -110,6 +120,29 @@ pub fn reader(readers: Readers, f: core.Fun) -> Result(core.Fun, Nil) {
   let Readers(table) = readers
   let core.Fun(id, ps, t, body) = f
   result.map(dict.get(table, id), fn(lent) { live.lend(core.Fun(name(id), ps, t, body), lent) })
+}
+
+// The version that owns its arguments, ready to emit.
+pub fn owner(readers: Readers, f: core.Fun, paired: Bool) -> core.Fun {
+  let core.Fun(id, ps, t, core.Expr(at, _, _)) = f
+  let Readers(table) = readers
+  case dict.get(table, id), copied(f) {
+    Ok(lent), False -> {
+      let params = list.index_map(ps, fn(p, i) { let core.Param(_, pt) = p core.Param("$" <> int.to_string(i), pt) })
+      let args = list.map2(params, lent, fn(p, x) { let core.Param(n, pt) = p core.Expr(at, pt, case x { True -> core.Borrow(n) False -> core.Local(n) }) })
+      let owned = list.filter_map(list.zip(params, lent), fn(pair) { case pair {
+        #(core.Param(n, pt), True) -> Ok(core.Expr(at, pt, core.Local(n)))
+        _ -> Error(Nil)
+      } })
+      let call = core.Expr(at, t, core.Direct(name(id), args))
+      let after = fn(e) { core.Expr(at, t, core.Drop(owned, e)) }
+      core.Fun(id, params, t, core.Expr(at, t, case paired {
+        True -> core.Match(call, unbox.rebuild(at, t, after))
+        False -> core.Let("$r", call, after(core.Expr(at, t, core.Local("$r"))))
+      }))
+    }
+    _, _ -> live.function(f)
+  }
 }
 
 // Whether evaluating e gives up n's reference.
