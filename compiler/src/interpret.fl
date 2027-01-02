@@ -301,9 +301,17 @@ fn numeric(op: String, xs: List(Value)) -> Result(Value, Failure) {
     "truncate", [F(n)] -> Ok(I(float.truncate(n)))
     "exponential", [F(n)] -> Ok(F(float.exponential(n)))
     "do_log", [F(n)] -> Ok(F(result.unwrap(float.logarithm(n), 0.0)))
-    "do_power", [F(x), F(y)] -> Ok(F(result.unwrap(float.power(x, y), 0.0)))
+    // float.power refuses exactly where C pow returns NaN, once callers have
+    // rejected zero to a negative power (C11 F.10.4.4).
+    "do_power", [F(x), F(y)] -> Ok(F(result.unwrap(float.power(x, y), not_a_number())))
+    "cut", [S(s), I(i), I(n)] -> Ok(S(result.unwrap(string.byte_slice(s, i, n), "")))
     _, _ -> Error(Unsupported)
   }
+}
+
+fn not_a_number() -> Float {
+  let infinity = 1.0e308 *. 10.0
+  infinity -. infinity
 }
 
 fn strings(op: String, xs: List(Value)) -> Result(Value, Failure) {

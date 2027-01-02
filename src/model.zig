@@ -249,7 +249,7 @@ pub const Diagnostic = struct {
         return error.InvalidProgram;
     }
 };
-pub const Module = struct { name: Str, path: Str, docs: Str = "", imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false, needs_bits: bool = false, needs_echo: bool = false, needs_equal: bool = false, todos: []const Loc = &.{} };
+pub const Module = struct { name: Str, path: Str, docs: Str = "", imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false, needs_bits: bool = false, needs_echo: bool = false, prints_int: bool = false, needs_equal: bool = false, todos: []const Loc = &.{} };
 pub const Import = struct {
     loc: Loc,
     name: Str,

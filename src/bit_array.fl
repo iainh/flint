@@ -18,9 +18,7 @@
 
 import flint/bytes
 import flint/int
-import flint/list
 import flint/order
-import flint/unicode
 import flint/writer
 
 // The bytes that hold the bits, the first bit's position and the length, both
@@ -125,7 +123,11 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.concat([<<1>>, <<2, 3>>]) == <<1, 2, 3>>
 /// assert bit_array.concat([<<1:4>>, <<2:4>>]) == <<18>>
 /// ```
-@no_suspend pub fn concat(items: List(BitArray)) -> BitArray { list.fold(items, <<>>, append) }
+@no_suspend pub fn concat(items: List(BitArray)) -> BitArray { concat_onto(<<>>, items) }
+
+@no_suspend fn concat_onto(acc: BitArray, items: List(BitArray)) -> BitArray {
+  case items { [] -> acc [item, ..rest] -> concat_onto(append(acc, item), rest) }
+}
 
 /// Formats `input` as a Flint bit-array literal string (for example
 /// `"<<1, 2>>"` or `"<<1:size(3)>>"`).
@@ -732,8 +734,8 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
   case i < bytes.length(text) {
     False -> acc
     True -> {
-      let c = unicode.scalar(text, i)
-      push_text(push_scalar(acc, c, flags), text, i + unicode.width(c), flags)
+      let c = bytes.scalar_at(text, i)
+      push_text(push_scalar(acc, c, flags), text, i + bytes.scalar_width(c), flags)
     }
   }
 }
@@ -744,7 +746,7 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
   let c = case flags / 2048 {
     0 -> case unit(0, 8) {
       byte if byte < 128 -> byte
-      byte -> unicode.decode(byte, unit(1, 8), unit(2, 8), unit(3, 8))
+      byte -> bytes.decode_units(byte, unit(1, 8), unit(2, 8), unit(3, 8))
     }
     1 -> case unit(0, 16) {
       high if high >= 0xd800 && high < 0xdc00 -> case unit(1, 16) {
@@ -758,7 +760,7 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
   case utf_codepoint(c) {
     Error(_) -> Error(Nil)
     Ok(cp) -> Ok(#(cp, tail_at(input, case flags / 2048 {
-      0 -> unicode.width(c) * 8
+      0 -> bytes.scalar_width(c) * 8
       1 if c < 65536 -> 16
       _ -> 32
     })))

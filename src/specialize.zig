@@ -2357,7 +2357,7 @@ const Instance = struct {
     fn callee(inst: *Instance, c: *Check, loc: Loc, name: Str, use: Use, sig: Ty) !Str {
         if (use.generic_ctor) return c.ctorRef(loc, name, sig.result());
         if (use.prints_int) {
-            const print = "0:flint/inspect.println_int";
+            const print = "0:flint/int.println_int";
             return inst.callee(c, loc, print, try c.lookup(inst.f, loc, print, &.{}), sig);
         }
         const target = use.target orelse return name;

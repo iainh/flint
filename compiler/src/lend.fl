@@ -32,7 +32,7 @@ pub fn has(readers: Readers, f: String) -> Bool { let Readers(table) = readers d
 fn reads(f: String, i: Int) -> Bool {
   case f, i {
     "flint/string.byte_length", 0 | "flint/bytes.length", 0 | "flint/bytes.get_or", 0 | "flint/structure.byte", 0
-    | "flint/string.cut", 0 | "flint/bytes.cut", 0 | "flint/bytes.valid", 0
+    | "flint/string.cut", 0 | "flint/int.cut", 0 | "flint/bytes.cut", 0 | "flint/bytes.valid", 0
     | "flint/string.starts_with", _
     | "array_get_tag$", 0 | "array_get_scalar$", 0 | "array_get_item$", 0 | "hash$", 0 -> True
     _, _ -> False

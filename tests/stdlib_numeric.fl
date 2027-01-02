@@ -101,6 +101,8 @@ pub fn main() -> Nil {
   assert float.to_precision(2.434, 2) == 2.43
   assert float.to_precision(-125.0, -1) == -130.0
   assert int.power(-2, of: 3.0) == Ok(-8.0)
+  assert int.power(-8, of: 0.5) == Error(Nil) && int.power(-8, of: 1.0 /. 3.0) == Error(Nil)
+  assert int.power(-2, of: -2.0) == Ok(0.25) && int.power(0, of: 0.0) == Ok(1.0)
   assert int.square_root(9) == Ok(3.0)
   assert float.square_root(-1.0) == Error(Nil)
   assert float.power(0.0, -2.0) == Error(Nil)

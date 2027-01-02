@@ -14,10 +14,17 @@
 //// ```
 
 import flint/bytes
-import flint/float
+import flint/io
 import flint/order
-import flint/string
 import flint/writer
+
+// Int sits below flint/float and flint/string, which both import it. It binds
+// the two primitives it needs from them directly, so that importing Int
+// checks neither module nor everything they import.
+@no_suspend fn do_power(base: Float, exponent: Float) -> Float {}
+
+// Copies bytes that the caller knows to be in range and valid UTF-8.
+@no_suspend fn cut(text: String, start: Int, length: Int) -> String {}
 
 const min_value = -9223372036854775808
 
@@ -35,6 +42,12 @@ const min_value = -9223372036854775808
 /// assert int.parse("12x") == Error(Nil)
 /// ```
 @no_suspend pub fn parse(text: String) -> Result(Int, Nil) { base_parse(text, 10) }
+
+/// Both compilers call this for `io.println_int`, since `flint/io` has no
+/// Flint code of its own. It lives here so that printing an Int checks only
+/// this module and its small imports.
+@internal @native_only
+pub fn println_int(value: Int) -> Nil { io.println(to_string(value)) }
 
 /// Formats `value` as a base-10 decimal string.
 ///
@@ -132,7 +145,7 @@ const min_value = -9223372036854775808
 @no_suspend fn write_digits(out: writer.Writer, n: Int, base: Int) -> writer.Writer {
   let rest = n / base
   let before = case rest { 0 -> out _ -> write_digits(out, rest, base) }
-  writer.write(before, string.cut("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0 - n % base, 1))
+  writer.write(before, cut("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", 0 - n % base, 1))
 }
 
 /// Formats `value` in `base` (`2` through `36`) using uppercase ASCII digits.
@@ -352,8 +365,8 @@ const min_value = -9223372036854775808
 
 /// Raises `base` to the floating-point power `exponent`.
 ///
-/// Delegates to `float.power`, returning `Error(Nil)` for `0` raised to a
-/// negative exponent or a negative base raised to a non-integer exponent.
+/// Returns `Error(Nil)` for `0` raised to a negative exponent or a negative
+/// base raised to a non-integer exponent, as `float.power` does.
 ///
 /// ```flint
 /// import flint/int
@@ -362,7 +375,17 @@ const min_value = -9223372036854775808
 /// assert int.power(0, of: -1.0) == Error(Nil)
 /// ```
 @no_suspend pub fn power(base: Int, of exponent: Float) -> Result(Float, Nil) {
-  float.power(to_float(base), exponent)
+  // C `pow` returns NaN for a finite negative base and a finite non-integer
+  // exponent, and for a NaN exponent (C11 F.10.4.4). Those are the cases that
+  // float.power rejects with ceiling, so the NaN test matches it, including
+  // for infinite exponents, where pow(-2, ∞) is ∞.
+  case base == 0 && exponent <. 0.0 {
+    True -> Error(Nil)
+    False -> {
+      let result = do_power(to_float(base), exponent)
+      case base < 0 && result != result { True -> Error(Nil) False -> Ok(result) }
+    }
+  }
 }
 
 /// Returns the square root of `value` as a `Float`, or `Error(Nil)` if
@@ -375,7 +398,7 @@ const min_value = -9223372036854775808
 /// assert int.square_root(-1) == Error(Nil)
 /// ```
 @no_suspend pub fn square_root(value: Int) -> Result(Float, Nil) {
-  float.square_root(to_float(value))
+  case value < 0 { True -> Error(Nil) False -> Ok(do_power(to_float(value), 0.5)) }
 }
 
 /// Returns `True` if `value` is divisible by 2.

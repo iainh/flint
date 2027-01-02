@@ -45,6 +45,32 @@ class Identities(unittest.TestCase):
                 extra.unlink()
                 shutil.rmtree(self.project / 'build')
 
+    def test_integer_programs_skip_text_modules(self):
+        # Printing and parsing integers must not check flint/string, whose
+        # imports reach most of the library and once cost 15 ms per build.
+        text = ('flint/string', 'flint/inspect', 'flint/float', 'flint/decimal', 'flint/unicode')
+        library = Path(__file__).resolve().parents[1] / 'src'
+        reached, todo = set(), ['int', 'io']
+        while todo:
+            name = todo.pop()
+            if name not in reached:
+                reached.add(name)
+                lines = (library / f'{name}.fl').read_text().splitlines()
+                todo += [line.split('flint/')[1].split()[0] for line in lines if line.startswith('import flint/')]
+        self.assertFalse({f'flint/{name}' for name in reached} & set(text), sorted(reached))
+        (self.src / 'main.fl').write_text('''import flint/int
+import flint/io
+pub fn main() {
+  let assert Ok(n) = int.parse("41")
+  io.println_int(n + 1)
+}
+''')
+        checked = self.timed()['checked'].split(',')
+        for name in text:
+            prefix = 'fl_0' + name.encode().hex() + '_'
+            self.assertFalse([f for f in checked if f.startswith(prefix)], name)
+        self.assertEqual(self.invoke('build/probe').stdout, '42\n')
+
     def test_specializations_and_captures(self):
         main = self.src / 'main.fl'
         source = '''import flint/io

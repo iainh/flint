@@ -340,8 +340,8 @@ pub fn byte_slice(from text: String, at_index start: Int, length length: Int) ->
   case i < bytes.length(data) {
     False -> case start { 0 -> text _ -> writer.finish(writer.write(out, cut(text, start, i - start))) }
     True -> {
-      let c = unicode.scalar(data, i)
-      let next = i + unicode.width(c)
+      let c = bytes.scalar_at(data, i)
+      let next = i + bytes.scalar_width(c)
       let at = case upper { True -> unicode.upper(c) False -> unicode.lower(c) }
       case at {
         0 -> change_case(text, data, start, next, upper, out)
@@ -775,8 +775,8 @@ pub fn hash(text: String) -> Int {}
 }
 
 @no_suspend fn space_end(data: bytes.Bytes, i: Int) -> Int {
-  let c = unicode.scalar(data, i)
-  case i < bytes.length(data) && unicode.is_space(c) { True -> space_end(data, i + unicode.width(c)) False -> i }
+  let c = bytes.scalar_at(data, i)
+  case i < bytes.length(data) && unicode.is_space(c) { True -> space_end(data, i + bytes.scalar_width(c)) False -> i }
 }
 
 /// Removes trailing Unicode whitespace from `text`.
@@ -796,7 +796,7 @@ pub fn hash(text: String) -> Int {}
     0 -> 0
     _ -> {
       let i = unicode.previous(data, end)
-      case unicode.is_space(unicode.scalar(data, i)) { True -> space_start(data, i) False -> end }
+      case unicode.is_space(bytes.scalar_at(data, i)) { True -> space_start(data, i) False -> end }
     }
   }
 }

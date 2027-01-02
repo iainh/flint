@@ -1015,7 +1015,8 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         Value(drop_owned(end, owned, x), len)
       }
       core.Direct("flint/bytes.get_or" as name, [a, ..rest]) | core.Direct("flint/structure.byte" as name, [a, ..rest])
-      | core.Direct("flint/string.cut" as name, [a, ..rest]) | core.Direct("flint/bytes.cut" as name, [a, ..rest])
+      | core.Direct("flint/string.cut" as name, [a, ..rest]) | core.Direct("flint/int.cut" as name, [a, ..rest])
+      | core.Direct("flint/bytes.cut" as name, [a, ..rest])
       | core.Direct("flint/bytes.valid" as name, [a, ..rest]) -> {
         let #(id, definition) = case name {
           "flint/bytes.get_or" | "flint/structure.byte" -> #("@fl_bytes_get_or.inline", byte_reader())
@@ -1036,7 +1037,8 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         Value(drop_owned(end, owned && live.managed(core.ty(a)), x), v)
       }
       // Write a piece of a string without allocating the piece, as in ir.zig.
-      core.Direct("flint/writer.write", [w, core.Expr(_, _, core.Direct("flint/string.cut", [a, ..rest]))]) -> {
+      core.Direct("flint/writer.write", [w, core.Expr(_, _, core.Direct("flint/string.cut", [a, ..rest]))])
+      | core.Direct("flint/writer.write", [w, core.Expr(_, _, core.Direct("flint/int.cut", [a, ..rest]))]) -> {
         let Value(out, buffer) = expr(g, s, w, False)
         let #(Value(next, text), owned) = on_loan(out, s, a, rest)
         let Args(ready, vs) = arguments(next, s, rest)

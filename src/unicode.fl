@@ -4,44 +4,6 @@
 
 import flint/bytes
 
-// The bytes of a String are valid UTF-8 (RFC 3629), and every offset here
-// starts a character, so decoding needs no checks.
-@internal @no_suspend
-pub fn scalar(data: bytes.Bytes, i: Int) -> Int {
-  let a = bytes.get_or(data, i, 0)
-  let next = fn(n) { bytes.get_or(data, i + n, 0) % 64 }
-  case a {
-    _ if a < 128 -> a
-    _ if a < 224 -> a % 32 * 64 + next(1)
-    _ if a < 240 -> { a % 16 * 64 + next(1) } * 64 + next(2)
-    _ -> { { a % 8 * 64 + next(1) } * 64 + next(2) } * 64 + next(3)
-  }
-}
-
-// Decode the first character of four unchecked bytes, each -1 past the end.
-// Return -1 for a sequence that RFC 3629 §4 rules out: too short, longer than
-// it has to be, a surrogate or past U+10FFFF.
-@internal @no_suspend
-pub fn decode(a: Int, b: Int, c: Int, d: Int) -> Int {
-  case a {
-    _ if a < 128 -> a
-    _ if a < 224 -> checked(a % 32 * 64 + b % 64, a >= 192 && follows(b), 128)
-    _ if a < 240 -> checked({ a % 16 * 64 + b % 64 } * 64 + c % 64, follows(b) && follows(c), 2048)
-    _ -> checked({ { a % 16 * 64 + b % 64 } * 64 + c % 64 } * 64 + d % 64, follows(b) && follows(c) && follows(d), 65536)
-  }
-}
-
-@no_suspend fn follows(byte: Int) -> Bool { byte >= 128 && byte < 192 }
-
-@no_suspend fn checked(c: Int, complete: Bool, least: Int) -> Int {
-  case complete && c >= least && c <= 0x10ffff && { c < 0xd800 || c >= 0xe000 } { True -> c False -> -1 }
-}
-
-@internal @no_suspend
-pub fn width(c: Int) -> Int {
-  case c { _ if c < 128 -> 1 _ if c < 2048 -> 2 _ if c < 65536 -> 3 _ -> 4 }
-}
-
 /// The start of the character that ends before `i`.
 @internal @no_suspend
 pub fn previous(data: bytes.Bytes, i: Int) -> Int {
@@ -86,8 +48,8 @@ pub fn is_space(c: Int) -> Bool {
 /// The end of the extended grapheme cluster that starts at `start`.
 @internal @no_suspend
 pub fn grapheme_end(data: bytes.Bytes, start: Int) -> Int {
-  let c = scalar(data, start)
-  let next = start + width(c)
+  let c = bytes.scalar_at(data, start)
+  let next = start + bytes.scalar_width(c)
   let following = bytes.get_or(data, next, 32)
   // Two printable ASCII characters never join.
   case c >= 32 && c < 127 && following >= 32 && following < 127 {
@@ -104,7 +66,7 @@ pub fn grapheme_end(data: bytes.Bytes, start: Int) -> Int {
   case i < bytes.length(data) {
     False -> i
     True -> {
-      let c = scalar(data, i)
+      let c = bytes.scalar_at(data, i)
       let after = grapheme(c)
       let conjunct = case before / 16 { 1 -> 1 2 -> indic 4 if indic > 0 -> 2 _ -> 0 }
       let a = before % 16
@@ -122,7 +84,7 @@ pub fn grapheme_end(data: bytes.Bytes, start: Int) -> Int {
       }
       case joined {
         False -> i
-        True -> cluster(data, i + width(c), after, conjunct, case a { 4 -> pictograph _ -> a == 14 }, a == 6 && b == 6)
+        True -> cluster(data, i + bytes.scalar_width(c), after, conjunct, case a { 4 -> pictograph _ -> a == 14 }, a == 6 && b == 6)
       }
     }
   }
@@ -154,7 +116,7 @@ pub fn cased_before(data: bytes.Bytes, i: Int) -> Bool {
     0 -> False
     _ -> {
       let start = previous(data, i)
-      case cased(scalar(data, start)) { 0 -> False 1 -> True _ -> cased_before(data, start) }
+      case cased(bytes.scalar_at(data, start)) { 0 -> False 1 -> True _ -> cased_before(data, start) }
     }
   }
 }
@@ -165,8 +127,8 @@ pub fn cased_after(data: bytes.Bytes, i: Int) -> Bool {
   case i < bytes.length(data) {
     False -> False
     True -> {
-      let c = scalar(data, i)
-      case cased(c) { 0 -> False 1 -> True _ -> cased_after(data, i + width(c)) }
+      let c = bytes.scalar_at(data, i)
+      case cased(c) { 0 -> False 1 -> True _ -> cased_after(data, i + bytes.scalar_width(c)) }
     }
   }
 }

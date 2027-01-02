@@ -13,7 +13,6 @@
 //// ```
 
 import flint/bit_array
-import flint/unicode
 
 /// An immutable buffer of raw octets (0 through 255).
 ///
@@ -258,9 +257,9 @@ pub fn decode(bytes: Bytes, offset: Int) -> Result(Rune, Nil) {
     False -> Error(Nil)
     True -> {
       let at = fn(i) { get_or(bytes, offset + i, -1) }
-      case unicode.decode(at(0), at(1), at(2), at(3)) {
+      case decode_units(at(0), at(1), at(2), at(3)) {
         -1 -> Error(Nil)
-        c -> Ok(Rune(c, offset + unicode.width(c)))
+        c -> Ok(Rune(c, offset + scalar_width(c)))
       }
     }
   }
@@ -294,4 +293,42 @@ fn collect(items: List(Int), acc: bit_array.BitArray, packed: Int, used: Int) ->
     }
     _ -> Error(Nil)
   }
+}
+
+// The bytes of a String are valid UTF-8 (RFC 3629), and every offset here
+// starts a character, so decoding needs no checks.
+@internal @no_suspend
+pub fn scalar_at(data: Bytes, i: Int) -> Int {
+  let a = get_or(data, i, 0)
+  let next = fn(n) { get_or(data, i + n, 0) % 64 }
+  case a {
+    _ if a < 128 -> a
+    _ if a < 224 -> a % 32 * 64 + next(1)
+    _ if a < 240 -> { a % 16 * 64 + next(1) } * 64 + next(2)
+    _ -> { { a % 8 * 64 + next(1) } * 64 + next(2) } * 64 + next(3)
+  }
+}
+
+// Decode the first character of four unchecked bytes, each -1 past the end.
+// Return -1 for a sequence that RFC 3629 §4 rules out: too short, longer than
+// it has to be, a surrogate or past U+10FFFF.
+@internal @no_suspend
+pub fn decode_units(a: Int, b: Int, c: Int, d: Int) -> Int {
+  case a {
+    _ if a < 128 -> a
+    _ if a < 224 -> checked(a % 32 * 64 + b % 64, a >= 192 && follows(b), 128)
+    _ if a < 240 -> checked({ a % 16 * 64 + b % 64 } * 64 + c % 64, follows(b) && follows(c), 2048)
+    _ -> checked({ { a % 16 * 64 + b % 64 } * 64 + c % 64 } * 64 + d % 64, follows(b) && follows(c) && follows(d), 65536)
+  }
+}
+
+@no_suspend fn follows(byte: Int) -> Bool { byte >= 128 && byte < 192 }
+
+@no_suspend fn checked(c: Int, complete: Bool, least: Int) -> Int {
+  case complete && c >= least && c <= 0x10ffff && { c < 0xd800 || c >= 0xe000 } { True -> c False -> -1 }
+}
+
+@internal @no_suspend
+pub fn scalar_width(c: Int) -> Int {
+  case c { _ if c < 128 -> 1 _ if c < 2048 -> 2 _ if c < 65536 -> 3 _ -> 4 }
 }

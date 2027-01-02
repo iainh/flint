@@ -1299,8 +1299,10 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     break :blk_list "fl_list_push";
                 } else if (eq(mod.path, "<flint/task>"))
                     try std.fmt.allocPrint(a, "fl_task_{s}", .{f.name})
-                else if (eq(mod.path, "<flint/bytes>") and eq(f.name, "cut"))
+                else if ((eq(mod.path, "<flint/bytes>") or eq(mod.path, "<flint/int>")) and eq(f.name, "cut"))
                     "fl_string_cut"
+                else if (eq(mod.path, "<flint/int>") and eq(f.name, "do_power"))
+                    "fl_float_do_power"
                 else if (eq(mod.path, "<flint/structure>") and eq(f.name, "byte"))
                     "fl_bytes_get_or"
                 else if (eq(mod.path, "<flint/structure>") and eq(f.name, "text"))

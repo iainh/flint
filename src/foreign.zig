@@ -248,6 +248,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
             try needed.put(a, "flint/bit_array", {});
         }
         if (source.needs_echo) try needed.put(a, "flint/inspect", {});
+        if (source.prints_int) try needed.put(a, "flint/int", {});
         // A comparison can have a type with fields.
         if (source.needs_equal) try needed.put(a, "flint/structure", {});
         const functions = try a.dupe(m.FnDecl, source.functions);

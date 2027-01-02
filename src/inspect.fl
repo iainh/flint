@@ -35,11 +35,6 @@ pub fn echo_value(value: a, message: String, location: String) -> a {
   value
 }
 
-/// Both compilers call this for `io.println_int`, since `flint/io` has no
-/// Flint code of its own.
-@internal @native_only
-pub fn println_int(value: Int) -> Nil { io.println(int.to_string(value)) }
-
 // A word holds a value of any type without its type or a reference count.
 // show owns the value, which keeps every word inside it valid.
 @no_suspend
