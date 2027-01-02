@@ -29,16 +29,13 @@ pub fn is_reader(f: String) -> Bool { string.ends_with(f, "$borrow") }
 pub fn has(readers: Readers, f: String) -> Bool { let Readers(table) = readers dict.has_key(table, f) }
 
 // Operations that llvm.fl can run on a borrowed operand.
-fn reads(readers: Dict(String, List(Bool)), f: String, i: Int) -> Bool {
+fn reads(f: String, i: Int) -> Bool {
   case f, i {
     "flint/string.byte_length", 0 | "flint/bytes.length", 0 | "flint/bytes.get_or", 0 | "flint/structure.byte", 0 | "flint/bytes.skip_ascii_line", 0
     | "flint/string.cut", 0 | "flint/bytes.cut", 0 | "flint/bytes.valid", 0
     | "flint/bit_array.bit_size", 0 | "flint/bit_array.int_at", 0 | "flint/string.find_from", 0 | "flint/string.find_from", 1 | "flint/string.order", _
     | "flint/string.starts_with", _ | "dict_get$", 0 | "dict_get$", 1 -> True
-    _, _ -> case dict.get(readers, f) {
-      Ok(lent) -> result.unwrap(list.first(list.drop(lent, i)), False)
-      Error(_) -> False
-    }
+    _, _ -> False
   }
 }
 
@@ -46,59 +43,84 @@ fn keeps(p: core.Pat) -> Bool {
   case p { core.Bind("_", _) -> False core.Bind(_, _) | core.Alias(_, _) -> True _ -> False }
 }
 
-// The names that some use takes over. A closure takes all that it reads.
-fn taken(readers: Dict(String, List(Bool)), e: core.Expr, captured: Bool, acc: Dict(String, Bool)) -> Dict(String, Bool) {
+// What a body does to a parameter that it might borrow: take it over, or
+// pass it to another candidate at some position, which decides. The second
+// kind is a constraint between functions.
+type Use { Takes(String) Passes(String, String, Int) }
+
+// A closure takes all that it reads.
+fn uses(table: Dict(String, List(Bool)), ps: Dict(String, Bool), e: core.Expr, captured: Bool, acc: List(Use)) -> List(Use) {
   let core.Expr(_, _, node) = e
-  let arms_taken = fn(arms, seen) { list.fold(arms, seen, fn(out, arm) { let core.Arm(_, body) = arm taken(readers, body, captured, out) }) }
-  let all = fn(xs) { list.fold(xs, acc, fn(out, x) { taken(readers, x, captured, out) }) }
+  let arms_use = fn(arms, seen) { list.fold(arms, seen, fn(out, arm) { let core.Arm(_, body) = arm uses(table, ps, body, captured, out) }) }
+  let all = fn(xs) { list.fold(xs, acc, fn(out, x) { uses(table, ps, x, captured, out) }) }
   case node {
-    core.Local(n) -> dict.insert(acc, n, True)
+    core.Local(n) -> case dict.has_key(ps, n) { True -> [Takes(n), ..acc] False -> acc }
     core.Match(core.Expr(_, _, core.Local(n)), arms) -> {
-      let whole = captured || list.any(arms, fn(arm) { let core.Arm(p, _) = arm keeps(p) })
-      arms_taken(arms, case whole { True -> dict.insert(acc, n, True) False -> acc })
+      let whole = dict.has_key(ps, n) && { captured || list.any(arms, fn(arm) { let core.Arm(p, _) = arm keeps(p) }) }
+      arms_use(arms, case whole { True -> [Takes(n), ..acc] False -> acc })
     }
-    core.Match(x, arms) -> arms_taken(arms, taken(readers, x, captured, acc))
+    core.Match(x, arms) -> arms_use(arms, uses(table, ps, x, captured, acc))
     core.Direct(f, args) -> list.index_fold(args, acc, fn(out, x, i) { case x {
-      core.Expr(_, _, core.Local(_)) if !captured -> case reads(readers, f, i) { True -> out False -> taken(readers, x, captured, out) }
-      _ -> taken(readers, x, captured, out)
+      core.Expr(_, _, core.Local(n)) if !captured -> case dict.has_key(ps, n) && !reads(f, i), dict.has_key(table, f) {
+        False, _ -> out
+        _, True -> [Passes(n, f, i), ..out]
+        _, False -> [Takes(n), ..out]
+      }
+      _ -> uses(table, ps, x, captured, out)
     } })
     core.Binary(op, a, b) -> {
       let text = case op, core.ty(a) { syntax.Eq, core.Con("String", _) | syntax.Ne, core.Con("String", _) -> !captured _, _ -> False }
       list.fold([a, b], acc, fn(out, x) { case x {
         core.Expr(_, _, core.Local(_)) if text -> out
-        _ -> taken(readers, x, captured, out)
+        _ -> uses(table, ps, x, captured, out)
       } })
     }
     core.Make(_, xs) | core.Jump(_, xs) -> all(xs)
     core.Apply(f, xs) -> all([f, ..xs])
-    core.Neg(a) -> taken(readers, a, captured, acc)
-    core.Let(_, a, b) -> taken(readers, b, captured, taken(readers, a, captured, acc))
-    core.Join(_, _, a, b) -> taken(readers, b, captured, taken(readers, a, captured, acc))
-    core.Lambda(_, body) -> taken(readers, body, True, acc)
+    core.Neg(a) -> uses(table, ps, a, captured, acc)
+    core.Let(_, a, b) -> uses(table, ps, b, captured, uses(table, ps, a, captured, acc))
+    core.Join(_, _, a, b) -> uses(table, ps, b, captured, uses(table, ps, a, captured, acc))
+    core.Lambda(_, body) -> uses(table, ps, body, True, acc)
     _ -> acc
   }
 }
 
+// One candidate: its name, its parameters and the constraints on them.
+type Candidate { Candidate(String, List(core.Param), List(Use)) }
+
+fn candidate(table: Dict(String, List(Bool)), f: core.Fun) -> Result(Candidate, Nil) {
+  let core.Fun(id, ps, _, body) = f
+  use lent <- result.map(dict.get(table, id))
+  let open = list.fold(list.zip(ps, lent), dict.new(), fn(acc, pair) { case pair { #(core.Param(n, _), True) -> dict.insert(acc, n, True) _ -> acc } })
+  Candidate(id, ps, uses(table, open, body, False, []))
+}
+
 // Start from every managed parameter and remove the ones that a body takes,
-// until the recursive calls agree.
-fn settle(functions: List(core.Fun), readers: Dict(String, List(Bool))) -> Dict(String, List(Bool)) {
-  let #(next, changed) = list.fold(functions, #(readers, False), fn(acc, f) {
+// until the calls agree. Read each body once, then only its constraints.
+fn settle(candidates: List(Candidate), readers: Dict(String, List(Bool))) -> Dict(String, List(Bool)) {
+  let #(next, changed) = list.fold(candidates, #(readers, False), fn(acc, c) {
     let #(table, changed) = acc
-    let core.Fun(id, ps, _, body) = f
-    case dict.get(table, id) {
-      Error(_) -> acc
-      Ok(old) -> {
-        let gone = taken(table, body, False, dict.new())
-        let lent = list.map2(ps, old, fn(p, x) { let core.Param(n, _) = p x && !dict.has_key(gone, n) })
+    let Candidate(id, ps, all) = c
+    let gone = list.filter_map(all, fn(x) { case x {
+      Takes(n) -> Ok(n)
+      Passes(n, f, i) -> case dict.get(table, f) {
+        Ok(lent) -> case list.first(list.drop(lent, i)) { Ok(True) -> Error(Nil) _ -> Ok(n) }
+        Error(_) -> Ok(n)
+      }
+    } })
+    case gone, dict.get(table, id) {
+      [_, .._], Ok(old) -> {
+        let lent = list.map2(ps, old, fn(p, x) { let core.Param(n, _) = p x && !list.contains(gone, n) })
         case lent == old, list.any(lent, fn(x) { x }) {
           True, _ -> acc
           _, True -> #(dict.insert(table, id, lent), True)
           _, False -> #(dict.delete(table, id), True)
         }
       }
+      _, _ -> acc
     }
   })
-  case changed { True -> settle(functions, next) False -> next }
+  case changed { True -> settle(candidates, next) False -> next }
 }
 
 fn buffer(t: core.Ty) -> Bool {
@@ -108,12 +130,13 @@ fn buffer(t: core.Ty) -> Bool {
 fn copied(f: core.Fun) -> Bool { let core.Fun(_, _, _, body) = f joins.size(body, limit) > 0 }
 
 pub fn infer(functions: List(core.Fun)) -> Readers {
-  Readers(settle(functions, list.fold(functions, dict.new(), fn(acc, f) {
+  let start = list.fold(functions, dict.new(), fn(acc, f) {
     let core.Fun(id, ps, _, _) = f
     let lends = case copied(f) { True -> live.managed False -> buffer }
     let lent = list.map(ps, fn(p) { let core.Param(n, t) = p n != "_" && lends(t) })
     case list.any(lent, fn(x) { x }) { True -> dict.insert(acc, id, lent) False -> acc }
-  })))
+  })
+  Readers(settle(list.filter_map(functions, fn(f) { candidate(start, f) }), start))
 }
 
 // The version that leaves its arguments with the caller.
