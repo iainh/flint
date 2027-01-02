@@ -1032,25 +1032,6 @@ Word fl_float_do_log(Word a) { return float_bits(MATH(log)(as_float(a))); }
 Word fl_float_exponential(Word a) { return float_bits(MATH(exp)(as_float(a))); }
 #undef MATH
 
-Word fl_float_parse(Word text) {
-    // Unlike source literals, require digits on both sides of the point and
-    // forbid underscores. strtod checks the optional exponent; compare its
-    // end pointer to the byte length to reject junk, including embedded NULs.
-    const char *s = fl_bytes(text);
-    const char *p = s + (*s == '-' || *s == '+');
-    size_t digits = strspn(p, "0123456789");
-    if (digits && p[digits] == '.' && p[digits + 1] >= '0' && p[digits + 1] <= '9') {
-        char *end;
-        double x = strtod(s, &end);
-        if (end == s + fl_length(text) && isfinite(x)) {
-            fl_drop(text);
-            return fl_make1(0, 0, float_bits(x));
-        }
-    }
-    fl_drop(text);
-    return fl_make1(1, 0, 0);
-}
-
 // Find a round-tripping significand first, then apply the decimal point
 // and exponent conventions independently of printf's %g. Unlike inspection,
 // float.to_string always identifies finite integral values with a .0 suffix.
@@ -1081,37 +1062,6 @@ static int format_float(char out[40], double x, int inspect) {
         out[len++] = '0';
     }
     return len;
-}
-
-Word fl_float_to_string(Word value) {
-    char buf[40];
-    int len = format_float(buf, as_float(value), 0);
-    return fl_literal(buf, len);
-}
-
-Word fl_float_literal_bits(Word text) {
-    const char *src = fl_bytes(text);
-    size_t len = fl_length(text), n = 0;
-    char *buf = malloc(len + 1);
-    if (!buf) fl_trap("runtime", 0, 0, "out of memory");
-    for (size_t i = 0; i < len; i++) {
-        if (src[i] == '_') {
-            if (!i || i + 1 == len || src[i + 1] < '0' || src[i + 1] > '9' ||
-                !strchr("0123456789.e-", src[i - 1])) goto invalid;
-        } else if (strchr("0123456789.-+eE", src[i])) buf[n++] = src[i];
-        else goto invalid;
-    }
-    buf[n] = 0;
-    char *end;
-    double x = strtod(buf, &end);
-    if (!n || end != buf + n || !isfinite(x)) goto invalid;
-    free(buf);
-    fl_drop(text);
-    return fl_make1(0, 0, float_bits(x));
-invalid:
-    free(buf);
-    fl_drop(text);
-    return fl_make1(1, 0, 0);
 }
 
 Word fl_int_random(Word limit) {

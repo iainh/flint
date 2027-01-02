@@ -292,18 +292,15 @@ fn primitive(name: String, xs: List(Value)) -> Result(Value, Failure) {
 fn numeric(op: String, xs: List(Value)) -> Result(Value, Failure) {
   case op, xs {
     "to_string", [I(n)] -> Ok(S(int.to_string(n)))
-    "to_string", [F(n)] -> Ok(S(float.to_string(n)))
     "random", [I(n)] -> Ok(I(int.random(n)))
     "random", [] -> Ok(F(float.random()))
     "to_float", [I(n)] | "from_int", [I(n)] -> Ok(F(int.to_float(n)))
-    "format_base", [I(x), I(n)] -> Ok(S(result.unwrap(int.to_base_string(x, n), "")))
     "bitwise_not", [I(x)] -> Ok(I(int.bitwise_not(x)))
     "bitwise_and", [I(x), I(y)] -> Ok(I(int.bitwise_and(x, y)))
     "bitwise_or", [I(x), I(y)] -> Ok(I(int.bitwise_or(x, y)))
     "bitwise_exclusive_or", [I(x), I(y)] -> Ok(I(int.bitwise_exclusive_or(x, y)))
     "bitwise_shift_left", [I(x), I(y)] -> Ok(I(int.bitwise_shift_left(x, y)))
     "bitwise_shift_right", [I(x), I(y)] -> Ok(I(int.bitwise_shift_right(x, y)))
-    "literal_bits", [S(s)] -> Ok(wrapped(float.literal_bits(s), I))
     "truncate", [F(n)] -> Ok(I(float.truncate(n)))
     "ceiling", [F(n)] -> Ok(F(float.ceiling(n)))
     "exponential", [F(n)] -> Ok(F(float.exponential(n)))

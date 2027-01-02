@@ -365,15 +365,11 @@ const Check = struct {
                     // Operators are emitted inline. Ordinary float library
                     // functions use the checked adapter signature below.
                     if (std.mem.startsWith(u8, name, "fl_float_") and
-                        (std.mem.eql(u8, name, "fl_float_neg") or std.mem.eql(u8, name, "fl_float_literal_bits") or
+                        (std.mem.eql(u8, name, "fl_float_neg") or
                             std.meta.stringToEnum(m.Binary, name["fl_float_".len..]) != null))
                     {
                         const op = name["fl_float_".len..];
-                        if (std.mem.eql(u8, op, "literal_bits")) {
-                            try c.args(x.args, &.{m.string});
-                            const t = c.p.types[ty];
-                            if (!std.mem.eql(u8, t.name, "Result") or t.variants.len != 2 or !std.mem.eql(Ty, t.variants[0], &.{m.int}) or !std.mem.eql(Ty, t.variants[1], &.{m.nil})) return invalid;
-                        } else if (std.mem.eql(u8, op, "neg")) {
+                        if (std.mem.eql(u8, op, "neg")) {
                             if (ty != m.float) return invalid;
                             try c.args(x.args, &.{m.float});
                         } else {

@@ -79,7 +79,7 @@ fn builtins() -> Result(syntax.Module, String) {
   use data <- result.try(builtins())
   let dir = directory(root)
   use output <- result.try(load_io(dir))
-  let names = ["actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "dict", "dynamic", "dynamic/decode",
+  let names = ["actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "decimal", "dict", "dynamic", "dynamic/decode",
     "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "supervisor", "task", "unicode", "uri", "writer"]
   // The editor indexes the whole library before it opens any project.
   // CLI builds defer parsing at module granularity (compare Cariappa,

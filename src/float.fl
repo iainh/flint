@@ -13,7 +13,11 @@
 //// assert float.clamp(12.0, min: 0.0, max: 10.0) == 10.0
 //// ```
 
+import flint/bit_array
+import flint/bytes
+import flint/decimal
 import flint/order
+import flint/string
 
 /// Parses a decimal floating-point string into a `Float`.
 ///
@@ -27,7 +31,7 @@ import flint/order
 /// assert float.parse("-0.5") == Ok(-0.5)
 /// assert float.parse("abc") == Error(Nil)
 /// ```
-@no_suspend pub fn parse(text: String) -> Result(Float, Nil) {}
+@no_suspend pub fn parse(text: String) -> Result(Float, Nil) { decimal.parse(text, False) }
 
 /// Formats `value` as a decimal string.
 ///
@@ -36,7 +40,7 @@ import flint/order
 ///
 /// assert float.to_string(2.5) == "2.5"
 /// ```
-@no_suspend pub fn to_string(value: Float) -> String {}
+@no_suspend pub fn to_string(value: Float) -> String { decimal.format(value, False) }
 
 /// Generates a uniformly distributed random `Float` in `[0.0, 1.0)` using
 /// the OS random source.
@@ -393,4 +397,26 @@ import flint/order
 /// assert float.literal_bits("1.0") == Ok(4607182418800017408)
 /// assert float.literal_bits("bad") == Error(Nil)
 /// ```
-@no_suspend pub fn literal_bits(text: String) -> Result(Int, Nil) {}
+@no_suspend pub fn literal_bits(text: String) -> Result(Int, Nil) {
+  let plain = case string.find(text, "_") { Error(_) -> Ok(text) Ok(i) -> separated(text, bytes.from_string(text), i) }
+  case plain {
+    Ok(digits) -> case decimal.parse(digits, True) { Ok(x) -> Ok(bit_array.float_to_bits(x)) Error(_) -> Error(Nil) }
+    Error(_) -> Error(Nil)
+  }
+}
+
+// The literal without its separators. Each must come before a digit, and
+// after a digit, the point, the exponent's e or its minus sign.
+@no_suspend fn separated(text: String, data: bytes.Bytes, i: Int) -> Result(String, Nil) {
+  case bytes.get_or(data, i, 0) {
+    0 -> Ok(string.replace(text, each: "_", with: ""))
+    95 -> {
+      let next = bytes.get_or(data, i + 1, 0)
+      case bytes.get_or(data, i - 1, 0) {
+        b if next >= 48 && next <= 57 && { b >= 48 && b <= 57 || b == 46 || b == 101 || b == 45 } -> separated(text, data, i + 1)
+        _ -> Error(Nil)
+      }
+    }
+    _ -> separated(text, data, i + 1)
+  }
+}

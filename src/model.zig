@@ -33,7 +33,7 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 }
 
 // Only io has no source module. Keep this list in sync with library.fl.
-pub const embedded_modules = .{ "actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "supervisor", "task", "unicode", "uri", "writer" };
+pub const embedded_modules = .{ "actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "decimal", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "supervisor", "task", "unicode", "uri", "writer" };
 
 pub fn actorPrimitive(path: Str, name: Str) bool {
     return std.mem.eql(u8, path, "<flint/actor>") and (nativePrimitive(name) or std.mem.eql(u8, name, "actor_launch") or std.mem.eql(u8, name, "actor_offer") or

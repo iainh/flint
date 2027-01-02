@@ -2,6 +2,7 @@ import flint/float
 import flint/int
 import flint/list
 import flint/order
+import flint/result
 
 pub fn main() -> Nil {
   assert int.parse("+123") == Ok(123)
@@ -69,6 +70,23 @@ pub fn main() -> Nil {
   assert float.to_string(0.1) == "0.1"
   assert float.to_string(1.0e-7) == "1.0e-7"
   assert float.parse(float.to_string(1.2345678901234567)) == Ok(1.2345678901234567)
+  // Ties and their neighbours, both ends of the range and discarded digits.
+  // The expected text comes from Python's repr, which also gives the
+  // shortest decimal that reads back as the same number.
+  assert list.map([
+    "9007199254740993.0", "9007199254740993.00000000000000000001", "9007199254740995.0", "1.00000000000000011102230246251565",
+    "2.4703282292062327e-324", "2.4703282292062328e-324", "2.2250738585072011e-308", "1.7976931348623158e308", "0.00000000000000000000000012345678901234567890123e5",
+    "123456789012345678901234567890.0e-10", "8.5e-292", "6.5e299", "5.0e-999999999999999999999",
+  ], fn(s) { result.map(float.parse(s), float.to_string) }) == [
+    Ok("9007199254740992.0"), Ok("9007199254740994.0"), Ok("9007199254740996.0"), Ok("1.0"),
+    Ok("0.0"), Ok("5.0e-324"), Ok("2.225073858507201e-308"), Ok("1.7976931348623157e308"), Ok("1.2345678901234569e-20"),
+    Ok("12345678901234567000.0"), Ok("8.5e-292"), Ok("6.5e299"), Ok("0.0"),
+  ]
+  assert float.parse("1.7976931348623159e308") == Error(Nil) && float.parse("1.0e99999999999999999999") == Error(Nil)
+  assert list.map([9007199254740993.0, 1.0e21, 123456789012345680000.0, 0.000001, 0.00000123, 5.0e-324, 9.5367431640625e-7, 2.0e-5], float.to_string)
+    == ["9007199254740992.0", "1.0e21", "123456789012345680000.0", "0.000001", "0.00000123", "5.0e-324", "9.5367431640625e-7", "0.00002"]
+  assert float.literal_bits("1_0.2_5e1_0") == float.literal_bits("102500000000.0")
+  assert list.all(["1__0.0", "1_.0", "1.0_", "1.0e_1"], fn(s) { float.literal_bits(s) == Error(Nil) })
   assert float.clamp(2.0, min: 1.0, max: -1.0) == 1.0
   assert float.compare(2.0, with: 1.0) == order.Gt
   assert float.loosely_compare(1.0, with: 1.5, tolerating: 0.5) == order.Eq

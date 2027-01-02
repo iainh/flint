@@ -482,8 +482,8 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 @no_suspend fn int_at(input: BitArray, offset: Int, width: Int, flags: Int) -> Int {}
 
 // The bits of an IEEE 754 binary64 number.
-@no_suspend fn float_to_bits(x: Float) -> Int {}
-@no_suspend fn float_from_bits(x: Int) -> Float {}
+@internal @no_suspend pub fn float_to_bits(x: Float) -> Int {}
+@internal @no_suspend pub fn float_from_bits(x: Int) -> Float {}
 
 @no_suspend fn tail_at(input: BitArray, offset: Int) -> BitArray { part(input, offset, bit_size(input) - offset) }
 
