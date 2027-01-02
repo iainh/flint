@@ -548,9 +548,10 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 @internal @no_suspend pub fn fields(bits: BitArray) -> #(bytes.Bytes, Int, Int) { let RawBits(data, start, n) = bits #(data, start, n) }
 
 // Append the low n bits of value, 1 to 64 of them, or every bit of value. Both
-// append in place while nobody else owns the bytes.
+// append in place while nobody else owns the bytes. The result of join starts
+// at the first bit of its bytes, unlike append, which can return a view.
 @no_suspend fn push_low(acc: BitArray, value: Int, n: Int) -> BitArray {}
-@no_suspend fn join(acc: BitArray, value: BitArray) -> BitArray {}
+@internal @no_suspend pub fn join(acc: BitArray, value: BitArray) -> BitArray {}
 
 // A view of length bits. Callers must check that they exist.
 @no_suspend fn part(input: BitArray, offset: Int, length: Int) -> BitArray {

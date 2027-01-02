@@ -2038,7 +2038,9 @@ pub fn main() { Nil }''')
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):
                 self.build(compiler, project, 'probe', [(b'', 0, b'', b'onetwo\n')])
-        self.assertEqual(self.invoke(project, FLINT, 'interpret').stderr, b'onetwo\n')
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.assertEqual(self.invoke(project, compiler, 'interpret').stderr, b'onetwo\n')
         self.invoke(project, FLINT, 'build', '--release')
         self.assertEqual(self.invoke(project, project / 'build/probe').stderr, b'onetwo\n')
 

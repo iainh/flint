@@ -468,7 +468,7 @@ fn word(op: String, xs: List(Value)) -> Result(Value, Failure) {
 fn bits(op: String, xs: List(Value)) -> Result(Value, Failure) {
   case op, xs {
     "push_low", [Bits(b), I(value), I(n)] -> Ok(Bits(<<b:bits, value:size(n)>>))
-    "join", [Bits(b), Bits(value)] -> Ok(Bits(bit_array.append(b, value)))
+    "join", [Bits(b), Bits(value)] -> Ok(Bits(bit_array.join(b, value)))
     "float_to_bits", [F(x)] -> case <<x:float>> { <<n:64-signed>> -> Ok(I(n)) _ -> Error(Unsupported) }
     // A Float seen as a word is still a Float here.
     "float_from_bits", [F(x)] -> Ok(F(x))
