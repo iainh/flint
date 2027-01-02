@@ -151,48 +151,20 @@ int main(void) {
     Word text = RAW("A\0\xc2\xa2\xe2\x82\xac\xf4\x8f\xbf\xbf");
     Word bytes = fl_bytes_from_string(fl_copy(text));
     assert(fl_bytes_length(fl_copy(bytes)) == 11);
-    assert(fl_str_eq(ok(fl_bytes_to_string(fl_copy(bytes))), text));
+    assert(fl_bytes_valid_borrow(bytes) && fl_str_eq(fl_bytes_text(fl_copy(bytes)), text));
     assert(fl_bytes_get_or(fl_copy(bytes), INT64_MIN, -1) == -1);
-    assert(fl_bytes_get_or(fl_copy(bytes), 11, -1) == -1);
-    error_nil(fl_bytes_slice(fl_copy(bytes), -1, 0));
-    error_nil(fl_bytes_slice(fl_copy(bytes), 0, -1));
-    error_nil(fl_bytes_slice(fl_copy(bytes), 12, 0));
-    error_nil(fl_bytes_slice(fl_copy(bytes), 1, INT64_MAX));
-    assert(fl_bytes_length(ok(fl_bytes_slice(fl_copy(bytes), 11, 0))) == 0);
-    assert(fl_str_eq(ok(fl_bytes_slice(fl_copy(bytes), 1, 3)), RAW("\0\xc2\xa2")));
-    assert(fl_str_eq(fl_bytes_slice_utf8_or_empty(RAW("\xff\0\xc2\xa2\xff"), 1, 3), RAW("\0\xc2\xa2")));
-    assert(fl_str_eq(fl_bytes_slice_utf8_or_empty(fl_copy(bytes), 7, 4), RAW("\xf4\x8f\xbf\xbf")));
-    Word ranges[][2] = {{-1, 1}, {0, -1}, {11, 0}, {INT64_MAX, 1}, {1, INT64_MAX}, {7, 3}, {8, 3}};
-    for (size_t i = 0; i < sizeof ranges / sizeof ranges[0]; i++) {
-        Word result = fl_bytes_slice_utf8_or_empty(fl_copy(bytes), ranges[i][0], ranges[i][1]);
-        assert(fl_str_eq(result, RAW("")));
-    }
-    Word split = ok(fl_bytes_slice(bytes, 8, 3));
-    assert(fl_bytes_get_or(fl_copy(split), 2, -1) == 0xbf);
-    error_nil(fl_bytes_to_string(split));
+    assert(fl_bytes_get_or(bytes, 11, -1) == -1);
 
     // RFC 3629 §4: overlongs, surrogate, out of range, bad tail and truncation.
     Word bad[] = {RAW("\xc0\x80"), RAW("\xe0\x9f\xbf"), RAW("\xf0\x8f\xbf\xbf"),
                   RAW("\xed\xa0\x80"), RAW("\xf4\x90\x80\x80"), RAW("\xff"),
-                  RAW("\xe2\x82!"), RAW("\xf0\x90\x80")};
-    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
-        assert(fl_str_eq(fl_bytes_slice_utf8_or_empty(fl_copy(bad[i]), 0, fl_length(bad[i])), RAW("")));
-        error_nil(fl_bytes_to_string(bad[i]));
-    }
-    error_nil(fl_bytes_to_string(RAW("\0\xff")));
+                  RAW("\xe2\x82!"), RAW("\xf0\x90\x80"), RAW("\0\xff")};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) assert(!fl_bytes_valid(bad[i]));
 
-    Word list = fl_make(0, 0, 0, NULL);
-    Word empty = ok(fl_bytes_from_list(fl_copy(list)));
-    assert(fl_bytes_get_or(fl_copy(empty), 0, 42) == 42);
-    assert(fl_str_eq(ok(fl_bytes_to_string(empty)), RAW("")));
-    for (Word i = 255; i >= 0; i--) list = fl_make(1, 2, 2, (Word[]){i, list});
+    char all[256];
+    for (int i = 0; i < 256; i++) all[i] = (char)i;
+    bytes = fl_literal(all, sizeof all);
     Word outside[] = {INT64_MIN, -1, 256, INT64_MAX};
-    for (size_t i = 0; i < sizeof outside / sizeof outside[0]; i++) {
-        Word tail = fl_make(1, 2, 2, (Word[]){outside[i], fl_copy(list)});
-        error_nil(fl_bytes_from_list(fl_make(1, 2, 2, (Word[]){42, tail})));
-    }
-    bytes = ok(fl_bytes_from_list(list));
-    assert(fl_bytes_length(fl_copy(bytes)) == 256);
     for (size_t i = 0; i < sizeof outside / sizeof outside[0]; i++) {
         Word start = outside[i];
         assert(fl_bytes_skip_ascii_line(fl_copy(bytes), start) == start);

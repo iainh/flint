@@ -287,6 +287,10 @@ fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
     let done = fn(next, before) { Owned(core.Expr(at, t, next), before) }
     case node {
       core.Local(name) -> use_name(e, name, live, live)
+      // <<acc:bits, ...>> starts from acc, not from a copy of it.
+      core.Direct("flint/bit_array.push_bits", [
+        core.Expr(_, _, core.Direct("flint/bit_array.empty", [])), x, core.Expr(_, _, core.Number(-1)), core.Expr(_, _, core.Number(1)),
+      ]) -> expr(x, live)
       // fold.match_array saves the index before either read. No other
       // operand can consume the owner between this use and the call.
       core.Direct("array_get_tag$" as name, [core.Expr(_, _, core.Local(id)) as a, i])
@@ -304,7 +308,9 @@ fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
       core.Direct(name, args) -> case operands(args, live) { Owned(xs, before) -> {
         let inputs = case name, xs {
           "dict_get$", [d, key, layout] -> [borrow(d, live), key, layout]
-          "flint/bytes.get_or", [a, ..rest] | "flint/bytes.skip_ascii_line", [a, ..rest] | "flint/string.cut", [a, ..rest] -> [borrow(a, live), ..rest]
+          "flint/bytes.get_or", [a, ..rest] | "flint/bytes.skip_ascii_line", [a, ..rest] | "flint/string.cut", [a, ..rest]
+          | "flint/bytes.cut", [a, ..rest] | "flint/bytes.valid", [a, ..rest]
+          | "flint/bit_array.bit_size", [a, ..rest] | "flint/bit_array.int_at", [a, ..rest] -> [borrow(a, live), ..rest]
           "flint/string.find_from", [a, b, ..rest] | "flint/string.order", [a, b, ..rest] -> [borrow(a, live), borrow(b, live), ..rest]
           _, _ -> xs
         }

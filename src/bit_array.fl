@@ -98,7 +98,12 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.to_string(<<104, 105>>) == Ok("hi")
 /// assert bit_array.to_string(<<192, 128>>) == Error(Nil)
 /// ```
-@no_suspend pub fn to_string(bits: BitArray) -> Result(String, Nil) {}
+@no_suspend pub fn to_string(bits: BitArray) -> Result(String, Nil) {
+  case bit_size(bits) % 8 { 0 -> bytes.to_string(octets(bits)) _ -> Error(Nil) }
+}
+
+// The bytes of a whole number of them, copied only for a view.
+@internal @no_suspend pub fn octets(bits: BitArray) -> bytes.Bytes {}
 
 /// Concatenates a list of `BitArray` values into a single `BitArray` in order,
 /// preserving bit lengths without inserting byte padding between elements.
@@ -109,7 +114,7 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.concat([<<1>>, <<2, 3>>]) == <<1, 2, 3>>
 /// assert bit_array.concat([<<1:4>>, <<2:4>>]) == <<18>>
 /// ```
-@no_suspend pub fn concat(items: List(BitArray)) -> BitArray {}
+@no_suspend pub fn concat(items: List(BitArray)) -> BitArray { list.fold(items, <<>>, append) }
 
 /// Formats `input` as a Flint bit-array literal string (for example
 /// `"<<1, 2>>"` or `"<<1:size(3)>>"`).
@@ -121,17 +126,17 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.inspect(<<>>) == "<<>>"
 /// ```
 @no_suspend pub fn inspect(input: BitArray) -> String {
-  writer.finish(octets(writer.write(writer.new(), "<<"), input, 0, bit_size(input)))
+  writer.finish(elements(writer.write(writer.new(), "<<"), input, 0, bit_size(input)))
 }
 
-@no_suspend fn octets(out: writer.Writer, input: BitArray, i: Int, size: Int) -> writer.Writer {
+@no_suspend fn elements(out: writer.Writer, input: BitArray, i: Int, size: Int) -> writer.Writer {
   case size - i {
     0 -> writer.write(out, ">>")
     left -> {
       let width = int.min(left, 8)
       let separated = case i { 0 -> out _ -> writer.write(out, ", ") }
       let value = writer.write(separated, int.to_string(int_at(input, i, width, 1)))
-      octets(case width { 8 -> value _ -> writer.write(value, ":size(" <> int.to_string(width) <> ")") }, input, i + width, size)
+      elements(case width { 8 -> value _ -> writer.write(value, ":size(" <> int.to_string(width) <> ")") }, input, i + width, size)
     }
   }
 }
@@ -144,7 +149,17 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.starts_with(<<1, 2, 3>>, <<1, 2>>) == True
 /// assert bit_array.starts_with(<<1, 2, 3>>, <<2>>) == False
 /// ```
-@no_suspend pub fn starts_with(bits: BitArray, prefix: BitArray) -> Bool {}
+@no_suspend pub fn starts_with(bits: BitArray, prefix: BitArray) -> Bool {
+  let size = bit_size(prefix)
+  size <= bit_size(bits) && agree(bits, prefix, 0, size)
+}
+
+@no_suspend fn agree(a: BitArray, b: BitArray, i: Int, size: Int) -> Bool {
+  case int.min(size - i, 64) {
+    0 -> True
+    n -> int_at(a, i, n, 1) == int_at(b, i, n, 1) && agree(a, b, i + n, size)
+  }
+}
 
 /// Validates `value` as a Unicode scalar value (`0` through `0x10FFFF`,
 /// excluding UTF-16 surrogates `0xD800`–`0xDFFF`).
@@ -313,7 +328,7 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.base16_decode("abc") == Error(Nil)
 /// ```
 @no_suspend pub fn base16_decode(input: String) -> Result(BitArray, Nil) {
-  decode16(from_string(input), [])
+  decode16(bytes.from_string(input), 0, <<>>)
 }
 
 @no_suspend fn hex_digit(c: Int) -> Int {
@@ -325,20 +340,13 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
   }
 }
 
-// Collect small chunks and flatten once. Appending every decoded byte to
-// an immutable BitArray would repeatedly copy the entire output prefix.
-@no_suspend fn decode16(input: BitArray, chunks: List(BitArray)) -> Result(BitArray, Nil) {
-  case input {
-    <<>> -> Ok(concat(list.reverse(chunks)))
-    <<a, b, rest:bytes>> -> {
-      let high = hex_digit(a)
-      let low = hex_digit(b)
-      case high < 0 || low < 0 {
-        True -> Error(Nil)
-        False -> decode16(rest, [<<high:4, low:4>>, ..chunks])
-      }
+@no_suspend fn decode16(data: bytes.Bytes, i: Int, acc: BitArray) -> Result(BitArray, Nil) {
+  case bytes.get_or(data, i, -1) {
+    -1 -> Ok(acc)
+    c -> case hex_digit(c), hex_digit(bytes.get_or(data, i + 1, -1)) {
+      high, low if high >= 0 && low >= 0 -> decode16(data, i + 2, <<acc:bits, { high * 16 + low }>>)
+      _, _ -> Error(Nil)
     }
-    _ -> Error(Nil)
   }
 }
 
@@ -355,7 +363,7 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.base64_decode("!!!") == Error(Nil)
 /// ```
 @no_suspend pub fn base64_decode(encoded: String) -> Result(BitArray, Nil) {
-  decode64(from_string(encoded), False)
+  decode64(bytes.from_string(encoded), False)
 }
 
 /// Decodes a URL-safe base64 string (accepting `-`, `_`, and standard `+`,
@@ -370,7 +378,7 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.base64_url_decode("-_8=") == Ok(<<251, 255>>)
 /// ```
 @no_suspend pub fn base64_url_decode(encoded: String) -> Result(BitArray, Nil) {
-  decode64(from_string(encoded), True)
+  decode64(bytes.from_string(encoded), True)
 }
 
 // URL decoding accepts the standard alphabet too, just as replacing '-'
@@ -390,41 +398,39 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 
 // Gleam restores missing '=' signs using the original byte count, before
 // the decoder ignores ASCII whitespace. Count them without copying input.
-@no_suspend fn decode64(input: BitArray, url: Bool) -> Result(BitArray, Nil) {
-  let missing = (4 - byte_size(input) % 4) % 4
-  read64(input, url, 0, 0, missing, [])
+@no_suspend fn decode64(data: bytes.Bytes, url: Bool) -> Result(BitArray, Nil) {
+  let missing = (4 - bytes.length(data) % 4) % 4
+  read64(data, 0, url, 0, 0, missing, <<>>)
 }
 
-// Pack four digits at a time. The first explicit '=' ends the data; only
-// whitespace and more padding are legal after it. A two- or three-digit
-// tail discards the low four or two bits that don't form a whole byte.
+// Append eight digits, which make six bytes, at a time. The first explicit
+// '=' ends the data; only whitespace and more padding are legal after it. A
+// group of two or three digits at the end discards the low four or two bits
+// that don't form a whole byte.
 @no_suspend fn read64(
-  input: BitArray, url: Bool, count: Int, value: Int, missing: Int, chunks: List(BitArray),
+  data: bytes.Bytes, i: Int, url: Bool, count: Int, value: Int, missing: Int, acc: BitArray,
 ) -> Result(BitArray, Nil) {
-  case input {
-    <<c, rest:bytes>> if c == 32 || c == 9 || c == 10 || c == 13 ->
-      read64(rest, url, count, value, missing, chunks)
-    <<c, rest:bytes>> if c != 61 -> {
-      case digit64(c, url) {
-        -1 -> Error(Nil)
-        digit if count == 3 -> read64(rest, url, 0, 0, missing, [<<value:18, digit:6>>, ..chunks])
-        digit -> read64(rest, url, count + 1, value * 64 + digit, missing, chunks)
-      }
-    }
-    _ -> case count, padding_count(input, missing) {
-      0, 0 -> Ok(concat(list.reverse(chunks)))
-      2, 2 -> Ok(concat(list.reverse([<<(value / 16)>>, ..chunks])))
-      3, 1 -> Ok(concat(list.reverse([<<(value / 4):16>>, ..chunks])))
+  case bytes.get_or(data, i, -1) {
+    32 | 9 | 10 | 13 -> read64(data, i + 1, url, count, value, missing, acc)
+    -1 | 61 -> case count % 4, padding_count(data, i, missing) {
+      0, 0 -> Ok(<<acc:bits, value:size(count * 6)>>)
+      2, 2 -> Ok(<<acc:bits, { value / 16 }:size(count * 6 - 4)>>)
+      3, 1 -> Ok(<<acc:bits, { value / 4 }:size(count * 6 - 2)>>)
       _, _ -> Error(Nil)
+    }
+    c -> case digit64(c, url) {
+      -1 -> Error(Nil)
+      digit if count == 7 -> read64(data, i + 1, url, 0, 0, missing, <<acc:bits, { value * 64 + digit }:48>>)
+      digit -> read64(data, i + 1, url, count + 1, value * 64 + digit, missing, acc)
     }
   }
 }
 
-@no_suspend fn padding_count(input: BitArray, count: Int) -> Int {
-  case input {
-    <<>> -> count
-    <<61, rest:bytes>> -> padding_count(rest, count + 1)
-    <<c, rest:bytes>> if c == 32 || c == 9 || c == 10 || c == 13 -> padding_count(rest, count)
+@no_suspend fn padding_count(data: bytes.Bytes, i: Int, count: Int) -> Int {
+  case bytes.get_or(data, i, -1) {
+    -1 -> count
+    61 -> padding_count(data, i + 1, count + 1)
+    32 | 9 | 10 | 13 -> padding_count(data, i + 1, count)
     _ -> -1
   }
 }

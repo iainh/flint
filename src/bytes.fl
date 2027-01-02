@@ -12,6 +12,7 @@
 //// assert bytes.to_string(data) == Ok("Aé")
 //// ```
 
+import flint/bit_array
 import flint/unicode
 
 /// An immutable buffer of raw octets (0 through 255).
@@ -87,7 +88,15 @@ pub fn from_string(text: String) -> Bytes {}
 /// assert bytes.to_string(bad) == Error(Nil)
 /// ```
 @no_suspend
-pub fn to_string(bytes: Bytes) -> Result(String, Nil) {}
+pub fn to_string(bytes: Bytes) -> Result(String, Nil) {
+  case valid(bytes) { True -> Ok(text(bytes)) False -> Error(Nil) }
+}
+
+// Whether the bytes are well-formed UTF-8 (RFC 3629 §4).
+@no_suspend fn valid(bytes: Bytes) -> Bool {}
+
+// The same bytes as a String. Callers must know that they are valid.
+@no_suspend fn text(bytes: Bytes) -> String {}
 
 /// Returns the number of bytes in `bytes`.
 ///
@@ -194,7 +203,7 @@ pub fn skip_spaces(bytes: Bytes, start: Int) -> Int {
   case get_or(bytes, start, -1) { 32 -> skip_spaces(bytes, start + 1) _ -> start }
 }
 
-/// Returns a slice of `length` bytes starting at `start`, or `Error(Nil)` if
+/// Returns a slice of `count` bytes starting at `start`, or `Error(Nil)` if
 /// the range is negative or extends past the end of `bytes`.
 ///
 /// A slice can split a multi-byte UTF-8 sequence. An empty slice at
@@ -215,7 +224,16 @@ pub fn skip_spaces(bytes: Bytes, start: Int) -> Int {
 /// assert bytes.slice(data, 5, 2) == Error(Nil)
 /// ```
 @no_suspend
-pub fn slice(bytes: Bytes, start: Int, length: Int) -> Result(Bytes, Nil) {}
+pub fn slice(bytes: Bytes, start: Int, count: Int) -> Result(Bytes, Nil) {
+  let size = length(bytes)
+  case start >= 0 && start <= size && count >= 0 && count <= size - start {
+    True -> Ok(cut(bytes, start, count))
+    False -> Error(Nil)
+  }
+}
+
+// Copies bytes that the caller knows to be in range.
+@no_suspend fn cut(bytes: Bytes, start: Int, length: Int) -> Bytes {}
 
 /// Decodes one UTF-8 scalar starting at byte `offset`, without validating
 /// surrounding bytes.
@@ -260,4 +278,17 @@ pub fn decode(bytes: Bytes, offset: Int) -> Result(Rune, Nil) {
 /// assert bytes.from_list([-1]) == Error(Nil)
 /// ```
 @no_suspend
-pub fn from_list(items: List(Int)) -> Result(Bytes, Nil) {}
+pub fn from_list(items: List(Int)) -> Result(Bytes, Nil) { collect(items, <<>>, 0, 0) }
+
+// Append seven bytes at a time, since packed must stay positive.
+@no_suspend
+fn collect(items: List(Int), acc: bit_array.BitArray, packed: Int, used: Int) -> Result(Bytes, Nil) {
+  case items {
+    [] -> Ok(bit_array.octets(<<acc:bits, packed:size(used)>>))
+    [byte, ..rest] if byte >= 0 && byte <= 255 -> case used {
+      48 -> collect(rest, <<acc:bits, { packed * 256 + byte }:56>>, 0, 0)
+      _ -> collect(rest, acc, packed * 256 + byte, used + 8)
+    }
+    _ -> Error(Nil)
+  }
+}

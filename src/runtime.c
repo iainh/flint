@@ -592,6 +592,12 @@ int fl_buffer_reuse(FlBuffer *buffer, Word text, uint64_t capacity) {
     if (atomic_load_explicit(&s->header.refs, memory_order_acquire) == 1) {
         buffer->storage = s;
         buffer->len = len;
+        // The allocation is more than half of its rounded size.
+        if (sizeof(String) + capacity <= UINT64_C(1) << (s->header.size_log2 - 1)) {
+            buffer->data = s->bytes;
+            buffer->cap = capacity;
+            return 1;
+        }
         return fl_buffer_grow(buffer, capacity);
     }
     int grown = fl_buffer_grow(buffer, capacity);
@@ -601,6 +607,11 @@ int fl_buffer_reuse(FlBuffer *buffer, Word text, uint64_t capacity) {
     }
     fl_drop(text);
     return grown;
+}
+
+Word *fl_exclusive_fields(Word box) {
+    Box *b = (Box *)box;
+    return atomic_load_explicit(&b->header.refs, memory_order_acquire) == 1 ? b->fields : NULL;
 }
 
 Word fl_buffer_finish(FlBuffer *buffer) {
@@ -1332,8 +1343,22 @@ static Word structural(Word a, Word b, Word schema, const char *layout, int hash
     return hashing ? (Word)hash : equal;
 }
 
+// Skip the traversal stack when there is nothing to traverse.
+static int key_equal(Word key, Word item, Word schema) {
+    switch (*fl_bytes(schema)) {
+    case 'S': case 'Y': return fl_str_eq_borrow(key, item);
+    case 'G': return fl_float_eq(key, item);
+    case 'I': case 'B': case 'N': return key == item;
+    case 'Q': {
+        FlBits left = fl_bits(key), right = fl_bits(item);
+        return left.len == right.len && fl_bits_prefix(left, right);
+    }
+    default: return structural(key, item, schema, fl_bytes(schema), 0);
+    }
+}
+
 Word fl_equal(Word a, Word b, Word schema) {
-    Word equal = structural(a, b, schema, fl_bytes(schema), 0);
+    Word equal = key_equal(a, b, schema);
     fl_drop(a);
     fl_drop(b);
     fl_drop(schema);
@@ -1358,15 +1383,6 @@ Word fl_hash(Word item, Word schema) {
     }
     fl_drop(schema);
     return hash;
-}
-
-static int key_equal(Word key, Word item, Word schema) {
-    switch (*fl_bytes(schema)) {
-    case 'S': case 'Y': return fl_str_eq_borrow(key, item);
-    case 'G': return fl_float_eq(key, item);
-    case 'I': case 'B': case 'N': return key == item;
-    default: return structural(key, item, schema, fl_bytes(schema), 0);
-    }
 }
 
 // CHAMP lookup (Steindorfer & Vinju, doi:10.1145/2814270.2814312) with

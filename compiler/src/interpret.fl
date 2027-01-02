@@ -323,15 +323,12 @@ fn strings(op: String, xs: List(Value)) -> Result(Value, Failure) {
 fn buffers(op: String, xs: List(Value)) -> Result(Value, Failure) {
   case op, xs {
     "from_string", [S(s)] -> Ok(Buffer(bytes.from_string(s)))
-    "from_list", [items] -> {
-      let ns = list.map(unpack(items, []), fn(x) { case x { I(n) -> n _ -> -1 } })
-      Ok(wrapped(bytes.from_list(ns), Buffer))
-    }
-    "to_string", [Buffer(b)] -> Ok(wrapped(bytes.to_string(b), S))
+    "valid", [Buffer(b)] -> Ok(boolean(result.is_ok(bytes.to_string(b))))
+    "text", [Buffer(b)] -> Ok(S(result.unwrap(bytes.to_string(b), "")))
     "length", [Buffer(b)] -> Ok(I(bytes.length(b)))
     "get_or", [Buffer(b), I(i), I(n)] -> Ok(I(bytes.get_or(b, i, n)))
     "skip_ascii_line", [Buffer(b), I(i)] -> Ok(I(bytes.skip_ascii_line(b, i)))
-    "slice", [Buffer(b), I(i), I(n)] -> Ok(wrapped(bytes.slice(b, i, n), Buffer))
+    "cut", [Buffer(b), I(i), I(n)] -> result.map(result.replace_error(bytes.slice(b, i, n), Unsupported), Buffer)
     _, _ -> Error(Unsupported)
   }
 }
@@ -511,14 +508,16 @@ fn width(size: Int, flags: Int) -> Int {
   case size < 0 || size > 9223372036854775807 / unit { True -> -1 False -> size * unit }
 }
 
+fn octets(b: bit_array.BitArray, acc: List(Int)) -> List(Int) {
+  case b { <<x, rest:bits>> -> octets(rest, [x, ..acc]) _ -> list.reverse(acc) }
+}
+
 fn bits(op: String, xs: List(Value)) -> Result(Value, Failure) {
   case op, xs {
     "empty", [] -> Ok(Bits(<<>>))
     "from_string", [S(s)] -> Ok(Bits(bit_array.from_string(s)))
-    "to_string", [Bits(b)] -> Ok(wrapped(bit_array.to_string(b), S))
+    "octets", [Bits(b)] -> result.map(result.replace_error(bytes.from_list(octets(b, [])), Unsupported), Buffer)
     "bit_size", [Bits(b)] -> Ok(I(bit_array.bit_size(b)))
-    "concat", [items] -> Ok(Bits(bit_array.concat(list.map(unpack(items, []), fn(v) { case v { Bits(b) -> b _ -> <<>> } }))))
-    "starts_with", [Bits(b), Bits(prefix)] -> Ok(boolean(bit_array.starts_with(b, prefix)))
     "push_int", [Bits(b), I(value), I(size), I(flags)] -> {
       let n = width(size, flags)
       let part = case flags / 512 % 2 { 0 -> <<value:size(n)>> _ -> <<value:size(n)-little>> }

@@ -161,10 +161,16 @@ Word fl_bytes_read_stdin_part(Word prefix, Word limit, Word line, Word wait) {
 // Both types own the same immutable, length-delimited allocation (rt.h).
 Word fl_bytes_from_string(Word text) { return text; }
 
-Word fl_bytes_to_string(Word bytes) {
-    if (!fl_valid_utf8((const unsigned char *)fl_bytes(bytes), fl_length(bytes)))
-        return invalid(bytes);
-    return ok_owned(bytes);
+Word fl_bytes_text(Word bytes) { return bytes; }
+
+Word fl_bytes_valid_borrow(Word bytes) {
+    return fl_valid_utf8((const unsigned char *)fl_bytes(bytes), fl_length(bytes));
+}
+
+Word fl_bytes_valid(Word bytes) {
+    Word valid = fl_bytes_valid_borrow(bytes);
+    fl_drop(bytes);
+    return valid;
 }
 
 Word fl_bytes_length(Word bytes) {
@@ -215,54 +221,4 @@ Word fl_bytes_skip_ascii_line(Word bytes, Word start) {
     Word end = fl_bytes_skip_ascii_line_borrow(bytes, start);
     fl_drop(bytes);
     return end;
-}
-
-static const char *slice_data(Word bytes, Word start, Word length) {
-    Word len = fl_length(bytes);
-    if (start < 0 || start > len || length < 0 || length > len - start)
-        return NULL;
-    return fl_bytes(bytes) + start;
-}
-
-Word fl_bytes_slice(Word bytes, Word start, Word length) {
-    const char *data = slice_data(bytes, start, length);
-    if (!data) return invalid(bytes);
-    Word slice = fl_literal(data, length);
-    fl_drop(bytes);
-    return ok_owned(slice);
-}
-
-Word fl_bytes_slice_utf8_or_empty(Word bytes, Word start, Word length) {
-    // Like slice followed by to_string, apply RFC 3629 §4 only to the
-    // selected bytes. Validate before copying so neither Result is needed.
-    const char *data = slice_data(bytes, start, length);
-    Word text = data && fl_valid_utf8((const unsigned char *)data, length)
-        ? fl_literal(data, length) : fl_literal("", 0);
-    fl_drop(bytes);
-    return text;
-}
-
-Word fl_bytes_from_list(Word items) {
-    unsigned char *data = NULL;
-    size_t len = 0, capacity = 0;
-    while (fl_tag(items)) {
-        Word value = fl_field(items, 0);
-        if (value < 0 || value > 255) {
-            free(data);
-            return invalid(items);
-        }
-        if (len == capacity) {
-            capacity = capacity ? capacity * 2 : 64;
-            data = realloc(data, capacity);
-            if (!data) fl_trap("runtime", 0, 0, "out of memory");
-        }
-        data[len++] = (unsigned char)value;
-        Word tail = fl_field(items, 1);
-        fl_drop(items);
-        items = tail;
-    }
-    fl_drop(items);
-    Word bytes = fl_literal((const char *)data, len);
-    free(data);
-    return ok_owned(bytes);
 }

@@ -59,6 +59,8 @@ Word fl_field(Word box, Word index);
 // Whether the box owns field index (its mask bit).
 Word fl_field_owned(Word box, Word index);
 Word fl_take_field(Word box, Word index);
+// The fields of a box that the caller alone owns, to write in place, or NULL.
+Word *fl_exclusive_fields(Word box);
 // Consume the box. The caller has read these managed fields and now owns
 // one reference for each slot in the mask.
 void fl_take_fields(Word box, uint64_t slots);
@@ -93,16 +95,16 @@ static inline unsigned fl_chunk(FlBits b, Word at, unsigned n) {
 int fl_bits_prefix(FlBits bits, FlBits prefix);
 Word fl_bit_array_empty(void);
 Word fl_bit_array_from_string(Word text);
-Word fl_bit_array_to_string(Word bits);
+Word fl_bit_array_octets(Word bits);
 Word fl_bit_array_bit_size(Word bits);
-Word fl_bit_array_concat(Word list);
-Word fl_bit_array_starts_with(Word bits, Word prefix);
+Word fl_bit_array_bit_size_borrow(Word bits);
 Word fl_bit_array_push_int(Word acc, Word value, Word size, Word flags);
 Word fl_bit_array_push_bits(Word acc, Word value, Word size, Word flags);
 Word fl_bit_array_float_to_bits(Word x);
 Word fl_bit_array_float_from_bits(Word x);
 Word fl_bit_array_part(Word bits, Word offset, Word length);
 Word fl_bit_array_int_at(Word bits, Word offset, Word width, Word flags);
+Word fl_bit_array_int_at_borrow(Word bits, Word offset, Word width, Word flags);
 // Immediate matches own the aligned string in bits 1..63. Bit 0 is the
 // Result tag (Ok = 0, Error = 1). Clear it before using or dropping the word.
 Word fl_read_line_raw(void);
@@ -112,15 +114,14 @@ Word fl_args_all(void);
 Word fl_bytes_read_stdin(Word count);
 Word fl_bytes_read_stdin_part(Word prefix, Word limit, Word line, Word wait);
 Word fl_bytes_from_string(Word text);
-Word fl_bytes_to_string(Word bytes);
+Word fl_bytes_text(Word bytes);
+Word fl_bytes_valid(Word bytes);
+Word fl_bytes_valid_borrow(Word bytes);
 Word fl_bytes_length(Word bytes);
 Word fl_bytes_get_or_borrow(Word bytes, Word index, Word fallback);
 Word fl_bytes_get_or(Word bytes, Word index, Word fallback);
 Word fl_bytes_skip_ascii_line_borrow(Word bytes, Word start);
 Word fl_bytes_skip_ascii_line(Word bytes, Word start);
-Word fl_bytes_slice(Word bytes, Word start, Word length);
-Word fl_bytes_slice_utf8_or_empty(Word bytes, Word start, Word length);
-Word fl_bytes_from_list(Word items);
 Word fl_string_byte_length(Word text);
 Word fl_string_order(Word a, Word b);
 Word fl_string_order_borrow(Word a, Word b);

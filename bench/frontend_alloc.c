@@ -56,8 +56,7 @@ WRAP(fl_literal, (const char *s, Word n), (s, n))
 WRAP(fl_make, (Word tag, Word n, uint64_t mask, const Word *fields), (tag, n, mask, fields))
 WRAP(fl_bytes_get_or, (Word b, Word i, Word fallback), (b, i, fallback))
 WRAP(fl_bytes_get_or_borrow, (Word b, Word i, Word fallback), (b, i, fallback))
-WRAP(fl_bytes_slice, (Word b, Word i, Word n), (b, i, n))
-WRAP(fl_bytes_slice_utf8_or_empty, (Word b, Word i, Word n), (b, i, n))
+WRAP(fl_string_cut_borrow, (Word b, Word i, Word n), (b, i, n))
 WRAP(fl_field_borrow, (Word box, Word i), (box, i))
 WRAP(fl_str_eq_borrow, (Word a, Word b), (a, b))
 WRAP(fl_copy, (Word owner), (owner))
@@ -89,8 +88,7 @@ Word __wrap_fl_entry(void) {
     REPORT(fl_make);
     REPORT(fl_bytes_get_or);
     REPORT(fl_bytes_get_or_borrow);
-    REPORT(fl_bytes_slice);
-    REPORT(fl_bytes_slice_utf8_or_empty);
+    REPORT(fl_string_cut_borrow);
     REPORT(fl_field_borrow);
     REPORT(fl_str_eq_borrow);
     REPORT(fl_copy);

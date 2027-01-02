@@ -113,6 +113,8 @@ For decimal parsing, specialize the ordinary `base_parse(text, 10)` call so the 
 
 **Segment policy is done in 0.24.** [bit_array.fl](../src/bit_array.fl) now computes widths and slices, converts the smaller float formats and encodes and decodes UTF-8, UTF-16 and UTF-32. C keeps four jobs: storage, unaligned copies, appends and reads of up to 64 bits. That removed 211 of 450 lines. A program that reads and writes every 16-bit float, 2 million binary64 numbers, every codepoint and 442,368 malformed sequences printed the same checksums and took 8% longer.
 
+**Slices, lists and codecs follow.** `bytes.slice`, `to_string` and `from_list` are ordinary Flint, as are `concat`, `to_string` and `starts_with` for bit arrays. `flint` no longer recognizes a slice followed by `to_string`: returning the `Result` in registers does the same for every caller. An append reuses an accumulator's view as well as its bytes, and reading bits borrows them. 20,000 random inputs gave the same results as the C. On 280 KB of text, decoding base64 takes 2–3 ms instead of 130–180 ms and base16 7–14 ms instead of 105–135 ms, mostly because neither builds a view per digit. Joining 300,000 one-byte arrays is slower, at 11–14 ms instead of 7–9 ms in `flint`.
+
 **Optimize `<<out:bits, ...>>` first.** The accumulator is already a valid immutable result after every append. Returning it finishes the build. Keeping it creates a snapshot. No public `Builder`, `freeze`, mutable slice or new syntax is needed for sequential encoding.
 
 ### What to borrow from other builders
@@ -188,7 +190,7 @@ Keep this optimization local. A private accumulator can stay unboxed across a pr
 
 ### Decide with a decoder and a branching workload
 
-Use [base16 decoding](../src/bit_array.fl) as the first existing consumer. Compare its reversed list of chunks and final `concat` with `<<out:bits, high:4, low:4>>` in the recursive call. Measure input-tail views and `Result` allocations separately from output growth. For the simple append loop, doubling the output should add at most a constant number of growth calls and no per-field view allocation. Compare the full decoder on valid input and on an invalid final digit before switching.
+[Base16 and base64 decoding](../src/bit_array.fl) now append to `<<out:bits, ...>>` in the recursive call instead of reversing a list of chunks. Measure input-tail views and `Result` allocations separately from output growth. For the simple append loop, doubling the output should add at most a constant number of growth calls and no per-field view allocation.
 
 Retain every 64th prefix in a second run and compare with `BytesTree`. Test self-append, overlapping slices, a retained matched tail, a shared string owner, all seven partial-byte offsets and growth just across a capacity boundary. Check old and new contents after each branch. For UTF-8, cover scalar-width boundaries, surrogates and out-of-range values. Use distinct field values to catch reversed order. A tree pads each leaf, so compare trees only for whole-byte fragments.
 

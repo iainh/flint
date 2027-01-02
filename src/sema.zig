@@ -311,6 +311,10 @@ const Body = struct {
             if (decl.kind != .function) return b.c.d.fail(loc, "expected a function", .{});
             break :blk b.c.signatures.items[decl.kind.function];
         };
+        // <<acc:bits, ...>> starts from acc, not from a copy of it.
+        if (eq(name, m.bit_prefix ++ "push_bits") and args[0].data == .call and eq(args[0].data.call.name, m.bit_prefix ++ "empty") and
+            args[2].data == .int and args[2].data.int == -1 and args[3].data.int == 1)
+            return (try b.arguments(loc, name, args[1..2], sig.params[1..2]))[0];
         const vs = try b.arguments(loc, name, args, sig.params);
         return b.emit(loc, sig.result, .{ .call = .{ .target = sig.target, .args = vs } });
     }
@@ -428,24 +432,7 @@ const Body = struct {
                     b.values.items[v] = m.int;
                     return b.match(loc, v, x.arms, .{ .tag = v, .array = .{ .result = result, .args = args } });
                 }
-                if (x.value.data != .call or !eq(x.value.data.call.name, "bytes.slice") or
-                    !eq(b.c.moduleFor("bytes") orelse "", "flint/bytes") or !utf8OrEmpty(x.arms))
-                    return b.match(loc, v, x.arms, .{});
-
-                // Check the original arms and keep their type constraints. Only
-                // discard the two Result matches, never the argument expressions
-                // (which can themselves branch, trap or have side effects).
-                const start = b.blocks.items.len;
-                const prefix = b.insts;
-                b.insts = .empty;
-                const result = try b.match(loc, v, x.arms, .{});
-                const ty_result = b.ty(result);
-                b.params = b.blocks.items[start].params;
-                b.insts = prefix;
-                const args = b.insts.pop().?.op.call.args;
-                b.blocks.shrinkRetainingCapacity(start);
-                b.values.shrinkRetainingCapacity(v);
-                return b.emit(loc, ty_result, .{ .call = .{ .target = .{ .foreign = "fl_bytes_slice_utf8_or_empty" }, .args = args } });
+                return b.match(loc, v, x.arms, .{});
             },
         }
     }
@@ -469,29 +456,6 @@ const Body = struct {
     // Fuse only Ok(raw) -> case bytes.to_string(raw) { Ok(s) -> s ... }
     // with an empty string on both errors. A different binding or fallback
     // can expose the original buffer or distinguish the two failures.
-    fn utf8OrEmpty(outer: []const m.Arm) bool {
-        var arms = outer;
-        for (0..2) |level| {
-            if (arms.len != 2 or arms[1].body.data != .string or arms[1].body.data.string.len != 0) return false;
-            for (arms, [_]Str{ "Ok", "Error" }) |arm, name| {
-                if (arm.pattern.data != .constructor) return false;
-                const k = arm.pattern.data.constructor;
-                if (!eq(k.name, name) or k.args.len != 1 or k.args[0].data != .name) return false;
-            }
-            if (!eq(arms[1].pattern.data.constructor.args[0].data.name, "_")) return false;
-            const binding = arms[0].pattern.data.constructor.args[0].data.name;
-            if (eq(binding, "_") or isCtor(binding)) return false;
-            const body = arms[0].body.data;
-            if (level == 1) return body == .name and eq(body.name, binding);
-            if (body != .match or body.match.value.data != .call) return false;
-            const conversion = body.match.value.data.call;
-            if (!eq(conversion.name, "bytes.to_string") or conversion.args.len != 1 or
-                conversion.args[0].data != .name or !eq(conversion.args[0].data.name, binding)) return false;
-            arms = body.match.arms;
-        }
-        unreachable;
-    }
-
     // DESIGN §14: the yes edge dominates every field projection. All failed
     // tests in a nested pattern continue at the same next arm, never its body.
     fn guard(b: *Body, loc: Loc, cond: V, miss: *List(u32)) !void {
@@ -1020,7 +984,7 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // Every fl_<word>_ prefix that a runtime object or generated adapter
     // defines. The test below checks this list against the C sources.
     var runtime = false;
-    inline for (m.runtime_modules ++ .{ "string", "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "dict", "exit", "external", "field", "float", "frame", "group", "host", "inspect", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "sup", "take", "task", "to", "valid", "writer" }) |reserved| {
+    inline for (m.runtime_modules ++ .{ "string", "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "dict", "exclusive", "exit", "external", "field", "float", "frame", "group", "host", "inspect", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "sup", "take", "task", "to", "valid", "writer" }) |reserved| {
         if (eq(mod, reserved)) runtime = true;
     }
     // Reserve the leading 0 for hex paths and the first underscore for the
@@ -1343,6 +1307,8 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     try std.fmt.allocPrint(a, "fl_{s}", .{f.name[std.mem.find(u8, f.name, "champ_").?..]})
                 else if (eq(mod.path, "<flint/task>"))
                     try std.fmt.allocPrint(a, "fl_task_{s}", .{f.name})
+                else if (eq(mod.path, "<flint/bytes>") and eq(f.name, "cut"))
+                    "fl_string_cut"
                 else if (m.runtimeModule(mod.path)) |prefix|
                     try std.fmt.allocPrint(a, "fl_{s}_{s}", .{ prefix, f.name })
                 else if (eq(mod.path, "<clang>"))
