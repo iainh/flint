@@ -2446,6 +2446,51 @@ fn apply(op: String, x: Int, y: Int) -> Int { case op { ''' + arms + ''' _ -> 98
                     self.assertEqual(p.stdout, b'' if expected is None else b'%d\n' % expected)
                     self.assertEqual(p.stderr.endswith(b': integer overflow\n'), expected is None)
 
+    def test_compares_quotients(self):
+        # Release builds compare n with m / d by multiplying when the signs
+        # allow it. Check both roundings, zero and negative divisors, products
+        # that overflow, and the trap for MIN / -1.
+        low, high = -2**63, 2**63 - 1
+        values = [low, low + 1, low + 9, -3037000500, -100, -7, -3, -1, 0, 1, 2, 3, 7, 100, 3037000500, high - 1, high]
+        def quotient(m, d):
+            return 0 if d == 0 else abs(m) // abs(d) * (1 if (m < 0) == (d < 0) else -1)
+        expected = ''.join('abcdefghijklmnop'[(n >= q) + 2 * (n > q) + 4 * (n <= q) + 8 * (n < q)]
+                           for d in values for m in values if (m, d) != (low, -1)
+                           for q in [quotient(m, d)] for n in values)
+        source = '''import flint/int
+import flint/io
+import flint/list
+import flint/string
+fn bit(b: Bool, n: Int) -> Int { case b { True -> n False -> 0 } }
+fn ge(n: Int, m: Int, d: Int) -> Bool { n >= m / d }
+fn gt(n: Int, m: Int, d: Int) -> Bool { n > m / d }
+fn le(n: Int, m: Int, d: Int) -> Bool { n <= m / d }
+fn lt(n: Int, m: Int, d: Int) -> Bool { n < m / d }
+fn code(n: Int, m: Int, d: Int) -> String {
+  string.slice("abcdefghijklmnop", bit(ge(n, m, d), 1) + bit(gt(n, m, d), 2) + bit(le(n, m, d), 4) + bit(lt(n, m, d), 8), 1)
+}
+pub fn main() {
+  let assert Ok(line) = io.read_line()
+  let assert Ok(values) = list.try_map(string.split(line, " "), int.parse)
+  let low = -9223372036854775808
+  let all = {
+    use d <- list.flat_map(values)
+    use m <- list.flat_map(values)
+    case m == low && d == -1 { True -> [] False -> list.map(values, fn(n) { code(n, m, d) }) }
+  }
+  io.println(string.join(all, ""))
+  case ge(list.length(values), list.fold(values, 0, int.min), -1) { True -> io.println("no") False -> io.println("no") }
+}
+'''
+        for command in ((FLINT, 'build'), (FLINT, 'build', '--release'), (FRONT, '--build')):
+            with self.subTest(command=command):
+                project = self.project()
+                (project / 'src/main.fl').write_text(source)
+                self.invoke(project, *command)
+                p = self.invoke(project, 'build/probe', stdin=' '.join(map(str, values)).encode() + b'\n', status=70)
+                self.assertEqual(p.stdout.decode(), expected + '\n')
+                self.assertRegex(p.stderr, rb'main\.fl:6:\d+: integer overflow\n')
+
     def test_rejected(self):
         # src/contracts.zig: suspension propagates through private helpers;
         # native placement is a separate restriction even without suspension.

@@ -357,6 +357,50 @@ fn read_operand(g: Gen, s: Scope, e: core.Expr, borrow: Bool) -> Value {
   }
 }
 
+// n >= m / d is the usual test for room before n * d, for example when
+// parsing digits (SEI CERT C, INT32-C). For d > 0, truncation rounds up when
+// m <= 0 and down when m >= 0, so the test is n * d >= m, or n * d <= m for <=
+// (Warren, Hacker's Delight, 2nd ed., chapter 9). Take the product, which the
+// program often needs next. LLVM's InstCombine knows only the unsigned form
+// whose dividend is ~0. When the product overflows, the sign of n decides.
+fn quotient_test(g: Gen, s: Scope, loc: syntax.Loc, op: syntax.Op, n: String, m: String, d: String) -> Value {
+  let #(pred, side, sign) = case op {
+    syntax.Ge -> #("sge", "sle", "sgt")
+    syntax.Lt -> #("slt", "sle", "slt")
+    syntax.Le -> #("sle", "sge", "slt")
+    _ -> #("sgt", "sge", "sgt")
+  }
+  let Value(g, pair) = assign(g, join(["call {i64,i1} @llvm.smul.with.overflow.i64(i64 ", n, ", i64 ", d, ")"]))
+  let Value(g, up) = assign(g, join(["icmp sgt i64 ", d, ", 0"]))
+  let Value(g, near) = assign(g, join(["icmp ", side, " i64 ", m, ", 0"]))
+  let Value(g, exact) = assign(g, join(["and i1 ", up, ", ", near]))
+  let Value(g, fast) = fresh(g, "fast")
+  let Value(g, slow) = fresh(g, "slow")
+  let Value(g, last) = fresh(g, "last")
+  let Value(g, done) = fresh(g, "done")
+  let g = line(g, join(["br i1 ", exact, ", label %", fast, ", label %", slow, "\n", fast, ":"]))
+  let Value(g, product) = assign(g, join(["extractvalue {i64,i1} ", pair, ", 0"]))
+  let Value(g, over) = assign(g, join(["extractvalue {i64,i1} ", pair, ", 1"]))
+  let Value(g, fits) = assign(g, join(["icmp ", pred, " i64 ", product, ", ", m]))
+  let Value(g, far) = assign(g, join(["icmp ", sign, " i64 ", n, ", 0"]))
+  let Value(g, quick) = assign(g, join(["select i1 ", over, ", i1 ", far, ", i1 ", fits]))
+  let Value(g, q) = division(line(g, join(["br label %", done, "\n", slow, ":"])), s, loc, "div", m, d)
+  let Value(g, plain) = assign(g, join(["icmp ", pred, " i64 ", n, ", ", q]))
+  let g = line(g, join(["br label %", last, "\n", last, ":\nbr label %", done, "\n", done, ":"]))
+  let Value(g, v) = assign(g, join(["phi i1 [", quick, ", %", fast, "], [", plain, ", %", last, "]"]))
+  assign(g, join(["zext i1 ", v, " to i64"]))
+}
+
+fn quotient(s: Scope, op: syntax.Op, e: core.Expr) -> Result(core.Expr, Nil) {
+  case op, e, s {
+    syntax.Ge, core.Expr(_, core.Con("Int", []), core.Binary(syntax.Div, _, _)), Scope(_, Frame(_, _, ""), _, _)
+    | syntax.Lt, core.Expr(_, core.Con("Int", []), core.Binary(syntax.Div, _, _)), Scope(_, Frame(_, _, ""), _, _)
+    | syntax.Le, core.Expr(_, core.Con("Int", []), core.Binary(syntax.Div, _, _)), Scope(_, Frame(_, _, ""), _, _)
+    | syntax.Gt, core.Expr(_, core.Con("Int", []), core.Binary(syntax.Div, _, _)), Scope(_, Frame(_, _, ""), _, _) -> Ok(e)
+    _, _, _ -> Error(Nil)
+  }
+}
+
 fn binary(g: Gen, s: Scope, loc: syntax.Loc, op: syntax.Op, a: String, b: String) -> Value {
   case arithmetic(op) {
     "" -> {
@@ -969,8 +1013,13 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         core.Con("String", _) -> case string_read(g, s, a, b, False) {
           Value(end, v) -> case op { syntax.Ne -> assign(end, join(["xor i64 ", v, ", 1"])) _ -> Value(end, v) }
         }
-        _ -> case expr(g, s, a, False) {
-          Value(out, x) -> case expr(out, s, b, False) {
+        _ -> case expr(g, s, a, False), quotient(s, op, b) {
+          Value(out, n), Ok(core.Expr(at, _, core.Binary(_, over, by))) -> {
+            let Value(next, m) = expr(out, s, over, False)
+            let Value(end, d) = expr(next, s, by, False)
+            quotient_test(end, s, at, op, n, m, d)
+          }
+          Value(out, x), _ -> case expr(out, s, b, False) {
             Value(end, y) -> case core.ty(a) {
               core.Con("Float", []) -> float_binary(end, op, x, y)
               _ -> {

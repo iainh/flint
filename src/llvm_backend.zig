@@ -513,6 +513,57 @@ const Emitter = struct {
         }
     }
 
+    fn uses(f: m.Function, x: m.Value) usize {
+        var n: usize = 0;
+        for (f.blocks) |b| {
+            var two: [2]m.Value = undefined;
+            for (b.insts) |i| n += std.mem.count(m.Value, @import("joins.zig").Pass.operands(i, &two), &.{x});
+            n += @intFromBool((b.term == .ret and b.term.ret == x) or (b.term == .branch and b.term.branch.cond == x));
+            for (@import("ir.zig").edges(b.term)) |maybe| if (maybe) |edge| {
+                n += std.mem.count(m.Value, edge.args, &.{x});
+            };
+        }
+        return n;
+    }
+
+    // n >= m / d is the usual test for room before n * d, for example when
+    // parsing digits (SEI CERT C, INT32-C). For d > 0, truncation rounds up
+    // when m <= 0 and down when m >= 0, so the test is n * d >= m, or
+    // n * d <= m for <= (Warren, Hacker's Delight, 2nd ed., chapter 9). Take
+    // the product, which the program often needs next. LLVM's InstCombine
+    // knows only the unsigned form whose dividend is ~0. When the product
+    // overflows, the sign of n decides.
+    fn quotientTest(e: *Emitter, f: m.Function, div: m.Inst, cmp: m.Inst) !bool {
+        if (div.op != .binary or div.op.binary.op != .div or e.proofs[div.out.?].unsigned or cmp.op != .binary) return false;
+        const c = cmp.op.binary;
+        if (c.rhs != div.out.? or uses(f, c.rhs) != 1) return false;
+        const Form = struct { side: Str, sign: Str };
+        const form: Form = switch (c.op) {
+            .ge => .{ .side = "sle", .sign = "sgt" },
+            .lt => .{ .side = "sle", .sign = "slt" },
+            .le => .{ .side = "sge", .sign = "slt" },
+            .gt => .{ .side = "sge", .sign = "sgt" },
+            else => return false,
+        };
+        const w = e.w;
+        const v = cmp.out.?;
+        const n = e.names[c.lhs];
+        const dividend = e.names[div.op.binary.lhs];
+        const d = e.names[div.op.binary.rhs];
+        try w.print("%mul{0d} = call {{i64,i1}} @llvm.smul.with.overflow.i64(i64 %v{1d}, i64 %v{2d})\n%up{0d} = icmp sgt i64 %v{2d}, 0\n", .{ v, n, d });
+        try w.print("%near{0d} = icmp {1s} i64 %v{2d}, 0\n%exact{0d} = and i1 %up{0d}, %near{0d}\n", .{ v, form.side, dividend });
+        try w.print("br i1 %exact{0d}, label %quick{0d}, label %divide{0d}\nquick{0d}:\n", .{v});
+        try w.print("%product{0d} = extractvalue {{i64,i1}} %mul{0d}, 0\n%over{0d} = extractvalue {{i64,i1}} %mul{0d}, 1\n", .{v});
+        try w.print("%fits{0d} = icmp s{1s} i64 %product{0d}, %v{2d}\n%far{0d} = icmp {3s} i64 %v{4d}, 0\n", .{ v, @tagName(c.op), dividend, form.sign, n });
+        try w.print("%cmpq{0d} = select i1 %over{0d}, i1 %far{0d}, i1 %fits{0d}\nbr label %join{0d}\ndivide{0d}:\n", .{v});
+        try e.binary(div);
+        try w.print("%cmpd{0d} = icmp s{1s} i64 %v{2d}, %v{3d}\nbr label %last{0d}\nlast{0d}:\nbr label %join{0d}\njoin{0d}:\n", .{ v, @tagName(c.op), n, div.out.? });
+        // body expects the last success label to end the block.
+        try w.print("%cmp{0d} = phi i1 [%cmpq{0d}, %quick{0d}],[%cmpd{0d}, %last{0d}]\n%v{0d} = zext i1 %cmp{0d} to i64\nbr label %ok{1d}\nok{1d}:\n", .{ v, e.checks });
+        e.checks += 1;
+        return true;
+    }
+
     fn arguments(e: *Emitter, args: []const m.Value) !void {
         for (args, 0..) |x, i| try e.w.print("{s}i64 noundef %v{d}", .{ if (i == 0) "" else ",", e.names[x] });
     }
@@ -930,6 +981,10 @@ const Emitter = struct {
                 // an immediate ret. It guarantees bounded stack even if the
                 // optimizer doesn't turn this self-call into a loop.
                 const tail = @import("tail.zig").isSelf(f, id, b, inst);
+                if (pos + 1 < b.insts.len and try e.quotientTest(f, inst, b.insts[pos + 1])) {
+                    pos += 1;
+                    continue;
+                }
                 // In a cloned tree every call is a non-tail self call.
                 try e.instruction(f, inst, tail, if (tail) suffix else next_level orelse "");
                 if (tail) {
