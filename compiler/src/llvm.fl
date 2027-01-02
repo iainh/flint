@@ -172,10 +172,7 @@ fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) 
               "fl_array_get_tag_borrow" | "fl_array_get_scalar_borrow" -> " readonly nounwind willreturn"
               _ -> ""
             }
-            let declaration = case c {
-              "fl_bytes_from_string" | "fl_bytes_text" -> join(["declare i64 ", callee, "(i64 returned) readnone nounwind willreturn"])
-              _ -> join(["declare i64 ", callee, "(", types, ")", attrs])
-            }
+            let declaration = join(["declare i64 ", callee, "(", types, ")", attrs])
             Value(once(g, c, declaration), callee)
           }
           body -> {
@@ -275,10 +272,26 @@ fn box(g: Gen, tag: Int, ts: List(core.Ty), vs: List(String)) -> Value {
         let data = join([id, " = private constant [3 x i64] [i64 -1, i64 0, i64 ", num(tag), "], align 8"])
         Value(once(g, id, data), join(["ptrtoint (ptr ", id, " to i64)"]))
       }
-      _ -> case count <= 4 {
+      _ -> case list.any(vs, fn(v) { string.starts_with(v, "%") }), count <= 4 {
+        // Nor does one whose fields are all constants. Peyton Jones,
+        // doi:10.1017/S0956796800000319, likewise gives closures without free
+        // variables static storage.
+        False, _ -> {
+          let values = list.fold(vs, "", fn(acc, v) { acc <> ", i64 " <> v })
+          let size = num(count + 3)
+          let data = join(["[", size, " x i64] [i64 -1, i64 ", num(mask(ts)), ", i64 ", num(tag), values, "], align 8"])
+          case g { Gen(i, next, code, globals, jobs, decls, err) -> case dict.get(decls, data) {
+            Ok(v) -> Value(g, v)
+            Error(_) -> {
+              let id = "@k" <> num(next)
+              let v = join(["ptrtoint (ptr ", id, " to i64)"])
+              Value(Gen(i, next + 1, code, [id <> " = private constant " <> data, ..globals], jobs, dict.insert(decls, data, v), err), v)
+            }
+          } }
+        }
         // rt.h: the tag, mask and fields fit in argument registers.
-        True -> call(g, string.append("@fl_make", num(count)), [num(tag), num(mask(ts)), ..vs])
-        False -> case assign(g, string.append("alloca i64, i64 ", num(count))) {
+        _, True -> call(g, string.append("@fl_make", num(count)), [num(tag), num(mask(ts)), ..vs])
+        _, False -> case assign(g, string.append("alloca i64, i64 ", num(count))) {
           Value(out, base) -> case store(out, base, vs, 0) {
             Value(end, n) -> assign(end, join(["call i64 @fl_make(i64 ", num(tag), ", i64 ", n, ", i64 ", num(mask(ts)), ", ptr ", base, ")"]))
           }
@@ -1041,6 +1054,8 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
           }
         }
       }
+      // Both types have the layout of a String.
+      core.Direct("flint/bytes.from_string", [a]) | core.Direct("flint/bytes.text", [a]) -> expr(g, s, a, False)
       core.Direct(name, args) -> {
         let Scope(_, Frame(self, current, _), _, _) = s
         let recur = tail && self == name

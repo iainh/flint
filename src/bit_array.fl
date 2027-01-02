@@ -499,7 +499,7 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 // nine bits, then 512 for little endian, 1024 for signed, 2048 for UTF-16 and
 // 4096 for UTF-32. Reads return a shared view of the unconsumed input; a short
 // or malformed segment fails the pattern.
-@no_suspend fn empty() -> BitArray { from_string("") }
+@no_suspend fn empty() -> BitArray { RawBits(bytes.from_string(""), 0, 0) }
 @no_suspend fn explicit_size(n: Int) -> Int { case n < 0 { True -> -2 False -> n } }
 @no_suspend fn push_int(acc: BitArray, value: Int, size: Int, flags: Int) -> BitArray {
   case size <= 0 {
