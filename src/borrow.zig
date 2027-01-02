@@ -21,7 +21,10 @@ pub fn run(a: std.mem.Allocator, p: m.Program) !m.Program {
     const modes = try a.alloc([]bool, functions.items.len);
     for (q.functions, modes) |f, *mode| {
         var size: usize = 0;
-        for (f.blocks) |b| size += b.insts.len;
+        // Constants become operands.
+        for (f.blocks) |b| for (b.insts) |i| {
+            size += @intFromBool(i.op != .constant);
+        };
         // A closure's caller often calls it again.
         const small = size <= limit or std.mem.startsWith(u8, f.symbol, ir.dispatcher);
         mode.* = try a.alloc(bool, f.blocks[0].params.len);
