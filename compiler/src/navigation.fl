@@ -172,7 +172,7 @@ fn pattern(ctx: Context, scope: Scope, p: syntax.Pattern, checked: core.Pat, alt
       case ctor {
         True -> Scope(names, occurrence(ctx, names, sites, at, name, Read))
         False -> {
-          let t = case checked { core.Bind(_, ty) -> ty _ -> unknown() }
+          let t = case checked { core.Bind(_, ty) | core.View(_, ty) -> ty _ -> unknown() }
           case alternative, dict.get(names, name), ctx {
             True, Ok(id), Context(_, layout, _, _) -> Scope(names, [Site(id, spans.name(layout, at, name), Read, t, names), ..sites])
             _, _, _ -> bind(ctx, scope, at, name, t, True)

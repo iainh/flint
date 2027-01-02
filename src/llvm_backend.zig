@@ -759,7 +759,7 @@ const Emitter = struct {
     fn body(e: *Emitter, a: Allocator, f: m.Function, id: usize, proofs: []const ranges.Proof, suffix: Str, next_level: ?Str) !void {
         e.proofs = proofs;
         const ids = try @import("ir.zig").order(a, f);
-        const observations = try @import("ir.zig").observations(a, f, ids);
+        const observations = try @import("ir.zig").observations(a, e.p.functions, f, ids);
         var borrowed = observations.loans;
         e.raw_lines = observations.raw_lines;
         const w = e.w;

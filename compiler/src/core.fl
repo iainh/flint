@@ -34,7 +34,9 @@ pub type Node {
   Closure(List(Expr), List(Param), Expr)
 }
 pub type Arm { Arm(Pat, Expr) }
-pub type Pat { Bind(String, Ty) Exact(Int) Floating(Int) Literal(String) Prefix(String, String) Tag(Int, List(Pat)) Alias(Pat, Pat) }
+// live.fl turns a Bind into a View when the matched value outlives the name,
+// which then needs no reference of its own.
+pub type Pat { Bind(String, Ty) View(String, Ty) Exact(Int) Floating(Int) Literal(String) Prefix(String, String) Tag(Int, List(Pat)) Alias(Pat, Pat) }
 
 pub fn ty(e: Expr) -> Ty { case e { Expr(_, t, _) -> t } }
 

@@ -1,10 +1,10 @@
 # Borrow fields through ordinary reads
 
-**Proposal.** Let a read of a managed field use the reference its parent already owns. Require the parent to stay alive through the entire read under the existing release schedule. Apply the same rule to field access, destructuring and nested pattern tests in both compilers. No new syntax, runtime entry point or public calling convention is needed.
+**Proposal, implemented in 0.24.** Let a read of a managed field use the reference its parent already owns. Require the parent to stay alive through the entire read under the existing release schedule. Apply the same rule to field access, destructuring and nested pattern tests in both compilers. No new syntax, runtime entry point or public calling convention is needed.
 
 The [projection experiments](borrow-inference.md#borrow-the-token-text-but-own-the-source-buffer) found two separate gaps. Zig retained the text in `Cursor(Token(_, ".", _, _, _), ...)` for a borrowed comparison. The self-hosted compiler retained `p.data` on every iteration of a byte scan, even though the loop passed `p` on unchanged. Fixing one backend won't fix the other.
 
-Flint 0.24 closes part of this. Both compilers now read `p.data` in that scan without touching its reference count. Over 4,096 iterations, Zig still makes 4,096 retains for a nested literal test like the cursor's. The self-hosted compiler makes none there, but still makes 4,096 when an explicit `case p { Packet(data, _) -> … }` replaces `p.data`.
+Flint 0.24 closes both gaps. Over 4,096 iterations, neither compiler makes a retain for `p.data`, for an explicit `case p { Packet(data, _) -> … }` or for a nested literal test like the cursor's. [The bootstrap notes](../bench/bootstrap.md#fields-stay-with-a-live-parent) have the effect on the parser.
 
 ## Decide at the last use of the field
 

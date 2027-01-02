@@ -760,6 +760,120 @@ pub fn main() {
                     p = self.invoke(project, project / 'build/probe')
                     self.assertEqual(p.stdout, b'1333333\n3392593\n')
 
+    def test_fields_stay_with_a_live_parent(self):
+        # A field needs no reference while the value it came from stays live.
+        # Each path decides that alone: another operand, a new binding of the
+        # same name, a failed guard or a capture can end the parent first.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/bytes
+import flint/int
+import flint/io
+import flint/list
+import flint/string
+type Token { Token(text: String, at: Int) }
+type Cursor { Cursor(token: Token, rest: List(Token), data: bytes.Bytes) }
+type Tree { Tree(left: Tree, name: String) Leaf }
+fn make(s: String, n: Int) -> Cursor {
+  let t = s <> int.to_string(n)
+  Cursor(Token(t, n), [Token(t <> "'", n + 1)], bytes.from_string("<" <> t))
+}
+fn eat(c: Cursor) -> Int { let Cursor(t, rest, d) = c t.at + list.length(rest) + bytes.length(d) }
+fn join(a: String, b: String) -> String { a <> "/" <> b }
+fn show(c: Cursor, s: String) -> String { s <> int.to_string(eat(c)) }
+fn scan(c: Cursor, i: Int, acc: Int) -> Int {
+  case i { 0 -> acc _ -> case c { Cursor(_, _, d) -> scan(c, i - 1, acc + bytes.get_or(d, i - 1, -9)) } }
+}
+fn together(c: Cursor) -> String { case c { Cursor(Token(s, _), _, _) -> show(c, s) } }
+fn given(c: Cursor) -> String { case c { Cursor(Token(s, _), _, _) -> join(int.to_string(eat(c)), s) } }
+fn either(c: Cursor, keep: Bool) -> #(String, Int) {
+  case c { Cursor(Token(s, n), _, _) -> case keep {
+    True -> #("kept", eat(c) + string.byte_length(s))
+    False -> #(s, n)
+  } }
+}
+fn guarded(c: Cursor, want: String) -> String {
+  case c {
+    Cursor(Token(s, _), _, _) if s == want -> s <> "!"
+    Cursor(_, [Token(s, _), ..], _) if s == want -> show(c, s)
+    Cursor(Token("z" <> s, _) as t, _, _) -> t.text <> s
+    Cursor(t, _, _) -> case t { Token(".", n) -> int.to_string(n) Token(s, _) -> s <> int.to_string(eat(c)) }
+  }
+}
+fn hidden(c: Cursor) -> String {
+  case c { Cursor(Token(s, _), rest, _) -> {
+    let n = eat(c)
+    let c = make("new", n)
+    let before = s <> c.token.text
+    case rest { [c, ..] -> before <> c.text <> s [] -> before }
+  } }
+}
+fn renamed(c: Cursor) -> String { case c { Cursor(c, rest, _) -> c.text <> int.to_string(list.length(rest)) } }
+fn captured(c: Cursor) -> fn(String) -> String {
+  case c { Cursor(Token(s, _), _, _) -> { let n = eat(c) fn(x) { x <> s <> int.to_string(n) } } }
+}
+fn chosen(a: Cursor, b: Cursor, left: Bool) -> String {
+  let t = case left { True -> a.token False -> case b { Cursor(t, _, _) -> t } }
+  let n = eat(a) - eat(b)
+  t.text <> int.to_string(n)
+}
+fn first(t: Tree, n: Int) -> String {
+  case t {
+    Tree(Tree(_, s) as l, name) -> case n { 0 -> name <> s _ -> first(l, n - 1) }
+    Tree(Leaf, name) -> name
+    Leaf -> "leaf"
+  }
+}
+fn same(t: Tree) -> Bool { case t { Tree(l, _) -> l == t Leaf -> True } }
+fn stored(c: Cursor, all: List(String), n: Int) -> List(String) {
+  case n { 0 -> all _ -> case c { Cursor(Token(s, _), _, _) -> stored(make(s, 0), [s, ..all], n - 1) } }
+}
+fn repeat(n: Int, keep: Cursor, acc: Int) -> Int {
+  case n {
+    0 -> acc
+    _ -> {
+      let c = case n % 2 { 0 -> keep _ -> make("r", n % 10) }
+      let #(s, k) = either(c, n % 3 == 0)
+      repeat(n - 1, keep, acc + k + string.byte_length(s <> hidden(c) <> guarded(c, "r1'")) - scan(c, 1, 60))
+    }
+  }
+}
+pub fn main() {
+  let c = make("a", 1)
+  assert scan(c, 3, 0) == 60 + 97 + 49
+  assert scan(c, 4, 0) == 60 + 97 + 49 - 9
+  assert together(c) == "a15"
+  assert together(make("b", 2)) == "b26"
+  assert given(make("b", 2)) == "6/b2"
+  assert either(make("k", 3), True) == #("kept", 9)
+  assert either(make("k", 3), False) == #("k3", 3)
+  assert guarded(make("g", 1), "g1") == "g1!"
+  assert guarded(make("g", 1), "g1'") == "g1'5"
+  assert guarded(make("z", 1), "") == "z11"
+  assert guarded(make("g", 1), "") == "g15"
+  assert guarded(Cursor(Token("." <> "", 4), [], bytes.from_string("")), "") == "4"
+  assert hidden(make("h", 2)) == "h2new6h2'h2"
+  assert renamed(make("n", 2)) == "n21"
+  let f = captured(make("f", 2))
+  assert f("x") <> f("y") == "xf26yf26"
+  assert chosen(make("l", 1), make("rr", 5), True) == "l1-5"
+  assert chosen(make("l", 1), make("rr", 5), False) == "rr5-5"
+  let tree = Tree(Tree(Tree(Leaf, "x" <> c.token.text), "y"), "z")
+  assert first(tree, 0) == "zy"
+  assert first(tree, 1) == "yxa1"
+  assert first(tree, 2) == "xa1"
+  assert !same(tree)
+  assert stored(make("s", 1), [], 3) == ["s100", "s10", "s1"]
+  io.println_int(repeat(3000, c, 0))
+  assert c == make("a", 1)
+}
+''')
+                for release in ((), ('--release',)):
+                    self.invoke(project, compiler, 'build', *release)
+                    p = self.invoke(project, project / 'build/probe')
+                    self.assertEqual(p.stdout, b'-293500\n')
+
     def test_match_fallthrough_and_projected_fields(self):
         for compiler in (FLINT, FRONT):
             with self.subTest(compiler=compiler):

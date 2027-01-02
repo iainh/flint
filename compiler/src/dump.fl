@@ -214,6 +214,7 @@ fn core_param(w: writer.Writer, p: core.Param) -> writer.Writer {
 fn pat(w: writer.Writer, p: core.Pat) -> writer.Writer {
   case p {
     core.Bind(name, t) -> record(w, "bind", 0, 0, name) |> ty(t) |> close()
+    core.View(name, t) -> record(w, "view", 0, 0, name) |> ty(t) |> close()
     core.Exact(n) -> close(record(w, "exact", 0, 0, int.to_string(n)))
     core.Floating(n) -> close(record(w, "float", 0, 0, int.to_string(n)))
     core.Literal(s) -> close(record(w, "literal", 0, 0, s))

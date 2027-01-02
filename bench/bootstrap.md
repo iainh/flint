@@ -316,6 +316,18 @@ Small functions often read one field of a record that their caller goes on using
 
 Functions above 60 instructions keep one version. Raising that limit to 250 in `flint` removed only about 2,800 more retains and added 64 KB of code.
 
+## Fields stay with a live parent
+
+A field needs no reference of its own while the value it came from stays live. Both compilers now apply that to matches as well as `p.data`, and to fields passed to a [reader](../src/borrow.zig) or a runtime read. The [self-hosted compiler](../compiler/src/live.fl) decides at the last use on each path, so an arm that gives the parent away still retains what it keeps. `bytes.skip_spaces` and `bytes.skip_ascii_line` also gained [entries that borrow](../src/bytes.c) their input.
+
+| `front serial`, 30 pairs | `flint` | Self-built `front` |
+|---|---:|---:|
+| Retains, before → after | 2,378,585 → 1,745,595 | 2,776,183 → 2,346,365 |
+| Median pair | 3.7% faster | 3.1% faster |
+| Executable text, bytes | 1,734,780 → 1,726,756 | 1,805,732 → 1,765,028 |
+
+A scan of 4,096 bytes through `case p { Packet(data, _) -> … }` makes no retains in either compiler, and neither does a nested literal test.
+
 ## Known callbacks and safe list fusion
 
 For `list.fold` and `list.map_reduce`, both compilers can call a project function or inline lambda directly. The worker passes captured `Int` and `Bool` values as arguments. Dynamic callbacks and managed captures still use closures. This alone changes no callback order: `map_reduce` already interleaves its two callbacks.

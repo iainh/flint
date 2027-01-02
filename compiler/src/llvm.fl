@@ -30,7 +30,7 @@ type Job { Job(String, String, List(Local), List(core.Param), core.Expr) }
 type Gen { Gen(Int, Int, writer.Writer, List(String), List(Job), Dict(String, String), String) }
 type Value { Value(Gen, String) }
 type Args { Args(Gen, List(String)) }
-type Projection { Borrowed(Local) Suffix(String, String, Int) }
+type Projection { Borrowed(Local) Viewed(Local) Suffix(String, String, Int) }
 type Bindings(a) { Bindings(Gen, List(a)) }
 type Tested { Tested(Gen, String, Dict(String, String)) }
 type Entry { Entry(Gen, Dict(String, Local)) }
@@ -475,6 +475,7 @@ fn pattern(g: Gen, p: core.Pat, x: String, tested: String, miss: String, acc: Li
   case p {
     core.Bind("_", _) -> Bindings(g, acc)
     core.Bind(name, t) -> Bindings(g, [Borrowed(Local(name, t, x)), ..acc])
+    core.View(name, t) -> Bindings(g, [Viewed(Local(name, t, x)), ..acc])
     core.Alias(inner, alias) -> case pattern(g, inner, x, tested, miss, acc) {
       Bindings(out, names) -> pattern(out, alias, x, tested, miss, names)
     }
@@ -506,7 +507,8 @@ fn projections(g: Gen, fields: List(core.Pat), x: String, miss: String, acc: Lis
 }
 
 // Delay allocating suffixes until every nested test succeeded. A moved
-// field brings its own owner; otherwise retain each binding.
+// field brings its own owner; otherwise retain each binding. live.fl proved
+// that a viewed field has an owner elsewhere, so it takes no part in this.
 fn prepare(g: Gen, items: List(Projection), moved: List(Move), acc: List(Local)) -> Bindings(Local) {
   case items {
     [] -> Bindings(g, acc)
@@ -514,6 +516,7 @@ fn prepare(g: Gen, items: List(Projection), moved: List(Move), acc: List(Local))
       let next = case list.any(moved, fn(m) { let Move(n, _) = m n == name }) { True -> Value(g, v) False -> copy(g, t, v) }
       case next { Value(out, x) -> prepare(out, rest, moved, [Local(name, t, x), ..acc]) }
     }
+    [Viewed(_), ..rest] -> prepare(g, rest, moved, acc)
     [Suffix(name, v, n), ..rest] -> case call(g, "@fl_copy", [v]) {
       Value(out, x) -> case call(out, "@fl_suffix", [x, num(n)]) {
         Value(end, suffix) -> prepare(end, rest, moved, [Local(name, core.Con("String", []), suffix), ..acc])
@@ -555,13 +558,17 @@ fn give(g: Gen, x: String, moved: List(Move)) -> Gen {
   line(g, join(["call void @fl_take_fields(i64 ", x, ", i64 ", num(slots), ")"]))
 }
 
+fn viewed(s: Scope, items: List(Projection)) -> Scope {
+  list.fold(items, s, fn(acc, x) { case x { Viewed(local) -> extend(acc, local) _ -> acc } })
+}
+
 fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, owned: Bool, miss: String, tail: Bool) -> Value {
   case a {
     core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, tested, miss, []) {
       Bindings(out, pending) -> case body {
         core.Expr(_, _, core.Let("guard$", condition, core.Expr(_, _, core.Drop(extra, success)))) -> case prepare(out, pending, [], []) {
           Bindings(ready, bindings) -> {
-            let scope = list.fold(bindings, s, extend)
+            let scope = list.fold(bindings, viewed(s, pending), extend)
             case expr(ready, scope, condition, False) {
               Value(next, cond) -> case fresh(next, "accepted") {
                 Value(marked, yes) -> {
@@ -581,7 +588,7 @@ fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, owned: Bool,
             let released = case moved { [] -> drop_owned(ready, owned, x) _ -> give(ready, x, moved) }
             // Look up unused names in s: the pattern may bind the same name.
             let clean = release(released, s, unused)
-            expr(clean, list.fold(bindings, s, extend), body, tail)
+            expr(clean, list.fold(bindings, viewed(s, pending), extend), body, tail)
           } }
         }
       }
@@ -720,7 +727,7 @@ fn projected_slot(fields: List(core.Pat), name: String, i: Int, found: Int) -> I
   case fields {
     [] -> found
     [core.Bind("_", _), ..rest] -> projected_slot(rest, name, i + 1, found)
-    [core.Bind(n, _), ..rest] -> case n == name && found == -1 {
+    [core.Bind(n, _), ..rest] | [core.View(n, _), ..rest] -> case n == name && found == -1 {
       True -> projected_slot(rest, name, i + 1, i)
       False -> -1
     }
@@ -728,19 +735,28 @@ fn projected_slot(fields: List(core.Pat), name: String, i: Int, found: Int) -> I
   }
 }
 
+// The variable that holds a field, and the slots that lead to the field. A
+// field of a field is still held by the variable at the far end.
+fn path(e: core.Expr, slots: List(Int)) -> Result(#(String, List(Int)), Nil) {
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Copy(name) -> Ok(#(name, slots))
+    core.Match(parent, [core.Arm(core.Tag(_, fields), core.Expr(_, _, core.Drop([], core.Expr(_, _, core.Local(name)))))])
+    | core.Match(parent, [core.Arm(core.Tag(_, fields), core.Expr(_, _, core.Drop([], core.Expr(_, _, core.Copy(name)))))]) ->
+      case projected_slot(fields, name, 0, -1) { -1 -> Error(Nil) i -> path(parent, [i, ..slots]) }
+    _ -> Error(Nil)
+  }
+}
+
+// Find the path before writing any of it. Holding g for the other case would
+// share the output buffer, and the next write would copy all of it.
 fn observe(g: Gen, s: Scope, a: core.Expr) -> #(Value, Bool) {
-  case a {
-    core.Expr(_, _, core.Match(core.Expr(_, _, core.Copy(parent)),
-      [core.Arm(core.Tag(_, fields), core.Expr(_, _, core.Drop([], core.Expr(_, _, core.Local(name)))))])) -> {
-      case projected_slot(fields, name, 0, -1) {
-        -1 -> #(expr(g, s, a, False), True)
-        i -> {
-          let Value(out, x) = operand(g, s, parent)
-          #(call(out, "@fl_field_borrow.inline", [x, num(i)]), False)
-        }
-      }
+  case path(a, []) {
+    Ok(#(name, slots)) -> {
+      let field = fn(v, i) { let Value(out, x) = v call(out, "@fl_field_borrow.inline", [x, num(i)]) }
+      #(list.fold(slots, operand(g, s, name), field), False)
     }
-    _ -> #(read_operand(g, s, a, True), !borrowable(a))
+    Error(_) -> #(read_operand(g, s, a, True), !borrowable(a))
   }
 }
 
@@ -821,9 +837,15 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         Value(drop_owned(end, owned, x), len)
       }
       core.Direct("flint/bytes.get_or" as name, [a, ..rest])
-      | core.Direct("flint/bytes.skip_ascii_word" as name, [a, ..rest]) -> {
-        let scan = name == "flint/bytes.skip_ascii_word"
-        let id = case scan { True -> "@fl_bytes_skip_ascii_word.inline" False -> "@fl_bytes_get_or.inline" }
+      | core.Direct("flint/bytes.skip_ascii_word" as name, [a, ..rest])
+      | core.Direct("flint/bytes.skip_ascii_line" as name, [a, ..rest])
+      | core.Direct("flint/bytes.skip_spaces" as name, [a, ..rest]) -> {
+        let #(id, definition) = case name {
+          "flint/bytes.get_or" -> #("@fl_bytes_get_or.inline", byte_worker(False))
+          "flint/bytes.skip_ascii_word" -> #("@fl_bytes_skip_ascii_word.inline", byte_worker(True))
+          "flint/bytes.skip_ascii_line" -> #("@fl_bytes_skip_ascii_line_borrow", "declare i64 @fl_bytes_skip_ascii_line_borrow(i64, i64)")
+          _ -> #("@fl_bytes_skip_spaces_borrow", "declare i64 @fl_bytes_skip_spaces_borrow(i64, i64)")
+        }
         let #(Value(out, bytes), owned) = case a {
           core.Expr(_, _, core.Borrow(n)) -> #(operand(g, s, n), False)
           core.Expr(_, _, core.Match(_, _)) -> case list.all(rest, scalar_index) {
@@ -833,7 +855,7 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
           _ -> #(expr(g, s, a, False), True)
         }
         let Args(next, vs) = arguments(out, s, rest)
-        let Value(end, v) = call(once(next, id, byte_worker(scan)), id, [bytes, ..vs])
+        let Value(end, v) = call(once(next, id, definition), id, [bytes, ..vs])
         Value(drop_owned(end, owned, bytes), v)
       }
       core.Direct("flint/string.append", [a, b]) -> case arguments(g, s, parts(a, parts(b, []))) {
@@ -977,9 +999,10 @@ fn match_value(g: Gen, s: Scope, value: core.Expr, items: List(core.Arm), tail: 
   // Ullrich & de Moura, doi:10.1145/3412932.3412935. A Copy's
   // original owner survives every test, including failed guards.
   // Retain escaping bindings before the arm can drop that owner.
-  let borrow = borrowable(value)
-  let owned = !borrow && live.managed(core.ty(value))
-  let Value(out, x) = read_operand(g, s, value, borrow)
+  // live.fl keeps that owner until the arm is chosen, so a field of it can
+  // be matched in place too.
+  let #(Value(out, x), taken) = observe(g, s, value)
+  let owned = taken && live.managed(core.ty(value))
   // Only these built-in layouts guarantee a binary tag. A wildcard or
   // guard can hide constructors, so never infer the range from arm count.
   case core.ty(value), items {

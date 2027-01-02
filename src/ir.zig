@@ -14,16 +14,21 @@ const eq_read = "fl_str_eq_borrow";
 const dict_read = "fl_dict_get_borrow";
 const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
-const word_read = "fl_bytes_skip_ascii_word_borrow";
+const byte_scans = .{ "fl_bytes_skip_ascii_word", "fl_bytes_skip_ascii_line", "fl_bytes_skip_spaces" };
 const length_read = "fl_length";
 const array_length_read = "fl_array_length_borrow";
 const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar" };
 
 fn observes(target: m.Target) bool {
     if (target != .foreign) return false;
-    for ([_]m.Str{ eq_read, dict_read, prefix_read, byte_read, word_read, length_read, array_length_read }) |name| {
+    for ([_]m.Str{ eq_read, dict_read, prefix_read, byte_read, length_read, array_length_read }) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return true;
     }
+    return scans(target.foreign);
+}
+
+fn scans(symbol: m.Str) bool {
+    inline for (byte_scans) |name| if (std.mem.eql(u8, symbol, name ++ "_borrow")) return true;
     return false;
 }
 
@@ -52,7 +57,7 @@ pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (std.mem.eql(u8, name, "fl_string_byte_length") or std.mem.eql(u8, name, "fl_bytes_length")) return length_read;
     if (std.mem.eql(u8, name, "fl_array_length")) return array_length_read;
     if (std.mem.eql(u8, name, "fl_bytes_get_or")) return byte_read;
-    if (std.mem.eql(u8, name, "fl_bytes_skip_ascii_word")) return word_read;
+    inline for (byte_scans) |scan| if (std.mem.eql(u8, name, scan)) return scan ++ "_borrow";
     return null;
 }
 
@@ -424,10 +429,10 @@ const Check = struct {
                         return;
                     }
                     const slice = std.mem.eql(u8, name, "fl_bytes_slice_utf8_or_empty");
-                    const word = std.mem.eql(u8, name, word_read);
-                    if (slice or word or std.mem.eql(u8, name, byte_read)) {
+                    const scan = scans(name);
+                    if (slice or scan or std.mem.eql(u8, name, byte_read)) {
                         if (!slice and c.p.stage != .owned) return invalid;
-                        if (x.args.len != (if (word) @as(usize, 2) else 3) or ty != (if (slice) m.string else m.int)) return invalid;
+                        if (x.args.len != (if (scan) @as(usize, 2) else 3) or ty != (if (slice) m.string else m.int)) return invalid;
                         const bytes = try c.use(x.args[0], slice);
                         if (!std.mem.eql(u8, c.p.types[bytes].name, "flint/bytes.Bytes")) return invalid;
                         for (x.args[1..]) |v| try c.expect(v, m.int, false);
@@ -699,7 +704,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
 // Don't extend a loan across a tail loop: holding the list until the loop
 // returns keeps dead cells alive, which Perceus avoids
 // (doi:10.1145/3453483.3454032). bench/llvm-pipeline.md has the cost.
-pub fn observations(a: Allocator, f: m.Function, ids: []const usize) !struct { loans: Set, raw_lines: Set } {
+pub fn observations(a: Allocator, functions: []const m.Function, f: m.Function, ids: []const usize) !struct { loans: Set, raw_lines: Set } {
     const incoming = try a.alloc(usize, f.blocks.len);
     @memset(incoming, 0);
     for (f.blocks) |b| for (edges(b.term)) |maybe| if (maybe) |e| {
@@ -731,7 +736,9 @@ pub fn observations(a: Allocator, f: m.Function, ids: []const usize) !struct { l
                 .field => |x| {
                     const v = inst.out.?;
                     if (x.borrowed) {
-                        // A local loan cannot itself guarantee a lifetime.
+                        // A local loan cannot itself guarantee a lifetime,
+                        // but the box that it came from can.
+                        root[v] = root[source[x.base]];
                         live[v] = f.blocks.len;
                     } else if (m.managed(f.values[v])) {
                         root[v] = root[source[x.base]];
@@ -750,7 +757,15 @@ pub fn observations(a: Allocator, f: m.Function, ids: []const usize) !struct { l
                     loans.unset(source[v]);
                     raw_lines.unset(source[v]);
                 },
-                inline .call, .make => |x| for (x.args) |v| {
+                .call => |x| for (x.args, 0..) |v, k| {
+                    raw_lines.unset(source[v]);
+                    // A read takes nothing. The drop above still requires a
+                    // live root after it.
+                    if (observes(x.target) or (x.target == .function and lends(functions[x.target.function], k))) continue;
+                    loans.unset(source[v]);
+                    live[source[v]] = f.blocks.len;
+                },
+                .make => |x| for (x.args) |v| {
                     loans.unset(source[v]);
                     raw_lines.unset(source[v]);
                     live[source[v]] = f.blocks.len;
@@ -777,6 +792,10 @@ pub fn observations(a: Allocator, f: m.Function, ids: []const usize) !struct { l
         loans.set(v);
     };
     return .{ .loans = loans, .raw_lines = raw_lines };
+}
+
+fn lends(f: m.Function, i: usize) bool {
+    return f.borrowed.len != 0 and f.borrowed[i];
 }
 
 // A field followed by a local drop has no consuming use. Look only through
@@ -1021,19 +1040,37 @@ test "projection loans require a live owner on both edges and retain escaping le
     const p = m.Program{ .stage = .owned, .types = &types, .functions = &.{f} };
     const ids = try order(a, f);
     try verify(a, p);
-    const loans = (try observations(a, f, ids)).loans;
+    const loans = (try observations(a, &.{}, f, ids)).loans;
     try std.testing.expectEqual(3, loans.count());
     for ([_]V{ 2, 4, 7 }) |v| try std.testing.expect(loans.isSet(v));
+
+    // A call that only reads the child, or that lends it to a reader, leaves
+    // the loan alone. One that takes it ends the loan on both arms.
+    const on_hit = blocks[1].insts;
+    const reader = m.Function{ .symbol = "reader", .result = m.boolean, .values = &.{ 6, 6 }, .blocks = &.{}, .borrowed = &.{ true, false } };
+    const calls = [_]struct { target: m.Target, args: []const V, loans: usize }{
+        .{ .target = .{ .foreign = eq_read }, .args = &.{ 4, 4 }, .loans = 3 },
+        .{ .target = .{ .function = 0 }, .args = &.{ 4, 5 }, .loans = 3 },
+        .{ .target = .{ .function = 0 }, .args = &.{ 5, 4 }, .loans = 0 },
+        .{ .target = .{ .builtin = .str_eq }, .args = &.{ 4, 4 }, .loans = 0 },
+    };
+    var calling = f;
+    calling.values = &.{ 6, m.boolean, 6, 6, 6, 6, 6, 6, m.boolean };
+    for (calls) |x| {
+        blocks[1].insts = try std.mem.concat(a, m.Inst, &.{ on_hit[0..1], &.{.{ .loc = loc0, .out = 8, .op = .{ .call = .{ .target = x.target, .args = x.args } } }}, on_hit[1..] });
+        try std.testing.expectEqual(x.loans, (try observations(a, &.{reader}, calling, ids)).loans.count());
+    }
+    blocks[1].insts = on_hit;
 
     // Releasing the root first, or returning the child on the miss alone,
     // must also disable the loan on the successful arm.
     std.mem.swap(m.Inst, &miss[0], &miss[1]);
     try verify(a, p);
-    try std.testing.expectEqual(0, (try observations(a, f, ids)).loans.count());
+    try std.testing.expectEqual(0, (try observations(a, &.{}, f, ids)).loans.count());
     blocks[2].insts = miss[0..1];
     blocks[2].term = .{ .ret = 7 };
     try verify(a, p);
-    try std.testing.expectEqual(0, (try observations(a, f, ids)).loans.count());
+    try std.testing.expectEqual(0, (try observations(a, &.{}, f, ids)).loans.count());
 
     // The success and miss parameters have different SSA names but refer
     // to the same projection. Reject a retained alias on just one edge.
@@ -1045,7 +1082,7 @@ test "projection loans require a live owner on both edges and retain escaping le
         drop(loc0, 3),
     };
     try verify(a, p);
-    try std.testing.expectEqual(0, (try observations(a, f, ids)).loans.count());
+    try std.testing.expectEqual(0, (try observations(a, &.{}, f, ids)).loans.count());
 }
 
 test "a borrowed string needs its box until the last read and cannot be transferred" {

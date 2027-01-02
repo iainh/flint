@@ -144,6 +144,7 @@ fn pattern(p: core.Pat, expected: Fields, env: List(core.Param)) -> Result(List(
       })
       case n { "_" -> Ok(env) _ -> Ok([core.Param(n, t), ..env]) }
     }
+    core.View(_, _) -> Error("borrowed pattern before ownership")
     core.Exact(n) -> {
       use _ <- result.try(case expected {
         Known([core.Con("Float", [])]) -> Error("wrong integer pattern type")

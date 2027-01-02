@@ -209,7 +209,7 @@ Word fl_bytes_skip_ascii_word(Word bytes, Word start) {
     return end;
 }
 
-Word fl_bytes_skip_ascii_line(Word bytes, Word start) {
+Word fl_bytes_skip_ascii_line_borrow(Word bytes, Word start) {
     const unsigned char *p = (const unsigned char *)fl_bytes(bytes);
     Word len = fl_length(bytes);
     // Comment mask (Bolfa, 2024, cited in compiler/src/lexer.fl). A high
@@ -232,16 +232,26 @@ Word fl_bytes_skip_ascii_line(Word bytes, Word start) {
     }
 #endif
     while (start >= 0 && start < len && p[start] < 128 && p[start] != '\n') start++;
+    return start;
+}
+
+Word fl_bytes_skip_ascii_line(Word bytes, Word start) {
+    Word end = fl_bytes_skip_ascii_line_borrow(bytes, start);
     fl_drop(bytes);
+    return end;
+}
+
+Word fl_bytes_skip_spaces_borrow(Word bytes, Word start) {
+    const char *p = fl_bytes(bytes);
+    Word len = fl_length(bytes);
+    while (start >= 0 && start < len && p[start] == ' ') start++;
     return start;
 }
 
 Word fl_bytes_skip_spaces(Word bytes, Word start) {
-    const char *p = fl_bytes(bytes);
-    Word len = fl_length(bytes);
-    while (start >= 0 && start < len && p[start] == ' ') start++;
+    Word end = fl_bytes_skip_spaces_borrow(bytes, start);
     fl_drop(bytes);
-    return start;
+    return end;
 }
 
 static const char *slice_data(Word bytes, Word start, Word length) {
