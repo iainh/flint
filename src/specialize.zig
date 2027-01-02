@@ -2717,6 +2717,13 @@ const Instance = struct {
         if (p.data == .name and ty != null) return .{ .loc = p.loc, .data = .{ .name = try c.ctorRef(p.loc, p.data.name, try c.substitute(ty.?, &inst.sub, true)) } };
         if (p.data != .constructor) return p.*;
         const k = p.data.constructor;
+        // sema.bitPattern names these readers itself, so request them here.
+        if (k.bit_size != null) {
+            for ([_]Str{ k.name, m.bit_prefix ++ "int_at", m.bit_prefix ++ "tail_at", m.bit_prefix ++ "bit_size" }) |reader| {
+                const use = try c.lookup(inst.f, p.loc, reader, &.{});
+                _ = try c.instance(use.target.?, use.sig, p.loc);
+            }
+        }
         const name = if (ty) |t| try c.ctorRef(p.loc, k.name, try c.substitute(t, &inst.sub, true)) else k.name;
         const args = try c.a.alloc(m.Pattern, k.args.len);
         for (k.args, args) |*arg, *out| out.* = try inst.pattern(c, arg);
@@ -3042,9 +3049,12 @@ fn run(a: A, d: *m.Diagnostic, source: []const m.Module, inferred: ?*Inferred, f
     };
     // Enqueue before expanding, so recursive calls reuse their own instance.
     // Check otherwise unused definitions too (including match coverage).
+    // Flint ships and tests the standard library, so a build expands only
+    // the parts that it reaches. An editor keeps a plan for every body.
     var next: usize = 0;
     for ([_]bool{ false, true }) |generic| {
         for (functions.items) |f| if (f.instances.items.len == 0 and f.sig.generic() == generic) {
+            if (editor == null and std.mem.startsWith(u8, modules[f.mod].path, "<flint/")) continue;
             // Task primitives have no Flint body to check. Creating dummy
             // Nil instances would emit an unused dispatcher per operation.
             if (generic and eq(modules[f.mod].path, "<flint/task>")) continue;

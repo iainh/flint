@@ -119,8 +119,7 @@ class Incremental(unittest.TestCase):
         else:
             self.assertCountEqual([*cold['checked'], 'fl_entry'], cold['generated'])
         self.assertTrue({'fl_main', 'fl_main_receipt', 'fl_main_invalid_input', TAX,
-                         'fl_0' + b'flint/int'.hex() + '_parse',
-                         'fl_0' + b'flint/string'.hex() + '_concat'} <= set(cold['checked']))
+                         'fl_0' + b'flint/int'.hex() + '_parse'} <= set(cold['checked']))
         self.assertGreater(cold['link_ns'], 0)
         self.compare(ORIGINAL)
         self.assertEqual(self.invoke(FLINT, 'run'), (ORIGINAL, ''))
@@ -141,10 +140,8 @@ class Incremental(unittest.TestCase):
         release = self.timed('--release')
         self.assertEqual(release['checked'], [])
         # The receipt imports string but only calls append. Unused public
-        # helpers are still checked and cached, not compiled into the release.
-        unused = 'fl_0' + b'flint/string'.hex() + '_concat'
-        self.assertIn(unused, cold['checked'])
-        self.assertNotIn(unused, release['generated'])
+        # helpers are never compiled into the release.
+        self.assertNotIn('fl_0' + b'flint/string'.hex() + '_concat', release['generated'])
         self.assertTrue({'fl_entry', 'fl_main', TAX} <= set(release['generated']))
         self.assertEqual(self.invoke(self.exe), (ORIGINAL, ''))
         self.pricing.write_text(self.rate15)

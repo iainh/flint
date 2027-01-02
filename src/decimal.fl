@@ -1,0 +1,494 @@
+//// Conversion between decimal text and `Float` for `flint/float`.
+////
+//// Every result is correctly rounded. Most numbers need a few
+//// floating-point operations. The rest compare exact integers.
+
+import flint/bit_array
+import flint/bytes
+import flint/float
+import flint/int
+import flint/list
+import flint/order
+import flint/result
+import flint/string
+
+// 2^52: the first magnitude at which every Float is an integer.
+const hidden = 4503599627370496
+
+// Limbs of a large natural number hold nine decimal digits, least
+// significant first, without leading zeros.
+const limb = 1000000000
+
+/// The number `significand` × 10^`exponent`.
+@internal
+pub type Decimal { Decimal(significand: Int, exponent: Int) }
+
+// The digits of a number in text. Digits after the first 18 significant ones
+// leave the significand alone. lost counts them, and more is set if one of
+// them isn't zero. total counts all digits, and stop is the offset after them.
+type Digits { Digits(significand: Int, exponent: Int, lost: Int, more: Bool, total: Int, stop: Int) }
+
+/// Parses digits around a decimal point, with an optional sign and exponent.
+/// Only a source literal can end with its point.
+@internal @no_suspend
+pub fn parse(text: String, literal: Bool) -> Result(Float, Nil) {
+  let data = bytes.from_string(text)
+  let start = case bytes.get_or(data, 0, -1) { 43 | 45 -> 1 _ -> 0 }
+  let Digits(m, e, lost, more, total, stop) = digits(data, start, literal, False, 0, 0, 0, False, 0)
+  case exponent(data, stop) {
+    Ok(shift) if total > 0 -> {
+      let size = case more {
+        False -> round(m, e + shift)
+        True -> between(m, e + shift, fn() { #(natural(data, start, total, 0, []), e + shift - lost) })
+      }
+      case size <=. 1.7976931348623157e308 {
+        True -> Ok(case bytes.get_or(data, 0, -1) { 45 -> float.negate(size) _ -> size })
+        False -> Error(Nil)
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+@no_suspend
+fn digits(data: bytes.Bytes, i: Int, literal: Bool, point: Bool, m: Int, e: Int, lost: Int, more: Bool, total: Int) -> Digits {
+  let b = bytes.get_or(data, i, -1)
+  case b >= 48 && b <= 57 {
+    True -> case m < 100000000000000000 {
+      True -> digits(data, i + 1, literal, point, m * 10 + b - 48, case point { True -> e - 1 False -> e }, lost, more, total + 1)
+      False -> digits(data, i + 1, literal, point, m, case point { True -> e False -> e + 1 }, lost + 1, more || b > 48, total + 1)
+    }
+    False -> {
+      let next = bytes.get_or(data, i + 1, -1)
+      case b == 46 && !point && total > 0 && { literal || next >= 48 && next <= 57 } {
+        True -> digits(data, i + 1, literal, True, m, e, lost, more, total)
+        // A number without a point isn't a Float.
+        False -> Digits(m, e, lost, more, case point { True -> total False -> 0 }, i)
+      }
+    }
+  }
+}
+
+// The exponent that fills the rest of the text, if any.
+@no_suspend
+fn exponent(data: bytes.Bytes, i: Int) -> Result(Int, Nil) {
+  case i == bytes.length(data) {
+    True -> Ok(0)
+    False -> case bytes.get_or(data, i, -1), bytes.get_or(data, i + 1, -1) {
+      101, 45 | 69, 45 -> result.map(power(data, i + 2, i + 2, 0), int.negate)
+      101, 43 | 69, 43 -> power(data, i + 2, i + 2, 0)
+      101, _ | 69, _ -> power(data, i + 1, i + 1, 0)
+      _, _ -> Error(Nil)
+    }
+  }
+}
+
+@no_suspend
+fn power(data: bytes.Bytes, start: Int, i: Int, n: Int) -> Result(Int, Nil) {
+  let b = bytes.get_or(data, i, -1)
+  case b >= 48 && b <= 57 {
+    // No text is long enough to bring a larger exponent back into range.
+    True -> power(data, start, i + 1, int.min(n * 10 + b - 48, 1000000000000))
+    False -> case i > start && i == bytes.length(data) { True -> Ok(n) False -> Error(Nil) }
+  }
+}
+
+/// The `Float` nearest to m × 10^e, for 0 <= m <= 10^18. Ties go to an even
+/// significand. Returns infinity if the number is too large.
+@internal @no_suspend
+pub fn round(m: Int, e: Int) -> Float {
+  // Clinger, How to Read Floating Point Numbers Accurately (1990),
+  // doi:10.1145/93542.93557: with both operands exact, one operation
+  // rounds once.
+  case m <= 9007199254740992 {
+    True if e >= 0 && e <= 22 -> int.to_float(m) *. ten(e)
+    True if e < 0 && e >= -22 -> int.to_float(m) /. ten(-e)
+    _ -> case near(m, e) {
+      Ok(x) -> x
+      Error(_) -> exact(m, e, fn() { #(limbs(m), e) })
+    }
+  }
+}
+
+// A number strictly between m × 10^e and (m + 1) × 10^e. Lemire, Number
+// Parsing at a Gigabyte per Second (2021), doi:10.1002/spe.2984, §11: when
+// both ends round to the same Float, the other digits don't matter.
+@no_suspend
+fn between(m: Int, e: Int, @noescape all: @no_suspend fn() -> #(List(Int), Int)) -> Float {
+  let low = near(m, e)
+  let same = low == near(m + 1, e)
+  case low { Ok(x) if same -> x _ -> exact(m, e, all) }
+}
+
+// Multiply as an unevaluated sum of two Floats, which carries about 106 bits
+// (Dekker 1971, doi:10.1007/BF01397083). The result is the sum rounded once.
+// Return it if an error of 2^-40 times the remainder couldn't change it
+// (Ziv 1991, doi:10.1145/114697.116813). The true error is below 2^-46 times.
+@no_suspend
+fn near(m: Int, e: Int) -> Result(Float, Nil) {
+  case e < -345 || e > 310 {
+    True -> Error(Nil)
+    False -> {
+      let a = int.to_float(m)
+      let high = tens(e)
+      let p = a *. high
+      let t = lost(a, high, p) +. a *. rest(e) +. int.to_float(m - float.truncate(a)) *. high
+      let x = p +. t
+      let remainder = t -. { x -. p }
+      let size = x *. unit(e)
+      // A subnormal result has fewer bits, so it would round a second time,
+      // perhaps up to the smallest normal Float.
+      case x +. remainder *. 1.000000000001 == x && { size >. 2.2250738585072014e-308 || m == 0 } {
+        True -> Ok(size)
+        False -> Error(Nil)
+      }
+    }
+  }
+}
+
+// What rounding took from p = a × b.
+@no_suspend
+fn lost(a: Float, b: Float, p: Float) -> Float {
+  let a1 = upper(a)
+  let a2 = a -. a1
+  let b1 = upper(b)
+  let b2 = b -. b1
+  a1 *. b1 -. p +. a1 *. b2 +. a2 *. b1 +. a2 *. b2
+}
+
+// The leading 26 bits, so that the product of two halves is exact.
+@no_suspend
+fn upper(x: Float) -> Float {
+  let c = 134217729.0 *. x
+  c -. { c -. x }
+}
+
+// 10^e is (tens(e) + rest(e)) × unit(e). Only steps of 22 need a table,
+// since the powers between them are exact.
+@no_suspend
+fn tens(e: Int) -> Float { high(step(e)) *. ten(e - 22 * step(e)) }
+
+@no_suspend
+fn rest(e: Int) -> Float {
+  let q = step(e)
+  let r = ten(e - 22 * q)
+  lost(high(q), r, high(q) *. r) +. low(q) *. r
+}
+
+@no_suspend
+fn step(e: Int) -> Int { case e < 0 { True -> { e - 21 } / 22 False -> e / 22 } }
+
+// x × 10^e within a few units in the last place, unless it underflows.
+@no_suspend
+fn scale(x: Float, e: Int) -> Float {
+  case e {
+    _ if e >= 0 && e <= 22 -> x *. ten(e)
+    _ if e < 0 && e >= -22 -> x /. ten(-e)
+    _ -> x *. tens(e / 2) *. tens(e - e / 2)
+  }
+}
+
+// Clinger's AlgorithmR: start close, then move to the next Float until the
+// number lies between the midpoints on either side. all returns every digit.
+@no_suspend
+fn exact(m: Int, e: Int, @noescape all: @no_suspend fn() -> #(List(Int), Int)) -> Float {
+  case m {
+    _ if m == 0 || e < -345 -> 0.0
+    _ if e > 310 -> 1.0e308 *. 10.0
+    _ -> {
+      let #(n, shift) = all()
+      // Start from the largest finite Float rather than from infinity.
+      let bits = int.min(bit_array.float_to_bits(scale(int.to_float(m), e)), 9218868437227405311)
+      bit_array.float_from_bits(settle(n, shift, bits))
+    }
+  }
+}
+
+@no_suspend
+fn settle(n: List(Int), e: Int, bits: Int) -> Int {
+  let odd = bits % 2 == 1
+  case middle(n, e, bits) {
+    order.Gt -> up(n, e, bits)
+    order.Eq if odd -> bits + 1
+    _ if bits == 0 -> 0
+    _ -> case middle(n, e, bits - 1) {
+      order.Lt -> settle(n, e, bits - 1)
+      order.Eq if odd -> bits - 1
+      _ -> bits
+    }
+  }
+}
+
+@no_suspend
+fn up(n: List(Int), e: Int, bits: Int) -> Int {
+  // The bits after those of the largest finite Float stand for infinity.
+  case bits >= 9218868437227405311 { True -> bits + 1 False -> settle(n, e, bits + 1) }
+}
+
+// Compare with the midpoint between a Float and the next larger one.
+@no_suspend
+fn middle(n: List(Int), e: Int, bits: Int) -> order.Order {
+  compare(n, e, 2 * significand(bits) + 1, scale_bits(bits) - 1)
+}
+
+// A positive Float is significand(bits) × 2^scale_bits(bits).
+@no_suspend
+fn significand(bits: Int) -> Int { case bits < hidden { True -> bits False -> bits % hidden + hidden } }
+
+@no_suspend
+fn scale_bits(bits: Int) -> Int { int.max(bits / hidden, 1) - 1075 }
+
+// Compare n × 10^e with m × 2^q.
+@no_suspend
+fn compare(n: List(Int), e: Int, m: Int, q: Int) -> order.Order {
+  let a = doubled(shifted(n, e), -q)
+  let b = doubled(shifted(limbs(m), -e), q)
+  case int.compare(list.length(a), with: list.length(b)) {
+    order.Eq -> leading(list.reverse(a), list.reverse(b))
+    unequal -> unequal
+  }
+}
+
+@no_suspend
+fn leading(a: List(Int), b: List(Int)) -> order.Order {
+  case a, b {
+    [x, ..xs], [y, ..ys] if x == y -> leading(xs, ys)
+    [x, .._], [y, .._] -> int.compare(x, with: y)
+    _, _ -> order.Eq
+  }
+}
+
+@no_suspend
+fn limbs(n: Int) -> List(Int) { case n { 0 -> [] _ -> [n % limb, ..limbs(n / limb)] } }
+
+// The digits at i, of which count are left.
+@no_suspend
+fn natural(data: bytes.Bytes, i: Int, count: Int, n: Int, acc: List(Int)) -> List(Int) {
+  case count, bytes.get_or(data, i, -1) {
+    0, _ -> acc
+    _, 46 -> natural(data, i + 1, count, n, acc)
+    _, b -> {
+      let next = n * 10 + b - 48
+      case { count - 1 } % 9 {
+        0 if next == 0 && acc == [] -> natural(data, i + 1, count - 1, 0, [])
+        0 -> natural(data, i + 1, count - 1, 0, [next, ..acc])
+        _ -> natural(data, i + 1, count - 1, next, acc)
+      }
+    }
+  }
+}
+
+// Multiply by 10^k, or do nothing if k is negative.
+@no_suspend
+fn shifted(n: List(Int), k: Int) -> List(Int) {
+  case k {
+    _ if k <= 0 -> n
+    _ if k >= 9 -> shifted([0, ..n], k - 9)
+    _ -> times(n, float.truncate(ten(k)), 0, [])
+  }
+}
+
+// Multiply by 2^k, or do nothing if k is negative.
+@no_suspend
+fn doubled(n: List(Int), k: Int) -> List(Int) {
+  case k {
+    _ if k <= 0 -> n
+    _ if k >= 29 -> doubled(times(n, 536870912, 0, []), k - 29)
+    _ -> times(n, int.bitwise_shift_left(1, k), 0, [])
+  }
+}
+
+@no_suspend
+fn times(n: List(Int), by: Int, carry: Int, acc: List(Int)) -> List(Int) {
+  case n {
+    [x, ..xs] -> {
+      let product = x * by + carry
+      times(xs, by, product / limb, [product % limb, ..acc])
+    }
+    [] -> list.reverse(case carry { 0 -> acc _ -> [carry, ..acc] })
+  }
+}
+
+/// The shortest decimal that rounds to a positive, finite `x`, and among
+/// those of its length the one nearest to `x`.
+@internal @no_suspend
+pub fn shortest(x: Float) -> Decimal {
+  let bits = bit_array.float_to_bits(x)
+  // log10(2) is 0.30103 to five places.
+  short(x, case bits < hidden { True -> 5.0e-324 False -> 0.0 }, -float.truncate(float.floor(int.to_float(bits / hidden - 1023) *. 0.30103)))
+}
+
+// Steele and White, How to Print Floating-Point Numbers Accurately (1990),
+// doi:10.1145/93542.93559: generate digits only until they identify x. No two
+// decimals of up to 15 digits round to the same Float, so for those the test
+// alone proves that the last digit is right, even if scaling was inexact.
+@no_suspend
+fn short(x: Float, spacing: Float, e: Int) -> Decimal {
+  let v = scale(x, e)
+  case v <. 1.0e15 {
+    False -> long(x, e + 2)
+    True -> {
+      let m = float.truncate(v +. 0.5)
+      let gap = float.absolute_value(v -. int.to_float(m))
+      // Skip the test unless m is within a few rounding errors of v, or for
+      // a subnormal x within its distance to the next Float.
+      case gap <=. v *. 1.0e-15 +. scale(spacing, e) && round(m, -e) == x {
+        True -> trimmed(m, -e)
+        False -> short(x, spacing, e + 1)
+      }
+    }
+  }
+}
+
+@no_suspend
+fn trimmed(m: Int, e: Int) -> Decimal {
+  case m % 10 { 0 -> trimmed(m / 10, e + 1) _ -> Decimal(m, e) }
+}
+
+// Find 18 digits and whether anything follows them, then round to 16 and, if
+// those don't identify x, to 17, which always do.
+@no_suspend
+fn long(x: Float, e: Int) -> Decimal {
+  let a = x *. unit(e)
+  let high = tens(e)
+  let p = a *. high
+  let t = lost(a, high, p) +. a *. rest(e)
+  let whole = float.floor(t)
+  let part = t -. whole
+  // A power of ten up to 10^22 is exact, and then so are p and t.
+  let clear = e >= 0 && e <= 22 || part >. 1.0e-9 && part <. 0.999999999
+  case clear {
+    True -> ended(x, e, float.truncate(p) + float.truncate(whole), part >. 0.0)
+    False -> {
+      let n = float.truncate(scale(x, e))
+      let bits = bit_array.float_to_bits(x)
+      let m = significand(bits)
+      let q = scale_bits(bits)
+      let low = bisect(n - 4096, n + 4096, -e, m, q)
+      ended(x, e, low, compare(limbs(low), -e, m, q) != order.Eq)
+    }
+  }
+}
+
+// The largest integer n with n × 10^e <= m × 2^q, given that low is one and
+// high is not.
+@no_suspend
+fn bisect(low: Int, high: Int, e: Int, m: Int, q: Int) -> Int {
+  let n = low + { high - low } / 2
+  case n == low {
+    True -> low
+    False -> case compare(limbs(n), e, m, q) {
+      order.Gt -> bisect(low, n, e, m, q)
+      _ -> bisect(n, high, e, m, q)
+    }
+  }
+}
+
+@no_suspend
+fn ended(x: Float, e: Int, n: Int, more: Bool) -> Decimal {
+  case n {
+    _ if n < 100000000000000000 -> long(x, e + 1)
+    _ if n >= 1000000000000000000 -> long(x, e - 1)
+    _ -> {
+      let m = without(n, more, 100)
+      case round(m, 2 - e) == x {
+        True -> trimmed(m, 2 - e)
+        False -> trimmed(without(n, more, 10), 1 - e)
+      }
+    }
+  }
+}
+
+// Round n / unit to the nearest integer, with ties to even.
+@no_suspend
+fn without(n: Int, more: Bool, unit: Int) -> Int {
+  let whole = n / unit
+  let twice = n % unit * 2
+  case twice > unit || twice == unit && { more || whole % 2 == 1 } { True -> whole + 1 False -> whole }
+}
+
+/// Formats `value` with the fewest digits that identify it. An inspected
+/// integer has no fraction while every integer of its size is a `Float`.
+@internal @no_suspend
+pub fn format(value: Float, inspected: Bool) -> String {
+  let size = float.absolute_value(value)
+  let sign = case value <. 0.0 { True -> "-" False -> "" }
+  case size {
+    _ if size != size -> "NaN"
+    _ if size == 0.0 -> case inspected { True -> "0" False -> "0.0" }
+    _ if size >. 1.7976931348623157e308 -> sign <> "Infinity"
+    _ -> {
+      let Decimal(m, e) = shortest(size)
+      sign <> layout(int.to_string(m), e, inspected && size <. 9007199254740992.0)
+    }
+  }
+}
+
+@no_suspend
+fn layout(digits: String, e: Int, whole: Bool) -> String {
+  let count = string.byte_length(digits)
+  let point = count + e
+  case point {
+    _ if point < -5 || point > 21 -> {
+      let fraction = case count { 1 -> "0" _ -> string.cut(digits, 1, count - 1) }
+      string.cut(digits, 0, 1) <> "." <> fraction <> "e" <> int.to_string(point - 1)
+    }
+    _ if point <= 0 -> "0." <> zeros(-point) <> digits
+    _ if point < count -> string.cut(digits, 0, point) <> "." <> string.cut(digits, point, count - point)
+    _ -> digits <> zeros(e) <> case whole { True -> "" False -> ".0" }
+  }
+}
+
+@no_suspend
+fn zeros(n: Int) -> String { string.cut("000000000000000000000", 0, n) }
+
+// These powers of ten are exact.
+@no_suspend
+fn ten(n: Int) -> Float {
+  case n {
+    0 -> 1.0 1 -> 10.0 2 -> 100.0 3 -> 1000.0 4 -> 10000.0 5 -> 100000.0 6 -> 1000000.0 7 -> 10000000.0
+    8 -> 100000000.0 9 -> 1000000000.0 10 -> 10000000000.0 11 -> 100000000000.0 12 -> 1000000000000.0
+    13 -> 10000000000000.0 14 -> 100000000000000.0 15 -> 1000000000000000.0 16 -> 1.0e16 17 -> 1.0e17
+    18 -> 1.0e18 19 -> 1.0e19 20 -> 1.0e20 21 -> 1.0e21 _ -> 1.0e22
+  }
+}
+
+// Move a power out of range of the exponents that leave room for its rest.
+@no_suspend
+fn unit(e: Int) -> Float {
+  case e {
+    _ if e < -264 -> 7.458340731200207e-155
+    _ if e >= 286 -> 1.3407807929942597e154
+    _ -> 1.0
+  }
+}
+
+// The Float nearest to 10^(22 × q) / unit(22 × q).
+@no_suspend
+fn high(q: Int) -> Float {
+  case q {
+    -16 -> 1.3407807929942597e-198 -15 -> 1.3407807929942598e-176 -14 -> 1.3407807929942598e-154 -13 -> 1.3407807929942598e-132
+    -12 -> 1.0e-264 -11 -> 1.0e-242 -10 -> 1.0e-220 -9 -> 1.0e-198
+    -8 -> 1.0e-176 -7 -> 1.0e-154 -6 -> 1.0e-132 -5 -> 1.0e-110
+    -4 -> 1.0e-88 -3 -> 1.0e-66 -2 -> 1.0e-44 -1 -> 1.0e-22
+    0 -> 1.0 1 -> 1.0e22 2 -> 1.0e44 3 -> 1.0e66
+    4 -> 1.0e88 5 -> 1.0e110 6 -> 1.0e132 7 -> 1.0e154
+    8 -> 1.0e176 9 -> 1.0e198 10 -> 1.0e220 11 -> 1.0e242
+    12 -> 1.0e264 13 -> 7.458340731200207e131 14 -> 7.458340731200207e153 _ -> 7.458340731200207e175
+  }
+}
+
+// The Float nearest to what high(q) leaves out.
+@no_suspend
+fn low(q: Int) -> Float {
+  case q {
+    -16 -> -1.1875092823611224e-215 -15 -> -5.540823033436639e-193 -14 -> -4.403531292177228e-171 -13 -> -6.763484029831207e-149
+    -12 -> -1.2213672486375396e-281 -11 -> 3.0632120172299876e-259 -10 -> 7.606440013180328e-238 -9 -> 8.751979007754662e-215
+    -8 -> 4.085789420184388e-194 -7 -> 2.7091301680308315e-171 -6 -> 1.40567366405444e-149 -5 -> -5.1221963480540186e-127
+    -4 -> 6.6104605356325366e-105 -3 -> 2.415206322322255e-83 -2 -> 4.700987842202463e-61 -1 -> -4.859677432657087e-39
+    0 -> 0.0 1 -> 0.0 2 -> -8.821361405306423e27 3 -> 5.467766613175255e49
+    4 -> 4.0583275543649637e71 5 -> -2.3569367514170256e93 6 -> 9.170432597638724e114 7 -> -3.6947545688058227e137
+    8 -> -7.44898050207432e158 9 -> -1.75355415660194e181 10 -> 3.562757926310489e202 11 -> -5.0961029563700274e225
+    12 -> -4.414051890289529e247 13 -> -2.460403013412514e115 14 -> -8.188559745789452e136 _ -> -2.983645105884819e159
+  }
+}
