@@ -1387,6 +1387,73 @@ pub fn main() {
                         if line:
                             self.assertRegex(p.stderr, rf'^src/main\.fl:{line}:\d+: integer overflow\n$'.encode())
 
+    def test_closures_lend_or_give_captures(self):
+        # The last call may move the captures out. An earlier one may not,
+        # even though nothing else refers to them, and what a callback
+        # returns or stores must outlive the closure.
+        many = range(63)
+        wide = f'''fn wide(s: String) -> fn(String) -> String {{
+{''.join(f'  let x{i} = s <> "{i % 10}"' + chr(10) for i in many)}  fn(t) {{ t <> {' <> '.join(f'x{i}' for i in many)} }}
+}}
+'''
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text(wide + '''import flint/bytes
+import flint/int
+import flint/io
+import flint/list
+import flint/string
+type Job { Job(run: fn(String) -> List(String), name: String) }
+fn pick(kind: Int, a: bytes.Bytes, b: bytes.Bytes) -> fn(Int) -> Int {
+  case kind { 0 -> fn(i) { i } 1 -> fn(i) { bytes.get_or(a, i, -1) } _ -> fn(i) { bytes.get_or(a, i, -1) + bytes.get_or(b, i, -1) } }
+}
+fn sum(f: fn(Int) -> Int, n: Int, acc: Int) -> Int { case n { 0 -> acc _ -> sum(f, n - 1, acc + f(n - 1)) } }
+fn text(kind: Int, s: String, t: String) -> fn(String) -> List(String) {
+  case kind {
+    0 -> fn(_) { [s] }
+    1 -> fn(x) { case string.byte_length(s) > string.byte_length(x) { True -> [t, x] False -> [x] } }
+    2 -> fn(x) { case s == x { True -> [] False -> [int.to_string(string.byte_length(s) + string.byte_length(x))] } }
+    3 -> fn(_) { ["none"] }
+    _ -> { let inner = text(kind - 4, t, s) fn(x) { list.append(inner(x), [s, s]) } }
+  }
+}
+fn size(s: String, x: String) -> Int { string.byte_length(s) * 10 + string.byte_length(x) }
+fn sizes(kind: Int, s: String) -> fn(String) -> Int { case kind { 0 -> fn(x) { size(s, x) } _ -> fn(x) { size(x, s) } } }
+fn again(f: fn(String) -> List(String), n: Int, acc: List(String)) -> List(String) {
+  case n { 0 -> list.append(f("last"), acc) _ -> again(f, n - 1, list.append(f(int.to_string(n)), acc)) }
+}
+fn nested(kind: Int, s: String) -> fn(String) -> fn(String) -> String { case kind { 0 -> fn(a) { fn(b) { s <> a <> b } } _ -> fn(a) { fn(_) { a } } } }
+pub fn main() {
+  let assert Ok(line) = io.read_line()
+  let s = "s" <> line
+  let t = "t" <> line
+  let a = bytes.from_string(string.repeat(s, 2000))
+  let b = bytes.from_string("b" <> line)
+  assert list.map([0, 1, 2], fn(k) { sum(pick(k, a, b), 4000, 0) }) == [7998000, 326000, 322148]
+  assert list.map([0, 1, 2, 3, 4, 5, 6, 7], fn(k) { string.join(again(text(k, s, t), 1, []), ",") })
+    == ["s0,s0", "last,t0,1", "6,3", "none,none", "t0,s0,s0,t0,s0,s0", "last,s0,s0,s0,1,s0,s0", "6,s0,s0,3,s0,s0", "none,s0,s0,none,s0,s0"]
+  assert text(1, s, t)("") == ["t0", ""]
+  let f = sizes(string.byte_length(line) - 1, s)
+  let g = sizes(string.byte_length(line), s)
+  assert [f("abc"), f("abcd" <> line), g("abc"), g(s)] == [23, 25, 32, 22]
+  let Job(run, name) = Job(text(1, s <> "long", t), "job" <> line)
+  assert #(run(name), name) == #(["t0", "job0"], "job0")
+  let h = nested(string.byte_length(line) - 1, s)
+  let k = h("a" <> line)
+  assert k("b") <> k("c") <> h("d")("e") == "s0a0bs0a0cs0de"
+  assert nested(7, s)("only" <> line)("x") == "only0"
+  let w = wide(s)
+  assert string.byte_length(w("")) == 189
+  assert string.byte_length(w(s)) == 191
+  io.println(s <> t)
+}
+''')
+                for release in ((), ('--release',)):
+                    self.invoke(project, compiler, 'build', *release)
+                    p = self.invoke(project, project / 'build/probe', stdin=b'0\n')
+                    self.assertEqual(p.stdout, b's0t0\n')
+
     def test_path_rules(self):
         # Run both platforms' rules everywhere by replacing the one platform
         # check in a copy of the library, then the library itself for this host.

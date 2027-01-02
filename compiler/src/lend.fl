@@ -143,6 +143,24 @@ fn lend(lent: List(Bool), args: List(core.Expr), acc: List(core.Expr)) -> Result
   }
 }
 
+// A closure that only forwards to a reader lends it what it can. The entry
+// in llvm.fl keeps the environment alive until the reader returns.
+fn forward(table: Dict(String, List(Bool)), captures: List(core.Expr), body: core.Expr) -> Result(core.Expr, Nil) {
+  case body {
+    core.Expr(at, t, core.Direct(f, args)) -> {
+      use lent <- result.try(dict.get(table, f))
+      let xs = list.map2(args, lent, fn(x, open) { case open, x { True, core.Expr(l, xt, core.Local(n)) -> core.Expr(l, xt, core.Borrow(n)) _, _ -> x } })
+      let plain = list.all(args, fn(x) { case x { core.Expr(_, _, core.Local(_)) -> True _ -> False } })
+      let useful = list.any(captures, fn(c) { case c {
+        core.Expr(_, _, core.Local(n)) | core.Expr(_, _, core.Copy(n)) -> list.any(xs, fn(x) { case x { core.Expr(_, _, core.Borrow(b)) -> b == n _ -> False } })
+        _ -> False
+      } })
+      case plain && useful { True -> Ok(core.Expr(at, t, core.Direct(name(f), xs))) False -> Error(Nil) }
+    }
+    _ -> Error(Nil)
+  }
+}
+
 fn block(table: Dict(String, List(Bool)), e: core.Expr, steps: List(core.Step)) -> core.Expr {
   case e {
     core.Expr(at, _, core.Let(n, value, body)) -> block(table, body, [core.Step(at, n, expr(table, value)), ..steps])
@@ -169,7 +187,7 @@ fn expr(table: Dict(String, List(Bool)), e: core.Expr) -> core.Expr {
       core.Neg(a) -> core.Neg(go(a))
       core.Match(x, arms) -> core.Match(go(x), list.map(arms, fn(arm) { let core.Arm(p, body) = arm core.Arm(p, go(body)) }))
       core.Drop(xs, body) -> core.Drop(xs, go(body))
-      core.Closure(xs, ps, body) -> core.Closure(xs, ps, go(body))
+      core.Closure(xs, ps, body) -> core.Closure(xs, ps, result.unwrap(forward(table, xs, body), go(body)))
       core.Join(j, ps, body, start) -> core.Join(j, ps, go(body), go(start))
       _ -> node
     })

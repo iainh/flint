@@ -164,9 +164,9 @@ fn uses(table: Dict(String, List(Bool)), e: core.Expr) -> Bool {
     core.Direct(n, xs) -> dict.has_key(table, n) || some(xs)
     core.Apply(f, xs) -> uses(table, f) || some(xs)
     core.Make(_, xs) -> some(xs)
-    core.Let(_, core.Expr(_, _, core.Lambda(_, _)), _) -> True
+    core.Lambda(_, _) -> True
     core.Binary(_, a, b) | core.Let(_, a, b) -> uses(table, a) || uses(table, b)
-    core.Neg(a) | core.Lambda(_, a) -> uses(table, a)
+    core.Neg(a) -> uses(table, a)
     core.Match(x, arms) -> uses(table, x) || list.any(arms, fn(arm) { let core.Arm(_, body) = arm uses(table, body) })
     _ -> False
   }
@@ -285,11 +285,20 @@ fn change(state: State, scope: Scope, e: core.Expr) -> #(State, core.Expr) {
       done(#(next, core.Binary(op, x, y)))
     }
     core.Neg(a) -> { let #(next, x) = expr(state, scope, a) done(#(next, core.Neg(x))) }
-    core.Lambda(ps, body) -> {
-      // No known callback is free in a lambda, so the same name here is
-      // another binding.
-      let #(next, x) = expr(state, Scope(program, owner, dict.new(), from), body)
-      done(#(next, core.Lambda(ps, x)))
+    core.Lambda(ps, body) -> case known(state, scope, "", e) {
+      // The closure that remains only forwards to its code, which lend.fl
+      // can then give a version that borrows the captures.
+      Ok(#(next, Known(id, captures))) if captures != [] -> {
+        let named = list.index_map(ps, fn(p, i) { case p { core.Param("_", pt) -> core.Param("arg$" <> int.to_string(i), pt) _ -> p } })
+        let call = core.Expr(at, core.ty(body), core.Direct(id, reads(at, list.append(named, captures))))
+        done(#(next, core.Lambda(named, call)))
+      }
+      _ -> {
+        // No known callback is free in a lambda, so the same name here is
+        // another binding.
+        let #(next, x) = expr(state, Scope(program, owner, dict.new(), from), body)
+        done(#(next, core.Lambda(ps, x)))
+      }
     }
     core.Match(x, arms) -> {
       let #(middle, y) = expr(state, scope, x)

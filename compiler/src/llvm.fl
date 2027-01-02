@@ -1051,12 +1051,49 @@ fn invoke(callee: Value, s: Scope, f: core.Expr, args: List(core.Expr)) -> Value
   } }
 }
 
-fn unpack(g: Gen, captures: List(Local), env: Dict(String, Local), i: Int) -> Entry {
+// Load the captures as they are. A caller that keeps the closure tags the
+// environment, and then nothing may move out of it, even if its count is one.
+fn unpack(g: Gen, captures: List(Local), env: Dict(String, Local), i: Int, acc: List(Local)) -> #(Entry, List(Local)) {
   case captures {
-    [] -> Entry(line(g, "%borrow = trunc i64 %env to i1\nbr i1 %borrow, label %body, label %release\nrelease:\ncall void @fl_drop(i64 %closure)\nbr label %body\nbody:"), env)
-    [Local(n, t, _), ..rest] -> case call(g, "@fl_field", ["%closure", num(i)]) {
-      Value(out, v) -> unpack(out, rest, define(env, Local(n, t, v)), i + 1)
+    [] -> #(Entry(line(g, "%borrow = trunc i64 %env to i1"), env), list.reverse(acc))
+    [Local(n, t, _), ..rest] -> {
+      let Value(out, v) = call(g, "@fl_field_borrow.inline", ["%closure", num(i)])
+      let x = Local(n, t, v)
+      unpack(out, rest, define(env, x), i + 1, [x, ..acc])
     }
+  }
+}
+
+fn copies(g: Gen, captures: List(Local)) -> Gen {
+  list.fold(captures, g, fn(acc, c) { let Local(_, t, v) = c case live.managed(t) { True -> line(acc, join(["call i64 @fl_copy(i64 ", v, ")"])) False -> acc } })
+}
+
+// Take the captures with the last reference to the environment, as in
+// Lean 4.19's lean_apply_1, or retain them for a caller that keeps it. An
+// Int can't hold a mask of every slot, so retain them in a larger one too.
+fn own(g: Gen, captures: List(Local)) -> Gen {
+  case list.length(captures) > 60 {
+    True -> line(copies(g, captures), "br i1 %borrow, label %body, label %release\nrelease:\ncall void @fl_drop(i64 %closure)\nbr label %body\nbody:")
+    False -> {
+      let #(_, slots) = list.fold(captures, #(2, 0), fn(acc, c) {
+        let #(bit, mask) = acc
+        let Local(_, t, _) = c
+        #(bit * 2, case live.managed(t) { True -> mask + bit False -> mask })
+      })
+      let share = copies(line(g, "br i1 %borrow, label %share, label %take\nshare:"), captures)
+      line(share, join(["br label %body\ntake:\ncall void @fl_take_fields(i64 %closure, i64 ", num(slots), ")\nbr label %body\nbody:"]))
+    }
+  }
+}
+
+// The names that lend.forward marked.
+fn lent(body: core.Expr) -> List(String) {
+  case body {
+    core.Expr(_, _, core.Direct(f, args)) -> case lend.is_reader(f) {
+      True -> list.filter_map(args, fn(x) { case x { core.Expr(_, _, core.Borrow(n)) -> Ok(n) _ -> Error(Nil) } })
+      False -> []
+    }
+    _ -> []
   }
 }
 
@@ -1085,18 +1122,24 @@ fn function(g: Gen, names: Dict(String, core.Fun), self: String, job: Job, count
       let policy = case recursion.clone(self) { True -> " alwaysinline" False -> inline_policy(body) }
       let head = line(g, join([linkage, id, "(", prefix, signature, ")", policy, " {"]))
       let bound = list.fold(args, dict.new(), define)
-      let entry = case captures {
+      // live.fl renames a parameter with no uses to _.
+      let unused = fn(g) { list.fold(args, g, fn(state, item) { case item { Local("_", t, v) -> drop(state, t, v) _ -> state } }) }
+      let scope = fn(env) { Scope(names, Frame(self, id, counter), path, env) }
+      case captures, lent(body) {
         // lift emits immortal boxes when there is no environment to unpack.
-        [] -> Entry(head, bound)
-        _ -> unpack(line(head, "%closure = and i64 %env, -2"), captures, bound, 1)
-      }
-      case entry {
-        Entry(out, env) -> {
-          // live.fl renames a parameter with no uses to _.
-          let start = list.fold(args, out, fn(state, item) {
-            case item { Local("_", t, v) -> drop(state, t, v) _ -> state }
-          })
-          case expr(start, Scope(names, Frame(self, id, counter), path, env), body, True) { Value(end, _) -> line(end, "}") }
+        [], _ -> { let Value(end, _) = expr(unused(head), scope(bound), body, True) line(end, "}") }
+        _, [] -> {
+          let #(Entry(out, env), loaded) = unpack(line(head, "%closure = and i64 %env, -2"), captures, bound, 1, [])
+          let Value(end, _) = expr(unused(own(out, loaded)), scope(env), body, True)
+          line(end, "}")
+        }
+        _, loans -> {
+          let kept = fn(x) { let Local(n, _, _) = x list.contains(loans, n) }
+          let #(Entry(out, env), loaded) = unpack(line(head, "%closure = and i64 %env, -2"), captures, bound, 1, [])
+          let start = unused(copies(out, list.filter(loaded, fn(x) { !kept(x) })))
+          let Value(read, v) = expr(start, scope(env), body, False)
+          let ready = list.fold(list.filter(args, kept), read, fn(acc, x) { let Local(_, t, a) = x drop(acc, t, a) })
+          line(ready, join(["br i1 %borrow, label %kept, label %release\nrelease:\ncall void @fl_drop(i64 %closure)\nbr label %kept\nkept:\nret i64 ", v, "\n}"]))
         }
       }
     }

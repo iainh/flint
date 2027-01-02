@@ -1,8 +1,10 @@
 # Transfer or borrow closure captures
 
-**Proposal.** [Eliminate known closures](closure-elimination.md) first. For closures that remain, transfer captures when an invocation consumes the last owner. When the caller keeps the closure alive, borrow captures that the callback only reads. Transfer alone removed 305,817 retain/release pairs during serial parsing, but saved no additional pairs after eliminating standalone `result.try` closures on that workload.
+**Proposal, implemented in 0.24.** [Eliminate known closures](closure-elimination.md) first. For closures that remain, transfer captures when an invocation consumes the last owner. When the caller keeps the closure alive, borrow captures that the callback only reads. Transfer alone removed 305,817 retain/release pairs during serial parsing, but saved no additional pairs after eliminating standalone `result.try` closures on that workload.
 
 A closure packages code with the values it captures. The compiler must answer two questions separately: who owns the package during this call, and which captured values need their own owners? A callback can return one capture and only inspect another. Neither how often the callback runs nor `@noescape` answers both questions.
+
+In 0.24 neither compiler retains a captured buffer in the repeated reads below, for either spelling. Zig needed no new work: its dispatchers count as [readers](../src/borrow.zig), so they lend the captures on. In the [self-hosted compiler](../compiler/src/llvm.fl), a closure's entry takes the captures with the last reference and retains them for a caller that keeps the closure. Release builds also move each remaining lambda's body into a function of its own. If that function only reads a capture, the entry lends it. [The bootstrap notes](../bench/bootstrap.md#closures-lend-or-give-their-captures) have the measurements. The rest of this proposal describes the compilers before that change.
 
 ## Both compilers already borrow closures
 

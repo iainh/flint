@@ -585,7 +585,7 @@ Work in this order. The proposals measured Flint 0.22.0 on the compiler's own pa
 - [x] Finish [borrowing projected fields](proposals/field-projection-borrowing.md). Cover nested literal tests in the Zig compiler and explicit patterns in the self-hosted compiler. Retain escaping children before releasing the root.
 - [x] [Specialize higher-order helpers](proposals/higher-order-specialization.md) through wrappers and unchanged recursive arguments in release builds. Keep the library rules for incremental builds, which can't see what other callers pass.
 - [ ] [Infer callback and field demand](proposals/demand-analysis.md) on specialized Core once a change above needs it. Compare local bounds with recursive summaries. Preserve effects and traps in unused operands.
-- [ ] [Transfer exclusive closure captures and borrow repeated reads](proposals/closure-ownership.md) for the closures that remain. Preserve shared environments, escaping captures and worker cleanup. Measure each compiler against its own baseline.
+- [x] [Transfer exclusive closure captures and borrow repeated reads](proposals/closure-ownership.md) for the closures that remain. Preserve shared environments, escaping captures and worker cleanup. Measure each compiler against its own baseline.
 
 ### Move standard library policy out of C
 

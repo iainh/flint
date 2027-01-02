@@ -360,6 +360,20 @@ Parsing alone gains little: 1.4% with `flint`, and no clear change with `front`.
 
 The pass has a price. Clean release builds of the same source take 2–4% longer with `flint`, mostly in Clang. With `front` they take 2.3% less, because the faster compiler and the smaller program save more than the pass costs.
 
+## Closures lend or give their captures
+
+Some closures remain because the callback is chosen at run time. This matters when a loop calls one: the self-hosted compiler used to retain every captured buffer on every call. Now the entry moves the captures out when the call has the last reference, and lends them to a body that only reads them. `flint` already made no retains here.
+
+These loops call a callback that `pick` chose from three, for 20 million calls in the first two rows and 5 million in the last. Medians of seven runs, built by `front`.
+
+| Callback | Before, ms | After, ms |
+|---|---:|---:|
+| Kept, reads one buffer | 409 | 40 |
+| Kept, reads two buffers | 623 | 46 |
+| New for each call | 291 | 187 |
+
+The compiler itself doesn't get faster, because it has few such closures left. Its code grows by 0.05%.
+
 ## Known callbacks and safe list fusion
 
 For `list.fold` and `list.map_reduce`, both compilers can call a project function or inline lambda directly. The worker passes captured `Int` and `Bool` values as arguments. Dynamic callbacks and managed captures still use closures. This alone changes no callback order: `map_reduce` already interleaves its two callbacks.
