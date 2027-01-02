@@ -26,18 +26,6 @@ type Walk { Walk(String, Dict(Int, Split), Dict(Int, Bool)) }
 // GHC's -fmax-worker-args default. More arguments only move to the stack.
 const most = 10
 
-fn children(e: core.Expr) -> List(core.Expr) {
-  let core.Expr(_, _, node) = e
-  case node {
-    core.Direct(_, xs) | core.Make(_, xs) -> xs
-    core.Apply(f, xs) -> [f, ..xs]
-    core.Binary(_, a, b) | core.Let(_, a, b) -> [a, b]
-    core.Neg(a) | core.Lambda(_, a) -> [a]
-    core.Match(x, arms) -> [x, ..list.map(arms, fn(arm) { let core.Arm(_, body) = arm body })]
-    _ -> []
-  }
-}
-
 // Find the records that calls build for each function.
 type Built = Dict(String, Dict(Int, Split))
 
@@ -55,7 +43,7 @@ fn built(pending: List(core.Expr), found: Built) -> Built {
         } })
         _ -> found
       }
-      built(list.fold(children(e), rest, fn(acc, x) { [x, ..acc] }), next)
+      built(list.fold(joins.children(e), rest, fn(acc, x) { [x, ..acc] }), next)
     }
   }
 }
@@ -64,7 +52,7 @@ fn calls(pending: List(core.Expr), self: String) -> Bool {
   case pending {
     [] -> False
     [core.Expr(_, _, core.Direct(name, _)), .._] if name == self -> True
-    [e, ..rest] -> calls(list.fold(children(e), rest, fn(acc, x) { [x, ..acc] }), self)
+    [e, ..rest] -> calls(list.fold(joins.children(e), rest, fn(acc, x) { [x, ..acc] }), self)
   }
 }
 

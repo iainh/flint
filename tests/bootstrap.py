@@ -1816,6 +1816,64 @@ pub fn main() {
                     self.invoke(project, compiler, 'build', '--release')
                     self.assertEqual(self.invoke(project, 'build/probe', stdin=b'').stdout, b'ok\n')
 
+    def test_small_consumers_open_in_their_callers(self):
+        # A Result bound for the next match, or given to result.unwrap, needs
+        # no box. The producer still runs once, before the arms and after the
+        # arguments on its left, and a fallback with an effect runs after it.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/bytes
+import flint/dict
+import flint/int
+import flint/io
+import flint/result
+import flint/string
+fn say(s: String) -> String { io.println(s) s <> "." }
+fn parse(s: String) -> Result(String, String) { case say(s) { "a" <> rest -> Ok(rest) other -> Error(other) } }
+fn pick(before: String, r: Result(String, String), after: String) -> String { case r { Ok(x) -> before <> x <> after Error(e) -> e <> after <> before } }
+fn bound(s: String, n: Int) -> String { let r = parse(s) case r { Ok(x) if n > 2 -> x <> "+" Ok(x) -> x Error(e) -> e <> s } }
+fn kept(s: String) -> String { let r = parse(s) let x = case r { Ok(x) -> x Error(_) -> "no" } case r == Ok(x) { True -> x <> "=" False -> x } }
+fn hidden(r: String) -> String { let x = parse(r) let r = case x { Ok(x) -> x Error(r) -> r <> "!" } r <> r }
+fn step(x: Result(Int, String), k: Int) -> Result(Int, String) { case x { Ok(n) -> Ok(n + k) Error(e) -> Error(e <> "!") } }
+// Nothing can reach the last arm, the only one that reads z.
+fn ruled_out(k: Int) -> String { let z = "z" <> int.to_string(k) case step(case k > 9 { True -> Ok(1) False -> Ok(2) }, k) { Ok(x) -> int.to_string(x) Error(e) -> z <> e } }
+fn sum(d: bytes.Bytes, n: Int, acc: Int) -> Int {
+  case n {
+    0 -> acc
+    _ -> {
+      let r = { use a <- result.try(bytes.get(d, n % 9)) use b <- result.try(case a % 2 { 0 -> Ok(a + n) _ -> Error(Nil) }) Ok(a + b) }
+      let add = result.unwrap(r, 1)
+      sum(d, n - 1, acc + add)
+    }
+  }
+}
+pub fn main() {
+  assert pick(say("l"), parse("ab"), say("r")) == "l.b.r."
+  assert pick("<", parse("b"), ">") == "b.><"
+  assert bound("ax", 3) == "x.+" && bound("ay", 2) == "y." && bound("z", 3) == "z.z"
+  assert kept("aq") == "q.=" && kept("q") == "no"
+  assert hidden("aw") == "w.w." && hidden("w") == "w.!w.!"
+  assert ruled_out(4) == "6" && ruled_out(10) == "11"
+  assert result.unwrap(step(Error("e"), 1), 7) == 7
+  let names = dict.insert(dict.new(), "k", "v" <> int.to_string(1))
+  assert result.unwrap(dict.get(names, "k"), "none") <> result.unwrap(dict.get(names, "j"), "none") == "v1none"
+  assert dict.get(names, "k") == Ok("v1")
+  io.println_int(sum(bytes.from_string("abcdefgh"), 20, 0))
+}
+''')
+                data = b'abcdefgh'
+                total = sum(2 * data[n % 9] + n if n % 9 < 8 and data[n % 9] % 2 == 0 else 1 for n in range(1, 21))
+                out = b'l\nab\nr\nb\nax\nay\nz\naq\nq\naw\nw\n%d\n' % total
+                self.build(compiler, project, 'probe', [(b'', 0, out, b'')])
+                if compiler == FRONT:
+                    ir = self.invoke(project, compiler, '--llvm').stdout.decode()
+                    body = ir.split('@"fl.main.sum"(i64 noundef', 1)[1].split('\n}', 1)[0]
+                    self.assertNotIn('@fl_make1(', body)
+                if compiler == FLINT:
+                    self.invoke(project, compiler, 'build', '--release')
+                    self.assertEqual(self.invoke(project, 'build/probe', stdin=b'').stdout, out)
+
     def test_line_ownership_and_byte_reads(self):
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/io

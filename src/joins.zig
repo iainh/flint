@@ -532,10 +532,12 @@ pub const Pass = struct {
 
 // Put a callee's blocks in its caller, so that the tests above see what it
 // builds. Release builds only: incremental machine code is cached for one
-// function at a time. Two kinds of call qualify. A private function with one
+// function at a time. Three kinds of call qualify. A private function with one
 // call site moves without growing the program; this includes a callback that
-// runs once. A small producer may be copied when its caller only takes the
-// result apart. GHC 9.12.2 gives the same discount in Core/Unfold.hs.
+// runs once. A small consumer such as result.unwrap may be copied when it only
+// takes apart a value made for that call, and a small producer when its caller
+// only takes the result apart. GHC 9.12.2 gives the same discounts in
+// Core/Unfold.hs.
 pub fn open(a: A, p: m.Program) !m.Program {
     const functions = try a.dupe(m.Function, p.functions);
     // A named constant is a function without parameters. Use its value, so
@@ -556,7 +558,7 @@ pub fn open(a: A, p: m.Program) !m.Program {
     }
     var work = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer work.deinit();
-    var o = Open{ .a = a, .work = &work, .functions = functions, .sites = try a.alloc(u32, functions.len), .state = try a.alloc(Open.State, functions.len) };
+    var o = Open{ .a = a, .work = &work, .types = p.types, .functions = functions, .sites = try a.alloc(u32, functions.len), .state = try a.alloc(Open.State, functions.len) };
     @memset(o.sites, 0);
     @memset(o.state, .new);
     for (functions) |f| for (f.blocks) |b| for (b.insts) |i| {
@@ -564,8 +566,11 @@ pub fn open(a: A, p: m.Program) !m.Program {
     };
     for (0..functions.len) |id| try o.single(id);
     // Open one level of the bodies as they are now, so recursion can't unroll.
-    o.functions = try a.dupe(m.Function, functions);
-    for (functions, o.state, 0..) |*f, s, id| if (s != .moved) try o.expand(f, id, true);
+    // Consumers go first: they show which results are only taken apart.
+    for ([_]Open.Kind{ .consumer, .producer }) |kind| {
+        o.functions = try a.dupe(m.Function, functions);
+        for (functions, o.state, 0..) |*f, s, id| if (s != .moved) try o.expand(f, id, kind);
+    }
     try spread(a, &work, p.types, functions);
     return .{ .types = p.types, .functions = functions, .stage = p.stage };
 }
@@ -719,11 +724,13 @@ fn spread(a: A, work: *std.heap.ArenaAllocator, types: []const m.Type, functions
 const Open = struct {
     a: A,
     work: *std.heap.ArenaAllocator,
+    types: []const m.Type,
     functions: []m.Function,
     sites: []u32,
     state: []State,
 
     const State = enum { new, active, done, moved };
+    const Kind = enum { single, consumer, producer };
     const limit = 60;
 
     fn single(o: *Open, id: usize) std.mem.Allocator.Error!void {
@@ -732,18 +739,21 @@ const Open = struct {
         for (o.functions[id].blocks) |b| for (b.insts) |i| {
             if (i.op == .call and i.op.call.target == .function) try o.single(i.op.call.target.function);
         };
-        o.expand(&o.functions[id], id, false) catch return error.OutOfMemory;
+        o.expand(&o.functions[id], id, .single) catch return error.OutOfMemory;
         if (o.state[id] == .active) o.state[id] = .done;
     }
 
-    fn wanted(o: *Open, id: usize, i: m.Inst, apart: []const bool, small: bool) bool {
+    fn wanted(o: *Open, id: usize, i: m.Inst, apart: []const bool, kind: Kind) bool {
         if (i.op != .call or i.op.call.target != .function) return false;
         const at = i.op.call.target.function;
         if (at == id) return false;
         const f = o.functions[at];
         // The verifier reads a C import's signature off its wrapper.
         if (ir.forwardingTarget(f)) |t| if (t == .foreign) return false;
-        if (!small) return o.sites[at] == 1 and !f.public and o.state[at] == .done;
+        if (kind == .single) return o.sites[at] == 1 and !f.public and o.state[at] == .done;
+        if (kind == .consumer) return for (i.op.call.args, f.blocks[0].params) |v, x| {
+            if (apart[v] and consumes(f, at, x)) break true;
+        } else false;
         if (!apart[i.out.?]) return false;
         var size: usize = 0;
         var boxes = false;
@@ -762,13 +772,63 @@ const Open = struct {
         return boxes and size <= limit;
     }
 
-    fn expand(o: *Open, f: *m.Function, id: usize, small: bool) !void {
+    // Whether a small function only tests a parameter and reads its fields.
+    fn consumes(f: m.Function, id: usize, x: V) bool {
+        var size: usize = 0;
+        var read = false;
+        for (f.blocks) |b| {
+            size += b.insts.len;
+            if (size > limit) return false;
+            for (b.insts) |i| {
+                if (i.op == .call and i.op.call.target == .function and i.op.call.target.function == id) return false;
+                var two: [2]V = undefined;
+                if (std.mem.findScalar(V, Pass.operands(i, &two), x) == null) continue;
+                if (i.op != .tag and i.op != .field) return false;
+                read = true;
+            }
+            if (b.term == .ret and b.term.ret == x) return false;
+            var term = b.term;
+            for (Pass.edges(&term)) |maybe| if (maybe) |e| {
+                if (std.mem.findScalar(V, e.args, x) != null) return false;
+            };
+        }
+        return read;
+    }
+
+    // Boxes that this function makes or receives from a call or a branch, and
+    // then uses once.
+    fn lone(o: *Open, w: A, f: m.Function, out: []bool) !void {
+        const uses = try w.alloc(u32, f.values.len);
+        @memset(uses, 0);
+        for (f.blocks, 0..) |b, n| {
+            if (n != 0) for (b.params) |v| {
+                out[v] = true;
+            };
+            for (b.insts) |i| {
+                if (i.op == .make or (i.op == .call and i.op.call.target == .function)) out[i.out.?] = true;
+                var two: [2]V = undefined;
+                for (Pass.operands(i, &two)) |v| uses[v] += 1;
+            }
+            if (b.term == .ret) uses[b.term.ret] += 1;
+            var term = b.term;
+            for (Pass.edges(&term)) |maybe| if (maybe) |e| for (e.args) |v| {
+                uses[v] += 1;
+            };
+        }
+        for (out, uses, f.values) |*x, n, t| x.* = x.* and n == 1 and for (o.types[t].variants) |fields| {
+            if (fields.len != 0) break true;
+        } else false;
+    }
+
+    fn expand(o: *Open, f: *m.Function, id: usize, kind: Kind) !void {
         _ = o.work.reset(.retain_capacity);
         const w = o.work.allocator();
-        // Results that nothing uses except a test or a projection.
+        // For a producer, results that nothing uses except a test or a
+        // projection. For a consumer, arguments that nothing else uses.
         const apart = try w.alloc(bool, f.values.len);
         @memset(apart, false);
-        if (small) {
+        if (kind == .consumer) try o.lone(w, f.*, apart);
+        if (kind == .producer) {
             const read = try w.alloc(bool, f.values.len);
             @memset(read, false);
             @memset(apart, true);
@@ -791,7 +851,7 @@ const Open = struct {
         }
         var found = false;
         for (f.blocks) |b| for (b.insts) |i| {
-            found = found or o.wanted(id, i, apart, small);
+            found = found or o.wanted(id, i, apart, kind);
         };
         if (!found) return;
 
@@ -805,13 +865,13 @@ const Open = struct {
             var at = first;
             var insts: List(m.Inst) = .empty;
             for (b.insts) |i| {
-                if (!o.wanted(id, i, apart, small)) {
+                if (!o.wanted(id, i, apart, kind)) {
                     try insts.append(w, i);
                     continue;
                 }
                 const target = i.op.call.target.function;
                 const g = o.functions[target];
-                if (!small) o.state[target] = .moved;
+                if (kind == .single) o.state[target] = .moved;
                 const names = try w.alloc(V, g.values.len);
                 for (names, values.items.len..) |*v, n| v.* = @intCast(n);
                 try values.appendSlice(w, g.values);

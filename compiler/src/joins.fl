@@ -81,6 +81,18 @@ fn any_leaf(e: core.Expr, f: fn(core.Expr) -> Bool) -> Bool {
   }
 }
 
+// The joins that some result of an expression jumps to.
+fn targeted(e: core.Expr, found: Dict(String, Bool)) -> Dict(String, Bool) {
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Let(_, _, body) -> targeted(body, found)
+    core.Match(_, arms) -> list.fold(arms, found, fn(acc, arm) { let core.Arm(_, body) = arm targeted(body, acc) })
+    core.Join(_, _, body, start) -> targeted(start, targeted(body, found))
+    core.Jump(j, _) -> dict.insert(found, j, True)
+    _ -> found
+  }
+}
+
 // Rename free names through env. With a suffix, rename every binder too, so
 // that a body can move into another scope without capturing its names.
 fn binder(env: Dict(String, String), suffix: String, n: String) -> Dict(String, String) {
@@ -308,6 +320,25 @@ fn placeless(e: core.Expr) -> Bool {
   }
 }
 
+// Bind the arguments of a call for its body. A variable stands for its
+// parameter: binding it again would take a second reference. The suffix keeps
+// the body's own names apart from it.
+fn arguments(id: Int, pairs: List(#(core.Param, core.Expr))) -> #(List(core.Step), Dict(String, String), String) {
+  let suffix = "$" <> int.to_string(id)
+  let #(steps, env) = list.fold(pairs, #([], dict.new()), fn(acc, pair) {
+    let #(steps, env) = acc
+    case pair {
+      #(core.Param("_", _), core.Expr(_, _, core.Local(_))) -> acc
+      #(core.Param(n, _), core.Expr(_, _, core.Local(x))) -> #(steps, dict.insert(env, n, x))
+      #(core.Param(n, _) as p, core.Expr(at, _, _) as arg) -> {
+        let #(_, inner) = scope([p], env, suffix)
+        #([core.Step(at, renamed(inner, n), arg), ..steps], inner)
+      }
+    }
+  })
+  #(steps, env, suffix)
+}
+
 // Inlining pays when it exposes a constructor to the match around the call.
 // GHC discounts such a call in Core/Unfold.hs. Stay within the module unless
 // the body is placeless, and open just one level: the producer's own calls
@@ -322,21 +353,7 @@ fn open(state: State, x: core.Expr) -> Result(#(State, core.Expr), Nil) {
       case boxes {
         False -> Error(Nil)
         True -> {
-          let suffix = "$" <> int.to_string(id)
-          // A variable stands for its parameter. Binding it again would
-          // take a second reference. The suffix keeps the body's own names
-          // apart from it.
-          let #(steps, env) = list.fold(list.zip(ps, args), #([], dict.new()), fn(acc, pair) {
-            let #(steps, env) = acc
-            case pair {
-              #(core.Param("_", _), core.Expr(_, _, core.Local(_))) -> acc
-              #(core.Param(n, _), core.Expr(_, _, core.Local(x))) -> #(steps, dict.insert(env, n, x))
-              #(core.Param(n, _) as p, arg) -> {
-                let #(_, inner) = scope([p], env, suffix)
-                #([core.Step(at, renamed(inner, n), arg), ..steps], inner)
-              }
-            }
-          })
+          let #(steps, env, suffix) = arguments(id, list.zip(ps, args))
           let #(State(next, _, _), opened) = expr(State(id + 1, dict.new(), self), rename(body, env, suffix))
           Ok(#(State(next, functions, self), core.sequence(steps, opened)))
         }
@@ -347,6 +364,8 @@ fn open(state: State, x: core.Expr) -> Result(#(State, core.Expr), Nil) {
 }
 
 const limit = 60
+// A consumer is copied for one match, so only a few nodes repay it.
+const small = 20
 
 // state.fl names the version of a loop that takes a record's fields.
 pub fn worker(name: String) -> String { name <> "$state" }
@@ -400,9 +419,12 @@ fn split(state: State, at, out: core.Ty, x: core.Expr, arms: List(core.Arm)) -> 
         } })
       })
       let start = leaves(Site(targets, shapes, hidden, out), x, [])
+      // live.fl learns what an arm reads from the jumps to it. Leave out an
+      // arm that a known constructor rules out.
+      let used = targeted(start, dict.new())
       Ok(#(State(id + 1, functions, self), list.fold(targets, start, fn(rest, target) {
         let Target(Shape(_, _, _, body), j, ps) = target
-        core.Expr(at, out, core.Join(j, ps, body, rest))
+        case dict.has_key(used, j) { True -> core.Expr(at, out, core.Join(j, ps, body, rest)) False -> rest }
       })))
     }
   }
@@ -420,6 +442,68 @@ fn cast(e: core.Expr) -> Result(String, Nil) {
   }
 }
 
+// A name or a constant: evaluating it later changes nothing.
+fn atom(e: core.Expr) -> Bool {
+  let core.Expr(_, _, node) = e
+  case node { core.Local(_) | core.Number(_) | core.Text(_) | core.Make(_, []) -> True _ -> False }
+}
+
+// The rest of a block that sink may read, so that a long one isn't read
+// again for each of its bindings.
+const reach = 400
+
+pub fn children(e: core.Expr) -> List(core.Expr) {
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Direct(_, xs) | core.Make(_, xs) | core.Jump(_, xs) -> xs
+    core.Apply(f, xs) -> [f, ..xs]
+    core.Binary(_, a, b) | core.Let(_, a, b) | core.Join(_, _, a, b) -> [a, b]
+    core.Neg(a) | core.Lambda(_, a) -> [a]
+    core.Match(x, arms) -> [x, ..list.map(arms, fn(arm) { let core.Arm(_, body) = arm body })]
+    _ -> []
+  }
+}
+
+// Whether no part of some expressions has this name, in a bounded search. A
+// binding that hides the name counts as well, which only keeps a box.
+fn absent(pending: List(core.Expr), name: String, left: Int) -> Bool {
+  case pending, left {
+    [], _ -> True
+    _, 0 -> False
+    [core.Expr(_, _, core.Local(n)), .._], _ if n == name -> False
+    [e, ..rest], _ -> absent(list.fold(children(e), rest, fn(acc, x) { [x, ..acc] }), name, left - 1)
+  }
+}
+
+// Put x in place of a name that an expression reads before anything else: as
+// the subject of a match or after nothing but atoms in a call.
+fn first(e: core.Expr, n: String, x: core.Expr) -> Result(core.Expr, Nil) {
+  let core.Expr(at, t, node) = e
+  let here = fn(y) { case y { core.Expr(_, _, core.Local(s)) -> s == n _ -> False } }
+  case node {
+    core.Match(y, arms) -> case here(y) { True -> Ok(core.Expr(at, t, core.Match(x, arms))) False -> Error(Nil) }
+    core.Direct(f, args) -> case list.split_while(args, fn(y) { atom(y) && !here(y) }) {
+      #(before, [y, ..after]) -> case here(y) {
+        True -> Ok(core.Expr(at, t, core.Direct(f, list.append(before, [x, ..after]))))
+        False -> Error(Nil)
+      }
+      _ -> Error(Nil)
+    }
+    core.Let(m, value, rest) if m != "guard$" -> result.map(first(value, n, x), fn(y) { core.Expr(at, t, core.Let(m, y, rest)) })
+    _ -> Error(Nil)
+  }
+}
+
+// A value bound only for the match or call that follows belongs in it. This
+// is GHC's pre-inline-unconditionally for a single occurrence: Peyton Jones
+// and Marlow, Secrets of the Glasgow Haskell Compiler inliner,
+// doi:10.1017/S0956796802004331. Nothing runs in between, so order holds.
+fn sink(n: String, value: core.Expr, body: core.Expr) -> Result(core.Expr, Nil) {
+  let core.Expr(at, t, _) = value
+  use rest <- result.try(first(body, n, core.Expr(at, t, core.Number(0))))
+  case !atom(value) && absent([rest], n, reach) { True -> first(body, n, value) False -> Error(Nil) }
+}
+
 fn block(state: State, e: core.Expr, steps: List(core.Step)) -> #(State, core.Expr) {
   case e {
     core.Expr(_, _, core.Let(n, value, body)) if n != "_" && n != "guard$" -> case cast(value) {
@@ -427,7 +511,10 @@ fn block(state: State, e: core.Expr, steps: List(core.Step)) -> #(State, core.Ex
         let State(id, functions, self) = state
         block(State(id + 1, functions, self), rename(body, dict.insert(dict.new(), n, from), "$" <> int.to_string(id)), steps)
       }
-      Error(_) -> bind(state, e, steps)
+      Error(_) -> case sink(n, value, body) {
+        Ok(next) -> block(state, next, steps)
+        Error(_) -> bind(state, e, steps)
+      }
     }
     _ -> bind(state, e, steps)
   }
@@ -446,6 +533,58 @@ fn bind(state: State, e: core.Expr, steps: List(core.Step)) -> #(State, core.Exp
   }
 }
 
+// A match whose subject and arms are done.
+fn choice(state: State, at, t: core.Ty, x: core.Expr, arms: List(core.Arm)) -> #(State, core.Expr) {
+  let opened = {
+    use #(more, body) <- result.try(open(state, x))
+    split(more, at, t, body, arms)
+  }
+  case opened {
+    Ok(pair) -> pair
+    Error(_) -> result.unwrap(split(state, at, t, x, arms), #(state, core.Expr(at, t, core.Match(x, arms))))
+  }
+}
+
+// The opposite of open: a small function such as result.unwrap matches on
+// its argument at once. With the match here, a fresh argument needs no box.
+// Arguments after that one must be atoms, since they would now run first.
+fn consume(state: State, at, t: core.Ty, name: String, args: List(core.Expr)) -> Result(#(State, core.Expr), Nil) {
+  let State(id, functions, self) = state
+  use core.Fun(_, ps, _, body) <- result.try(dict.get(functions, name))
+  case body {
+    core.Expr(_, _, core.Match(core.Expr(_, _, core.Local(subject)), _)) if name != self -> {
+      let pairs = list.zip(ps, args)
+      let #(before, rest) = list.split_while(pairs, fn(pair) { let #(core.Param(n, _), _) = pair n != subject })
+      case rest {
+        [#(_, x), ..after] -> {
+          let fits = !atom(x) && list.all(after, fn(pair) { let #(_, y) = pair atom(y) }) && size(body, small) > 0
+            && (module(name) == module(self) || placeless(body)) && absent(unmatched(body), subject, reach)
+          case fits {
+            False -> Error(Nil)
+            True -> {
+              let #(steps, env, suffix) = arguments(id, list.append(before, after))
+              let #(State(next, _, _), inner) = expr(State(id + 1, dict.new(), self), rename(body, env, suffix))
+              case inner {
+                core.Expr(_, _, core.Match(_, arms)) -> {
+                  let #(last, y) = choice(State(next, functions, self), at, t, x, arms)
+                  Ok(#(last, core.sequence(steps, y)))
+                }
+                _ -> Error(Nil)
+              }
+            }
+          }
+        }
+        [] -> Error(Nil)
+      }
+    }
+    _ -> Error(Nil)
+  }
+}
+
+fn unmatched(e: core.Expr) -> List(core.Expr) {
+  case e { core.Expr(_, _, core.Match(_, arms)) -> list.map(arms, fn(arm) { let core.Arm(_, body) = arm body }) _ -> [e] }
+}
+
 fn expr(state: State, e: core.Expr) -> #(State, core.Expr) {
   let core.Expr(at, t, node) = e
   let done = fn(next, x) { #(next, core.Expr(at, t, x)) }
@@ -458,14 +597,7 @@ fn expr(state: State, e: core.Expr) -> #(State, core.Expr) {
         let #(after, z) = expr(s, body)
         #(after, core.Arm(p, z))
       })
-      let opened = {
-        use #(more, body) <- result.try(open(next, y))
-        split(more, at, t, body, cases)
-      }
-      case opened {
-        Ok(pair) -> pair
-        Error(_) -> result.unwrap(split(next, at, t, y, cases), done(next, core.Match(y, cases)))
-      }
+      choice(next, at, t, y, cases)
     }
     core.Lambda(ps, body) -> {
       let #(next, x) = expr(state, body)
@@ -475,11 +607,14 @@ fn expr(state: State, e: core.Expr) -> #(State, core.Expr) {
       let #(State(_, functions, _) as next, xs) = list.map_fold(args, state, expr)
       // A named constant is a function without parameters. Use its value.
       let constant = case xs { [] -> dict.get(functions, n) _ -> Error(Nil) }
-      done(next, case constant, cast(core.Expr(at, t, core.Direct(n, xs))) {
-        Ok(core.Fun(_, [], _, core.Expr(_, _, core.Text(_) as value))), _ | Ok(core.Fun(_, [], _, core.Expr(_, _, core.Number(_) as value))), _ -> value
-        _, Ok(from) -> core.Local(from)
-        _, _ -> result.unwrap(call(functions, n, xs), core.Direct(n, xs))
-      })
+      case constant, cast(core.Expr(at, t, core.Direct(n, xs))) {
+        Ok(core.Fun(_, [], _, core.Expr(_, _, core.Text(_) as value))), _ | Ok(core.Fun(_, [], _, core.Expr(_, _, core.Number(_) as value))), _ -> done(next, value)
+        _, Ok(from) -> done(next, core.Local(from))
+        _, _ -> case call(functions, n, xs) {
+          Ok(direct) -> done(next, direct)
+          Error(_) -> result.unwrap(consume(next, at, t, n, xs), done(next, core.Direct(n, xs)))
+        }
+      }
     }
     core.Make(tag, args) -> {
       let #(next, xs) = list.map_fold(args, state, expr)
