@@ -242,11 +242,8 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
         use _ <- result.try(require([text, text, text] == list.map(xs, core.ty), "wrong failure signature"))
         arguments(scope, xs)
       }
-      core.Direct("inspect$", xs) -> {
-        use _ <- result.try(require(case xs {
-          [_, core.Expr(_, core.Con("String", []), core.Text(_))] -> same(t, core.Con("String", []))
-          _ -> False
-        }, "wrong inspect signature"))
+      core.Direct("word$", xs) -> {
+        use _ <- result.try(require(list.length(xs) == 1 && same(t, core.Con("Int", [])), "wrong word signature"))
         arguments(scope, xs)
       }
       core.Direct("dict_get$", xs) -> {
@@ -262,11 +259,6 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
           [core.Expr(_, core.Con(_, _), _), core.Expr(_, core.Con("String", []), core.Text(_))] -> same(t, core.Con("Int", []))
           _ -> False
         }, "wrong hash signature"))
-        arguments(scope, xs)
-      }
-      core.Direct("echo$", xs) -> {
-        let text = core.Con("String", [])
-        use _ <- result.try(require([t, text, text, text] == list.map(xs, core.ty), "wrong echo signature"))
         arguments(scope, xs)
       }
       core.Direct("equal$", xs) -> {

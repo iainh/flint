@@ -333,7 +333,6 @@ const Check = struct {
                 // Only a typed import thunk can cross the C boundary. Its
                 // entry signature describes both sides of the word adapter.
                 .foreign => |name| {
-                    const inspect = std.mem.eql(u8, name, "fl_inspect");
                     if (std.mem.eql(u8, name, dict_read)) {
                         if (x.args.len != 3) return invalid;
                         const dict = c.p.types[try c.use(x.args[0], false)];
@@ -348,8 +347,13 @@ const Check = struct {
                         try c.expect(x.args[2], m.string, false);
                         return;
                     }
-                    if (inspect or std.mem.eql(u8, name, "fl_hash")) {
-                        if (ty != (if (inspect) m.string else m.int) or x.args.len != 2) return invalid;
+                    if (std.mem.eql(u8, name, "fl_inspect_word")) {
+                        if (ty != m.int or x.args.len != 1) return invalid;
+                        _ = try c.use(x.args[0], true);
+                        return;
+                    }
+                    if (std.mem.eql(u8, name, "fl_hash")) {
+                        if (ty != m.int or x.args.len != 2) return invalid;
                         _ = try c.use(x.args[0], true);
                         try c.expect(x.args[1], m.string, true);
                         return;
@@ -385,10 +389,6 @@ const Check = struct {
                     }
                     if (std.mem.eql(u8, name, "fl_assert_fail") or std.mem.eql(u8, name, "fl_panic")) {
                         return c.args(x.args, &.{ m.string, m.string, m.string });
-                    }
-                    if (std.mem.eql(u8, name, "fl_echo")) {
-                        try c.args(x.args, &.{ ty, m.string, m.string, m.string });
-                        return;
                     }
                     if (std.mem.eql(u8, name, eq_read) or std.mem.eql(u8, name, prefix_read)) {
                         if (c.p.stage != .owned or x.args.len != 2 or ty != m.boolean) return invalid;

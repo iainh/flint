@@ -247,6 +247,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
             try addBits(a, &mod);
             try needed.put(a, "flint/bit_array", {});
         }
+        if (source.needs_echo) try needed.put(a, "flint/inspect", {});
         const functions = try a.dupe(m.FnDecl, source.functions);
         for (functions) |*f| {
             if (f.body.data == .block and f.body.data.block.len == 0) return d.fail(f.loc, "expected a final expression", .{});

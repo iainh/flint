@@ -286,15 +286,14 @@ const Body = struct {
             if (parts.items.len == 1) return parts.items[0];
             return b.emit(loc, m.string, .{ .call = .{ .target = .{ .builtin = .concat }, .args = parts.items } });
         }
-        if (eq(name, "hash$") or eq(name, "inspect$")) {
-            const vs = try b.arguments(loc, name, args, &.{ try b.c.node(.{ .unknown = loc }), m.string });
-            if (eq(name, "inspect$")) return b.emit(loc, m.string, .{ .call = .{ .target = .{ .foreign = "fl_inspect" }, .args = vs } });
-            return b.emit(loc, m.int, .{ .call = .{ .target = .{ .foreign = "fl_hash" }, .args = vs } });
+        // flint/inspect walks a value without its type.
+        if (eq(name, "word$")) {
+            const vs = try b.arguments(loc, name, args, &.{try b.c.node(.{ .unknown = loc })});
+            return b.emit(loc, m.int, .{ .call = .{ .target = .{ .foreign = "fl_inspect_word" }, .args = vs } });
         }
-        if (eq(name, "echo$")) {
-            const result = try b.c.node(.{ .unknown = loc });
-            const vs = try b.arguments(loc, name, args, &.{ result, m.string, m.string, m.string });
-            return b.emit(loc, result, .{ .call = .{ .target = .{ .foreign = "fl_echo" }, .args = vs } });
+        if (eq(name, "hash$")) {
+            const vs = try b.arguments(loc, name, args, &.{ try b.c.node(.{ .unknown = loc }), m.string });
+            return b.emit(loc, m.int, .{ .call = .{ .target = .{ .foreign = "fl_hash" }, .args = vs } });
         }
         if (isCtor(name)) return b.construct(loc, name, args);
         if (b.find(name) != null) return b.c.d.fail(loc, "'{s}' is not callable", .{name});
@@ -1021,7 +1020,7 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // Every fl_<word>_ prefix that a runtime object or generated adapter
     // defines. The test below checks this list against the C sources.
     var runtime = false;
-    inline for (m.runtime_modules ++ .{ "string", "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "dict", "exit", "external", "field", "float", "frame", "group", "host", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "sup", "take", "task", "to", "valid", "writer" }) |reserved| {
+    inline for (m.runtime_modules ++ .{ "string", "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "dict", "exit", "external", "field", "float", "frame", "group", "host", "inspect", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "sup", "take", "task", "to", "valid", "writer" }) |reserved| {
         if (eq(mod, reserved)) runtime = true;
     }
     // Reserve the leading 0 for hex paths and the first underscore for the

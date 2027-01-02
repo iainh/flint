@@ -2328,11 +2328,16 @@ const Instance = struct {
         for (params, 0..) |*p, i| p.ty = try c.ref(p.loc, inst.sig.args[i]);
         out.params = params;
         out.result = try c.ref(out.loc, inst.sig.result());
-        const inspect = eq(c.mods[inst.f.mod].path, "<flint/string>") and eq(inst.f.decl.name, "describe");
+        const inspect = eq(c.mods[inst.f.mod].path, "<flint/inspect>") and eq(inst.f.decl.name, "text");
         if (inspect or (eq(c.mods[inst.f.mod].path, "<flint/dict>") and eq(inst.f.decl.name, "hash"))) {
             const item = try c.node(out.loc, .{ .name = params[0].name });
             const layout = try c.node(out.loc, .{ .string = try schema(c, inst.sig.args[0], if (inspect) null else inst.caller) });
-            out.body = try c.node(out.loc, .{ .call = .{ .name = if (inspect) "inspect$" else "hash$", .args = try c.a.dupe(Expr, &.{ item, layout }) } });
+            if (inspect) {
+                const show = c.scopes[inst.f.mod].values.get("show").?;
+                _ = try c.instance(show.target.?, show.sig, out.loc);
+                const word = try c.node(out.loc, .{ .call = .{ .name = "word$", .args = try c.a.dupe(Expr, &.{item}) } });
+                out.body = try c.node(out.loc, .{ .call = .{ .name = "show", .args = try c.a.dupe(Expr, &.{ word, layout }) } });
+            } else out.body = try c.node(out.loc, .{ .call = .{ .name = "hash$", .args = try c.a.dupe(Expr, &.{ item, layout }) } });
         } else out.body = try inst.expr(c, out.body);
         try c.scopes[inst.f.mod].output.append(c.a, out);
     }
@@ -2801,13 +2806,18 @@ const Instance = struct {
                     }) });
                 }
                 if (eq(x.name, "echo$") or eq(x.name, "assert$") or eq(x.name, "panic$")) {
-                    const echo = eq(x.name, "echo$");
-                    const args = try c.a.alloc(Expr, if (echo) 4 else 3);
+                    const args = try c.a.alloc(Expr, 3);
                     args[0] = try inst.expr(c, x.args[0]);
                     args[1] = if (x.args.len == 2) try inst.expr(c, x.args[1]) else try c.node(loc, .{ .string = "" });
                     args[2] = try c.node(loc, .{ .string = try fmt(c.a, "{s}:{d}", .{ loc.path, loc.line }) });
-                    if (echo) args[3] = try c.node(loc, .{ .string = try schema(c, sig, null) });
-                    return c.node(loc, .{ .call = .{ .name = x.name, .args = args, .intrinsic_result = if (echo) null else try c.ref(loc, sig) } });
+                    if (eq(x.name, "echo$")) {
+                        const name = "0:flint/inspect.echo_value";
+                        const string = try c.atom("String");
+                        const echo = try c.lookup(inst.f, loc, name, &.{});
+                        const want = try c.ty("fn", &.{ sig, string, string, sig });
+                        return c.node(loc, .{ .call = .{ .name = try inst.callee(c, loc, name, echo, want), .args = args } });
+                    }
+                    return c.node(loc, .{ .call = .{ .name = x.name, .args = args, .intrinsic_result = try c.ref(loc, sig) } });
                 }
                 const constant = use.target != null and use.target.?.decl.constant;
                 const args = try c.a.alloc(Expr, x.args.len + @as(usize, @intFromBool(use.local or constant)));
@@ -3598,16 +3608,20 @@ test "opaque array instances and bodyless declarations require trusted paths and
     const parse = @import("parser.zig").parse;
     const array = try parse(a, &d, "flint/array", "<flint/array>",
         \\@native_only @no_suspend fn array_one(x: a) -> Array(a) {}
-        \\fn examples() -> Int { array_one(1) array_one("s") 0 }
+        \\@native_only pub fn examples() -> Int { array_one(1) array_one("s") 0 }
     );
-    const dict = try parse(a, &d, "flint/dict", "<flint/dict>", "@native_only @no_suspend fn champ_end() -> Nil {}");
-    const out = try lower(a, &d, &.{ array, dict });
+    const dict = try parse(a, &d, "flint/dict", "<flint/dict>",
+        \\@native_only @no_suspend fn champ_end() -> Nil {}
+        \\@native_only pub fn examples() { champ_end() }
+    );
+    const main = try parse(a, &d, "main", "main.fl", "import flint/array import flint/dict @native_only pub fn main() { array.examples() dict.examples() }");
+    const out = try lower(a, &d, &.{ array, dict, main });
     const instances = out[0].functions[1..];
     try std.testing.expectEqual(2, instances.len);
     try std.testing.expect(std.mem.endsWith(u8, instances[0].name, "_array_one"));
     try std.testing.expect(!eq(instances[0].name, instances[1].name));
     try std.testing.expect(!eq(instances[0].result.?.name, instances[1].result.?.name));
-    try std.testing.expectEqualStrings("champ_end", out[1].functions[0].name);
+    try std.testing.expectEqualStrings("champ_end", out[1].functions[1].name);
     for ([_]Str{ "main.fl", "<flint/dict>" }) |path| {
         const bad = try parse(a, &d, "flint/array", path, "@native_only @no_suspend fn array_one() -> Nil {}");
         try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{bad}));

@@ -13,7 +13,6 @@ import flint/process
 import flint/result
 import flint/string
 import flint/writer
-import inspection
 import syntax
 
 // Evaluate specialized Core, before live.function. Environments are immutable:
@@ -266,21 +265,16 @@ fn primitive(name: String, xs: List(Value)) -> Result(Value, Failure) {
     "flint/io.println_int", [I(n)] -> { io.println_int(n) Ok(I(0)) }
     "flint/process.host_target", [] -> Ok(S(process.host_target()))
     "flint/process.set_exit_status", [I(n)] -> { process.set_exit_status(n) Ok(I(0)) }
-    "inspect$", [v, S(schema)] -> Ok(S(display(v, inspection.parse(schema), [], 256)))
-    "echo$", [v, S(label), S(location), S(schema)] -> {
-      let message = case label { "" -> location _ -> location <> " " <> label }
-      io.println_error(message <> "\n" <> display(v, inspection.parse(schema), [], 256))
-      Ok(v)
-    }
+    "word$", [v] -> Ok(v)
     "panic$", [S(reason), S(message), S(location)] | "assert$", [S(reason), S(message), S(location)] -> {
       let prefix = case name { "assert$" -> "assertion failed: " _ -> "" }
       let suffix = case message { "" -> "" _ -> ": " <> message }
       Error(Trap(location <> ": " <> prefix <> reason <> suffix))
     }
-    "flint/float.parse", [S(s)] -> Ok(wrapped(float.parse(s), F))
     "flint/writer.new", [] -> Ok(Output(writer.new()))
     "flint/writer.write", [Output(w), S(s)] -> Ok(Output(writer.write(w, s)))
     "flint/writer.finish", [Output(w)] -> Ok(S(writer.finish(w)))
+    "flint/inspect." <> op, _ -> word(op, xs)
     "flint/int." <> op, _ | "flint/float." <> op, _ -> numeric(op, xs)
     "flint/string." <> op, _ -> strings(op, xs)
     "flint/bytes." <> op, _ -> buffers(op, xs)
@@ -499,52 +493,15 @@ fn hash(item: Value) -> Int {
   }
 }
 
-fn display(v: Value, layout: inspection.Layout, parents: List(inspection.Layout), depth: Int) -> String {
-  case depth {
-    0 -> "..."
-    _ -> case layout, v {
-      inspection.Scalar("S"), S(s) -> string.inspect(s)
-      inspection.Scalar("I"), I(n) -> int.to_string(n)
-      inspection.Scalar("B"), I(n) -> case n { 0 -> "False" _ -> "True" }
-      inspection.Scalar("N"), _ -> "Nil"
-      inspection.Scalar("G"), F(n) -> string.inspect(n)
-      inspection.Scalar("Q"), Bits(bits) -> bit_array.inspect(bits)
-      inspection.Function(arity), _ -> {
-        let names = list.index_map(list.repeat(Nil, arity), fn(_, i) {
-          case i < 26 { True -> string.slice("abcdefghijklmnopqrstuvwxyz", i, 1) False -> "arg" <> int.to_string(i) }
-        })
-        "//fn(" <> string.join(names, ", ") <> ") { ... }"
-      }
-      inspection.Sequence(child), _ -> {
-        let items = unpack(v, [])
-        case child {
-          inspection.Scalar("I") -> string.inspect(list.map(items, fn(x) { case x { I(n) -> n _ -> 0 } }))
-          _ -> "[" <> string.join(list.map(items, fn(x) { display(x, child, parents, depth - 1) }), ", ") <> "]"
-        }
-      }
-      inspection.Data(variants), Box(tag, xs) -> case list.drop(variants, tag) {
-        [inspection.Variant(name, []), .._] -> name
-        [inspection.Variant(name, fields), .._] -> name <> show_fields(fields, xs, [layout, ..parents], depth)
-        _ -> "<opaque>"
-      }
-      inspection.Tuple(fields), Box(_, xs) -> "#" <> show_fields(fields, xs, parents, depth)
-      inspection.Ref(n), _ -> case list.drop(parents, n) {
-        [parent, ..rest] -> display(v, parent, rest, depth)
-        [] -> "<opaque>"
-      }
-      _, _ -> "<opaque>"
-    }
+// flint/inspect reads values as words. Values carry their own shape here.
+fn word(op: String, xs: List(Value)) -> Result(Value, Failure) {
+  case op, xs {
+    "tag", [Box(tag, _)] -> Ok(I(tag))
+    "field", [Box(_, fields), I(i)] -> result.replace_error(list.first(list.drop(fields, i)), Unsupported)
+    "string_at", [v] | "bits_at", [v] -> Ok(v)
+    "release", [_] -> Ok(I(0))
+    _, _ -> Error(Unsupported)
   }
-}
-
-fn show_fields(fields: List(inspection.Field), values: List(Value), parents: List(inspection.Layout), depth: Int) -> String {
-  let parts = list.map(list.zip(fields, values), fn(pair) {
-    case pair { #(inspection.Field(label, layout), value) -> {
-      let prefix = case label { "" -> "" _ -> label <> ": " }
-      prefix <> display(value, layout, parents, depth - 1)
-    } }
-  })
-  "(" <> string.join(parts, ", ") <> ")"
 }
 
 // literal.fl encodes the unit in the low nine bits. Convert once before
@@ -560,7 +517,6 @@ fn bits(op: String, xs: List(Value)) -> Result(Value, Failure) {
     "from_string", [S(s)] -> Ok(Bits(bit_array.from_string(s)))
     "to_string", [Bits(b)] -> Ok(wrapped(bit_array.to_string(b), S))
     "bit_size", [Bits(b)] -> Ok(I(bit_array.bit_size(b)))
-    "inspect", [Bits(b)] -> Ok(S(bit_array.inspect(b)))
     "concat", [items] -> Ok(Bits(bit_array.concat(list.map(unpack(items, []), fn(v) { case v { Bits(b) -> b _ -> <<>> } }))))
     "starts_with", [Bits(b), Bits(prefix)] -> Ok(boolean(bit_array.starts_with(b, prefix)))
     "push_int", [Bits(b), I(value), I(size), I(flags)] -> {
@@ -579,6 +535,8 @@ fn bits(op: String, xs: List(Value)) -> Result(Value, Failure) {
       _, _ -> Error(Unsupported)
     }
     "float_to_bits", [F(x)] -> case <<x:float>> { <<n:64-signed>> -> Ok(I(n)) _ -> Error(Unsupported) }
+    // A Float seen as a word is still a Float here.
+    "float_from_bits", [F(x)] -> Ok(F(x))
     "float_from_bits", [I(n)] -> case <<n:64>> { <<x:float>> -> Ok(F(x)) _ -> Error(Unsupported) }
     _, _ -> Error(Unsupported)
   }

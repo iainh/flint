@@ -93,6 +93,8 @@ Retire the [intrinsic mappings](../compiler/src/intrinsic.fl), interpreter dispa
 
 **Float conversion is done too.** [decimal.fl](../src/decimal.fl) parses and prints Floats with correct rounding and without `strtod` or `snprintf`. [Printing takes 5–20% as long as the C loop](../bench/conversions.md#floats-are-converted-in-flint).
 
+**`echo` and `string.inspect` follow.** [inspect.fl](../src/inspect.fl) walks a value and the layout of its type in Flint, so the C printer and the self-hosted interpreter's copy of it are gone. A program that formats a tree of 1,023 records takes 5% longer in `flint` and 33% longer in `front`.
+
 The probe used alternating `12` and `-7` tokens with one space between them. `list.try_map(string.split(text, " "), int.parse)` followed by `int.sum` returned 10,240 for 4,096 tokens. Splitting and counting already cost 8,201 allocations. Adding parsing and summing cost another 8,193. Optimizing just the digit loop would miss the intermediate strings, lists and results.
 
 Start with the [existing list fusion pass](../src/list_fusion.zig), which handles a narrow countdown producer and fold. Test a single-use split feeding a known `try_map` callback. Keep the source alive and pass token bounds to a private specialization of the same parser. Match the parse result directly as in phase 1. Construct the requested `List(Int)` once. If a callback retains a token, materialize the string it keeps. If its effects are unknown, keep the ordinary calls. [Ellmann and Neumann](https://www.vldb.org/pvldb/vol19/p3579-ellmann.pdf) combine parsing and processing over input buffers. Borrow that idea without introducing parallel reads or speculative execution.

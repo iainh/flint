@@ -4,7 +4,6 @@
 #include <inttypes.h>
 #include <math.h>
 #include <stddef.h>
-#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1032,38 +1031,6 @@ Word fl_float_do_log(Word a) { return float_bits(MATH(log)(as_float(a))); }
 Word fl_float_exponential(Word a) { return float_bits(MATH(exp)(as_float(a))); }
 #undef MATH
 
-// Find a round-tripping significand first, then apply the decimal point
-// and exponent conventions independently of printf's %g. Unlike inspection,
-// float.to_string always identifies finite integral values with a .0 suffix.
-static int format_float(char out[40], double x, int inspect) {
-    if (x == 0) return sprintf(out, "%s", inspect ? "0" : "0.0");
-    if (isnan(x)) return sprintf(out, "NaN");
-    int len = 0;
-    if (x < 0) { out[len++] = '-'; x = -x; }
-    if (isinf(x)) return len + sprintf(out + len, "Infinity");
-    char buf[40];
-    for (int n = 0; n <= 16; n++) {
-        snprintf(buf, sizeof buf, "%.*e", n, x);
-        if (strtod(buf, NULL) == x) break;
-    }
-    char *e = strchr(buf, 'e');
-    int exp = atoi(e + 1);
-    *e = 0;
-    if (exp < -6 || exp >= 21)
-        return len + sprintf(out + len, "%.18s%se%d", buf, e == buf + 1 ? ".0" : "", exp);
-    if (buf[1] == '.') memmove(buf + 1, buf + 2, strlen(buf + 2) + 1);
-    int digits = (int)strlen(buf);
-    for (int i = exp < 0 ? exp : 0; i <= exp || i < digits; i++) {
-        if (i == exp + 1) out[len++] = '.';
-        out[len++] = i < 0 || i >= digits ? '0' : buf[i];
-    }
-    if (digits <= exp + 1 && (!inspect || x >= 0x1p53)) {
-        out[len++] = '.';
-        out[len++] = '0';
-    }
-    return len;
-}
-
 Word fl_int_random(Word limit) {
     if (!limit) return 0;
     uint64_t width = limit < 0 ? -(uint64_t)limit : (uint64_t)limit;
@@ -1123,7 +1090,7 @@ Word fl_println(Word string) { return output(stdout, string, 1); }
 Word fl_print_error(Word string) { return output(stderr, string, 0); }
 Word fl_println_error(Word string) { return output(stderr, string, 1); }
 
-// Values are untagged words. Echo and equality carry a concrete layout from
+// Values are untagged words. Equality and hashing carry a concrete layout from
 // specialization: L followed by an element, T fields ; or D Name(fields)... ;.
 // A labelled field prefixes its layout with :label:.
 // Rn; names the nth enclosing D, so recursive types need no runtime registry.
@@ -1145,7 +1112,7 @@ static const char *skip_layout(const char *p) {
             p++;
         }
         return p + 1;
-    case 'R': case 'F': return strchr(p, ';') + 1;
+    case 'R': return strchr(p, ';') + 1;
     default: return p;
     }
 }
@@ -1212,24 +1179,6 @@ static uint64_t bits_hash(FlBits bits) {
         i += n;
     }
     return hash;
-}
-
-Word fl_bit_array_inspect(Word value) {
-    FlBits bits = fl_bits(value);
-    FlBuffer out = {0};
-    if (!fl_buffer_grow(&out, 5 * (bits.len / 8) + 24)) fl_trap("runtime", 0, 0, "out of memory");
-    out.len = 2;
-    memcpy(out.data, "<<", 2);
-    for (Word i = 0; i < bits.len;) {
-        unsigned n = bits.len - i < 8 ? (unsigned)(bits.len - i) : 8;
-        out.len += sprintf(out.data + out.len, "%s%u", i ? ", " : "", fl_chunk(bits, i, n));
-        if (n < 8) out.len += sprintf(out.data + out.len, ":size(%u)", n);
-        i += n;
-    }
-    memcpy(out.data + out.len, ">>", 2);
-    out.len += 2;
-    fl_drop(value);
-    return fl_buffer_finish(&out);
 }
 
 typedef struct { Word x, y; const char *layout; int trie; } Pair;
@@ -1458,155 +1407,17 @@ found: {
 }
 
 
-// Inspection formats into a private buffer rather than a stdio stream, so it
-// needs neither open_memstream nor a lock while it walks the value.
-static void put(FlBuffer *out, const char *bytes, size_t n) {
-    if (out->cap - out->len < n) {
-        uint64_t cap = out->cap ? out->cap : 64;
-        while (cap - out->len < n) {
-            if (cap > UINT64_MAX / 2) fl_trap("runtime", 0, 0, "out of memory");
-            cap *= 2;
-        }
-        if (!fl_buffer_grow(out, cap)) fl_trap("runtime", 0, 0, "out of memory");
-    }
-    memcpy(out->data + out->len, bytes, n);
-    out->len += n;
-}
-
-static void put_text(FlBuffer *out, const char *text) { put(out, text, strlen(text)); }
-static void put_char(FlBuffer *out, int c) {
-    char byte = (char)c;
-    put(out, &byte, 1);
-}
-
-static void put_format(FlBuffer *out, const char *format, ...) {
-    char text[64];
-    va_list args;
-    va_start(args, format);
-    int n = vsnprintf(text, sizeof text, format, args);
-    va_end(args);
-    if (n < 0 || (size_t)n >= sizeof text) fl_trap("runtime", 0, 0, "inspection failed");
-    put(out, text, (size_t)n);
-}
-
-static void echo_string(FlBuffer *out, Word value) {
-    const unsigned char *s = (const unsigned char *)fl_bytes(value);
-    Word len = fl_length(value);
-    put_char(out, '"');
-    for (Word i = 0; i < len; i++) {
-        unsigned c = s[i];
-        switch (c) {
-        case '\n': put_text(out, "\\n"); break;
-        case '\r': put_text(out, "\\r"); break;
-        case '\t': put_text(out, "\\t"); break;
-        case '\f': put_text(out, "\\f"); break;
-        case '"': case '\\': put_char(out, '\\'); put_char(out, c); break;
-        default:
-            if (c == 0xc2 && i + 1 < len && s[i + 1] < 0xa0) c = s[++i];
-            else if (c >= 32 && c != 127) { put_char(out, c); break; }
-            put_format(out, "\\u{%04X}", c);
-        }
-    }
-    put_char(out, '"');
-}
-
-static void inspect(FlBuffer *out, Word value, const char *p, const EchoType *parent, unsigned depth) {
-    if (depth >= 256) { put_text(out, "..."); return; }
-    switch (*p++) {
-    case 'I': put_format(out, "%" PRId64, value); return;
-    case 'G': {
-        char buf[40];
-        int n = format_float(buf, as_float(value), 1);
-        put(out, buf, n);
-        return;
-    }
-    case 'B': put_text(out, value ? "True" : "False"); return;
-    case 'N': put_text(out, "Nil"); return;
-    case 'S': echo_string(out, value); return;
-    case 'Q': {
-        Word text = fl_bit_array_inspect(fl_copy(value));
-        put(out, fl_bytes(text), fl_length(text));
-        fl_drop(text);
-        return;
-    }
-    case 'F': {
-        int n = atoi(p);
-        put_text(out, "//fn(");
-        for (int i = 0; i < n; i++) {
-            if (i) put_text(out, ", ");
-            if (i < 26) put_char(out, 'a' + i);
-            else put_format(out, "arg%d", i);
-        }
-        put_text(out, ") { ... }");
-        return;
-    }
-    case 'L': {
-        // Like Gleam's inspector, display nonempty printable ASCII lists as charlists.
-        int chars = *p == 'I' && fl_tag(value);
-        for (Word xs = value; chars && fl_tag(xs); xs = fl_field_borrow(xs, 1)) {
-            Word n = fl_field_borrow(xs, 0);
-            chars = n >= 32 && n <= 126;
-        }
-        put_text(out, chars ? "charlist.from_string(\"" : "[");
-        for (Word xs = value; fl_tag(xs); xs = fl_field_borrow(xs, 1)) {
-            Word item = fl_field_borrow(xs, 0);
-            if (chars) put_char(out, (int)item);
-            else {
-                if (xs != value) put_text(out, ", ");
-                inspect(out, item, p, parent, depth + 1);
-            }
-        }
-        put_text(out, chars ? "\")" : "]");
-        return;
-    }
-    case 'R': {
-        for (int i = atoi(p); i > 0; i--) parent = parent->parent;
-        inspect(out, value, parent->layout, parent->parent, depth);
-        return;
-    }
-    case 'D': case 'T': {
-        EchoType here = {p - 1, parent};
-        char end = ';';
-        if (p[-1] == 'D') {
-            parent = &here;
-            end = ')';
-            for (Word tag = fl_tag(value); tag > 0; tag--) {
-                p = strchr(p, '(') + 1;
-                while (*p != ')') p = skip_layout(p);
-                p++;
-            }
-            const char *name = p;
-            p = strchr(p, '(');
-            put(out, name, (size_t)(p - name));
-            if (*++p == ')') return;
-        } else put_char(out, '#');
-        put_char(out, '(');
-        for (Word i = 0; *p != end; i++, p = skip_layout(p)) {
-            if (i) put_text(out, ", ");
-            if (*p == ':') {
-                const char *label = ++p;
-                p = strchr(label, ':') + 1;
-                put(out, label, (size_t)(p - label));
-                put_char(out, ' ');
-            }
-            inspect(out, fl_field_borrow(value, i), p, parent, depth + 1);
-        }
-        put_char(out, ')');
-        return;
-    }
-    default: put_text(out, "<opaque>"); return;
-    }
-}
-
-// Use the same printer as echo. Other threads can still log while a value
-// is being formatted.
-Word fl_inspect(Word value, Word schema) {
-    FlBuffer out = {0};
-    inspect(&out, value, fl_bytes(schema), NULL, 0);
-    Word result = fl_buffer_finish(&out);
-    if (!strchr("IGBN", *fl_bytes(schema))) fl_drop(value);
-    fl_drop(schema);
-    return result;
+// flint/inspect walks a value as words. It owns the value, so these neither
+// retain nor release what they read, except for a string or bit array that
+// leaves the walk.
+Word fl_inspect_word(Word value) { return value; }
+Word fl_inspect_tag(Word word) { return fl_tag(word); }
+Word fl_inspect_field(Word word, Word i) { return fl_field_borrow(word, i); }
+Word fl_inspect_string_at(Word word) { return fl_copy(word); }
+Word fl_inspect_bits_at(Word word) { return fl_copy(word); }
+Word fl_inspect_release(Word word) {
+    fl_drop(word);
+    return 0;
 }
 
 static _Noreturn void fail(Word text, Word message, Word location, const char *prefix) {
@@ -1631,29 +1442,6 @@ _Noreturn Word fl_panic(Word kind, Word message, Word location) {
 
 _Noreturn Word fl_assert_fail(Word test, Word message, Word location) {
     fail(test, message, location, "assertion failed: ");
-}
-
-Word fl_echo(Word value, Word message, Word location, Word schema) {
-    // Keep the label and value together even when workers echo concurrently.
-    // Format before locking so a deep value never holds up other writers.
-    FlBuffer text = {0};
-    put(&text, fl_bytes(location), (size_t)fl_length(location));
-    if (fl_length(message)) {
-        put_char(&text, ' ');
-        put(&text, fl_bytes(message), (size_t)fl_length(message));
-    }
-    put_char(&text, '\n');
-    inspect(&text, value, fl_bytes(schema), NULL, 0);
-    put_char(&text, '\n');
-    lock_stream(stderr);
-    int failed = fwrite(text.data, 1, text.len, stderr) != text.len || fflush(stderr) == EOF;
-    unlock_stream(stderr);
-    free(text.storage);
-    if (failed) fl_trap("runtime", 0, 0, "write failed");
-    fl_drop(message);
-    fl_drop(location);
-    fl_drop(schema);
-    return value;
 }
 
 // C17 §5.1.2.2.1: argv strings live until program termination. Keep the

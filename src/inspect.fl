@@ -1,0 +1,237 @@
+//// Formatting of values for `string.inspect` and `echo`.
+////
+//// Values carry no types at run time. Both compilers pass the type of each
+//// inspected value as a short text, its layout:
+////
+//// - `I` Int, `G` Float, `B` Bool, `N` Nil, `S` String, `Q` BitArray;
+//// - `L` and the layout of an element;
+//// - `T` and the layouts of a tuple's fields, then `;`;
+//// - `D` and each constructor as a name and its fields in parentheses, then
+////   `;`. A labelled field starts with its label between colons;
+//// - `R`, a number and `;` for the nth enclosing `D`, counting from 0;
+//// - `F`, the number of arguments and `;` for a function;
+//// - `X` for anything else.
+
+import flint/bit_array
+import flint/bytes
+import flint/decimal
+import flint/int
+import flint/io
+import flint/string
+import flint/writer
+
+/// Formats `value` as Flint source. Each compiler supplies the body, a call
+/// to `show` with the value as a word and the layout of its type.
+@internal @no_suspend
+pub fn text(value: a) -> String {}
+
+/// Prints `value` and where it came from, then returns it. Both compilers
+/// call this for `echo`.
+@internal @native_only
+pub fn echo_value(value: a, message: String, location: String) -> a {
+  let label = case message { "" -> "" _ -> " " <> message }
+  // One write keeps the lines together when workers echo at the same time.
+  io.print_error(location <> label <> "\n" <> text(value) <> "\n")
+  value
+}
+
+// A word holds a value of any type without its type or a reference count.
+// show owns the value, which keeps every word inside it valid.
+@no_suspend
+fn show(word: Int, layout: String) -> String {
+  let out = writer.finish(write(writer.new(), word, layout, 0, [], 0))
+  case bytes.get_or(bytes.from_string(layout), 0, 0) {
+    73 | 71 | 66 | 78 -> Nil
+    _ -> release(word)
+  }
+  out
+}
+
+@no_suspend fn tag(word: Int) -> Int {}
+@no_suspend fn field(word: Int, i: Int) -> Int {}
+@no_suspend fn string_at(word: Int) -> String {}
+@no_suspend fn bits_at(word: Int) -> BitArray {}
+@no_suspend fn release(word: Int) -> Nil {}
+
+// Write the value whose layout starts at p. parents holds the start of each
+// enclosing data layout, innermost first.
+@no_suspend
+fn write(out: writer.Writer, word: Int, layout: String, p: Int, parents: List(Int), depth: Int) -> writer.Writer {
+  let data = bytes.from_string(layout)
+  case bytes.get_or(data, p, 0) {
+    _ if depth >= 256 -> writer.write(out, "...")
+    73 -> writer.write(out, int.to_string(word))
+    71 -> writer.write(out, decimal.format(bit_array.float_from_bits(word), True))
+    66 -> writer.write(out, case word { 0 -> "False" _ -> "True" })
+    78 -> writer.write(out, "Nil")
+    83 -> quoted(out, string_at(word))
+    81 -> writer.write(out, bit_array.inspect(bits_at(word)))
+    70 -> out |> writer.write("//fn(") |> parameters(0, number(data, p + 1, 0)) |> writer.write(") { ... }")
+    76 -> case bytes.get_or(data, p + 1, 0) == 73 && tag(word) == 1 && printable(word) {
+      True -> out |> writer.write("charlist.from_string(\"") |> characters(word) |> writer.write("\")")
+      False -> out |> writer.write("[") |> elements(word, "", layout, p + 1, parents, depth + 1) |> writer.write("]")
+    }
+    82 -> enclosing(out, word, layout, number(data, p + 1, 0), parents, depth)
+    84 -> out |> writer.write("#(") |> fields(word, 0, layout, p + 1, parents, depth + 1)
+    68 -> {
+      let start = variant(data, p + 1, tag(word))
+      let open = after(data, start, 40)
+      let named = writer.write(out, string.cut(layout, start, open - start - 1))
+      case bytes.get_or(data, open, 0) {
+        41 -> named
+        _ -> named |> writer.write("(") |> fields(word, 0, layout, open, [p, ..parents], depth + 1)
+      }
+    }
+    _ -> writer.write(out, "<opaque>")
+  }
+}
+
+@no_suspend
+fn enclosing(out: writer.Writer, word: Int, layout: String, n: Int, parents: List(Int), depth: Int) -> writer.Writer {
+  case parents {
+    [p, ..rest] if n == 0 -> write(out, word, layout, p, rest, depth)
+    [_, ..rest] -> enclosing(out, word, layout, n - 1, rest, depth)
+    [] -> out
+  }
+}
+
+// Write the fields from i on and the closing parenthesis.
+@no_suspend
+fn fields(out: writer.Writer, word: Int, i: Int, layout: String, p: Int, parents: List(Int), depth: Int) -> writer.Writer {
+  let data = bytes.from_string(layout)
+  case bytes.get_or(data, p, 0) {
+    41 | 59 -> writer.write(out, ")")
+    first -> {
+      let separated = case i { 0 -> out _ -> writer.write(out, ", ") }
+      let start = case first { 58 -> after(data, p + 1, 58) _ -> p }
+      let labelled = case first {
+        58 -> separated |> writer.write(string.cut(layout, p + 1, start - p - 1)) |> writer.write(" ")
+        _ -> separated
+      }
+      labelled
+      |> write(field(word, i), layout, start, parents, depth)
+      |> fields(word, i + 1, layout, skip(data, start), parents, depth)
+    }
+  }
+}
+
+@no_suspend
+fn elements(out: writer.Writer, word: Int, separator: String, layout: String, p: Int, parents: List(Int), depth: Int) -> writer.Writer {
+  case tag(word) {
+    0 -> out
+    _ ->
+      out
+      |> writer.write(separator)
+      |> write(field(word, 0), layout, p, parents, depth)
+      |> elements(field(word, 1), ", ", layout, p, parents, depth)
+  }
+}
+
+// As in Gleam, a list of printable ASCII characters is shown as a charlist.
+@no_suspend
+fn printable(word: Int) -> Bool {
+  case tag(word) {
+    0 -> True
+    _ -> {
+      let n = field(word, 0)
+      case n >= 32 && n <= 126 { True -> printable(field(word, 1)) False -> False }
+    }
+  }
+}
+
+@no_suspend
+fn characters(out: writer.Writer, word: Int) -> writer.Writer {
+  case tag(word) {
+    0 -> out
+    _ -> out |> writer.write(ascii(field(word, 0))) |> characters(field(word, 1))
+  }
+}
+
+@no_suspend
+fn ascii(n: Int) -> String {
+  string.cut(" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", n - 32, 1)
+}
+
+@no_suspend
+fn parameters(out: writer.Writer, i: Int, count: Int) -> writer.Writer {
+  case i == count {
+    True -> out
+    False -> {
+      let separated = case i { 0 -> out _ -> writer.write(out, ", ") }
+      let named = writer.write(separated, case i < 26 { True -> ascii(97 + i) False -> "arg" <> int.to_string(i) })
+      parameters(named, i + 1, count)
+    }
+  }
+}
+
+@no_suspend
+fn quoted(out: writer.Writer, value: String) -> writer.Writer {
+  out |> writer.write("\"") |> escaped(value, 0, 0) |> writer.write("\"")
+}
+
+// Write the text from start, of which everything before i needs no escape.
+@no_suspend
+fn escaped(out: writer.Writer, value: String, start: Int, i: Int) -> writer.Writer {
+  let data = bytes.from_string(value)
+  let c = bytes.get_or(data, i, -1)
+  case c {
+    _ if c == 34 || c == 92 || c == 127 || c < 32 && c >= 0 ->
+      out |> writer.write(string.cut(value, start, i - start)) |> writer.write(escape(c)) |> escaped(value, i + 1, i + 1)
+    // U+0080 to U+009F are control characters too.
+    194 -> case bytes.get_or(data, i + 1, 0) {
+      next if next < 160 ->
+        out |> writer.write(string.cut(value, start, i - start)) |> writer.write(escape(next)) |> escaped(value, i + 2, i + 2)
+      _ -> escaped(out, value, start, i + 2)
+    }
+    -1 -> writer.write(out, string.cut(value, start, i - start))
+    _ -> escaped(out, value, start, i + 1)
+  }
+}
+
+@no_suspend
+fn escape(c: Int) -> String {
+  case c {
+    9 -> "\\t" 10 -> "\\n" 12 -> "\\f" 13 -> "\\r" 34 -> "\\\"" 92 -> "\\\\"
+    _ -> "\\u{00" <> case c < 16 { True -> "0" False -> "" } <> int.to_base16(c) <> "}"
+  }
+}
+
+// The offset after the next byte c.
+@no_suspend
+fn after(data: bytes.Bytes, p: Int, c: Int) -> Int {
+  case bytes.get_or(data, p, c) == c { True -> p + 1 False -> after(data, p + 1, c) }
+}
+
+@no_suspend
+fn number(data: bytes.Bytes, p: Int, n: Int) -> Int {
+  case bytes.get_or(data, p, 59) { 59 -> n digit -> number(data, p + 1, n * 10 + digit - 48) }
+}
+
+// The offset of the nth constructor.
+@no_suspend
+fn variant(data: bytes.Bytes, p: Int, n: Int) -> Int {
+  case n { 0 -> p _ -> variant(data, skip_fields(data, after(data, p, 40)), n - 1) }
+}
+
+// The offset after the layout at p, and its label if it has one.
+@no_suspend
+fn skip(data: bytes.Bytes, p: Int) -> Int {
+  case bytes.get_or(data, p, 0) {
+    58 -> skip(data, after(data, p + 1, 58))
+    76 -> skip(data, p + 1)
+    84 -> skip_fields(data, p + 1)
+    68 -> skip_variants(data, p + 1)
+    70 | 82 -> after(data, p, 59)
+    _ -> p + 1
+  }
+}
+
+@no_suspend
+fn skip_fields(data: bytes.Bytes, p: Int) -> Int {
+  case bytes.get_or(data, p, 41) { 41 | 59 -> p + 1 _ -> skip_fields(data, skip(data, p)) }
+}
+
+@no_suspend
+fn skip_variants(data: bytes.Bytes, p: Int) -> Int {
+  case bytes.get_or(data, p, 59) { 59 -> p + 1 _ -> skip_variants(data, skip_fields(data, after(data, p, 40))) }
+}

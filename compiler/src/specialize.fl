@@ -449,9 +449,14 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
         use checked <- result.try(expr(ctx, work, message))
         case checked { Step(reason, w) -> done(core.Direct(name, [condition, reason, location_text(ctx, loc)]), w) }
       }
-      core.Direct("flint/string.describe", [item]) -> {
+      core.Direct("flint/inspect.text", [item]) -> {
         use checked <- result.try(expr(ctx, work, item))
-        case checked { Step(value, w) -> done(core.Direct("inspect$", [value, inspection_schema(ctx, w, loc, core.ty(value))]), w) }
+        let Step(value, w) = checked
+        let word = core.Expr(loc, core.Con("Int", []), core.Direct("word$", [value]))
+        let layout = inspection_schema(ctx, w, loc, core.ty(value))
+        use ref <- result.try(reference(ctx, w, loc, "flint/inspect.show", core.Fn([core.ty(word), core.ty(layout)], out)))
+        let Step(symbol, next) = ref
+        done(core.Direct(symbol, [word, layout]), next)
       }
       core.Direct("flint/dict.get", [d, item]) -> {
         use table <- result.try(expr(ctx, work, d))
@@ -473,7 +478,12 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
       core.Direct("echo$", xs) -> {
         use args <- result.try(children(ctx, work, xs, expr))
         case args {
-          Step([value, message], w) -> done(core.Direct("echo$", [value, message, location_text(ctx, loc), inspection_schema(ctx, w, loc, out)]), w)
+          Step([value, message], w) -> {
+            let text = core.ty(message)
+            use ref <- result.try(reference(ctx, w, loc, "flint/inspect.echo_value", core.Fn([out, text, text], out)))
+            let Step(symbol, next) = ref
+            done(core.Direct(symbol, [value, message, location_text(ctx, loc)]), next)
+          }
           _ -> Error("wrong echo arguments")
         }
       }

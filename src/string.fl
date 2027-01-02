@@ -17,6 +17,7 @@
 
 import flint/bit_array
 import flint/bytes
+import flint/inspect as values
 import flint/list
 import flint/option
 import flint/order
@@ -49,8 +50,7 @@ import flint/writer
 /// assert string.inspect(42) == "42"
 /// assert string.inspect([1, 2]) == "[1, 2]"
 /// ```
-@no_suspend pub fn inspect(value: a) -> String { describe(value) }
-@no_suspend fn describe(value: a) -> String {}
+@no_suspend pub fn inspect(value: a) -> String { values.text(value) }
 
 /// Concatenates a list of strings into a single string in linear time.
 ///

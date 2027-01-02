@@ -120,7 +120,21 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.inspect(<<1, 2>>) == "<<1, 2>>"
 /// assert bit_array.inspect(<<>>) == "<<>>"
 /// ```
-@no_suspend pub fn inspect(input: BitArray) -> String {}
+@no_suspend pub fn inspect(input: BitArray) -> String {
+  writer.finish(octets(writer.write(writer.new(), "<<"), input, 0, bit_size(input)))
+}
+
+@no_suspend fn octets(out: writer.Writer, input: BitArray, i: Int, size: Int) -> writer.Writer {
+  case size - i {
+    0 -> writer.write(out, ">>")
+    left -> {
+      let width = int.min(left, 8)
+      let separated = case i { 0 -> out _ -> writer.write(out, ", ") }
+      let value = writer.write(separated, int.to_string(int_at(input, i, width, 1)))
+      octets(case width { 8 -> value _ -> writer.write(value, ":size(" <> int.to_string(width) <> ")") }, input, i + width, size)
+    }
+  }
+}
 
 /// Returns `True` if `bits` begins with the exact bit sequence `prefix`.
 ///

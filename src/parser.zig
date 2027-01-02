@@ -263,7 +263,7 @@ fn parseModuleInternal(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, pa
         };
     }
     if (collect and d.hasIssues()) return d.finishIssues();
-    return .{ .name = name, .path = path, .docs = try std.mem.join(a, "\n", p.module_docs.items), .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args, .needs_bits = p.needs_bits, .todos = p.todos.items };
+    return .{ .name = name, .path = path, .docs = try std.mem.join(a, "\n", p.module_docs.items), .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args, .needs_bits = p.needs_bits, .needs_echo = p.needs_echo, .todos = p.todos.items };
 }
 
 const Declarations = struct {
@@ -432,6 +432,7 @@ const Parser = struct {
     tasks: []const model.Import = &.{},
     named_args: bool = false,
     needs_bits: bool = false,
+    needs_echo: bool = false,
     todos: List(Loc) = .empty,
     module_docs: List(Str) = .empty,
     docs: List(Str) = .empty,
@@ -1622,6 +1623,7 @@ const Parser = struct {
             try p.a.dupe(*const Expr, &.{ value, try p.binary(9) })
         else
             try p.a.dupe(*const Expr, &.{value});
+        p.needs_echo = true;
         return p.node(loc, .{ .call = .{ .name = "echo$", .args = args_out } });
     }
 
