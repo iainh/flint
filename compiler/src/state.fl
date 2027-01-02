@@ -9,15 +9,18 @@ import joins
 // Constructor specialization: Peyton Jones, Call-pattern Specialisation for
 // Haskell Programs, doi:10.1145/1291151.1291200. When a loop only takes a
 // record apart and builds the next one for its own call, a worker takes the
-// fields instead and builds nothing. The original function stays as the way
-// in for exports, function values and callers that hold a record. A use of
+// fields instead and builds nothing. So does a small function that a caller
+// gives a fresh record, a case of GHC's worker-wrapper split on product demand
+// (doi:10.1017/S0956796817000016). The original function stays as the way in
+// for exports, function values and callers that hold a record. A use of
 // the whole record keeps the box: GHC 9.12.2's SpecConstr.hs explains how
 // reboxing loses. This runs on closed release programs, after verification.
 
 // What a name stands for in the worker: one parameter per field.
 type Split { Split(Int, List(core.Param)) }
-// The function, its split parameters and the ones that some use needs whole,
-// by position. Scope lives apart from this: a binding can hide a parameter.
+// The function, its split parameters and, by position, the ones that a match
+// takes apart (False) or that some use needs whole (True). Scope lives apart
+// from this: a binding can hide a parameter.
 type Walk { Walk(String, Dict(Int, Split), Dict(Int, Bool)) }
 
 // GHC's -fmax-worker-args default. More arguments only move to the stack.
@@ -35,22 +38,33 @@ fn children(e: core.Expr) -> List(core.Expr) {
   }
 }
 
-// Find the records that the function's own calls build.
-fn built(pending: List(core.Expr), self: String, found: Dict(Int, Split)) -> Dict(Int, Split) {
+// Find the records that calls build for each function.
+type Built = Dict(String, Dict(Int, Split))
+
+fn built(pending: List(core.Expr), found: Built) -> Built {
   case pending {
     [] -> found
     [e, ..rest] -> {
       let next = case e {
-        core.Expr(_, _, core.Direct(name, args)) if name == self -> list.index_fold(args, found, fn(acc, x, i) { case x {
-          core.Expr(_, _, core.Make(0, [_, ..] as xs)) -> dict.insert(acc, i, Split(i, list.index_map(xs, fn(y, k) {
-            core.Param("state$" <> int.to_string(i) <> "$" <> int.to_string(k), core.ty(y))
-          })))
+        core.Expr(_, _, core.Direct(name, args)) -> list.index_fold(args, found, fn(acc, x, i) { case x {
+          core.Expr(_, _, core.Make(0, [_, ..] as xs)) -> {
+            let fields = list.index_map(xs, fn(y, k) { core.Param("state$" <> int.to_string(i) <> "$" <> int.to_string(k), core.ty(y)) })
+            dict.insert(acc, name, dict.insert(result.unwrap(dict.get(acc, name), dict.new()), i, Split(i, fields)))
+          }
           _ -> acc
         } })
         _ -> found
       }
-      built(list.fold(children(e), rest, fn(acc, x) { [x, ..acc] }), self, next)
+      built(list.fold(children(e), rest, fn(acc, x) { [x, ..acc] }), next)
     }
+  }
+}
+
+fn calls(pending: List(core.Expr), self: String) -> Bool {
+  case pending {
+    [] -> False
+    [core.Expr(_, _, core.Direct(name, _)), .._] if name == self -> True
+    [e, ..rest] -> calls(list.fold(children(e), rest, fn(acc, x) { [x, ..acc] }), self)
   }
 }
 
@@ -125,6 +139,11 @@ fn stop(w: Walk, i: Int) -> Walk {
   Walk(self, splits, dict.insert(seen, i, True))
 }
 
+fn apart(w: Walk, i: Int) -> Walk {
+  let Walk(self, splits, seen) = w
+  case dict.has_key(seen, i) { True -> w False -> Walk(self, splits, dict.insert(seen, i, False)) }
+}
+
 fn all(w: Walk, env: Dict(String, Split), xs: List(core.Expr)) -> #(Walk, List(core.Expr)) {
   list.map_fold(xs, w, fn(acc, x) { expr(acc, env, x) })
 }
@@ -185,7 +204,7 @@ fn expr(w: Walk, env: Dict(String, Split), e: core.Expr) -> #(Walk, core.Expr) {
     core.Let(_, _, _) -> block(w, env, e, [])
     core.Match(core.Expr(_, _, core.Local(n)) as x, arms) -> case dict.get(env, n) {
       Ok(Split(i, fields)) -> case fields_match(e, fields, arms) {
-        Ok(y) -> expr(w, env, y)
+        Ok(y) -> expr(apart(w, i), env, y)
         Error(_) -> #(stop(w, i), e)
       }
       Error(_) -> branches(w, env, e, x, arms)
@@ -225,7 +244,9 @@ fn expr(w: Walk, env: Dict(String, Split), e: core.Expr) -> #(Walk, core.Expr) {
   }
 }
 
-// Drop the parameters that turn out to need a box and start again.
+// Drop the parameters that turn out to need a box and start again. Also drop
+// one that no match takes apart: only a match proves that its type has no
+// other constructor.
 fn attempt(f: core.Fun, splits: Dict(Int, Split)) -> Result(#(Dict(Int, Split), core.Expr), Nil) {
   let core.Fun(name, ps, _, body) = f
   case dict.size(splits) {
@@ -236,15 +257,20 @@ fn attempt(f: core.Fun, splits: Dict(Int, Split)) -> Result(#(Dict(Int, Split), 
         case dict.get(splits, i) { Ok(s) -> dict.insert(acc, n, s) Error(_) -> acc }
       })
       let #(Walk(_, _, seen), x) = expr(Walk(name, splits, dict.new()), env, body)
-      case dict.size(seen) { 0 -> Ok(#(splits, x)) _ -> attempt(f, dict.drop(splits, dict.keys(seen))) }
+      let whole = list.filter(dict.keys(splits), fn(i) { dict.get(seen, i) != Ok(False) })
+      case whole { [] -> Ok(#(splits, x)) _ -> attempt(f, dict.drop(splits, whole)) }
     }
   }
 }
 
-fn split(f: core.Fun) -> List(core.Fun) {
+// As in joins.fl: a caller can still need the original as well.
+const limit = 60
+
+fn split(f: core.Fun, all: Built) -> List(core.Fun) {
   let core.Fun(name, ps, t, body) = f
   let core.Expr(at, _, _) = body
-  let found = built([body], name, dict.new())
+  let loops = calls([body], name)
+  let found = case loops || joins.size(body, limit) > 0 { True -> result.unwrap(dict.get(all, name), dict.new()) False -> dict.new() }
   let #(_, fitting) = list.index_fold(ps, #(list.length(ps), dict.new()), fn(acc, p, i) {
     let #(count, kept) = acc
     let core.Param(n, _) = p
@@ -269,9 +295,14 @@ fn split(f: core.Fun) -> List(core.Fun) {
         }
         Error(_) -> rest
       } })
-      [core.Fun(name, ps, t, entry), core.Fun(joins.worker(name), params, t, x)]
+      // A loop enters through its worker. Another function keeps its body,
+      // since reading every field first could cost more than it saves.
+      [case loops { True -> core.Fun(name, ps, t, entry) False -> f }, core.Fun(joins.worker(name), params, t, x)]
     }
   }
 }
 
-pub fn split_all(functions: List(core.Fun)) -> List(core.Fun) { list.flat_map(functions, split) }
+pub fn split_all(functions: List(core.Fun)) -> List(core.Fun) {
+  let found = list.fold(functions, dict.new(), fn(acc, f) { let core.Fun(_, _, _, body) = f built([body], acc) })
+  list.flat_map(functions, fn(f) { split(f, found) })
+}

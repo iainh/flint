@@ -1725,6 +1725,97 @@ pub fn main() {
                     self.invoke(project, compiler, 'build', '--release')
                     self.assertEqual(self.invoke(project, 'build/probe', stdin=b'0\n').stdout, cases[0][2])
 
+    def test_rows_match_without_a_tuple(self):
+        # case a, b tests the values themselves, and a small function can take
+        # the fields of a fresh tuple. An arm must take, keep or release each
+        # value once, including one that is matched twice, that a later operand
+        # consumes or that a failed guard leaves for the next arm. A record
+        # whose type has other constructors can't be taken apart up front.
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/int
+import flint/io
+import flint/list
+import flint/string
+type Shape { Dot Line(String, Int) Box(List(String), String) }
+fn word(n: Int) -> String { "w" <> int.to_string(n) }
+fn merge(a: List(String), b: List(String), acc: List(String)) -> List(String) {
+  case a, b {
+    [], _ -> list.append(list.reverse(acc), b)
+    _, [] -> list.append(list.reverse(acc), a)
+    [x, ..xs], [y, ..ys] -> case string.byte_length(x) > string.byte_length(y) {
+      True -> merge(a, ys, [y, ..acc])
+      False -> merge(xs, b, [x, ..acc])
+    }
+  }
+}
+fn twice(a: List(String)) -> List(String) { case a, a { [x, ..], [_, ..ys] -> [x, "+", ..ys] _, _ -> ["none"] } }
+fn guarded(a: Shape, b: Shape, n: Int) -> String {
+  case a, b {
+    Line(s, k), Line(t, _) if k > n -> s <> t
+    Line(s, _), Line(t, k) if k > n -> t <> s
+    Box([h, ..], s), _ -> h <> s
+    _, Box(_, s) as whole -> s <> case whole == b { True -> "=" False -> "!" }
+    Line("pre" <> rest, _), Dot -> rest
+    Dot, Dot -> "dots"
+    x, _ -> case x { Line(s, _) -> s <> "?" _ -> "?" }
+  }
+}
+fn nested(a: List(List(String)), b: String) -> List(String) {
+  case a, b { [[x, ..rest], ..], "k" -> [x, ..rest] [[_, ..rest], [y, ..], ..], _ -> [y, ..rest] _, z -> [z] }
+}
+fn count(xs: List(String)) -> Int { list.length(of: ["a", ..xs]) }
+fn later(xs: List(String)) -> String { case xs, count(xs) { [x, ..], 3 -> x _, n -> int.to_string(n) <> string.concat(xs) } }
+fn mixed(p: #(List(String), Int)) -> #(List(String), Int) { case p { #([x, ..xs], n) if n > 2 -> #(xs, n + string.byte_length(x)) #(xs, n) -> #(["z", ..xs], n) } }
+fn through(xs: List(String), n: Int) -> String { let #(ys, k) = mixed(#(xs, n)) string.concat(ys) <> int.to_string(k) }
+fn whole(p: #(List(String), Int), all: Bool) -> #(List(String), Int) { case p { #(_, n) -> case all { True -> p False -> #([], n) } } }
+fn first(p: #(Int, Int)) -> Int { case p { #(x, _) -> x } }
+fn replaced(n: Int, r: Result(Int, String)) -> Int { case n { 0 -> 7 _ -> replaced(n - 1, Ok(n)) } }
+fn carried(n: Int, r: Result(Int, String)) -> Int { case n { 0 -> case r { Ok(k) -> k Error(e) -> string.byte_length(e) } _ -> carried(n - 1, r) } }
+pub fn main() {
+  let a = [word(1), word(2)]
+  assert merge([word(1), word(22)], ["b", "ccc"], []) == ["b", "w1", "w22", "ccc"]
+  assert merge(a, a, []) == ["w1", "w2", "w1", "w2"]
+  assert twice(a) == ["w1", "+", "w2"]
+  assert twice([word(3), word(4)]) == ["w3", "+", "w4"]
+  assert twice([]) == ["none"]
+  let line = Line(word(5), 5)
+  let box = Box(a, word(6))
+  assert guarded(line, Line("t", 9), 4) == "w5t"
+  assert guarded(line, Line("t", 9), 7) == "tw5"
+  assert guarded(line, Line("t", 9), 9) == "w5?"
+  assert guarded(box, line, 0) == "w1w6"
+  assert guarded(line, box, 0) == "w6="
+  assert guarded(Line("pre" <> word(7), 0), Dot, 0) == "w7"
+  assert guarded(Dot, Dot, 0) == "dots"
+  assert guarded(Box([], "e"), Dot, 0) == "?"
+  assert nested([[word(1), word(2)], a], "k") == a
+  assert nested([a, [word(8)]], "j") == ["w8", "w2"]
+  assert nested([a], word(9)) == ["w9"]
+  assert later(a) == "w1" && later([word(1)]) == "2w1"
+  assert through(a, 1) == "zw1w21" && through(a, 9) == "w211"
+  assert mixed(#(a, 9)) == #(["w2"], 11)
+  assert whole(#(a, 3), True) == #(a, 3) && whole(#([word(1)], 3), False) == #([], 3)
+  assert list.fold([1, 2, 3], 0, fn(acc, n) { acc + first(#(n, n + 7)) }) == 6
+  assert replaced(3, Error(word(1))) == 7
+  assert carried(3, Ok(4)) == 4 && carried(3, Error(word(1))) == 2
+  assert a == ["w1", "w2"] && box == Box(a, "w6")
+  io.println("ok")
+  case io.read_line() { Ok(s) -> { let n = string.byte_length(s) + 9223372036854775800 io.println_int(first(#(n, n + 7))) } _ -> Nil }
+}
+''')
+                # The unused field still traps.
+                self.build(compiler, project, 'probe', [(b'', 0, b'ok\n', b''), (b'x\n', 70, b'ok\n', b'src/main.fl:69:116: integer overflow\n')])
+                if compiler == FRONT:
+                    # merge only builds lists, whose constructor is 1.
+                    ir = self.invoke(project, compiler, '--llvm').stdout.decode()
+                    merge = ir.split('@"fl.main.merge"(i64 noundef', 1)[1]
+                    self.assertNotIn('@fl_make2(i64 0,', merge.split('\n}', 1)[0])
+                if compiler == FLINT:
+                    self.invoke(project, compiler, 'build', '--release')
+                    self.assertEqual(self.invoke(project, 'build/probe', stdin=b'').stdout, b'ok\n')
+
     def test_line_ownership_and_byte_reads(self):
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/io

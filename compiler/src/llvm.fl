@@ -35,6 +35,10 @@ type Args { Args(Gen, List(String)) }
 type Projection { Borrowed(Local) Viewed(Local) Suffix(String, String, Int) }
 type Bindings(a) { Bindings(Gen, List(a)) }
 type Tested { Tested(Gen, String, Dict(String, String)) }
+// What a match takes apart, and whether it releases that afterwards: a value
+// that exists, or the fields of a box that was built only to be matched.
+type Subject { Whole(Held) Fields(List(Held)) }
+type Held { Held(core.Ty, String, Bool) }
 type Entry { Entry(Gen, Dict(String, Local)) }
 
 fn join(parts: List(String)) -> String {
@@ -542,14 +546,17 @@ fn projections(g: Gen, fields: List(core.Pat), x: String, miss: String, acc: Lis
   case fields {
     [] -> Bindings(g, acc)
     [core.Bind("_", _), ..rest] -> projections(g, rest, x, miss, acc, i + 1)
-    [p, ..rest] -> case call(g, "@fl_field_borrow.inline", [x, num(i)]) {
-      Value(out, v) -> case outer_test(out, p, v, dict.new(), False) {
-        Tested(next, tested, _) -> case pattern(next, p, v, tested, miss, acc) {
-          Bindings(end, more) -> projections(end, rest, x, miss, more, i + 1)
-        }
-      }
+    [p, ..rest] -> {
+      let Value(out, v) = call(g, "@fl_field_borrow.inline", [x, num(i)])
+      let Bindings(end, more) = part(out, p, v, miss, acc)
+      projections(end, rest, x, miss, more, i + 1)
     }
   }
+}
+
+fn part(g: Gen, p: core.Pat, v: String, miss: String, acc: List(Projection)) -> Bindings(Projection) {
+  let Tested(out, tested, _) = outer_test(g, p, v, dict.new(), False)
+  pattern(out, p, v, tested, miss, acc)
 }
 
 // Delay allocating suffixes until every nested test succeeded. A moved
@@ -604,14 +611,52 @@ fn give(g: Gen, x: String, moved: List(Move)) -> Gen {
   line(g, join(["call void @fl_take_fields(i64 ", x, ", i64 ", num(slots), ")"]))
 }
 
+// The names that an arm takes over from a value, and then the release of the
+// rest of it.
+fn moves(p: core.Pat, h: Held) -> List(Move) {
+  let Held(_, _, owned) = h
+  case owned, p {
+    True, core.Tag(_, fields) -> transfer(fields)
+    True, core.Bind(name, _) if name != "_" -> [Move(name, 0)]
+    _, _ -> []
+  }
+}
+
+fn settle(g: Gen, p: core.Pat, h: Held) -> Gen {
+  let Held(_, x, owned) = h
+  case moves(p, h), p {
+    [], _ -> drop_owned(g, owned, x)
+    _, core.Bind(_, _) -> g
+    moved, _ -> give(g, x, moved)
+  }
+}
+
 fn viewed(s: Scope, items: List(Projection)) -> Scope {
   list.fold(items, s, fn(acc, x) { case x { Viewed(local) -> extend(acc, local) _ -> acc } })
 }
 
-fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, owned: Bool, miss: String, tail: Bool) -> Value {
+// Each value that an arm tests, with its own pattern.
+fn tests(p: core.Pat, subject: Subject) -> List(#(core.Pat, Held)) {
+  case subject, p {
+    Whole(h), _ -> [#(p, h)]
+    Fields(hs), core.Tag(_, ps) -> list.zip(ps, hs)
+    Fields(hs), _ -> list.map(hs, fn(h) { let Held(t, _, _) = h #(core.Bind("_", t), h) })
+  }
+}
+
+fn branch(g: Gen, s: Scope, a: core.Arm, subject: Subject, tested: String, miss: String, tail: Bool) -> Value {
   case a {
-    core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> case pattern(g, p, x, tested, miss, []) {
-      Bindings(out, pending) -> case body {
+    core.Arm(p, core.Expr(_, _, core.Drop(unused, body))) -> {
+      let parts = tests(p, subject)
+      let Bindings(out, pending) = case subject {
+        Whole(Held(_, x, _)) -> pattern(g, p, x, tested, miss, [])
+        Fields(_) -> list.fold(parts, Bindings(g, []), fn(acc, item) {
+          let Bindings(out, found) = acc
+          let #(q, Held(_, v, _)) = item
+          part(out, q, v, miss, found)
+        })
+      }
+      case body {
         core.Expr(_, _, core.Let("guard$", condition, core.Expr(_, _, core.Drop(extra, success)))) -> case prepare(out, pending, [], []) {
           Bindings(ready, bindings) -> {
             let scope = list.fold(bindings, viewed(s, pending), extend)
@@ -622,24 +667,17 @@ fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, owned: Bool,
                   let failed = guard(marked, cond, "0", yes)
                   let clean = list.fold(bindings, failed, fn(state, b) { case b { Local(_, kind, v) -> drop(state, kind, v) } })
                   let ok = line(clean, join(["br label %", miss, "\n", yes, ":"]))
-                  expr(release(release(drop_owned(ok, owned, x), s, unused), scope, extra), scope, success, tail)
+                  let freed = list.fold(parts, ok, fn(state, item) { let #(_, Held(_, v, owned)) = item drop_owned(state, owned, v) })
+                  expr(release(release(freed, s, unused), scope, extra), scope, success, tail)
                 }
               }
             }
           }
         }
         _ -> {
-          let moved = case owned, p {
-            True, core.Tag(_, fields) -> transfer(fields)
-            True, core.Bind(name, _) if name != "_" -> [Move(name, 0)]
-            _, _ -> []
-          }
+          let moved = list.flat_map(parts, fn(item) { let #(q, h) = item moves(q, h) })
           case prepare(out, pending, moved, []) { Bindings(ready, bindings) -> {
-            let released = case moved, p {
-              [], _ -> drop_owned(ready, owned, x)
-              _, core.Bind(_, _) -> ready
-              _, _ -> give(ready, x, moved)
-            }
+            let released = list.fold(parts, ready, fn(state, item) { let #(q, h) = item settle(state, q, h) })
             // Look up unused names in s: the pattern may bind the same name.
             let clean = release(released, s, unused)
             expr(clean, list.fold(bindings, viewed(s, pending), extend), body, tail)
@@ -665,7 +703,7 @@ fn shares_length(p: core.Pat, next: core.Pat) -> Bool {
 
 // A non-tail match needs one join slot. Tail arms return directly so a
 // recursive call remains adjacent to its ret, even inside nested cases.
-fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, seen: Dict(String, String), owned: Bool, slot: String, done: String, previous: Bool) -> Value {
+fn branches(g: Gen, s: Scope, items: List(core.Arm), subject: Subject, seen: Dict(String, String), slot: String, done: String, previous: Bool) -> Value {
   case items {
     [] -> case slot {
       "" -> Value(line(g, "unreachable"), "")
@@ -673,15 +711,18 @@ fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, seen: Dict(Strin
     }
     [core.Arm(p, _) as a, ..rest] -> {
       let following = case rest { [core.Arm(q, _), ..] -> shares_length(p, q) [] -> False }
-      let Tested(start, tested, more) = outer_test(g, p, x, seen, previous || following)
+      let Tested(start, tested, more) = case subject {
+        Whole(Held(_, x, _)) -> outer_test(g, p, x, seen, previous || following)
+        Fields(_) -> Tested(g, "", seen)
+      }
       case fresh(start, "miss") {
-        Value(out, miss) -> case branch(out, s, a, x, tested, owned, miss, slot == "") {
+        Value(out, miss) -> case branch(out, s, a, subject, tested, miss, slot == "") {
           Value(end, v) -> {
             let next = case slot {
               "" -> end
               _ -> line(end, join(["store i64 ", v, ", ptr ", slot, "\nbr label %", done]))
             }
-            branches(line(next, string.append(miss, ":")), s, rest, x, more, owned, slot, done, following)
+            branches(line(next, string.append(miss, ":")), s, rest, subject, more, slot, done, following)
           }
         }
       }
@@ -700,17 +741,17 @@ fn has_pair(s: Scope, name: String) -> Bool { let Scope(names, _, _, _) = s dict
 // follows its tag test, so arms can't share one.
 fn opened(g: Gen, s: Scope, items: List(core.Arm), t: core.Ty, tag: String, x: String, slot: String, done: String) -> Value {
   case items {
-    [] -> branches(g, s, [], x, dict.new(), False, slot, done, False)
+    [] -> branches(g, s, [], Fields([]), dict.new(), slot, done, False)
     [core.Arm(p, body), ..rest] -> {
       let Value(start, miss) = fresh(g, "miss")
       let Value(end, v) = case p {
         core.Tag(n, [field]) -> {
           let Tested(next, tested, _) = outer_test(guard(start, tag, num(n), miss), field, x, dict.new(), False)
-          branch(next, s, core.Arm(field, body), x, tested, field_owned(t, n), miss, slot == "")
+          branch(next, s, core.Arm(field, body), Whole(Held(t, x, field_owned(t, n))), tested, miss, slot == "")
         }
         _ -> {
           let Value(next, owner) = held(start, t, tag, x)
-          branch(next, s, core.Arm(p, body), owner, "", owner != "", miss, slot == "")
+          branch(next, s, core.Arm(p, body), Whole(Held(t, owner, owner != "")), "", miss, slot == "")
         }
       }
       let next = case slot { "" -> end _ -> line(end, join(["store i64 ", v, ", ptr ", slot, "\nbr label %", done])) }
@@ -1100,7 +1141,7 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
           let Value(next, tag) = assign(out, join(["and i64 ", raw, ", 1"]))
           let Value(end, text) = assign(next, join(["and i64 ", raw, ", -2"]))
           let scope = extend(s, Local("line$", core.Con("String", []), text))
-          match_arms(end, scope, tag, [left, right], dict.new(), False, tail)
+          match_arms(end, scope, Whole(Held(core.Con("Int", []), tag, False)), [left, right], dict.new(), tail)
         }
         _, _ -> match_value(g, s, value, [a, b], tail)
       }
@@ -1175,8 +1216,43 @@ fn match_value(g: Gen, s: Scope, value: core.Expr, items: List(core.Arm), tail: 
       }
       False -> match_box(g, s, value, items, tail)
     }
+    core.Expr(_, _, core.Make(tag, fields)) -> case unbuilt(tag, items) {
+      True -> {
+        let #(out, parts) = held_fields(g, s, fields, [])
+        match_arms(out, s, Fields(parts), items, dict.new(), tail)
+      }
+      False -> match_box(g, s, value, items, tail)
+    }
     _ -> match_box(g, s, value, items, tail)
   }
+}
+
+// case a, b builds a tuple only to take it apart. Test a row of patterns
+// against a row of values instead, the form in which Le Fessant and Maranget
+// (doi:10.1145/507635.507641) state matching, unless an arm names the whole.
+fn unbuilt(tag: Int, items: List(core.Arm)) -> Bool {
+  list.all(items, fn(a) { case a {
+    core.Arm(core.Tag(n, _), _) -> n == tag
+    core.Arm(core.Bind("_", _), _) -> True
+    _ -> False
+  } })
+}
+
+// A copied operand can stay with its owner, which outlives the tests, unless
+// a later operand runs code that could release it.
+fn held_fields(g: Gen, s: Scope, fields: List(core.Expr), acc: List(Held)) -> #(Gen, List(Held)) {
+  case fields {
+    [] -> #(g, list.reverse(acc))
+    [x, ..rest] -> {
+      let #(Value(out, v), taken) = case list.all(rest, still) { True -> observe(g, s, x) False -> #(expr(g, s, x, False), True) }
+      held_fields(out, s, rest, [Held(core.ty(x), v, taken && live.managed(core.ty(x))), ..acc])
+    }
+  }
+}
+
+fn still(e: core.Expr) -> Bool {
+  let core.Expr(_, _, node) = e
+  case node { core.Local(_) | core.Copy(_) | core.Text(_) -> True _ -> scalar_index(e) }
 }
 
 fn match_box(g: Gen, s: Scope, value: core.Expr, items: List(core.Arm), tail: Bool) -> Value {
@@ -1186,25 +1262,25 @@ fn match_box(g: Gen, s: Scope, value: core.Expr, items: List(core.Arm), tail: Bo
   // live.fl keeps that owner until the arm is chosen, so a field of it can
   // be matched in place too.
   let #(Value(out, x), taken) = observe(g, s, value)
-  let owned = taken && live.managed(core.ty(value))
+  let subject = Whole(Held(core.ty(value), x, taken && live.managed(core.ty(value))))
   // Only these built-in layouts guarantee a binary tag. A wildcard or
   // guard can hide constructors, so never infer the range from arm count.
   case core.ty(value), items {
     core.Con("Result", _), [core.Arm(core.Tag(_, _), _), ..]
     | core.Con("List", _), [core.Arm(core.Tag(_, _), _), ..] -> {
       let Value(next, tag) = assign(out, join(["call i64 @fl_tag.inline(i64 ", x, "), !range !9"]))
-      match_arms(next, s, x, items, dict.insert(dict.new(), "tag", tag), owned, tail)
+      match_arms(next, s, subject, items, dict.insert(dict.new(), "tag", tag), tail)
     }
-    _, _ -> match_arms(out, s, x, items, dict.new(), owned, tail)
+    _, _ -> match_arms(out, s, subject, items, dict.new(), tail)
   }
 }
 
-fn match_arms(g: Gen, s: Scope, x: String, items: List(core.Arm), seen: Dict(String, String), owned: Bool, tail: Bool) -> Value {
+fn match_arms(g: Gen, s: Scope, subject: Subject, items: List(core.Arm), seen: Dict(String, String), tail: Bool) -> Value {
   case tail {
-    True -> branches(g, s, items, x, seen, owned, "", "", False)
+    True -> branches(g, s, items, subject, seen, "", "", False)
     False -> case assign(g, "alloca i64") {
       Value(next, slot) -> case fresh(next, "done") {
-        Value(end, done) -> branches(end, s, items, x, seen, owned, slot, done, False)
+        Value(end, done) -> branches(end, s, items, subject, seen, slot, done, False)
       }
     }
   }
@@ -1286,7 +1362,10 @@ fn inline_policy(body: core.Expr) -> String {
   case body {
     core.Expr(_, _, core.Let(_, _, rest)) -> inline_policy(rest)
     core.Expr(_, _, core.Join(_, _, _, rest)) -> inline_policy(rest)
-    core.Expr(_, _, core.Match(_, [core.Arm(core.Tag(_, _), _), .._])) -> " noinline"
+    core.Expr(_, _, core.Match(value, [core.Arm(core.Tag(_, _), _), .._])) -> case value {
+      core.Expr(_, _, core.Make(_, xs)) -> case list.any(xs, fn(x) { live.managed(core.ty(x)) }) { True -> " noinline" False -> "" }
+      _ -> " noinline"
+    }
     _ -> ""
   }
 }
