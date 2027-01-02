@@ -1,8 +1,10 @@
 # Specialize higher-order calls across ordinary Flint helpers
 
-**Proposal.** When a helper always receives the same callback code, pass the captures as ordinary arguments and call that code directly. Start with private function instances that type specialization already separates. This gives project code the same opportunity as `list.fold` without requiring a known library name, an annotation or a handwritten loop.
+**Proposal, implemented in 0.24 for release builds.** When a helper always receives the same callback code, pass the captures as ordinary arguments and call that code directly. Start with private function instances that type specialization already separates. This gives project code the same opportunity as `list.fold` without requiring a known library name, an annotation or a handwritten loop.
 
 The first target is a forwarding wrapper around a recursive worker. A hand-specialized version removed 4,590 of the 4,783 remaining heap closures in the compiler's serial parser. That saved only 0.19% of all `malloc` calls. The case for this work rests on replacing one-off rules and exposing direct calls to [borrow inference](borrow-inference.md). The parser alone doesn't justify whole-program lambda set inference.
+
+Both compilers copy a helper of up to 60 nodes for each callback they can see, without first asking whether an instance is shared. On the compiler's own release build that costs 2.5% more code in `flint` and saves 3.0% in `front`. Limits from 15 to 200 gave almost the same counts. [The bootstrap notes](../bench/bootstrap.md#helpers-call-visible-callbacks-directly) have the measurements. The trial below counts only the parser, where few closures remained. Compiling builds far more of them.
 
 ## Type specialization has already done most of the splitting
 

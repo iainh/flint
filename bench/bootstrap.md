@@ -344,6 +344,22 @@ The self-hosted compiler previously opened such a helper only within its own mod
 
 The parser built by `flint` doesn't change.
 
+## Helpers call visible callbacks directly
+
+A helper that receives a visible lambda or function gets a copy that calls that code directly and takes the captures as arguments. This covers wrappers, recursion and project code, in release builds only. The [Zig pass](../src/callees.zig) works on the block graph, where a closure's tag already names its code. The [self-hosted pass](../compiler/src/callees.fl) works on typed Core and lifts each lambda itself. The same goes for a lambda bound with `let` and called in that function. A callback that is stored, captured, returned or rebound stays a closure, and so does one with a capture whose name means something else by the time of the call.
+
+The workload is `front --llvm` on the saved source. Each column compares two builds of `front` made by that compiler, with and without the pass. Neither pair runs the pass itself, so the times show only what the generated code gains.
+
+| `front --llvm`, 10 and 15 pairs | Built by `flint` | Self-built |
+|---|---:|---:|
+| Allocations, millions | 31.4 → 26.8 | 32.8 → 28.0 |
+| Median pair | 6.7% faster | 8.8% faster |
+| Executable text, bytes | 1,823,192 → 1,868,784 | 1,919,420 → 1,862,348 |
+
+Parsing alone gains little: 1.4% with `flint`, and no clear change with `front`. Few closures were left there.
+
+The pass has a price. Clean release builds of the same source take 2–4% longer with `flint`, mostly in Clang. With `front` they take 2.3% less, because the faster compiler and the smaller program save more than the pass costs.
+
 ## Known callbacks and safe list fusion
 
 For `list.fold` and `list.map_reduce`, both compilers can call a project function or inline lambda directly. The worker passes captured `Int` and `Bool` values as arguments. Dynamic callbacks and managed captures still use closures. This alone changes no callback order: `map_reduce` already interleaves its two callbacks.

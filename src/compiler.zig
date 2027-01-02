@@ -344,7 +344,7 @@ pub const Session = struct {
             report.status = try interpreter.run(std.heap.c_allocator, core);
             return;
         }
-        const owned = if (cmd == .core) core else try ir.own(a, if (self.release) try @import("borrow.zig").run(a, try @import("joins.zig").open(a, core)) else core);
+        const owned = if (cmd == .core) core else try ir.own(a, if (self.release) try @import("borrow.zig").run(a, try @import("joins.zig").open(a, try @import("callees.zig").run(a, core))) else core);
         timer.next(&report.codegen_ns);
         if (cmd == .owned or cmd == .core) {
             var buffer: [4096]u8 = undefined;

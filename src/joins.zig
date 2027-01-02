@@ -52,7 +52,7 @@ pub fn run(a: A, types: []const m.Type, f: *m.Function) !void {
     if (changed) try pass.compact(f);
 }
 
-const Pass = struct {
+pub const Pass = struct {
     a: A,
     // Facts about one version of the function.
     tmp: A,
@@ -73,7 +73,7 @@ const Pass = struct {
         };
     }
 
-    fn operands(i: m.Inst, out: *[2]V) []const V {
+    pub fn operands(i: m.Inst, out: *[2]V) []const V {
         switch (i.op) {
             .constant, .literal => return &.{},
             .neg, .tag, .copy, .drop => |v| out[0] = v,
@@ -383,7 +383,7 @@ const Pass = struct {
 
     // Drop unused pure values, then number the rest densely in execution
     // order, as the verifier requires.
-    fn compact(p: *Pass, f: *m.Function) !void {
+    pub fn compact(p: *Pass, f: *m.Function) !void {
         const a = p.a;
         try p.prune();
         const blocks = p.blocks.items;
