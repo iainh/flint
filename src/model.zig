@@ -466,6 +466,10 @@ pub const Function = struct {
     // index of the version of this function that has some.
     borrowed: []const bool = &.{},
     reader: ?u32 = null,
+    // unbox.zig: the index of the version that returns a tag and a field, and
+    // whether this is one.
+    pair: ?u32 = null,
+    paired: bool = false,
 
     pub fn lent(f: Function, v: Value) bool {
         for (f.borrowed, 0..) |x, i| if (x and f.blocks[0].params[i] == v) return true;

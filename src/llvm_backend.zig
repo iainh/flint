@@ -6,6 +6,7 @@ const m = @import("model.zig");
 const countdown = @import("countdown.zig");
 const ranges = @import("ranges.zig");
 const recursion = @import("recursion.zig");
+const unbox = @import("unbox.zig");
 const Allocator = std.mem.Allocator;
 const Str = m.Str;
 
@@ -137,10 +138,13 @@ const Emitter = struct {
     tags: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
     imports: std.StringArrayHashMapUnmanaged(usize) = .empty,
     checks: usize = 0,
+    releases: usize = 0,
     proofs: []const ranges.Proof = &.{},
     names: []m.Value = &.{},
     shared_tests: std.DynamicBitSetUnmanaged = .{},
     raw_lines: std.DynamicBitSetUnmanaged = .{},
+    // Results held as a tag, %vN.t, and a field, %vN.f (unbox.zig).
+    pairs: std.DynamicBitSetUnmanaged = .{},
 
     // Reads of one box, then its last use. Load every field while the box
     // is live and let it hand over the managed ones. Reading a slot twice
@@ -229,7 +233,8 @@ const Emitter = struct {
                 // copies recurse directly, so neither repeats the sign test.
                 // Dots cannot occur in Flint identifiers or C import names.
                 const params = f.blocks[0].params;
-                try w.print("define {s}noundef i64 @{s}(", .{ e.linkage(f), f.symbol });
+                const result: Str = if (f.paired) "{i64,i64}" else "i64";
+                try w.print("define {s}{s} @{s}(", .{ e.linkage(f), if (f.paired) result else "noundef i64", f.symbol });
                 try e.arguments(params);
                 const reduction = countdown.periodic(e.p, id, counter);
                 if (reduction) |plan| {
@@ -241,9 +246,9 @@ const Emitter = struct {
                 } else try w.print(") {{\n%ok = icmp sge i64 %v{d}, 0\n", .{counter});
                 try w.writeAll("br i1 %ok, label %fast, label %slow, !prof !8\n");
                 inline for (.{ "fast", "slow" }) |path| {
-                    try w.print(path ++ ":\n%result." ++ path ++ " = musttail call i64 @{s}." ++ path ++ "(", .{f.symbol});
+                    try w.print(path ++ ":\n%result." ++ path ++ " = musttail call {s} @{s}." ++ path ++ "(", .{ result, f.symbol });
                     try e.arguments(params);
-                    try w.writeAll(")\nret i64 %result." ++ path ++ "\n");
+                    try w.print(")\nret {s} %result." ++ path ++ "\n", .{result});
                 }
                 try w.writeAll("}\n");
                 if (reduction) |plan| {
@@ -625,7 +630,11 @@ const Emitter = struct {
 
     fn instruction(e: *Emitter, f: m.Function, inst: m.Inst, tail: bool, call_suffix: Str) !void {
         const w = e.w;
-        if (inst.op == .drop) return w.print("call void @fl_drop(i64 %v{d})\n", .{e.names[inst.op.drop]});
+        if (inst.op == .drop) {
+            const x = e.names[inst.op.drop];
+            if (e.pairs.isSet(x)) return e.dropPair(x, unbox.halves(e.p, f.values[x]).?);
+            return w.print("call void @fl_drop(i64 %v{d})\n", .{x});
+        }
         const v = inst.out.?;
         switch (inst.op) {
             .drop => unreachable,
@@ -643,6 +652,7 @@ const Emitter = struct {
             // InstCombine sinks such a load past calls (tryToSinkInstruction
             // in InstructionCombining.cpp), even one that frees the box.
             .tag => |x| {
+                if (e.pairs.isSet(e.names[x])) return w.print("%v{d} = add i64 %v{d}.t, 0\n", .{ v, e.names[x] });
                 if (e.raw_lines.isSet(e.names[x])) return w.print("%v{d} = and i64 %raw{d}, 1\n", .{ v, e.names[x] });
                 try w.print("%box{d} = inttoptr i64 %v{d} to ptr\n", .{ v, e.names[x] });
                 try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 2\n%tag{0d} = load i32, ptr %slot{0d}, align 4, !tbaa !3, !noundef !10", .{v});
@@ -651,6 +661,10 @@ const Emitter = struct {
                 try w.print("\n%v{0d} = zext i32 %tag{0d} to i64\n", .{v});
             },
             .field => |x| {
+                if (e.pairs.isSet(e.names[x.base])) {
+                    if (x.borrowed or !m.managed(f.values[v])) return w.print("%v{d} = add i64 %v{d}.f, 0\n", .{ v, e.names[x.base] });
+                    return w.print("%v{d} = call i64 @fl_copy(i64 %v{d}.f)\n", .{ v, e.names[x.base] });
+                }
                 if (e.raw_lines.isSet(e.names[x.base])) {
                     if (x.borrowed) return w.print("%v{d} = add i64 %v{d}, 0\n", .{ v, e.names[x.base] });
                     return w.print("%v{d} = call i64 @fl_copy(i64 %v{d})\n", .{ v, e.names[x.base] });
@@ -661,6 +675,7 @@ const Emitter = struct {
                 try w.print("%slot{0d} = getelementptr i64, ptr %box{0d}, i64 {1d}\n%v{0d} = load i64, ptr %slot{0d}, align 8, !noundef !10, !tbaa !4{2s}\n", .{ v, 3 + x.index, if (f.values[v] == m.boolean) ", !range !6" else "" });
             },
             .make => |box| {
+                if (e.pairs.isSet(v)) return w.print("%v{0d}.t = add i64 0, {1d}\n%v{0d}.f = add i64 %v{2d}, 0\n", .{ v, box.tag, e.names[box.args[0]] });
                 if (box.args.len == 0) {
                     try e.tags.put(e.a, box.tag, {});
                     return w.print("%v{d} = ptrtoint ptr @.box{d} to i64\n", .{ v, box.tag });
@@ -684,6 +699,23 @@ const Emitter = struct {
                 if (e.raw_lines.isSet(v)) {
                     try e.imports.put(e.a, "fl_read_line_raw", 0);
                     return w.print("%raw{0d} = call i64 @fl_read_line_raw()\n%v{0d} = and i64 %raw{0d}, -2\n", .{v});
+                }
+                if (c.target == .foreign and std.mem.eql(u8, c.target.foreign, unbox.open)) return w.print(
+                    \\%box{0d} = inttoptr i64 %v{1d} to ptr
+                    \\%slot{0d} = getelementptr i64, ptr %box{0d}, i64 2
+                    \\%tag{0d} = load i32, ptr %slot{0d}, align 4, !tbaa !3, !noundef !10
+                    \\%v{0d}.t = zext i32 %tag{0d} to i64
+                    \\%fp{0d} = getelementptr i64, ptr %box{0d}, i64 3
+                    \\%v{0d}.f = load i64, ptr %fp{0d}, align 8, !noundef !10, !tbaa !4
+                    \\call void @fl_take_fields(i64 %v{1d}, i64 1)
+                    \\
+                , .{ v, e.names[c.args[0]] });
+                if (c.target == .foreign and std.mem.eql(u8, c.target.foreign, unbox.close)) {
+                    const x = e.names[c.args[0]];
+                    const types = unbox.halves(e.p, f.values[v]).?;
+                    const first = @intFromBool(m.managed(types[0]));
+                    const second = @intFromBool(m.managed(types[1]));
+                    return w.print("%first{0d} = icmp eq i64 %v{1d}.t, 0\n%mask{0d} = select i1 %first{0d}, i64 {2d}, i64 {3d}\n%v{0d} = call i64 @fl_make1(i64 %v{1d}.t, i64 %mask{0d}, i64 %v{1d}.f)\n", .{ v, x, first, second });
                 }
                 if (m.concatMany(inst)) {
                     try e.storeFields(v, c.args);
@@ -714,13 +746,56 @@ const Emitter = struct {
                     },
                 };
                 if (c.target != .function) try e.imports.put(e.a, name, c.args.len);
-                try w.print("%v{d} = {s}call i64 @{s}{s}(", .{ v, if (tail) "musttail " else "", name, call_suffix });
+                const pair = e.pairs.isSet(v);
+                try w.print("%{s}{d} = {s}call {s} @{s}{s}(", .{ if (pair) "pair" else "v", v, if (tail) "musttail " else "", if (pair) "{i64,i64}" else "i64", name, call_suffix });
                 try e.arguments(c.args);
+                if (pair) {
+                    try w.writeAll(")\n");
+                    if (!tail) try w.print("%v{0d}.t = extractvalue {{i64,i64}} %pair{0d}, 0\n%v{0d}.f = extractvalue {{i64,i64}} %pair{0d}, 1\n", .{v});
+                    return;
+                }
                 const boolean = f.values[v] == m.boolean or (c.target == .foreign and
                     (std.mem.eql(u8, name, "fl_array_get_tag_borrow") or std.mem.eql(u8, name, "fl_array_get_tag")));
                 try w.writeAll(if (boolean) "), !range !6\n" else ")\n");
             },
         }
+    }
+
+    // unbox.zig redirects a call only when its result never needs the box. In
+    // a paired function, so do the values that reach its returns.
+    fn halved(e: *Emitter, a: Allocator, f: m.Function, ids: []const usize) !std.DynamicBitSetUnmanaged {
+        var pairs = try std.DynamicBitSetUnmanaged.initEmpty(a, f.values.len);
+        for (f.blocks) |b| {
+            for (b.insts) |i| if (i.op == .call) switch (i.op.call.target) {
+                .function => |id| if (e.p.functions[id].paired) pairs.set(i.out.?),
+                .foreign => |s| if (std.mem.eql(u8, s, unbox.open)) pairs.set(i.out.?),
+                .builtin => {},
+            };
+            if (f.paired and b.term == .ret) pairs.set(b.term.ret);
+        }
+        if (f.paired) {
+            var left = ids.len;
+            while (left > 0) {
+                left -= 1;
+                for (@import("ir.zig").edges(f.blocks[ids[left]].term)) |maybe| if (maybe) |x| for (x.args, f.blocks[x.block].params) |arg, param| {
+                    if (pairs.isSet(param)) pairs.set(arg);
+                };
+            }
+        }
+        return pairs;
+    }
+
+    // Only one constructor's field may hold a reference. Releasing a constant
+    // does nothing, and LLVM knows the tag below its test.
+    fn dropPair(e: *Emitter, x: m.Value, types: [2]m.Ty) !void {
+        const first = m.managed(types[0]);
+        const second = m.managed(types[1]);
+        if (!first and !second) return;
+        if (first and second) return e.w.print("call void @fl_drop(i64 %v{d}.f)\n", .{x});
+        try e.tags.put(e.a, 0, {});
+        const n = e.releases;
+        e.releases += 1;
+        try e.w.print("%held{0d} = icmp eq i64 %v{1d}.t, {2d}\n%owner{0d} = select i1 %held{0d}, i64 %v{1d}.f, i64 ptrtoint (ptr @.box0 to i64)\ncall void @fl_drop(i64 %owner{0d})\n", .{ n, x, @intFromBool(second) });
     }
 
     const Incoming = struct { label: Str, args: []const m.Value };
@@ -759,9 +834,10 @@ const Emitter = struct {
         const ids = try @import("ir.zig").order(a, f);
         const observations = try @import("ir.zig").observations(a, e.p.functions, f, ids);
         var borrowed = observations.loans;
-        e.raw_lines = observations.raw_lines;
+        e.raw_lines = observations.apart;
+        e.pairs = try e.halved(a, f, ids);
         const w = e.w;
-        try w.print("define {s}noundef i64 @{s}{s}(", .{ if (suffix.len == 0) e.linkage(f) else "internal ", f.symbol, suffix });
+        try w.print("define {s}{s} @{s}{s}(", .{ if (suffix.len == 0) e.linkage(f) else "internal ", if (f.paired) "{i64,i64}" else "noundef i64", f.symbol, suffix });
         try e.arguments(f.blocks[0].params);
         var tags: usize = 0;
         var fields: usize = 0;
@@ -808,12 +884,15 @@ const Emitter = struct {
                         e.names[v] = e.names[preds[0].args[j]];
                         continue;
                     }
-                    try w.print("%v{d} = phi i64 ", .{v});
-                    for (preds, 0..) |pred, k| {
-                        if (k != 0) try w.writeByte(',');
-                        try w.print("[%v{d}, %{s}]", .{ e.names[pred.args[j]], pred.label });
+                    const parts: []const Str = if (e.pairs.isSet(v)) &.{ ".t", ".f" } else &.{""};
+                    for (parts) |part| {
+                        try w.print("%v{d}{s} = phi i64 ", .{ v, part });
+                        for (preds, 0..) |pred, k| {
+                            if (k != 0) try w.writeByte(',');
+                            try w.print("[%v{d}{s}, %{s}]", .{ e.names[pred.args[j]], part, pred.label });
+                        }
+                        try w.writeByte('\n');
                     }
-                    try w.writeByte('\n');
                 }
             }
             const start = e.checks;
@@ -829,6 +908,10 @@ const Emitter = struct {
                     const base = inst.op.field.base;
                     if (handover(f, b.insts[pos..], borrowed)) |run| {
                         pos += run.len;
+                        if (e.pairs.isSet(e.names[base])) {
+                            try w.print("%v{d} = add i64 %v{d}.f, 0\n", .{ inst.out.?, e.names[base] });
+                            continue;
+                        }
                         if (e.raw_lines.isSet(e.names[base])) {
                             // The tagged word is its own single field.
                             try w.print("%v{d} = add i64 %v{d}, 0\n", .{ inst.out.?, e.names[base] });
@@ -850,7 +933,7 @@ const Emitter = struct {
                 // In a cloned tree every call is a non-tail self call.
                 try e.instruction(f, inst, tail, if (tail) suffix else next_level orelse "");
                 if (tail) {
-                    try w.print("ret i64 %v{d}\n", .{inst.out.?});
+                    if (f.paired) try w.print("ret {{i64,i64}} %pair{d}\n", .{inst.out.?}) else try w.print("ret i64 %v{d}\n", .{inst.out.?});
                     continue :blocks;
                 }
             }
@@ -858,7 +941,9 @@ const Emitter = struct {
             // original block label, is the predecessor seen by LLVM.
             const label = if (e.checks == start) try std.fmt.allocPrint(a, "b{d}", .{i}) else try std.fmt.allocPrint(a, "ok{d}", .{e.checks - 1});
             switch (b.term) {
-                .ret => |v| try w.print("ret i64 %v{d}\n", .{e.names[v]}),
+                .ret => |v| if (f.paired) {
+                    try w.print("%half{0d} = insertvalue {{i64,i64}} undef, i64 %v{1d}.t, 0\n%whole{0d} = insertvalue {{i64,i64}} %half{0d}, i64 %v{1d}.f, 1\nret {{i64,i64}} %whole{0d}\n", .{ i, e.names[v] });
+                } else try w.print("ret i64 %v{d}\n", .{e.names[v]}),
                 .unreachable_case => try e.trap(b.loc, "unreachable case"),
                 .jump => |to| {
                     try incoming[to.block].append(a, .{ .label = label, .args = to.args });

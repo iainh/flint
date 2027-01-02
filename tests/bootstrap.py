@@ -1636,6 +1636,95 @@ pub fn main() {
                 self.invoke(project, *command)
                 self.assertEqual(self.invoke(project, 'build/probe', stdin=b'abcd\n').stdout, b'4470\n')
 
+    def test_results_return_without_a_box(self):
+        # A caller that takes a Result apart can get its tag and field alone.
+        # Each path must release what it skips, a failed guard or nested test
+        # must leave the field for the next arm, and a Result that is kept,
+        # shared or returned whole must still be one. A long chain of
+        # tail calls must not use more stack.
+        cases = [(b'0\n', 0, b'1\n2\nok\n', b'')]
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                project = self.project()
+                (project / 'src/main.fl').write_text('''import flint/bytes
+import flint/dict
+import flint/int
+import flint/io
+import flint/list
+import flint/result
+import flint/string
+type Name { Name(String, Int) }
+fn bump(n: Int) -> Result(Int, String) {
+  case n { 0 -> Error("zero") _ -> Ok(n + 1) } }
+fn both(n: Int, s: String) -> Result(String, String) { case n { 0 -> Error(s <> "!") 1 -> Ok(s) _ -> Ok(s <> int.to_string(n)) } }
+fn left(n: Int, s: String) -> Result(String, Int) { case n { 0 -> Error(n - 1) _ -> Ok(s <> "l") } }
+fn right(n: Int, s: String) -> Result(Int, String) { case n { 0 -> Error(s <> "r") _ -> Ok(n) } }
+fn named(n: Int, s: String) -> Result(Name, String) { case n { 0 -> Error(s) _ -> Ok(Name(s <> "n", n)) } }
+fn stored(n: Int, old: Result(String, String), s: String) -> Result(String, String) { case n { 0 -> old _ -> Ok(s <> "new") } }
+fn found(d: Dict(String, String), k: String) -> Result(String, Nil) { case k { "" -> Ok(k <> "empty") _ -> dict.get(d, k) } }
+fn pass(f: fn(Int) -> Result(String, String), n: Int, s: String) -> Result(String, String) { case n { 0 -> Error(s) _ -> f(n) } }
+fn digits(d: bytes.Bytes, i: Int, n: Int) -> Result(Int, Nil) {
+  case bytes.get(d, i) { Error(_) -> Ok(n) Ok(c) if c < 48 -> Error(Nil) Ok(c) -> digits(d, i + 1, { n * 10 + c - 48 } % 1000003) }
+}
+fn even(n: Int, s: String) -> Result(String, String) { case n { 0 -> Ok(s <> "even") _ -> odd(n - 1, s) } }
+fn odd(n: Int, s: String) -> Result(String, String) { case n { 0 -> Error(s <> "odd") _ -> even(n - 1, s) } }
+fn nest(n: Int, s: String) -> Result(String, String) {
+  case n { 0 -> Ok(s <> "0") _ -> case nest(n - 1, s) { Ok(t) -> Ok(t <> int.to_string(n)) Error(e) -> Error(e) } }
+}
+fn guards(n: Int, s: String) -> String {
+  case both(n, s) { Ok(t) if n > 5 -> t <> ">5" Ok("ab") -> "same" Ok(t) if t == "ab3" -> "three" Ok(_) -> "other" Error(e) -> e }
+}
+fn fields(n: Int, s: String) -> String {
+  case named(n, s) { Ok(Name(t, 1)) -> t Ok(Name(_, 2)) -> "two" Ok(Name(t, k)) -> t <> int.to_string(k) Error(e) -> e <> "?" }
+}
+fn skip(n: Int, s: String) -> Int {
+  let a = case both(n, s) { Ok(_) -> 1 _ -> 2 }
+  let b = case left(n, s) { Error(k) -> k _ -> 3 }
+  let c = case right(n, s) { Ok(k) -> k _ -> 4 }
+  let d = case left(n, s) { Ok(t) -> string.byte_length(t) _ -> 5 }
+  a * 1000 + b * 100 + c * 10 + d
+}
+fn twice(n: Int, s: String) -> String { case both(n, s) { Ok(t) -> t <> t Error(e) -> e <> e } }
+fn get(r: Result(String, String)) -> String { case r { Ok(t) -> t Error(e) -> "E" <> e } }
+pub fn main() {
+  let assert Ok(line) = io.read_line()
+  case bump(int.to_string(1) |> string.byte_length) { Ok(n) -> io.println_int(n - 1) Error(e) -> io.println(e) }
+  case line { "1" -> case bump(9223372036854775807) { Ok(n) -> io.println_int(n) Error(e) -> io.println(e) } _ -> io.println_int(2) }
+  let s = "a" <> "b"
+  assert list.map([0, 1, 2, 3, 7], fn(n) { guards(n, s) }) == ["ab!", "same", "other", "three", "ab7>5"]
+  assert list.map([0, 1, 2, 3], fn(n) { fields(n, s) }) == ["ab?", "abn", "two", "abn3"]
+  assert list.map([0, 1], fn(n) { skip(n, s) }) == [1945, 1313]
+  assert list.map([0, 1], fn(n) { twice(n, s) }) == ["ab!ab!", "abab"]
+  let old = Ok(s <> "old")
+  assert case stored(0, old, s) { Ok(t) -> t Error(_) -> "" } == "abold"
+  assert case stored(1, old, s) { Ok(t) -> t Error(_) -> "" } == "abnew"
+  assert get(old) == "abold"
+  let d = dict.insert(dict.new(), "k", s <> "v")
+  assert case found(d, "k") { Ok(t) -> t Error(_) -> "none" } == "abv"
+  assert case found(d, "x") { Ok(t) -> t Error(_) -> "none" } == "none"
+  assert dict.get(d, "k") == Ok("abv")
+  assert case pass(fn(n) { both(n, s) }, 2, s) { Ok(t) -> t Error(e) -> e } == "ab2"
+  assert case digits(bytes.from_string(string.repeat("7", 1000000)), 0, 0) { Ok(n) -> n >= 0 Error(_) -> False }
+  assert case digits(bytes.from_string("12 "), 0, 0) { Ok(_) -> False Error(_) -> True }
+  assert case even(1000, s) { Ok(t) -> t Error(e) -> e } == "abeven"
+  assert case even(1001, s) { Ok(t) -> t Error(e) -> e } == "abodd"
+  assert case nest(3, s) { Ok(t) -> t Error(e) -> e } == "ab0123"
+  let all = [both(0, s), both(1, s)]
+  assert all == [Error("ab!"), Ok("ab")]
+  assert [left(0, s), left(1, s)] == [Error(-1), Ok("abl")]
+  assert [right(0, s), right(1, s)] == [Error("abr"), Ok(1)]
+  assert s == "ab"
+  io.println("ok")
+}
+''')
+                self.build(compiler, project, 'probe', cases)
+                p = self.invoke(project, 'build/probe', stdin=b'1\n', status=70)
+                self.assertEqual(p.stdout, b'1\n')
+                self.assertIn(b'main.fl:10:', p.stderr)
+                if compiler == FLINT:
+                    self.invoke(project, compiler, 'build', '--release')
+                    self.assertEqual(self.invoke(project, 'build/probe', stdin=b'0\n').stdout, cases[0][2])
+
     def test_line_ownership_and_byte_reads(self):
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/io

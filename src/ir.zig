@@ -704,7 +704,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
 // Don't extend a loan across a tail loop: holding the list until the loop
 // returns keeps dead cells alive, which Perceus avoids
 // (doi:10.1145/3453483.3454032). bench/llvm-pipeline.md has the cost.
-pub fn observations(a: Allocator, functions: []const m.Function, f: m.Function, ids: []const usize) !struct { loans: Set, raw_lines: Set } {
+pub fn observations(a: Allocator, functions: []const m.Function, f: m.Function, ids: []const usize) !struct { loans: Set, apart: Set } {
     const incoming = try a.alloc(usize, f.blocks.len);
     @memset(incoming, 0);
     for (f.blocks) |b| for (edges(b.term)) |maybe| if (maybe) |e| {
@@ -719,18 +719,20 @@ pub fn observations(a: Allocator, functions: []const m.Function, f: m.Function, 
     const live = try a.alloc(usize, f.values.len);
     @memset(live, f.blocks.len);
     var loans = try Set.initEmpty(a, f.values.len);
-    var raw_lines = try Set.initEmpty(a, f.values.len);
+    var apart = try Set.initEmpty(a, f.values.len);
     for (ids) |id| {
         const b = f.blocks[id];
         for (b.params) |v| live[source[v]] = id;
         for (b.insts, 0..) |inst, i| {
             if (inst.out) |v| live[v] = id;
-            // A worker result can replace the box only for an immediate
-            // match whose uses are all tags, fields and drops. The same
-            // escape checks as projection loans apply to the entire tree.
+            // Registers can replace the box that a call returns only when its
+            // uses are all tags, fields and drops, and for a line, when its
+            // match is immediate. The same escape checks as projection loans
+            // apply to the entire tree.
+            if (inst.op == .call and inst.op.call.target == .function and functions[inst.op.call.target.function].pair != null) apart.set(inst.out.?);
             if (inst.op == .call and inst.op.call.target == .builtin and inst.op.call.target.builtin == .read_line and i + 1 < b.insts.len) {
                 const next = b.insts[i + 1].op;
-                if (next == .tag and next.tag == inst.out.?) raw_lines.set(inst.out.?);
+                if (next == .tag and next.tag == inst.out.?) apart.set(inst.out.?);
             }
             switch (inst.op) {
                 .field => |x| {
@@ -755,10 +757,10 @@ pub fn observations(a: Allocator, functions: []const m.Function, f: m.Function, 
                 },
                 .copy => |v| {
                     loans.unset(source[v]);
-                    raw_lines.unset(source[v]);
+                    apart.unset(source[v]);
                 },
                 .call => |x| for (x.args, 0..) |v, k| {
-                    raw_lines.unset(source[v]);
+                    apart.unset(source[v]);
                     // A read takes nothing. The drop above still requires a
                     // live root after it.
                     if (observes(x.target) or (x.target == .function and lends(functions[x.target.function], k))) continue;
@@ -767,7 +769,7 @@ pub fn observations(a: Allocator, functions: []const m.Function, f: m.Function, 
                 },
                 .make => |x| for (x.args) |v| {
                     loans.unset(source[v]);
-                    raw_lines.unset(source[v]);
+                    apart.unset(source[v]);
                     live[source[v]] = f.blocks.len;
                 },
                 else => {},
@@ -775,7 +777,7 @@ pub fn observations(a: Allocator, functions: []const m.Function, f: m.Function, 
         }
         if (b.term == .ret) {
             loans.unset(source[b.term.ret]);
-            raw_lines.unset(source[b.term.ret]);
+            apart.unset(source[b.term.ret]);
         }
         for (edges(b.term)) |maybe| if (maybe) |e| {
             for (e.args, f.blocks[e.block].params) |arg, param| {
@@ -783,7 +785,7 @@ pub fn observations(a: Allocator, functions: []const m.Function, f: m.Function, 
                     source[param] = source[arg];
                 } else {
                     loans.unset(source[arg]);
-                    raw_lines.unset(source[arg]);
+                    apart.unset(source[arg]);
                 }
             }
         };
@@ -791,7 +793,7 @@ pub fn observations(a: Allocator, functions: []const m.Function, f: m.Function, 
     for (source, 0..) |s, v| if (loans.isSet(s)) {
         loans.set(v);
     };
-    return .{ .loans = loans, .raw_lines = raw_lines };
+    return .{ .loans = loans, .apart = apart };
 }
 
 fn lends(f: m.Function, i: usize) bool {

@@ -17,6 +17,7 @@ import ranges
 import recursion
 import state
 import syntax
+import unbox
 
 // rt.h: every value crosses a call as a Word. A local names an SSA
 // operand, not a stack slot. Its type decides whether it owns a reference.
@@ -123,10 +124,10 @@ fn operand(g: Gen, s: Scope, name: String) -> Value {
   }
 }
 
-// Note a call to a reader, so that emit adds just the ones in use.
+// Note a use of a function, so that emit adds just the ones in use.
 fn wanted(g: Gen, name: String) -> Gen {
   let Gen(i, n, code, data, jobs, decls, err) = g
-  Gen(i, n, code, data, jobs, dict.insert(decls, name, name), err)
+  case dict.has_key(decls, name) { True -> g False -> Gen(i, n, code, data, jobs, dict.insert(decls, name, name), err) }
 }
 
 // Emit a declaration or shared constant the first time a body needs it.
@@ -155,7 +156,7 @@ pub fn symbol(name: String) -> String {
 fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) -> Value {
   case s {
     Scope(names, _, _, _) -> case dict.get(names, name) {
-      Ok(_) -> Value(case lend.is_reader(name) { True -> wanted(g, name) False -> g }, symbol(name))
+      Ok(_) -> Value(wanted(g, name), symbol(name))
       Error(_) -> case intrinsic.symbol(name, args, result) {
         Error(e) -> Value(fail(g, e), "")
         Ok(c) -> case worker(c) {
@@ -584,9 +585,17 @@ fn branch(g: Gen, s: Scope, a: core.Arm, x: String, tested: String, owned: Bool,
           }
         }
         _ -> {
-          let moved = case owned, p { True, core.Tag(_, fields) -> transfer(fields) _, _ -> [] }
+          let moved = case owned, p {
+            True, core.Tag(_, fields) -> transfer(fields)
+            True, core.Bind(name, _) if name != "_" -> [Move(name, 0)]
+            _, _ -> []
+          }
           case prepare(out, pending, moved, []) { Bindings(ready, bindings) -> {
-            let released = case moved { [] -> drop_owned(ready, owned, x) _ -> give(ready, x, moved) }
+            let released = case moved, p {
+              [], _ -> drop_owned(ready, owned, x)
+              _, core.Bind(_, _) -> ready
+              _, _ -> give(ready, x, moved)
+            }
             // Look up unused names in s: the pattern may bind the same name.
             let clean = release(released, s, unused)
             expr(clean, list.fold(bindings, viewed(s, pending), extend), body, tail)
@@ -631,6 +640,83 @@ fn branches(g: Gen, s: Scope, items: List(core.Arm), x: String, seen: Dict(Strin
             branches(line(next, string.append(miss, ":")), s, rest, x, more, owned, slot, done, following)
           }
         }
+      }
+    }
+  }
+}
+
+// The reference that a Result's field holds depends on its constructor.
+fn field_owned(t: core.Ty, tag: Int) -> Bool {
+  case t { core.Con(_, args) -> list.any(list.take(list.drop(args, tag), 1), live.managed) _ -> False }
+}
+
+fn has_pair(s: Scope, name: String) -> Bool { let Scope(names, _, _, _) = s dict.has_key(names, unbox.name(name)) }
+
+// As branches, for the two halves of an unboxed Result. Each field test
+// follows its tag test, so arms can't share one.
+fn opened(g: Gen, s: Scope, items: List(core.Arm), t: core.Ty, tag: String, x: String, slot: String, done: String) -> Value {
+  case items {
+    [] -> branches(g, s, [], x, dict.new(), False, slot, done, False)
+    [core.Arm(p, body), ..rest] -> {
+      let Value(start, miss) = fresh(g, "miss")
+      let Value(end, v) = case p {
+        core.Tag(n, [field]) -> {
+          let Tested(next, tested, _) = outer_test(guard(start, tag, num(n), miss), field, x, dict.new(), False)
+          branch(next, s, core.Arm(field, body), x, tested, field_owned(t, n), miss, slot == "")
+        }
+        _ -> {
+          let Value(next, owner) = held(start, t, tag, x)
+          branch(next, s, core.Arm(p, body), owner, "", owner != "", miss, slot == "")
+        }
+      }
+      let next = case slot { "" -> end _ -> line(end, join(["store i64 ", v, ", ptr ", slot, "\nbr label %", done])) }
+      opened(line(next, miss <> ":"), s, rest, t, tag, x, slot, done)
+    }
+  }
+}
+
+// What to release when the constructor isn't known, or nothing. Releasing
+// the static box of an empty constructor does nothing.
+fn held(g: Gen, t: core.Ty, tag: String, x: String) -> Value {
+  case field_owned(t, 0), field_owned(t, 1) {
+    False, False -> Value(g, "")
+    True, True -> Value(g, x)
+    first, _ -> {
+      let Value(ready, none) = box(g, 0, [], [])
+      let Value(next, is) = assign(ready, join(["icmp eq i64 ", tag, ", ", case first { True -> "0" False -> "1" }]))
+      assign(next, join(["select i1 ", is, ", i64 ", x, ", i64 ", none]))
+    }
+  }
+}
+
+fn pair_call(g: Gen, s: Scope, name: String, args: List(core.Expr), tail: Bool) -> Value {
+  let Scope(_, Frame(self, current, _), _, _) = s
+  let id = unbox.name(name)
+  let Args(out, vs) = arguments(g, s, args)
+  case tail && self == id {
+    True -> assign(out, join(["musttail call {i64,i64} ", current, "(", comma(vs, word), ")"]))
+    False -> assign(wanted(out, id), join(["call {i64,i64} ", symbol(id), "(", comma(vs, word), ")"]))
+  }
+}
+
+// The result of a paired function.
+fn returned(g: Gen, s: Scope, e: core.Expr) -> Gen {
+  let pair = fn(out, tag, field) {
+    let Value(next, half) = assign(out, join(["insertvalue {i64,i64} undef, i64 ", tag, ", 0"]))
+    let Value(end, v) = assign(next, join(["insertvalue {i64,i64} ", half, ", i64 ", field, ", 1"]))
+    line(end, "ret {i64,i64} " <> v)
+  }
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Make(tag, [x]) -> { let Value(out, v) = expr(g, s, x, False) pair(out, num(tag), v) }
+    _ -> case node, has_pair(s, case node { core.Direct(name, _) -> name _ -> "" }) {
+      core.Direct(name, args), True -> { let Value(out, v) = pair_call(g, s, name, args, True) line(out, "ret {i64,i64} " <> v) }
+      _, _ -> {
+        let Value(out, x) = simple(g, s, e, False)
+        let Value(next, tag) = call(out, "@fl_tag.inline", [x])
+        let Value(read, field) = call(next, "@fl_field_borrow.inline", [x, "0"])
+        // fl_take_fields skips a slot that holds no reference.
+        pair(line(read, join(["call void @fl_take_fields(i64 ", x, ", i64 1)"])), tag, field)
       }
     }
   }
@@ -959,8 +1045,14 @@ fn expr(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
       // Nothing reaches the rest of this path. Give it a complete block.
       case tail { False -> Value(end, "0") True -> Value(line(end, "unreachable"), "") }
     }
-    _ -> case simple(g, s, e, tail) {
-      Value(out, v) -> case tail { False -> Value(out, v) True -> Value(line(out, string.append("ret i64 ", v)), "") }
+    _ -> {
+      let Scope(_, Frame(self, _, _), _, _) = s
+      case tail && unbox.is_pair(self) {
+        True -> Value(returned(g, s, e), "")
+        False -> case simple(g, s, e, tail) {
+          Value(out, v) -> case tail { False -> Value(out, v) True -> Value(line(out, string.append("ret i64 ", v)), "") }
+        }
+      }
     }
   }
 }
@@ -996,6 +1088,28 @@ fn join_point(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
 }
 
 fn match_value(g: Gen, s: Scope, value: core.Expr, items: List(core.Arm), tail: Bool) -> Value {
+  case value {
+    core.Expr(_, t, core.Direct(name, args)) -> case has_pair(s, name) && unbox.opens(items) {
+      True -> {
+        let Value(out, pair) = pair_call(g, s, name, args, False)
+        let Value(next, tag) = assign(out, join(["extractvalue {i64,i64} ", pair, ", 0"]))
+        let Value(end, x) = assign(next, join(["extractvalue {i64,i64} ", pair, ", 1"]))
+        case tail {
+          True -> opened(end, s, items, t, tag, x, "", "")
+          False -> {
+            let Value(ready, slot) = assign(end, "alloca i64")
+            let Value(start, done) = fresh(ready, "done")
+            opened(start, s, items, t, tag, x, slot, done)
+          }
+        }
+      }
+      False -> match_box(g, s, value, items, tail)
+    }
+    _ -> match_box(g, s, value, items, tail)
+  }
+}
+
+fn match_box(g: Gen, s: Scope, value: core.Expr, items: List(core.Arm), tail: Bool) -> Value {
   // Ullrich & de Moura, doi:10.1145/3412932.3412935. A Copy's
   // original owner survives every test, including failed guards.
   // Retain escaping bindings before the arm can drop that owner.
@@ -1117,7 +1231,11 @@ fn function(g: Gen, names: Dict(String, core.Fun), self: String, job: Job, count
         _ -> ""
       }
       // Library adapters reach internal functions via aliases in this module.
-      let linkage = case self { "main.main" -> "define noundef i64 " _ -> "define internal noundef i64 " }
+      let linkage = case self, unbox.is_pair(self) {
+        "main.main", _ -> "define noundef i64 "
+        _, True -> "define internal {i64,i64} "
+        _, _ -> "define internal noundef i64 "
+      }
       let policy = case recursion.clone(self) { True -> " alwaysinline" False -> inline_policy(body) }
       let head = line(g, join([linkage, id, "(", prefix, signature, ")", policy, " {"]))
       let bound = list.fold(args, dict.new(), define)
@@ -1276,18 +1394,41 @@ fn index(functions: List(core.Fun)) -> Dict(String, core.Fun) {
   })
 }
 
-// Readers can call more readers, so repeat until none is new.
-fn added(g: Gen, names: Dict(String, core.Fun), readers: lend.Readers, left: List(core.Fun)) -> Gen {
+// One entry to a function: its name, the function before and after joins.fl,
+// and whether it leaves arguments with the caller.
+type Version { Version(String, core.Fun, core.Fun, Bool) }
+
+fn versions(readers: lend.Readers, pairs: Dict(String, Bool), f: core.Fun, joined: core.Fun) -> List(Version) {
+  let core.Fun(name, _, _, _) = f
+  let some = fn(before, after) {
+    let owning = Version(name, before, after, False)
+    case lend.has(readers, name) { True -> [owning, Version(lend.name(name), before, after, True)] False -> [owning] }
+  }
+  case dict.get(pairs, name) {
+    Error(_) -> some(f, joined)
+    Ok(wraps) -> {
+      let boxed = case wraps { True -> { let w = unbox.wrapper(f) some(w, w) } False -> some(f, joined) }
+      list.append(boxed, list.map(some(f, joined), fn(x) { let Version(id, _, _, lent) = x Version(unbox.name(id), f, joined, lent) }))
+    }
+  }
+}
+
+// Emit what is used so far, which can use more, until nothing is new.
+fn reached(g: Gen, names: Dict(String, core.Fun), readers: lend.Readers, left: List(Version)) -> Gen {
   let Gen(_, _, _, _, _, decls, _) = g
-  let #(now, later) = list.partition(left, fn(f) { let core.Fun(name, _, _, _) = f dict.has_key(decls, lend.name(name)) })
+  let #(now, later) = list.partition(left, fn(x) { let Version(id, _, _, _) = x dict.has_key(decls, id) })
   case now {
     [] -> g
-    _ -> added(list.fold(now, g, fn(acc, f) {
-      let core.Fun(name, _, _, _) = f
-      case lend.reader(readers, f), constant(acc, source_path(name), False) {
-        Ok(second), Value(out, path) -> {
-          let core.Fun(other, ps, _, body) = lend.calls(readers, second)
-          lifted(function(out, names, other, Job(symbol(other), path, [], ps, body), ""), names)
+    _ -> reached(list.fold(now, g, fn(acc, x) {
+      let Version(id, core.Fun(name, _, _, _) as f, joined, lent) = x
+      let owned = case lent { True -> lend.reader(readers, joined) False -> Ok(live.function(joined)) }
+      case owned, constant(acc, source_path(name), False) {
+        Ok(ready), Value(out, path) -> {
+          let core.Fun(_, ps, _, body) as final = lend.calls(readers, ready)
+          lifted(case id == name {
+            True -> version(out, names, f, final, path)
+            False -> function(out, names, id, Job(symbol(id), path, [], ps, body), "")
+          }, names)
         }
         Error(_), _ -> acc
       }
@@ -1295,32 +1436,22 @@ fn added(g: Gen, names: Dict(String, core.Fun), readers: lend.Readers, left: Lis
   }
 }
 
-pub fn emit(input: List(core.Fun)) -> Result(String, String) {
+// A library's adapters can name any function. In an executable they name
+// only public functions of module main (exports.entry_points).
+pub fn emit(input: List(core.Fun), library: Bool) -> Result(String, String) {
   let functions = list.flat_map(state.split_all(callees.run(input)), recursion.versions)
   let plain = index(functions)
   let joined = list.map(functions, fn(f) { joins.function(f, plain) })
   let readers = lend.infer(joined)
-  let names = list.fold(joined, plain, fn(acc, f) {
-    let core.Fun(name, _, _, _) = f
-    case lend.has(readers, name) { True -> dict.insert(acc, lend.name(name), f) False -> acc }
+  let pairs = unbox.infer(plain, joined)
+  let all = list.flatten(list.map2(functions, joined, fn(f, ready) { versions(readers, pairs, f, ready) }))
+  let names = list.fold(all, dict.new(), fn(acc, x) { let Version(id, f, _, _) = x dict.insert(acc, id, f) })
+  let start = list.fold(functions, initial(0, runtime()), fn(g, f) {
+    let core.Fun(name, params, t, _) = f
+    let entry = case name, params { "main.main", [] -> process_entry(g, live.managed(t)) _, _ -> g }
+    case library || string.starts_with(name, "main.") { True -> wanted(entry, name) False -> entry }
   })
-  let start = initial(0, runtime())
-  let generated = list.fold(list.zip(functions, joined), start, fn(g, pair) {
-    let #(f, ready) = pair
-    case f {
-      core.Fun(name, params, result_type, _) -> {
-        let path = source_path(name)
-        let entry = case name, params {
-          "main.main", [] -> process_entry(g, live.managed(result_type))
-          _, _ -> g
-        }
-        case constant(entry, path, False) {
-          Value(out, id) -> lifted(version(out, names, f, lend.calls(readers, live.function(ready)), id), names)
-        }
-      }
-    }
-  })
-  case added(generated, names, readers, joined) {
+  case reached(start, names, readers, all) {
     Gen(_, _, code, data, _, _, "") -> {
       // Otherwise Clang embeds the random staging path in every module hash.
       let prefix = list.fold(data, write(writer.new(), "source_filename = \"flint\""), write)

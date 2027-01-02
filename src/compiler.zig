@@ -356,9 +356,10 @@ pub const Session = struct {
         // C adapters and library clients can call public functions outside
         // the Flint call graph. Only standalone executables are closed here.
         const object = if (self.release) blk: {
-            const live = if (self.library or bindings.imports.len != 0) null else try llvm.reachable(a, owned);
-            const bytes = try llvm.emit(a, io, d, owned, target, live, tools.clang[0]);
-            for (owned.functions, 0..) |f, i| {
+            const paired = try @import("unbox.zig").run(a, owned);
+            const live = if (self.library or bindings.imports.len != 0) null else try llvm.reachable(a, paired);
+            const bytes = try llvm.emit(a, io, d, paired, target, live, tools.clang[0]);
+            for (paired.functions, 0..) |f, i| {
                 if (live) |set| if (!set.contains(i)) continue;
                 self.cache.generated(f.symbol, "LLVM release optimization");
             }

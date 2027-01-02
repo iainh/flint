@@ -584,6 +584,7 @@ Work in this order. The proposals measured Flint 0.22.0 on the compiler's own pa
 - [x] [Infer borrowed parameters](proposals/borrow-inference.md) for direct private readers, whatever they return. Compare with inlining before ownership analysis. Require the same per-byte reference counts with and without a helper. Verify tail calls and rebuild callers when a body edit changes ownership.
 - [x] Finish [borrowing projected fields](proposals/field-projection-borrowing.md). Cover nested literal tests in the Zig compiler and explicit patterns in the self-hosted compiler. Retain escaping children before releasing the root.
 - [x] [Specialize higher-order helpers](proposals/higher-order-specialization.md) through wrappers and unchanged recursive arguments in release builds. Keep the library rules for incremental builds, which can't see what other callers pass.
+- [x] [Return a private function's `Result` in registers](proposals/ghc-optimizations.md#which-other-ghc-passes-fit-flint) to callers that only take it apart. Build the box for every other use.
 - [ ] [Infer callback and field demand](proposals/demand-analysis.md) on specialized Core once a change above needs it. Compare local bounds with recursive summaries. Preserve effects and traps in unused operands.
 - [x] [Transfer exclusive closure captures and borrow repeated reads](proposals/closure-ownership.md) for the closures that remain. Preserve shared environments, escaping captures and worker cleanup. Measure each compiler against its own baseline.
 

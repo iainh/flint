@@ -1,0 +1,88 @@
+import core
+import flint/dict
+import flint/int
+import flint/list
+import flint/string
+
+// Results in registers. Baker-Finch et al., Constructed Product Result
+// Analysis for Haskell (doi:10.1017/S0956796803004751), return the fields of
+// a fresh box to callers that only take it apart. Do so for Result, whose
+// constructors both hold one field: return the tag and that field. Every other
+// use calls the boxed version. As in the paper, that one only wraps the result,
+// unless a path returns an existing box, which wrapping would allocate again.
+// Release builds only, as in lend.fl.
+
+pub fn name(f: String) -> String { f <> "$pair" }
+pub fn is_pair(f: String) -> Bool { string.ends_with(f, "$pair") }
+
+// What a body can return: a box that it has just built, one that exists
+// already, or whatever a boxed function returns.
+type Returns { Fresh Existing Boxed }
+
+fn either(a: Returns, b: Returns) -> Returns {
+  case a, b { Boxed, _ | _, Boxed -> Boxed Fresh, _ | _, Fresh -> Fresh _, _ -> Existing }
+}
+
+fn returns(program: Dict(String, core.Fun), table: Dict(String, Bool), e: core.Expr) -> Returns {
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Let(_, _, body) -> returns(program, table, body)
+    core.Match(_, arms) -> list.fold(arms, Existing, fn(acc, arm) { let core.Arm(_, body) = arm either(acc, returns(program, table, body)) })
+    core.Join(_, _, body, start) -> either(returns(program, table, body), returns(program, table, start))
+    core.Make(_, [_]) -> Fresh
+    // Opening the box after such a call would end a chain of tail calls.
+    core.Apply(_, _) -> Boxed
+    core.Direct(f, _) -> case dict.has_key(table, f), dict.has_key(program, f) { True, _ -> Fresh _, True -> Boxed _, _ -> Existing }
+    _ -> Existing
+  }
+}
+
+// Whether no path returns an existing box.
+fn builds(table: Dict(String, Bool), e: core.Expr) -> Bool {
+  let core.Expr(_, _, node) = e
+  case node {
+    core.Let(_, _, body) -> builds(table, body)
+    core.Match(_, arms) -> list.all(arms, fn(arm) { let core.Arm(_, body) = arm builds(table, body) })
+    core.Join(_, _, body, start) -> builds(table, body) && builds(table, start)
+    core.Make(_, [_]) | core.Jump(_, _) -> True
+    core.Direct(f, _) -> dict.has_key(table, f)
+    _ -> False
+  }
+}
+
+// Remove the functions with an unsuitable path, until those that call each
+// other agree.
+fn settle(functions: List(core.Fun), suits: fn(Dict(String, Bool), core.Expr) -> Bool) -> List(core.Fun) {
+  let table = index(functions)
+  let left = list.filter(functions, fn(f) { let core.Fun(_, _, _, body) = f suits(table, body) })
+  case list.length(left) == list.length(functions) { True -> left False -> settle(left, suits) }
+}
+
+fn index(functions: List(core.Fun)) -> Dict(String, Bool) {
+  list.fold(functions, dict.new(), fn(acc, f) { let core.Fun(id, _, _, _) = f dict.insert(acc, id, True) })
+}
+
+// The functions to return in registers, and whether the boxed version wraps.
+pub fn infer(program: Dict(String, core.Fun), functions: List(core.Fun)) -> Dict(String, Bool) {
+  let some = list.filter(functions, fn(f) { case f { core.Fun(id, _, core.Con("Result", _), _) -> id != "main.main" _ -> False } })
+  let pairs = settle(some, fn(table, body) { returns(program, table, body) == Fresh })
+  let fresh = index(settle(pairs, builds))
+  list.fold(pairs, dict.new(), fn(acc, f) { let core.Fun(id, _, _, _) = f dict.insert(acc, id, dict.has_key(fresh, id)) })
+}
+
+// The boxed version: take the result apart and build it again.
+pub fn wrapper(f: core.Fun) -> core.Fun {
+  let core.Fun(id, ps, t, core.Expr(at, _, _)) = f
+  let params = list.index_map(ps, fn(p, i) { let core.Param(_, pt) = p core.Param("$" <> int.to_string(i), pt) })
+  let fields = case t { core.Con(_, args) -> args _ -> [] }
+  let arms = list.index_map(fields, fn(ft, tag) {
+    core.Arm(core.Tag(tag, [core.Bind("$x", ft)]), core.Expr(at, t, core.Make(tag, [core.Expr(at, ft, core.Local("$x"))])))
+  })
+  let args = list.map(params, fn(p) { let core.Param(n, pt) = p core.Expr(at, pt, core.Local(n)) })
+  core.Fun(id, params, t, core.Expr(at, t, core.Match(core.Expr(at, t, core.Direct(id, args)), arms)))
+}
+
+// Whether a match needs only the tag and the field.
+pub fn opens(arms: List(core.Arm)) -> Bool {
+  list.all(arms, fn(arm) { case arm { core.Arm(core.Tag(_, [_]), _) | core.Arm(core.Bind("_", _), _) -> True _ -> False } })
+}

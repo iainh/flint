@@ -239,21 +239,21 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
       let specialized = stamp(timed)
       let planned = case mode {
         _ if options.lib -> {
-          use ir <- result.try(case mode { "--check" | "--lint" -> Ok("") _ -> llvm.emit(functions) })
+          use ir <- result.try(case mode { "--check" | "--lint" -> Ok("") _ -> llvm.emit(functions, options.lib) })
           Ok(Publish(root, config, revision, includes, options, tools, bindings, ir, Library(modules, declarations, functions)))
         }
         "--check" | "--lint" -> Ok(Text(""))
         "--core" -> Ok(Text(dump.program(functions)))
         "--owned" -> Ok(Text(dump.program(list.map(functions, live.function))))
         "--interpret" -> result.map(interpret.run(functions), Text)
-        "--llvm" -> result.map(llvm.emit(functions), Text)
+        "--llvm" -> result.map(llvm.emit(functions, options.lib), Text)
         _ -> {
           // emit includes ownership analysis. Charge all staging, Clang
           // and cleanup to publish, including the final rename.
           use output <- result.try(case development && key != "" {
             True -> llvm.incremental(functions, build_cache.read("front-ir", key), delta)
             False -> {
-              use text <- result.map(llvm.emit(functions))
+              use text <- result.map(llvm.emit(functions, options.lib))
               #(text, "", ["fl_entry", ..list.map(functions, fn(f) { let core.Fun(id, _, _, _) = f id })])
             }
           })
