@@ -340,110 +340,6 @@ Word fl_list_push(Word out, Word items, Word mask) {
     return out;
 }
 
-// CHAMP (doi:10.1145/2814270.2814312). A nibble gives 16 slots and
-// keeps even a full branch within the 64-bit ownership mask. Fields:
-// data map, child map, explicit-value map, then dense hashes, keys,
-// explicit values and children. Scalar 1 is implicit (all Set payloads).
-// Reverse the nibble to retain the old low-bit-first depth-first order.
-Word fl_champ_slot(Word hash, Word shift) {
-    static const unsigned reverse[] = {0,8,4,12,2,10,6,14,1,9,5,13,3,11,7,15};
-    return 1 << reverse[((uint64_t)hash >> shift) & 15];
-}
-
-static unsigned rank_before(unsigned map, unsigned slot) {
-    return __builtin_popcount(map & (slot - 1));
-}
-
-Word fl_champ_at(Word node, Word slot) {
-    static Box empty = { .header = { .refs = UINT64_MAX } };
-    Box *box = (Box *)node;
-    unsigned data = box->fields[0], nodes = box->fields[1], values = box->fields[2];
-    unsigned count = __builtin_popcount(data), base = 3 + 2 * count;
-    Word result = (Word)&empty;
-    if (nodes & slot) {
-        result = fl_field(node, base + __builtin_popcount(values) + rank_before(nodes, slot));
-    } else if (data & slot) {
-        unsigned h = 3 + rank_before(data, slot), k = h + count;
-        unsigned v = base + rank_before(values, slot);
-        uint64_t mask = 8 | ((box->header.mask >> k & 1) << 1);
-        if (values & slot) mask |= (box->header.mask >> v & 1) << 2;
-        result = fl_make4(2, mask, box->fields[h], fl_field(node, k),
-                          values & slot ? fl_field(node, v) : 1, result);
-    }
-    fl_drop(node);
-    return result;
-}
-
-// Move the fields of a unique node instead of copying and dropping them, as
-// in Perceus §2.3, drop specialization (doi:10.1145/3453483.3454032).
-// The caller drops the source after the splice. Leave only unmoved slots
-// in its release mask, even if two slots refer to the same object.
-static Word splice_field(Box *box, unsigned index, _Bool unique) {
-    if (!unique) return fl_field((Word)box, index);
-    box->header.mask &= ~(UINT64_C(1) << index);
-    return box->fields[index];
-}
-
-Word fl_champ_put(Word node, Word slot, Word child) {
-    Box *old = (Box *)node;
-    unsigned data = old->fields[0], nodes = old->fields[1], values = old->fields[2];
-    unsigned occupied = data | nodes, others = occupied & ~slot;
-    // A chain retains its full hash and can move up. A branch must stay at
-    // its original shift. The first put into an empty split is provisional.
-    if (occupied && !others && fl_tag(child) != 1) {
-        fl_drop(node);
-        return child;
-    }
-    if (!fl_tag(child)) {
-        fl_drop(child);
-        if (!(occupied & slot)) return node;
-        if (__builtin_popcount(others) == 1) {
-            Word only = fl_champ_at(fl_copy(node), others);
-            if (fl_tag(only) == 2) {
-                fl_drop(node);
-                return only;
-            }
-            fl_drop(only);
-        }
-        child = 0;
-    }
-    unsigned inline_bit = child && fl_tag(child) == 2 && !fl_tag(fl_field_borrow(child, 3)) ? slot : 0;
-    unsigned explicit_bit = inline_bit && fl_field_borrow(child, 2) != 1 ? slot : 0;
-    unsigned child_bit = child && !inline_bit ? slot : 0;
-    // Splice one slot into each dense column. A shared branch can still
-    // receive a unique inline entry, and vice versa.
-    _Bool move_old = atomic_load_explicit(&old->header.refs, memory_order_acquire) == 1;
-    Box *entry = (Box *)child;
-    _Bool move_entry = inline_bit && atomic_load_explicit(&entry->header.refs, memory_order_acquire) == 1;
-    unsigned maps[] = {data, data, values, nodes};
-    unsigned add[] = {inline_bit, inline_bit, explicit_bit, child_bit};
-    Word fields[3 + 3 * 16] = {(data & others) | inline_bit, (nodes & others) | child_bit,
-                               (values & others) | explicit_bit};
-    uint64_t mask = 0;
-    unsigned src = 3, dst = 3;
-    for (unsigned col = 0; col < 4; col++) {
-        unsigned at = rank_before(maps[col], slot), count = __builtin_popcount(maps[col]);
-        for (unsigned i = 0; i <= count; i++) {
-            if (i == at && add[col]) {
-                if (col == 3) {
-                    mask |= UINT64_C(1) << dst;
-                    fields[dst++] = child;
-                } else {
-                    mask |= (entry->header.mask >> col & 1) << dst;
-                    fields[dst++] = splice_field(entry, col, move_entry);
-                }
-            }
-            if (i == count || (i == at && (maps[col] & slot))) continue;
-            mask |= (old->header.mask >> (src + i) & 1) << dst;
-            fields[dst++] = splice_field(old, src + i, move_old);
-        }
-        src += count;
-    }
-    if (inline_bit) fl_drop(child);
-    fl_drop(node);
-    return fl_make(1, dst, mask, fields);
-}
-
 static Array *allocate_array(Word len, _Bool managed) {
     if (len < 0) len = 0;
     if ((uint64_t)len > (SIZE_MAX - sizeof(Array)) / sizeof(Word))
@@ -507,6 +403,15 @@ Word fl_array_get_tag_borrow(Word array, Word index) {
 
 Word fl_array_get_scalar_borrow(Word array, Word index) {
     return fl_array_get_tag_borrow(array, index) ? 0 : ((Array *)array)->data[index];
+}
+
+// A managed element, which the caller then owns. Its tag must be 0.
+Word fl_array_get_item_borrow(Word array, Word index) { return fl_copy(((Array *)array)->data[index]); }
+
+Word fl_array_get_item(Word array, Word index) {
+    Word value = fl_array_get_item_borrow(array, index);
+    fl_drop(array);
+    return value;
 }
 
 Word fl_array_get_tag(Word array, Word index) {
@@ -1091,55 +996,18 @@ Word fl_structure_leaf_hash(Word word, Word kind) {
 
 Word fl_structure_tag(Word word) { return fl_tag(word); }
 Word fl_structure_field(Word word, Word i) { return fl_field_borrow(word, i); }
-Word fl_structure_count(Word map) { return __builtin_popcountll((uint64_t)map); }
 Word fl_structure_mix(Word hash, Word part) {
     return (Word)(((uint64_t)hash ^ (uint64_t)part) * UINT64_C(1099511628211));
 }
 
+Word fl_structure_hash_borrow(Word item, Word schema) { return fl_structure_leaf_hash(item, *fl_bytes(schema)); }
+
 Word fl_hash(Word item, Word schema) {
     char kind = *fl_bytes(schema);
-    Word hash = fl_structure_leaf_hash(item, kind);
+    Word hash = fl_structure_hash_borrow(item, schema);
     if (kind == 'S' || kind == 'Y' || kind == 'Q') fl_drop(item);
     fl_drop(schema);
     return hash;
-}
-
-// CHAMP lookup (Steindorfer & Vinju, doi:10.1145/2814270.2814312) with
-// borrowed references (Ullrich & de Moura, doi:10.1145/3412932.3412935).
-// Borrow the whole path, including collision links. Only the payload of
-// Ok can outlive the dictionary. Inline slots use the layout in fl_champ_at.
-Word fl_dict_get_borrow(Word dict, Word item, Word schema) {
-    char kind = *fl_bytes(schema);
-    Word hash = fl_structure_leaf_hash(item, kind);
-    Box *node = (Box *)fl_field_borrow(dict, 0);
-    unsigned index = 2;
-    for (unsigned shift = 0; node->header.tag == 1 && shift < 64; shift += 4) {
-        unsigned slot = fl_champ_slot(hash, shift);
-        const Word *fields = node->fields;
-        unsigned data = fields[0], nodes = fields[1], values = fields[2];
-        unsigned count = __builtin_popcount(data), base = 3 + 2 * count;
-        if (nodes & slot) {
-            node = (Box *)fields[base + __builtin_popcount(values) + rank_before(nodes, slot)];
-            continue;
-        }
-        if (!(data & slot)) goto miss;
-        unsigned h = 3 + rank_before(data, slot);
-        if (fields[h] != hash || !fl_structure_leaf_equal(fields[h + count], item, kind)) goto miss;
-        if (!(values & slot)) return fl_make1(0, 0, 1);
-        index = base + rank_before(values, slot);
-        goto found;
-    }
-    while (node->header.tag == 2 && node->fields[0] == hash) {
-        if (fl_structure_leaf_equal(node->fields[1], item, kind)) goto found;
-        node = (Box *)node->fields[3];
-    }
-miss:
-    return fl_make1(1, 0, 0);
-found: {
-        Word value = node->fields[index];
-        unsigned managed = (node->header.mask >> index) & 1;
-        return fl_make1(0, managed, managed ? fl_copy(value) : value);
-    }
 }
 
 

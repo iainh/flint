@@ -86,6 +86,8 @@ pub fn run(a: std.mem.Allocator, p: m.Program) !m.Program {
     }
     // Start from every parameter and remove the ones that some use consumes,
     // until the recursive calls agree.
+    const from = try a.alloc([]?usize, functions.items.len);
+    for (q.functions, from) |f, *x| x.* = try ir.lenders(a, f, try ir.order(a, f));
     var changed = true;
     while (changed) {
         changed = false;
@@ -102,9 +104,10 @@ pub fn run(a: std.mem.Allocator, p: m.Program) !m.Program {
                         const callee = modes[x.target.function];
                         // Nothing may run after a tail call. Lend all that it
                         // borrows, or the release of the rest would follow it.
+                        // The caller also keeps what it reads out of a loan.
                         const last = @import("tail.zig").isSelf(f, x.target.function, b, i);
                         const split = last and for (x.args, callee) |v, lent| {
-                            if (lent and !reads(f, modes[id], v)) break true;
+                            if (lent and !(if (from[id][v]) |k| modes[id][k] else false)) break true;
                         } else false;
                         for (x.args, callee) |v, lent| {
                             if (!lent or split) changed = drop(f, modes[id], v) or changed;

@@ -9,9 +9,6 @@
 // The length excludes the terminator. The executable or library owns
 // these objects until unload.
 typedef int64_t Word;
-Word fl_champ_slot(Word hash, Word shift);
-Word fl_champ_at(Word node, Word slot);
-Word fl_champ_put(Word node, Word slot, Word child);
 // Non-positive lengths produce empty arrays. Use new_managed for owned slots.
 Word fl_array_new(Word len, Word initial);
 Word fl_array_new_managed(Word len, Word initial);
@@ -177,10 +174,9 @@ Word fl_structure_leaf_equal(Word x, Word y, Word kind);
 Word fl_structure_leaf_hash(Word word, Word kind);
 Word fl_structure_tag(Word word);
 Word fl_structure_field(Word word, Word i);
-Word fl_structure_count(Word map);
 Word fl_structure_mix(Word hash, Word part);
 Word fl_hash(Word item, Word schema);
-Word fl_dict_get_borrow(Word dict, Word item, Word schema);
+Word fl_structure_hash_borrow(Word item, Word schema);
 Word fl_inspect_word(Word value);
 Word fl_inspect_tag(Word word);
 Word fl_inspect_field(Word word, Word i);

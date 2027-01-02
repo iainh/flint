@@ -169,7 +169,7 @@ fn target(g: Gen, s: Scope, name: String, args: List(core.Ty), result: core.Ty) 
             let types = comma(args, fn(w, _) { writer.write(w, "i64") })
             let attrs = case c {
               "fl_panic" | "fl_assert_fail" -> " cold noreturn nounwind"
-              "fl_array_get_tag_borrow" | "fl_array_get_scalar_borrow" -> " readonly nounwind willreturn"
+              "fl_structure_leaf_hash" | "fl_structure_leaf_equal" -> " readonly nounwind willreturn"
               _ -> ""
             }
             let declaration = join(["declare i64 ", callee, "(", types, ")", attrs])
@@ -463,8 +463,13 @@ fn worker(c: String) -> String {
         "%big = icmp uge i64 %mag, 64\n%n = select i1 %big, i64 63, i64 %mag\n%right = ashr i64 %x, %n\n",
         "%bits = shl i64 %x, %n\n%left = select i1 %big, i64 0, i64 %bits\n%r = select i1 %neg, i64 ", direction])
     }
-    // Reverse the low nibble, as in runtime.c's CHAMP slot table.
-    "fl_champ_slot" -> "%n = and i64 %y, 63\n%part = lshr i64 %x, %n\n%b = trunc i64 %part to i4\n%rev = call i4 @llvm.bitreverse.i4(i4 %b)\n%i = zext i4 %rev to i64\n%r = shl i64 1, %i"
+    // rt.h: the tag is the third header word. Fields follow the header.
+    "fl_structure_tag" | "fl_inspect_tag" -> "%p = inttoptr i64 %x to ptr\n%tp = getelementptr i64, ptr %p, i64 2\n%t = load i32, ptr %tp, align 4, !noundef !1\n%r = zext i32 %t to i64"
+    "fl_structure_field" | "fl_inspect_field" -> "%p = inttoptr i64 %x to ptr\n%f = getelementptr i64, ptr %p, i64 3\n%fp = getelementptr i64, ptr %f, i64 %y\n%r = load i64, ptr %fp, !noundef !1"
+    "fl_structure_mix" -> "%b = xor i64 %x, %y\n%r = mul i64 %b, 1099511628211"
+    // An array's length follows its header, then the elements.
+    "fl_array_get_tag_borrow" -> "%p = inttoptr i64 %x to ptr\n%lp = getelementptr i64, ptr %p, i64 3\n%n = load i64, ptr %lp, !range !2, !noundef !1, !tbaa !7\n%out = icmp uge i64 %y, %n\n%r = zext i1 %out to i64"
+    "fl_array_get_scalar_borrow" | "fl_array_get_item_view" -> "%p = inttoptr i64 %x to ptr\n%data = getelementptr i64, ptr %p, i64 4\n%ep = getelementptr i64, ptr %data, i64 %y\n%r = load i64, ptr %ep, !noundef !1"
     _ -> ""
   }
 }
@@ -1001,21 +1006,6 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         _ -> expr(g, s, f, False)
       } |> invoke(s, f, args)
       core.Direct("flint/string.starts_with", [a, b]) -> string_read(g, s, a, b, True)
-      core.Direct("dict_get$", [d, key, layout]) -> {
-        // A computed key may consume the record that owns a projected map.
-        let #(Value(out, table), owned) = case d {
-          core.Expr(_, _, core.Borrow(n)) -> #(operand(g, s, n), False)
-          _ -> case borrowable(key) || scalar_index(key) {
-            True -> observe(g, s, d)
-            False -> #(expr(g, s, d, False), True)
-          }
-        }
-        let #(Value(next, item), release) = observe(out, s, key)
-        let Value(ready, schema) = expr(next, s, layout, False)
-        let id = "@fl_dict_get_borrow"
-        let Value(end, result) = call(once(ready, id, "declare i64 @fl_dict_get_borrow(i64, i64, i64)"), id, [table, item, schema])
-        Value(drop_owned(drop_owned(end, release && live.managed(core.ty(key)), item), owned, table), result)
-      }
       core.Direct("flint/string.byte_length", [a]) | core.Direct("flint/bytes.length", [a])
       | core.Direct("flint/array.array_length", [a]) | core.Direct("flint/array.length$" <> _, [a]) -> {
         let #(Value(out, x), owned) = observe(g, s, a)
@@ -1036,6 +1026,14 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
         let Args(next, vs) = arguments(out, s, rest)
         let Value(end, v) = call(once(next, id, definition), id, [bytes, ..vs])
         Value(drop_owned(end, owned, bytes), v)
+      }
+      // Keys without fields, whose layout is a single letter.
+      core.Direct("hash$", [a, core.Expr(_, _, core.Text(layout))]) -> {
+        let #(Value(out, x), owned) = on_loan(g, s, a, [])
+        let kind = num(bytes.get_or(bytes.from_string(layout), 0, 0))
+        let declared = once(out, "fl_structure_leaf_hash", "declare i64 @fl_structure_leaf_hash(i64, i64) readonly nounwind willreturn")
+        let Value(end, v) = call(declared, "@fl_structure_leaf_hash", [x, kind])
+        Value(drop_owned(end, owned && live.managed(core.ty(a)), x), v)
       }
       // Write a piece of a string without allocating the piece, as in ir.zig.
       core.Direct("flint/writer.write", [w, core.Expr(_, _, core.Direct("flint/string.cut", [a, ..rest]))]) -> {
@@ -1500,7 +1498,7 @@ fn runtime() -> List(String) {
   ["!0 = !{!\"branch_weights\", i32 1, i32 2000}", "!1 = !{}", "!2 = !{i64 0, i64 -9223372036854775808}",
     "!3 = !{!\"Flint\"}", "!4 = !{!\"tag\", !3}", "!5 = !{!\"payload\", !3}",
     "!6 = !{!4, !4, i64 0}", "!7 = !{!5, !5, i64 0}", "!8 = !{!\"branch_weights\", i32 16, i32 1}",
-    "!9 = !{i64 0, i64 2}", "!10 = !{!\"branch_weights\", i32 1, i32 16}", "declare i4 @llvm.bitreverse.i4(i4)",
+    "!9 = !{i64 0, i64 2}", "!10 = !{!\"branch_weights\", i32 1, i32 16}",
     "@.truncate = private unnamed_addr constant [15 x i8] c\"float.truncate\\00\"",
     "declare i64 @fl_copy(i64 returned) nounwind", "declare void @fl_drop(i64) nounwind",
     "declare i64 @fl_make(i64, i64, i64, ptr nocapture readonly) nounwind", "declare void @fl_take_fields(i64, i64) nounwind",

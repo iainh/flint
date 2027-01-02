@@ -10,7 +10,6 @@ const rt = struct {
     extern fn fl_tag(i64) i64;
     extern fn fl_field(i64, i64) i64;
     extern fn fl_copy(i64) i64;
-    extern fn fl_dict_get_borrow(i64, i64, i64) i64;
     extern fn fl_drop(i64) void;
     extern fn fl_process_set_exit_status(i64) i64;
     extern fn fl_exit_status() i64;
@@ -102,14 +101,13 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                                 const name = comptime @import("target.zig").Target.host.name();
                                 break :pure rt.fl_literal(name.ptr, name.len);
                             }
-                            if (std.mem.eql(u8, symbol, "fl_dict_get_borrow")) break :pure rt.fl_dict_get_borrow(words[0], words[1], words[2]);
                             // Only runtime primitives linked into the evaluator are available.
                             // Their ABI consumes copies of Core's borrowed inputs.
                             inline for (.{
                                 .{ "writer_new" },
-                                .{ "float_neg", "float_from_int", "float_truncate", "float_do_log", "float_exponential", "int_to_float", "int_bitwise_not", "int_random", "array_length", "bytes_from_string", "bytes_text", "bytes_valid", "bytes_length", "string_byte_length", "string_hash", "writer_finish", "bit_array_float_to_bits", "bit_array_float_from_bits", "inspect_word", "inspect_tag", "inspect_string_at", "inspect_bits_at", "inspect_release", "structure_tag", "structure_count" },
-                                .{ "hash", "bit_array_join", "champ_slot", "champ_at", "inspect_field", "structure_field", "structure_mix", "structure_leaf_hash", "list_restore", "float_add", "float_sub", "float_mul", "float_div", "float_lt", "float_le", "float_gt", "float_ge", "float_eq", "float_ne", "float_do_power", "int_bitwise_and", "int_bitwise_or", "int_bitwise_exclusive_or", "int_bitwise_shift_left", "int_bitwise_shift_right", "array_new", "array_new_managed", "array_get", "array_get_tag", "array_get_scalar", "string_starts_with", "suffix", "writer_write" },
-                                .{ "panic", "bit_array_push_low", "assert_fail", "structure_leaf_equal", "champ_put", "list_push", "array_set", "array_set_or_keep", "bytes_get_or", "string_cut" },
+                                .{ "float_neg", "float_from_int", "float_truncate", "float_do_log", "float_exponential", "int_to_float", "int_bitwise_not", "int_random", "array_length", "bytes_from_string", "bytes_text", "bytes_valid", "bytes_length", "string_byte_length", "string_hash", "writer_finish", "bit_array_float_to_bits", "bit_array_float_from_bits", "inspect_word", "inspect_tag", "inspect_string_at", "inspect_bits_at", "inspect_release", "structure_tag" },
+                                .{ "hash", "bit_array_join", "inspect_field", "structure_field", "structure_mix", "structure_leaf_hash", "list_restore", "float_add", "float_sub", "float_mul", "float_div", "float_lt", "float_le", "float_gt", "float_ge", "float_eq", "float_ne", "float_do_power", "int_bitwise_and", "int_bitwise_or", "int_bitwise_exclusive_or", "int_bitwise_shift_left", "int_bitwise_shift_right", "array_new", "array_new_managed", "array_get", "array_get_tag", "array_get_scalar", "array_get_item", "string_starts_with", "suffix", "writer_write" },
+                                .{ "panic", "bit_array_push_low", "assert_fail", "structure_leaf_equal", "list_push", "array_set", "array_set_or_keep", "bytes_get_or", "string_cut" },
                             }, 0..) |names, arity| {
                                 const Fn = switch (arity) {
                                     0 => fn () callconv(.c) i64,

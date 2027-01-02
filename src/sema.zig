@@ -332,10 +332,6 @@ const Body = struct {
             },
             .call => |x| {
                 if (x.intrinsic_result) |result| {
-                    if (eq(x.name, "dict_get$")) {
-                        const vs = try b.arguments(loc, x.name, x.args, &.{ try b.c.node(.{ .unknown = loc }), try b.c.node(.{ .unknown = loc }), m.string });
-                        return b.emit(loc, try b.c.typeRef(result), .{ .call = .{ .target = .{ .foreign = "fl_dict_get_borrow" }, .args = vs } });
-                    }
                     const vs = try b.arguments(loc, x.name, x.args, &.{ m.string, m.string, m.string });
                     const target: Str = if (eq(x.name, "panic$")) "fl_panic" else "fl_assert_fail";
                     return b.emit(loc, try b.c.typeRef(result), .{ .call = .{ .target = .{ .foreign = target }, .args = vs } });
@@ -442,7 +438,7 @@ const Body = struct {
         const q = try b.c.qualify(e.loc, e.data.call.name);
         if (!eq(q.module orelse "", "flint/array") or !std.mem.startsWith(u8, q.name, "0spec")) return null;
         const result = b.c.nodes.items[b.c.root(b.ty(v))];
-        if (result != .result or m.managed(b.c.root(result.result[0]))) return null;
+        if (result != .result) return null;
         for (arms) |arm| switch (arm.pattern.data) {
             .name => |n| if (!eq(n, "_")) return null,
             .constructor => |k| if (!eq(k.name, "Ok") and !eq(k.name, "Error")) return null,
@@ -665,7 +661,7 @@ const Body = struct {
                 continue;
             }
             const field = if (read) |a|
-                try b.emit(arg.loc, t, if (k.tag == 0) .{ .call = .{ .target = .{ .foreign = "fl_array_get_scalar" }, .args = a.args } } else .{ .constant = 0 })
+                try b.emit(arg.loc, t, if (k.tag == 0) .{ .call = .{ .target = .{ .foreign = if (m.managed(b.c.root(t))) "fl_array_get_item" else "fl_array_get_scalar" }, .args = a.args } } else .{ .constant = 0 })
             else
                 try b.emit(arg.loc, t, .{ .field = .{ .base = v, .tag = k.tag, .index = id(i) } });
             child.* = try b.pattern(arg, field, base, miss, null);
@@ -1301,9 +1297,7 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     if (std.mem.endsWith(u8, f.name, "_restore")) break :blk_list "fl_list_restore";
                     if (!std.mem.endsWith(u8, f.name, "_list_push")) return d.fail(f.loc, "unknown list primitive", .{});
                     break :blk_list "fl_list_push";
-                } else if (eq(mod.path, "<flint/dict>"))
-                    try std.fmt.allocPrint(a, "fl_{s}", .{f.name[std.mem.find(u8, f.name, "champ_").?..]})
-                else if (eq(mod.path, "<flint/task>"))
+                } else if (eq(mod.path, "<flint/task>"))
                     try std.fmt.allocPrint(a, "fl_task_{s}", .{f.name})
                 else if (eq(mod.path, "<flint/bytes>") and eq(f.name, "cut"))
                     "fl_string_cut"

@@ -321,7 +321,7 @@ const Emitter = struct {
             }
             for (0..arity) |i| try w.writeAll(if (i == 0) "i64 noundef" else ",i64 noundef");
             const read = std.mem.eql(u8, name, "fl_str_eq_borrow") or std.mem.eql(u8, name, "fl_prefix_borrow") or
-                std.mem.eql(u8, name, "fl_array_get_tag_borrow") or std.mem.eql(u8, name, "fl_array_get_scalar_borrow");
+                std.mem.eql(u8, name, "fl_structure_hash_borrow") or std.mem.eql(u8, name, "fl_structure_leaf_hash") or std.mem.eql(u8, name, "fl_structure_leaf_equal");
             const fatal = std.mem.eql(u8, name, "fl_panic") or std.mem.eql(u8, name, "fl_assert_fail");
             try w.writeAll(if (read) ") readonly nounwind willreturn\n" else if (fatal) ") cold noreturn nounwind\n" else ")\n");
         }
@@ -569,12 +569,19 @@ const Emitter = struct {
         fl_int_bitwise_not,
         fl_int_bitwise_shift_left,
         fl_int_bitwise_shift_right,
-        fl_champ_slot,
         fl_string_byte_length,
         fl_bytes_length,
         fl_array_length,
         fl_length,
         fl_array_length_borrow,
+        fl_array_get_tag_borrow,
+        fl_array_get_scalar_borrow,
+        fl_array_get_item_view,
+        fl_structure_tag,
+        fl_structure_field,
+        fl_structure_mix,
+        fl_inspect_tag,
+        fl_inspect_field,
     };
 
     fn direct(e: *Emitter, op: Direct, v: m.Value, args: []const m.Value) !void {
@@ -588,6 +595,33 @@ const Emitter = struct {
                 if (op == .fl_length or op == .fl_array_length_borrow) return;
                 return w.print("call void @fl_drop(i64 %v{d})\n", .{a});
             },
+            // rt.h: an array's length follows its header, then the elements.
+            .fl_array_get_tag_borrow => return w.print(
+                \\%box{0d} = inttoptr i64 %v{1d} to ptr
+                \\%lp{0d} = getelementptr i64, ptr %box{0d}, i64 3
+                \\%len{0d} = load i64, ptr %lp{0d}, align 8, !range !5, !noundef !10, !tbaa !4
+                \\%out{0d} = icmp uge i64 %v{2d}, %len{0d}
+                \\%v{0d} = zext i1 %out{0d} to i64
+                \\
+            , .{ v, a, b }),
+            .fl_array_get_scalar_borrow, .fl_array_get_item_view, .fl_structure_field, .fl_inspect_field => {
+                const first: usize = if (op == .fl_structure_field or op == .fl_inspect_field) 3 else 4;
+                return w.print(
+                    \\%box{0d} = inttoptr i64 %v{1d} to ptr
+                    \\%data{0d} = getelementptr i64, ptr %box{0d}, i64 {3d}
+                    \\%ep{0d} = getelementptr i64, ptr %data{0d}, i64 %v{2d}
+                    \\%v{0d} = load i64, ptr %ep{0d}, align 8, !noundef !10
+                    \\
+                , .{ v, a, b, first });
+            },
+            .fl_structure_tag, .fl_inspect_tag => return w.print(
+                \\%box{0d} = inttoptr i64 %v{1d} to ptr
+                \\%slot{0d} = getelementptr i64, ptr %box{0d}, i64 2
+                \\%tag{0d} = load i32, ptr %slot{0d}, align 4, !noundef !10
+                \\%v{0d} = zext i32 %tag{0d} to i64
+                \\
+            , .{ v, a }),
+            .fl_structure_mix => return w.print("%part{0d} = xor i64 %v{1d}, %v{2d}\n%v{0d} = mul i64 %part{0d}, 1099511628211\n", .{ v, a, b }),
             .fl_int_bitwise_not => return w.print("%v{d} = xor i64 %v{d}, -1\n", .{ v, a }),
             .fl_int_bitwise_and, .fl_int_bitwise_or, .fl_int_bitwise_exclusive_or => {
                 const instruction_name: Str = if (op == .fl_int_bitwise_and) "and" else if (op == .fl_int_bitwise_or) "or" else "xor";
@@ -610,15 +644,6 @@ const Emitter = struct {
                     \\
                 , .{ v, a, b, if (op == .fl_int_bitwise_shift_left) "sge" else "slt" });
             },
-            .fl_champ_slot => return w.print(
-                \\%shift{0d} = and i64 %v{2d}, 63
-                \\%hash{0d} = lshr i64 %v{1d}, %shift{0d}
-                \\%nibble{0d} = trunc i64 %hash{0d} to i4
-                \\%rev{0d} = call i4 @llvm.bitreverse.i4(i4 %nibble{0d})
-                \\%bit{0d} = zext i4 %rev{0d} to i64
-                \\%v{0d} = shl i64 1, %bit{0d}
-                \\
-            , .{ v, a, b }),
             .fl_int_to_float, .fl_float_from_int => try w.print("%fp{d} = sitofp i64 %v{d} to double\n", .{ v, a }),
             else => {
                 try w.print("%fa{d} = bitcast i64 %v{d} to double\n", .{ v, a });
@@ -1022,7 +1047,8 @@ test "only a copied apply borrows the environment; the final call takes its capt
     var e = Emitter{ .a = a, .w = &text.writer, .p = try @import("ir.zig").own(a, try @import("borrow.zig").run(a, core)) };
     try e.module(.x86_64_linux_gnu);
     const ir = text.written();
-    try std.testing.expectEqual(0, std.mem.count(u8, ir, "call i64 @fl_copy("));
+    // The lent environment keeps its string, so the new Pair needs a copy.
+    try std.testing.expectEqual(1, std.mem.count(u8, ir, "call i64 @fl_copy("));
     const start = std.mem.find(u8, ir, "@fl_main_twice(i64 noundef %v0) ").?;
     const body = ir[start..][0..std.mem.find(u8, ir[start..], "\n}\n").?];
     try std.testing.expectEqual(1, std.mem.count(u8, body, "_.borrow("));

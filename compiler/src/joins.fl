@@ -497,11 +497,13 @@ fn first(e: core.Expr, n: String, x: core.Expr) -> Result(core.Expr, Nil) {
 // A value bound only for the match or call that follows belongs in it. This
 // is GHC's pre-inline-unconditionally for a single occurrence: Peyton Jones
 // and Marlow, Secrets of the Glasgow Haskell Compiler inliner,
-// doi:10.1017/S0956796802004331. Nothing runs in between, so order holds.
+// doi:10.1017/S0956796802004331. Nothing runs in between, so order holds. An
+// array element keeps its name, which lets live.fl borrow it.
 fn sink(n: String, value: core.Expr, body: core.Expr) -> Result(core.Expr, Nil) {
-  let core.Expr(at, t, _) = value
+  let core.Expr(at, t, node) = value
+  let element = case node { core.Direct("array_get_item$", _) -> True _ -> False }
   use rest <- result.try(first(body, n, core.Expr(at, t, core.Number(0))))
-  case !atom(value) && absent([rest], n, reach) { True -> first(body, n, value) False -> Error(Nil) }
+  case !atom(value) && !element && absent([rest], n, reach) { True -> first(body, n, value) False -> Error(Nil) }
 }
 
 fn block(state: State, e: core.Expr, steps: List(core.Step)) -> #(State, core.Expr) {

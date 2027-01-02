@@ -2,6 +2,7 @@ import core
 import flint/dict
 import flint/list
 import flint/result
+import flint/string
 import syntax
 
 // DESIGN §§12, 14. A name live after a use needs a copy. Its last use
@@ -125,18 +126,41 @@ fn operands(xs: List(core.Expr), live: Live) -> Owned(List(core.Expr)) {
 // its use, then restore it before visiting the value.
 type Binding { Binding(syntax.Loc, String, core.Expr, Result(core.Expr, Nil), List(Loan)) }
 
+// The array that lends an element to a let, as a matched value lends its
+// fields. fold.match_array checks the index before it reads the element.
+fn element(value: core.Expr, name: String) -> Result(String, Nil) {
+  case value {
+    core.Expr(_, _, core.Direct("array_get_item$", [core.Expr(_, _, core.Local(id)), _])) if id != name -> Ok(id)
+    _ -> Error(Nil)
+  }
+}
+
 fn block(e: core.Expr, live: Live, bindings: List(Binding)) -> Owned(core.Expr) {
   case e {
     core.Expr(at, _, core.Let(name, value, body)) -> case live { Live(names, log, loans) ->
-      block(body, Live(restore(names, name, Error(Nil)), log, hide(loans, name)), [Binding(at, name, value, dict.get(names, name), loans), ..bindings])
+      block(body, Live(restore(names, name, Error(Nil)), log, case element(value, name) {
+        Ok(array) -> [Loan(name, array), ..hide(loans, name)]
+        Error(_) -> hide(loans, name)
+      }), [Binding(at, name, value, dict.get(names, name), loans), ..bindings])
     }
     _ -> list.fold(bindings, expr(e, live), fn(acc, b) {
       case acc { Owned(body, Live(names, log, _)) -> case b { Binding(at, name, value, hidden, loans) -> {
         // An unused result has no owner in the body. The emitter releases
         // a value bound to _ as soon as it has been computed.
-        let id = case dict.get(names, name) { Ok(_) -> name Error(_) -> "_" }
-        case expr(value, Live(restore(names, name, hidden), log, loans)) {
-          Owned(x, before) -> Owned(core.Expr(at, core.ty(body), core.Let(id, x, body)), before)
+        let outer = Live(restore(names, name, hidden), log, loans)
+        let bind = fn(id, x) { core.Expr(at, core.ty(body), core.Let(id, x, body)) }
+        let array = element(value, name)
+        let lends = case array { Ok(id) -> alive(names, loans, id) Error(_) -> False }
+        case dict.has_key(names, name), lends, value, array {
+          False, True, core.Expr(loc, t, core.Direct(_, [array, i])), Ok(id) -> {
+            let Owned(index, before) = expr(i, outer)
+            let lender = core.Expr(loc, core.ty(array), core.Borrow(id))
+            Owned(bind(name, core.Expr(loc, t, core.Direct("array_get_item_view$", [lender, index]))), before)
+          }
+          owned, _, _, _ -> {
+            let Owned(x, before) = expr(value, outer)
+            Owned(bind(case owned { True -> name False -> "_" }, x), before)
+          }
         }
       } } }
     })
@@ -294,10 +318,11 @@ fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
       // fold.match_array saves the index before either read. No other
       // operand can consume the owner between this use and the call.
       core.Direct("array_get_tag$" as name, [core.Expr(_, _, core.Local(id)) as a, i])
-      | core.Direct("array_get_scalar$" as name, [core.Expr(_, _, core.Local(id)) as a, i]) -> case live {
+      | core.Direct("array_get_scalar$" as name, [core.Expr(_, _, core.Local(id)) as a, i])
+      | core.Direct("array_get_item$" as name, [core.Expr(_, _, core.Local(id)) as a, i]) -> case live {
         Live(after, _, loans) -> case alive(after, loans, id) {
           True -> {
-            let read = case name { "array_get_tag$" -> "array_get_tag_borrow$" _ -> "array_get_scalar_borrow$" }
+            let read = string.drop_end(name, 1) <> "_borrow$"
             let core.Expr(loc, ty, _) = a
             let array = core.Expr(loc, ty, core.Borrow(id))
             case expr(i, live) { Owned(index, before) -> done(core.Direct(read, [array, index]), before) }
@@ -307,9 +332,8 @@ fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
       }
       core.Direct(name, args) -> case operands(args, live) { Owned(xs, before) -> {
         let inputs = case name, xs {
-          "dict_get$", [d, key, layout] -> [borrow(d, live), key, layout]
           "flint/bytes.get_or", [a, ..rest] | "flint/structure.byte", [a, ..rest] | "flint/string.cut", [a, ..rest]
-          | "flint/bytes.cut", [a, ..rest] | "flint/bytes.valid", [a, ..rest] -> [borrow(a, live), ..rest]
+          | "flint/bytes.cut", [a, ..rest] | "flint/bytes.valid", [a, ..rest] | "hash$", [a, ..rest] -> [borrow(a, live), ..rest]
           _, _ -> xs
         }
         done(core.Direct(name, inputs), before)

@@ -1,7 +1,7 @@
 //// Persistent hash-array mapped dictionaries (`Dict(k, v)`).
 ////
-//// DESIGN §24: implemented as a CHAMP trie (Steindorfer & Vinju,
-//// doi:10.1145/2814270.2814312). Keys use structural equality and hashing,
+//// DESIGN §24: implemented as a hash trie (Bagwell, Ideal Hash Trees, 2001,
+//// https://infoscience.epfl.ch/record/64398). Keys use structural equality and hashing,
 //// edits return a new dictionary sharing untouched branches with earlier
 //// versions, and traversal order (`to_list`, `keys`, `values`, `fold`) is
 //// unspecified.
@@ -14,14 +14,15 @@
 //// assert dict.get(prices, "cake") == Error(Nil)
 //// ```
 
+import flint/array
 import flint/int
 import flint/list
 import flint/option
 
-// DESIGN §24: CHAMP, Steindorfer & Vinju, doi:10.1145/2814270.2814312.
-// Branch exposes only its bitmaps. The runtime packs inline bindings and
-// child pointers after them, using the ordinary box ownership mask. An
-// Entry chain represents a full-hash collision or a detached binding.
+// A Branch has 16 children, one for each value of the next four bits of the
+// hash. An Entry chain holds the bindings whose whole hashes are equal. Like
+// CHAMP (Steindorfer & Vinju, doi:10.1145/2814270.2814312), deletion leaves no
+// branch with a single chain below it, so equal dictionaries have equal shapes.
 
 /// Creates an empty `Dict(k, v)`.
 ///
@@ -39,9 +40,13 @@ pub fn new() -> Dict(k, v) {
 @no_suspend
 fn hash(item: k) -> Int {}
 
-@no_suspend fn champ_slot(hash: Int, shift: Int) -> Int {}
-@no_suspend fn champ_at(node: Trie(k, v), slot: Int) -> Trie(k, v) {}
-@no_suspend fn champ_put(node: Trie(k, v), slot: Int, child: Trie(k, v)) -> Trie(k, v) {}
+// Reading the bits backwards visits keys by their lowest bit first.
+fn index(hash: Int, shift: Int) -> Int {
+  case int.bitwise_and(int.bitwise_shift_right(hash, shift), 15) {
+    0 -> 0 1 -> 8 2 -> 4 3 -> 12 4 -> 2 5 -> 10 6 -> 6 7 -> 14
+    8 -> 1 9 -> 9 10 -> 5 11 -> 13 12 -> 3 13 -> 11 14 -> 7 _ -> 15
+  }
+}
 
 /// Builds a dictionary from a list of `#(key, value)` pairs.
 ///
@@ -88,25 +93,18 @@ pub fn to_list(dict: Dict(k, v)) -> List(#(k, v)) {
 /// assert sum == 5
 /// ```
 pub fn fold(over dict: Dict(k, v), from initial: a, @noescape with step: fn(a, k, v) -> a) -> a {
-  case dict { DictRoot(root) -> walk(root, -1, initial, step) }
+  case dict { DictRoot(root) -> walk(root, 0, initial, step) }
 }
 
-// At most 16 levels. Interleave bindings and children in slot order so
-// a split does not reorder unrelated keys.
-fn walk(node: Trie(k, v), pending: Int, acc: a, @noescape step: fn(a, k, v) -> a) -> a {
+// At most 16 levels. The children from i on remain.
+fn walk(node: Trie(k, v), i: Int, acc: a, @noescape step: fn(a, k, v) -> a) -> a {
   case node {
     Empty -> acc
-    Branch(data, nodes, _) -> {
-      let remaining = case pending { -1 -> data + nodes _ -> pending }
-      case remaining {
-        0 -> acc
-        _ -> {
-          let slot = int.bitwise_and(remaining, 0 - remaining)
-          walk(node, remaining - slot, walk(champ_at(node, slot), -1, acc, step), step)
-        }
-      }
+    Branch(children) -> case array.get(children, i) {
+      Ok(next) -> walk(node, i + 1, walk(next, 0, acc, step), step)
+      Error(_) -> acc
     }
-    Entry(_, key, value, rest) -> walk(rest, -1, step(acc, key, value), step)
+    Entry(_, key, value, rest) -> walk(rest, 0, step(acc, key, value), step)
   }
 }
 
@@ -340,7 +338,10 @@ pub fn get(d: Dict(k, v), item: k) -> Result(v, Nil) {
 fn lookup(node: Trie(k, v), item: k, hash: Int, shift: Int) -> Result(v, Nil) {
   case node {
     Empty -> Error(Nil)
-    Branch(_, _, _) -> lookup(champ_at(node, champ_slot(hash, shift)), item, hash, shift + 4)
+    Branch(children) -> case array.get(children, index(hash, shift)) {
+      Ok(next) -> lookup(next, item, hash, shift + 4)
+      Error(_) -> Error(Nil)
+    }
     Entry(h, key, value, rest) -> case h == hash {
       False -> Error(Nil)
       True -> case key == item {
@@ -393,9 +394,13 @@ fn edit(node: Trie(k, v), item: k, hash: Int, shift: Int, change: Result(v, Nil)
       Ok(value) -> Entry(hash, item, value, Empty)
       Error(_) -> Empty
     }
-    Branch(_, _, _) -> {
-      let slot = champ_slot(hash, shift)
-      champ_put(node, slot, edit(champ_at(node, slot), item, hash, shift + 4, change))
+    Branch(children) -> {
+      let i = index(hash, shift)
+      let old = case array.get(children, i) { Ok(node) -> node Error(_) -> Empty }
+      // Take the child out first, so that an edit can reuse its storage.
+      let others = array.set_or_keep(children, i, Empty)
+      let edited = array.set_or_keep(others, i, edit(old, item, hash, shift + 4, change))
+      case change { Ok(_) -> Branch(edited) Error(_) -> shrink(edited, 0, Empty) }
     }
     Entry(h, _, _, _) -> case h == hash {
       True -> bucket(node, item, hash, change, position(node, item, 0), Empty)
@@ -409,11 +414,25 @@ fn edit(node: Trie(k, v), item: k, hash: Int, shift: Int, change: Result(v, Nil)
 
 // Only distinct hashes reach split, so some fragment must differ.
 fn split(a: Trie(k, v), ha: Int, b: Trie(k, v), hb: Int, shift: Int) -> Trie(k, v) {
-  let x = champ_slot(ha, shift)
-  let y = champ_slot(hb, shift)
-  case x == y {
-    True -> champ_put(Branch(0, 0, 0), x, split(a, ha, b, hb, shift + 4))
-    False -> champ_put(champ_put(Branch(0, 0, 0), x, a), y, b)
+  let x = index(ha, shift)
+  let y = index(hb, shift)
+  let children = array.new(16, Empty)
+  Branch(case x == y {
+    True -> array.set_or_keep(children, x, split(a, ha, b, hb, shift + 4))
+    False -> children |> array.set_or_keep(x, a) |> array.set_or_keep(y, b)
+  })
+}
+
+// Replace a branch that has lost a binding by its only chain, or by Empty. A
+// branch below it has to stay, since its depth says which bits it tests.
+fn shrink(children: Array(Trie(k, v)), i: Int, found: Trie(k, v)) -> Trie(k, v) {
+  case array.get(children, i) {
+    Error(_) -> found
+    Ok(node) -> case node, found {
+      Empty, _ -> shrink(children, i + 1, found)
+      Entry(_, _, _, _), Empty -> shrink(children, i + 1, node)
+      _, _ -> Branch(children)
+    }
   }
 }
 

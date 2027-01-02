@@ -11,18 +11,20 @@ const invalid = error.InvalidIR;
 // Only these runtime entry points observe all their arguments. A source
 // @borrow promise alone doesn't change a compiled function's calling ABI.
 const eq_read = "fl_str_eq_borrow";
-const dict_read = "fl_dict_get_borrow";
 const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
 const utf8_read = "fl_bytes_valid_borrow";
 const text_read = "fl_string_cut";
+const hash_read = "fl_structure_hash_borrow";
 const length_read = "fl_length";
+const item_read = "fl_array_get_item";
+const item_view = item_read ++ "_view";
 const array_length_read = "fl_array_length_borrow";
-const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar" };
+const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar", item_read };
 
 fn observes(target: m.Target) bool {
     if (target != .foreign) return false;
-    for ([_]m.Str{ eq_read, dict_read, prefix_read, byte_read, utf8_read, length_read, array_length_read }) |name| {
+    for ([_]m.Str{ eq_read, prefix_read, byte_read, utf8_read, hash_read, length_read, array_length_read, item_view }) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return true;
     }
     if (std.mem.eql(u8, target.foreign, text_read ++ "_borrow")) return true;
@@ -37,9 +39,9 @@ pub fn forwardingTarget(f: m.Function) ?m.Target {
 }
 
 pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
-    if (target == .foreign and std.mem.eql(u8, target.foreign, dict_read)) return dict_read;
     if (target == .builtin and target.builtin == .str_eq) return eq_read;
     if (target == .foreign and std.mem.eql(u8, target.foreign, "fl_string_starts_with")) return prefix_read;
+    if (target == .foreign and std.mem.eql(u8, target.foreign, "fl_hash")) return hash_read;
     if (target == .foreign) inline for (array_reads ++ .{text_read}) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return name ++ "_borrow";
     };
@@ -57,6 +59,49 @@ pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (std.mem.eql(u8, name, "fl_bytes_valid")) return utf8_read;
     if (std.mem.eql(u8, name, text_read)) return text_read ++ "_borrow";
     return null;
+}
+
+// The value that lends v: a box its field or an array its element. A caller
+// keeps its loans until the call returns, and with them all that they reach
+// through either, so a function can read those values without a reference.
+// This is the projection rule of Ullrich and de Moura,
+// doi:10.1145/3412932.3412935 §4, applied to borrowed parameters.
+fn projected(i: m.Inst) ?V {
+    return switch (i.op) {
+        .field => |x| x.base,
+        .call => |x| if (x.target == .foreign and (std.mem.eql(u8, x.target.foreign, item_read) or std.mem.eql(u8, x.target.foreign, item_view))) x.args[0] else null,
+        else => null,
+    };
+}
+
+// For each value, the parameter that it is or was read out of.
+pub fn lenders(a: Allocator, f: m.Function, ids: []const usize) ![]?usize {
+    const from = try a.alloc(?usize, f.values.len);
+    @memset(from, null);
+    for (f.blocks[0].params, 0..) |v, i| from[v] = i;
+    for (ids) |id| for (f.blocks[id].insts) |i| if (i.out) |v| {
+        if (v >= f.values.len) return invalid;
+        if (projected(i)) |base| if (base < f.values.len and m.managed(f.values[v])) {
+            from[v] = from[base];
+        };
+    };
+    return from;
+}
+
+// The values that no reference in this function backs. Owned IR marks each
+// read of one, so a read that retains its result doesn't count.
+fn views(a: Allocator, f: m.Function, ids: []const usize, stage: anytype) !Set {
+    var set = try Set.initEmpty(a, f.values.len);
+    if (f.borrowed.len == 0) return set;
+    for (f.blocks[0].params) |v| if (f.lent(v)) set.set(v);
+    for (ids) |id| for (f.blocks[id].insts) |i| {
+        const v = i.out orelse continue;
+        const base = projected(i) orelse continue;
+        if (v >= f.values.len or base >= f.values.len) return invalid;
+        const marked = stage == .core or if (i.op == .field) i.op.field.borrowed else std.mem.eql(u8, i.op.call.target.foreign, item_view);
+        if (marked and m.managed(f.values[v]) and set.isSet(base)) set.set(v);
+    };
+    return set;
 }
 
 pub fn edges(t: m.Term) [2]?m.Edge {
@@ -99,9 +144,9 @@ pub fn order(a: Allocator, f: m.Function) ![]usize {
 // ownership accounting if *any* path can supply a heap reference. Core has
 // no back edges, so all inputs to a join are known before visiting its body.
 // Recompute this proof in the verifier rather than trusting an IR flag.
-fn countedValues(a: Allocator, f: m.Function, ids: []const usize) !Set {
+fn countedValues(a: Allocator, f: m.Function, ids: []const usize, lent: Set) !Set {
     var counted = try Set.initEmpty(a, f.values.len);
-    for (f.blocks[0].params) |v| if (m.managed(f.values[v]) and !f.lent(v)) {
+    for (f.blocks[0].params) |v| if (m.managed(f.values[v]) and !lent.isSet(v)) {
         counted.set(v);
     };
     for (ids) |id| {
@@ -109,14 +154,15 @@ fn countedValues(a: Allocator, f: m.Function, ids: []const usize) !Set {
         for (b.insts) |inst| if (inst.out) |v| {
             if (v >= f.values.len) return invalid;
             if (inst.op == .literal or (inst.op == .make and inst.op.make.args.len == 0)) continue;
-            if (m.managed(f.values[v])) counted.set(v);
+            if (m.managed(f.values[v]) and !lent.isSet(v)) counted.set(v);
         };
         for (edges(b.term)) |maybe| if (maybe) |e| {
             const params = f.blocks[e.block].params;
             if (params.len != e.args.len) return invalid;
             for (params, e.args) |v, arg| {
                 if (v >= f.values.len or arg >= f.values.len) return invalid;
-                if (counted.isSet(arg)) counted.set(v);
+                // A loan needs a reference of its own to cross an edge.
+                if (counted.isSet(arg) or lent.isSet(arg)) counted.set(v);
             }
         };
     }
@@ -156,7 +202,9 @@ pub fn verify(allocator: Allocator, p: m.Program) !void {
         const origin = try a.alloc(V, f.values.len);
         for (origin, 0..) |*v, i| v.* = @intCast(i);
         const ids = try order(a, f);
+        const lent = if (p.stage == .owned) try views(a, f, ids, p.stage) else try Set.initEmpty(a, f.values.len);
         var c = Check{
+            .lent = lent,
             .p = p,
             .f = f,
             .defined = try Set.initEmpty(a, f.values.len),
@@ -164,7 +212,7 @@ pub fn verify(allocator: Allocator, p: m.Program) !void {
             .tags = undefined,
             .origin = origin,
             .defs = defs,
-            .counted = if (p.stage == .owned) try countedValues(a, f, ids) else .{},
+            .counted = if (p.stage == .owned) try countedValues(a, f, ids, lent) else .{},
         };
         for (ids) |id| {
             const b = f.blocks[id];
@@ -179,7 +227,7 @@ pub fn verify(allocator: Allocator, p: m.Program) !void {
                 }
             }
             // A loan cannot be returned or forwarded as a block argument.
-            for (b.insts) |inst| if (inst.op == .field and inst.op.field.borrowed) c.available.unset(inst.out.?);
+            for (b.insts) |inst| if (inst.op == .field and inst.op.field.borrowed and !lent.isSet(inst.out.?)) c.available.unset(inst.out.?);
             switch (b.term) {
                 .ret => |v| try c.expect(v, f.result, true),
                 .branch => |br| try c.expect(br.cond, m.boolean, false),
@@ -243,8 +291,10 @@ const Check = struct {
     origin: []V,
     defs: []const ?*const m.Inst,
     counted: Set,
+    lent: Set,
 
     fn lender(c: Check, v: V) ?V {
+        if (c.lent.isSet(v)) return null;
         const def = c.defs[v] orelse return null;
         return if (def.op == .field and def.op.field.borrowed) def.op.field.base else null;
     }
@@ -257,8 +307,8 @@ const Check = struct {
     fn use(c: *Check, v: V, consume: bool) !Ty {
         if (v >= c.f.values.len or !c.available.isSet(v)) return invalid;
         if (c.lender(v)) |base| if (consume or !c.available.isSet(base)) return invalid;
-        // The caller still owns a borrowed parameter.
-        if (consume and c.p.stage == .owned and c.f.lent(v)) return invalid;
+        // The caller still owns a borrowed parameter and what it holds.
+        if (consume and c.lent.isSet(v)) return invalid;
         const t = c.f.values[v];
         if (consume and c.p.stage == .owned and c.counted.isSet(v)) c.available.unset(v);
         return t;
@@ -333,29 +383,16 @@ const Check = struct {
                 // Only a typed import thunk can cross the C boundary. Its
                 // entry signature describes both sides of the word adapter.
                 .foreign => |name| {
-                    if (std.mem.eql(u8, name, dict_read)) {
-                        if (x.args.len != 3) return invalid;
-                        const dict = c.p.types[try c.use(x.args[0], false)];
-                        if (!std.mem.startsWith(u8, dict.name, "0closures.Dict") or dict.variants.len != 1 or dict.variants[0].len != 1) return invalid;
-                        const trie = c.p.types[dict.variants[0][0]];
-                        if (trie.variants.len != 3 or trie.variants[2].len != 4) return invalid;
-                        const entry = trie.variants[2];
-                        const result = c.p.types[ty];
-                        if (!std.mem.eql(u8, result.name, "Result") or result.variants.len != 2 or
-                            !std.mem.eql(Ty, result.variants[0], &.{entry[2]}) or !std.mem.eql(Ty, result.variants[1], &.{m.nil})) return invalid;
-                        try c.expect(x.args[1], entry[1], false);
-                        try c.expect(x.args[2], m.string, false);
-                        return;
-                    }
                     if (std.mem.eql(u8, name, "fl_inspect_word")) {
                         if (ty != m.int or x.args.len != 1) return invalid;
                         _ = try c.use(x.args[0], true);
                         return;
                     }
-                    if (std.mem.eql(u8, name, "fl_hash")) {
-                        if (ty != m.int or x.args.len != 2) return invalid;
-                        _ = try c.use(x.args[0], true);
-                        try c.expect(x.args[1], m.string, true);
+                    if (std.mem.eql(u8, name, "fl_hash") or std.mem.eql(u8, name, hash_read)) {
+                        const owned = c.p.stage == .owned;
+                        if (ty != m.int or x.args.len != 2 or owned != std.mem.eql(u8, name, hash_read)) return invalid;
+                        _ = try c.use(x.args[0], !owned);
+                        try c.expect(x.args[1], m.string, !owned);
                         return;
                     }
                     // Operators are emitted inline. Ordinary float library
@@ -393,6 +430,10 @@ const Check = struct {
                         if (bytes != m.string and !std.mem.eql(u8, c.p.types[bytes].name, "flint/bytes.Bytes")) return invalid;
                         return;
                     }
+                    if (std.mem.eql(u8, name, item_view)) {
+                        if (x.args.len != 2 or !c.lent.isSet(out) or !std.mem.startsWith(u8, c.p.types[try c.use(x.args[0], false)].name, "0closures.Array")) return invalid;
+                        return c.expect(x.args[1], m.int, false);
+                    }
                     const array_length = std.mem.eql(u8, name, array_length_read);
                     if (array_length or std.mem.eql(u8, name, length_read)) {
                         if (c.p.stage != .owned or x.args.len != 1 or ty != m.int) return invalid;
@@ -406,7 +447,7 @@ const Check = struct {
                     inline for (array_reads, 0..) |read, kind| {
                         const borrowed = std.mem.eql(u8, name, read ++ "_borrow");
                         if (borrowed or std.mem.eql(u8, name, read)) {
-                            if (borrowed != (c.p.stage == .owned) or x.args.len != 2 or m.managed(ty) or (kind == 0 and ty != m.int)) return invalid;
+                            if (borrowed != (c.p.stage == .owned) or x.args.len != 2 or m.managed(ty) != (kind == 2) or (kind == 0 and ty != m.int)) return invalid;
                             const array = try c.use(x.args[0], !borrowed);
                             if (!std.mem.startsWith(u8, c.p.types[array].name, "0closures.Array")) return invalid;
                             try c.expect(x.args[1], m.int, false);
@@ -660,7 +701,8 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
         const w = work.allocator();
         try simplify(w, p.types, f);
         const ids = try order(w, f.*);
-        var pass = Pass{ .a = w, .f = f.*, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(w, f.values.len), .counted = try countedValues(w, f.*, ids) };
+        const lent = try views(w, f.*, ids, p.stage);
+        var pass = Pass{ .a = w, .f = f.*, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(w, f.values.len), .lent = lent, .counted = try countedValues(w, f.*, ids, lent) };
         try pass.types.appendSlice(w, f.values);
         try pass.blocks.appendSlice(w, f.blocks);
         std.mem.reverse(usize, ids);
@@ -672,7 +714,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
             pass.live.unsetAll();
             var rev: std.ArrayList(m.Inst) = .empty;
             switch (b.term) {
-                .ret => |v| pass.observe(v),
+                .ret => |*v| v.* = (try pass.move(&rev, b.loc, &.{v.*}))[0],
                 .jump => |*e| e.args = try pass.move(&rev, b.loc, try std.mem.concat(w, V, &.{ e.args, extra[e.block] })),
                 .branch => |*br| {
                     for ([_]*m.Edge{ &br.yes, &br.no }) |e| {
@@ -693,7 +735,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
                     .call => |x| if (readTarget(p, x.target)) |symbol| {
                         // Like tag and field below, read first and discharge
                         // each dead input once, even for equal(s, s).
-                        rev.items[index].op.call = .{ .target = .{ .foreign = symbol }, .args = try w.dupe(V, x.args) };
+                        rev.items[index].op.call = .{ .target = .{ .foreign = if (pass.lends(inst.out.?)) item_view else symbol }, .args = try w.dupe(V, x.args) };
                         for (x.args) |v| if (pass.counted.isSet(v) and !pass.live.isSet(v)) {
                             try rev.insert(w, index, drop(inst.loc, v));
                             pass.observe(v);
@@ -720,6 +762,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
                     // The last observation releases the box *after* the read.
                     .tag, .field => {
                         const v = if (inst.op == .tag) inst.op.tag else inst.op.field.base;
+                        if (inst.op == .field and pass.lends(inst.out.?)) rev.items[index].op.field.borrowed = true;
                         if (pass.counted.isSet(v) and !pass.live.isSet(v)) try rev.insert(w, index, drop(inst.loc, v));
                         pass.observe(v);
                     },
@@ -936,6 +979,11 @@ const Pass = struct {
     blocks: std.ArrayList(m.Block),
     live: Set,
     counted: Set,
+    lent: Set,
+
+    fn lends(s: *Pass, v: V) bool {
+        return v < s.lent.capacity() and s.lent.isSet(v);
+    }
 
     // Borrow when the caller keeps the values, or has only a loan. A last
     // use must give up its owner: the callee can take fields out of the box
@@ -947,7 +995,7 @@ const Pass = struct {
         var kept = false;
         for (call.args, p.functions[id].borrowed) |v, loan| if (loan) {
             if (s.counted.isSet(v) and !s.live.isSet(v)) return null;
-            kept = kept or s.counted.isSet(v) or s.f.lent(v);
+            kept = kept or s.counted.isSet(v) or s.lends(v);
         };
         return if (kept) id else null;
     }
@@ -966,7 +1014,7 @@ const Pass = struct {
     fn move(s: *Pass, rev: *std.ArrayList(m.Inst), loc: m.Loc, args: []const V) ![]V {
         const result = try s.a.dupe(V, args);
         for (result) |*v| {
-            if (s.live.isSet(v.*) or s.f.lent(v.*)) {
+            if (s.live.isSet(v.*) or s.lends(v.*)) {
                 const out = try s.fresh(v.*);
                 try rev.append(s.a, .{ .loc = loc, .out = out, .op = .{ .copy = v.* } });
                 v.* = out;

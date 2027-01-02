@@ -1974,6 +1974,13 @@ fn line() { case io.read_line() { Ok(s) -> s Error(e) -> e } }
                 self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
         self.invoke(project, FLINT, 'interpret')
 
+    def test_dicts_match_a_list_of_bindings(self):
+        project = self.project()
+        shutil.copy(ROOT / 'tests/dicts.fl', project / 'src/main.fl')
+        for compiler in (FLINT, FRONT):
+            with self.subTest(compiler=compiler):
+                self.build(compiler, project, 'probe', [(b'', 0, b'', b'')])
+
     def test_implicit_library_dependencies(self):
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/io

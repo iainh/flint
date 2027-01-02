@@ -873,10 +873,7 @@ const Check = struct {
         const k = t.args[0];
         if (eq(name, "Cons")) return c.ty("fn", &.{ k, t, t });
         if (eq(name, "DictRoot")) return c.ty("fn", &.{ try c.ty("Trie", t.args), t });
-        if (eq(name, "Branch")) {
-            const bitmap = try c.atom("Int");
-            return c.ty("fn", &.{ bitmap, bitmap, bitmap, t });
-        }
+        if (eq(name, "Branch")) return c.ty("fn", &.{ try c.ty("Array", &.{t}), t });
         if (eq(name, "Entry")) return c.ty("fn", &.{ try c.atom("Int"), k, t.args[1], t, t });
         if (eq(name, "SetRoot")) return c.ty("fn", &.{ try c.ty("Dict", &.{ k, try c.atom("Bool") }), t });
         return c.ty("fn", &.{t}); // Nil, Empty or the opaque array box.
@@ -964,7 +961,7 @@ const Check = struct {
             m.actorPrimitive(path, name) or m.supervisorPrimitive(path, name) or
             ((eq(path, "<flint/channel>") or eq(path, "<flint/select>")) and std.mem.startsWith(u8, name, "chan_")) or
             (eq(path, "<flint/list>") and (eq(name, "restore") or eq(name, "list_push"))) or
-            (eq(path, "<flint/dict>") and (eq(name, "hash") or std.mem.startsWith(u8, name, "champ_"))) or
+            (eq(path, "<flint/dict>") and eq(name, "hash")) or
             m.runtimeModule(path) != null or
             (eq(path, "<flint/array>") and std.mem.startsWith(u8, name, "array_"));
             if (!external) return c.d.fail(f.decl.loc, "expected a final expression", .{});
@@ -2773,19 +2770,6 @@ const Instance = struct {
                 const sig = try c.substitute(use.sig, &inst.sub, true);
                 if (use.target) |target| {
                     const path = c.mods[target.mod].path;
-                    if (eq(path, "<flint/dict>") and eq(target.decl.name, "get")) dict: {
-                        const text = try schema(c, sig.args[1], inst.sourceLoc(loc));
-                        // The runtime compares only keys without fields.
-                        if (text.len != 1) break :dict;
-                        const dict = try inst.expr(c, x.args[0]);
-                        const key = try inst.expr(c, x.args[1]);
-                        const layout = try c.node(loc, .{ .string = text });
-                        return c.node(loc, .{ .call = .{
-                            .name = "dict_get$",
-                            .args = try c.a.dupe(Expr, &.{ dict, key, layout }),
-                            .intrinsic_result = try c.ref(loc, sig.result()),
-                        } });
-                    }
                     if (eq(path, "<flint/string>") and eq(target.decl.name, "append")) {
                         const args = try c.a.alloc(Expr, x.args.len);
                         for (x.args, args) |arg, *out| out.* = try inst.expr(c, arg);
@@ -3635,18 +3619,13 @@ test "opaque array instances and bodyless declarations require trusted paths and
         \\@native_only @no_suspend fn array_one(x: a) -> Array(a) {}
         \\@native_only pub fn examples() -> Int { array_one(1) array_one("s") 0 }
     );
-    const dict = try parse(a, &d, "flint/dict", "<flint/dict>",
-        \\@native_only @no_suspend fn champ_end() -> Nil {}
-        \\@native_only pub fn examples() { champ_end() }
-    );
-    const main = try parse(a, &d, "main", "main.fl", "import flint/array import flint/dict @native_only pub fn main() { array.examples() dict.examples() }");
-    const out = try lower(a, &d, &.{ array, dict, main });
+    const main = try parse(a, &d, "main", "main.fl", "import flint/array @native_only pub fn main() { array.examples() }");
+    const out = try lower(a, &d, &.{ array, main });
     const instances = out[0].functions[1..];
     try std.testing.expectEqual(2, instances.len);
     try std.testing.expect(std.mem.endsWith(u8, instances[0].name, "_array_one"));
     try std.testing.expect(!eq(instances[0].name, instances[1].name));
     try std.testing.expect(!eq(instances[0].result.?.name, instances[1].result.?.name));
-    try std.testing.expectEqualStrings("champ_end", out[1].functions[1].name);
     for ([_]Str{ "main.fl", "<flint/dict>" }) |path| {
         const bad = try parse(a, &d, "flint/array", path, "@native_only @no_suspend fn array_one() -> Nil {}");
         try std.testing.expectError(error.InvalidProgram, lower(a, &d, &.{bad}));

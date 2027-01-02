@@ -896,7 +896,7 @@ const Parser = struct {
                 (!public and (eql(u8, name.loc.path, "<flint/channel>") or eql(u8, name.loc.path, "<flint/select>")) and std.mem.startsWith(u8, name.text, "chan_")) or
                 attrs.no_suspend and ((!public and attrs.native_only) or
                 (!public and eql(u8, name.loc.path, "<flint/list>") and (eql(u8, name.text, "restore") or eql(u8, name.text, "list_push"))) or
-                (!public and eql(u8, name.loc.path, "<flint/dict>") and (eql(u8, name.text, "hash") or std.mem.startsWith(u8, name.text, "champ_"))) or
+                (!public and eql(u8, name.loc.path, "<flint/dict>") and eql(u8, name.text, "hash")) or
                 model.runtimeModule(name.loc.path) != null or eql(u8, name.loc.path, "<flint/array>")), .function),
             .native_only = attrs.native_only,
             .no_suspend = attrs.no_suspend,

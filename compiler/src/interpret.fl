@@ -29,7 +29,6 @@ type Value {
   Output(writer.Writer)
   Items(Array(Value))
   Destination(List(Value))
-  Branch(Dict(Int, Value), Int)
   Entry(Int, Value, Value, Value)
 }
 
@@ -96,7 +95,6 @@ fn pattern(env: Dict(String, Value), p: core.Pat, v: Value) -> Result(Dict(Strin
   case p, v {
     core.Bind(name, _), _ -> Ok(bind(env, name, v))
     core.Tag(_, _), Destination(reversed) -> pattern(env, p, Box(1, [pack(list.reverse(reversed), Box(0, [])), I(0)]))
-    core.Tag(_, _), Branch(_, mask) -> pattern(env, p, Box(1, [I(0), I(mask), I(0)]))
     core.Tag(_, _), Entry(h, k, x, tail) -> pattern(env, p, Box(2, [I(h), k, x, tail]))
     core.Tag(_, _), Bits(b) -> { let #(data, start, n) = bit_array.fields(b) pattern(env, p, Box(0, [Buffer(data), I(start), I(n)])) }
     core.Alias(inner, alias), _ -> {
@@ -338,6 +336,7 @@ fn collections(name: String, xs: List(Value)) -> Result(Value, Failure) {
     "flint/array.array_get", [Items(a), I(i)] -> Ok(wrapped(array.get(a, i), fn(v) { v }))
     "array_get_tag$", [Items(a), I(i)] -> Ok(boolean(i < 0 || i >= array.length(a)))
     "array_get_scalar$", [Items(a), I(i)] -> Ok(result.unwrap(array.get(a, i), I(0)))
+    "array_get_item$", [Items(a), I(i)] -> result.replace_error(array.get(a, i), Unsupported)
     "flint/array.array_set", [Items(a), I(i), x] -> Ok(wrapped(array.set(a, i, x), Items))
     "flint/array.array_set_or_keep", [Items(a), I(i), x] -> Ok(Items(array.set_or_keep(a, i, x)))
     "flint/list.restore", [prefix, tail] -> Ok(pack(list.reverse(unpack(prefix, [])), tail))
@@ -346,24 +345,6 @@ fn collections(name: String, xs: List(Value)) -> Result(Value, Failure) {
       Ok(Destination(selected(input, mask, before)))
     }
     "hash$", [a, _] -> Ok(I(hash(a)))
-    "dict_get$", [Box(0, [root]), key, _] -> Ok(wrapped(trie_get(root, key, hash(key), 0), fn(v) { v }))
-    "flint/dict.champ_slot", [I(h), I(shift)] -> Ok(I(champ_slot(h, shift)))
-    "flint/dict.champ_at", [Branch(nodes, _), I(slot)] -> Ok(result.unwrap(dict.get(nodes, slot), Box(0, [])))
-    "flint/dict.champ_put", [node, I(slot), child] -> {
-      let #(nodes, mask) = case node { Branch(d, m) -> #(d, m) _ -> #(dict.new(), 0) }
-      let others = int.bitwise_and(mask, int.bitwise_not(slot))
-      case child {
-        Entry(_, _, _, _) if mask != 0 && others == 0 -> Ok(child)
-        Box(0, _) -> case others {
-          0 -> Ok(child)
-          _ -> case dict.get(nodes, others) {
-            Ok(Entry(_, _, _, _) as only) -> Ok(only)
-            _ -> Ok(Branch(dict.delete(nodes, slot), others))
-          }
-        }
-        _ -> Ok(Branch(dict.insert(nodes, slot, child), others + slot))
-      }
-    }
     _, _ -> Error(Unsupported)
   }
 }
@@ -373,22 +354,6 @@ fn selected(items: Value, mask: Int, acc: List(Value)) -> List(Value) {
     0, _ -> acc
     _, Box(1, [x, rest]) -> selected(rest, mask / 2, case mask % 2 { 0 -> acc _ -> [x, ..acc] })
     _, _ -> acc
-  }
-}
-
-fn champ_slot(h: Int, shift: Int) -> Int {
-  let n = int.bitwise_and(int.bitwise_shift_right(h, shift), 15)
-  let i = n % 2 * 8 + n / 2 % 2 * 4 + n / 4 % 2 * 2 + n / 8
-  int.bitwise_shift_left(1, i)
-}
-
-fn trie_get(node: Value, key: Value, h: Int, shift: Int) -> Result(Value, Nil) {
-  case node {
-    Branch(nodes, _) -> case dict.get(nodes, champ_slot(h, shift)) {
-      Ok(child) -> trie_get(child, key, h, shift + 4)
-      Error(_) -> Error(Nil)
-    }
-    _ -> lookup(node, key)
   }
 }
 
@@ -412,6 +377,13 @@ fn bucket_equal(a: Value, b: Value, remaining: Value) -> Bool {
   }
 }
 
+fn children(x: Array(Value), y: Array(Value), i: Int, acc: List(#(Value, Value))) -> List(#(Value, Value)) {
+  case array.get(x, i), array.get(y, i) {
+    Ok(a), Ok(b) -> children(x, y, i + 1, [#(a, b), ..acc])
+    _, _ -> acc
+  }
+}
+
 fn equal(pairs: List(#(Value, Value))) -> Bool {
   case pairs {
     [] -> True
@@ -425,12 +397,8 @@ fn equal(pairs: List(#(Value, Value))) -> Bool {
       Entry(x, _, _, _), Entry(y, _, _, _) if x == y -> case bucket_equal(a, b, b) {
         True -> equal(rest) False -> False
       }
-      Branch(xs, m), Branch(ys, n) if m == n -> {
-        let more = dict.fold(xs, rest, fn(acc, slot, value) {
-          [#(value, result.unwrap(dict.get(ys, slot), Box(0, []))), ..acc]
-        })
-        equal(more)
-      }
+      // The children of two branches in a Dict.
+      Items(x), Items(y) -> equal(children(x, y, 0, rest))
       _, _ -> False
     }
   }
@@ -481,7 +449,6 @@ fn hash(item: Value) -> Int {
     F(x) -> case x == 0.0 { True -> 0 False -> case <<x:float>> { <<bits:64>> -> bits _ -> 0 } }
     Buffer(x) -> hash_bytes(x, 0, -3750763034362895579)
     Bits(_) | Box(_, _) -> hash_fields([item], 0)
-    Branch(_, mask) -> mask
     Entry(h, _, _, _) -> h
     _ -> 0
   }

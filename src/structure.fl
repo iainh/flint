@@ -28,8 +28,6 @@ const nothing = -1
 @no_suspend fn leaf_equal(x: Int, y: Int, kind: Int) -> Bool {}
 @no_suspend fn leaf_hash(word: Int, kind: Int) -> Int {}
 @no_suspend fn byte(text: String, i: Int, otherwise: Int) -> Int {}
-// The number of bits that are set.
-@no_suspend fn count(map: Int) -> Int {}
 // One step of FNV-1a (RFC 9923) over whole words. It wraps.
 @no_suspend fn mix(hash: Int, part: Int) -> Int {}
 
@@ -110,29 +108,15 @@ fn compare(x: Int, y: Int, at: Int, data: String, p: Int, rest: Rest) -> Bool {
 }
 
 // What remains to compare in two nodes of a collection, or an error if they
-// differ. Branches are canonical by hash fragment (Steindorfer & Vinju,
-// doi:10.1145/2814270.2814312). Only entries with the same full hash can be in
-// a different order.
+// differ. Equal collections have the same branches. Only entries with the same
+// full hash can be in a different order.
 @no_suspend
 fn children(x: Int, y: Int, data: String, p: Int, rest: Rest) -> Result(Rest, Nil) {
   case tag(x) == tag(y) {
     False -> Error(Nil)
     True -> case tag(x) {
       0 -> Ok(rest)
-      // The maps and cached hashes, the keys, the values, then the nodes.
-      1 -> {
-        let keys = 3 + count(field(x, 0))
-        let values = 2 * keys - 3
-        let nodes = values + count(field(x, 2))
-        case words(x, y, 0, keys, 73) {
-          False -> Error(Nil)
-          True ->
-            case fields(push(rest, x, y, branch, nodes, nodes + count(field(x, 1)), p), x, y, values, nodes, data, skip(data, p + 1)) {
-              Ok(next) -> fields(next, x, y, keys, values, data, p + 1)
-              Error(_) -> Error(Nil)
-            }
-        }
-      }
+      1 -> Ok(push(rest, field(x, 0), field(y, 0), p))
       _ -> case field(x, 0) == field(y, 0) && length(x, 0) == length(y, 0) {
         True -> bucket(x, y, data, p, rest)
         False -> Error(Nil)
@@ -141,32 +125,15 @@ fn children(x: Int, y: Int, data: String, p: Int, rest: Rest) -> Result(Rest, Ni
   }
 }
 
-// Compare fields with the same layout here if they are leaves, or later.
+// The nodes in two arrays. An array starts with its length.
 @no_suspend
-fn fields(rest: Rest, x: Int, y: Int, start: Int, end: Int, data: String, p: Int) -> Result(Rest, Nil) {
-  let kind = byte(data, p, 73)
-  case leaf(kind) {
-    False -> Ok(push(rest, x, y, whole, start, end, p))
-    True -> case words(x, y, start, end, kind) { True -> Ok(rest) False -> Error(Nil) }
-  }
-}
+fn push(rest: Rest, x: Int, y: Int, p: Int) -> Rest { push_from(rest, x, y, field(x, 0), p) }
 
 @no_suspend
-fn words(x: Int, y: Int, i: Int, end: Int, kind: Int) -> Bool {
-  case i == end {
-    True -> True
-    False -> case leaf_equal(field(x, i), field(y, i), kind) {
-      True -> words(x, y, i + 1, end, kind)
-      False -> False
-    }
-  }
-}
-
-@no_suspend
-fn push(rest: Rest, x: Int, y: Int, at: Int, start: Int, end: Int, p: Int) -> Rest {
-  case end <= start {
-    True -> rest
-    False -> push(More(field(x, end - 1), field(y, end - 1), at, p, rest), x, y, at, start, end - 1, p)
+fn push_from(rest: Rest, x: Int, y: Int, i: Int, p: Int) -> Rest {
+  case i {
+    0 -> rest
+    _ -> push_from(More(field(x, i), field(y, i), branch, p, rest), x, y, i - 1, p)
   }
 }
 
@@ -230,40 +197,24 @@ fn digest(h: Int, x: Int, at: Int, data: String, p: Int, rest: Rest) -> Int {
   }
 }
 
-// A node already holds the hashes of its keys.
+// An entry already holds the hash of its key. The order of a bucket is
+// private, so use only its hash and its size.
 @no_suspend
 fn digest_node(h: Int, x: Int) -> Int {
   let seen = mix(h, tag(x))
-  case tag(x) {
-    0 -> seen
-    1 -> digest_words(seen, x, 0, 3 + count(field(x, 0)))
-    // The order of a bucket is private, so use only its hash and its size.
-    _ -> repeat(seen, field(x, 0), length(x, 0))
-  }
+  case tag(x) { 2 -> repeat(seen, field(x, 0), length(x, 0)) _ -> seen }
 }
 
 @no_suspend
 fn digest_children(x: Int, data: String, p: Int, rest: Rest) -> Rest {
-  let second = skip(data, p + 1)
   case tag(x) {
     0 -> rest
-    1 -> {
-      let values = 3 + 2 * count(field(x, 0))
-      let nodes = values + count(field(x, 2))
-      rest
-      |> push(x, x, branch, nodes, nodes + count(field(x, 1)), p)
-      |> push(x, x, whole, values, nodes, second)
-    }
+    1 -> push(rest, field(x, 0), field(x, 0), p)
     _ -> case length(x, 0), byte(data, p, 0) {
-      1, 77 -> More(field(x, 2), 0, whole, second, rest)
+      1, 77 -> More(field(x, 2), 0, whole, skip(data, p + 1), rest)
       _, _ -> rest
     }
   }
-}
-
-@no_suspend
-fn digest_words(h: Int, x: Int, i: Int, end: Int) -> Int {
-  case i == end { True -> h False -> digest_words(mix(h, field(x, i)), x, i + 1, end) }
 }
 
 @no_suspend
