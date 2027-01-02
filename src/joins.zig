@@ -28,11 +28,11 @@ pub fn run(a: A, types: []const m.Type, f: *m.Function) !void {
         found = found or made[v];
     };
     if (!found) return;
-    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    // The callers work on one function at a time in an arena that keeps its
+    // pages. Mapping new ones here took longer than the pass.
+    var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    var versions = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer versions.deinit();
-    var pass = Pass{ .a = versions.allocator(), .tmp = scratch.allocator(), .types = types };
+    var pass = Pass{ .a = a, .tmp = scratch.allocator(), .types = types };
     try pass.values.appendSlice(pass.a, f.values);
     try pass.blocks.appendSlice(pass.a, f.blocks);
     var changed = try pass.retest();
@@ -51,9 +51,7 @@ pub fn run(a: A, types: []const m.Type, f: *m.Function) !void {
             pass.stale = false;
         } else break;
     }
-    if (!changed) return;
-    try pass.compact(f);
-    f.* = try ir.copy(a, f.*);
+    if (changed) try pass.compact(f);
 }
 
 pub const Pass = struct {
