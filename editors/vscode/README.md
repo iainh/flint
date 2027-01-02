@@ -27,7 +27,7 @@ By default the extension runs `flint lsp` from `PATH`. For `front --lsp`, set `f
 }
 ```
 
-On Windows, [bootstrap Flint](../../README.md#bootstrap-flint-on-windows) and use `flint` with `flint.serverPath` set to the full path to `compiler/build/flint.exe`, for example `C:/dev/flint/compiler/build/flint.exe`. Keep the checkout intact so the compiler finds its runtime and standard library.
+On Windows, [bootstrap Flint](../../USING_FLINT.md#bootstrap-flint-on-windows) and use `flint` with `flint.serverPath` set to the full path to `compiler/build/flint.exe`, for example `C:/dev/flint/compiler/build/flint.exe`. Keep the checkout intact so the compiler finds its runtime and standard library.
 
 Run **Flint: Restart Language Server** after changes. Clear or update the path when switching servers. Keep the archive's `src/` beside the executables for standard library navigation.
 

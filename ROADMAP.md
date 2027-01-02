@@ -8,7 +8,7 @@ Run each example from its directory under `examples/` on Linux x86-64 unless sta
 
 ## 0.1 · Calculate a receipt from standard input
 
-Build the [first compiler](DESIGN.md#13-compiler-architecture) with [Zig 0.17.1](README.md). The `receipt` project puts `main` and `calculate_tax` in separate modules. It reads a signed amount in cents, computes 13% tax with integer arithmetic and prints the tax and total. This gives us a real caller to reuse in 0.2.
+Build the [first compiler](DESIGN.md#13-compiler-architecture) with [Zig 0.17.1](USING_FLINT.md#run-the-receipt-calculator). The `receipt` project puts `main` and `calculate_tax` in separate modules. It reads a signed amount in cents, computes 13% tax with integer arithmetic and prints the tax and total. This gives us a real caller to reuse in 0.2.
 
 - [x] Read `flint.toml`, resolve imports and reject cycles. Implement `flint build`, `flint run` and `flint build --timings`. A clean build needs no resident process.
 - [x] Parse functions, calls, `let`, `case`, patterns and custom types. Require complete public signatures, including `main`. Infer local types and diagnose type errors and missing cases at their source locations. Check unused declarations too.
@@ -263,7 +263,7 @@ flint run
 ## 0.17.0 · Compile Flint programs in Flint
 
 - [x] Check types and contracts, specialize reachable functions and verify typed Core. [Compare with Zig](tests/bootstrap.py) on receipt arithmetic, rejected programs, generic data, closures, tasks and recursion.
-- [x] Lower ownership, emit LLVM and reuse Clang, the linker and the C runtime. [Build the compiler from its own source](README.md#compile-a-project-with-the-compiler-written-in-flint) without invoking Zig, then compile and run `receipt` and `batch` with the rebuilt compiler.
+- [x] Lower ownership, emit LLVM and reuse Clang, the linker and the C runtime. [Build the compiler from its own source](USING_FLINT.md#compile-a-project-with-the-compiler-written-in-flint) without invoking Zig, then compile and run `receipt` and `batch` with the rebuilt compiler.
 
 ## 0.17.1 · Stabilize the Flint compiler before benchmarking it
 
@@ -340,7 +340,7 @@ Open [receipt](examples/receipt), rename `calculate_tax` across both unsaved fil
 
 ## 0.19.5 · Verify editor integrations and tune latency
 
-- [x] Test the [receipt workflow](README.md#try-unsaved-changes) in [Neovim](README.md#neovim), [Helix](README.md#helix), [Zed](editors/zed) and [VS Code](editors/vscode). Supply setup instructions, `.fl` detection and snippets. Include a VS Code extension with a TextMate grammar and server restart command.
+- [x] Test the [receipt workflow](USING_FLINT.md#try-unsaved-changes) in [Neovim](USING_FLINT.md#neovim), [Helix](USING_FLINT.md#helix), [Zed](editors/zed) and [VS Code](editors/vscode). Supply setup instructions, `.fl` detection and snippets. Include a VS Code extension with a TextMate grammar and server restart command.
 - [x] Publish [end-to-end latency and peak memory](bench/editor.md) for receipt, the compiler, a large generated project and a project with C imports. Include incomplete syntax, multiple unsaved files and public signature changes. Expose checking costs and invalidation reasons on demand. Report startup separately from warm median and p95. Aim for warm p95 below 5 ms for hover and definition, 10 ms from edit to diagnostics, 20 ms for completion, 50 ms for references and 100 ms for rename.
 
 ## 0.19.6 · Reduce diagnostic latency

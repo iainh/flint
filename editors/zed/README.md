@@ -4,8 +4,8 @@ Install this directory as a development extension. It detects `.fl` files, highl
 
 ## Install
 
-1. Put [Flint](../../README.md#run-the-receipt-calculator), Git, the Tree-sitter CLI and Rust via `rustup` on your `PATH`. Zed needs network access to build the extension and fetch the WASI SDK. If you already have the SDK, set `WASI_SDK_PATH` to its root before starting Zed.
-2. On Windows, [bootstrap Flint](../../README.md#bootstrap-flint-on-windows) first. Run the following commands in Git Bash from the Flint repository root. On Linux, use your usual shell.
+1. Put [Flint](../../USING_FLINT.md#run-the-receipt-calculator), Git, the Tree-sitter CLI and Rust via `rustup` on your `PATH`. Zed needs network access to build the extension and fetch the WASI SDK. If you already have the SDK, set `WASI_SDK_PATH` to its root before starting Zed.
+2. On Windows, [bootstrap Flint](../../USING_FLINT.md#bootstrap-flint-on-windows) first. Run the following commands in Git Bash from the Flint repository root. On Linux, use your usual shell.
 
    ```sh
    rustup target add wasm32-wasip2
