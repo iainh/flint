@@ -345,7 +345,7 @@ pub const Session = struct {
             return;
         }
         const owned = if (cmd == .core) core else if (self.release) optimized: {
-            // borrow.run and ir.own copy every function that they return.
+            // borrow.run and ir.own copy all that they return.
             var opened = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer opened.deinit();
             var lent = std.heap.ArenaAllocator.init(std.heap.page_allocator);

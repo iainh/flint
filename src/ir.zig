@@ -392,7 +392,8 @@ const Check = struct {
                     }
                     if (std.mem.eql(u8, name, utf8_read)) {
                         if (c.p.stage != .owned or x.args.len != 1 or ty != m.boolean) return invalid;
-                        if (!std.mem.eql(u8, c.p.types[try c.use(x.args[0], false)].name, "flint/bytes.Bytes")) return invalid;
+                        const bytes = try c.use(x.args[0], false);
+                        if (bytes != m.string and !std.mem.eql(u8, c.p.types[bytes].name, "flint/bytes.Bytes")) return invalid;
                         return;
                     }
                     const array_length = std.mem.eql(u8, name, array_length_read);
@@ -647,6 +648,16 @@ pub fn copy(a: Allocator, f: m.Function) !m.Function {
     return out;
 }
 
+pub fn copyTypes(a: Allocator, types: []const m.Type) ![]m.Type {
+    const out = try a.dupe(m.Type, types);
+    for (out) |*t| {
+        const variants = try a.dupe([]const Ty, t.variants);
+        for (variants) |*fields| fields.* = try a.dupe(Ty, fields.*);
+        t.variants = variants;
+    }
+    return out;
+}
+
 // Remove the boxes that one function builds and takes apart.
 pub fn simplify(a: Allocator, types: []const m.Type, f: *m.Function) !void {
     try @import("joins.zig").run(a, types, f);
@@ -742,7 +753,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
         f.values = pass.types.items;
         f.* = try copy(a, f.*);
     }
-    const result = m.Program{ .types = p.types, .functions = functions, .stage = .owned };
+    const result = m.Program{ .types = try copyTypes(a, p.types), .functions = functions, .stage = .owned };
     try verify(a, result);
     for (functions) |f| for (@constCast(f.blocks)) |*b| {
         b.insts = try writeCuts(a, p, @constCast(b.insts));
@@ -773,7 +784,7 @@ fn writeCuts(a: Allocator, p: m.Program, insts: []m.Inst) ![]m.Inst {
     return insts[0..n];
 }
 
-fn isForeign(p: m.Program, target: m.Target, name: m.Str) bool {
+pub fn isForeign(p: m.Program, target: m.Target, name: m.Str) bool {
     const t = if (target == .function) forwardingTarget(p.functions[target.function]) orelse return false else target;
     return t == .foreign and std.mem.eql(u8, t.foreign, name);
 }

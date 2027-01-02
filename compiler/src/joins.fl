@@ -408,7 +408,32 @@ fn split(state: State, at, out: core.Ty, x: core.Expr, arms: List(core.Arm)) -> 
   }
 }
 
+// A String and its Bytes share one box (rt.h), so the conversion only gives
+// it another type. Name the box once, and live.fl sees that the reads of both
+// need a single owner. GHC keeps such a cast out of the way of its optimizer
+// too: Breitner et al., Safe Zero-cost Coercions, doi:10.1145/2628136.2628141.
+fn cast(e: core.Expr) -> Result(String, Nil) {
+  case e {
+    core.Expr(_, _, core.Direct("flint/bytes.from_string", [core.Expr(_, _, core.Local(n))]))
+    | core.Expr(_, _, core.Direct("flint/bytes.text", [core.Expr(_, _, core.Local(n))])) -> Ok(n)
+    _ -> Error(Nil)
+  }
+}
+
 fn block(state: State, e: core.Expr, steps: List(core.Step)) -> #(State, core.Expr) {
+  case e {
+    core.Expr(_, _, core.Let(n, value, body)) if n != "_" && n != "guard$" -> case cast(value) {
+      Ok(from) -> {
+        let State(id, functions, self) = state
+        block(State(id + 1, functions, self), rename(body, dict.insert(dict.new(), n, from), "$" <> int.to_string(id)), steps)
+      }
+      Error(_) -> bind(state, e, steps)
+    }
+    _ -> bind(state, e, steps)
+  }
+}
+
+fn bind(state: State, e: core.Expr, steps: List(core.Step)) -> #(State, core.Expr) {
   case e {
     core.Expr(at, _, core.Let(n, value, body)) -> {
       let #(next, x) = expr(state, value)
@@ -450,9 +475,10 @@ fn expr(state: State, e: core.Expr) -> #(State, core.Expr) {
       let #(State(_, functions, _) as next, xs) = list.map_fold(args, state, expr)
       // A named constant is a function without parameters. Use its value.
       let constant = case xs { [] -> dict.get(functions, n) _ -> Error(Nil) }
-      done(next, case constant {
-        Ok(core.Fun(_, [], _, core.Expr(_, _, core.Text(_) as value))) | Ok(core.Fun(_, [], _, core.Expr(_, _, core.Number(_) as value))) -> value
-        _ -> result.unwrap(call(functions, n, xs), core.Direct(n, xs))
+      done(next, case constant, cast(core.Expr(at, t, core.Direct(n, xs))) {
+        Ok(core.Fun(_, [], _, core.Expr(_, _, core.Text(_) as value))), _ | Ok(core.Fun(_, [], _, core.Expr(_, _, core.Number(_) as value))), _ -> value
+        _, Ok(from) -> core.Local(from)
+        _, _ -> result.unwrap(call(functions, n, xs), core.Direct(n, xs))
       })
     }
     core.Make(tag, args) -> {

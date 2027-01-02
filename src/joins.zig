@@ -526,14 +526,7 @@ pub const Pass = struct {
                 try values.append(a, f.values[v]);
                 inst.out = names[v];
             }
-            switch (b.term) {
-                .ret => |v| b.term.ret = names[v],
-                .branch => |x| b.term.branch.cond = names[x.cond],
-                else => {},
-            }
-            for (edges(&b.term)) |maybe| if (maybe) |e| {
-                e.args = try renamed(a, names, e.args);
-            };
+            try renameTerm(a, names, &b.term);
         }
         f.values = values.items;
     }
@@ -890,7 +883,7 @@ fn renamed(a: A, names: []const V, args: []const V) ![]const V {
 }
 
 const Op = @FieldType(m.Inst, "op");
-fn rename(a: A, names: []const V, op: Op) !Op {
+pub fn rename(a: A, names: []const V, op: Op) !Op {
     var out = op;
     switch (out) {
         .constant, .literal => {},
@@ -903,4 +896,15 @@ fn rename(a: A, names: []const V, op: Op) !Op {
         inline .call, .make => |*x| x.args = try renamed(a, names, x.args),
     }
     return out;
+}
+
+pub fn renameTerm(a: A, names: []const V, t: *m.Term) !void {
+    switch (t.*) {
+        .ret => |*v| v.* = names[v.*],
+        .branch => |*x| x.cond = names[x.cond],
+        else => {},
+    }
+    for (Pass.edges(t)) |maybe| if (maybe) |e| {
+        e.args = try renamed(a, names, e.args);
+    };
 }
