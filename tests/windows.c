@@ -1,7 +1,7 @@
 // Windows-only checks for the Win32 runtime layer: UTF-8 startup, binary
 // stdio, non-blocking stdin, fs_win.c and process_win.c.
 // clang --target=x86_64-pc-windows-msvc -Isrc tests/windows.c src/runtime.c src/bytes.c \
-//   src/string.c src/bit_array.c src/fs_win.c src/process_win.c -lbcrypt -lshell32 -o test-windows.exe
+//   src/bit_array.c src/fs_win.c src/process_win.c -lbcrypt -lshell32 -o test-windows.exe
 // The test defines fl_entry, so the runtime's own main starts it exactly as
 // it starts a Flint program. It reruns itself to act as a child process.
 #include "rt.h"
@@ -249,7 +249,7 @@ static void check_fs(void) {
     take(fl_fs_remove(file), 1);
     for (int i = 0; i <= 12; i++) {
         take(fl_fs_remove(fl_copy(deep)), 1);
-        deep = fl_string_drop_end(deep, 27);
+        deep = fl_string_cut(deep, 0, fl_length(deep) - 27 * (i < 12));
     }
     fl_drop(deep);
 

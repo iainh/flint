@@ -65,7 +65,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         binary = Path(tmp) / 'stdlib'
         command = ['cc', '-std=c11', '-O3', '-DFLINT_NO_MAIN', '-Isrc', 'bench/stdlib.c',
-                   'src/runtime.c', 'src/bytes.c', 'src/string.c', '-Wl,--wrap=malloc',
+                   'src/runtime.c', 'src/bytes.c', '-Wl,--wrap=malloc',
                    '-Wl,--wrap=calloc', '-Wl,--wrap=realloc', '-o', str(binary)]
         print(*command, file=sys.stderr)
         subprocess.run(command, cwd=ROOT, check=True)

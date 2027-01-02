@@ -15,6 +15,7 @@ const dict_read = "fl_dict_get_borrow";
 const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
 const byte_scans = .{ "fl_bytes_skip_ascii_word", "fl_bytes_skip_ascii_line", "fl_bytes_skip_spaces" };
+const text_reads = .{ "fl_string_cut", "fl_string_find_from" };
 const length_read = "fl_length";
 const array_length_read = "fl_array_length_borrow";
 const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar" };
@@ -24,6 +25,7 @@ fn observes(target: m.Target) bool {
     for ([_]m.Str{ eq_read, dict_read, prefix_read, byte_read, length_read, array_length_read }) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return true;
     }
+    inline for (text_reads) |name| if (std.mem.eql(u8, target.foreign, name ++ "_borrow")) return true;
     return scans(target.foreign);
 }
 
@@ -43,7 +45,7 @@ pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (target == .foreign and std.mem.eql(u8, target.foreign, dict_read)) return dict_read;
     if (target == .builtin and target.builtin == .str_eq) return eq_read;
     if (target == .foreign and std.mem.eql(u8, target.foreign, "fl_string_starts_with")) return prefix_read;
-    if (target == .foreign) inline for (array_reads) |name| {
+    if (target == .foreign) inline for (array_reads ++ text_reads) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return name ++ "_borrow";
     };
     if (target != .function) return null;
@@ -57,7 +59,7 @@ pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (std.mem.eql(u8, name, "fl_string_byte_length") or std.mem.eql(u8, name, "fl_bytes_length")) return length_read;
     if (std.mem.eql(u8, name, "fl_array_length")) return array_length_read;
     if (std.mem.eql(u8, name, "fl_bytes_get_or")) return byte_read;
-    inline for (byte_scans) |scan| if (std.mem.eql(u8, name, scan)) return scan ++ "_borrow";
+    inline for (byte_scans ++ text_reads) |scan| if (std.mem.eql(u8, name, scan)) return scan ++ "_borrow";
     return null;
 }
 
@@ -428,6 +430,16 @@ const Check = struct {
                         try c.expect(x.args[1], if (suffix) m.int else m.string, true);
                         return;
                     }
+                    inline for (text_reads, 0..) |read, kind| {
+                        const borrowed = std.mem.eql(u8, name, read ++ "_borrow");
+                        if (borrowed or std.mem.eql(u8, name, read)) {
+                            if ((borrowed and c.p.stage != .owned) or x.args.len != 3 or ty != (if (kind == 0) m.string else m.int)) return invalid;
+                            try c.expect(x.args[0], m.string, !borrowed);
+                            try c.expect(x.args[1], if (kind == 0) m.int else m.string, kind == 1 and !borrowed);
+                            try c.expect(x.args[2], m.int, false);
+                            return;
+                        }
+                    }
                     const slice = std.mem.eql(u8, name, "fl_bytes_slice_utf8_or_empty");
                     const scan = scans(name);
                     if (slice or scan or std.mem.eql(u8, name, byte_read)) {
@@ -697,7 +709,38 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
     }
     const result = m.Program{ .types = p.types, .functions = functions, .stage = .owned };
     try verify(a, result);
+    for (functions) |f| for (@constCast(f.blocks)) |*b| {
+        b.insts = try writeCuts(a, p, @constCast(b.insts));
+    };
     return result;
+}
+
+// Write a piece of a string without allocating the piece: a small case of
+// deforestation (Wadler, doi:10.1016/0304-3975(90)90147-A). Only releases
+// come between the two calls, so the write can move up to the cut.
+fn writeCuts(a: Allocator, p: m.Program, insts: []m.Inst) ![]m.Inst {
+    var n: usize = 0;
+    var cut: ?usize = null;
+    for (insts) |inst| {
+        if (inst.op == .call) {
+            const call = inst.op.call;
+            if (cut) |i| if (isForeign(p, call.target, "fl_writer_write") and call.args[1] == insts[i].out.?) {
+                const args = try std.mem.concat(a, V, &.{ call.args[0..1], insts[i].op.call.args });
+                insts[i] = .{ .loc = inst.loc, .out = inst.out, .op = .{ .call = .{ .target = .{ .foreign = "fl_writer_cut" }, .args = args } } };
+                cut = null;
+                continue;
+            };
+            cut = if (isForeign(p, call.target, "fl_string_cut_borrow")) n else null;
+        } else if (inst.op != .drop) cut = null;
+        insts[n] = inst;
+        n += 1;
+    }
+    return insts[0..n];
+}
+
+fn isForeign(p: m.Program, target: m.Target, name: m.Str) bool {
+    const t = if (target == .function) forwardingTarget(p.functions[target.function]) orelse return false else target;
+    return t == .foreign and std.mem.eql(u8, t.foreign, name);
 }
 
 // LLVM can omit a projection's retain and all matching releases together.

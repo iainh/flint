@@ -57,7 +57,8 @@ def parse_doc_file(path):
                 continue
             s = rest
         m = DECL_RE.match(s)
-        if m:
+        # The library's own modules share @internal declarations.
+        if m and not (raw.strip().startswith('@internal') or lines[lineno - 2].startswith('@internal')):
             kind, name = m.group(1), m.group(2)
             rel = f'{path.relative_to(ROOT)}:{lineno}'
             if not doc_lines:

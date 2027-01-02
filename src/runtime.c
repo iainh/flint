@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "rt.h"
 #include <errno.h>
 #include <inttypes.h>
@@ -650,15 +650,11 @@ static size_t writer_capacity(size_t len) {
 
 Word fl_writer_new(void) { return (Word)new_string(0); }
 
-Word fl_writer_write(Word buffer, Word text) {
+static Word writer_append(Word buffer, const char *bytes, size_t len) {
     String *w = (String *)buffer;
-    String *s = (String *)text;
-    if (!s->len) {
-        fl_drop(text);
-        return buffer;
-    }
-    if (s->len > INT64_MAX - w->len) fl_trap("writer", 0, 0, "output too large");
-    size_t end = w->len + s->len;
+    if (!len) return buffer;
+    if (len > INT64_MAX - w->len) fl_trap("writer", 0, 0, "output too large");
+    size_t end = w->len + len;
     if (atomic_load_explicit(&w->header.refs, memory_order_acquire) != 1) {
         String *next = allocate(sizeof(String) + writer_capacity(end) + 1, 0);
         next->len = w->len;
@@ -670,10 +666,21 @@ Word fl_writer_write(Word buffer, Word text) {
         if (!w) fl_trap("writer", 0, 0, "out of memory");
         w->header.size_log2 = size_log2(sizeof(String) + writer_capacity(end) + 1);
     }
-    memcpy(w->bytes + w->len, s->bytes, s->len + 1);
+    memcpy(w->bytes + w->len, bytes, len);
+    w->bytes[end] = 0;
     w->len = end;
-    fl_drop(text);
     return (Word)w;
+}
+
+Word fl_writer_write(Word buffer, Word text) {
+    buffer = writer_append(buffer, fl_bytes(text), fl_length(text));
+    fl_drop(text);
+    return buffer;
+}
+
+// Both compilers call this to write the result of fl_string_cut.
+Word fl_writer_cut(Word buffer, Word text, Word start, Word length) {
+    return writer_append(buffer, fl_bytes(text) + start, length);
 }
 
 Word fl_writer_finish(Word buffer) {
@@ -740,6 +747,60 @@ Word fl_suffix(Word text, Word n) {
     Word tail = fl_literal(fl_bytes(text) + n, fl_length(text) - n);
     fl_drop(text);
     return tail;
+}
+
+// flint/string computes ranges that are in bounds and valid UTF-8.
+Word fl_string_cut_borrow(Word text, Word start, Word length) {
+    return fl_literal(fl_bytes(text) + start, length);
+}
+
+Word fl_string_cut(Word text, Word start, Word length) {
+    Word part = fl_string_cut_borrow(text, start, length);
+    fl_drop(text);
+    return part;
+}
+
+#ifdef _WIN32
+// The Microsoft C runtime has no memmem. Scan with memchr for each first
+// byte; an empty needle matches at the start, as in glibc and musl.
+static void *memmem(const void *haystack, size_t len, const void *needle, size_t n) {
+    const char *s = haystack, *end = s + len;
+    if (!n) return (void *)s;
+    while (n <= (size_t)(end - s) && (s = memchr(s, *(const char *)needle, (size_t)(end - s) - n + 1))) {
+        if (!memcmp(s, needle, n)) return (void *)s;
+        s++;
+    }
+    return NULL;
+}
+#endif
+
+Word fl_string_find_from_borrow(Word text, Word needle, Word start) {
+    const char *bytes = fl_bytes(text);
+    const char *hit = memmem(bytes + start, fl_length(text) - start, fl_bytes(needle), fl_length(needle));
+    return hit ? hit - bytes : -1;
+}
+
+Word fl_string_find_from(Word text, Word needle, Word start) {
+    Word at = fl_string_find_from_borrow(text, needle, start);
+    fl_drop(text);
+    fl_drop(needle);
+    return at;
+}
+
+// UTF-8 preserves scalar order. Compare explicit lengths so embedded NULs do
+// not terminate the comparison.
+Word fl_string_less_than(Word a, Word b) {
+    Word n = fl_length(a), m = fl_length(b);
+    int cmp = memcmp(fl_bytes(a), fl_bytes(b), n < m ? n : m);
+    fl_drop(a);
+    fl_drop(b);
+    return cmp < 0 || (!cmp && n < m);
+}
+
+Word fl_string_byte_length(Word text) {
+    Word len = fl_length(text);
+    fl_drop(text);
+    return len;
 }
 
 Word fl_str_eq_borrow(Word a, Word b) {

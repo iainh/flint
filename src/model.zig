@@ -33,7 +33,7 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 }
 
 // Only io has no source module. Keep this list in sync with library.fl.
-pub const embedded_modules = .{ "actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "supervisor", "task", "uri", "writer" };
+pub const embedded_modules = .{ "actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "supervisor", "task", "unicode", "uri", "writer" };
 
 pub fn actorPrimitive(path: Str, name: Str) bool {
     return std.mem.eql(u8, path, "<flint/actor>") and (nativePrimitive(name) or std.mem.eql(u8, name, "actor_launch") or std.mem.eql(u8, name, "actor_offer") or
@@ -54,10 +54,10 @@ pub fn nativePrimitive(name: Str) bool {
 
 // Only compiler-provided files can declare these word-ABI entry points.
 // A project's src/bytes.fl must never acquire the runtime's privileges.
-pub const runtime_modules = .{ "bit_array", "bytes", "string", "fs", "process" };
+pub const runtime_modules = .{ "bit_array", "bytes", "fs", "process" };
 pub const bit_prefix = "bits$.";
 pub fn runtimeModule(path: Str) ?Str {
-    inline for (runtime_modules ++ .{ "args", "float", "int", "writer" }) |name| {
+    inline for (runtime_modules ++ .{ "args", "float", "int", "string", "writer" }) |name| {
         if (std.mem.eql(u8, path, "<flint/" ++ name ++ ">")) return name;
     }
     return null;

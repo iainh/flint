@@ -1,0 +1,30 @@
+import flint/args
+import flint/int
+import flint/io
+import flint/list
+import flint/string
+fn times(n: Int, f: fn() -> Int, acc: Int) -> Int { case n { 0 -> acc _ -> times(n - 1, f, acc + f()) } }
+fn size(s: String) -> Int { string.byte_length(s) }
+@native_only
+pub fn main() {
+  let assert Ok([what, kind, n]) = args.all()
+  let assert Ok(k) = int.parse(n)
+  let s = case kind { "ascii" -> "The quick brown Fox jumps over the lazy Dog, 42 times. " "mixed" -> "Straße ÉCOLE 東京 привет МИР e\u{301}clair 👩🏽‍💻 naïve. " _ -> "aB c" }
+  let s = case kind { "short" -> s _ -> string.repeat(s, 20) }
+  let padded = "  \t" <> s <> " \r\n"
+  io.println_int(case what {
+    "length" -> times(k, fn() { string.length(s) }, 0)
+    "upper" -> times(k, fn() { size(string.uppercase(s)) }, 0)
+    "lower" -> times(k, fn() { size(string.lowercase(s)) }, 0)
+    "reverse" -> times(k, fn() { size(string.reverse(s)) }, 0)
+    "graphemes" -> times(k, fn() { list.length(string.to_graphemes(s)) }, 0)
+    "split" -> times(k, fn() { list.length(string.split(s, " ")) }, 0)
+    "trim" -> times(k, fn() { size(string.trim(padded)) }, 0)
+    "slice" -> times(k, fn() { size(string.slice(s, 2, 3)) }, 0)
+    "drop_end" -> times(k, fn() { size(string.drop_end(s, 3)) }, 0)
+    "find" -> times(k, fn() { case string.find(s, "zz") { Ok(i) -> i Error(_) -> 1 } }, 0)
+    "ends" -> times(k, fn() { case string.ends_with(s, "s. ") { True -> 1 False -> 0 } }, 0)
+    "byte_slice" -> times(k, fn() { case string.byte_slice(s, 1, 2) { Ok(t) -> size(t) Error(_) -> 1 } }, 0)
+    _ -> 0
+  })
+}

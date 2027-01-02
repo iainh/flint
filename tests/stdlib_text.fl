@@ -36,6 +36,32 @@ pub fn main() {
   assert string.replace(in: "aba", each: "a", with: "π") == "πbπ"
   assert string.inspect(#(True, [1, 2], "a\n")) == "#(True, [1, 2], \"a\\n\")"
   assert list.map([1, 2], string.inspect) == ["1", "2"]
+  // RFC 3629 §4: a slice must start and end between characters.
+  let mixed = "é\u{0}🍁z"
+  assert list.map([#(2, 5), #(8, 0), #(0, 8)], fn(r) { string.byte_slice(mixed, r.0, r.1) }) == [Ok("\u{0}🍁"), Ok(""), Ok(mixed)]
+  assert list.all([#(1, 1), #(3, 3), #(4, 0), #(-1, 1), #(0, -1), #(9, 0), #(7, 9223372036854775807)],
+    fn(r) { string.byte_slice(mixed, r.0, r.1) == Error(Nil) })
+  let clusters = accent <> family <> "🇨🇦\r\n"
+  assert list.map([-9223372036854775808, 0, 2, 4, 9223372036854775807], fn(n) { string.drop_start(clusters, n) })
+    == [clusters, clusters, "🇨🇦\r\n", "", ""]
+  assert list.map([-9223372036854775808, 0, 2, 4, 9223372036854775807], fn(n) { string.drop_end(clusters, n) })
+    == [clusters, clusters, accent <> family, "", ""]
+  assert string.reverse(clusters) == "\r\n🇨🇦" <> family <> accent
+  assert string.reverse(mixed) == "z🍁\u{0}é" && string.reverse("") == ""
+  // UAX #29: an odd regional indicator, a Hangul syllable, an Indic conjunct
+  // and a control character that a mark can't join.
+  assert string.to_graphemes("🇨🇦🇺") == ["🇨🇦", "🇺"]
+  assert string.to_graphemes("각\u{1100}\u{1161}\u{11A8}") == ["각", "\u{1100}\u{1161}\u{11A8}"]
+  assert string.to_graphemes("क्षक") == ["क्ष", "क"]
+  assert string.to_graphemes("\n\u{301}a") == ["\n", "\u{301}", "a"]
+  assert string.trim_end("\u{3000}\u{85}\t\r\n") == "" && string.trim_end("x\u{200B}") == "x\u{200B}"
+  assert string.trim_end(" é\u{0}🍁\u{A0}\u{200A} ") == " é\u{0}🍁"
+  assert string.ends_with(mixed, "🍁z") && !string.ends_with(mixed, "é") && !string.ends_with("a", "ba") && string.ends_with("", "")
+  assert string.find("ababa", "ba") == Ok(1) && string.find("", "") == Ok(0) && string.find(mixed, "\u{0}z") == Error(Nil)
+  assert string.split("éxéé", "é") == ["", "x", "", ""] && string.split("aaa", "aa") == ["", "a"]
+  assert string.split("", "") == [] && string.split("", ",") == [""]
+  assert list.length(string.split(string.repeat(",", 100000), ",")) == 100001
+  assert string.lowercase("Σ ΑΣ. Σ'Α ΑΣ'") == "σ ας. σ'α ας'" && string.uppercase("ŉﬃ ǆ") == "ʼNFFI Ǆ"
   io.print_error("one")
   io.println_error("two")
 }

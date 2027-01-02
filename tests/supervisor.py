@@ -114,7 +114,7 @@ class Supervisor(unittest.TestCase):
                                  '-lbcrypt', '-lshell32', '-lws2_32'] if os.name == 'nt' else ['-pthread', '-lm'])
                     subprocess.run([
                         'clang', '-std=c17', '-O1', '-Isrc', obj, 'tests/supervisor_refusal.c',
-                        'src/bytes.c', 'src/string.c', 'src/bit_array.c', 
+                        'src/bytes.c', 'src/bit_array.c', 
                         f'src/fs_{platform}.c', f'src/process_{platform}.c',
                         'compiler/support.c', 'src/runtime.c', 'src/pool.c', 'src/task_map.c',
                         'src/task_scope.c', 'src/native_owner.c', 'src/supervisor.c', 'src/channel.c',

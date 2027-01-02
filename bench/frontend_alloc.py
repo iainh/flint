@@ -68,7 +68,7 @@ def main():
         # wrapper when both the object and runtime predate that operation.
         command = ['gcc', '-std=c11', '-O3', '-pthread', '-Isrc', 'bench/frontend_alloc.c',
                    '-ffunction-sections', '-Wl,--gc-sections',
-                   args.object.resolve(), 'src/runtime.c', 'src/bytes.c', 'src/string.c', 'src/fs_posix.c',
+                   args.object.resolve(), 'src/runtime.c', 'src/bytes.c', 'src/fs_posix.c',
                    'src/bit_array.c', 'src/process_posix.c',
                    'src/pool.c', 'src/task_map.c', 'src/task_scope.c', 'src/actor.c', 'src/native_owner.c', 'src/channel.c',
                    'src/reactor.c', 'src/timer_service.c', 'src/task_race.c', 'src/blocking_pool.c',

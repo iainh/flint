@@ -316,23 +316,15 @@ fn numeric(op: String, xs: List(Value)) -> Result(Value, Failure) {
 fn strings(op: String, xs: List(Value)) -> Result(Value, Failure) {
   case op, xs {
     "append", [S(a), S(b)] -> Ok(S(a <> b))
-    "length", [S(s)] -> Ok(I(string.length(s)))
+    "cut", [S(s), I(i), I(n)] -> Ok(S(result.unwrap(string.byte_slice(s, i, n), "")))
+    "find_from", [S(s), S(needle), I(i)] -> {
+      let rest = result.unwrap(string.byte_slice(s, i, string.byte_length(s) - i), "")
+      Ok(I(case string.find(rest, needle) { Ok(n) -> i + n Error(_) -> -1 }))
+    }
     "byte_length", [S(s)] -> Ok(I(string.byte_length(s)))
     "hash", [S(s)] -> Ok(I(string.hash(s)))
-    "reverse", [S(s)] -> Ok(S(string.reverse(s)))
-    "uppercase", [S(s)] -> Ok(S(string.uppercase(s)))
-    "lowercase", [S(s)] -> Ok(S(string.lowercase(s)))
-    "trim_start", [S(s)] -> Ok(S(string.trim_start(s)))
-    "trim_end", [S(s)] -> Ok(S(string.trim_end(s)))
-    "drop_start", [S(s), I(n)] -> Ok(S(string.drop_start(s, n)))
-    "drop_end", [S(s), I(n)] -> Ok(S(string.drop_end(s, n)))
-    "slice", [S(s), I(i), I(n)] -> Ok(S(string.slice(s, i, n)))
-    "byte_slice", [S(s), I(i), I(n)] -> Ok(wrapped(string.byte_slice(s, i, n), S))
     "less_than", [S(a), S(b)] -> Ok(boolean(string.compare(a, b) == order.Lt))
     "starts_with", [S(a), S(b)] -> Ok(boolean(string.starts_with(a, b)))
-    "ends_with", [S(a), S(b)] -> Ok(boolean(string.ends_with(a, b)))
-    "find", [S(a), S(b)] -> Ok(wrapped(string.find(a, b), I))
-    "split", [S(a), S(b)] -> Ok(pack(list.map(string.split(a, b), S), Box(0, [])))
     _, _ -> Error(Unsupported)
   }
 }

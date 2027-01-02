@@ -25,7 +25,7 @@
 
 ### Keep portable C shared and isolate OS calls behind thin files
 
-Six C runtime files are already portable C17 with no OS headers: [bit_array.c](../src/bit_array.c), [string.c](../src/string.c), [task_map.c](../src/task_map.c), [task_scope.c](../src/task_scope.c), [tiles.c](../examples/tiles/c/tiles.c) and [support.c](../compiler/support.c). Port the remaining runtime modules cleanly without scattering `#ifdef _WIN32` across POSIX code:
+Five C runtime files are already portable C17 with no OS headers: [bit_array.c](../src/bit_array.c), [task_map.c](../src/task_map.c), [task_scope.c](../src/task_scope.c), [tiles.c](../examples/tiles/c/tiles.c) and [support.c](../compiler/support.c). Port the remaining runtime modules cleanly without scattering `#ifdef _WIN32` across POSIX code:
 
 | Runtime unit | Linux dependency today | Windows implementation |
 | --- | --- | --- |
@@ -58,7 +58,7 @@ On Linux, run `front --llvm` in `compiler/` to produce `front.ll`. On Windows 10
 ```powershell
 # 1. Precompile the host runtime object (replaces compiler/build-runtime.sh on Windows)
 clang --target=x86_64-pc-windows-msvc -O2 -ffunction-sections -fdata-sections -Isrc -c `
-  compiler/support.c src/runtime.c src/bytes.c src/bit_array.c src/string.c `
+  compiler/support.c src/runtime.c src/bytes.c src/bit_array.c `
   src/fs_win.c src/process_win.c src/pool.c src/task_map.c src/task_scope.c
 llvm-lib /out:build/front-runtime.lib *.obj
 

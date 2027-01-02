@@ -16,10 +16,18 @@
 //// ```
 
 import flint/bit_array
+import flint/bytes
 import flint/list
 import flint/option
 import flint/order
+import flint/unicode
 import flint/writer
+
+// Copies bytes that the caller knows to be in range and valid UTF-8.
+@no_suspend fn cut(text: String, start: Int, length: Int) -> String {}
+
+// The byte offset of needle at or after start, or -1.
+@no_suspend fn find_from(text: String, needle: String, start: Int) -> Int {}
 
 /// Appends `second` to the end of `first`. Equivalent to `first <> second`.
 ///
@@ -91,7 +99,23 @@ import flint/writer
 /// assert string.drop_start(from: "abc", up_to: 10) == ""
 /// ```
 @no_suspend
-pub fn drop_start(from text: String, up_to count: Int) -> String {}
+pub fn drop_start(from text: String, up_to count: Int) -> String {
+  case count > 0 {
+    False -> text
+    True -> {
+      let start = skip(bytes.from_string(text), 0, count)
+      cut(text, start, byte_length(text) - start)
+    }
+  }
+}
+
+// The offset after count more graphemes, or the end.
+@no_suspend fn skip(data: bytes.Bytes, i: Int, count: Int) -> Int {
+  case count > 0 && i < bytes.length(data) {
+    True -> skip(data, unicode.grapheme_end(data, i), count - 1)
+    False -> i
+  }
+}
 
 /// Drops up to `count` extended grapheme clusters from the end of `text`.
 ///
@@ -104,7 +128,23 @@ pub fn drop_start(from text: String, up_to count: Int) -> String {}
 /// assert string.drop_end(from: "abc", up_to: -1) == "abc"
 /// ```
 @no_suspend
-pub fn drop_end(from text: String, up_to count: Int) -> String {}
+pub fn drop_end(from text: String, up_to count: Int) -> String {
+  case count > 0 {
+    False -> text
+    True -> {
+      let data = bytes.from_string(text)
+      cut(text, 0, trail(data, skip(data, 0, count), 0))
+    }
+  }
+}
+
+// Keep end as many graphemes behind i as it starts, until i reaches the end.
+@no_suspend fn trail(data: bytes.Bytes, i: Int, end: Int) -> Int {
+  case i < bytes.length(data) {
+    True -> trail(data, unicode.grapheme_end(data, i), unicode.grapheme_end(data, end))
+    False -> end
+  }
+}
 
 /// Reverses `text` by extended grapheme clusters, keeping combining marks
 /// attached to their base characters.
@@ -115,7 +155,53 @@ pub fn drop_end(from text: String, up_to count: Int) -> String {}
 /// assert string.reverse("café") == "éfac"
 /// ```
 @no_suspend
-pub fn reverse(text: String) -> String {}
+pub fn reverse(text: String) -> String { reverse_before(text, bytes.from_string(text), byte_length(text), writer.new()) }
+
+// UAX #29 finds clusters from left to right. Two printable ASCII characters
+// never join, so only the text since the last such pair needs that.
+@no_suspend fn reverse_before(text: String, data: bytes.Bytes, end: Int, out: writer.Writer) -> String {
+  case end {
+    0 -> writer.finish(out)
+    _ -> {
+      let start = split_start(data, end - 1)
+      reverse_before(text, data, start, case end - start {
+        1 -> writer.write(out, cut(text, start, 1))
+        _ -> write_clusters(text, cluster_starts(data, start, end, []), end, out)
+      })
+    }
+  }
+}
+
+@no_suspend fn cluster_starts(data: bytes.Bytes, i: Int, end: Int, acc: List(Int)) -> List(Int) {
+  case i < end { True -> cluster_starts(data, unicode.grapheme_end(data, i), end, [i, ..acc]) False -> acc }
+}
+
+@no_suspend fn write_clusters(text: String, starts: List(Int), end: Int, out: writer.Writer) -> writer.Writer {
+  case starts {
+    [] -> out
+    [start, ..rest] -> write_clusters(text, rest, start, writer.write(out, cut(text, start, end - start)))
+  }
+}
+
+// The last place up to i where a cluster must start.
+@no_suspend fn split_start(data: bytes.Bytes, i: Int) -> Int {
+  case i == 0 || printable(bytes.get_or(data, i, 0)) && printable(bytes.get_or(data, i - 1, 0)) {
+    True -> i
+    False -> split_start(data, i - 1)
+  }
+}
+
+@no_suspend fn printable(c: Int) -> Bool { c >= 32 && c < 127 }
+
+@no_suspend fn reversed_graphemes(text: String, data: bytes.Bytes, i: Int, acc: List(String)) -> List(String) {
+  case i < bytes.length(data) {
+    False -> acc
+    True -> {
+      let end = unicode.grapheme_end(data, i)
+      reversed_graphemes(text, data, end, [cut(text, i, end - i), ..acc])
+    }
+  }
+}
 
 /// Returns the length of `text` in UTF-8 bytes.
 ///
@@ -141,7 +227,21 @@ pub fn byte_length(text: String) -> Int {}
 /// assert string.byte_slice(from: "é", at_index: 0, length: 1) == Error(Nil)
 /// ```
 @no_suspend
-pub fn byte_slice(from text: String, at_index start: Int, length length: Int) -> Result(String, Nil) {}
+pub fn byte_slice(from text: String, at_index start: Int, length length: Int) -> Result(String, Nil) {
+  let data = bytes.from_string(text)
+  let size = bytes.length(data)
+  case start >= 0 && start <= size && length >= 0 && length <= size - start
+    && boundary(data, start) && boundary(data, start + length) {
+    True -> Ok(cut(text, start, length))
+    False -> Error(Nil)
+  }
+}
+
+// RFC 3629 §4: only continuation bytes have the form 10xxxxxx.
+@no_suspend fn boundary(data: bytes.Bytes, i: Int) -> Bool {
+  let c = bytes.get_or(data, i, 0)
+  c < 128 || c >= 192
+}
 
 /// Returns the length of `text` in UTF-8 bytes. Alias for `byte_length`.
 ///
@@ -172,7 +272,14 @@ pub fn byte_slice(from text: String, at_index start: Int, length length: Int) ->
 /// assert string.length("café") == 4
 /// assert string.length("") == 0
 /// ```
-@no_suspend pub fn length(text: String) -> Int {}
+@no_suspend pub fn length(text: String) -> Int { count_graphemes(bytes.from_string(text), 0, 0) }
+
+@no_suspend fn count_graphemes(data: bytes.Bytes, i: Int, n: Int) -> Int {
+  case i < bytes.length(data) {
+    True -> count_graphemes(data, unicode.grapheme_end(data, i), n + 1)
+    False -> n
+  }
+}
 
 /// Extracts up to `count` extended grapheme clusters from `text` starting at
 /// grapheme index `start`.
@@ -187,7 +294,17 @@ pub fn byte_slice(from text: String, at_index start: Int, length length: Int) ->
 /// assert string.slice(from: "café", at_index: 1, length: 3) == "afé"
 /// assert string.slice(from: "café", at_index: -1, length: 1) == "é"
 /// ```
-@no_suspend pub fn slice(from text: String, at_index start: Int, length count: Int) -> String {}
+@no_suspend pub fn slice(from text: String, at_index start: Int, length count: Int) -> String {
+  let data = bytes.from_string(text)
+  let first = case start < 0 { True -> start + length(text) False -> start }
+  case first < 0 || count <= 0 {
+    True -> ""
+    False -> {
+      let from = skip(data, 0, first)
+      cut(text, from, skip(data, from, count) - from)
+    }
+  }
+}
 
 /// Returns `True` when `text` is `""`.
 ///
@@ -206,7 +323,38 @@ pub fn byte_slice(from text: String, at_index start: Int, length length: Int) ->
 ///
 /// assert string.lowercase("Flint É") == "flint é"
 /// ```
-@no_suspend pub fn lowercase(text: String) -> String {}
+@no_suspend pub fn lowercase(text: String) -> String { change_case(text, bytes.from_string(text), 0, 0, False, writer.new()) }
+
+// Everything before start is in out. From there to i nothing changes, so
+// copy it all at once.
+@no_suspend fn change_case(text: String, data: bytes.Bytes, start: Int, i: Int, upper: Bool, out: writer.Writer) -> String {
+  case i < bytes.length(data) {
+    False -> case start { 0 -> text _ -> writer.finish(writer.write(out, cut(text, start, i - start))) }
+    True -> {
+      let c = unicode.scalar(data, i)
+      let next = i + unicode.width(c)
+      let at = case upper { True -> unicode.upper(c) False -> unicode.lower(c) }
+      case at {
+        0 -> change_case(text, data, start, next, upper, out)
+        _ -> {
+          // Σ has a second lowercase at the end of a word (Final_Sigma in
+          // the Unicode Standard, table 3-17). No language changes it.
+          let final = c == 931 && !upper && unicode.cased_before(data, i) && !unicode.cased_after(data, next)
+          let table = case upper { True -> unicode.upper_text False -> unicode.lower_text }
+          let kept = writer.write(out, cut(text, start, i - start))
+          change_case(text, data, next, next, upper, case final {
+            True -> writer.write(kept, "ς")
+            False -> writer.write(kept, cut(table, at, word_length(bytes.from_string(table), at, 0)))
+          })
+        }
+      }
+    }
+  }
+}
+
+@no_suspend fn word_length(data: bytes.Bytes, start: Int, n: Int) -> Int {
+  case bytes.get_or(data, start + n, 32) { 32 -> n _ -> word_length(data, start, n + 1) }
+}
 
 /// Converts `text` to Unicode uppercase.
 ///
@@ -215,7 +363,7 @@ pub fn byte_slice(from text: String, at_index start: Int, length length: Int) ->
 ///
 /// assert string.uppercase("flint é") == "FLINT É"
 /// ```
-@no_suspend pub fn uppercase(text: String) -> String {}
+@no_suspend pub fn uppercase(text: String) -> String { change_case(text, bytes.from_string(text), 0, 0, True, writer.new()) }
 @no_suspend fn less_than(a: String, b: String) -> Bool {}
 
 /// Compares `a` and `b` lexicographically by UTF-8 byte order.
@@ -252,7 +400,17 @@ pub fn starts_with(text: String, prefix: String) -> Bool {}
 /// assert string.ends_with("main.fl", ".zig") == False
 /// ```
 @no_suspend
-pub fn ends_with(text: String, suffix: String) -> Bool {}
+pub fn ends_with(text: String, suffix: String) -> Bool {
+  let start = byte_length(text) - byte_length(suffix)
+  start >= 0 && matches(bytes.from_string(text), start, bytes.from_string(suffix), 0)
+}
+
+@no_suspend fn matches(data: bytes.Bytes, start: Int, part: bytes.Bytes, i: Int) -> Bool {
+  case bytes.get(part, i) {
+    Error(_) -> True
+    Ok(c) -> case c == bytes.get_or(data, start + i, -1) { True -> matches(data, start, part, i + 1) False -> False }
+  }
+}
 
 /// Finds the first UTF-8 byte offset of `needle` in `text`, or returns
 /// `Error(Nil)` if absent.
@@ -267,7 +425,9 @@ pub fn ends_with(text: String, suffix: String) -> Bool {}
 /// assert string.find("abc", "x") == Error(Nil)
 /// ```
 @no_suspend
-pub fn find(text: String, needle: String) -> Result(Int, Nil) {}
+pub fn find(text: String, needle: String) -> Result(Int, Nil) {
+  case find_from(text, needle, 0) { -1 -> Error(Nil) i -> Ok(i) }
+}
 
 /// Splits `text` on every non-overlapping occurrence of `separator`.
 ///
@@ -282,7 +442,19 @@ pub fn find(text: String, needle: String) -> Result(Int, Nil) {}
 /// assert string.split("ab", on: "") == ["a", "b"]
 /// ```
 @no_suspend
-pub fn split(text: String, on separator: String) -> List(String) {}
+pub fn split(text: String, on separator: String) -> List(String) {
+  list.reverse(case separator {
+    "" -> reversed_graphemes(text, bytes.from_string(text), 0, [])
+    _ -> split_loop(text, separator, 0, [])
+  })
+}
+
+@no_suspend fn split_loop(text: String, separator: String, start: Int, acc: List(String)) -> List(String) {
+  case find_from(text, separator, start) {
+    -1 -> [cut(text, start, byte_length(text) - start), ..acc]
+    i -> split_loop(text, separator, i + byte_length(separator), [cut(text, start, i - start), ..acc])
+  }
+}
 
 /// Computes an integer hash of `text`.
 ///
@@ -580,7 +752,14 @@ pub fn hash(text: String) -> Int {}
 ///
 /// assert string.trim_start("  \t hello ") == "hello "
 /// ```
-@no_suspend pub fn trim_start(text: String) -> String {}
+@no_suspend pub fn trim_start(text: String) -> String {
+  case space_end(bytes.from_string(text), 0) { 0 -> text i -> cut(text, i, byte_length(text) - i) }
+}
+
+@no_suspend fn space_end(data: bytes.Bytes, i: Int) -> Int {
+  let c = unicode.scalar(data, i)
+  case i < bytes.length(data) && unicode.is_space(c) { True -> space_end(data, i + unicode.width(c)) False -> i }
+}
 
 /// Removes trailing Unicode whitespace from `text`.
 ///
@@ -589,7 +768,20 @@ pub fn hash(text: String) -> Int {}
 ///
 /// assert string.trim_end(" hello \n ") == " hello"
 /// ```
-@no_suspend pub fn trim_end(text: String) -> String {}
+@no_suspend pub fn trim_end(text: String) -> String {
+  let end = space_start(bytes.from_string(text), byte_length(text))
+  case end == byte_length(text) { True -> text False -> cut(text, 0, end) }
+}
+
+@no_suspend fn space_start(data: bytes.Bytes, end: Int) -> Int {
+  case end {
+    0 -> 0
+    _ -> {
+      let i = unicode.previous(data, end)
+      case unicode.is_space(unicode.scalar(data, i)) { True -> space_start(data, i) False -> end }
+    }
+  }
+}
 
 /// Removes leading and trailing Unicode whitespace from `text`.
 ///
@@ -598,4 +790,9 @@ pub fn hash(text: String) -> Int {}
 ///
 /// assert string.trim(" \n hello \t ") == "hello"
 /// ```
-@no_suspend pub fn trim(text: String) -> String { trim_end(trim_start(text)) }
+@no_suspend pub fn trim(text: String) -> String {
+  let data = bytes.from_string(text)
+  let start = space_end(data, 0)
+  let end = case start == byte_length(text) { True -> start False -> space_start(data, byte_length(text)) }
+  case end - start == byte_length(text) { True -> text False -> cut(text, start, end - start) }
+}

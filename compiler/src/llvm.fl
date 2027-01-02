@@ -913,6 +913,19 @@ fn string_read(g: Gen, s: Scope, a: core.Expr, b: core.Expr, prefix: Bool) -> Va
   }
 }
 
+// A buffer for a read that leaves it with the caller, and whether it needs a
+// release afterwards.
+fn on_loan(g: Gen, s: Scope, a: core.Expr, rest: List(core.Expr)) -> #(Value, Bool) {
+  case a {
+    core.Expr(_, _, core.Borrow(n)) -> #(operand(g, s, n), False)
+    core.Expr(_, _, core.Match(_, _)) -> case list.all(rest, scalar_index) {
+      True -> observe(g, s, a)
+      False -> #(expr(g, s, a, False), True)
+    }
+    _ -> #(expr(g, s, a, False), True)
+  }
+}
+
 // A projected byte buffer can stay on loan across integer arithmetic,
 // but a call in the index or fallback could release the enclosing record.
 fn scalar_index(e: core.Expr) -> Bool {
@@ -969,24 +982,36 @@ fn simple(g: Gen, s: Scope, e: core.Expr, tail: Bool) -> Value {
       core.Direct("flint/bytes.get_or" as name, [a, ..rest])
       | core.Direct("flint/bytes.skip_ascii_word" as name, [a, ..rest])
       | core.Direct("flint/bytes.skip_ascii_line" as name, [a, ..rest])
-      | core.Direct("flint/bytes.skip_spaces" as name, [a, ..rest]) -> {
+      | core.Direct("flint/bytes.skip_spaces" as name, [a, ..rest])
+      | core.Direct("flint/string.cut" as name, [a, ..rest]) -> {
         let #(id, definition) = case name {
           "flint/bytes.get_or" -> #("@fl_bytes_get_or.inline", byte_worker(False))
           "flint/bytes.skip_ascii_word" -> #("@fl_bytes_skip_ascii_word.inline", byte_worker(True))
           "flint/bytes.skip_ascii_line" -> #("@fl_bytes_skip_ascii_line_borrow", "declare i64 @fl_bytes_skip_ascii_line_borrow(i64, i64)")
+          "flint/string.cut" -> #("@fl_string_cut_borrow", "declare i64 @fl_string_cut_borrow(i64, i64, i64)")
           _ -> #("@fl_bytes_skip_spaces_borrow", "declare i64 @fl_bytes_skip_spaces_borrow(i64, i64)")
         }
-        let #(Value(out, bytes), owned) = case a {
-          core.Expr(_, _, core.Borrow(n)) -> #(operand(g, s, n), False)
-          core.Expr(_, _, core.Match(_, _)) -> case list.all(rest, scalar_index) {
-            True -> observe(g, s, a)
-            False -> #(expr(g, s, a, False), True)
-          }
-          _ -> #(expr(g, s, a, False), True)
-        }
+        let #(Value(out, bytes), owned) = on_loan(g, s, a, rest)
         let Args(next, vs) = arguments(out, s, rest)
         let Value(end, v) = call(once(next, id, definition), id, [bytes, ..vs])
         Value(drop_owned(end, owned, bytes), v)
+      }
+      core.Direct("flint/string.find_from", [a, b, i]) -> {
+        let #(Value(out, text), text_owned) = on_loan(g, s, a, [b, i])
+        let #(Value(next, needle), needle_owned) = on_loan(out, s, b, [i])
+        let Value(ready, start) = expr(next, s, i, False)
+        let id = "@fl_string_find_from_borrow"
+        let Value(end, v) = call(once(ready, id, "declare i64 @fl_string_find_from_borrow(i64, i64, i64)"), id, [text, needle, start])
+        Value(drop_owned(drop_owned(end, text_owned, text), needle_owned, needle), v)
+      }
+      // Write a piece of a string without allocating the piece, as in ir.zig.
+      core.Direct("flint/writer.write", [w, core.Expr(_, _, core.Direct("flint/string.cut", [a, ..rest]))]) -> {
+        let Value(out, buffer) = expr(g, s, w, False)
+        let #(Value(next, text), owned) = on_loan(out, s, a, rest)
+        let Args(ready, vs) = arguments(next, s, rest)
+        let id = "@fl_writer_cut"
+        let Value(end, v) = call(once(ready, id, "declare i64 @fl_writer_cut(i64, i64, i64, i64)"), id, [buffer, text, ..vs])
+        Value(drop_owned(end, owned, text), v)
       }
       core.Direct("flint/string.append", [a, b]) -> case arguments(g, s, parts(a, parts(b, []))) {
         Args(out, [x, y]) -> call(once(out, "fl_concat", "declare i64 @fl_concat(i64, i64)"), "@fl_concat", [x, y])
