@@ -321,7 +321,7 @@ const Emitter = struct {
             }
             for (0..arity) |i| try w.writeAll(if (i == 0) "i64 noundef" else ",i64 noundef");
             const read = std.mem.eql(u8, name, "fl_str_eq_borrow") or std.mem.eql(u8, name, "fl_prefix_borrow") or
-                std.mem.eql(u8, name, "fl_bit_array_bit_size_borrow") or std.mem.eql(u8, name, "fl_array_get_tag_borrow") or std.mem.eql(u8, name, "fl_array_get_scalar_borrow");
+                std.mem.eql(u8, name, "fl_array_get_tag_borrow") or std.mem.eql(u8, name, "fl_array_get_scalar_borrow");
             const fatal = std.mem.eql(u8, name, "fl_panic") or std.mem.eql(u8, name, "fl_assert_fail");
             try w.writeAll(if (read) ") readonly nounwind willreturn\n" else if (fatal) ") cold noreturn nounwind\n" else ")\n");
         }

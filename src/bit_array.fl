@@ -23,9 +23,11 @@ import flint/order
 import flint/unicode
 import flint/writer
 
+// The bytes that hold the bits, the first bit's position and the length, both
+// in bits. Slices share the bytes. src/bit_array.c appends to this layout.
 /// An immutable bit-addressed binary sequence, also constructible with
 /// `<<...>>` syntax.
-pub opaque type BitArray { RawBits(Int) }
+pub opaque type BitArray { RawBits(bytes.Bytes, Int, Int) }
 
 /// A validated Unicode scalar value (`U+0000`–`U+D7FF` or
 /// `U+E000`–`U+10FFFF`).
@@ -38,7 +40,10 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 ///
 /// assert bit_array.from_string("hi") == <<104, 105>>
 /// ```
-@no_suspend pub fn from_string(x: String) -> BitArray {}
+@no_suspend pub fn from_string(x: String) -> BitArray {
+  let data = bytes.from_string(x)
+  RawBits(data, 0, bytes.length(data) * 8)
+}
 
 /// Returns the number of bits in `x`.
 ///
@@ -48,7 +53,7 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 /// assert bit_array.bit_size(<<1:3>>) == 3
 /// assert bit_array.bit_size(<<1, 2>>) == 16
 /// ```
-@no_suspend pub fn bit_size(x: BitArray) -> Int {}
+@no_suspend pub fn bit_size(x: BitArray) -> Int { let RawBits(_, _, n) = x n }
 
 /// Returns the number of bytes needed to hold `x`, rounding a partial final
 /// byte up.
@@ -103,7 +108,13 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 }
 
 // The bytes of a whole number of them, copied only for a view.
-@internal @no_suspend pub fn octets(bits: BitArray) -> bytes.Bytes {}
+@internal @no_suspend pub fn octets(bits: BitArray) -> bytes.Bytes {
+  let RawBits(data, start, n) = bits
+  case start == 0 && n == bytes.length(data) * 8 {
+    True -> data
+    False -> { let RawBits(copy, _, _) = join(empty(), bits) copy }
+  }
+}
 
 /// Concatenates a list of `BitArray` values into a single `BitArray` in order,
 /// preserving bit lengths without inserting byte padding between elements.
@@ -488,18 +499,93 @@ pub opaque type UtfCodepoint { UtfCodepoint(Int) }
 // nine bits, then 512 for little endian, 1024 for signed, 2048 for UTF-16 and
 // 4096 for UTF-32. Reads return a shared view of the unconsumed input; a short
 // or malformed segment fails the pattern.
-@no_suspend fn empty() -> BitArray {}
+@no_suspend fn empty() -> BitArray { from_string("") }
 @no_suspend fn explicit_size(n: Int) -> Int { case n < 0 { True -> -2 False -> n } }
-@no_suspend fn push_int(acc: BitArray, value: Int, size: Int, flags: Int) -> BitArray {}
-@no_suspend fn push_bits(acc: BitArray, value: BitArray, size: Int, flags: Int) -> BitArray {}
+@no_suspend fn push_int(acc: BitArray, value: Int, size: Int, flags: Int) -> BitArray {
+  case size <= 0 {
+    True -> acc
+    False -> {
+      let n = checked_width(size, flags)
+      case flags / 512 % 2 { 0 -> push_big(acc, value, n) _ -> push_little(acc, value, n) }
+    }
+  }
+}
+
+// An Int has 64 bits. A wider segment repeats its sign.
+@no_suspend fn push_big(acc: BitArray, value: Int, n: Int) -> BitArray {
+  case n > 64 {
+    True -> push_big(push_low(acc, int.bitwise_shift_right(value, 63), case n > 128 { True -> 64 False -> n - 64 }), value, case n > 128 { True -> n - 64 False -> 64 })
+    False -> push_low(acc, value, n)
+  }
+}
+
+// Little endian reverses the order of octets, not the bits within them. A
+// partial most significant octet therefore comes last.
+@no_suspend fn push_little(acc: BitArray, value: Int, n: Int) -> BitArray {
+  case n > 8 {
+    True -> push_little(push_low(acc, value, 8), int.bitwise_shift_right(value, 8), n - 8)
+    False -> push_low(acc, value, n)
+  }
+}
+
+@no_suspend fn push_bits(acc: BitArray, value: BitArray, size: Int, flags: Int) -> BitArray {
+  let whole = bit_size(value)
+  let n = case size { -1 -> whole _ -> checked_width(size, flags) }
+  case n {
+    0 -> acc
+    _ if n < 0 || n > whole -> panic as "bit_array: segment outside input"
+    _ if n == whole -> case bit_size(acc) { 0 -> value _ -> join(acc, value) }
+    _ -> join(acc, part(value, 0, n))
+  }
+}
+
+@no_suspend fn checked_width(size: Int, flags: Int) -> Int {
+  case bit_width(size, flags) { -1 -> panic as "bit_array: invalid segment size" n -> n }
+}
+
+// The self-hosted interpreter keeps a BitArray as a value of its own.
+@internal @no_suspend pub fn view(data: bytes.Bytes, start: Int, length: Int) -> BitArray { RawBits(data, start, length) }
+@internal @no_suspend pub fn fields(bits: BitArray) -> #(bytes.Bytes, Int, Int) { let RawBits(data, start, n) = bits #(data, start, n) }
+
+// Append the low n bits of value, 1 to 64 of them, or every bit of value. Both
+// append in place while nobody else owns the bytes.
+@no_suspend fn push_low(acc: BitArray, value: Int, n: Int) -> BitArray {}
+@no_suspend fn join(acc: BitArray, value: BitArray) -> BitArray {}
 
 // A view of length bits. Callers must check that they exist.
-@no_suspend fn part(input: BitArray, offset: Int, length: Int) -> BitArray {}
+@no_suspend fn part(input: BitArray, offset: Int, length: Int) -> BitArray {
+  let RawBits(data, start, _) = input
+  case length { 0 -> empty() _ -> RawBits(data, start + offset, length) }
+}
 
 // As for part, offset and width are in bits. A width has 1 to 64 of them.
 // Gustafsson, Programming Efficiently with Binaries and Bit Strings (2007),
 // §5.2: keep the match position instead of constructing intermediate views.
-@no_suspend fn int_at(input: BitArray, offset: Int, width: Int, flags: Int) -> Int {}
+@no_suspend fn int_at(input: BitArray, offset: Int, width: Int, flags: Int) -> Int {
+  let RawBits(data, start, _) = input
+  let n = case flags / 512 % 2 {
+    0 -> big(data, start + offset, width, 0)
+    _ -> little(data, start + offset, width, 0, 0)
+  }
+  case flags / 1024 % 2 { 0 -> n _ -> int.bitwise_shift_right(int.bitwise_shift_left(n, 64 - width), 64 - width) }
+}
+
+// Take what is left of one byte at a time.
+@no_suspend fn big(data: bytes.Bytes, at: Int, n: Int, acc: Int) -> Int {
+  let left = 8 - at % 8
+  let byte = bytes.get_or(data, at / 8, 0) % int.bitwise_shift_left(1, left)
+  case n > left {
+    True -> big(data, at + left, n - left, int.bitwise_or(int.bitwise_shift_left(acc, left), byte))
+    False -> int.bitwise_or(int.bitwise_shift_left(acc, n), int.bitwise_shift_right(byte, left - n))
+  }
+}
+
+@no_suspend fn little(data: bytes.Bytes, at: Int, n: Int, shift: Int, acc: Int) -> Int {
+  case n > 8 {
+    True -> little(data, at + 8, n - 8, shift + 8, int.bitwise_or(acc, int.bitwise_shift_left(big(data, at, 8, 0), shift)))
+    False -> int.bitwise_or(acc, int.bitwise_shift_left(big(data, at, n, 0), shift))
+  }
+}
 
 // The bits of an IEEE 754 binary64 number.
 @internal @no_suspend pub fn float_to_bits(x: Float) -> Int {}

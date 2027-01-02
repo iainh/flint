@@ -771,7 +771,7 @@ fn selected(index: Index, env: Scope, owner: String, path: String, item: syntax.
           case dict.get(values, id) {
             Ok(Value(public, _, _, _) as val) -> {
               let allowed = case id {
-                "flint/bytes.RawBytes" | "flint/writer.RawWriter" | "flint/bit_array.RawBits"
+                "flint/bytes.RawBytes" | "flint/writer.RawWriter"
                 | "flint/task.RawScope" | "flint/task.RawHandle" -> False
                 _ -> visible(env, id, public)
               }
@@ -828,7 +828,7 @@ fn try_resolve(scope: Scope, name: String) -> Result(String, Nil) {
 // the same private helpers through ordinary source imports.
 fn value_visible(scope: Scope, id: String, name: String, public: Bool) -> Bool {
   case id {
-    "flint/bytes.RawBytes" | "flint/writer.RawWriter" | "flint/bit_array.RawBits" -> False
+    "flint/bytes.RawBytes" | "flint/writer.RawWriter" -> False
     "flint/task.RawScope" | "flint/task.RawHandle" -> False
     _ -> visible(scope, id, public) || string.starts_with(name, "bits$.") || string.starts_with(name, "0:flint/task.")
   }

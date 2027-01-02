@@ -98,6 +98,7 @@ fn pattern(env: Dict(String, Value), p: core.Pat, v: Value) -> Result(Dict(Strin
     core.Tag(_, _), Destination(reversed) -> pattern(env, p, Box(1, [pack(list.reverse(reversed), Box(0, [])), I(0)]))
     core.Tag(_, _), Branch(_, mask) -> pattern(env, p, Box(1, [I(0), I(mask), I(0)]))
     core.Tag(_, _), Entry(h, k, x, tail) -> pattern(env, p, Box(2, [I(h), k, x, tail]))
+    core.Tag(_, _), Bits(b) -> { let #(data, start, n) = bit_array.fields(b) pattern(env, p, Box(0, [Buffer(data), I(start), I(n)])) }
     core.Alias(inner, alias), _ -> {
       use next <- result.try(pattern(env, inner, v))
       pattern(next, alias, v)
@@ -179,6 +180,7 @@ fn step(fs: Dict(String, core.Fun), owner: String, env: Dict(String, Value), e: 
       use xs <- result.try(arguments(fs, owner, env, args, []))
       case t, tag, xs {
         core.Con("Trie", _), 2, [I(h), k, v, rest] -> Ok(Return(Entry(h, k, v, rest)))
+        core.Con("flint/bit_array.BitArray", []), _, [Buffer(data), I(start), I(n)] -> Ok(Return(Bits(bit_array.view(data, start, n))))
         _, _, _ -> Ok(Return(Box(tag, xs)))
       }
     }
@@ -496,38 +498,10 @@ fn word(op: String, xs: List(Value)) -> Result(Value, Failure) {
   }
 }
 
-// literal.fl encodes the unit in the low nine bits. Convert once before
-// using the host's bit syntax, whose default unit is one bit.
-fn width(size: Int, flags: Int) -> Int {
-  let unit = flags % 512
-  case size < 0 || size > 9223372036854775807 / unit { True -> -1 False -> size * unit }
-}
-
-fn octets(b: bit_array.BitArray, acc: List(Int)) -> List(Int) {
-  case b { <<x, rest:bits>> -> octets(rest, [x, ..acc]) _ -> list.reverse(acc) }
-}
-
 fn bits(op: String, xs: List(Value)) -> Result(Value, Failure) {
   case op, xs {
-    "empty", [] -> Ok(Bits(<<>>))
-    "from_string", [S(s)] -> Ok(Bits(bit_array.from_string(s)))
-    "octets", [Bits(b)] -> result.map(result.replace_error(bytes.from_list(octets(b, [])), Unsupported), Buffer)
-    "bit_size", [Bits(b)] -> Ok(I(bit_array.bit_size(b)))
-    "push_int", [Bits(b), I(value), I(size), I(flags)] -> {
-      let n = width(size, flags)
-      let part = case flags / 512 % 2 { 0 -> <<value:size(n)>> _ -> <<value:size(n)-little>> }
-      Ok(Bits(bit_array.append(b, part)))
-    }
-    "push_bits", [Bits(b), Bits(value), I(size), I(flags)] -> case size {
-      -1 -> Ok(Bits(bit_array.append(b, value)))
-      _ -> Ok(Bits(<<b:bits, value:bits-size(width(size, flags))>>))
-    }
-    "part", [Bits(b), I(i), I(n)] -> case b { <<_:bits-size(i), x:bits-size(n), _:bits>> -> Ok(Bits(x)) _ -> Error(Unsupported) }
-    "int_at", [Bits(b), I(i), I(n), I(flags)] -> case flags / 512, b {
-      0, <<_:bits-size(i), x:size(n), _:bits>> | 1, <<_:bits-size(i), x:size(n)-little, _:bits>>
-      | 2, <<_:bits-size(i), x:size(n)-signed, _:bits>> | 3, <<_:bits-size(i), x:size(n)-signed-little, _:bits>> -> Ok(I(x))
-      _, _ -> Error(Unsupported)
-    }
+    "push_low", [Bits(b), I(value), I(n)] -> Ok(Bits(<<b:bits, value:size(n)>>))
+    "join", [Bits(b), Bits(value)] -> Ok(Bits(bit_array.append(b, value)))
     "float_to_bits", [F(x)] -> case <<x:float>> { <<n:64-signed>> -> Ok(I(n)) _ -> Error(Unsupported) }
     // A Float seen as a word is still a Float here.
     "float_from_bits", [F(x)] -> Ok(F(x))

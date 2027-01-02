@@ -20,7 +20,65 @@ fn split(data: BitArray) {
   }
 }
 
+// The low n bits of a number by plain division, most significant first. A
+// negative number repeats its sign.
+fn digits(value: Int, n: Int, acc: List(Int)) -> List(Int) {
+  case n {
+    0 -> acc
+    _ -> {
+      let bit = case value % 2 { 0 -> 0 _ -> 1 }
+      digits({ value - bit } / 2, n - 1, [bit, ..acc])
+    }
+  }
+}
+
+// Little endian writes the low octet first and a partial one last.
+fn octets(value: Int, n: Int) -> List(Int) {
+  case n > 8 {
+    True -> list.append(digits(value, 8, []), octets(digits(value, 72, []) |> list.take(64) |> signed, n - 8))
+    False -> digits(value, n, [])
+  }
+}
+
+fn number(bits: List(Int)) -> Int { list.fold(bits, 0, fn(n, bit) { n * 2 + bit }) }
+
+// Two's complement gives the first of up to 64 bits a negative weight.
+fn signed(bits: List(Int)) -> Int { case bits { [1, ..rest] -> list.fold(rest, -1, fn(n, bit) { n * 2 + bit }) _ -> number(bits) } }
+
+fn unpack(data: BitArray) -> List(Int) { case data { <<bit:1, rest:bits>> -> [bit, ..unpack(rest)] _ -> [] } }
+
+// Write and read one segment after `lead` bits that are all set.
+fn segment(value: Int, n: Int, lead: Int) -> Nil {
+  let ones = digits(-1, lead, [])
+  let big = <<-1:size(lead), value:size(n), 2:2>>
+  let little = <<-1:size(lead), value:size(n)-little, 2:2>>
+  assert unpack(big) == list.flatten([ones, digits(value, n, []), [1, 0]])
+  assert unpack(little) == list.flatten([ones, octets(value, n), [1, 0]])
+  let kept = list.reverse(list.take(list.reverse(digits(value, n, [])), 64))
+  let extended = signed(kept)
+  let low = case n < 64 { True -> number(kept) False -> extended }
+  let assert <<_:size(lead), x:size(n), 2:2>> = big
+  let assert <<_:size(lead), y:size(n)-little, 2:2>> = little
+  assert x == low && y == low
+  let assert <<_:size(lead), x:size(n)-signed, rest:bits>> = big
+  let assert <<_:size(lead), y:size(n)-signed-little, 2:2>> = little
+  assert x == extended && y == extended && rest == <<2:2>>
+}
+
 pub fn main() {
+  list.each([1, 7, 8, 9, 15, 31, 57, 63, 64, 65, 72, 127, 128, 129, 200], fn(n) {
+    list.each([0x0123456789abcdef, -0x0123456789abcdef, -9223372036854775807], fn(value) {
+      list.each([0, 1, 7], fn(lead) { segment(value, n, lead) })
+    })
+  })
+  // Appending leaves every other owner of the bytes as it was, and a view
+  // that ends inside a byte doesn't pass on the bits after it.
+  let first = <<0xab, 1>>
+  let second = <<first:bits, 0xcd>>
+  let assert <<view:bits-size(3), _:bits>> = first
+  assert <<view:bits, 0:5>> == <<0xa0>> && <<first:bits, 0x23>> == <<0xab, 1, 0x23>>
+  assert <<second:bits, second:bits>> == <<0xab, 1, 0xcd, 0xab, 1, 0xcd>>
+  assert second == <<0xab, 1, 0xcd>> && first == <<0xab, 1>>
   // The prefix ends one bit before a byte boundary. The returned view
   // must keep its bytes alive after split drops its input.
   assert split(<<0:14>>) == Error(Nil)

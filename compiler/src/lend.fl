@@ -33,7 +33,6 @@ fn reads(f: String, i: Int) -> Bool {
   case f, i {
     "flint/string.byte_length", 0 | "flint/bytes.length", 0 | "flint/bytes.get_or", 0 | "flint/structure.byte", 0
     | "flint/string.cut", 0 | "flint/bytes.cut", 0 | "flint/bytes.valid", 0
-    | "flint/bit_array.bit_size", 0 | "flint/bit_array.int_at", 0
     | "flint/string.starts_with", _ | "dict_get$", 0 | "dict_get$", 1 -> True
     _, _ -> False
   }

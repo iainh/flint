@@ -93,18 +93,10 @@ static inline unsigned fl_chunk(FlBits b, Word at, unsigned n) {
     return (pair >> (16 - offset - n)) & ((1u << n) - 1);
 }
 int fl_bits_prefix(FlBits bits, FlBits prefix);
-Word fl_bit_array_empty(void);
-Word fl_bit_array_from_string(Word text);
-Word fl_bit_array_octets(Word bits);
-Word fl_bit_array_bit_size(Word bits);
-Word fl_bit_array_bit_size_borrow(Word bits);
-Word fl_bit_array_push_int(Word acc, Word value, Word size, Word flags);
-Word fl_bit_array_push_bits(Word acc, Word value, Word size, Word flags);
+Word fl_bit_array_push_low(Word acc, Word value, Word n);
+Word fl_bit_array_join(Word acc, Word value);
 Word fl_bit_array_float_to_bits(Word x);
 Word fl_bit_array_float_from_bits(Word x);
-Word fl_bit_array_part(Word bits, Word offset, Word length);
-Word fl_bit_array_int_at(Word bits, Word offset, Word width, Word flags);
-Word fl_bit_array_int_at_borrow(Word bits, Word offset, Word width, Word flags);
 // Immediate matches own the aligned string in bits 1..63. Bit 0 is the
 // Result tag (Ok = 0, Error = 1). Clear it before using or dropping the word.
 Word fl_read_line_raw(void);

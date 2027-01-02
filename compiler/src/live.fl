@@ -309,8 +309,7 @@ fn expr(e: core.Expr, live: Live) -> Owned(core.Expr) {
         let inputs = case name, xs {
           "dict_get$", [d, key, layout] -> [borrow(d, live), key, layout]
           "flint/bytes.get_or", [a, ..rest] | "flint/structure.byte", [a, ..rest] | "flint/string.cut", [a, ..rest]
-          | "flint/bytes.cut", [a, ..rest] | "flint/bytes.valid", [a, ..rest]
-          | "flint/bit_array.bit_size", [a, ..rest] | "flint/bit_array.int_at", [a, ..rest] -> [borrow(a, live), ..rest]
+          | "flint/bytes.cut", [a, ..rest] | "flint/bytes.valid", [a, ..rest] -> [borrow(a, live), ..rest]
           _, _ -> xs
         }
         done(core.Direct(name, inputs), before)

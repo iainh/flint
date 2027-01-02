@@ -632,15 +632,6 @@ Word fl_buffer_finish(FlBuffer *buffer) {
     return (Word)s;
 }
 
-// The initial accumulator of every bit literal is immutable. Use the same
-// immortal headers as generated literals, including for the backing bytes:
-// to_string can return them independently of the empty view.
-Word fl_bit_array_empty(void) {
-    static String bytes = { .header.refs = UINT64_MAX, .bytes = "" };
-    static Box empty = { .header = { .refs = UINT64_MAX, .mask = 1 }, .fields = { (Word)&bytes, 0, 0 } };
-    return (Word)&empty;
-}
-
 // Source literals are already UTF-8. Keep explicit lengths throughout: U+0000
 // is valid text and must neither terminate output nor hide a decimal suffix.
 Word fl_literal(const char *bytes, Word len) {

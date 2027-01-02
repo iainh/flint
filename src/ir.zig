@@ -16,7 +16,6 @@ const prefix_read = "fl_prefix_borrow";
 const byte_read = "fl_bytes_get_or_borrow";
 const utf8_read = "fl_bytes_valid_borrow";
 const text_read = "fl_string_cut";
-const bit_reads = .{ "fl_bit_array_bit_size", "fl_bit_array_int_at" };
 const length_read = "fl_length";
 const array_length_read = "fl_array_length_borrow";
 const array_reads = .{ "fl_array_get_tag", "fl_array_get_scalar" };
@@ -26,7 +25,7 @@ fn observes(target: m.Target) bool {
     for ([_]m.Str{ eq_read, dict_read, prefix_read, byte_read, utf8_read, length_read, array_length_read }) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return true;
     }
-    inline for (.{text_read} ++ bit_reads) |name| if (std.mem.eql(u8, target.foreign, name ++ "_borrow")) return true;
+    if (std.mem.eql(u8, target.foreign, text_read ++ "_borrow")) return true;
     return false;
 }
 
@@ -41,7 +40,7 @@ pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (target == .foreign and std.mem.eql(u8, target.foreign, dict_read)) return dict_read;
     if (target == .builtin and target.builtin == .str_eq) return eq_read;
     if (target == .foreign and std.mem.eql(u8, target.foreign, "fl_string_starts_with")) return prefix_read;
-    if (target == .foreign) inline for (array_reads ++ .{text_read} ++ bit_reads) |name| {
+    if (target == .foreign) inline for (array_reads ++ .{text_read}) |name| {
         if (std.mem.eql(u8, target.foreign, name)) return name ++ "_borrow";
     };
     if (target != .function) return null;
@@ -56,7 +55,7 @@ pub fn readTarget(p: m.Program, target: m.Target) ?m.Str {
     if (std.mem.eql(u8, name, "fl_array_length")) return array_length_read;
     if (std.mem.eql(u8, name, "fl_bytes_get_or")) return byte_read;
     if (std.mem.eql(u8, name, "fl_bytes_valid")) return utf8_read;
-    inline for (.{text_read} ++ bit_reads) |read| if (std.mem.eql(u8, name, read)) return read ++ "_borrow";
+    if (std.mem.eql(u8, name, text_read)) return text_read ++ "_borrow";
     return null;
 }
 
@@ -421,12 +420,6 @@ const Check = struct {
                         try c.expect(x.args[1], if (suffix) m.int else m.string, true);
                         return;
                     }
-                    inline for (bit_reads) |read| if (std.mem.eql(u8, name, read ++ "_borrow")) {
-                        if (c.p.stage != .owned or x.args.len == 0 or ty != m.int) return invalid;
-                        if (!std.mem.eql(u8, c.p.types[try c.use(x.args[0], false)].name, "flint/bit_array.BitArray")) return invalid;
-                        for (x.args[1..]) |v| try c.expect(v, m.int, false);
-                        return;
-                    };
                     const borrowed = std.mem.eql(u8, name, text_read ++ "_borrow");
                     if (borrowed or std.mem.eql(u8, name, text_read)) {
                         if ((borrowed and c.p.stage != .owned) or x.args.len != 3) return invalid;
