@@ -435,6 +435,19 @@ fn read(s: String, rest: String) -> Result(String, String) {
   use parsed <- result.try(head(s))
   case parsed { Parsed(name, n) -> Ok(name <> rest <> int.to_string(n)) }
 }
+fn peek(s: String, i: Int) -> Result(Int, String) { case i < string.byte_length(s) { True -> Ok(loud(i)) False -> Error(s) } }
+fn sign(s: String, i: Int) -> String {
+  case peek(s, i) { Ok(1) | Ok(3) -> "odd" Error("kv") -> "end" Ok(n) -> int.to_string(n) Error(e) -> e <> "?" }
+}
+fn suffix(s: String, k: Int) -> String {
+  case case k { 0 -> Error(k) 9 -> Error(k + 1) _ -> Ok(s <> int.to_string(k)) } {
+    Error(0) -> "zero"
+    Ok("kv1") -> s
+    Ok("kv2" <> rest) -> rest <> "."
+    Ok(t) -> t <> s
+    _ -> "other"
+  }
+}
 fn whole(s: String) -> Result(#(Parsed, Int), String) {
   use parsed <- result.try(head(s))
   case parsed { Parsed(_, n) -> Ok(#(parsed, n)) }
@@ -461,6 +474,8 @@ pub fn main() {
   io.println(order(0, s))
   io.println(order(1, s))
   io.println(order(2, s))
+  assert string.join([sign("abcdef", 1), sign("abcdef", 2), sign("kv", 2), sign("kv", 1), sign("z", 1)], ",") == "odd,2,end,odd,z?"
+  assert string.join([suffix(s, 0), suffix(s, 1), suffix(s, 2), suffix(s, 27), suffix(s, 3), suffix(s, 9)], ",") == "zero,kv,.,7.,kv3kv,other"
   assert nested(0, 0, s) == "kv"
   assert nested(1, 0, s) == "kv-5"
   assert nested(1, 1, s) == "kv,kvb,kv"
@@ -477,7 +492,7 @@ pub fn main() {
 }
 ''')
                 total = sum({0: n, 1: 1, 2: 2}[n % 3] + {0: 2, 1: 3, 2: 3}[n % 3] for n in range(1, 300001))
-                expected = (b'kv0\n10\n11\nkv/kv0/11\ninner\n20\n21\nkv/inner1/21\nkv!\nkv/kv!/31\nkvb\nb\n'
+                expected = (b'kv0\n10\n11\nkv/kv0/11\ninner\n20\n21\nkv/inner1/21\nkv!\nkv/kv!/31\n1\n2\n1\nkvb\nb\n'
                             b'kv1kv-kvkvkv2-kv\n%d\n9223372036854775807\n' % total)
                 for release in ((), ('--release',)):
                     self.invoke(project, compiler, 'build', *release)

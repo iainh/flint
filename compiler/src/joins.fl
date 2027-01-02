@@ -206,14 +206,31 @@ fn leaf(targets: List(Target), shapes: List(Shape), at, out: core.Ty, e: core.Ex
       let assert [target, .._] = list.drop(targets, i)
       core.sequence(steps, jump(at, out, target, list.reverse(args)))
     }
-    _ -> core.Expr(at, out, core.Match(e, list.map(targets, fn(target) {
-      let Target(Shape(first, inner, _, _), _, ps) = target
-      let end = jump(at, out, target, list.map(ps, fn(p) { let core.Param(n, t) = p core.Expr(at, t, core.Local(n)) }))
-      core.Arm(first, list.fold_right(inner, end, fn(body, item) {
-        let Inner(x, p) = item
-        core.Expr(at, out, core.Match(x, [core.Arm(p, body)]))
-      }))
-    })))
+    _ -> {
+      let arm = fn(target, p) {
+        let Target(Shape(_, inner, _, _), _, ps) = target
+        let end = jump(at, out, target, list.map(ps, fn(q) { let core.Param(n, t) = q core.Expr(at, t, core.Local(n)) }))
+        core.Arm(p, list.fold_right(inner, end, fn(body, item) {
+          let Inner(x, q) = item
+          core.Expr(at, out, core.Match(x, [core.Arm(q, body)]))
+        }))
+      }
+      case e {
+        // Only the field decides, as in Ok(43). Match on it without the box.
+        core.Expr(_, _, core.Make(tag, [x])) -> core.Expr(at, out, core.Match(x, list.filter_map(targets, fn(target) {
+          let Target(Shape(first, _, _, _), _, _) = target
+          case first {
+            core.Tag(other, [p]) -> case tag == other { True -> Ok(arm(target, p)) False -> Error(Nil) }
+            core.Tag(_, _) -> Error(Nil)
+            _ -> Ok(arm(target, core.Bind("_", core.ty(x))))
+          }
+        })))
+        _ -> core.Expr(at, out, core.Match(e, list.map(targets, fn(target) {
+          let Target(Shape(first, _, _, _), _, _) = target
+          arm(target, first)
+        })))
+      }
+    }
   }
 }
 
