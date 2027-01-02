@@ -33,6 +33,7 @@ import lsp
 import navigation
 import parser
 import projects
+import reach
 import resolve
 import session
 import source
@@ -190,6 +191,7 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
       use all <- result.try(library.load(root, list.append(modules, imports), files))
       let loaded = stamp(timed)
       use declarations <- result.try(headers.build(all))
+      let used = reach.library(all)
       let development = !options.release && mode != "--build" && !options.lib && !options.cross
       let key = case mode {
         "build" | "--run" | "--watch" -> {
@@ -209,7 +211,7 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
         }
         _ -> ""
       }
-      use bodies <- result.try(incremental.bodies(key, declarations, all, files, imports, options.cross))
+      use bodies <- result.try(incremental.bodies(key, declarations, used, files, imports, options.cross))
       let #(generic, fs, edits, delta) = bodies
       let notices = navigation.deprecations(all)
       let use_color = diagnostics.should_color(options.color)
@@ -227,8 +229,8 @@ fn compile(config: resolve.Manifest, modules: List(syntax.Module), revision: Rev
         } })
       } } })
       let checked = stamp(timed)
-      let permits = contracts.permits_tasks(all) || { options.lib && exports.permits(modules, fs) }
-      use index <- result.try(contracts.finish(contracts.empty(permits), all, options.lib))
+      let permits = contracts.permits_tasks(used) || { options.lib && exports.permits(modules, fs) }
+      use index <- result.try(contracts.finish(contracts.empty(permits), used, options.lib))
       let contracted = stamp(timed)
       let keep_all = libs != [] || { development && key != "" }
       // DESIGN §17: give each task.await its failure exit before specializing.

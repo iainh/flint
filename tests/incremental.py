@@ -105,14 +105,26 @@ class Incremental(unittest.TestCase):
             self.invoke(FLINT, 'build')
             self.compare(expected)
 
+    def test_first_library_uses(self):
+        # An edit can reach a library function, or one that the compiler
+        # calls itself, for the first time.
+        for body, expected in [('io.println("abc")', 'abc\n'),
+                               ('io.println(string.reverse("abc"))', 'cba\n'),
+                               ('io.println(string.inspect([1.5]))', '[1.5]\n'),
+                               ('io.println(case <<5:size(3), 1:size(5)>> { <<5:size(3), _:bits>> -> "five" _ -> "" })', 'five\n'),
+                               ('io.println("abc")', 'abc\n')]:
+            self.main.write_text(f'import flint/io\nimport flint/string\npub fn main() {{ {body} }}\n')
+            self.invoke(FLINT, 'build')
+            self.compare(expected)
+
     def test_restart(self):
         cold = self.timed()
         # Check the receipt and its imported functions without tying restart
         # behavior to the number of other functions in each library module.
         # The process wrapper is generated from main's signature after checking.
         if FRONT:
-            # The Flint checker visits whole imported modules. Its LLVM
-            # backend emits only reachable library bodies, never intrinsics.
+            # The LLVM backend emits only reachable library bodies, never
+            # intrinsics.
             self.assertTrue({'fl_entry', 'fl_main', 'fl_main_receipt', 'fl_main_invalid_input', TAX}
                             <= set(cold['generated']))
             self.assertNotIn('fl_0' + b'flint/bytes'.hex() + '_get_or', cold['generated'])

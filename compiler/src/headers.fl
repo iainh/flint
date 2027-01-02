@@ -348,6 +348,17 @@ pub fn resolve(scope: Scope, at: syntax.Loc, name: String) -> Result(String, Str
   resolve_member(scope, at, name, False)
 }
 
+// What a value name can refer to, if its module is known. Names with no
+// module or import belong to the scope's owner.
+pub fn named(scope: Scope, name: String) -> Result(String, Nil) {
+  let Scope(owner, names) = scope
+  case string.split_once(name, ".") {
+    Error(_) -> Ok(result.unwrap(dict.get(names, member_key(False, name)), qualify(owner, name)))
+    Ok(#("0:flint/task", member)) -> Ok(qualify("flint/task", member))
+    Ok(#(alias, member)) -> result.map(dict.get(names, alias), fn(path) { qualify(path, member) })
+  }
+}
+
 pub fn resolve_member(scope: Scope, at: syntax.Loc, name: String, is_type: Bool) -> Result(String, String) {
   case scope { Scope(owner, names) -> case string.split(name, ".") {
     [_] -> case dict.get(names, member_key(is_type, name)) {

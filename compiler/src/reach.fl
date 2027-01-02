@@ -1,0 +1,116 @@
+import flint/dict
+import flint/list
+import flint/set
+import flint/string
+import headers
+import syntax
+
+// Checking the whole of an imported library module costs more than checking a
+// small program. The library has its own tests, so check only the functions
+// that the project can reach. This follows names, not resolved calls: a local
+// variable with a function's name keeps that function too. Keep primitives,
+// which have no body to check and whose placement callers depend on.
+type Home { Home(headers.Scope, syntax.Function) }
+
+pub fn primitive(f: syntax.Function) -> Bool {
+  case f { syntax.Function(_, _, _, _, _, _, syntax.Block(_, syntax.End)) -> True _ -> False }
+}
+
+pub fn standard(m: syntax.Module) -> Bool {
+  let syntax.Module(name, _, _, _, _) = m
+  string.starts_with(name, "flint/")
+}
+
+pub fn library(all: List(syntax.Module)) -> List(syntax.Module) {
+  let #(own, project) = list.partition(all, standard)
+  let table = list.fold(own, dict.new(), fn(acc, m) {
+    let syntax.Module(owner, imports, _, functions, _) = m
+    case headers.scope(owner, imports) {
+      Ok(scope) -> list.fold(functions, acc, fn(out, f) { case primitive(f) {
+        True -> out
+        False -> dict.insert(out, id(owner, f), Home(scope, f))
+      } })
+      Error(_) -> acc
+    }
+  })
+  let roots = list.fold(project, [], fn(acc, m) {
+    let syntax.Module(owner, imports, _, functions, _) = m
+    case headers.scope(owner, imports) {
+      Ok(scope) -> list.fold(functions, acc, fn(out, f) { uses(scope, f, out) })
+      // Checking reports the bad import.
+      Error(_) -> acc
+    }
+  })
+  let reached = walk(table, roots, set.new())
+  list.map(all, fn(m) { case standard(m) {
+    False -> m
+    True -> {
+      let syntax.Module(owner, imports, types, functions, docs) = m
+      let kept = list.filter(functions, fn(f) { primitive(f) || set.contains(reached, id(owner, f)) })
+      syntax.Module(owner, imports, types, kept, docs)
+    }
+  } })
+}
+
+fn id(owner: String, f: syntax.Function) -> String {
+  let syntax.Function(_, name, _, _, _, _, _) = f
+  headers.qualify(owner, name)
+}
+
+fn walk(table: dict.Dict(String, Home), pending: List(String), seen: set.Set(String)) -> set.Set(String) {
+  case pending {
+    [] -> seen
+    [name, ..rest] -> case dict.get(table, name) {
+      Ok(Home(scope, f)) -> case set.contains(seen, name) {
+        True -> walk(table, rest, seen)
+        False -> walk(table, uses(scope, f, rest), set.insert(seen, name))
+      }
+      Error(_) -> walk(table, rest, seen)
+    }
+  }
+}
+
+fn uses(scope: headers.Scope, f: syntax.Function, acc: List(String)) -> List(String) {
+  let syntax.Function(_, _, _, _, _, _, body) = f
+  expr(scope, body, acc)
+}
+
+// Some names stand for calls that later passes add.
+fn use_name(scope: headers.Scope, name: String, acc: List(String)) -> List(String) {
+  case name {
+    "echo$" -> ["flint/inspect.echo_value", ..acc]
+    "bits$." <> op -> ["flint/bit_array." <> op, "flint/bit_array.bit_size", "flint/bit_array.int_at", "flint/bit_array.tail_at", ..acc]
+    _ -> case headers.named(scope, name) {
+      // specialize.fl replaces the body of text.
+      Ok("flint/inspect.text" as id) -> [id, "flint/inspect.show", ..acc]
+      Ok(id) -> [id, ..acc]
+      Error(_) -> acc
+    }
+  }
+}
+
+fn expr(scope: headers.Scope, e: syntax.Expr, acc: List(String)) -> List(String) {
+  case e {
+    syntax.Integer(_, _) | syntax.Floating(_, _) | syntax.Text(_, _) -> acc
+    syntax.Name(_, name) -> use_name(scope, name, acc)
+    syntax.Call(_, name, args) -> list.fold(args, use_name(scope, name, acc), fn(out, x) { expr(scope, x, out) })
+    syntax.Neg(_, x) | syntax.Unsafe(_, x) | syntax.Lambda(_, _, _, x) -> expr(scope, x, acc)
+    syntax.Binary(_, _, x, y) -> expr(scope, y, expr(scope, x, acc))
+    syntax.Block(_, items) -> syntax.fold_stmts(items, acc, fn(out, item) { case item {
+      syntax.Evaluate(_, x, _) | syntax.Bind(_, _, _, x, _) -> expr(scope, x, out)
+      syntax.End -> out
+    } })
+    syntax.Match(_, x, arms) -> list.fold(arms, expr(scope, x, acc), fn(out, arm) {
+      let syntax.Arm(p, body, _) = arm
+      expr(scope, body, pattern(scope, p, out))
+    })
+  }
+}
+
+fn pattern(scope: headers.Scope, p: syntax.Pattern, acc: List(String)) -> List(String) {
+  case p {
+    syntax.Segment(_, name, value, size, _) -> pattern(scope, value, expr(scope, size, use_name(scope, name, acc)))
+    syntax.Constructor(_, _, args) -> list.fold(args, acc, fn(out, x) { pattern(scope, x, out) })
+    _ -> acc
+  }
+}

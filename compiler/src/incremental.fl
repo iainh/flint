@@ -10,6 +10,7 @@ import flint/string
 import headers
 import json
 import parser
+import reach
 import source
 import syntax
 import verify
@@ -130,8 +131,16 @@ fn additions(m: syntax.Module, old: Dict(String, syntax.Module), texts: Dict(Str
   let #(edits, saved, offset) = case prior {
     Error(_) -> #(all, [], 0)
     Ok(#(old, fs, texts)) -> {
-      let #(same, dirty) = partition(all, old, files, imports)
       let lookup = list.fold(fs, dict.new(), fn(acc, f) { let core.Fun(id, _, _, _) = f dict.insert(acc, id, f) })
+      // An edit can reach a library function for the first time.
+      let complete = list.all(all, fn(m) {
+        let syntax.Module(owner, _, _, items, _) = m
+        !reach.standard(m) || list.all(items, fn(f) {
+          let syntax.Function(_, name, _, _, _, _, _) = f
+          reach.primitive(f) || dict.has_key(lookup, headers.qualify(owner, name))
+        })
+      })
+      let #(same, dirty) = case complete { True -> partition(all, old, files, imports) False -> #([], all) }
       let base = check.ordered(same, lookup)
       let moved = case dirty { [m] -> additions(m, old, texts, lookup) _ -> Error(Nil) }
       case moved {
