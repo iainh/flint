@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
     char *triple = LLVMGetDefaultTargetTriple();
     if (LLVMCreateMemoryBufferWithContentsOfFile(argv[1], &input, &message)) return fail(argv[1], message);
     // The parser takes ownership of input, even when it fails.
-    if (LLVMParseIRInContext(LLVMGetGlobalContext(), input, &module, &message)) return fail(argv[1], message);
+    if (LLVMParseIRInContext(LLVMContextCreate(), input, &module, &message)) return fail(argv[1], message);
     if (LLVMGetTargetFromTriple(triple, &target, &message)) return fail(triple, message);
     // Match Clang's baseline CPU, never the build machine's extensions.
     const char *cpu = std::strncmp(triple, "x86_64", 6) == 0 ? "x86-64" : "generic";

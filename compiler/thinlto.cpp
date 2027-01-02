@@ -3,6 +3,7 @@
 // to Clang and LLD (Johnson et al., doi:10.1109/CGO.2017.7863733).
 #include <llvm/Analysis/ModuleSummaryAnalysis.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/Config/llvm-config.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/MC/TargetRegistry.h>
@@ -17,6 +18,10 @@
 #include <llvm/Transforms/IPO/StripSymbols.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/SplitModule.h>
+#if __has_include(<llvm/Transforms/Utils/AssignGUID.h>)
+#include <llvm/Transforms/Utils/AssignGUID.h>
+#define FLINT_ASSIGN_GUID 1
+#endif
 
 using namespace llvm;
 
@@ -50,7 +55,12 @@ int main(int argc, char **argv) {
     // Both callers emit textual IR without a data layout. LLD needs it in
     // the summaries, before it chooses a target for native code generation.
     if (InitializeNativeTarget()) return 1;
-    if (module->getTargetTriple().empty()) module->setTargetTriple(sys::getDefaultTargetTriple());
+    if (module->getTargetTriple().empty())
+#if LLVM_VERSION_MAJOR >= 21
+        module->setTargetTriple(Triple(sys::getDefaultTargetTriple()));
+#else
+        module->setTargetTriple(sys::getDefaultTargetTriple());
+#endif
     std::string error;
     auto target = TargetRegistry::lookupTarget(module->getTargetTriple(), error);
     if (!target) {
@@ -99,6 +109,10 @@ int main(int argc, char **argv) {
     SplitModule(*module, 4, [&](std::unique_ptr<Module> unit) {
         if (!ok) return;
         StripDeadPrototypesPass().run(*unit, modules);
+#ifdef FLINT_ASSIGN_GUID
+        // Newer LLVM reads GUIDs from metadata that this pass attaches.
+        AssignGUIDPass().run(*unit, modules);
+#endif
         auto &index = modules.getResult<ModuleSummaryIndexAnalysis>(*unit);
         ok = writeModule(argv[3] + std::to_string(part++) + ".o", *unit, &index);
         // The next clone can reuse the same module and function addresses.
