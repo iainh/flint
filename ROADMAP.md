@@ -597,14 +597,16 @@ Use the [runtime reduction proposal](proposals/reducing-c-runtime.md) to evaluat
 - [x] [Parse integers and `task.read_ints` input](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly) in Flint and delete `src/batch.c`.
 - [x] [Port strings and their Unicode rules](bench/strings.md) to Flint and delete `src/string.c`.
 - [x] [Move bit array segments and byte scans](proposals/reducing-c-runtime.md#phase-3-make-bitarray-the-binary-builder) into Flint.
-- [x] [Move tokenization into Flint](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly) for `task.read_ints`. [Check](tests/batch.py) error order, overflow and 100,000 numbers. Keep the native line scan: a Flint loop takes 1.3 to 5 times as long per line.
+- [x] [Move tokenization into Flint](proposals/reducing-c-runtime.md#phase-2-let-the-parser-consume-tokens-directly) for `task.read_ints`. [Check](tests/batch.py) error order, overflow and 100,000 numbers. The line scan is Flint too, and takes 1.3 to 5 times as long per line as the SIMD version did.
 - [x] [Use ordinary `BitArray` construction](proposals/reducing-c-runtime.md#phase-3-make-bitarray-the-binary-builder) for the base16 and base64 codecs. Appends grow in place at aligned and unaligned widths, and [shared snapshots](tests/bit_array.c) keep their bits. `string.length` counts graphemes without allocating and reads static tables.
 - [x] [Format and parse Floats](src/decimal.fl), [inspect values](src/inspect.fl) and [compare and hash them](proposals/reducing-c-runtime.md#equality-and-hashing-walk-values-in-flint) in Flint.
 - [x] [Share filesystem policy](proposals/reducing-c-runtime.md#phase-4-share-platform-policy-without-leaking-handles) while keeping OS handles native. Verify filtering, ordering, invalid names and cleanup before deleting either implementation.
 
-## After 0.24 · Vectorize byte loops
+## After 0.24 · Make the Flint that replaced C fast
 
-- [ ] [Compile a Flint byte scan to 16-byte steps](proposals/reducing-c-runtime.md#vectorize-byte-loops-in-the-compilers) in both compilers, then write `bytes.skip_ascii_line` in Flint and delete the SSE2 and NEON versions. Match or beat the C on lines from 0 to 1,000 bytes. Leave word and space scans scalar unless real parsing gets faster. Check every stopping offset around a vector boundary, never read past the end, and time it on ARM64.
+- [ ] [Compile a Flint byte scan to 16-byte steps](proposals/reducing-c-runtime.md#vectorize-byte-loops-in-the-compilers) in both compilers. Start with `bytes.skip_ascii_line`, `string.compare` and equality of bit arrays, which 0.24 moved out of C. Match or beat the C that they replaced, on lines from 0 to 1,000 bytes. Leave word and space scans scalar unless real parsing gets faster. Check every stopping offset around a vector boundary, never read past the end, and time it on ARM64.
+
+- [ ] Format integers as fast as [the C that 0.24 removed](bench/conversions.md). `int.to_string` takes 5 to 10 times as long. Write pairs of digits, and fix what the loop costs in the compilers before adding an API.
 
 ## Deferred editor checks
 

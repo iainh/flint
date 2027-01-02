@@ -1,5 +1,7 @@
 # Integer conversion and UTF-8 validation
 
+**Flint 0.24 formats integers in Flint, which is slower.** `int.to_string` shares one loop with the other bases. Formatting 7 takes 54 ns in `flint` and 57 ns in `front`, where the C took 11 ns. A 19-digit number takes 158 and 188 ns instead of 18 ns. The formatting rows below measure the C that it replaced.
+
 Formatting 500,000 decimal integers took 6.5–10.0 ms instead of 25.3–29.5 ms. Parsing benefits most on long inputs. Checking an ASCII prefix in 16-byte blocks cut validation time by 89% for ASCII text. These are shared runtime measurements, not end-to-end compiler speedups.
 
 | [Case](conversions.c) | Input | Before, ms | After, ms |
@@ -15,7 +17,7 @@ Formatting 500,000 decimal integers took 6.5–10.0 ms instead of 25.3–29.5 ms
 | utf82 | 東京 | 40.08 | 39.78 |
 | utf83 | Alternating aπ | 39.70 | 40.74 |
 
-The [runtime](../src/runtime.c) writes pairs of decimal digits from right to left, like Zig 0.17.1 `std.Io.Writer` and `std.fmt.digits2`. [Rust 1.85.1](https://github.com/rust-lang/rust/blob/1.85.1/library/core/src/fmt/num.rs#L253-L296) also groups pairs into fours. We use the scalar lookup technique discussed by [Champagne Gareau and Lemire](https://arxiv.org/abs/2604.26019), without requiring AVX-512. For parsing, [Rust’s checked loop](https://github.com/rust-lang/rust/blob/1.85.1/library/core/src/num/mod.rs#L1460-L1495) and Zig `std.fmt.parseIntWithSign` check arithmetic directly. Flint accumulates negative digits so it can represent the minimum signed integer.
+That C wrote pairs of decimal digits from right to left, like Zig 0.17.1 `std.Io.Writer` and `std.fmt.digits2`. [Rust 1.85.1](https://github.com/rust-lang/rust/blob/1.85.1/library/core/src/fmt/num.rs#L253-L296) also groups pairs into fours. It used the scalar lookup technique discussed by [Champagne Gareau and Lemire](https://arxiv.org/abs/2604.26019), without requiring AVX-512. For parsing, [Rust’s checked loop](https://github.com/rust-lang/rust/blob/1.85.1/library/core/src/num/mod.rs#L1460-L1495) and Zig `std.fmt.parseIntWithSign` check arithmetic directly. Flint accumulates negative digits so it can represent the minimum signed integer.
 
 [Keiser and Lemire, §4](https://arxiv.org/abs/2010.03090) describe combining two words to check their high bits. Trying this at every ASCII run as in [Rust’s validator](https://github.com/rust-lang/rust/blob/1.85.1/library/core/src/str/validations.rs#L217-L245) cost 31% on alternating `aπ` in an initial trial. Following Zig `std.unicode.utf8ValidateSliceImpl`, Flint now only probes the prefix, then validates every remaining scalar normally.
 

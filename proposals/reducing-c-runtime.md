@@ -51,14 +51,16 @@ At the proposal baseline, `wc -l src/*.c` counts 5,268 lines across all targets.
 
 Report the net change in handwritten C, including headers and compiler support, alongside the number of retired runtime entry points and compiler special cases. Count generated Unicode data, generated adapters and application shims separately. Moving code into a header or a compiler emitter doesn't retire an implementation. Keep C tests that exercise the C interface.
 
-**In 0.24, `src` holds 8,602 lines of C and headers, down from 14,505 in 0.23.1.** Generated Unicode tables account for 4,658 of the 5,903 lines removed, and handwritten code for the other 1,245. The library gained about 2,600 lines of Flint, including documentation. What remains is mostly the work that this proposal keeps native:
+**In 0.24, `src` holds 8,157 lines of C and headers, down from 14,505 in 0.23.1.** Generated Unicode tables account for 4,658 of the 6,348 lines removed, and handwritten code for the other 1,690. The library gained about 2,700 lines of Flint, including documentation. What remains is mostly the work that this proposal keeps native:
 
 | What remains in C | Lines |
 | --- | ---: |
 | Tasks, channels, actors, supervision and timers | 4,810 |
-| Files and processes on Linux and Windows | 1,810 |
-| Allocation, object layout, strings, dictionary nodes, input and startup | 1,538 |
-| Bit array and byte storage | 444 |
+| Files and processes on Linux and Windows | 1,799 |
+| Allocation, object layout, strings, arrays, input and startup | 1,282 |
+| Bit array and byte storage | 266 |
+
+Two small pieces could still move. Hashing and comparing strings stays in C because every symbol table in `front` uses it, and passing a key to a Flint walk would count a reference per lookup. The checks on file names stay next to the OS calls that they guard.
 
 ## Phase 1: Run one path implementation everywhere
 
@@ -116,11 +118,11 @@ Start with the [existing list fusion pass](../src/list_fusion.zig), which handle
 
 For decimal parsing, specialize the ordinary `base_parse(text, 10)` call so the loop can share its overflow bounds across digits. Compare it with a dynamic base of 10 and with bases 2 and 36. Keep `Error(Nil)` on malformed or overflowing inputs. Require no allocations per digit, no temporary token strings in the fused case and bounded stack use. Attribute the unavoidable result list separately. For the sum probe, don't accumulate early: an overflowing prefix followed by a bad token must return the parse error before any sum runs.
 
-`bytes.skip_spaces`, `bytes.skip_ascii_word` and `bytes.decode` are ordinary Flint in 0.24. Neither compiler needs its own word scan any more. With these and the string port, parsing the compiler's sources takes about 2% less time. [bytes.c](../src/bytes.c) still scans lines with SSE2 or NEON, because a Flint loop takes up to five times as long.
+`bytes.skip_spaces`, `bytes.skip_ascii_word` and `bytes.decode` are ordinary Flint in 0.24. Neither compiler needs its own word scan any more. With these and the string port, parsing the compiler's sources takes about 2% less time. `bytes.skip_ascii_line` followed, along with `string.find`, `split` and `compare`, and the SSE2 and NEON code is gone. Searching for a short string takes [less time than with the C](../bench/strings.md). Scanning a line and ordering long strings take longer.
 
 ### Vectorize byte loops in the compilers
 
-**This is planned after 0.24.** LLVM turns the Flint line scan into nearly the same code as a scalar C loop, and the two take the same time. The overflow check on the index costs nothing measurable. The rest of the gap is SIMD. Nanoseconds per line on x86-64, median of 15 runs with Clang 19:
+**This is planned after 0.24, which ships the scalar loops.** LLVM turns the Flint line scan into nearly the same code as a scalar C loop, and the two take the same time. The overflow check on the index costs nothing measurable. The rest of the gap is SIMD. Nanoseconds per line on x86-64, median of 15 runs with Clang 19:
 
 | Line | C with SSE2 | Scalar C | Flint | Flint's loop as `<16 x i8>` LLVM |
 | --- | ---: | ---: | ---: | ---: |
@@ -140,7 +142,7 @@ Recognize a self tail call that reads one byte with `bytes.get_or`, compares it 
 
 ## Phase 3: Make `BitArray` the binary builder
 
-**Segment policy is done in 0.24.** [bit_array.fl](../src/bit_array.fl) now computes widths and slices, converts the smaller float formats and encodes and decodes UTF-8, UTF-16 and UTF-32. C keeps four jobs: storage, unaligned copies, appends and reads of up to 64 bits. That removed 211 of 450 lines. A program that reads and writes every 16-bit float, 2 million binary64 numbers, every codepoint and 442,368 malformed sequences printed the same checksums and took 8% longer.
+**Segment policy is done in 0.24.** [bit_array.fl](../src/bit_array.fl) now computes widths and slices, converts the smaller float formats and encodes and decodes UTF-8, UTF-16 and UTF-32. A `BitArray` is an ordinary Flint type that holds bytes, a first bit and a length, so reads and slices are Flint too. C keeps storage and two appends, in 95 lines instead of 450. A program that reads and writes every 16-bit float, 2 million binary64 numbers, every codepoint and 442,368 malformed sequences printed the same checksums and took 8% longer.
 
 **Slices, lists and codecs follow.** `bytes.slice`, `to_string` and `from_list` are ordinary Flint, as are `concat`, `to_string` and `starts_with` for bit arrays. `flint` no longer recognizes a slice followed by `to_string`: returning the `Result` in registers does the same for every caller. An append reuses an accumulator's view as well as its bytes, and reading bits borrows them. 20,000 random inputs gave the same results as the C. On 280 KB of text, decoding base64 takes 2–3 ms instead of 130–180 ms and base16 7–14 ms instead of 105–135 ms, mostly because neither builds a view per digit. Joining 300,000 one-byte arrays is slower, at 11–14 ms instead of 7–9 ms in `flint`.
 
@@ -240,7 +242,7 @@ fn count(input: BitArray, n: Int) -> Int {
 
 Extend the fixed-prefix reader's offset approach to variable-width matches. Carry one owner, a bit position and an end position through the loop. Pass the decoded scalar directly to its consumer. Advance only after the entire pattern and guard succeed. A failed guard must let the next arm retry at the original position. Materialize a tail if a caller saves it, including a capture in a returned closure. [Gustafsson and Sagonas](https://doi.org/10.1017/S0956796805005745) describe sharing tests across binary patterns. [Erlang’s match contexts](https://www.erlang.org/doc/system/binaryhandling.html) illustrate when a cursor can replace intermediate tails.
 
-**Strings are done in 0.24.** [string.fl](../src/string.fl) and [unicode.fl](../src/unicode.fl) replace 338 lines of C and two generated headers. They gave the same answers on 20,766 inputs, and every codepoint kept its properties. [The measurements](../bench/strings.md) cover each operation. A search and an unchecked copy remain native.
+**Strings are done in 0.24.** [string.fl](../src/string.fl) and [unicode.fl](../src/unicode.fl) replace 338 lines of C and two generated headers. They gave the same answers on 20,766 inputs, and every codepoint kept its properties. [The measurements](../bench/strings.md) cover each operation. Only an unchecked copy remains native.
 
 Use the same loop for grapheme traversal. Express the state in Flint with `case` arms for regional indicator parity, emoji joiners and Indic linkers. Keep that state in scalar loop arguments when it doesn't escape. `string.length` needs a count; `string.to_graphemes` needs the actual pieces. Share the boundary rules without making the former allocate the latter. Check [Unicode 17 UAX #29, §§3, 6.3 and 7](https://www.unicode.org/reports/tr29/tr29-47.html) and its grapheme break tests. Keep the generated grapheme and case tables static, with their version and licence. Test case expansion and contextual final sigma separately from segmentation.
 
@@ -280,6 +282,19 @@ Both versions gave the same answers on 490,000 pairs of generated values and the
 | Look up 5,000 tuple keys | 689,124 | 851,423 | 937,888 |
 
 A lookup with a compound key builds an entry for the key it finds, which the C version read in place. String and number keys still take the C path and don't change.
+
+**The dictionary itself is Flint too.** [dict.fl](../src/dict.fl) is a trie whose branches hold an `Array` of 16 children. For 200,000 keys on the same machine, in milliseconds from single runs:
+
+| Operation | C, `flint` | Flint, `flint` | C, `front` | Flint, `front` |
+| --- | ---: | ---: | ---: | ---: |
+| Insert integers | 196 | 60 | 198 | 75 |
+| Insert strings | 274 | 107 | 275 | 124 |
+| 3 million integer lookups | 289 | 345 | 407 | 376 |
+| 3 million string lookups | 114 | 69 | 207 | 95 |
+| Fold | 12 | 16 | 23 | 18 |
+| Delete | 203 | 83 | 219 | 89 |
+
+Memory for both dictionaries grows from 41 to 76 MB.
 
 ### Keep the application’s `use` blocks at the foreign boundary
 

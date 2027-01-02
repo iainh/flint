@@ -17,11 +17,11 @@ a line with accents, Cyrillic, CJK and a joined emoji.
 | `lowercase` | −8% | −83% | −62% | −1% | −82% | −60% |
 | `reverse` | +78% | −30% | +94% | +87% | −22% | +123% |
 | `to_graphemes` | −23% | −15% | +4% | −32% | −16% | +3% |
-| `split` | −27% | −2% | −4% | −37% | −11% | −12% |
+| `split` | −45% | −14% | −7% | −32% | −6% | −1% |
 | `trim` | +22% | −19% | −18% | +16% | −18% | −19% |
 | `slice` | −13% | +2% | +19% | −23% | −6% | +25% |
 | `drop_end` | −18% | −55% | +31% | −27% | −61% | +46% |
-| `find` | −78% | −3% | −2% | −76% | −2% | 0% |
+| `find` | −90% | −22% | −52% | −66% | −20% | −49% |
 | `ends_with` | −71% | −4% | −2% | −75% | −2% | −2% |
 | `byte_slice` | −48% | −23% | −23% | −37% | +25% | +25% |
 
@@ -30,6 +30,17 @@ release mode with each revision and run `<program> reverse mixed 4000`. Commit
 `8407910` has the last C version. `front` has since stopped building a tuple per
 character in `length`, which then took about 20% less time on a long text. The
 table predates that.
+
+`find` and `split` were measured again after the search itself became Flint. The
+other rows predate that. A plain loop beats glibc's `memmem` on these one- and
+two-byte needles. It takes 10–16% longer to look for 15 `a`s and a `b` in
+1,000 `a`s, and its worst case grows with the product of the two lengths, where
+`memmem` stays linear.
+
+Ordering is slower on long text. `string.compare` also became Flint, and reads a
+byte at a time. Sorting two strings that differ after 1,000 bytes takes 900 ns
+instead of 155 ns in `flint` and 965 ns instead of 197 ns in `front`. Short
+strings take about 10% less time than with `memcmp`.
 
 ## What made the difference
 
