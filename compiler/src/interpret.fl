@@ -73,6 +73,12 @@ fn enter(name: String, env: Dict(String, Value), ps: List(core.Param), xs: List(
 
 fn apply(fs: Dict(String, core.Fun), callee: Value, xs: List(Value)) -> Result(Step, Failure) {
   case callee {
+    // src/structure.fl walks words. Values carry their own shape here.
+    Named("flint/structure.equal") | Named("flint/structure.hash") -> case callee, xs {
+      Named("flint/structure.equal"), [x, y, _] -> Ok(Return(boolean(equal([#(x, y)]))))
+      _, [x, _] -> Ok(Return(I(hash(x))))
+      _, _ -> Error(Unsupported)
+    }
     Named(name) -> case dict.get(fs, name) {
       Ok(core.Fun(_, ps, _, body)) -> enter(name, dict.new(), ps, xs, body)
       Error(_) -> result.map(primitive(name, xs), Return)
@@ -345,7 +351,6 @@ fn collections(name: String, xs: List(Value)) -> Result(Value, Failure) {
       let before = case dest { Destination(items) -> items _ -> [] }
       Ok(Destination(selected(input, mask, before)))
     }
-    "equal$", [a, b, _] -> Ok(boolean(equal([#(a, b)])))
     "hash$", [a, _] -> Ok(I(hash(a)))
     "dict_get$", [Box(0, [root]), key, _] -> Ok(wrapped(trie_get(root, key, hash(key), 0), fn(v) { v }))
     "flint/dict.champ_slot", [I(h), I(shift)] -> Ok(I(champ_slot(h, shift)))

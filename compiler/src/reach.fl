@@ -83,6 +83,7 @@ fn use_name(scope: headers.Scope, name: String, acc: List(String)) -> List(Strin
     _ -> case headers.named(scope, name) {
       // specialize.fl replaces the body of text.
       Ok("flint/inspect.text" as id) -> [id, "flint/inspect.show", ..acc]
+      Ok("flint/dict.hash" as id) -> [id, "flint/structure.hash", ..acc]
       Ok(id) -> [id, ..acc]
       Error(_) -> acc
     }
@@ -95,7 +96,10 @@ fn expr(scope: headers.Scope, e: syntax.Expr, acc: List(String)) -> List(String)
     syntax.Name(_, name) -> use_name(scope, name, acc)
     syntax.Call(_, name, args) -> list.fold(args, use_name(scope, name, acc), fn(out, x) { expr(scope, x, out) })
     syntax.Neg(_, x) | syntax.Unsafe(_, x) | syntax.Lambda(_, _, _, x) -> expr(scope, x, acc)
-    syntax.Binary(_, _, x, y) -> expr(scope, y, expr(scope, x, acc))
+    syntax.Binary(_, op, x, y) -> {
+      let compared = case op { syntax.Eq | syntax.Ne -> ["flint/structure.equal", ..acc] _ -> acc }
+      expr(scope, y, expr(scope, x, compared))
+    }
     syntax.Block(_, items) -> syntax.fold_stmts(items, acc, fn(out, item) { case item {
       syntax.Evaluate(_, x, _) | syntax.Bind(_, _, _, x, _) -> expr(scope, x, out)
       syntax.End -> out

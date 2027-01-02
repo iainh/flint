@@ -179,18 +179,6 @@ Word fl_bytes_length(Word bytes) {
     return len;
 }
 
-Word fl_bytes_get_or_borrow(Word bytes, Word index, Word fallback) {
-    if (index >= 0 && index < fl_length(bytes))
-        return (unsigned char)fl_bytes(bytes)[index];
-    return fallback;
-}
-
-Word fl_bytes_get_or(Word bytes, Word index, Word fallback) {
-    Word value = fl_bytes_get_or_borrow(bytes, index, fallback);
-    fl_drop(bytes);
-    return value;
-}
-
 Word fl_bytes_skip_ascii_line_borrow(Word bytes, Word start) {
     const unsigned char *p = (const unsigned char *)fl_bytes(bytes);
     Word len = fl_length(bytes);

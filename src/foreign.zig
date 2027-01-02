@@ -248,6 +248,8 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
             try needed.put(a, "flint/bit_array", {});
         }
         if (source.needs_echo) try needed.put(a, "flint/inspect", {});
+        // A comparison can have a type with fields.
+        if (source.needs_equal) try needed.put(a, "flint/structure", {});
         const functions = try a.dupe(m.FnDecl, source.functions);
         for (functions) |*f| {
             if (f.body.data == .block and f.body.data.block.len == 0) return d.fail(f.loc, "expected a final expression", .{});
@@ -266,6 +268,7 @@ pub fn resolve(a: A, d: *m.Diagnostic, sources: []const m.Module, libs: []const 
             if (!loaded[i] and needed.contains("flint/" ++ name)) {
                 const mod = try embedded.get(d, "flint/" ++ name, @embedFile(name ++ ".fl"));
                 for (mod.imports) |imp| try needed.put(a, imp.name, {});
+                if (mod.needs_equal) try needed.put(a, "flint/structure", {});
                 try modules.append(a, mod);
                 loaded[i] = true;
                 changed = true;

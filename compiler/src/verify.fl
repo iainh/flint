@@ -261,14 +261,6 @@ fn expr(scope: Scope, e: core.Expr) -> Result(Nil, String) {
         }, "wrong hash signature"))
         arguments(scope, xs)
       }
-      core.Direct("equal$", xs) -> {
-        use _ <- result.try(require(case xs {
-          [core.Expr(_, core.Con(_, _) as a, _), y, core.Expr(_, core.Con("String", []), core.Text(_))] ->
-            !primitive(a) && same(a, core.ty(y)) && same(t, core.Con("Bool", []))
-          _ -> False
-        }, "wrong equality signature"))
-        arguments(scope, xs)
-      }
       core.Direct(n, xs) -> {
         use _ <- result.try(target(fs, n, core.Fn(list.map(xs, core.ty), t)))
         arguments(scope, xs)

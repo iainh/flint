@@ -1,0 +1,318 @@
+//// Structural equality and hashing of compound values.
+////
+//// Both compilers call this module for `==` and for dictionary keys. Values
+//// carry no types at run time, so each call passes a layout, as described in
+//// `flint/inspect`. Two more describe collections:
+////
+//// - `M` and the layouts of a key and a value for a Dict;
+//// - `U` and the layout of an element for a Set.
+////
+//// A value can nest as deeply as memory allows, so the walk keeps the work
+//// that remains in a list instead of on the stack. This is
+//// defunctionalization (Reynolds, doi:10.1145/800194.805852).
+
+// The layout at an offset describes x and y themselves, a collection's node
+// at them, or their fields from an index on.
+type Rest { Done More(x: Int, y: Int, at: Int, layout: Int, rest: Rest) }
+
+const whole = -1
+const branch = -2
+// Nothing remains at this offset, which is outside every layout.
+const nothing = -1
+
+// A word holds a value of any type without its type or a reference count.
+@no_suspend fn tag(word: Int) -> Int {}
+@no_suspend fn field(word: Int, i: Int) -> Int {}
+@no_suspend fn release(word: Int) -> Nil {}
+// Compare or hash words whose layout is a single letter.
+@no_suspend fn leaf_equal(x: Int, y: Int, kind: Int) -> Bool {}
+@no_suspend fn leaf_hash(word: Int, kind: Int) -> Int {}
+@no_suspend fn byte(text: String, i: Int, otherwise: Int) -> Int {}
+// The number of bits that are set.
+@no_suspend fn count(map: Int) -> Int {}
+// One step of FNV-1a (RFC 9923) over whole words. It wraps.
+@no_suspend fn mix(hash: Int, part: Int) -> Int {}
+
+/// Compares two values that it owns.
+@internal @no_suspend
+pub fn equal(x: Int, y: Int, layout: String) -> Bool {
+  let same = compare(x, y, whole, layout, 0, Done)
+  release(x)
+  release(y)
+  same
+}
+
+/// Hashes a value that it owns. Equal values have equal hashes.
+@internal @no_suspend
+pub fn hash(x: Int, layout: String) -> Int {
+  let out = digest(0, x, whole, layout, 0, Done)
+  release(x)
+  out
+}
+
+// Each step is a call to itself, so that no build grows the stack.
+@no_suspend
+fn compare(x: Int, y: Int, at: Int, data: String, p: Int, rest: Rest) -> Bool {
+  let kind = byte(data, p, 59)
+  case at {
+    -2 -> case children(x, y, data, p, rest) {
+      Ok(next) -> compare(0, 0, 0, data, nothing, next)
+      Error(_) -> False
+    }
+    -1 -> case kind {
+      76 -> case tag(x), tag(y) {
+        0, 0 -> compare(0, 0, 0, data, nothing, rest)
+        1, 1 -> {
+          let head = byte(data, p + 1, 0)
+          case leaf(head) {
+            True -> case leaf_equal(field(x, 0), field(y, 0), head) {
+              True -> compare(field(x, 1), field(y, 1), whole, data, p, rest)
+              False -> False
+            }
+            False -> compare(field(x, 0), field(y, 0), whole, data, p + 1, More(field(x, 1), field(y, 1), whole, p, rest))
+          }
+        }
+        _, _ -> False
+      }
+      84 -> compare(x, y, 0, data, p + 1, rest)
+      68 -> case tag(x) == tag(y) {
+        True -> compare(x, y, 0, data, after(data, variant(data, p + 1, tag(x)), 40), rest)
+        False -> False
+      }
+      82 -> compare(x, y, whole, data, number(data, p + 1, 0), rest)
+      77 -> compare(field(x, 0), field(y, 0), branch, data, p, rest)
+      85 -> compare(field(field(x, 0), 0), field(field(y, 0), 0), branch, data, p, rest)
+      _ -> case leaf_equal(x, y, kind) {
+        True -> compare(0, 0, 0, data, nothing, rest)
+        False -> False
+      }
+    }
+    _ -> case kind {
+      41 | 59 -> case rest {
+        Done -> True
+        More(a, b, i, q, next) -> compare(a, b, i, data, q, next)
+      }
+      58 -> compare(x, y, at, data, after(data, p + 1, 58), rest)
+      _ -> case leaf(kind) {
+        True -> case leaf_equal(field(x, at), field(y, at), kind) {
+          True -> compare(x, y, at + 1, data, p + 1, rest)
+          False -> False
+        }
+        False -> {
+          let next = skip(data, p)
+          // Leave nothing behind for a last field, as in a long chain.
+          let pending = case byte(data, next, 59) { 41 | 59 -> rest _ -> More(x, y, at + 1, next, rest) }
+          compare(field(x, at), field(y, at), whole, data, p, pending)
+        }
+      }
+    }
+  }
+}
+
+// What remains to compare in two nodes of a collection, or an error if they
+// differ. Branches are canonical by hash fragment (Steindorfer & Vinju,
+// doi:10.1145/2814270.2814312). Only entries with the same full hash can be in
+// a different order.
+@no_suspend
+fn children(x: Int, y: Int, data: String, p: Int, rest: Rest) -> Result(Rest, Nil) {
+  case tag(x) == tag(y) {
+    False -> Error(Nil)
+    True -> case tag(x) {
+      0 -> Ok(rest)
+      // The maps and cached hashes, the keys, the values, then the nodes.
+      1 -> {
+        let keys = 3 + count(field(x, 0))
+        let values = 2 * keys - 3
+        let nodes = values + count(field(x, 2))
+        case words(x, y, 0, keys, 73) {
+          False -> Error(Nil)
+          True ->
+            case fields(push(rest, x, y, branch, nodes, nodes + count(field(x, 1)), p), x, y, values, nodes, data, skip(data, p + 1)) {
+              Ok(next) -> fields(next, x, y, keys, values, data, p + 1)
+              Error(_) -> Error(Nil)
+            }
+        }
+      }
+      _ -> case field(x, 0) == field(y, 0) && length(x, 0) == length(y, 0) {
+        True -> bucket(x, y, data, p, rest)
+        False -> Error(Nil)
+      }
+    }
+  }
+}
+
+// Compare fields with the same layout here if they are leaves, or later.
+@no_suspend
+fn fields(rest: Rest, x: Int, y: Int, start: Int, end: Int, data: String, p: Int) -> Result(Rest, Nil) {
+  let kind = byte(data, p, 73)
+  case leaf(kind) {
+    False -> Ok(push(rest, x, y, whole, start, end, p))
+    True -> case words(x, y, start, end, kind) { True -> Ok(rest) False -> Error(Nil) }
+  }
+}
+
+@no_suspend
+fn words(x: Int, y: Int, i: Int, end: Int, kind: Int) -> Bool {
+  case i == end {
+    True -> True
+    False -> case leaf_equal(field(x, i), field(y, i), kind) {
+      True -> words(x, y, i + 1, end, kind)
+      False -> False
+    }
+  }
+}
+
+@no_suspend
+fn push(rest: Rest, x: Int, y: Int, at: Int, start: Int, end: Int, p: Int) -> Rest {
+  case end <= start {
+    True -> rest
+    False -> push(More(field(x, end - 1), field(y, end - 1), at, p, rest), x, y, at, start, end - 1, p)
+  }
+}
+
+// Find each entry of x among those of y, which has as many.
+@no_suspend
+fn bucket(x: Int, y: Int, data: String, p: Int, rest: Rest) -> Result(Rest, Nil) {
+  case tag(x) {
+    0 -> Ok(rest)
+    _ -> {
+      let match = entry(field(x, 1), y, data, p + 1)
+      case tag(match), byte(data, p, 0) {
+        0, _ -> Error(Nil)
+        _, 77 -> bucket(field(x, 3), y, data, p, More(field(x, 2), field(match, 2), whole, skip(data, p + 1), rest))
+        _, _ -> bucket(field(x, 3), y, data, p, rest)
+      }
+    }
+  }
+}
+
+@no_suspend
+fn entry(key: Int, chain: Int, data: String, p: Int) -> Int {
+  case tag(chain) == 0 || compare(key, field(chain, 1), whole, data, p, Done) {
+    True -> chain
+    False -> entry(key, field(chain, 3), data, p)
+  }
+}
+
+@no_suspend
+fn length(chain: Int, n: Int) -> Int {
+  case tag(chain) { 0 -> n _ -> length(field(chain, 3), n + 1) }
+}
+
+@no_suspend
+fn digest(h: Int, x: Int, at: Int, data: String, p: Int, rest: Rest) -> Int {
+  let kind = byte(data, p, 59)
+  case at {
+    -2 -> digest(digest_node(h, x), 0, 0, data, nothing, digest_children(x, data, p, rest))
+    -1 -> case kind {
+      76 -> case tag(x) {
+        0 -> digest(mix(h, 0), 0, 0, data, nothing, rest)
+        _ -> digest(mix(h, 1), field(x, 0), whole, data, p + 1, More(field(x, 1), 0, whole, p, rest))
+      }
+      84 -> digest(mix(h, 0), x, 0, data, p + 1, rest)
+      68 -> digest(mix(h, tag(x)), x, 0, data, after(data, variant(data, p + 1, tag(x)), 40), rest)
+      82 -> digest(h, x, whole, data, number(data, p + 1, 0), rest)
+      77 -> digest(h, field(x, 0), branch, data, p, rest)
+      85 -> digest(h, field(field(x, 0), 0), branch, data, p, rest)
+      _ -> digest(mix(h, leaf_hash(x, kind)), 0, 0, data, nothing, rest)
+    }
+    _ -> case kind {
+      41 | 59 -> case rest {
+        Done -> h
+        More(a, _, i, q, next) -> digest(h, a, i, data, q, next)
+      }
+      58 -> digest(h, x, at, data, after(data, p + 1, 58), rest)
+      _ -> case leaf(kind) {
+        True -> digest(mix(h, leaf_hash(field(x, at), kind)), x, at + 1, data, p + 1, rest)
+        False -> digest(h, field(x, at), whole, data, p, More(x, 0, at + 1, skip(data, p), rest))
+      }
+    }
+  }
+}
+
+// A node already holds the hashes of its keys.
+@no_suspend
+fn digest_node(h: Int, x: Int) -> Int {
+  let seen = mix(h, tag(x))
+  case tag(x) {
+    0 -> seen
+    1 -> digest_words(seen, x, 0, 3 + count(field(x, 0)))
+    // The order of a bucket is private, so use only its hash and its size.
+    _ -> repeat(seen, field(x, 0), length(x, 0))
+  }
+}
+
+@no_suspend
+fn digest_children(x: Int, data: String, p: Int, rest: Rest) -> Rest {
+  let second = skip(data, p + 1)
+  case tag(x) {
+    0 -> rest
+    1 -> {
+      let values = 3 + 2 * count(field(x, 0))
+      let nodes = values + count(field(x, 2))
+      rest
+      |> push(x, x, branch, nodes, nodes + count(field(x, 1)), p)
+      |> push(x, x, whole, values, nodes, second)
+    }
+    _ -> case length(x, 0), byte(data, p, 0) {
+      1, 77 -> More(field(x, 2), 0, whole, second, rest)
+      _, _ -> rest
+    }
+  }
+}
+
+@no_suspend
+fn digest_words(h: Int, x: Int, i: Int, end: Int) -> Int {
+  case i == end { True -> h False -> digest_words(mix(h, field(x, i)), x, i + 1, end) }
+}
+
+@no_suspend
+fn repeat(h: Int, part: Int, n: Int) -> Int {
+  case n { 0 -> h _ -> repeat(mix(h, part), part, n - 1) }
+}
+
+@no_suspend
+fn leaf(kind: Int) -> Bool {
+  case kind { 76 | 84 | 68 | 82 | 77 | 85 | 58 -> False _ -> True }
+}
+
+// The offset after the next byte c.
+@no_suspend
+fn after(data: String, p: Int, c: Int) -> Int {
+  case byte(data, p, c) == c { True -> p + 1 False -> after(data, p + 1, c) }
+}
+
+@no_suspend
+fn number(data: String, p: Int, n: Int) -> Int {
+  case byte(data, p, 59) { 59 -> n digit -> number(data, p + 1, n * 10 + digit - 48) }
+}
+
+// The offset of the nth constructor.
+@no_suspend
+fn variant(data: String, p: Int, n: Int) -> Int {
+  case n { 0 -> p _ -> variant(data, skip_fields(data, after(data, p, 40)), n - 1) }
+}
+
+// The offset after the layout at p, and its label if it has one.
+@no_suspend
+fn skip(data: String, p: Int) -> Int {
+  case byte(data, p, 0) {
+    58 -> skip(data, after(data, p + 1, 58))
+    76 | 85 -> skip(data, p + 1)
+    77 -> skip(data, skip(data, p + 1))
+    84 -> skip_fields(data, p + 1)
+    68 -> skip_variants(data, p + 1)
+    82 -> after(data, p, 59)
+    _ -> p + 1
+  }
+}
+
+@no_suspend
+fn skip_fields(data: String, p: Int) -> Int {
+  case byte(data, p, 41) { 41 | 59 -> p + 1 _ -> skip_fields(data, skip(data, p)) }
+}
+
+@no_suspend
+fn skip_variants(data: String, p: Int) -> Int {
+  case byte(data, p, 59) { 59 -> p + 1 _ -> skip_variants(data, skip_fields(data, after(data, p, 40))) }
+}

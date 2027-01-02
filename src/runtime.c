@@ -812,6 +812,20 @@ Word fl_string_order(Word a, Word b) {
     return order;
 }
 
+// Strings have the layout of Bytes, and flint/structure reads both. Keep this
+// in the object that every program links.
+Word fl_bytes_get_or_borrow(Word bytes, Word index, Word fallback) {
+    if (index >= 0 && index < fl_length(bytes))
+        return (unsigned char)fl_bytes(bytes)[index];
+    return fallback;
+}
+
+Word fl_bytes_get_or(Word bytes, Word index, Word fallback) {
+    Word value = fl_bytes_get_or_borrow(bytes, index, fallback);
+    fl_drop(bytes);
+    return value;
+}
+
 Word fl_string_byte_length(Word text) {
     Word len = fl_length(text);
     fl_drop(text);
@@ -1089,31 +1103,6 @@ Word fl_println(Word string) { return output(stdout, string, 1); }
 Word fl_print_error(Word string) { return output(stderr, string, 0); }
 Word fl_println_error(Word string) { return output(stderr, string, 1); }
 
-// Values are untagged words. Equality and hashing carry a concrete layout from
-// specialization: L followed by an element, T fields ; or D Name(fields)... ;.
-// A labelled field prefixes its layout with :label:.
-// Rn; refers to the D at offset n, so recursive types need no runtime registry.
-
-static const char *skip_layout(const char *p) {
-    switch (*p++) {
-    case ':': return skip_layout(strchr(p, ':') + 1);
-    case 'M': return skip_layout(skip_layout(p));
-    case 'L': case 'U': return skip_layout(p);
-    case 'T':
-        while (*p != ';') p = skip_layout(p);
-        return p + 1;
-    case 'D':
-        while (*p != ';') {
-            p = strchr(p, '(') + 1;
-            while (*p != ')') p = skip_layout(p);
-            p++;
-        }
-        return p + 1;
-    case 'R': return strchr(p, ';') + 1;
-    default: return p;
-    }
-}
-
 static uint64_t string_hash(Word text) {
     // RFC 9923 §2: FNV-1a over the same bytes that fl_str_eq compares.
     const unsigned char *bytes = (const unsigned char *)fl_bytes(text);
@@ -1154,186 +1143,40 @@ static uint64_t bits_hash(FlBits bits) {
     return hash;
 }
 
-typedef struct { Word x, y; const char *layout; int trie; } Pair;
-typedef struct { Pair local[32], *items; size_t used, capacity; } Pairs;
-
-static void push_pair(Pairs *s, Word x, Word y, const char *layout, int trie) {
-    if (s->used == s->capacity) {
-        s->capacity *= 2;
-        Pair *next = malloc(s->capacity * sizeof(Pair));
-        if (!next) fl_trap("runtime", 0, 0, "out of memory");
-        memcpy(next, s->items, s->used * sizeof(Pair));
-        if (s->items != s->local) free(s->items);
-        s->items = next;
-    }
-    s->items[s->used++] = (Pair){x, y, layout, trie};
-}
-
-// Walk borrowed fields in the same order for equality and hashing. Only
-// collision buckets need a separate key comparison to match unordered entries.
-static Word structural(Word a, Word b, Word schema, const char *layout, int hashing) {
-    const char *root = fl_bytes(schema);
-    Pairs stack;
-    stack.items = stack.local;
-    stack.capacity = 32;
-    stack.used = 0;
-    push_pair(&stack, a, b, layout, 0);
-    Word equal = 1;
-    uint64_t hash = 0;
-    while (stack.used && equal) {
-        Pair pair = stack.items[--stack.used];
-        Word x = pair.x, y = pair.y;
-        const char *p = pair.layout;
-        if (*p == ':') p = strchr(p + 1, ':') + 1;
-        if (*p == 'R') p = root + atoi(p + 1);
-        if (*p == 'M' || *p == 'U') {
-            // DictRoot(Trie), SetRoot(DictRoot(Trie)). Branches are canonical
-            // by hash fragment; only full-hash collisions can permute.
-            if (!pair.trie) {
-                for (int i = *p == 'U' ? 2 : 1; i; i--) {
-                    x = fl_field_borrow(x, 0);
-                    if (!hashing) y = fl_field_borrow(y, 0);
-                }
-            }
-            Word tag = fl_tag(x);
-            if (!hashing && tag != fl_tag(y)) { equal = 0; break; }
-            if (hashing) hash = (hash ^ tag) * UINT64_C(1099511628211);
-            if (tag == 0) continue;
-            const char *key = p + 1, *value = *p == 'M' ? skip_layout(key) : NULL;
-            if (tag == 1) {
-                const Word *left = ((Box *)x)->fields, *right = hashing ? NULL : ((Box *)y)->fields;
-                unsigned data = __builtin_popcount(left[0]), nodes = __builtin_popcount(left[1]);
-                unsigned values = __builtin_popcount(left[2]);
-                // Maps and cached hashes are scalar. Compare keys even if
-                // their hashes match. No temporary Entry boxes are needed.
-                for (unsigned i = 0; i < 3 + data; i++) {
-                    if (hashing) hash = (hash ^ left[i]) * UINT64_C(1099511628211);
-                    else if (left[i] != right[i]) { equal = 0; break; }
-                }
-                if (!equal) break;
-                unsigned base = 3 + 2 * data;
-                for (unsigned i = base + values + nodes; i-- > base + values;)
-                    push_pair(&stack, left[i], hashing ? 0 : right[i], p, 1);
-                if (value) for (unsigned i = base + values; i-- > base;)
-                    push_pair(&stack, left[i], hashing ? 0 : right[i], value, 0);
-                if (!hashing) for (unsigned i = base; i-- > 3 + data;)
-                    push_pair(&stack, left[i], right[i], key, 0);
-                continue;
-            }
-            Word h = fl_field_borrow(x, 0);
-            if (!hashing && h != fl_field_borrow(y, 0)) { equal = 0; break; }
-            if (!fl_tag(fl_field_borrow(x, 3)) && (hashing || !fl_tag(fl_field_borrow(y, 3)))) {
-                if (hashing) hash = (hash ^ h) * UINT64_C(1099511628211);
-                else push_pair(&stack, fl_field_borrow(x, 1), fl_field_borrow(y, 1), key, 0);
-                if (value) push_pair(&stack, fl_field_borrow(x, 2), hashing ? 0 : fl_field_borrow(y, 2), value, 0);
-                continue;
-            }
-            // Hash a collision bucket by its shared hash and cardinality.
-            // Comparing still checks every binding, regardless of list order.
-            Word remaining = y;
-            for (; fl_tag(x); x = fl_field_borrow(x, 3)) {
-                if (hashing) { hash = (hash ^ h) * UINT64_C(1099511628211); continue; }
-                Word match = y;
-                while (fl_tag(match) && !structural(fl_field_borrow(x, 1), fl_field_borrow(match, 1), schema, key, 0))
-                    match = fl_field_borrow(match, 3);
-                if (!fl_tag(match) || !fl_tag(remaining)) { equal = 0; break; }
-                remaining = fl_field_borrow(remaining, 3);
-                if (value) push_pair(&stack, fl_field_borrow(x, 2), fl_field_borrow(match, 2), value, 0);
-            }
-            if (!hashing && fl_tag(remaining)) equal = 0;
-            continue;
-        }
-        if (hashing) {
-            uint64_t part = (uint64_t)x;
-            switch (*p) {
-            case 'G': if (as_float(x) == 0) part = 0; break;
-            case 'S': case 'Y': part = string_hash(x); break;
-            case 'Q': part = bits_hash(fl_bits(x)); break;
-            case 'L': case 'D': part = fl_tag(x); break;
-            case 'T': part = 0; break;
-            }
-            hash = (hash ^ part) * UINT64_C(1099511628211);
-            if (*p != 'L' && *p != 'D' && *p != 'T') continue;
-        }
-        switch (*p++) {
-        case 'G': equal = fl_float_eq(x, y); break;
-        case 'S': case 'Y': equal = fl_str_eq_borrow(x, y); break;
-        case 'Q': {
-            FlBits left = fl_bits(x), right = fl_bits(y);
-            equal = left.len == right.len && fl_bits_prefix(left, right);
-            break;
-        }
-        case 'L': case 'D': case 'T': {
-            char kind = p[-1];
-            if (!hashing && kind != 'T' && fl_tag(x) != fl_tag(y)) { equal = 0; break; }
-            if (kind == 'L' && !fl_tag(x)) break;
-            if (kind == 'D') {
-                for (Word tag = fl_tag(x); tag > 0; tag--) {
-                    p = strchr(p, '(') + 1;
-                    while (*p != ')') p = skip_layout(p);
-                    p++;
-                }
-                p = strchr(p, '(') + 1;
-            }
-            size_t start = stack.used;
-            for (Word i = 0; kind == 'L' ? i < 2 : *p != (kind == 'D' ? ')' : ';'); i++) {
-                push_pair(&stack, fl_field_borrow(x, i), hashing ? 0 : fl_field_borrow(y, i), p, 0);
-                if (kind != 'L') p = skip_layout(p);
-                else if (!i) p--;
-            }
-            // Visit the head before the tail, keeping flat lists constant-space.
-            for (size_t i = 0; i < (stack.used - start) / 2; i++) {
-                Pair tmp = stack.items[start + i];
-                stack.items[start + i] = stack.items[stack.used - 1 - i];
-                stack.items[stack.used - 1 - i] = tmp;
-            }
-            break;
-        }
-        default: equal = x == y; break;
-        }
-    }
-    if (stack.items != stack.local) free(stack.items);
-    return hashing ? (Word)hash : equal;
-}
-
-// Skip the traversal stack when there is nothing to traverse.
-static int key_equal(Word key, Word item, Word schema) {
-    switch (*fl_bytes(schema)) {
-    case 'S': case 'Y': return fl_str_eq_borrow(key, item);
-    case 'G': return fl_float_eq(key, item);
-    case 'I': case 'B': case 'N': return key == item;
+// Compare or hash words without fields. kind is the letter that describes
+// their type. flint/structure walks everything else and calls these at leaves.
+Word fl_structure_leaf_equal(Word x, Word y, Word kind) {
+    switch (kind) {
+    case 'S': case 'Y': return fl_str_eq_borrow(x, y);
+    case 'G': return fl_float_eq(x, y);
     case 'Q': {
-        FlBits left = fl_bits(key), right = fl_bits(item);
+        FlBits left = fl_bits(x), right = fl_bits(y);
         return left.len == right.len && fl_bits_prefix(left, right);
     }
-    default: return structural(key, item, schema, fl_bytes(schema), 0);
+    default: return x == y;
     }
 }
 
-Word fl_equal(Word a, Word b, Word schema) {
-    Word equal = key_equal(a, b, schema);
-    fl_drop(a);
-    fl_drop(b);
-    fl_drop(schema);
-    return equal;
+Word fl_structure_leaf_hash(Word word, Word kind) {
+    switch (kind) {
+    case 'S': case 'Y': return (Word)string_hash(word);
+    case 'G': return as_float(word) == 0 ? 0 : word;
+    case 'Q': return (Word)bits_hash(fl_bits(word));
+    default: return word;
+    }
 }
 
-static Word hash_borrow(Word item, Word schema) {
-    // Avoid the traversal stack for the compiler's string and integer maps.
-    switch (*fl_bytes(schema)) {
-    case 'S': case 'Y': return (Word)string_hash(item);
-    case 'G': return as_float(item) == 0 ? 0 : item;
-    case 'I': case 'B': case 'N': return item;
-    default: return structural(item, 0, schema, fl_bytes(schema), 1);
-    }
+Word fl_structure_tag(Word word) { return fl_tag(word); }
+Word fl_structure_field(Word word, Word i) { return fl_field_borrow(word, i); }
+Word fl_structure_count(Word map) { return __builtin_popcountll((uint64_t)map); }
+Word fl_structure_mix(Word hash, Word part) {
+    return (Word)(((uint64_t)hash ^ (uint64_t)part) * UINT64_C(1099511628211));
 }
 
 Word fl_hash(Word item, Word schema) {
-    Word hash = hash_borrow(item, schema);
-    switch (*fl_bytes(schema)) {
-    case 'G': case 'I': case 'B': case 'N': break;
-    default: fl_drop(item);
-    }
+    char kind = *fl_bytes(schema);
+    Word hash = fl_structure_leaf_hash(item, kind);
+    if (kind == 'S' || kind == 'Y' || kind == 'Q') fl_drop(item);
     fl_drop(schema);
     return hash;
 }
@@ -1343,7 +1186,8 @@ Word fl_hash(Word item, Word schema) {
 // Borrow the whole path, including collision links. Only the payload of
 // Ok can outlive the dictionary. Inline slots use the layout in fl_champ_at.
 Word fl_dict_get_borrow(Word dict, Word item, Word schema) {
-    Word hash = hash_borrow(item, schema);
+    char kind = *fl_bytes(schema);
+    Word hash = fl_structure_leaf_hash(item, kind);
     Box *node = (Box *)fl_field_borrow(dict, 0);
     unsigned index = 2;
     for (unsigned shift = 0; node->header.tag == 1 && shift < 64; shift += 4) {
@@ -1357,13 +1201,13 @@ Word fl_dict_get_borrow(Word dict, Word item, Word schema) {
         }
         if (!(data & slot)) goto miss;
         unsigned h = 3 + rank_before(data, slot);
-        if (fields[h] != hash || !key_equal(fields[h + count], item, schema)) goto miss;
+        if (fields[h] != hash || !fl_structure_leaf_equal(fields[h + count], item, kind)) goto miss;
         if (!(values & slot)) return fl_make1(0, 0, 1);
         index = base + rank_before(values, slot);
         goto found;
     }
     while (node->header.tag == 2 && node->fields[0] == hash) {
-        if (key_equal(node->fields[1], item, schema)) goto found;
+        if (fl_structure_leaf_equal(node->fields[1], item, kind)) goto found;
         node = (Box *)node->fields[3];
     }
 miss:

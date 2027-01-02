@@ -80,7 +80,7 @@ fn builtins() -> Result(syntax.Module, String) {
   let dir = directory(root)
   use output <- result.try(load_io(dir))
   let names = ["actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "decimal", "dict", "dynamic", "dynamic/decode",
-    "float", "fs", "function", "inspect", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "supervisor", "task", "unicode", "uri", "writer"]
+    "float", "fs", "function", "inspect", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "structure", "supervisor", "task", "unicode", "uri", "writer"]
   // The editor indexes the whole library before it opens any project.
   // CLI builds defer parsing at module granularity (compare Cariappa,
   // On-Demand Parsing in Clang, CRCon 2026). Keep declaration order stable
@@ -95,7 +95,7 @@ fn builtins() -> Result(syntax.Module, String) {
   }))
 }
 
-// echo, bit patterns and built-in type names can refer to declarations without
+// echo, comparisons, bit patterns and built-in type names can refer to declarations without
 // an import. Scan the same snapshot as the parser. A match in a comment
 // only loads an extra module; it never exposes new names in the scope.
 fn implicit(acc: List(String), file: source.Source) -> List(String) {
@@ -103,10 +103,11 @@ fn implicit(acc: List(String), file: source.Source) -> List(String) {
   case bytes.to_string(data) {
     Ok(text) -> {
       let named = fn(word) { string.contains(text, word) }
-      let echoed = case named("echo") { True -> ["inspect", ..acc] False -> acc }
+      let compared = case named("==") || named("!=") { True -> ["structure", ..acc] False -> acc }
+      let echoed = case named("echo") { True -> ["inspect", ..compared] False -> compared }
       case named("<<") || named("BitArray") || named("UtfCodepoint") { True -> ["bit_array", ..echoed] False -> echoed }
     }
-    Error(_) -> ["bit_array", "inspect", ..acc]
+    Error(_) -> ["bit_array", "inspect", "structure", ..acc]
   }
 }
 

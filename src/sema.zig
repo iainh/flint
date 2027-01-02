@@ -383,7 +383,11 @@ const Body = struct {
                         try b.c.unify(loc, t, b.ty(l));
                         try b.c.unify(loc, t, b.ty(r));
                         const layout = try b.emit(loc, m.string, .{ .literal = schema.layout });
-                        break :blk try b.emit(loc, m.boolean, .{ .call = .{ .target = .{ .foreign = "fl_equal" }, .args = try b.a.dupe(V, &.{ l, r, layout }) } });
+                        const x_word = try b.emit(loc, m.int, .{ .call = .{ .target = .{ .foreign = "fl_inspect_word" }, .args = try one(b.a, l) } });
+                        const y_word = try b.emit(loc, m.int, .{ .call = .{ .target = .{ .foreign = "fl_inspect_word" }, .args = try one(b.a, r) } });
+                        const decl = try b.c.lookup(loc, m.equality);
+                        const target = b.c.signatures.items[decl.kind.function].target;
+                        break :blk try b.emit(loc, m.boolean, .{ .call = .{ .target = target, .args = try b.a.dupe(V, &.{ x_word, y_word, layout }) } });
                     } else if (x.op == .ne and b.c.root(b.ty(l)) == m.float) {
                         try b.c.unify(loc, m.float, b.ty(r));
                         return b.emit(loc, m.boolean, .{ .call = .{ .target = .{ .foreign = "fl_float_ne" }, .args = try b.a.dupe(V, &.{ l, r }) } });
@@ -984,7 +988,7 @@ fn symbol(a: A, mod: Str, name: Str) !Str {
     // Every fl_<word>_ prefix that a runtime object or generated adapter
     // defines. The test below checks this list against the C sources.
     var runtime = false;
-    inline for (m.runtime_modules ++ .{ "string", "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "dict", "exclusive", "exit", "external", "field", "float", "frame", "group", "host", "inspect", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "sup", "take", "task", "to", "valid", "writer" }) |reserved| {
+    inline for (m.runtime_modules ++ .{ "string", "actor", "args", "array", "assert", "bit", "bits", "buffer", "c", "champ", "chan", "concat", "dict", "exclusive", "exit", "external", "field", "float", "frame", "group", "host", "inspect", "int", "invoke", "list", "lookup", "loop", "native", "owner", "prefix", "print", "println", "ray", "read", "sql", "str", "structure", "sup", "take", "task", "to", "valid", "writer" }) |reserved| {
         if (eq(mod, reserved)) runtime = true;
     }
     // Reserve the leading 0 for hex paths and the first underscore for the
@@ -1309,6 +1313,10 @@ pub fn check(a: A, d: *m.Diagnostic, modules: []const m.Module, cache: ?*Cache, 
                     try std.fmt.allocPrint(a, "fl_task_{s}", .{f.name})
                 else if (eq(mod.path, "<flint/bytes>") and eq(f.name, "cut"))
                     "fl_string_cut"
+                else if (eq(mod.path, "<flint/structure>") and eq(f.name, "byte"))
+                    "fl_bytes_get_or"
+                else if (eq(mod.path, "<flint/structure>") and eq(f.name, "release"))
+                    "fl_inspect_release"
                 else if (m.runtimeModule(mod.path)) |prefix|
                     try std.fmt.allocPrint(a, "fl_{s}_{s}", .{ prefix, f.name })
                 else if (eq(mod.path, "<clang>"))

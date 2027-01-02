@@ -361,14 +361,6 @@ const Check = struct {
                         try c.expect(x.args[1], m.string, true);
                         return;
                     }
-                    if (std.mem.eql(u8, name, "fl_equal")) {
-                        if (ty != m.boolean or x.args.len != 3) return invalid;
-                        const t = try c.use(x.args[0], true);
-                        if (t <= m.float) return invalid;
-                        try c.expect(x.args[1], t, true);
-                        try c.expect(x.args[2], m.string, true);
-                        return;
-                    }
                     // Operators are emitted inline. Ordinary float library
                     // functions use the checked adapter signature below.
                     if (std.mem.startsWith(u8, name, "fl_float_") and
@@ -452,8 +444,9 @@ const Check = struct {
                     if (scan or std.mem.eql(u8, name, byte_read)) {
                         if (c.p.stage != .owned) return invalid;
                         if (x.args.len != (if (scan) @as(usize, 2) else 3) or ty != m.int) return invalid;
+                        // flint/structure reads a String, which has the layout of Bytes.
                         const bytes = try c.use(x.args[0], false);
-                        if (!std.mem.eql(u8, c.p.types[bytes].name, "flint/bytes.Bytes")) return invalid;
+                        if (bytes != m.string and !std.mem.eql(u8, c.p.types[bytes].name, "flint/bytes.Bytes")) return invalid;
                         for (x.args[1..]) |v| try c.expect(v, m.int, false);
                         return;
                     }

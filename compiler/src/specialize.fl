@@ -398,12 +398,24 @@ fn located(ctx: Context, loc: syntax.Loc, reason: String) -> String {
 }
 
 // A generic comparison can use scalar instructions at one call and a
-// recursive layout at another. Never pass a partial layout to fl_equal.
+// recursive layout at another. Never pass a partial layout to flint/structure.
 fn comparison(ctx: Context, loc: syntax.Loc, t: core.Ty) -> Result(String, String) {
   case ctx { Context(Program(_, layout), _, _) -> case schema(layout, t, [], 64, Schema(writer.new(), schema_limit, True)) {
     Invalid(reason) -> Error(located(ctx, loc, reason))
     Schema(w, _, _) -> Ok(writer.finish(w))
   } }
+}
+
+// Values whose layout is one letter need no walk.
+fn leaf(layout: String) -> Bool { string.byte_length(layout) == 1 }
+
+// Call the walk in src/structure.fl, which takes values as words.
+fn structure(ctx: Context, work: Work, loc: syntax.Loc, name: String, values: List(core.Expr), layout: String, out: core.Ty) -> Result(Step(core.Expr), String) {
+  let words = list.map(values, fn(v) { core.Expr(loc, core.Con("Int", []), core.Direct("word$", [v])) })
+  let args = list.append(words, [core.Expr(loc, core.Con("String", []), core.Text(layout))])
+  use ref <- result.try(reference(ctx, work, loc, "flint/structure." <> name, core.Fn(list.map(args, core.ty), out)))
+  let Step(symbol, next) = ref
+  Ok(Step(core.Expr(loc, out, core.Direct(symbol, args)), next))
 }
 
 // Traverse children left to right, passing newly reserved names to the
@@ -468,15 +480,28 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
         use checked <- result.try(expr(ctx, next, item))
         let Step(key, w) = checked
         use description <- result.try(comparison(ctx, loc, core.ty(key)))
-        let text = core.Expr(loc, core.Con("String", []), core.Text(description))
-        done(core.Direct("dict_get$", [map, key, text]), trace(w, loc, "equal$", core.ty(key)))
+        let traced = trace(w, loc, "equal$", core.ty(key))
+        case leaf(description) {
+          True -> {
+            let text = core.Expr(loc, core.Con("String", []), core.Text(description))
+            done(core.Direct("dict_get$", [map, key, text]), traced)
+          }
+          False -> {
+            use ref <- result.try(reference(ctx, traced, loc, "flint/dict.get", core.Fn([core.ty(map), core.ty(key)], out)))
+            let Step(symbol, last) = ref
+            done(core.Direct(symbol, [map, key]), last)
+          }
+        }
       }
       core.Direct("flint/dict.hash", [item]) -> {
         use checked <- result.try(expr(ctx, work, item))
         case checked { Step(value, w) -> {
           use description <- result.try(comparison(ctx, loc, core.ty(value)))
-          let text = core.Expr(loc, core.Con("String", []), core.Text(description))
-          done(core.Direct("hash$", [value, text]), trace(w, loc, "equal$", core.ty(value)))
+          let traced = trace(w, loc, "equal$", core.ty(value))
+          case leaf(description) {
+            True -> done(core.Direct("hash$", [value, core.Expr(loc, core.Con("String", []), core.Text(description))]), traced)
+            False -> structure(ctx, traced, loc, "hash", [value], description, out)
+          }
         } }
       }
       core.Direct("echo$", xs) -> {
@@ -518,13 +543,12 @@ fn expr(ctx: Context, work: Work, e: core.Expr) -> Result(Step(core.Expr), Strin
               True -> done(core.Binary(op, a, b), next)
               False -> {
                 use description <- result.try(comparison(ctx, loc, core.ty(a)))
-                let text = core.Expr(loc, core.Con("String", []), core.Text(description))
-                let call = core.Direct("equal$", [a, b, text])
-                let result_node = case op {
-                  syntax.Ne -> core.Binary(syntax.Eq, core.Expr(loc, out, call), core.Expr(loc, out, core.Number(0)))
-                  _ -> call
+                use compared <- result.try(structure(ctx, trace(next, loc, "equal$", core.ty(a)), loc, "equal", [a, b], description, out))
+                let Step(call, last) = compared
+                case op {
+                  syntax.Ne -> done(core.Binary(syntax.Eq, call, core.Expr(loc, out, core.Number(0))), last)
+                  _ -> Ok(compared)
                 }
-                done(result_node, trace(next, loc, "equal$", core.ty(a)))
               }
             }
             _ -> done(core.Binary(op, a, b), next)

@@ -1028,6 +1028,12 @@ const Check = struct {
         try c.work.append(c.a, inst);
         return name;
     }
+    // src/structure.fl compares and hashes values that have fields.
+    fn structure(c: *Check, f: *Function, loc: Loc, name: Str) !Str {
+        const use = try c.lookup(f, loc, name, &.{});
+        _ = try c.instance(use.target.?, use.sig, loc);
+        return name;
+    }
     fn family(c: *Check, loc: Loc, sig: Ty) !*Family {
         if (c.events) |events| try events.append(c.a, .{ .family = .{ .loc = loc, .sig = sig } });
         if (c.families.get(sig)) |fam| return fam;
@@ -2336,7 +2342,12 @@ const Instance = struct {
                 _ = try c.instance(show.target.?, show.sig, out.loc);
                 const word = try c.node(out.loc, .{ .call = .{ .name = "word$", .args = try c.a.dupe(Expr, &.{item}) } });
                 out.body = try c.node(out.loc, .{ .call = .{ .name = "show", .args = try c.a.dupe(Expr, &.{ word, layout }) } });
-            } else out.body = try c.node(out.loc, .{ .call = .{ .name = "hash$", .args = try c.a.dupe(Expr, &.{ item, layout }) } });
+            } else if (layout.data.string.len == 1) {
+                out.body = try c.node(out.loc, .{ .call = .{ .name = "hash$", .args = try c.a.dupe(Expr, &.{ item, layout }) } });
+            } else {
+                const word = try c.node(out.loc, .{ .call = .{ .name = "word$", .args = try c.a.dupe(Expr, &.{item}) } });
+                out.body = try c.node(out.loc, .{ .call = .{ .name = try c.structure(inst.f, out.loc, "0:flint/structure.hash"), .args = try c.a.dupe(Expr, &.{ word, layout }) } });
+            }
         } else out.body = try inst.expr(c, out.body);
         try c.scopes[inst.f.mod].output.append(c.a, out);
     }
@@ -2757,10 +2768,13 @@ const Instance = struct {
                 const sig = try c.substitute(use.sig, &inst.sub, true);
                 if (use.target) |target| {
                     const path = c.mods[target.mod].path;
-                    if (eq(path, "<flint/dict>") and eq(target.decl.name, "get")) {
+                    if (eq(path, "<flint/dict>") and eq(target.decl.name, "get")) dict: {
+                        const text = try schema(c, sig.args[1], inst.sourceLoc(loc));
+                        // The runtime compares only keys without fields.
+                        if (text.len != 1) break :dict;
                         const dict = try inst.expr(c, x.args[0]);
                         const key = try inst.expr(c, x.args[1]);
-                        const layout = try c.node(loc, .{ .string = try schema(c, sig.args[1], inst.sourceLoc(loc)) });
+                        const layout = try c.node(loc, .{ .string = text });
                         return c.node(loc, .{ .call = .{
                             .name = "dict_get$",
                             .args = try c.a.dupe(Expr, &.{ dict, key, layout }),
@@ -2836,8 +2850,10 @@ const Instance = struct {
                 var op = x;
                 if (inst.f.uses.get(e)) |use| {
                     const t = try c.substitute(use.sig, &inst.sub, true);
-                    if (m.primitive(t.name) == null)
+                    if (m.primitive(t.name) == null) {
                         op.schema = .{ .layout = try schema(c, t, inst.sourceLoc(loc)), .ty = try c.ref(loc, t) };
+                        _ = try c.structure(inst.f, loc, m.equality);
+                    }
                 }
                 op.lhs = try inst.expr(c, x.lhs);
                 op.rhs = try inst.expr(c, x.rhs);
@@ -3433,10 +3449,11 @@ test "cached generic equality tracks variant order even when the type name is un
     for ([_]Str{ "type Tree(a) { Fork(Tree(a), Tree(a)) X(a) }", "type Tree(a) { X(a) Fork(Tree(a), Tree(a)) }" }, [_]Str{ "DFork(R0;R0;)X(G);", "DX(G)Fork(R0;R0;);" }) |decl, layout| {
         cache.begin(a);
         const main = try @import("parser.zig").parse(a, &d, "main", "main.fl", try std.mem.concat(a, u8, &.{ source, decl }));
-        const p = try @import("sema.zig").lowerCached(a, &d, try lower(a, &d, &.{main}), &cache);
+        const structure = try @import("parser.zig").parse(a, &d, "flint/structure", "<flint/structure>", @embedFile("structure.fl"));
+        const p = try @import("sema.zig").lowerCached(a, &d, try lower(a, &d, &.{ main, structure }), &cache);
         const same = p.functions[1].blocks[0];
         try std.testing.expectEqualStrings(layout, same.insts[0].op.literal);
-        try std.testing.expectEqualStrings("fl_equal", same.insts[1].op.call.target.foreign);
+        try std.testing.expect(std.mem.endsWith(u8, p.functions[same.insts[3].op.call.target.function].symbol, "_equal"));
     }
 }
 
@@ -3575,12 +3592,16 @@ test "collection helpers specialize nested trie patterns and structural hashes" 
         \\  dict.first(dict.single(4, 9), 0)
         \\}
     );
-    const p = try @import("sema.zig").lower(a, &d, try lower(a, &d, &.{ main, dict, set }));
+    const structure = try parse(a, &d, "flint/structure", "<flint/structure>", @embedFile("structure.fl"));
+    const p = try @import("sema.zig").lower(a, &d, try lower(a, &d, &.{ main, dict, set, structure }));
     for ([_]Str{ "I", "TGLS;", "MIUI" }) |layout| {
         for (p.functions) |f| {
+            // A key with fields becomes a word for flint/structure to walk.
             const insts = f.blocks[0].insts;
-            if (insts.len != 2 or insts[0].op != .literal or !eq(insts[0].op.literal, layout)) continue;
-            try std.testing.expectEqualStrings("fl_hash", insts[1].op.call.target.foreign);
+            const at: usize = if (layout.len == 1) 0 else 1;
+            if (insts.len != at + 2 or insts[at].op != .literal or !eq(insts[at].op.literal, layout)) continue;
+            const target = insts[at + 1].op.call.target;
+            if (at == 0) try std.testing.expectEqualStrings("fl_hash", target.foreign) else try std.testing.expect(std.mem.endsWith(u8, p.functions[target.function].symbol, "_hash"));
             break;
         } else return error.MissingHash;
     }

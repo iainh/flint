@@ -33,7 +33,7 @@ pub fn own(a: std.mem.Allocator, x: anytype) std.mem.Allocator.Error!@TypeOf(x) 
 }
 
 // Only io has no source module. Keep this list in sync with library.fl.
-pub const embedded_modules = .{ "actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "decimal", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "inspect", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "supervisor", "task", "unicode", "uri", "writer" };
+pub const embedded_modules = .{ "actor", "args", "array", "bit_array", "bool", "bytes", "bytes_tree", "channel", "decimal", "dict", "dynamic", "dynamic/decode", "float", "fs", "function", "inspect", "int", "list", "option", "order", "pair", "path", "process", "result", "select", "set", "string", "string_tree", "structure", "supervisor", "task", "unicode", "uri", "writer" };
 
 pub fn actorPrimitive(path: Str, name: Str) bool {
     return std.mem.eql(u8, path, "<flint/actor>") and (nativePrimitive(name) or std.mem.eql(u8, name, "actor_launch") or std.mem.eql(u8, name, "actor_offer") or
@@ -56,8 +56,9 @@ pub fn nativePrimitive(name: Str) bool {
 // A project's src/bytes.fl must never acquire the runtime's privileges.
 pub const runtime_modules = .{ "bit_array", "bytes", "fs", "process" };
 pub const bit_prefix = "bits$.";
+pub const equality = "0:flint/structure.equal";
 pub fn runtimeModule(path: Str) ?Str {
-    inline for (runtime_modules ++ .{ "args", "float", "inspect", "int", "string", "writer" }) |name| {
+    inline for (runtime_modules ++ .{ "args", "float", "inspect", "int", "string", "structure", "writer" }) |name| {
         if (std.mem.eql(u8, path, "<flint/" ++ name ++ ">")) return name;
     }
     return null;
@@ -248,7 +249,7 @@ pub const Diagnostic = struct {
         return error.InvalidProgram;
     }
 };
-pub const Module = struct { name: Str, path: Str, docs: Str = "", imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false, needs_bits: bool = false, needs_echo: bool = false, todos: []const Loc = &.{} };
+pub const Module = struct { name: Str, path: Str, docs: Str = "", imports: []const Import, types: []const TypeDecl, functions: []const FnDecl, named_args: bool = false, needs_bits: bool = false, needs_echo: bool = false, needs_equal: bool = false, todos: []const Loc = &.{} };
 pub const Import = struct {
     loc: Loc,
     name: Str,
