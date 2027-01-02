@@ -702,7 +702,12 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
         try simplify(w, p.types, f);
         const ids = try order(w, f.*);
         const lent = try views(w, f.*, ids, p.stage);
-        var pass = Pass{ .a = w, .f = f.*, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(w, f.values.len), .lent = lent, .counted = try countedValues(w, f.*, ids, lent) };
+        const owner = try w.alloc(?V, f.values.len);
+        @memset(owner, null);
+        for (f.blocks) |b| for (b.insts) |i| if (i.out) |v| {
+            owner[v] = projected(i);
+        };
+        var pass = Pass{ .owner = owner, .a = w, .f = f.*, .types = .empty, .blocks = .empty, .live = try Set.initEmpty(w, f.values.len), .lent = lent, .counted = try countedValues(w, f.*, ids, lent) };
         try pass.types.appendSlice(w, f.values);
         try pass.blocks.appendSlice(w, f.blocks);
         std.mem.reverse(usize, ids);
@@ -743,7 +748,7 @@ pub fn own(a: Allocator, p: m.Program) !m.Program {
                     } else if (pass.reader(p, x)) |target| {
                         const args = try w.dupe(V, x.args);
                         rev.items[index].op.call = .{ .target = .{ .function = target }, .args = args };
-                        // Only the wrappers in borrow.zig lend a last use.
+                        // The callee leaves a last use here, so release it afterwards.
                         for (args, p.functions[target].borrowed) |v, loan| if (loan and pass.counted.isSet(v) and !pass.live.isSet(v)) {
                             try rev.insert(w, index, drop(inst.loc, v));
                             pass.observe(v);
@@ -980,6 +985,15 @@ const Pass = struct {
     live: Set,
     counted: Set,
     lent: Set,
+    // The box or array that each value was read out of.
+    owner: []const ?V,
+
+    // The box still holds a reference to what was read out of it.
+    fn held(s: *Pass, v: V) bool {
+        var at = s.owner[v];
+        while (at) |base| : (at = s.owner[base]) if (s.live.isSet(base)) return true;
+        return false;
+    }
 
     fn lends(s: *Pass, v: V) bool {
         return v < s.lent.capacity() and s.lent.isSet(v);
@@ -987,14 +1001,15 @@ const Pass = struct {
 
     // Borrow when the caller keeps the values, or has only a loan. A last
     // use must give up its owner: the callee can take fields out of the box
-    // and update them in place, where a loan would make it copy them.
+    // and update them in place, where a loan would make it copy them. It can't
+    // when a live box shares the value, so lend that and release it afterwards.
     fn reader(s: *Pass, p: m.Program, call: anytype) ?u32 {
         if (call.target != .function) return null;
         if (p.functions[call.target.function].borrowed.len != 0) return call.target.function;
         const id = p.functions[call.target.function].reader orelse return null;
         var kept = false;
         for (call.args, p.functions[id].borrowed) |v, loan| if (loan) {
-            if (s.counted.isSet(v) and !s.live.isSet(v)) return null;
+            if (s.counted.isSet(v) and !s.live.isSet(v) and !s.held(v)) return null;
             kept = kept or s.counted.isSet(v) or s.lends(v);
         };
         return if (kept) id else null;
