@@ -1,10 +1,10 @@
 # Native release benchmarks
 
-**Access-log processing fell from 51.79 to 35.44 ms for bootstrap Flint and from 90.16 to 39.28 ms for self-hosted Flint.** Go still led at 18.48 ms. The [paired measurements](#faster-line-input-and-byte-scans) also show gains in six other parsers and scanners.
+**Flint 0.24.0 had the fastest tax loop and collection programs, but four clean builds take 27–45 ms longer than in 0.19.6.** Fibonacci finished level with Zig and Rust. Go still led access logs at 15.19 ms, against 28.19 ms for bootstrap Flint and 29.72 ms for self-hosted Flint. Rust led the cache simulation at 22.72 ms, against 34.73 and 33.16 ms.
 
-Both Flint compilers used less peak memory than Go on all seven builds. Workload medians ranged from 36.1 to 37.3 MiB for Flint, 61.0 to 62.3 MiB for Go and 19.5 to 22.7 MiB for OCaml. Flint led five clean builds, OCaml led collection and Zig led access logs. Compared with the previous run, the median of the seven build medians went from 69.53 to 69.84 ms for bootstrap Flint and from 74.98 to 66.79 ms for self-hosted Flint. Both access-log builds took about 5 ms longer.
+Bootstrap Flint had the shortest clean build on four workloads and OCaml on the other three. The median of the seven build medians was 79.05 ms for bootstrap Flint, 84.40 ms for Zig, 89.77 ms for self-hosted Flint and 104.45 ms for OCaml. Both Flint compilers used less peak memory than Go on all seven builds. Workload medians ranged from 36.8 to 37.8 MiB for Flint, 60.7 to 61.4 MiB for Go and 19.6 to 22.7 MiB for OCaml.
 
-The stripped access-log binaries grew by 16 bytes each. The self-hosted collection binary grew from 14,600 to 18,696 bytes. Its executable segment grew from 3,881 to 4,169 bytes, crossing a 4 KiB page boundary and moving the next segment by one page. The reusable line slot occupies zero-initialized memory, so its contents take no space in the file.
+The other languages use the same versions as in the 31 December run, yet most of their times fell by 10–30%, which points to a faster host. Use the [paired measurements](#changes-since-flint-0196) to compare Flint releases, not the two charts.
 
 The chart uses the optional `flint-llvm` helper for both Flint compilers and selective library loading for self-hosted Flint. The [earlier experiments](#compiler-experiments) separate these effects and compare alternative linker settings.
 
@@ -32,9 +32,27 @@ The cache trace mixes three accesses to a hot region of 384 lines with one acces
 
 The collection benchmark compares representations as well as compilers. The Flint and OCaml sources prepend in descending order to build linked lists. Both Flint compilers now eliminate this particular list. Rust, Blood and C++ use vectors, Go fills a slice, Zig uses a single allocation and Roc appends to a `List`. The reference generates the sequence during the fold. All integer results fit the participating types. These are small native applications, not a measure of compiler throughput on large codebases.
 
+## Changes since Flint 0.19.6
+
+Access logs and the cache simulation run 6–14% faster, while every workload except access logs builds more slowly with both compilers. We built and ran each program with 0.19.6 (`1b07ca7`, the previous chart) and 0.24.0 in one session. The [samples](flint-0.24.csv) hold one warm-up and 15 measured rounds, shuffled with seed 24. Each cell shows medians in milliseconds, before → after.
+
+| Workload | Build, Flint · Zig | Build, Flint · self | Run, Flint · Zig | Run, Flint · self |
+|---|---:|---:|---:|---:|
+| Receipt | 66.13 → 72.64 | 71.67 → 85.53 | 0.71 → 0.74 | 0.74 → 0.73 |
+| 10 modules | 44.52 → 74.66 | 43.65 → 87.16 | 0.75 → 0.72 | 0.74 → 0.73 |
+| Tax loop | 54.50 → 81.75 | 55.50 → 98.13 | 13.45 → 13.54 | 13.83 → 13.74 |
+| Fibonacci | 43.46 → 74.85 | 42.14 → 84.40 | 23.90 → 21.28 | 21.98 → 22.21 |
+| Collection | 71.55 → 80.12 | 74.21 → 94.13 | 3.11 → 3.09 | 3.07 → 3.05 |
+| Access logs | 88.98 → 73.41 | 83.69 → 84.47 | 31.36 → 28.52 | 31.74 → 29.81 |
+| LRU cache | 53.82 → 85.98 | 55.44 → 100.67 | 38.95 → 35.38 | 39.71 → 34.20 |
+
+**Small builds are slower because each one now compiles integer parsing and printing.** Version 0.19.6 linked both from the precompiled C runtime. Version 0.24.0 writes them in Flint, so they pass through the compiler and LLVM with the program. For Fibonacci, the LLVM IR grew from 232 to 849 lines with the bootstrap compiler and from 253 to 987 with self-hosted Flint. Over 11 builds, the `flint-llvm` step rose from 15.8 to 33.4 ms and from 16.2 to 39.0 ms. The rest of the build, which includes the front end and linking, rose by 14 and 22 ms. We did not divide that part further.
+
+Stripped executables that were about 14.3 KiB are now about 18.3 KiB, except the bootstrap build of the ten-module program, which stayed at 14.3 KiB. Peak memory changed by less than 3% for compilers and programs.
+
 ## Faster line input and byte scans
 
-The same access-log source now takes 30% less time with the bootstrap compiler and 60% less with self-hosted Flint. On 10,007 records, Valgrind counted 56 heap allocations per program, down from 30,035. The full comparison above measures different runs. These [paired samples](byte-scans.csv) compare the previous and current builds in the same session, with one warm-up and 15 measured rounds shuffled with seed 51. Each process read from a pipe and checked its answer against the same expected output.
+These measurements compare 0.19.6 with the build before it. The same access-log source took 30% less time with the bootstrap compiler and 60% less with self-hosted Flint. On 10,007 records, Valgrind counted 56 heap allocations per program, down from 30,035. These [paired samples](byte-scans.csv) compare both builds in the same session, with one warm-up and 15 measured rounds shuffled with seed 51. Each process read from a pipe and checked its answer against the same expected output.
 
 | Work per process | Flint · Zig (ms, before → after) | Flint · self (ms, before → after) |
 |---|---:|---:|
@@ -140,7 +158,7 @@ We shuffled the four executables each round and took medians over 21 rounds afte
 
 ## How the measurements work
 
-On 31 December 2026, the Linux 6.1.190+ x86-64 host had two available Intel Xeon CPUs at 2.60 GHz and glibc 2.41. The baseline for the collection changes was `391693e`. Both Flint compilers took the same `.fl` inputs and used `flint-llvm` with LLVM 19.1.7 at `-O2`. The projects fall below Flint’s 4 MiB ThinLTO threshold.
+On 2 January 2027, the Linux 6.1.190+ x86-64 host had an Intel Xeon at 2.60 GHz and glibc 2.41. `taskset` limited the driver, compilers and programs to the two hardware threads of one core. The 31 December host also offered two CPUs. The baseline for the collection changes was `391693e`. Both Flint compilers took the same `.fl` inputs and used `flint-llvm` with LLVM 19.1.7 at `-O2`. The projects fall below Flint’s 4 MiB ThinLTO threshold.
 
 | Tool | Release command or settings |
 |---|---|
@@ -171,7 +189,7 @@ export PATH="$PWD/zig-out/bin:$PWD/compiler/build:$PATH"
 sh compiler/build-runtime.sh
 (cd compiler && flint build --release && ./build/front --build)
 mkdir -p build/native
-python3 bench/native.py build/native/samples.csv
+taskset -c 0,1 python3 bench/native.py build/native/samples.csv  # Two threads of one core; see lscpu -e.
 python3 bench/native/plot.py build/native
 ```
 
