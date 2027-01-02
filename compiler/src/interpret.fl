@@ -268,7 +268,6 @@ fn primitive(name: String, xs: List(Value)) -> Result(Value, Failure) {
     "flint/io.println", [S(s)] -> { io.println(s) Ok(I(0)) }
     "flint/io.print_error", [S(s)] -> { io.print_error(s) Ok(I(0)) }
     "flint/io.println_error", [S(s)] -> { io.println_error(s) Ok(I(0)) }
-    "flint/io.println_int", [I(n)] -> { io.println_int(n) Ok(I(0)) }
     "flint/process.host_target", [] -> Ok(S(process.host_target()))
     "flint/process.set_exit_status", [I(n)] -> { process.set_exit_status(n) Ok(I(0)) }
     "word$", [v] -> Ok(v)
@@ -291,7 +290,6 @@ fn primitive(name: String, xs: List(Value)) -> Result(Value, Failure) {
 
 fn numeric(op: String, xs: List(Value)) -> Result(Value, Failure) {
   case op, xs {
-    "to_string", [I(n)] -> Ok(S(int.to_string(n)))
     "random", [I(n)] -> Ok(I(int.random(n)))
     "to_float", [I(n)] | "from_int", [I(n)] -> Ok(F(int.to_float(n)))
     "bitwise_not", [I(x)] -> Ok(I(int.bitwise_not(x)))

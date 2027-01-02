@@ -1021,32 +1021,6 @@ Word fl_int_random(Word limit) {
     return (limit < 0 ? limit : 0) + (Word)(sample % width);
 }
 
-Word fl_to_string(Word number) {
-    // Emit pairs backwards, as in Zig std.fmt.digits2 and Rust core::fmt::num.
-    // See the scalar table approach discussed in arXiv:2604.26019. Only the
-    // leading group can omit a zero. Unsigned negation covers INT64_MIN.
-    static const char pairs[] =
-        "0001020304050607080910111213141516171819"
-        "2021222324252627282930313233343536373839"
-        "4041424344454647484950515253545556575859"
-        "6061626364656667686970717273747576777879"
-        "8081828384858687888990919293949596979899";
-    char buf[20], *p = buf + sizeof buf;
-    uint64_t n = number < 0 ? -(uint64_t)number : (uint64_t)number;
-    while (n >= 100) {
-        p -= 2;
-        memcpy(p, pairs + 2 * (n % 100), 2);
-        n /= 100;
-    }
-    if (n < 10) *--p = '0' + n;
-    else {
-        p -= 2;
-        memcpy(p, pairs + 2 * n, 2);
-    }
-    if (number < 0) *--p = '-';
-    return fl_literal(p, buf + sizeof buf - p);
-}
-
 static Word output(FILE *stream, Word string, int newline) {
     String *s = (String *)string;
     if (fwrite(s->bytes, 1, s->len, stream) != s->len ||

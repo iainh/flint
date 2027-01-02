@@ -175,18 +175,17 @@ const Check = struct {
     fn builtin(c: *Check, loc: Loc, mod: Str, name: Str) !Signature {
         const b = std.meta.stringToEnum(m.Builtin, name) orelse return c.d.fail(loc, "unknown function '{s}.{s}'", .{ mod, name });
         const owner: Str = switch (b) {
-            .to_string, .concat, .str_eq => "",
+            .concat, .str_eq => "",
             else => "flint/io",
         };
         if (!eq(owner, mod)) return c.d.fail(loc, "unknown function '{s}.{s}'", .{ mod, name });
         return .{ .target = .{ .builtin = b }, .params = switch (b) {
             .read_line => &.{},
-            .to_string => &.{m.int},
             .concat => &.{ m.string, m.string },
             else => &.{m.string},
         }, .result = switch (b) {
             .read_line => try c.node(.{ .result = .{ m.string, m.string } }),
-            .to_string, .concat => m.string,
+            .concat => m.string,
             else => m.nil,
         } };
     }
@@ -300,11 +299,6 @@ const Body = struct {
         const q = try b.c.qualify(loc, name);
         const sig: Signature = blk: {
             if (q.module) |mod| if (isStd(mod)) {
-                if (eq(mod, "flint/io") and eq(q.name, "println_int")) {
-                    const vs = try b.arguments(loc, name, args, &.{m.int});
-                    const text = try b.emit(loc, m.string, .{ .call = .{ .target = .{ .builtin = .to_string }, .args = vs } });
-                    return b.emit(loc, m.nil, .{ .call = .{ .target = .{ .builtin = .println }, .args = try one(b.a, text) } });
-                }
                 break :blk try b.c.builtin(loc, mod, q.name);
             };
             const decl = try b.c.lookup(loc, name);
@@ -1499,13 +1493,14 @@ test "private signatures, forward calls and nested public patterns lower to guar
         \\fn same(x, y) { x == y }
         \\pub fn main() -> Nil {
         \\  let p = price.get(same("a", "b"))
-        \\  io.println_int(case p {
+        \\  show(case p {
         \\    Ok(price.Cents(n)) -> tax(n)
         \\    Ok(price.Free) -> 0
         \\    Error(_) -> -1
         \\  })
         \\}
         \\fn tax(n) { n * 13 / 100 }
+        \\fn show(n: Int) { case n { 26 -> io.println("26") _ -> Nil } }
     );
     const price = try parse(a, &d, "shop/price", "price.fl",
         \\pub type Price { Free Cents(Int) }
@@ -1528,10 +1523,9 @@ test "private signatures, forward calls and nested public patterns lower to guar
     };
     const end = entry.blocks[entry.blocks.len - 1];
     try testing.expectEqual(m.int, entry.values[end.params[0]]);
-    try testing.expectEqual(m.Builtin.to_string, end.insts[0].op.call.target.builtin);
-    try testing.expectEqual(m.Builtin.println, end.insts[1].op.call.target.builtin);
+    try testing.expect(end.insts[0].op.call.target == .function);
     try testing.expectEqualStrings("fl_main_tax", program.functions[2].symbol);
-    try testing.expectEqualStrings("Result", program.types[program.functions[3].result].name);
+    try testing.expectEqualStrings("Result", program.types[program.functions[4].result].name);
 }
 
 test "semantic errors in unused code, signatures, scope and coverage" {

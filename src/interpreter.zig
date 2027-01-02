@@ -19,7 +19,6 @@ const rt = struct {
     extern fn fl_println(i64) i64;
     extern fn fl_print_error(i64) i64;
     extern fn fl_println_error(i64) i64;
-    extern fn fl_to_string(i64) i64;
     extern fn fl_concat(i64, i64) i64;
     extern fn fl_str_eq(i64, i64) i64;
 };
@@ -138,7 +137,6 @@ fn eval(a: Allocator, p: m.Program, index: usize, args: []const i64) error{ OutO
                             .println => rt.fl_println(words[0]),
                             .print_error => rt.fl_print_error(words[0]),
                             .println_error => rt.fl_println_error(words[0]),
-                            .to_string => rt.fl_to_string(words[0]),
                             // Keep the reference path independent of the sized copy.
                             .concat => joined: {
                                 var value = words[0];

@@ -84,6 +84,7 @@ fn use_name(scope: headers.Scope, name: String, acc: List(String)) -> List(Strin
       // specialize.fl replaces the body of text.
       Ok("flint/inspect.text" as id) -> [id, "flint/inspect.show", ..acc]
       Ok("flint/dict.hash" as id) -> [id, "flint/structure.hash", ..acc]
+      Ok("flint/io.println_int" as id) -> [id, "flint/inspect.println_int", ..acc]
       Ok(id) -> [id, ..acc]
       Error(_) -> acc
     }

@@ -1015,7 +1015,7 @@ test "only a copied apply borrows the environment; the final call takes its capt
         \\pub fn main() -> Nil { assert run(int.to_string(42)) == 3 }
     ;
     const mod = try @import("parser.zig").parse(a, &d, "main", "main.fl", source);
-    const numbers = try @import("parser.zig").parse(a, &d, "flint/int", "<flint/int>", "@no_suspend pub fn to_string(value: Int) -> String {}");
+    const numbers = try @import("parser.zig").parse(a, &d, "flint/int", "<flint/int>", "@no_suspend pub fn to_string(value: Int) -> String { case value { 42 -> \"42\" _ -> \"\" } }");
     const modules = try @import("specialize.zig").lower(a, &d, &.{ mod, numbers });
     const core = try @import("sema.zig").lower(a, &d, modules);
     var text = std.Io.Writer.Allocating.init(a);
@@ -1082,9 +1082,9 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
         \\}
         \\pub fn main() -> Int {
         \\  let n = loop(2000001, 4, 7)
-        \\  io.println_int(n)
-        \\  io.println_int(-9223372036854775808 % -1)
-        \\  io.println_int(-7 % 3)
+        \\  show(n)
+        \\  show(-9223372036854775808 % -1)
+        \\  show(-7 % 3)
         \\
     ++ "  case Pair(n, \"a\x00é\") { Pair(_, s) -> io.println(s) Empty -> Nil }\n" ++
         \\  case Empty { Empty -> io.println("again") _ -> Nil }
@@ -1092,6 +1092,7 @@ test "optimized object preserves match tail calls, embedded bytes and checked ar
         \\  (-9223372036854775808 / -1)
         \\}
         \\pub fn empty() -> Pair { Empty }
+        \\fn show(n: Int) -> Nil { case n { 7 -> io.println("7") 0 -> io.println("0") -1 -> io.println("-1") _ -> Nil } }
     ;
     const mod = try @import("parser.zig").parse(a, &d, "main", "a\"b.fl", source);
     const core = try @import("sema.zig").lower(a, &d, &.{mod});

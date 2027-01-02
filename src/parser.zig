@@ -263,7 +263,7 @@ fn parseModuleInternal(a: std.mem.Allocator, d: *model.Diagnostic, name: Str, pa
         };
     }
     if (collect and d.hasIssues()) return d.finishIssues();
-    return .{ .name = name, .path = path, .docs = try std.mem.join(a, "\n", p.module_docs.items), .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args, .needs_bits = p.needs_bits, .needs_echo = p.needs_echo, .needs_equal = p.needs_equal, .todos = p.todos.items };
+    return .{ .name = name, .path = path, .docs = try std.mem.join(a, "\n", p.module_docs.items), .imports = decls.imports.items, .types = decls.types.items, .functions = decls.functions.items, .named_args = p.named_args, .needs_bits = p.needs_bits, .needs_echo = p.needs_echo or std.mem.find(u8, source, "println_int") != null, .needs_equal = p.needs_equal, .todos = p.todos.items };
 }
 
 const Declarations = struct {

@@ -202,7 +202,6 @@ Word fl_print_error(Word string);
 Word fl_println_error(Word string);
 _Noreturn Word fl_assert_fail(Word test, Word message, Word location);
 _Noreturn Word fl_panic(Word kind, Word message, Word location);
-Word fl_to_string(Word number);
 Word fl_concat(Word a, Word b);
 Word fl_concat_many(Word count, const Word *parts);
 Word fl_str_eq_borrow(Word a, Word b);

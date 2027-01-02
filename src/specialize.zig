@@ -88,6 +88,7 @@ const Use = struct {
     projection: ?Projection = null,
     update_base: ?Ty = null,
     returned_pipe: ?Expr = null,
+    prints_int: bool = false,
 };
 
 // A replayed type and a freshly inferred one need not share any nodes.
@@ -901,7 +902,7 @@ const Check = struct {
         }
         if (eq(name, "True") or eq(name, "False") or eq(name, "Nil")) return .{ .sig = try c.ty("fn", &.{try c.atom(if (eq(name, "Nil")) "Nil" else "Bool")}) };
         const q = try c.resolve(f.mod, loc, name);
-        const i = q.mod orelse return .{ .sig = try c.builtin(loc, q.path, q.name) };
+        const i = q.mod orelse return .{ .sig = try c.builtin(loc, q.path, q.name), .prints_int = eq(q.name, "println_int") };
         const decl = c.scopes[i].values.get(q.name) orelse return c.d.failWith(loc, "", try c.suggestValue(f.mod, name, q, locals), "unknown name '{s}'", .{name});
         // src/task_await.zig names the private await primitives directly.
         const internal = std.mem.startsWith(u8, name, m.bit_prefix) or std.mem.startsWith(u8, name, "0:flint/task.");
@@ -2358,6 +2359,10 @@ const Instance = struct {
     }
     fn callee(inst: *Instance, c: *Check, loc: Loc, name: Str, use: Use, sig: Ty) !Str {
         if (use.generic_ctor) return c.ctorRef(loc, name, sig.result());
+        if (use.prints_int) {
+            const print = "0:flint/inspect.println_int";
+            return inst.callee(c, loc, print, try c.lookup(inst.f, loc, print, &.{}), sig);
+        }
         const target = use.target orelse return name;
         const path = c.mods[target.mod].path;
         const actor = eq(path, "<flint/actor>");

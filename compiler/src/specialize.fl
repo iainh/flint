@@ -293,7 +293,8 @@ fn payload(name: String) -> Bool {
   }
 }
 
-fn request(ctx: Context, work: Work, loc: syntax.Loc, name: String, sig: core.Ty) -> Result(Step(String), String) {
+fn request(ctx: Context, work: Work, loc: syntax.Loc, asked: String, sig: core.Ty) -> Result(Step(String), String) {
+  let name = case asked { "flint/io.println_int" -> "flint/inspect.println_int" _ -> asked }
   case ctx { Context(Program(fs, Layout(modules, _)), _, path) -> case dict.get(fs, name) {
     // Only missing standard functions are intrinsics. Source functions
     // such as flint/list.map go through exactly the same queue as user code.

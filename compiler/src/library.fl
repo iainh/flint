@@ -104,7 +104,7 @@ fn implicit(acc: List(String), file: source.Source) -> List(String) {
     Ok(text) -> {
       let named = fn(word) { string.contains(text, word) }
       let compared = case named("==") || named("!=") { True -> ["structure", ..acc] False -> acc }
-      let echoed = case named("echo") { True -> ["inspect", ..compared] False -> compared }
+      let echoed = case named("echo") || named("println_int") { True -> ["inspect", ..compared] False -> compared }
       case named("<<") || named("BitArray") || named("UtfCodepoint") { True -> ["bit_array", ..echoed] False -> echoed }
     }
     Error(_) -> ["bit_array", "inspect", "structure", ..acc]

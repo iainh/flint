@@ -463,7 +463,6 @@ const Check = struct {
                     try c.args(x.args, switch (b) {
                         .read_line => &.{},
                         .print, .println, .print_error, .println_error => &.{m.string},
-                        .to_string => &.{m.int},
                         .concat => {
                             if (ty != m.string or x.args.len < 2) return invalid;
                             for (x.args) |v| try c.expect(v, m.string, true);
@@ -477,7 +476,6 @@ const Check = struct {
                             if (!std.mem.eql(u8, t.name, "Result") or t.variants.len != 2 or !std.mem.eql(Ty, t.variants[0], &.{m.string}) or !std.mem.eql(Ty, t.variants[1], &.{m.string})) return invalid;
                         },
                         .print, .println, .print_error, .println_error => if (ty != m.nil) return invalid,
-                        .to_string => if (ty != m.string) return invalid,
                         .concat => unreachable,
                         .str_eq => if (ty != m.boolean) return invalid,
                     }

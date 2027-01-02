@@ -1,8 +1,5 @@
 #include "rt.h"
 
-// src/sema.zig lowers println_int to these two consuming calls.
-Word fl_println_int(Word value) { return fl_println(fl_to_string(value)); }
-
 // src/task_map.c gives invoke an owned copy of the closure and one item.
 // Field zero is the uncounted code pointer. Both adapters forward the
 // checked box unchanged. Only fl_task_enter1/2 may take its success field

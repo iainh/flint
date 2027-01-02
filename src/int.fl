@@ -44,7 +44,7 @@ const min_value = -9223372036854775808
 /// assert int.to_string(42) == "42"
 /// assert int.to_string(-7) == "-7"
 /// ```
-@no_suspend pub fn to_string(value: Int) -> String {}
+@no_suspend pub fn to_string(value: Int) -> String { format_base(value, 10) }
 
 /// Generates a uniformly distributed random integer using the OS random source.
 ///

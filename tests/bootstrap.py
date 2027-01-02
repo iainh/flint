@@ -1909,6 +1909,31 @@ pub fn main() {
 '''.replace('TEXTS', quoted).replace('SCANS', str(scans)))
                 self.build(compiler, project, 'probe', [(b'', 0, want.encode(), b'')])
 
+    def test_printed_integers(self):
+        # Every length and both limits. println_int has no body in flint/io,
+        # so reach it directly, as a value, through an alias and beside tasks.
+        numbers = sorted({sign * (10 ** k + d) for k in range(19) for d in (-1, 0, 1) for sign in (1, -1)} | {-2 ** 63, 2 ** 63 - 1})
+        for compiler in (FLINT, FRONT):
+            for task in ('', 'import flint/task\n'):
+                with self.subTest(compiler=compiler, task=task):
+                    project = self.project()
+                    (project / 'src/main.fl').write_text(task + '''import flint/int
+import flint/io.{println_int as show}
+import flint/io as out
+import flint/list
+@native_only pub fn main() {
+  let all = NUMBERS
+  list.each(all, out.println_int)
+  list.each(all, fn(n) { show(n) })
+  list.each(all, fn(n) { out.println(int.to_string(n)) })
+}
+'''.replace('NUMBERS', str(numbers)))
+                    want = ''.join('%d\n' % n for n in numbers).encode() * 3
+                    self.build(compiler, project, 'probe', [(b'', 0, want, b'')])
+                    if compiler == FLINT:
+                        self.invoke(project, compiler, 'build', '--release')
+                        self.assertEqual(self.invoke(project, 'build/probe', stdin=b'').stdout, want)
+
     def test_line_ownership_and_byte_reads(self):
         project = self.project()
         (project / 'src/main.fl').write_text('''import flint/io

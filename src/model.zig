@@ -483,7 +483,7 @@ pub const Function = struct {
 pub const Block = struct { params: []const Value = &.{}, insts: []const Inst, loc: Loc, term: Term };
 pub const Edge = struct { block: u32, args: []const Value = &.{} };
 pub const Term = union(enum) { ret: Value, jump: Edge, branch: struct { cond: Value, yes: Edge, no: Edge }, unreachable_case };
-pub const Builtin = enum { read_line, print, println, print_error, println_error, to_string, concat, str_eq };
+pub const Builtin = enum { read_line, print, println, print_error, println_error, concat, str_eq };
 pub const Target = union(enum) { function: u32, builtin: Builtin, foreign: Str };
 // Calls (except the read-only runtime operations in ir.zig), make, return
 // and edges consume counted arguments in Owned IR. Immortal constants can

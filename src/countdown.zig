@@ -214,7 +214,7 @@ test "reject uncertain exits, steps, non-tail calls and hidden effects" {
         "fn f(i: Int) -> Int { case i { 0 -> i _ -> f(i - 1) + 1 } }",
         "fn f(i: Int, s: String) -> Int { case i { 0 -> i _ -> f(i - 1, s) } }",
         "fn f(i: Int) -> Int { case i { 0 -> g(i) _ -> f(i - 1) } } fn g(i: Int) -> Int { f(i) }",
-        "fn f(i: Int) -> Int { case i { 0 -> g(i) _ -> f(i - 1) } } fn g(i: Int) -> Int { io.println_int(i) i }",
+        "fn f(i: Int) -> Int { case i { 0 -> g(i) _ -> f(i - 1) } } fn g(i: Int) -> Int { io.println(\"\") i }",
     }) |src| try expectCounter(null, null, src);
 }
 
